@@ -86,28 +86,28 @@ impl Heap {
             || self.typed_arrays.live_len() > self.typed_arrays.clean_count();
         if sweep_class0 {
             for page in pages[SlabClass::Class0.index()].drain(..).rev() {
-                self.sweep_page(page, dispose);
+                self.sweep_page_eager(page, dispose);
             }
             if self.external.has_dead_buffers(&self.array_buffers)
                 || self.typed_arrays.live_len() > self.typed_arrays.clean_count()
             {
                 for class_pages in &mut pages[1..] {
                     for page in class_pages.drain(..).rev() {
-                        self.sweep_page(page, dispose);
+                        self.sweep_page_eager(page, dispose);
                     }
                 }
             }
         }
-        self.symbols.sweep(true, drop);
-        self.bigints.sweep(true, drop);
-        self.upvalues.sweep(true, drop);
+        self.symbols.sweep_full_lazy(drop);
+        self.bigints.sweep_full_lazy(drop);
+        self.upvalues.sweep_full_lazy(drop);
         let spare = &mut self.spare_lists;
         self.closures
-            .sweep(true, |closure| spare.keep(closure.upvalues));
+            .sweep_full_lazy(|closure| spare.keep(closure.upvalues));
         if string_work > MIN_STRING_WORK {
             self.strings.begin_sweep();
         } else {
-            self.strings.sweep(true);
+            self.strings.sweep_full_eager();
         }
         self.shapes.bump_all_proto_epochs();
         self.note_collection();
@@ -212,33 +212,6 @@ impl Heap {
             if swept.cells > 0 {
                 break;
             }
-        }
-        self.record_demand_freed(unswept, before);
-    }
-
-    // Sweeps unswept Class0 pages on demand until an elements slot is freed for reuse.
-    // Avoids growing `elements.slots` during lazy sweep without cancelling the sweep.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn sweep_for_elements(&mut self) {
-        let Some(mut unswept) = self.unswept.take() else {
-            return;
-        };
-        let before = self.live_bytes();
-        let class0 = SlabClass::Class0.index();
-        while !self.elements.slots.has_free_slot() {
-            let Some(page) = unswept.pages[class0].pop_front() else {
-                break;
-            };
-            let swept = self.sweep_lazy_page(page);
-            unswept.left = unswept.left.saturating_sub(swept.cost());
-        }
-        while !self.elements.slots.has_free_slot() {
-            let Some(page) = unswept.highest_page() else {
-                break;
-            };
-            let swept = self.sweep_lazy_page(page);
-            unswept.left = unswept.left.saturating_sub(swept.cost());
         }
         self.record_demand_freed(unswept, before);
     }

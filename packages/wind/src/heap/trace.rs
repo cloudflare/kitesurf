@@ -427,10 +427,8 @@ impl Heap {
         header: &ObjHeader,
         edges: &mut impl Edges,
     ) -> bool {
-        if let Some(elements) = header.elements
-            && let Some(content) = self.elements.settle_if_values(elements.raw())
-        {
-            content.trace(edges);
+        if let Some(elements) = header.elements {
+            settle(&mut self.elements.slots, elements.raw(), edges);
         }
         if let Some(dict) = self.dict_of(header) {
             settle(&mut self.dicts, dict.raw(), edges);
@@ -446,7 +444,7 @@ impl Heap {
 
     /// Frees the slots that only the dead object `id` refers to. Closures are swept instead,
     /// which lets a dead one leave its list of captured variables to the next.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn free_slots(&mut self, id: ObjectId, header: &ObjHeader) {
         if let Some(elements) = header.elements {
             self.elements.free(elements);
@@ -470,7 +468,23 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub(crate) fn free_slots_lazy(&mut self, id: ObjectId, header: &ObjHeader) {
-        self.free_slots(id, header);
+        if let Some(slot) = self.stack_trace_of(id, header) {
+            self.stack_trace_objects.remove(&id);
+            self.stack_traces.free_raw(slot);
+        }
+        if let Some(elements) = header.elements {
+            self.elements.free(elements);
+        }
+        if let Some(dict) = self.dict_of(header) {
+            self.dicts.free_raw(dict.raw());
+        } else if let Some(buffer) = self.overflow_of(header) {
+            self.free_overflow(buffer);
+        }
+        if header.kind == ObjectKind::Closure {
+            return;
+        }
+        let payload = payload_index(header);
+        with_payload_arena!([&mut] self, header, |arena| { arena.free_raw(payload); }, else {});
     }
 
     fn stack_trace_of(&self, id: ObjectId, header: &ObjHeader) -> Option<u32> {

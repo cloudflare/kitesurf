@@ -192,6 +192,46 @@ impl Heap {
 
     #[cold]
     #[inline(never)]
+    pub(super) fn sweep_page_eager(
+        &mut self,
+        page: u32,
+        dispose: &mut impl FnMut(&mut Self, ObjectId, &ObjHeader),
+    ) -> Swept {
+        let mut swept = Swept::default();
+        let class = self.page_class.get(page as usize).copied();
+        let Some(class) = class.and_then(SlabClass::from_u8) else {
+            return swept;
+        };
+        let mut head = 0;
+        for at in (0..PAGE_WORDS).rev() {
+            let marks = self.marks.word(page as usize * PAGE_WORDS + at);
+            let mut absent = CELL_STARTS[class.index()][at] & !marks;
+            while let Some(bit) = take_highest(&mut absent) {
+                let granule = (page << PAGE_SHIFT) + at as u32 * 64 + bit;
+                swept.cells += 1;
+                let header = self.read_header_raw(granule);
+                if header.kind != ObjectKind::Free
+                    && let Some(id) = ObjectId::from_raw(granule)
+                {
+                    dispose(self, id, &header);
+                    self.clear_cell(granule, class);
+                    swept.freed += 1;
+                }
+                self.cells[granule as usize][0] = u64::from(head);
+                head = granule;
+            }
+        }
+        if head != 0 {
+            self.pages.free[class.index()].push(head);
+        }
+        let bytes = swept.freed * class.cell_bytes() as usize;
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+        self.freed_count += swept.freed as u64;
+        swept
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn sweep_lazy_page(&mut self, page: u32) -> Swept {
         let mut swept = Swept::default();
         let class = self.page_class.get(page as usize).copied();
@@ -297,43 +337,29 @@ impl Heap {
         self.cells[start + 1][1] = kind | (u64::from(class.inline_slots()) << 24);
     }
 
-    #[inline(always)]
     fn free_cell(
         &mut self,
         granule: u32,
         class: SlabClass,
         dispose: &mut impl FnMut(&mut Self, ObjectId, &ObjHeader),
     ) -> bool {
-        let index = granule as usize;
-        let Some([first, second]) = self.cells.get(index..index + 2) else {
-            return false;
-        };
-        let (word1, word3) = (first[1], second[1]);
-        let kind_byte = ((word3 >> 16) & 0xFF) as u8;
-        if kind_byte == ObjectKind::Free.as_u8() {
-            return false;
-        }
-        if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_ORDINARY {
-            self.clear_cell(granule, class);
-            return true;
-        }
-        if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
-            self.clear_cell(granule, class);
-            return true;
-        }
-        if (word1 >> 32) == 0 && (word3 & PLAIN_MASK) == PLAIN_ARRAY {
-            if let Some(elements) = ElementsId::from_raw(word1 as u32) {
-                self.elements.free(elements);
-            }
-            self.clear_cell(granule, class);
-            return true;
-        }
+        let header = self.read_header_raw(granule);
         let Some(id) = ObjectId::from_raw(granule) else {
             return false;
         };
-        let header = self.read_header_raw(granule);
+        if header.kind == ObjectKind::Free {
+            return false;
+        }
         dispose(self, id, &header);
-        self.clear_cell(granule, class);
+        let start = granule as usize;
+        let end = start + class.granules_per_cell() as usize;
+        if cfg!(feature = "gc_zeal") {
+            self.cells[start..end].fill([DEAD_POISON_BITS; 2]);
+        } else {
+            self.cells[start..start + 2].fill([0; 2]);
+        }
+        let kind = u64::from(ObjectKind::Free.as_u8()) << 16;
+        self.cells[start + 1][1] = kind | (u64::from(class.inline_slots()) << 24);
         true
     }
 }

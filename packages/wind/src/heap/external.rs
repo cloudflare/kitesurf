@@ -127,6 +127,7 @@ impl ExternalBinary {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn unlink_view(&mut self, slot: u32, view: ObjectId) {
         if let Some(buffer) = self.buffers.get_mut(&slot) {
             buffer.views.remove(&view);

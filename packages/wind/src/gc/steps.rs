@@ -50,7 +50,7 @@ impl Marking {
         Self {
             work: Work::new(true),
             limit,
-            pace_goal: limit.saturating_sub(room / 8),
+            pace_goal: limit.saturating_sub(room / 4),
             nodes_at_start: nodes.max(1),
             expected: expected.max(MARK_STEP),
             live_bytes,

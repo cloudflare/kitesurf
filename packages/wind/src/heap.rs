@@ -31,7 +31,7 @@ pub use data::{
     StackTraceData, SymbolData, TypedArrayData, UpvalueCell, WeakMapData, WeakRefData, WeakSetData,
 };
 pub(crate) use data::{RegExpLookups, RegExpProtocol};
-pub use elements::{ElementsArena, ElementsKind, ElementsMut, SparseElements};
+pub use elements::{ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
 pub(crate) use promise::{
     AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
@@ -878,18 +878,9 @@ impl Heap {
     pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
         let id = self.elements.alloc(kind);
         if self.elements.slots.has_grown() {
-            self.on_elements_grown();
+            self.ask_for_look();
         }
         id
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn on_elements_grown(&mut self) {
-        self.ask_for_look();
-        if self.unswept.is_some() && !self.elements.slots.has_free_slot() {
-            self.sweep_for_elements();
-        }
     }
 
     /// Allocates a dictionary object.

@@ -129,6 +129,32 @@ impl<T: BufferBytes> Arena<T> {
         self.live_len().saturating_sub(self.clean.count()) + self.slots.len() / 64
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sweep_full_lazy(&mut self, mut freed: impl FnMut(T)) {
+        self.free.clear();
+        let len = self.slots.len();
+        let Self {
+            slots,
+            free,
+            clean,
+            bytes,
+            ..
+        } = self;
+        clean.each_absent(len, |raw| {
+            if raw == 0 {
+                return;
+            }
+            if let Some(value) = slots.get_mut(raw as usize).and_then(Option::take) {
+                *bytes = bytes.saturating_sub(value.buffer_bytes() + Self::SLOT_BYTES);
+                freed(value);
+            }
+            free.push(raw);
+        });
+        self.unused = self.free.len();
+        self.swept_len = len;
+    }
+
     pub(crate) fn trim_preserving_young(&mut self, at_once: bool) {
         let mut needed = core::mem::take(&mut self.needed);
         if at_once {

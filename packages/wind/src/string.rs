@@ -903,6 +903,15 @@ impl StringArena {
         self.unswept = Some(Box::new(self.dynamic.start_sweep()));
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sweep_full_eager(&mut self) {
+        self.forget_dead_view();
+        self.forget_dead_literals();
+        self.prune_dead_short_cache();
+        self.dynamic.sweep_full_lazy(drop);
+    }
+
     pub(crate) fn sweep_some(&mut self, budget: usize) -> (usize, Option<usize>) {
         let Some(sweep) = self.unswept.as_deref_mut() else {
             return (0, Some(0));

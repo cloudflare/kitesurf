@@ -66,7 +66,7 @@ pub(super) fn begin_lazy_sweep<V>(
     chunks_freed: usize,
 ) -> Option<GcStats> {
     let mut dispose = |heap: &mut Heap, id: ObjectId, header: &ObjHeader| {
-        if let Some(handle) = release_external(heap, id, header) {
+        if let Some(handle) = release_external_lazy(heap, id, header) {
             host.on_external_object_swept(handle);
         }
         heap.free_slots_lazy(id, header);
@@ -90,17 +90,7 @@ pub(super) fn begin_lazy_sweep<V>(
 
 /// Forgets what the host shares with a dead buffer or view, and returns the handle that the host
 /// can let go of. This comes before `free_slots`, because the slot of a view names its buffer.
-#[inline(always)]
 fn release_external(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
-    if header.kind == ObjectKind::ArrayBuffer || header.kind == ObjectKind::TypedArray {
-        return release_external_slow(heap, id, header);
-    }
-    None
-}
-
-#[cold]
-#[inline(never)]
-fn release_external_slow(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
     let slot = payload_index(header);
     if header.kind == ObjectKind::ArrayBuffer {
         return heap.external.remove_buffer(slot).map(|entry| entry.handle);
@@ -122,6 +112,32 @@ fn release_external_slow(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> O
 /// The buffer can be dead too. If it was swept first, its list of views is gone already.
 /// Nothing has taken its place yet, so its cell is still free.
 fn unlink_view(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
+    let (kind, slot) = heap.kind_payload_of(buffer);
+    if kind == ObjectKind::ArrayBuffer {
+        heap.external.unlink_view(slot, view);
+    }
+}
+
+fn release_external_lazy(heap: &mut Heap, id: ObjectId, header: &ObjHeader) -> Option<HostHandle> {
+    let slot = payload_index(header);
+    if header.kind == ObjectKind::ArrayBuffer {
+        return heap.external.remove_buffer(slot).map(|entry| entry.handle);
+    }
+    if header.kind != ObjectKind::TypedArray {
+        return None;
+    }
+    let buffer = heap.typed_arrays.get_raw(slot).and_then(|view| view.buffer);
+    if let Some(buffer) = buffer {
+        unlink_view_lazy(heap, buffer, id);
+    }
+    let entry = heap.external.remove_view(slot)?;
+    if buffer != Some(entry.buffer) {
+        unlink_view_lazy(heap, entry.buffer, entry.object);
+    }
+    Some(entry.handle)
+}
+
+fn unlink_view_lazy(heap: &mut Heap, buffer: ObjectId, view: ObjectId) {
     let (kind, slot) = heap.kind_payload_of(buffer);
     if kind == ObjectKind::ArrayBuffer {
         heap.external.unlink_view(slot, view);

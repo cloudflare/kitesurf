@@ -152,11 +152,6 @@ impl ElementsKind {
         self.len() == 0
     }
 
-    #[inline(always)]
-    pub(crate) fn holds_values(&self) -> bool {
-        matches!(self, Self::PackedValues(_) | Self::Sparse(_))
-    }
-
     /// Appends the elements of packed storage to `out`. Sparse storage has no place for its
     /// missing elements there, so callers handle it themselves.
     pub(crate) fn append_to(&self, out: &mut Vec<Value>) {
@@ -382,57 +377,10 @@ impl ElementsKind {
     }
 }
 
-// Mutable handle to an elements slot that updates `has_values` only when the kind changes
-// from numeric or empty to value-bearing storage, leaving steady-state writes branch-free.
-pub struct ElementsMut<'a> {
-    inner: super::arena::ArenaMut<'a, ElementsKind>,
-    has_values: &'a mut super::bits::BitSet,
-    raw: u32,
-    was_values: bool,
-}
-
-impl Deref for ElementsMut<'_> {
-    type Target = ElementsKind;
-
-    #[inline(always)]
-    fn deref(&self) -> &ElementsKind {
-        &self.inner
-    }
-}
-
-impl DerefMut for ElementsMut<'_> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut ElementsKind {
-        &mut self.inner
-    }
-}
-
-impl Drop for ElementsMut<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if !self.was_values && self.inner.holds_values() {
-            mark_values_slow(self.has_values, self.raw);
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn mark_values_slow(has_values: &mut super::bits::BitSet, raw: u32) {
-    if has_values.contains(raw) {
-        return;
-    }
-    if !has_values.insert(raw) {
-        has_values.resize(raw as usize + 1);
-        has_values.insert(raw);
-    }
-}
-
 /// Arena of elements buffers indexed by one-based `ElementsId`.
 #[derive(Clone, Debug, Default)]
 pub struct ElementsArena {
     pub(super) slots: Arena<ElementsKind>,
-    has_values: super::bits::BitSet,
 }
 
 impl ElementsArena {
@@ -444,17 +392,7 @@ impl ElementsArena {
     /// Allocates an elements buffer.
     #[inline]
     pub fn alloc(&mut self, kind: ElementsKind) -> ElementsId {
-        let holds = kind.holds_values();
-        let id = ElementsId::new(self.slots.alloc_id(kind));
-        let raw = id.raw();
-        if holds {
-            if !self.has_values.mark(raw) {
-                mark_values_slow(&mut self.has_values, raw);
-            }
-        } else {
-            self.has_values.remove(raw);
-        }
-        id
+        ElementsId::new(self.slots.alloc_id(kind))
     }
 
     /// Borrows the elements buffer at `id`.
@@ -465,31 +403,19 @@ impl ElementsArena {
 
     /// Mutably borrows the elements buffer at `id`.
     #[inline(always)]
-    pub fn get_mut(&mut self, id: ElementsId) -> Option<ElementsMut<'_>> {
-        let raw = id.raw();
-        let inner = self.slots.get_raw_mut(raw)?;
-        let was_values = inner.holds_values();
-        Some(ElementsMut {
-            inner,
-            has_values: &mut self.has_values,
-            raw,
-            was_values,
-        })
+    pub fn get_mut(&mut self, id: ElementsId) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.slots.get_raw_mut(id.raw())
     }
 
     /// As `get_mut`, for a change that stores nothing but the element at `index`, which may be
     /// the one behind the last.
     #[inline(always)]
-    pub(crate) fn get_mut_at(&mut self, id: ElementsId, index: u32) -> Option<ElementsMut<'_>> {
-        let raw = id.raw();
-        let inner = self.slots.get_raw_mut_at(raw, index as usize)?;
-        let was_values = inner.holds_values();
-        Some(ElementsMut {
-            inner,
-            has_values: &mut self.has_values,
-            raw,
-            was_values,
-        })
+    pub(crate) fn get_mut_at(
+        &mut self,
+        id: ElementsId,
+        index: u32,
+    ) -> Option<super::arena::ArenaMut<'_, ElementsKind>> {
+        self.slots.get_raw_mut_at(id.raw(), index as usize)
     }
 
     /// As `get_mut_same_bytes`, for a change that stores nothing but `value` at `index`. It can
@@ -681,24 +607,9 @@ impl ElementsArena {
         self.slots.free_raw(id.raw())
     }
 
-    // Skips loading `slots[raw]` during GC marking when the side tag proves no GC references
-    // exist, while marking `clean` so a later promotion still notifies young collections.
     #[inline(always)]
-    pub(crate) fn settle_if_values(&mut self, raw: u32) -> Option<&ElementsKind> {
-        if !self.has_values.contains(raw) {
-            self.slots.mark_clean_raw(raw);
-            return None;
-        }
+    pub(crate) fn settle_raw(&mut self, raw: u32) -> Option<&ElementsKind> {
         self.slots.settle(raw)
-    }
-
-    pub(super) fn trim_has_values(&mut self) {
-        self.has_values.truncate(self.slots.slots_len() as usize);
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_values_capacity_bytes(&self) -> usize {
-        self.has_values.capacity_bytes()
     }
 
     /// Returns the number of live buffers.

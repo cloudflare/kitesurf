@@ -340,7 +340,7 @@ fn scan_array(heap: &mut Heap, work: &mut Work, word0: u64, elements: u32) {
     if elements == 0 {
         return;
     }
-    match heap.elements.settle_if_values(elements) {
+    match heap.elements.settle_raw(elements) {
         Some(ElementsKind::PackedValues(values)) => {
             for &value in values {
                 push_slot(&heap.strings, work, value);

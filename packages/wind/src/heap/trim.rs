@@ -53,7 +53,6 @@ impl Heap {
     pub(crate) fn trim(&mut self, at_once: bool) {
         self.strings.dynamic.trim_preserving_young(at_once);
         for_arenas!(self, |arena| arena.trim(at_once));
-        self.elements.trim_has_values();
         self.trim_pages(at_once);
         self.spare_lists.trim();
         self.external.trim();
@@ -73,7 +72,6 @@ impl Heap {
             + self.written.capacity() * size_of::<super::ObjectId>()
             + self.spare_lists.capacity_bytes()
             + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>()
-            + self.elements.has_values_capacity_bytes()
             + self.watched.capacity_bytes();
         bytes += self.strings.dynamic.capacity_bytes();
         for_arenas!(self, |arena| bytes += arena.capacity_bytes());

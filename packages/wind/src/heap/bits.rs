@@ -68,15 +68,6 @@ impl BitSet {
     }
 
     #[inline(always)]
-    pub(crate) fn mark(&mut self, index: u32) -> bool {
-        let Some(word) = self.words.get_mut((index >> 6) as usize) else {
-            return false;
-        };
-        *word |= 1 << (index & 63);
-        true
-    }
-
-    #[inline(always)]
     pub(crate) fn remove(&mut self, index: u32) {
         if let Some(word) = self.words.get_mut((index >> 6) as usize) {
             *word &= !(1 << (index & 63));
