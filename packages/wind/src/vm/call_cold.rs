@@ -19,8 +19,8 @@ use super::call::{
 };
 use super::frame::{
     CLEAR_ON_RETURN, CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
-    FRAME_IS_SAMPLED, FRAME_IS_SUPER, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT, PROMISE_EXEC_DST,
-    PendingCompletion,
+    FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT,
+    PROMISE_EXEC_DST, PendingCompletion,
 };
 use super::indexed_ops::Ran;
 use super::Vm;
@@ -220,6 +220,12 @@ fn return_unusual(vm: &mut Vm, host: Hooks<'_>, mut value: Value) -> ReturnOutco
         if frame.has_flag(FRAME_IS_SAMPLED) {
             instance::learn(vm, instance);
         }
+    }
+    if frame.has_flag(FRAME_IS_TRAP) {
+        value = match super::call::finish_trap(vm, frame, value) {
+            Ok(answer) => answer,
+            Err(error) => return construct_return_error(vm, frame, error),
+        };
     }
     upvalue::close_upvalues(vm, frame.reg_base());
     finish_return(vm, host, frame_index, frame, value)
@@ -765,6 +771,9 @@ pub(crate) fn pop_frame_for_unwind(vm: &mut Vm) {
         return;
     };
     super::iter::abandon_generator(vm, frame);
+    if frame.has_flag(FRAME_IS_TRAP) {
+        super::call::drop_note(vm);
+    }
     pop_frame_tail(vm, frame);
 }
 /// Pops the top frame after a Rust panic caught by the unwind guard.

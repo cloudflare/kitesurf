@@ -4,7 +4,7 @@
 //! In-loop JS call/construct dispatch, native and host calls, and frame teardown.
 mod accessor;
 mod cache;
-mod reentrant;
+mod callback;
 mod enter;
 mod forward;
 mod leave;
@@ -15,6 +15,7 @@ pub(crate) mod instance;
 mod known;
 mod spread;
 mod super_call;
+mod trap;
 pub(crate) use cache::{CallCache, PairPtr};
 pub(crate) use spread::copy_elements_to_regs;
 use smallvec::SmallVec;
@@ -129,9 +130,10 @@ pub(crate) use accessor::{
     call_getter, enter_field_init, enter_getter, enter_private, enter_prop_get_fast,
     enter_prop_set_fast, enter_setter,
 };
-pub(crate) use reentrant::{
-    Callback, call_reaction_handler, call_reaction_handler_slot, collect_js_iterator, invoke_plain,
-    with_callback_dyn, with_microtask_drain,
+pub(crate) use callback::{
+    ActiveReplace, Callback, InvokeReturn, call_reaction_handler, call_reaction_handler_slot,
+    collect_js_iterator, finish_invoked, replace_in_loop, sort_in_loop, with_callback_dyn,
+    with_microtask_drain,
 };
 pub(crate) use enter::{FastCall, push_call, push_closure_fast};
 pub(crate) use forward::{apply_arguments, bound_function, is_bound_value, unwind_bound_chain};
@@ -146,6 +148,11 @@ pub(crate) use start::{
 };
 pub(crate) use super_call::{SuperPush, push_class_ext_resume, push_construct_fast, pushes_ext_frame};
 pub(super) use super_call::construct_native_with_shim;
+pub(crate) use trap::{
+    call_plain_trap, drop_note, enter_get, enter_get_direct, enter_get_element, enter_has,
+    enter_set, enter_set_element, fast_proxy_delete, fast_proxy_get, fast_proxy_has,
+    fast_proxy_set, finish_trap,
+};
 pub(crate) use super::call_cold::{
     construct_value, create_class, pop_frame_after_panic, pop_frame_for_unwind, return_value,
 };

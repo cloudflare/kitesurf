@@ -15,7 +15,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 use super::ic::{Entered, Found, NO_HOLDER, describe, find, may_add, may_have_accessor, watch};
-use super::call::{call_getter, enter_getter, enter_setter};
+use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
@@ -481,6 +481,12 @@ fn prop_ic_common(
         let private_dest = (dest < METHOD_GET_DST).then_some(dest as u8);
         return private_ops::read(vm, host, site, obj, private_dest);
     }
+    if let Some(id) = obj.as_object()
+        && let (ObjectKind::Proxy, payload) = vm.heap.kind_payload_of(id)
+        && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
+    {
+        return result;
+    }
     if cache.atom == Atom::PROTOTYPE
         && let Some(id) = obj.as_object()
         && let header = vm.heap.header(id)
@@ -702,6 +708,11 @@ fn get_prop_ic_with(
                 Err(error) => exception::raise_error(vm, instr_pc, error),
             };
         }
+        if header.kind == ObjectKind::Proxy
+            && let Some(result) = enter_get(vm, obj, cache.atom, dest, instr_pc + 1)
+        {
+            return result;
+        }
         if cache.atom == Atom::LENGTH
             && let Some(length) = super::upvalue::unasked_length(vm, header)
         {
@@ -800,6 +811,11 @@ pub(crate) fn set_prop_ic(
     }
     if let Some(id) = target_id {
         let header = vm.heap.header(id);
+        if header.kind == ObjectKind::Proxy
+            && let Some(result) = enter_set(vm, target, cache.atom, value, instr_pc + 1)
+        {
+            return result;
+        }
         if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) {
             return set_elsewhere(vm, host, (chunk, ic_index), cache, target, value, instr_pc);
         }

@@ -17,7 +17,8 @@ use super::super::dispatch_cold::Resume;
 use super::super::frame::{
     CLEAR_ON_RETURN, FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC,
     FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND,
-    FRAME_IS_SAMPLED, FRAME_IS_SUPER, METHOD_GET_DST, NO_RESULT, PROMISE_EXEC_DST,
+    FRAME_IS_SAMPLED, FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
+    PROMISE_EXEC_DST,
 };
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
@@ -29,7 +30,8 @@ use super::{chunk_is_derived_ctor, instance};
 const LEAVES_LOOP: u16 =
     FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_GENERATOR | FRAME_IS_ASYNC | FRAME_HAS_PARKED;
 const SPECIAL_FLAGS: u32 =
-    ((LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD) as u32) << 16;
+    ((LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) as u32)
+        << 16;
 const SPECIAL_RET_FLAGS: u32 =
     SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN | PROMISE_EXEC_DST) as u32;
 const SLOW_RETURN_MASK: u32 = ((LEAVES_LOOP as u32) << 16) | CLEAR_ON_RETURN as u32;
@@ -39,7 +41,6 @@ const SLOW_RETURN_MASK: u32 = ((LEAVES_LOOP as u32) << 16) | CLEAR_ON_RETURN as 
 pub(crate) enum FastReturn {
     Resumed(Resume),
     Rewound,
-    Exit(Value),
     Slow,
 }
 
@@ -124,23 +125,12 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
     let ret_dst = ret_flags as u16;
     let flags = (ret_flags >> 16) as u16;
     let value = if ret_flags & SPECIAL_RET_FLAGS != 0 {
-        const OTHER: u16 = FRAME_IS_ENTRY
-            | FRAME_IS_GENERATOR
-            | FRAME_IS_CONSTRUCT
-            | FRAME_HAS_COLD
-            | FRAME_HAS_PARKED;
-        if flags & FRAME_IS_INVOKE != 0 && flags & (OTHER | FRAME_IS_ROUND) == 0 {
-            if vm.open_upvals_top > reg_base {
-                return FastReturn::Slow;
-            }
-            vm.frames.pop();
-            return FastReturn::Exit(value);
-        }
         if ret_flags & SLOW_RETURN_MASK != 0 {
             return FastReturn::Slow;
         }
         if flags & FRAME_IS_ROUND != 0 {
-            return if flags & FRAME_HAS_COLD == 0 && super::rounds::step_dense(vm, reg_base, value)
+            return if flags & FRAME_HAS_COLD == 0
+                && super::rounds::step_fast(vm, reg_base, ret_dst, value)
             {
                 FastReturn::Rewound
             } else {
@@ -184,7 +174,10 @@ fn finish_special_dst_packed(vm: &mut Vm, value: Value, ret_dst: u16) -> PackedR
         };
         let (caller, frame) = (*caller, *frame);
         let flags = frame.flags();
-        if flags & (FRAME_HAS_COLD | FRAME_IS_CONSTRUCT | FRAME_IS_ROUND | LEAVES_LOOP) != 0 {
+        if flags
+            & (FRAME_HAS_COLD | FRAME_IS_CONSTRUCT | FRAME_IS_ROUND | FRAME_IS_TRAP | LEAVES_LOOP)
+            != 0
+        {
             return PackedResume::NONE;
         }
         let reg_base = frame.reg_base();
@@ -236,6 +229,14 @@ fn finish_special_dst_packed(vm: &mut Vm, value: Value, ret_dst: u16) -> PackedR
     };
     if target.entry.has(Entry::CONVERTS_THIS) && !this.is_object() {
         return PackedResume::NONE;
+    }
+    if flags & FRAME_IS_TRAP != 0 {
+        let strict = caller.has_flag(FRAME_IS_STRICT);
+        let answer =
+            super::trap::finish_trap_fast(vm, strict, frame.reg_base(), frame.argc(), value);
+        if answer.is_empty() {
+            return PackedResume::NONE;
+        }
     }
     let frame_reg_base = frame.reg_base();
     if vm.open_upvals_top > frame_reg_base {
@@ -298,7 +299,9 @@ fn finish_unusual_slot(vm: &mut Vm, value: Value) -> Value {
     let packed = frame.base_ret_flags();
     let reg_base = packed as u32;
     let flags = (packed >> 48) as u16;
-    if flags & (FRAME_HAS_COLD | FRAME_IS_SAMPLED) == 0 && flags & FRAME_IS_CONSTRUCT != 0 {
+    if flags & (FRAME_IS_TRAP | FRAME_HAS_COLD | FRAME_IS_SAMPLED) == 0
+        && flags & FRAME_IS_CONSTRUCT != 0
+    {
         let Some(&instance) = vm.regs.get(reg_base as usize) else {
             return Value::EMPTY;
         };
@@ -317,7 +320,28 @@ fn finish_unusual_slot(vm: &mut Vm, value: Value) -> Value {
         }
         return pop_unusual(vm, reg_base, result);
     }
+    if flags & (FRAME_IS_TRAP | FRAME_HAS_COLD) == FRAME_IS_TRAP {
+        return finish_trap_unusual(
+            vm,
+            caller.has_flag(FRAME_IS_STRICT),
+            reg_base,
+            frame.argc(),
+            value,
+        );
+    }
     finish_unusual_cold(vm, value)
+}
+
+/// Handles clean proxy trap returns without inflating `finish_unusual_slot`.
+/// Keeping `finish_unusual_slot` small lets `wasm-opt` keep constructor returns in `run_u32`.
+#[inline(never)]
+fn finish_trap_unusual(vm: &mut Vm, strict: bool, reg_base: u32, argc: u16, value: Value) -> Value {
+    let answer = super::trap::finish_trap_fast(vm, strict, reg_base, argc, value);
+    if answer.is_empty() {
+        Value::EMPTY
+    } else {
+        pop_unusual(vm, reg_base, answer)
+    }
 }
 
 #[cold]
@@ -329,6 +353,9 @@ fn finish_unusual_cold(vm: &mut Vm, value: Value) -> Value {
     let packed = frame.base_ret_flags();
     let reg_base = packed as u32;
     let flags = (packed >> 48) as u16;
+    if flags & FRAME_IS_TRAP != 0 {
+        return Value::EMPTY;
+    }
     let (cold_idx, chunk, caller_base) = (frame.cold_idx(), frame.chunk(), caller.reg_base());
     if flags & FRAME_HAS_COLD != 0
         && vm
@@ -385,7 +412,12 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     let caller = vm.frames.get(len - 2)?;
     let frame = vm.frames.get(len - 1)?;
     if frame.flags()
-        & (LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_SAMPLED)
+        & (LEAVES_LOOP
+            | FRAME_IS_ROUND
+            | FRAME_IS_CONSTRUCT
+            | FRAME_HAS_COLD
+            | FRAME_IS_TRAP
+            | FRAME_IS_SAMPLED)
         != 0
         || caller.pc() < 5
         || caller.body() == 0
@@ -457,6 +489,7 @@ fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterR
         | FRAME_IS_ROUND
         | FRAME_IS_CONSTRUCT
         | FRAME_HAS_COLD
+        | FRAME_IS_TRAP
         | FRAME_IS_SAMPLED;
     const NEEDED: u16 = FRAME_IS_INVOKE | FRAME_COLLECTS;
     let frame = vm.frames.last()?;

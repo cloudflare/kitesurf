@@ -11,8 +11,12 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    collect_js_iterator, fast_prototype, find_plain, invoke_plain, is_bound_value, mark_shortcuts,
-    raise_regexp_error, unwind_bound_chain, with_callback_dyn, with_microtask_drain,
+    collect_js_iterator, fast_prototype, find_plain, is_bound_value, mark_shortcuts,
+    raise_regexp_error, replace_in_loop, sort_in_loop, unwind_bound_chain, with_callback_dyn,
+    with_microtask_drain,
+};
+pub(crate) use call::{
+    call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
 };
 pub(crate) use call::instance::class_for_create;
 pub(crate) use call_cold::BOUND_CHUNK_FLAG;
@@ -360,6 +364,8 @@ pub struct Vm {
     // Raw BigInt limbs for long division, not GC roots.
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub(crate) scratch: ScratchPool,
+    pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
+    pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
     pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 8]>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
@@ -495,6 +501,8 @@ impl Vm {
             lazy_compiled_bytes: 0,
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             scratch: ScratchPool::default(),
+            active_sort: None,
+            active_replace: None,
             active_joins: smallvec::SmallVec::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,

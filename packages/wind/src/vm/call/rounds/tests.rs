@@ -461,6 +461,7 @@ fn recursion_through_a_loop_ends_with_an_error() {
         ("const list = [1]", "list.forEach(f)"),
         ("const list = [1]", "list.find(f)"),
         ("const list = [1, 1]", "list.reduce(f)"),
+        ("const list = new Map([[1, 1]])", "list.forEach(f)"),
     ] {
         let source = format!(
             "{setup}; let depth = 0; const f = () => {{ depth++; {call} }};

@@ -14,7 +14,6 @@ mod empty_rounds;
 mod fold;
 mod legacy_case;
 mod protocol;
-mod replace;
 mod scratch;
 mod search;
 mod start_scan;

@@ -186,6 +186,8 @@ fn empty_placeholder() -> Vm {
         lazy_compiled_bytes: 0,
         bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
         scratch: super::ScratchPool::default(),
+        active_sort: None,
+        active_replace: None,
         active_joins: smallvec::SmallVec::new(),
         intrinsics: Intrinsics::default(),
         atom_prototype: Atom::PROTOTYPE,
@@ -570,7 +572,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_comparator_preserves_outer_upvalues() {
+    fn sort_in_loop_preserves_comparator_and_outer_upvalues() {
         let script = r#"(() => {
           let outerCap = 7;
           const makeCmp = (dir) => (a, b) => (a - b) * dir;
@@ -685,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_slot_and_slow_match() {
+    fn step_sort_fast_slot_and_slow_match() {
         let script = r#"(() => {
           const a = [9, 2, 7, 1, 8, 3, 6, 4, 5, 0];
           a.sort((x, y, extra) => (extra === undefined ? x - y : 0));

@@ -705,8 +705,15 @@ impl Vm {
                             pc = pin.address(0);
                             continue;
                         }
-                        FastReturn::Exit(value) => return Some(RunStep::Return(value)),
                         FastReturn::Slow => {}
+                    }
+                    match super::call::finish_invoked(self, value) {
+                        super::call::InvokeReturn::Return => return Some(RunStep::Return(value)),
+                        super::call::InvokeReturn::Rewound => {
+                            pc = pin.address(0);
+                            continue;
+                        }
+                        super::call::InvokeReturn::Slow => {}
                     }
                     match super::call::return_value(self, host, value) {
                         ReturnOutcome::Finished(value) => return Some(RunStep::Return(value)),

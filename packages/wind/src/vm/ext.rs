@@ -501,6 +501,12 @@ fn run_ops(
             if let Some(found) = super::keyed::has(vm, id, key) {
                 return Ok(put_bool(vm, base, reg, found));
             }
+            if vm.heap.kind_of(id) == ObjectKind::Proxy {
+                vm.safe_point(host);
+                if let Some(result) = super::call::enter_has(vm, target, key, instr_pc) {
+                    return Ok(apply_result(vm, result, base, reg));
+                }
+            }
             let result = vm.with_root(target, |vm| {
                 let atom = ops::value_to_atom(vm, host, key)?;
                 property_cold::has_property_full(vm, host, target, atom)

@@ -811,7 +811,7 @@ fn reflect_set(
     let same_target = receiver.as_object() == Some(id);
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-        return crate::builtins::reflect::reflect_set_dense_array(
+        return super::trap::reflect_set_dense_array(
             vm,
             id,
             header,
@@ -822,7 +822,6 @@ fn reflect_set(
         );
     }
     let direct = same_target
-        || (crate::builtins::reflect::defines_on(vm, receiver, id)
-            && vm.atoms.index_of(atom).is_none());
+        || (super::trap::defines_on(vm, receiver, id) && vm.atoms.index_of(atom).is_none());
     (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
 }

@@ -12,16 +12,18 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
-use super::super::super::frame::{MAX_CALL_DEPTH, NO_RESULT};
+use super::super::super::frame::{FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT};
 use super::super::super::ic::{
     GETTER_SLOTS, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, accessor_target_at,
     accessor_target_ordinary, is_absent_in_shape, may_have_accessor, note_getter_miss,
     pic_accessor_slot, pic_get_accessor, pic_set_accessor, place, probe_ordinary_getter_set,
     probe_shape_getter, proto_accessor, record_accessor, record_shape_getter,
 };
+use super::super::super::property::atom_key_value;
 use super::super::super::{Vm, plain_object};
 use super::super::leave::PackedResume;
 use super::super::start::{self, Place, Target, find_plain};
+use super::super::trap::{NOTE, answers_itself, atom_note};
 
 /// Enters a cached JS getter or proxy `get` trap from `GetPropIc`, returning `None` on any miss
 /// so `packed::read_prop_ic` runs safe points, cache fills, native getters, or errors.
@@ -48,7 +50,7 @@ pub(crate) fn enter_prop_get_fast(
     let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u64 {
         if kind == ObjectKind::Proxy as u64 {
-            return PackedResume::NONE;
+            return enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc);
         }
         return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
             enter_prop_other(vm, cache, id, obj, None, dest, resume_pc)
@@ -145,7 +147,7 @@ pub(crate) fn enter_prop_set_fast(
     let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u64 {
         if kind == ObjectKind::Proxy as u64 {
-            return PackedResume::NONE;
+            return enter_proxy_set(vm, target_val, g1[0] as u32, cache.atom, value, resume_pc);
         }
         return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
             enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
@@ -753,6 +755,131 @@ fn push_accessor_known_at(
         vm.regs[base + 1] = arg;
     }
     Resume::at_code(vm, &frame, target.code)
+}
+
+#[inline(never)]
+fn enter_proxy_get(
+    vm: &mut Vm,
+    proxy: Value,
+    payload: u32,
+    atom: Atom,
+    dest: u16,
+    resume_pc: u32,
+) -> PackedResume {
+    if is_private_atom(atom) {
+        return PackedResume::NONE;
+    }
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let below = caller.reg_end() as usize;
+    let Some(&data) = vm.heap.proxies.get_raw(payload) else {
+        return PackedResume::NONE;
+    };
+    if data.revoked || !answers_itself(vm, data.target) {
+        return PackedResume::NONE;
+    }
+    let Some(Some(trap)) = plain_object::read_get_trap(vm, payload, data) else {
+        return PackedResume::NONE;
+    };
+    let Some(trap_id) = trap.as_object() else {
+        return PackedResume::NONE;
+    };
+    let Some(target) = find_plain(vm, trap_id) else {
+        return PackedResume::NONE;
+    };
+    let key_value = atom_key_value(vm, atom);
+    let base = below + NOTE;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_reg_end(base as u32);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
+    }
+    let place = Place {
+        ret_dst: dest,
+        flags: FRAME_IS_TRAP,
+        ..Place::new(base, 3)
+    };
+    let frame = start::push(vm, &target, place);
+    if let Some(slots) = vm.regs[below..].first_chunk_mut::<7>() {
+        *slots = [
+            data.target,
+            atom_note(atom),
+            Value::UNDEFINED,
+            data.handler,
+            data.target,
+            key_value,
+            proxy,
+        ];
+    }
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
+}
+
+#[inline(never)]
+fn enter_proxy_set(
+    vm: &mut Vm,
+    proxy: Value,
+    payload: u32,
+    atom: Atom,
+    value: Value,
+    resume_pc: u32,
+) -> PackedResume {
+    if is_private_atom(atom) {
+        return PackedResume::NONE;
+    }
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let below = caller.reg_end() as usize;
+    let Some(&data) = vm.heap.proxies.get_raw(payload) else {
+        return PackedResume::NONE;
+    };
+    if data.revoked || !answers_itself(vm, data.target) {
+        return PackedResume::NONE;
+    }
+    let Some(Some(trap)) = plain_object::read_set_trap(vm, payload, data) else {
+        return PackedResume::NONE;
+    };
+    let Some(trap_id) = trap.as_object() else {
+        return PackedResume::NONE;
+    };
+    let Some(target) = find_plain(vm, trap_id) else {
+        return PackedResume::NONE;
+    };
+    let key_value = atom_key_value(vm, atom);
+    let base = below + NOTE;
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_reg_end(base as u32);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::super::slot::active_upvals_len());
+    }
+    let place = Place {
+        ret_dst: NO_RESULT,
+        flags: FRAME_IS_TRAP,
+        ..Place::new(base, 4)
+    };
+    let frame = start::push(vm, &target, place);
+    if let Some(slots) = vm.regs[below..].first_chunk_mut::<8>() {
+        *slots = [
+            data.target,
+            atom_note(atom),
+            value,
+            data.handler,
+            data.target,
+            key_value,
+            value,
+            proxy,
+        ];
+    }
+    PackedResume::some(Resume::at_code(vm, &frame, target.code))
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Steppable V8 PowerSort state machine driven by `power_sort_values`.
+//! Steppable V8 PowerSort state machine driven in-loop from `finish_invoked`.
 //! Produces the exact comparison sequence of `sort.rs` with hot merge states inline.
 
 use crate::value::Value;
@@ -12,8 +12,32 @@ use super::{
     node_power, reverse_range,
 };
 
-#[cfg(test)]
 const MAX_RETAINED_TEMP: usize = 512;
+
+/// Reusable scratch box held on `Vm` for in-loop comparator sorting.
+/// `frame_depth == 0` marks an idle slot ready to reuse without allocation.
+pub(crate) struct ActiveSort {
+    pub(crate) machine: PowerSortMachine,
+    pub(crate) frame_depth: usize,
+    pub(crate) reg_base: usize,
+    pub(crate) extra_params: u16,
+}
+
+impl ActiveSort {
+    pub(crate) fn new() -> Self {
+        Self {
+            machine: PowerSortMachine::new(),
+            frame_depth: 0,
+            reg_base: 0,
+            extra_params: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.frame_depth != 0
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -180,7 +204,6 @@ impl PowerSortMachine {
             g_after: GallopAfter::MergeAtSkipA,
         }
     }
-    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn is_done(&self) -> bool {
         self.phase == Phase::Done
@@ -188,7 +211,6 @@ impl PowerSortMachine {
     pub(crate) fn take_values(&mut self) -> Vec<Value> {
         core::mem::take(&mut self.values)
     }
-    #[cfg(test)]
     pub(crate) fn release_buffers(&mut self) {
         self.values = Vec::new();
         self.phase = Phase::Done;

@@ -573,6 +573,21 @@ impl<E: Entry> OrderedTable<E> {
         Some(rest[skipped])
     }
 
+    /// Returns the live entry at `cursor` when no compaction state is active and the slot is
+    /// occupied. Tombstones, compacted tables, and the end return `None` for the slow path.
+    #[inline(always)]
+    pub(crate) fn fast_live_at(&self, cursor: u64) -> Option<(E, u64)> {
+        if self.iter.is_some() {
+            return None;
+        }
+        let start = (cursor as usize).max(self.first_idx());
+        let &entry = self.entries.get(start)?;
+        if entry.key().is_empty() {
+            return None;
+        }
+        Some((entry, (start + 1) as u64))
+    }
+
     #[cold]
     #[inline(never)]
     #[optimize(size)]

@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::error::JsError;
+use crate::vm::call::{enter_get_element, enter_set_element};
 use crate::vm::dispatch_cold::bool_value;
 use crate::vm::prop_policy::{computes_properties, is_global};
 
@@ -82,10 +83,23 @@ fn read_element(
     key: Value,
     instr_pc: u32,
 ) -> OpResult {
+    if is_proxy(vm, object) {
+        // Traps can use each other's proxies without a call, just like getters.
+        vm.safe_point(host);
+        if let Some(result) = enter_get_element(vm, object, key, instr_pc) {
+            return result;
+        }
+    }
     match property::get_element(vm, host, object, key) {
         Ok(value) => OpResult::Value(value),
         Err(error) => exception::raise_error(vm, instr_pc, error),
     }
+}
+
+fn is_proxy(vm: &Vm, object: Value) -> bool {
+    object
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::Proxy)
 }
 
 /// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
@@ -99,6 +113,12 @@ fn write_element(
     strict: bool,
     instr_pc: u32,
 ) -> OpResult {
+    if is_proxy(vm, target) {
+        vm.safe_point(host);
+        if let Some(result) = enter_set_element(vm, target, key, value, instr_pc) {
+            return result;
+        }
+    }
     match property::set_element(vm, host, target, key, value, strict) {
         Ok(_) => OpResult::Value(Value::TRUE),
         Err(error) => exception::raise_error(vm, instr_pc, error),

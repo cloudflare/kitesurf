@@ -143,6 +143,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
         Owner::Object("Array"),
         &[
             ("isArray", Shortcut::IS_ARRAY),
+            ("from", Shortcut::round(Method::ARRAY_FROM)),
         ],
     ),
     (
@@ -182,6 +183,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("delete", Shortcut::MAP_DELETE),
             ("clear", Shortcut::MAP_CLEAR),
             ("size", Shortcut::MAP_SIZE),
+            ("forEach", Shortcut::round(Method::FOR_EACH_ENTRY)),
         ],
     ),
     (
@@ -192,6 +194,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("delete", Shortcut::SET_DELETE),
             ("clear", Shortcut::SET_CLEAR),
             ("size", Shortcut::SET_SIZE),
+            ("forEach", Shortcut::round(Method::FOR_EACH_MEMBER)),
         ],
     ),
     (

@@ -21,12 +21,15 @@ use super::super::{
     CallOutcome, ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, OpResult, ReturnOutcome,
     TIER_UP_BACK_EDGES, Vm, exception, ops, upvalue,
 };
-use super::reentrant::{constant_receiver, missing_code};
+use super::callback::{constant_receiver, missing_code};
 use super::start::{Place, find_plain, push, rewind_known};
 use super::{fail_call, pop_frame_cleanup};
 
 #[cfg(test)]
 mod tests;
+mod extra;
+#[cfg(test)]
+mod extra_tests;
 
 #[inline]
 pub(super) fn enter_fast_round(vm: &Vm) -> Option<u32> {
@@ -35,6 +38,35 @@ pub(super) fn enter_fast_round(vm: &Vm) -> Option<u32> {
         return None;
     }
     Some(rounds)
+}
+
+/// Counts one fast round and reserves one unit of work, returning the round count and the fuel
+/// left, or `None` when the round must take the slow path.
+#[inline(always)]
+pub(super) fn fast_round_fuel(vm: &Vm) -> Option<(u32, Option<u64>)> {
+    let rounds = enter_fast_round(vm)?;
+    let next_fuel = if vm.fuel == u64::MAX {
+        None
+    } else if vm.fuel <= 1 {
+        return None;
+    } else {
+        Some(vm.fuel - 1)
+    };
+    Some((rounds, next_fuel))
+}
+
+/// Records the round count and reserved fuel of a fast round.
+#[inline(always)]
+pub(super) fn commit_round(
+    tier_up: &mut crate::vm::TierUpState,
+    fuel: &mut u64,
+    rounds: u32,
+    next_fuel: Option<u64>,
+) {
+    tier_up.rounds = rounds;
+    if let Some(left) = next_fuel {
+        *fuel = left;
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +91,9 @@ impl Method {
     pub(super) const SOME: Self = Self(72);
     pub(super) const EVERY: Self = Self(73);
     pub(super) const REDUCE: Self = Self(74);
+    pub(super) const FOR_EACH_ENTRY: Self = Self(75);
+    pub(super) const FOR_EACH_MEMBER: Self = Self(76);
+    pub(super) const ARRAY_FROM: Self = Self(110);
 
     pub(super) const fn number(self) -> u32 {
         self.0
@@ -66,18 +101,28 @@ impl Method {
 
     #[inline(always)]
     pub(super) fn of(shortcut: u32) -> Option<Self> {
-        matches!(shortcut, 67..=74).then_some(Self(shortcut))
+        matches!(shortcut, 67..=76 | 110).then_some(Self(shortcut))
     }
 
     #[inline(always)]
     fn to_index(self) -> u64 {
-        u64::from(self.0 - Self::FOR_EACH.0)
+        if self == Self::ARRAY_FROM {
+            10
+        } else {
+            u64::from(self.0 - Self::FOR_EACH.0)
+        }
+    }
+
+    /// Whether this visits a map or a set. Those have no fixed end, because they also visit what
+    /// the function adds.
+    fn visits_entries(self) -> bool {
+        matches!(self, Self::FOR_EACH_ENTRY | Self::FOR_EACH_MEMBER)
     }
 
     /// Whether a hole counts as an element that is undefined. The other methods ask first if
     /// there is an element, which is a second access to pay for.
     fn reads_holes(self) -> bool {
-        matches!(self, Self::FIND | Self::FIND_INDEX)
+        matches!(self, Self::FIND | Self::FIND_INDEX | Self::ARRAY_FROM)
     }
 
     #[inline(always)]
@@ -106,6 +151,9 @@ const FLAG_CHECK_BOOL: u64 = 1 << 52;
 const FLAG_READS_HOLES: u64 = 1 << 53;
 const FLAG_EXPECT_TRUE: u64 = 1 << 54;
 const FLAG_ANY_BOOL: u64 = 1 << 55;
+const FLAG_ENTRIES: u64 = 1 << 56;
+const FLAG_ARRAY_FROM: u64 = 1 << 57;
+const FLAG_MAP_ENTRY: u64 = 1 << 58;
 
 const _: () = assert!(crate::builtins::MAX_DENSE_ARRAY_LEN < POS_MASK);
 const _: () = assert!(FLAG_READS_HOLES >> 50 == ELEMENT_ACCESS_WORK);
@@ -121,7 +169,10 @@ fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> V
     if method.needs_element() {
         bits |= FLAG_NEEDS_ELEM;
     }
-    if matches!(method, Method::MAP | Method::FILTER | Method::REDUCE) {
+    if matches!(
+        method,
+        Method::MAP | Method::FILTER | Method::REDUCE | Method::ARRAY_FROM
+    ) {
         bits |= FLAG_HAS_ACTION;
     }
     if matches!(
@@ -139,6 +190,15 @@ fn pack_state(method: Method, end: u32, write_argc: usize, slow_only: bool) -> V
     if method == Method::FILTER {
         bits |= FLAG_ANY_BOOL;
     }
+    if method.visits_entries() {
+        bits |= FLAG_ENTRIES;
+    }
+    if method == Method::FOR_EACH_ENTRY {
+        bits |= FLAG_MAP_ENTRY;
+    }
+    if method == Method::ARRAY_FROM {
+        bits |= FLAG_ARRAY_FROM;
+    }
     Value::from_bits(bits)
 }
 #[inline(always)]
@@ -148,11 +208,6 @@ fn next_pos_of(packed: u64) -> u32 {
 #[inline(always)]
 fn end_of(packed: u64) -> u32 {
     ((packed >> END_SHIFT) as u32) & POS_MASK
-}
-#[inline(always)]
-fn method_of_round(packed: u64) -> Method {
-    let idx = ((packed >> METHOD_SHIFT) & 0xF) as u32;
-    Method(Method::FOR_EACH.0 + idx)
 }
 #[inline(always)]
 fn write_argc_of(packed: u64) -> usize {
@@ -165,6 +220,9 @@ const METHOD: usize = 0;
 const SOURCE: usize = 1;
 const CALLBACK: usize = 2;
 const THIS: usize = 3;
+/// The index of the current element. For a map or a set it is where to look for the next one,
+/// as entries can move while the function runs.
+const POSITION: usize = 4;
 const END: usize = 5;
 /// The list that is being filled or the value so far. It is empty while `reduce` has none, and
 /// the first element then takes its place.
@@ -190,6 +248,9 @@ pub(super) fn start(
     instr_pc: u32,
     resume_pc: u32,
 ) -> u64 {
+    if method == Method::ARRAY_FROM {
+        return extra::start_array_from(vm, host, window, a, argc, instr_pc, resume_pc);
+    }
     let Some(frame) = vm.frames.last() else {
         return Value::EMPTY.to_bits();
     };
@@ -227,26 +288,37 @@ pub(super) fn start(
         params.min(max_argc)
     };
     let param_word = Value::from_i32(params.min(usize::from(u16::MAX)) as i32);
-    let Some(length) = dense_length(vm, object) else {
-        return Value::EMPTY.to_bits();
+    let (packed, position, result, element) = if method.visits_entries() {
+        match extra::start_entries(vm, method, object, write_argc, params > max_argc) {
+            extra::EntryStart::Empty => return Value::UNDEFINED.to_bits(),
+            extra::EntryStart::Fallback => return Value::EMPTY.to_bits(),
+            extra::EntryStart::Run(packed, position, result, element) => {
+                (packed, position, result, element)
+            }
+        }
+    } else {
+        let Some(length) = dense_length(vm, object) else {
+            return Value::EMPTY.to_bits();
+        };
+        let result = match method {
+            Method::MAP => match new_list(vm, source, length) {
+                Some(list) => list,
+                None => return Value::EMPTY.to_bits(),
+            },
+            Method::FILTER => match new_list(vm, source, 0) {
+                Some(list) => list,
+                None => return Value::EMPTY.to_bits(),
+            },
+            Method::REDUCE => extra.unwrap_or(Value::EMPTY),
+            _ => Value::UNDEFINED,
+        };
+        (
+            pack_state(method, length, write_argc, params > max_argc),
+            Value::UNDEFINED,
+            result,
+            Value::UNDEFINED,
+        )
     };
-    let result = match method {
-        Method::MAP => match new_list(vm, source, length) {
-            Some(list) => list,
-            None => return Value::EMPTY.to_bits(),
-        },
-        Method::FILTER => match new_list(vm, source, 0) {
-            Some(list) => list,
-            None => return Value::EMPTY.to_bits(),
-        },
-        Method::REDUCE => extra.unwrap_or(Value::EMPTY),
-        _ => Value::UNDEFINED,
-    };
-    let (packed, position, element) = (
-        pack_state(method, length, write_argc, params > max_argc),
-        Value::UNDEFINED,
-        Value::UNDEFINED,
-    );
     vm.claim_registers(window + STATE);
     if let Some(caller) = vm.frames.last_mut() {
         caller.set_pc(resume_pc);
@@ -414,6 +486,8 @@ crate::vm::slot::slot_dispatch!(
     ) -> bool
 );
 
+pub(super) use extra::step_fast;
+
 /// Steps a dense-array round without popping or reloading the top frame.
 /// Returns `false` without mutating state for any cold, terminating, or non-dense case.
 #[inline(always)]
@@ -468,7 +542,7 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         finish_step_test(vm, window, write_argc);
         return true;
     }
-    let method = method_of_round(packed);
+    let method = extra::method_of_round(packed);
     if method == Method::REDUCE {
         st[RESULT] = value;
         write_reduce_args(args, write_argc, value, elem, next_pos, source);
@@ -513,9 +587,12 @@ fn go_on(
     let window = reg_base as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
-    let method = method_of_round(packed);
+    let method = extra::method_of_round(packed);
     let write_argc = write_argc_of(packed);
     let params = regs[END].as_i32_unchecked() as usize;
+    if method.visits_entries() {
+        return go_on_slow(vm, host, window, true);
+    }
     let pos = (next_pos_of(packed) as i32) - 1;
     let source = regs[SOURCE];
     let result = regs[RESULT];
@@ -530,10 +607,7 @@ fn go_on(
     if next_pos >= end_of(packed) {
         return finish_end(vm, window, method);
     }
-    let Some(elem) = source
-        .as_object()
-        .and_then(|id| dense_element(&vm.heap, id, next_pos))
-    else {
+    let Some(elem) = extra::go_on_elem(vm, window, source, packed, next_pos) else {
         return go_on_slow(vm, host, window, true);
     };
     if let Err(error) = charge_work(vm, NATIVE_WORK_PER_STEP + method.element_work()) {
@@ -575,7 +649,7 @@ fn judge_fast(
         Method::FIND_INDEX => is_truthy(vm, value).then(|| Value::from_i32(pos)),
         Method::SOME => is_truthy(vm, value).then_some(Value::TRUE),
         Method::EVERY => (!is_truthy(vm, value)).then_some(Value::FALSE),
-        Method::MAP => {
+        Method::MAP | Method::ARRAY_FROM => {
             store_heap(&mut vm.heap, result, pos as u32, value);
             None
         }
@@ -651,14 +725,16 @@ fn go_on_cold(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Return
     let window = frame.reg_base() as usize - STATE;
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
-    let method = method_of_round(packed);
+    let method = extra::method_of_round(packed);
     let pos = (next_pos_of(packed) as i32) - 1;
     let result = regs[RESULT];
     let element = regs[ELEMENT];
     if method == Method::REDUCE {
         regs[RESULT] = value;
     }
-    if let Some(done) = judge_fast(vm, method, pos, value, result, element) {
+    if !method.visits_entries()
+        && let Some(done) = judge_fast(vm, method, pos, value, result, element)
+    {
         complete(vm, window, done);
         return ReturnOutcome::Resumed;
     }
@@ -775,12 +851,17 @@ fn next(
 ) -> Result<Option<Value>, JsError> {
     let regs = state(vm, window);
     let packed = regs[METHOD].to_bits();
-    let method = method_of_round(packed);
+    let method = extra::method_of_round(packed);
     let write_argc = write_argc_of(packed);
     let params = regs[END].as_i32_unchecked() as usize;
     let (source, this) = (regs[SOURCE], regs[THIS]);
     let (value, key, work) = loop {
-        let Some(item) = next_element(vm, host, window, method, source, running)? else {
+        let item = if method.visits_entries() {
+            extra::next_entry(vm, window, method, source).map(|(value, key)| (value, key, 0))
+        } else {
+            next_element(vm, host, window, method, source, running)?
+        };
+        let Some(item) = item else {
             return finish(vm, window, method).map(Some);
         };
         if method == Method::REDUCE && state(vm, window)[RESULT].is_empty() {
@@ -796,12 +877,13 @@ fn next(
     // a function that catches it could otherwise keep adding to the set it is called for.
     charge_work(vm, NATIVE_WORK_PER_STEP + work)?;
     let base = window + STATE;
+    let special = method.to_index() >= 8;
     let args = if method == Method::REDUCE {
         let so_far = state(vm, window)[RESULT];
-        call(vm, window, *running, write_argc, params)?;
+        call(vm, window, *running, write_argc, params, special)?;
         [so_far, value, key, source]
     } else {
-        call(vm, window, *running, write_argc, params)?;
+        call(vm, window, *running, write_argc, params, special)?;
         [value, key, source, Value::UNDEFINED]
     };
     if let Some((receiver, rest)) = vm.regs.get_mut(base..).and_then(|r| r.split_first_mut()) {
@@ -822,6 +904,7 @@ fn call(
     running: bool,
     argc: usize,
     params: usize,
+    special: bool,
 ) -> Result<(), JsError> {
     if running {
         rewind_known(vm, argc, params);
@@ -834,8 +917,9 @@ fn call(
     let Some(target) = target else {
         return Err(missing_code(vm, callee));
     };
+    let ret_dst = if special { NO_RESULT | 1 } else { NO_RESULT };
     let place = Place {
-        ret_dst: NO_RESULT,
+        ret_dst,
         flags: FRAME_IS_ROUND,
         ..Place::new(window + STATE, argc)
     };
@@ -864,9 +948,7 @@ fn next_element(
             return Ok(None);
         }
         registers[METHOD] = Value::from_bits(packed + 1);
-        let elem = source
-            .as_object()
-            .and_then(|id| dense_element(&vm.heap, id, position));
+        let elem = extra::go_on_elem(vm, window, source, packed, position);
         let (found, work) = match elem {
             Some(value) => (Some(value), method.element_work()),
             None => {
@@ -908,7 +990,7 @@ fn look_up(
 fn finish(vm: &mut Vm, window: usize, method: Method) -> Result<Value, JsError> {
     let result = state(vm, window)[RESULT];
     Ok(match method {
-        Method::MAP | Method::FILTER => {
+        Method::MAP | Method::FILTER | Method::ARRAY_FROM => {
             pack(vm, result);
             result
         }
