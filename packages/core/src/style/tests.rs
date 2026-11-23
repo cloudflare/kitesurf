@@ -12,6 +12,7 @@ mod cascade_panic_recovery;
 mod color_serialization;
 mod computed_style_no_layout;
 mod disconnected_style;
+mod display_none_computed;
 mod flat_tree_style;
 mod font_family_parse;
 mod focus_pseudoclass;
