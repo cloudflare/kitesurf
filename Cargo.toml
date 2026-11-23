@@ -23,7 +23,7 @@ mod_module_files = "warn"
 
 [workspace.dependencies]
 anyrender = { version = "0.15", default-features = false }
-anyrender_vello_cpu = { version = "0.19", default-features = false }
+anyrender_vello_cpu = { version = "0.19", default-features = false, features = ["filters"] }
 vello_cpu = { version = "0.4", default-features = false, features = [
   "std",
   "text",
