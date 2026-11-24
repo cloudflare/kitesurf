@@ -7,8 +7,9 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { elementDocument } from "../state.js";
-import { MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
+import { HTML_NS, MATHML_NS, MAX_NODE_ANCESTOR_HOPS, SVG_NS, TEXT_NODE } from "../constants.js";
 import {
+  defineAttribute,
   defineReflectedString,
   defineReflectedEnum,
   defineReflectedBoolean,
@@ -227,8 +228,38 @@ defineReflectedBoolean(HTMLElement.prototype, "headingReset", "headingreset");
 
 defineReflectedBoolean(HTMLElement.prototype, "draggable", "draggable");
 defineReflectedBoolean(HTMLElement.prototype, "spellcheck", "spellcheck");
-defineReflectedBoolean(HTMLElement.prototype, "translate", "translate");
 defineReflectedBoolean(HTMLElement.prototype, "autocorrect", "autocorrect");
+
+// Only HTML elements set a translation mode, and only "" or an ASCII
+// case-insensitive "yes" / "no" is valid; every other value inherits.
+// https://html.spec.whatwg.org/multipage/dom.html#the-translate-attribute
+function translationMode(el: Element): "yes" | "no" | "inherit" {
+  if (el.namespaceURI !== HTML_NS) return "inherit";
+  const raw = el.getAttribute("translate");
+  if (raw == null) return "inherit";
+  const keyword = asciiLowercaseFast(raw);
+  if (keyword === "" || keyword === "yes") return "yes";
+  if (keyword === "no") return "no";
+  return "inherit";
+}
+
+// The nearest HTML ancestor that sets a mode decides, and the default is yes.
+// Walking parentElement stops at detached roots, fragments, and shadow roots.
+// https://html.spec.whatwg.org/multipage/dom.html#the-translate-attribute
+defineAttribute(HTMLElement.prototype, "translate", {
+  get() {
+    let hops = 0;
+    for (let el: Element | null = this; el; el = el.parentElement) {
+      if (++hops > MAX_NODE_ANCESTOR_HOPS) break;
+      const mode = translationMode(el);
+      if (mode !== "inherit") return mode === "yes";
+    }
+    return true;
+  },
+  set(value: boolean) {
+    this.setAttribute("translate", value ? "yes" : "no");
+  },
+});
 
 function mergeWithNextTextNode(node: NodeBase | null) {
   if (!node || node.nodeType !== TEXT_NODE) return;
