@@ -2270,6 +2270,9 @@ class Element extends NodeBase implements Idl.Element {
         flush();
       };
 
+      const isImportant = (value: string | undefined): boolean =>
+        value != null && /!important\s*$/i.test(String(value));
+
       // getPropertyValue and the property reads share this: the declared
       // value without !important, else Stylo's shorthand assembly, else the
       // authored shorthand text.
@@ -2308,6 +2311,19 @@ class Element extends NodeBase implements Idl.Element {
           writeWithRestore(key, v);
         }
       };
+      // CSSOM §6.7.2: importance comes from setProperty's priority argument;
+      // the value space excludes !important, so a value that carries its own
+      // is rejected. Stylo's parser marks such a declaration important, which
+      // is how we spot it.
+      const valueCarriesImportant = (dashName: string, value: string): boolean => {
+        if (!canon || !value.includes("!")) return false;
+        try {
+          const parsed = canon(`${dashName}: ${value}`);
+          return parsed.some((decl) => decl && decl.important === true);
+        } catch {
+          return false;
+        }
+      };
       const backend: StyleDeclarationBackend = {
         cssText: serializeBlock,
         setCssText,
@@ -2321,20 +2337,36 @@ class Element extends NodeBase implements Idl.Element {
           return readProperty(cssPropToCamel(dashName), dashName);
         },
         getPropertyPriority(name) {
-          const v = data[cssPropToCamel(String(name))];
-          return v != null && /!important\s*$/i.test(String(v)) ? "important" : "";
+          const key = cssPropToCamel(String(name));
+          if (isImportant(data[key])) return "important";
+          // A shorthand is important when every longhand it maps to is.
+          const longhands = longhandKeysOf(key);
+          if (longhands.length === 0) return "";
+          return longhands.every((lh) => isImportant(data[lh])) ? "important" : "";
         },
-        setProperty(name, value) {
-          writeProperty(cssPropToCamel(String(name)), value);
+        setProperty(name, value, priority) {
+          const dashName = String(name);
+          const key = cssPropToCamel(dashName);
+          const v = value == null ? "" : String(value);
+          // Step 3: an empty value removes the property whatever the priority.
+          if (v === "") {
+            removeKey(key);
+            flush();
+            return;
+          }
+          // Step 4: only the empty string and an ASCII case-insensitive
+          // "important" are priorities; anything else is a no-op.
+          const prio = priority == null ? "" : String(priority);
+          const important = prio !== "" && asciiLowercase(prio) === "important";
+          if (prio !== "" && !important) return;
+          // Step 5: a value that carries its own !important is invalid.
+          if (valueCarriesImportant(dashName, v)) return;
+          writeWithRestore(key, important ? `${v} !important` : v);
         },
         removeProperty(name) {
-          const key = cssPropToCamel(String(name));
-          const prev =
-            data[key] != null
-              ? String(data[key])
-              : shorthandValues[key] != null
-                ? shorthandValues[key]
-                : "";
+          const dashName = String(name);
+          const key = cssPropToCamel(dashName);
+          const prev = readProperty(key, dashName);
           removeKey(key);
           flush();
           return prev;
