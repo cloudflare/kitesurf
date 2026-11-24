@@ -52,7 +52,7 @@ import {
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
 import { getInternalState } from "./internal-state.js";
-import { KsPopStateEvent, postMessageEvent } from "./events/event.js";
+import { KsErrorEvent, KsPopStateEvent, postMessageEvent } from "./events/event.js";
 import type * as Idl from "./idl/types.generated.js";
 import type { DocumentImpl } from "./document.js";
 import { sendUpstreamEvent } from "./internal-state.js";
@@ -1033,6 +1033,23 @@ function buildWindow(document: DocumentImpl) {
       const wrapper = function (this: unknown, event: unknown) {
         const fn = winHandlerSlots.get(eventType)?.fn;
         if (typeof fn !== "function") return undefined;
+        // HTML §8.1.7.3.1: Window's `onerror` is an OnErrorEventHandler invoked
+        // with `(message, filename, lineno, colno, error)` for ErrorEvent.
+        // https://html.spec.whatwg.org/#the-event-handler-processing-algorithm
+        if (eventType === "error" && event instanceof KsErrorEvent) {
+          const res: unknown = fn.call(
+            this,
+            event.message,
+            event.filename,
+            event.lineno,
+            event.colno,
+            event.error,
+          );
+          if (res === true) {
+            event.preventDefault();
+          }
+          return res;
+        }
         return fn.call(this, event);
       };
       winHandlerSlots.set(eventType, { fn: value, wrapper });
