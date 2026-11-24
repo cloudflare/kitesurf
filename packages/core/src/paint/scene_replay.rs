@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::panic::{self, RefUnwindSafe};
+use std::sync::Arc;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use anyrender::{
@@ -688,7 +689,9 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     /// `on_rect_clip` marked the next clip or mask layer's clip as a rectangle.
     rect_clip: bool,
     /// CSS filter chain from `on_layer_filter` for the next `on_push_layer`.
-    pending_filter: Option<std::sync::Arc<anyrender::Filter>>,
+    pending_filter: Option<Arc<anyrender::Filter>>,
+    /// CSS backdrop-filter chain from `on_backdrop_filter` for the next `on_push_layer`.
+    pending_backdrop_filter: Option<Arc<anyrender::Filter>>,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -754,6 +757,9 @@ struct LayerComposeScan {
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneVisitor for LayerComposeScan {
     fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+        self.has_filter = true;
+    }
+    fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
         self.has_filter = true;
     }
     fn on_push_layer(
@@ -1070,7 +1076,11 @@ fn rebuild_filter(effects: &[scene_decode::DecodedFilterEffect]) -> Option<anyre
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     fn on_layer_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
-        self.pending_filter = rebuild_filter(effects).map(std::sync::Arc::new);
+        self.pending_filter = rebuild_filter(effects).map(Arc::new);
+    }
+
+    fn on_backdrop_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
+        self.pending_backdrop_filter = rebuild_filter(effects).map(Arc::new);
     }
 
     fn on_push_layer(
@@ -1083,6 +1093,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     ) {
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
         let filter = self.pending_filter.take();
+        let backdrop_filter = self.pending_backdrop_filter.take();
         // The wire carries no clip fill rule (see RecordingScene::push_layer).
         self.scene.push_layer(
             Fill::NonZero,
@@ -1091,7 +1102,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
             affine(transform),
             &bez_path(clip_path),
             filter,
-            None,
+            backdrop_filter,
         );
         self.open_clip_paths.push(false);
     }
@@ -1419,6 +1430,7 @@ pub(crate) fn replay_into<S: PaintScene>(
         aliased: false,
         rect_clip: false,
         pending_filter: None,
+        pending_backdrop_filter: None,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
