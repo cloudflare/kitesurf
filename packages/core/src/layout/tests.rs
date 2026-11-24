@@ -33,6 +33,7 @@ mod inline_margins;
 mod list_marker;
 mod nested_inline_abspos;
 mod nowrap_leading_inline_box;
+mod offset_parent_fixed;
 mod radar_grid_repro;
 mod rehomed_reach;
 mod sticky_reset;

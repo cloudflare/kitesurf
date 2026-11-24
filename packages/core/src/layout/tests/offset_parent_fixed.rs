@@ -1,0 +1,130 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! A `position: fixed` box's `offsetParent` is its nearest ancestor that establishes its
+//! containing block, and `position: relative` alone does not.
+//! <https://www.w3.org/TR/css-position-3/#fixed-cb>,
+//! <https://github.com/w3c/csswg-drafts/issues/12352>.
+
+#![cfg(test)]
+
+use crate::DomHandle;
+use crate::layout::geometry::OffsetMetrics;
+use crate::test_support::query_selector_id;
+
+/// The ancestor sits at `(50, 40)` with a 5px border; the fixed child's insets are its
+/// offsets from that ancestor's padding edge.
+const CONTAINING_BLOCKS: [(&str, &str); 8] = [
+    ("transform", "transform: translateX(10px)"),
+    ("perspective", "perspective: 10px"),
+    ("filter", "filter: opacity(25%)"),
+    ("backdrop-filter", "backdrop-filter: blur(2px)"),
+    ("contain: paint", "contain: paint"),
+    ("contain: layout", "contain: layout"),
+    ("will-change", "will-change: transform"),
+    ("translate", "translate: 5px 0"),
+];
+
+fn offset_metrics(html: &str, selector: &str) -> OffsetMetrics {
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let id = query_selector_id(&dom, selector);
+    dom.offset_metrics_for(id)
+        .expect("the element should have offset metrics")
+}
+
+fn offset_parent(html: &str, selector: &str) -> f64 {
+    offset_metrics(html, selector).parent
+}
+
+fn fixed_in_ancestor(declaration: &str) -> String {
+    format!(
+        r#"<!DOCTYPE html><body style="margin:0">
+        <div id="cb" style="margin:40px 0 0 50px;width:200px;height:120px;border:5px solid blue;{declaration}">
+          <div id="t" style="position:fixed;left:12px;top:8px;width:20px;height:20px"></div>
+        </div></body>"#
+    )
+}
+
+#[test]
+fn a_fixed_box_returns_the_ancestor_that_establishes_its_containing_block() {
+    for (label, declaration) in CONTAINING_BLOCKS {
+        let html = fixed_in_ancestor(declaration);
+        let dom = DomHandle::new(&html, "https://example.com/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        let cb_id = query_selector_id(&dom, "#cb");
+        let t_id = query_selector_id(&dom, "#t");
+        let metrics = dom.offset_metrics_for(t_id).expect("fixed child metrics");
+
+        assert_eq!(metrics.parent, f64::from(cb_id), "{label}: offsetParent");
+        assert_eq!(
+            (metrics.left, metrics.top),
+            (12.0, 8.0),
+            "{label}: offsets are measured from the containing block's padding edge"
+        );
+    }
+}
+
+#[test]
+fn a_fixed_box_directly_in_body_has_no_offset_parent() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+      <div id="t" style="position:fixed;left:12px;top:8px;width:20px;height:20px"></div>
+    </body>"#;
+    assert_eq!(offset_parent(html, "#t"), -1.0);
+}
+
+#[test]
+fn a_fixed_box_ignores_margin_and_positioned_ancestors() {
+    for (label, declaration) in [
+        ("margin only", "margin:10px;width:100px;height:40px"),
+        (
+            "position: relative",
+            "position:relative;width:100px;height:40px",
+        ),
+    ] {
+        let html = format!(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <div style="{declaration}">
+              <div id="t" style="position:fixed;left:12px;top:8px;width:20px;height:20px"></div>
+            </div></body>"#
+        );
+        assert_eq!(offset_parent(&html, "#t"), -1.0, "{label}");
+    }
+}
+
+#[test]
+fn a_fixed_box_skips_the_root_element() {
+    let html = r#"<!DOCTYPE html><html style="transform: translateX(10px)"><body style="margin:0">
+      <div id="t" style="position:fixed;left:12px;top:8px;width:20px;height:20px"></div>
+    </body></html>"#;
+    assert_eq!(offset_parent(html, "#t"), -1.0);
+}
+
+#[test]
+fn a_fixed_box_skips_a_display_contents_ancestor() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+      <div style="display:contents;transform:translateX(10px)">
+        <div id="t" style="position:fixed;left:12px;top:8px;width:20px;height:20px"></div>
+      </div></body>"#;
+    assert_eq!(offset_parent(html, "#t"), -1.0);
+}
+
+#[test]
+fn an_absolute_box_still_returns_a_positioned_ancestor() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+      <div id="cb" style="position:relative;width:100px;height:40px">
+        <div id="t" style="position:absolute;left:12px;top:8px;width:20px;height:20px"></div>
+      </div></body>"#;
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let cb_id = query_selector_id(&dom, "#cb");
+    let t_id = query_selector_id(&dom, "#t");
+    let metrics = dom
+        .offset_metrics_for(t_id)
+        .expect("absolute child metrics");
+    assert_eq!(metrics.parent, f64::from(cb_id));
+}

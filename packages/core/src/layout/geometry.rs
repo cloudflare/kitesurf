@@ -234,6 +234,38 @@ fn padding_edges(node: &Node, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Whether `style` makes its element the containing block of `position: fixed` descendants,
+/// whatever its own `position`: a transform, perspective, filter, `contain: layout | paint`, or
+/// the matching `will-change` value.
+/// <https://www.w3.org/TR/css-position-3/#fixed-cb>
+fn establishes_fixed_containing_block(style: &::style::properties::ComputedValues) -> bool {
+    use ::style::values::computed::{Perspective, Rotate, Scale, Translate};
+    use ::style::values::specified::box_::{Contain, WillChangeBits};
+
+    let box_style = style.get_box();
+    let transformed = !box_style.transform.0.is_empty()
+        || !matches!(box_style.translate, Translate::None)
+        || !matches!(box_style.rotate, Rotate::None)
+        || !matches!(box_style.scale, Scale::None)
+        || !matches!(box_style.perspective, Perspective::None);
+    let will_change = box_style.will_change.bits.intersects(
+        WillChangeBits::TRANSFORM
+            | WillChangeBits::PERSPECTIVE
+            | WillChangeBits::FIXPOS_CB_NON_SVG
+            | WillChangeBits::CONTAIN,
+    );
+    let contained = box_style
+        .contain
+        .intersects(Contain::LAYOUT | Contain::PAINT);
+    let effects = style.get_effects();
+
+    transformed
+        || will_change
+        || contained
+        || !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+}
+
 fn containing_block_of(doc: &HtmlDocument, node: &Node) -> Option<NodeId> {
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
     use ::style::values::specified::box_::DisplayOutside;
@@ -671,12 +703,12 @@ export interface KsOffsetMetrics {
 "#;
 
 #[derive(Serialize)]
-struct OffsetMetrics {
-    parent: f64,
-    top: f64,
-    left: f64,
-    width: f64,
-    height: f64,
+pub(crate) struct OffsetMetrics {
+    pub(crate) parent: f64,
+    pub(crate) top: f64,
+    pub(crate) left: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 /// One line's contribution to an inline node's bounds: `(line index, (x0, y0, x1, y1))`.
@@ -1496,16 +1528,26 @@ impl DomHandle {
         unchecked_return_type = "KsOffsetMetrics | null"
     )]
     pub fn offset_metrics(&self, node_id: u32) -> Result<JsValue, JsError> {
+        match self.offset_metrics_for(node_id) {
+            Some(metrics) => {
+                serde_wasm_bindgen::to_value(&metrics).map_err(|e| JsError::new(&e.to_string()))
+            }
+            None => Ok(JsValue::NULL),
+        }
+    }
+}
+
+impl DomHandle {
+    /// [`offset_metrics`](Self::offset_metrics) without the JS serialization, which host tests
+    /// cannot build.
+    pub(crate) fn offset_metrics_for(&self, node_id: u32) -> Option<OffsetMetrics> {
         use ::style::properties::generated::longhands::position::computed_value::T as Position;
         if self.layout_mode.get() == LayoutMode::Off {
-            return Ok(JsValue::NULL);
+            return None;
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
-        };
+        let doc = self.doc.try_borrow().ok()?;
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let node = doc.get_node(internal_id?)?;
             let root_element_id = doc.root_element().id();
@@ -1571,8 +1613,33 @@ impl DomHandle {
                     .map(|s| s.clone_display().outside() != DisplayOutside::None)
                     .unwrap_or(false)
             };
+            // A fixed box's offsetParent is its nearest ancestor that establishes its
+            // containing block; `position: relative` alone does not.
+            // <https://www.w3.org/TR/css-position-3/#fixed-cb>,
+            // <https://github.com/w3c/csswg-drafts/issues/12352>.
+            let is_fixed_offset_parent = |p: &Node| -> bool {
+                if !p.is_element() || !generates_box(p) {
+                    return false;
+                }
+                let Some(styles) = p.primary_styles() else {
+                    return false;
+                };
+                // `display: contents` generates no box, so it is never an offsetParent.
+                !styles.clone_display().is_contents() && establishes_fixed_containing_block(&styles)
+            };
             let offset_parent: Option<NodeId> = if own_position == Position::Fixed {
-                None
+                let mut found = None;
+                let mut cur = node.parent_id();
+                while let Some(pid) = cur {
+                    let Some(p) = doc.get_node(pid) else { break };
+                    // The root element is never an offsetParent, even when it has a transform.
+                    if pid != root_element_id && is_fixed_offset_parent(p) {
+                        found = Some(pid);
+                        break;
+                    }
+                    cur = p.parent_id();
+                }
+                found
             } else {
                 let mut found = None;
                 let mut cur = node.parent_id();
@@ -1673,12 +1740,12 @@ impl DomHandle {
                 height,
             })
         }));
-        match result.unwrap_or(None) {
-            Some(m) => serde_wasm_bindgen::to_value(&m).map_err(|e| JsError::new(&e.to_string())),
-            None => Ok(JsValue::NULL),
-        }
+        result.unwrap_or(None)
     }
+}
 
+#[wasm_bindgen]
+impl DomHandle {
     #[wasm_bindgen(js_name = "setViewport")]
     pub fn set_viewport(&self, width: u32, height: u32) {
         use blitz_traits::shell::Viewport;
