@@ -9845,8 +9845,8 @@
     "reason": null
   },
   "/dom/events/AddEventListenerOptions-signal.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "AddEventListenerOptions.signal AbortSignal support"
   },
   "/dom/events/Body-FrameSet-Event-Handlers.html": {
     "expected": "PASS",
@@ -9897,8 +9897,8 @@
     "reason": null
   },
   "/dom/events/Event-dispatch-detached-input-and-change.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "checkbox/radio click activation on dispatchEvent"
   },
   "/dom/events/Event-dispatch-handlers-changed.html": {
     "expected": "PASS",
@@ -21062,8 +21062,8 @@
     "reason": null
   },
   "/uievents/legacy-domevents-tests/approved/dispatchEvent.click.checkbox.html": {
-    "expected": "FAIL",
-    "reason": "activation behavior runs in Element.click() and the CDP input path, not in dispatchEvent, so a page-dispatched synthetic click doesn't toggle a checkbox"
+    "expected": "PASS",
+    "reason": "checkbox/radio click activation on dispatchEvent"
   },
   "/uievents/mouse/cancel-mousedown-in-subframe.html": {
     "expected": "TIMEOUT",
