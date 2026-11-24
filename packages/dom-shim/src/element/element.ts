@@ -1837,8 +1837,8 @@ class Element extends NodeBase implements Idl.Element {
       // Without a box there is no scroll range to clamp against; writing would
       // reset the offset the element keeps while its ancestor is hidden.
       if (info.hasBox === false) return;
-      const nx = Math.max(0, Math.min(left, info.scrollWidth));
-      const ny = Math.max(0, Math.min(top, info.scrollHeight));
+      const nx = info.overflowsX ? Math.max(0, Math.min(left, info.scrollWidth)) : info.scrollLeft;
+      const ny = info.overflowsY ? Math.max(0, Math.min(top, info.scrollHeight)) : info.scrollTop;
       if (nx === info.scrollLeft && ny === info.scrollTop) return;
       let offset: unknown = null;
       try {
