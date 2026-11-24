@@ -562,6 +562,7 @@ function assertDocumentInsertAllowed(
         "HierarchyRequestError",
       );
     }
+    assertNotDocumentChild(n, op);
     const nt = n.nodeType;
     if (nt === TEXT_NODE || nt === CDATA_SECTION_NODE) {
       throw new DOMException(

@@ -136,6 +136,7 @@ import {
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
+  isNodeLike,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
@@ -2095,19 +2096,50 @@ class DetachedDocument implements Idl.Document {
       if (typeof n !== "string") this._topChildren.unshift(n);
     }
   }
+  // https://dom.spec.whatwg.org/#dom-parentnode-replacechildren
+  // Convert the argument, expand fragments and collapse duplicates before
+  // validating. The prospective children are checked against each other, not
+  // the current children, which replacing removes first.
   replaceChildren(...nodes: Array<NodeBase | string>) {
-    // Validate against the current children before removing them, as
-    // required by the ensure-pre-insertion-validity steps.
+    const prospective: NodeBase[] = [];
+    for (const node of nodes) {
+      // replaceChildren does not convert strings to Text for a Document.
+      if (!isNodeLike(node)) {
+        throw new DOMException(
+          "replaceChildren: Document cannot have a Text node child",
+          "HierarchyRequestError",
+        );
+      }
+      const children =
+        node.nodeType === DOCUMENT_FRAGMENT_NODE ? Array.from<NodeBase>(node.childNodes) : [node];
+      for (const child of children) {
+        const previous = prospective.indexOf(child);
+        if (previous !== -1) prospective.splice(previous, 1);
+        prospective.push(child);
+      }
+    }
+
     assertDocumentInsertAllowed(
       this,
-      nodes,
+      prospective,
       "replaceChildren",
       /*atFront*/ false,
-      /*ignoreExisting*/ false,
+      /*ignoreExisting*/ true,
     );
-    this._host.replaceChildren(...nodes);
-    this._topChildren.length = 0;
-    for (const n of nodes) if (typeof n !== "string") this._topChildren.push(n);
+
+    let sawElement = false;
+    for (const node of prospective) {
+      if (node.nodeType === ELEMENT_NODE) sawElement = true;
+      if (node.nodeType === DOCTYPE_NODE && sawElement) {
+        throw new DOMException(
+          "replaceChildren: Document doctype must precede element",
+          "HierarchyRequestError",
+        );
+      }
+    }
+
+    for (const old of this._topChildren.slice()) this.removeChild(old);
+    for (const node of prospective) this._insertOneAtIndex(node, this._topChildren.length);
   }
   // DetachedDocument does not extend NodeBase, so it defines the Node
   // identity, comparison and namespace methods itself.
