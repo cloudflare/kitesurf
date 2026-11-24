@@ -743,6 +743,8 @@ struct LayerComposeScan {
     clip_needs_layer: Vec<bool>,
     /// One entry per open layer: its index in `clip_needs_layer` if it is a clip layer.
     open_clips: Vec<Option<usize>>,
+    /// The scene carries a CSS filter chain; a composited filter output must stay clipped.
+    has_filter: bool,
     dimensions: (u32, u32),
     depth: u32,
     unbalanced: bool,
@@ -751,6 +753,9 @@ struct LayerComposeScan {
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneVisitor for LayerComposeScan {
+    fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+        self.has_filter = true;
+    }
     fn on_push_layer(
         &mut self,
         _: u8,
@@ -850,6 +855,11 @@ fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerCo
     };
     if scene_decode::decode(scene_bytes, &mut scan).is_err() {
         scan.non_source_over = true;
+        scan.clip_needs_layer.fill(true);
+    }
+    // A filtered scene composites the filter output, so clipping each draw would bypass the
+    // clip; every clip layer must stay a layer.
+    if scan.has_filter {
         scan.clip_needs_layer.fill(true);
     }
     scan
