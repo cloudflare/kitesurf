@@ -13,6 +13,7 @@ mod inner_text;
 mod font_arrival_reshape;
 mod font_face_unicode_range;
 mod id_map;
+mod lang_selector;
 mod node_handle;
 mod noscript;
 mod outer_html;

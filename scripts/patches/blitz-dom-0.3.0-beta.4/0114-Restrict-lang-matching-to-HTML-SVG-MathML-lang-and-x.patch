@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kitesurf-vendor <vendor@kitesurf.invalid>
+Date: Sat, 1 Jan 2000 00:00:00 +0000
+Subject: [PATCH] Restrict :lang() matching to HTML/SVG/MathML lang and
+ xml:lang attributes
+
+:lang() read any `lang` attribute on any element, so an element in a
+non-HTML namespace (say, one created with createElementNS) whose `lang`
+attribute the spec ignores set the language itself instead of inheriting
+it from its ancestor.
+
+Read the element's language the way the spec defines it: `lang` in no
+namespace counts only on HTML, SVG and MathML elements, `xml:lang` counts
+on every element and wins over `lang`, and an empty value still sets an
+explicitly unknown language so it stops inheritance.
+---
+ src/stylo.rs | 38 ++++++++++++++++++++++++++++++++++----
+ 1 file changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/src/stylo.rs b/src/stylo.rs
+index 5a1d309..07f3304 100644
+--- a/src/stylo.rs
++++ b/src/stylo.rs
+@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+
+ use crate::StyleThreading;
+ use crate::layout::damage::{CONSTRUCT_BOX, compute_layout_damage};
++use crate::node::ElementData;
+ use crate::node::Node;
+ use crate::node::NodeData;
+ use crate::stylo_to_parley::has_inline_background;
+@@ -608,6 +609,33 @@ impl<'a> TNode for BlitzNode<'a> {
+     }
+ }
+
++/// The language this element sets, if it sets one.
++///
++/// `lang` only applies to HTML, SVG and MathML elements, while `xml:lang`
++/// applies to any element and wins over `lang`. An empty value is a language
++/// that is explicitly unknown, so it still counts as set.
++/// https://html.spec.whatwg.org/multipage/dom.html#the-lang-and-xml:lang-attributes
++fn element_lang_attr(elem: &ElementData) -> Option<&str> {
++    let accepts_lang = *elem.namespace() == ns!(html)
++        || *elem.namespace() == ns!(svg)
++        || *elem.namespace() == ns!(mathml);
++    let mut lang = None;
++
++    for attr in elem.attrs() {
++        if attr.name.local != local_name!("lang") {
++            continue;
++        }
++        if *attr.namespace() == ns!(xml) {
++            return Some(attr.value.as_str());
++        }
++        if *attr.namespace() == ns!() && accepts_lang {
++            lang = lang.or(Some(attr.value.as_str()));
++        }
++    }
++
++    lang
++}
++
+ impl selectors::Element for BlitzNode<'_> {
+     type Impl = SelectorImpl;
+
+@@ -795,8 +823,8 @@ impl selectors::Element for BlitzNode<'_> {
+             NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
+             NonTSPseudoClass::Indeterminate => false,
+             NonTSPseudoClass::Lang(ref lang_arg) => {
+-                // Walk self + ancestors looking for the nearest `lang`
+-                // attribute. BCP-47 prefix-match (case-insensitive).
++                // Walk self + ancestors looking for the nearest element that
++                // sets a language. BCP-47 prefix-match (case-insensitive).
+                 let arg = lang_arg.as_ref();
+                 if arg.is_empty() {
+                     false
+@@ -804,8 +832,10 @@ impl selectors::Element for BlitzNode<'_> {
+                     let mut cur = Some(*self);
+                     let effective_lang = loop {
+                         let Some(node) = cur else { break None };
+-                        if let Some(value) = node.data.attr(local_name!("lang")) {
+-                            break Some(value);
++                        if let Some(elem) = node.element_data() {
++                            if let Some(value) = element_lang_attr(elem) {
++                                break Some(value);
++                            }
+                         }
+                         cur = node.parent_node();
+                     };
