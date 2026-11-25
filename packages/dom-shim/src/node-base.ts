@@ -903,7 +903,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   cloneNode(deep?: boolean): NodeBase | DetachedDocument | null {
     if (this._id < 0) return null;
     if (this.nodeType === PROCESSING_INSTRUCTION_NODE) {
-      // createProcessingInstruction stamps target, a string, on the wrapper.
+      // A PI is a wasm text node whose wrapper supplies target and nodeType.
       const stamped: unknown = Reflect.get(this, "target");
       const tgt = stamped ? String(stamped) : this.nodeName || "";
       return liveDocument().createProcessingInstruction(tgt, this.data ?? "");
@@ -928,7 +928,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         return liveDocument().createComment(this.data ?? "");
       }
       if (nt === PROCESSING_INSTRUCTION_NODE) {
-        // createProcessingInstruction stamps target, a string, on the wrapper.
+        // A PI is a wasm text node whose wrapper supplies target and nodeType.
         const stamped: unknown = Reflect.get(this, "target");
         const tgt = stamped ? String(stamped) : this.nodeName || "";
         return liveDocument().createProcessingInstruction(tgt, this.data ?? "");
@@ -1965,20 +1965,19 @@ NodeBase.prototype.getRootNode = function (options) {
 NodeBase.prototype.compareDocumentPosition = function (other) {
   return compareDocumentPosition(this, other);
 };
-Object.defineProperty(NodeBase.prototype, "assignedSlot", {
-  configurable: true,
-  enumerable: true,
-  get() {
-    let slotId = -1;
-    try {
-      slotId = dom.assignedSlotOf(this._id);
-    } catch {}
-    if (slotId < 0) return null;
-    const rootId = dom.containingShadowRootId(slotId);
-    if (rootId >= 0 && shadowRootModes.get(rootId) === "closed") return null;
-    return nodeFor(slotId);
-  },
-});
+// Slottable's assignedSlot, shared by Element and Text: the mixin does not
+// apply to Node, so Comment and ProcessingInstruction must not inherit it.
+// https://dom.spec.whatwg.org/#slottable
+export function readAssignedSlot(node: NodeBase): Idl.HTMLSlotElement | null {
+  let slotId = -1;
+  try {
+    slotId = dom.assignedSlotOf(node._id);
+  } catch {}
+  if (slotId < 0) return null;
+  const rootId = dom.containingShadowRootId(slotId);
+  if (rootId >= 0 && shadowRootModes.get(rootId) === "closed") return null;
+  return nodeFor(slotId) as Idl.HTMLSlotElement | null;
+}
 type NamespaceLookupNode = (NodeBase | DetachedDocument) & {
   attributes?: ArrayLike<Idl.Attr | null> | null;
   prefix?: string | null;
@@ -2274,6 +2273,29 @@ function compareDocumentPosition(self: Idl.Node, other: Idl.Node): number {
   return DOCUMENT_POSITION_DISCONNECTED;
 }
 class CharacterDataNode extends NodeBase implements Idl.CharacterData {
+  // Text-backed data can change through another wrapper, so re-read the wasm
+  // snapshot when the mutation sequence moved. A lone surrogate in the cached
+  // value means the string came back intact and needs no re-read.
+  _refreshTextInfo(): void {
+    const curSeq = ksState().mutationSeq | 0;
+    if (this._typeCheckSeq === curSeq) return;
+    const cached = this._info && this._info.nodeValue;
+    if (typeof cached === "string") {
+      for (let i = 0; i < cached.length; i++) {
+        const c = cached.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdfff) {
+          this._typeCheckSeq = curSeq;
+          return;
+        }
+      }
+    }
+    try {
+      const fresh = dom.nodeInfo(this._id);
+      if (fresh) this._info = fresh;
+    } catch {}
+    this._typeCheckSeq = curSeq;
+  }
+
   // length is uniform across subclasses: just .data.length.
   get length() {
     return this.data.length;
@@ -2405,8 +2427,6 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
 }
 
 class TextNode extends CharacterDataNode implements Idl.Text {
-  // NodeBase.prototype installs the Slottable mixin's assignedSlot.
-  declare readonly assignedSlot: Idl.HTMLSlotElement | null;
   _typeCheckSeq?: number;
   constructor(arg?: unknown, info?: unknown) {
     if (
@@ -2432,24 +2452,8 @@ class TextNode extends CharacterDataNode implements Idl.Text {
     this._typeCheckSeq = ksState().mutationSeq | 0;
     cache.set(id, this);
   }
-  _refreshTextInfo(): void {
-    const curSeq = ksState().mutationSeq | 0;
-    if (this._typeCheckSeq === curSeq) return;
-    const cached = this._info && this._info.nodeValue;
-    if (typeof cached === "string") {
-      for (let i = 0; i < cached.length; i++) {
-        const c = cached.charCodeAt(i);
-        if (c >= 0xd800 && c <= 0xdfff) {
-          this._typeCheckSeq = curSeq;
-          return;
-        }
-      }
-    }
-    try {
-      const fresh = dom.nodeInfo(this._id);
-      if (fresh) this._info = fresh;
-    } catch {}
-    this._typeCheckSeq = curSeq;
+  get assignedSlot(): Idl.HTMLSlotElement | null {
+    return readAssignedSlot(this);
   }
   get data() {
     this._refreshTextInfo();
@@ -2568,6 +2572,115 @@ class CommentNode extends CharacterDataNode implements Idl.Comment {
   }
 }
 
+const internalPiCtorToken = Symbol("kitesurfInternalProcessingInstructionCtor");
+
+// The wasm DOM has no PI node, so a PI is a text node whose wrapper stamps
+// nodeType 7 and a target. The target lives in piTargets rather than on the
+// instance, so nodeFor can rebuild the wrapper after the cache drops it.
+const piTargets = new Map<number, string>();
+
+// The target of a live PI id, or undefined when the id is not a PI. A stale
+// entry is pruned here because resetRegistries and forgetNodeIds clear
+// stampedPiIds without reaching this map.
+export function processingInstructionTargetFor(nodeId: number): string | undefined {
+  if (!stampedPiIds.has(nodeId)) {
+    piTargets.delete(nodeId);
+    return undefined;
+  }
+  return piTargets.get(nodeId);
+}
+
+class ProcessingInstructionNode extends CharacterDataNode implements Idl.ProcessingInstruction {
+  _typeCheckSeq?: number;
+  constructor(nodeId: number, info: WrapperInfo, token: symbol) {
+    if (token !== internalPiCtorToken) {
+      throw new TypeError("Illegal constructor: ProcessingInstruction is not user-constructable");
+    }
+    super(nodeId, info);
+  }
+  get target(): string {
+    return piTargets.get(this._id) ?? this._info.nodeName;
+  }
+  get sheet(): Idl.CSSStyleSheet | null {
+    return null;
+  }
+  // A fresh wasm snapshot calls the backing text node a Text, so only the
+  // data is re-read; nodeType and nodeName keep their stamps.
+  _refreshTextInfo(): void {
+    const curSeq = ksState().mutationSeq | 0;
+    if (this._typeCheckSeq === curSeq) return;
+    try {
+      const fresh = dom.nodeInfo(this._id);
+      if (fresh && typeof fresh.nodeValue === "string") this._info.nodeValue = fresh.nodeValue;
+    } catch {}
+    this._typeCheckSeq = curSeq;
+  }
+  get data() {
+    this._refreshTextInfo();
+    return this._info.nodeValue || "";
+  }
+  set data(v) {
+    writeCharacterData(this, v);
+  }
+  get textContent() {
+    return this.data;
+  }
+  set textContent(v) {
+    writeCharacterData(this, v);
+  }
+  get nodeValue() {
+    return this.data;
+  }
+  set nodeValue(v) {
+    writeCharacterData(this, v);
+  }
+}
+
+// Builds a PI over a new wasm text node. validatePIArgs runs in the document
+// factories before they call this.
+function newProcessingInstruction(
+  nodeId: number,
+  target: string,
+  data: string,
+): ProcessingInstructionNode {
+  return new ProcessingInstructionNode(
+    nodeId,
+    {
+      nodeType: PROCESSING_INSTRUCTION_NODE,
+      nodeName: target,
+      localName: "",
+      nodeValue: data,
+    },
+    internalPiCtorToken,
+  );
+}
+
+export function mintProcessingInstruction(target: string, data: string): ProcessingInstructionNode {
+  const t = String(target ?? "");
+  const text = String(data ?? "");
+  const id = dom.createTextNode(text);
+  const node = newProcessingInstruction(id, t, text);
+  node._typeCheckSeq = ksState().mutationSeq | 0;
+  cache.set(id, node);
+  stampedPiIds.add(id);
+  piTargets.set(id, t);
+  return node;
+}
+
+// nodeFor's PI branch: the id is already a wasm text node that was stamped
+// when its PI wrapper was minted.
+export function wrapProcessingInstruction(
+  nodeId: number,
+  info: WrapperInfo,
+  target: string,
+): ProcessingInstructionNode {
+  return newProcessingInstruction(
+    nodeId,
+    target,
+    typeof info.nodeValue === "string" ? info.nodeValue : "",
+  );
+}
+
 class DocumentTypeNode extends NodeBase implements Idl.DocumentType {
   // Backed by _info (populated from wasm or constructor params).
   // `declare` keeps them type-only — the runtime values live on
@@ -2629,6 +2742,7 @@ export {
   CharacterDataNode,
   TextNode,
   CommentNode,
+  ProcessingInstructionNode,
   DocumentTypeNode,
   GenericNode,
   toUint32,

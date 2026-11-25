@@ -43,7 +43,6 @@ import {
   nodeOwnerDoc,
   syntheticParent,
   fragmentIds,
-  stampedPiIds,
   commentData,
   formBehindProxy,
   hasParsedHandle,
@@ -137,6 +136,8 @@ import {
   compareDocumentPosition,
   documentBaseURI,
   isNodeLike,
+  mintProcessingInstruction,
+  type ProcessingInstructionNode,
 } from "./node-base.js";
 import { __ks_documentImpl_location_get, __ks_documentImpl_location_set } from "./window.js";
 import { ksInternals } from "./internals.js";
@@ -1031,26 +1032,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     commentData.set(id, text);
     return mintedNode(id, COMMENT_NODE);
   }
-  // Limitation: wasm has no PI nodes, so a PI is a Text node stamped with
-  // nodeType 7, nodeName and target. DetachedDocument does the same.
-  createProcessingInstruction(target: string, data: string): TextNode & Idl.ProcessingInstruction {
+  // Limitation: wasm has no PI nodes, so a PI is a text node wrapped as a
+  // ProcessingInstruction. DetachedDocument does the same.
+  createProcessingInstruction(target: string, data: string): ProcessingInstructionNode {
     validatePIArgs(target, data);
-    const t = this.createTextNode(String(data ?? ""));
-    Object.defineProperty(t, "nodeType", { value: 7, enumerable: false, configurable: true });
-    Object.defineProperty(t, "nodeName", {
-      value: String(target ?? ""),
-      enumerable: false,
-      configurable: true,
-    });
-    Object.defineProperty(t, "target", {
-      value: String(target ?? ""),
-      configurable: true,
-    });
-    // Element.textContent skips stamped PI ids. The id stays live because
-    // setting textContent detaches nodes without dropping them.
-    if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
-    // The stamps above make the text node a processing instruction.
-    return t as TextNode & Idl.ProcessingInstruction;
+    return mintProcessingInstruction(String(target ?? ""), String(data ?? ""));
   }
   // A Text node stamped with nodeType 4. Limitation: the spec throws for
   // HTML documents, but this does not.
@@ -2375,23 +2361,12 @@ class DetachedDocument implements Idl.Document {
     nodeOwnerDoc.set(t, this);
     return t;
   }
-  // Limitation: a PI is a Text node stamped with nodeType 7 and target.
-  createProcessingInstruction(target: string, data: string): TextNode & Idl.ProcessingInstruction {
+  // Limitation: a PI is a text node wrapped as a ProcessingInstruction.
+  createProcessingInstruction(target: string, data: string): ProcessingInstructionNode {
     validatePIArgs(target, data);
-    const t = createTextNodeInternal(String(data ?? ""));
-    Object.defineProperty(t, "nodeType", { value: 7, enumerable: false });
-    Object.defineProperty(t, "nodeName", {
-      value: String(target ?? ""),
-      enumerable: false,
-    });
-    Object.defineProperty(t, "target", {
-      value: String(target ?? ""),
-    });
-    // Mark id as a PI so Element.textContent skips its data.
-    if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
+    const t = mintProcessingInstruction(String(target ?? ""), String(data ?? ""));
     nodeOwnerDoc.set(t, this);
-    // The stamps above make the text node a processing instruction.
-    return t as TextNode & Idl.ProcessingInstruction;
+    return t;
   }
   // Queries scope to this document's tree by running on the host.
   getElementsByTagName(name: string) {

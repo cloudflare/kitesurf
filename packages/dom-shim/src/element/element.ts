@@ -6,7 +6,7 @@
 
 import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
-import { clearDisconnectedFocus } from "../node-base.js";
+import { clearDisconnectedFocus, readAssignedSlot } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "../style-declaration.js";
 import type { EventHandlerName } from "../event-handler-names.js";
@@ -567,6 +567,9 @@ class Element extends NodeBase implements Idl.Element {
   constructor(nodeId: number, info: WrapperInfo) {
     super(nodeId, info);
     this._attrFlatCache = null;
+  }
+  get assignedSlot(): Idl.HTMLSlotElement | null {
+    return readAssignedSlot(this);
   }
   get tagName() {
     const ns = elemNs.get(this._id);

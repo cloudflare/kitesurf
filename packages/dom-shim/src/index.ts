@@ -57,8 +57,11 @@ import {
   CharacterDataNode,
   TextNode,
   CommentNode,
+  ProcessingInstructionNode,
   DocumentTypeNode,
   GenericNode,
+  processingInstructionTargetFor,
+  wrapProcessingInstruction,
 } from "./node-base.js";
 import { finalizeGeneratedInterfaces, finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
@@ -490,7 +493,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         }
       }
     } else if (info.nodeType === TEXT_NODE) {
-      node = new TextNode(nodeId, info);
+      const piTarget = processingInstructionTargetFor(nodeId);
+      node =
+        piTarget === undefined
+          ? new TextNode(nodeId, info)
+          : wrapProcessingInstruction(nodeId, info, piTarget);
     } else if (info.nodeType === COMMENT_NODE) {
       node = new CommentNode(nodeId, info);
     } else if (info.nodeType === DOCTYPE_NODE) {
@@ -717,6 +724,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     idlInterfaceMeta("Comment", { ...BRANDED_NODE, strictInstance: true }),
   );
   finalizeInterface(
+    ProcessingInstructionNode,
+    idlInterfaceMeta("ProcessingInstruction", { ...BRANDED_NODE, strictInstance: true }),
+  );
+  finalizeInterface(
     DocumentTypeNode,
     idlInterfaceMeta("DocumentType", {
       ...BRANDED_NODE,
@@ -867,7 +878,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,
-    ProcessingInstruction: TextNode,
+    ProcessingInstruction: ProcessingInstructionNode,
     CDATASection: TextNode,
     Document: DetachedDocument,
     XMLDocument,
