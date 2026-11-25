@@ -761,18 +761,25 @@ function isTemplateElement(id: unknown): boolean {
 
 const TEMPLATE_CONTENT_FRAGMENT_TAG = "#document-fragment";
 
-function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
-  let frag = templateContentFragment.get(templateId);
-  if (frag) return frag;
+// Gives the template an empty content fragment without moving its current children into it.
+function createTemplateContentFragment(templateId: number): DocumentFragmentImpl {
   // The backing tag lets Rust keep template contents inert, unlike other detached elements.
   const fragId = dom.createElement(TEMPLATE_CONTENT_FRAGMENT_TAG);
   fragmentIds.add(fragId);
   // The content leaves the element's child list, so the core is told where it went;
   // otherwise outerHTML of the template, or of any ancestor, would lose it.
   dom.setTemplateContents(templateId, fragId);
-  frag = nodeFor(fragId) as DocumentFragmentImpl;
+  const frag = nodeFor(fragId) as DocumentFragmentImpl;
   templateContentFragment.set(templateId, frag);
   templateOfContent.set(fragId, templateId);
+  return frag;
+}
+
+function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
+  let frag = templateContentFragment.get(templateId);
+  if (frag) return frag;
+  frag = createTemplateContentFragment(templateId);
+  const fragId = frag._id;
   let kids: number[];
   try {
     kids = Array.from(dom.childIds(templateId));
@@ -800,6 +807,26 @@ function settleTemplateContent(parent: NodeBase): void {
   if (info.nodeName !== "TEMPLATE" && info.nodeName !== "template") return;
   if (templateContentFragment.has(parent._id) || !isTemplateElement(parent._id)) return;
   ensureTemplateContent(parent._id);
+}
+
+// HTML "the template element" cloning steps: a deep clone copies template.content, but only
+// once the source's content was materialized. Before that, dom.deepCloneNode already copied
+// the parser's children as the clone's own children and its .content moves them out lazily.
+// https://html.spec.whatwg.org/multipage/scripting.html#the-template-element
+function cloneTemplateContent(src: NodeBase, clone: NodeBase): void {
+  if (!isTemplateElement(src._id) || !templateContentFragment.has(src._id)) return;
+  const srcFrag = templateContentFragment.get(src._id);
+  if (!srcFrag) return;
+  // The clone gets a fresh fragment rather than a sweep of its own children: a child appended
+  // directly to the source after its .content was read stays the template's own child.
+  if (!templateContentFragment.has(clone._id)) createTemplateContentFragment(clone._id);
+  const cloneFrag = templateContentFragment.get(clone._id);
+  if (!cloneFrag) return;
+  for (const child of Array.from(srcFrag.childNodes)) {
+    // child.cloneNode(true) runs these steps again, so templates nested in content clone too.
+    const clonedChild = child.cloneNode(true);
+    if (clonedChild instanceof NodeBase) cloneFrag.appendChild(clonedChild);
+  }
 }
 function eventTargetKey(target: KsEventTarget): number | KsEventTarget {
   const id = target._id;
@@ -2756,6 +2783,7 @@ export {
   assertCanHaveChildren,
   isTemplateElement,
   ensureTemplateContent,
+  cloneTemplateContent,
   locateNamespace,
   isEqualNode,
   compareDocumentPosition,

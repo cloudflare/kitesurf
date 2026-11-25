@@ -33,10 +33,14 @@ function isSlotInShadowTree(slotId: number): boolean {
   }
 }
 
+// Only Element and Text are slottable. A ProcessingInstruction is backed by a text node, so
+// Rust assigns it to a slot like one.
 function directAssignedNodes(slotId: number): NodeBase[] {
   return Array.from(dom.assignedNodesOf(slotId))
     .map((id) => nodeFor(id))
-    .filter((n): n is NodeBase => n !== null);
+    .filter(
+      (n): n is NodeBase => n !== null && (n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE),
+    );
 }
 
 // DOM "find flattened slottables": a slot's assigned nodes, recursing through

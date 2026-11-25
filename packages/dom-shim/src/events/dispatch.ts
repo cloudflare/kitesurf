@@ -380,13 +380,13 @@ export function propagationPath(
     let safety = 0;
     while (cur != null && cur >= 0 && safety < MAX_EVENT_PATH_HOPS) {
       const curChain = rootChainOf(cur);
+      const retargetedTarget = retargetId(targetKey, cur);
       const retargetedRelated = origRelatedId >= 0 ? retargetId(origRelatedId, cur) : null;
-      // Step 5.9.5.3: an unrelated relatedTarget ends the path at its own ancestor.
-      const targetRootIsAncestor = targetRootId < 0 || curChain.has(targetRootId);
-      if (!targetRootIsAncestor && retargetedRelated === cur) break;
+      // Step 5.9.5.3: stop when both target and relatedTarget retarget to this shadow host.
+      if (retargetedTarget === cur && retargetedRelated === cur) break;
       path.push({
         key: cur,
-        target: retargetId(targetKey, cur),
+        target: retargetedTarget,
         relatedTarget: retargetedRelated,
         inShadowTree: shadowRootOf(cur) >= 0,
         rootChain: curChain,

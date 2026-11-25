@@ -19,12 +19,14 @@ import { markRuntimeCreatedScript, copyScriptStartedFlag } from "../../mutations
 import { asciiLowercaseFast } from "../reflect.js";
 import { resolveFormOwner } from "./listed.js";
 import { isHtmlTag } from "../html-tag.js";
-import { NodeBase } from "../../node-base.js";
+import { NodeBase, cloneTemplateContent } from "../../node-base.js";
 import type { Element } from "../element.js";
 import type { HTMLInputElement } from "./input.js";
 
 function runCloneStepsDeep(src: NodeBase | null, clone: NodeBase | null): void {
   if (!src || !clone) return;
+  // HTML "the template element" cloning steps: a shallow clone must not copy template.content.
+  cloneTemplateContent(src, clone);
   const srcKids = src.childNodes;
   const cloneKids = clone.childNodes;
   if (!srcKids || !cloneKids) return;

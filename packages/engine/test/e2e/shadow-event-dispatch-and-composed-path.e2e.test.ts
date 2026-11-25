@@ -353,6 +353,78 @@ test("a relatedTarget outside the target's root prunes the event path", async ({
   expect(report.lightIncludesAncestor).toBe(true);
 });
 
+test("a slotted target's relatedTarget prunes at the shadow host, not before it", async ({
+  page,
+}) => {
+  await setContent(page, "<!doctype html><html><body></body></html>");
+
+  // WPT /shadow-dom/Extensions-to-Event-Interface.html: B is a light child of A slotted into
+  // A's shadow root, the target B1a is slotted inside B's shadow root, and the relatedTarget
+  // sits in a root nested in A's. Retargeting the target against A yields B, not A, so A stays
+  // in the path. A is a detached root, so the path ends there.
+  const report = (await page.evaluate(() => {
+    const labels = new Map<EventTarget, string>();
+    const named = <T extends EventTarget>(target: T, label: string): T => {
+      labels.set(target, label);
+      return target;
+    };
+    const pathOf = (event: Event): string[] =>
+      event.composedPath().map((target) => labels.get(target) ?? "unlabelled");
+
+    const a = named(document.createElement("div"), "A");
+    const aRoot = named(a.attachShadow({ mode: "open" }), "A-SR");
+    const a1 = named(aRoot.appendChild(document.createElement("div")), "A1");
+    const a1Root = named(a1.attachShadow({ mode: "open" }), "A1-SR");
+    const a1a = named(a1Root.appendChild(document.createElement("div")), "A1a");
+    const a2Slot = named(aRoot.appendChild(document.createElement("slot")), "A2-S");
+
+    const b = named(a.appendChild(document.createElement("div")), "B");
+    const bRoot = named(b.attachShadow({ mode: "open" }), "B-SR");
+    const b1 = named(bRoot.appendChild(document.createElement("div")), "B1");
+    const b1Root = named(b1.attachShadow({ mode: "open" }), "B1-SR");
+    named(b1Root.appendChild(document.createElement("div")), "B1b");
+    named(b1Root.appendChild(document.createElement("slot")), "B1c-S");
+    const b1a = named(b1.appendChild(document.createElement("div")), "B1a");
+
+    let atTarget: string[] = [];
+    let atA: string[] = [];
+    let targetAtA: EventTarget | null = null;
+    let relatedAtA: EventTarget | null = null;
+    b1a.addEventListener("rc7-cross", (event) => {
+      atTarget = pathOf(event);
+    });
+    a.addEventListener("rc7-cross", (event) => {
+      atA = pathOf(event);
+      targetAtA = event.target;
+      relatedAtA = event instanceof FocusEvent ? event.relatedTarget : null;
+    });
+    b1a.dispatchEvent(
+      new FocusEvent("rc7-cross", { bubbles: true, composed: true, relatedTarget: a1a }),
+    );
+
+    return {
+      atTarget,
+      atA,
+      targetIsB: targetAtA === b,
+      relatedIsA: relatedAtA === a,
+      slotAssigned: a2Slot.assignedNodes().length > 0 && b.assignedSlot === a2Slot,
+    };
+  })) as {
+    atTarget: string[];
+    atA: string[];
+    targetIsB: boolean;
+    relatedIsA: boolean;
+    slotAssigned: boolean;
+  };
+
+  const expectedPath = ["B1a", "B1c-S", "B1-SR", "B1", "B-SR", "B", "A2-S", "A-SR", "A"];
+  expect(report.slotAssigned).toBe(true);
+  expect(report.atTarget).toEqual(expectedPath);
+  expect(report.atA).toEqual(expectedPath);
+  expect(report.targetIsB).toBe(true);
+  expect(report.relatedIsA).toBe(true);
+});
+
 test("composedPath is stable when a listener mutates the DOM", async ({ page }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
 
