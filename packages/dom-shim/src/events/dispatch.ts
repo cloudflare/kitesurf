@@ -527,6 +527,7 @@ function dispatchLocked(
   }
   eventsInFlight.add(event);
   let targetKey: EventTargetKey | undefined;
+  let clearTargets = false;
   let origRelated: unknown;
   let origRelatedId = -1;
   let relatedCaptured = false;
@@ -545,6 +546,16 @@ function dispatchLocked(
       throw new DOMException("Event is uninitialized", "InvalidStateError");
     }
     targetKey = resolveTargetKey();
+    // A shadow-tree target ends dispatch with no target. The spec clears target and
+    // relatedTarget in its final steps; the shim does it in the finally block below.
+    // https://dom.spec.whatwg.org/#concept-event-dispatch
+    if (typeof targetKey === "number") {
+      try {
+        const shadowRoot =
+          dom.shadowHostId(targetKey) >= 0 ? targetKey : dom.containingShadowRootId(targetKey);
+        clearTargets = shadowRoot >= 0;
+      } catch {}
+    }
     const metadata = snapshotDispatchMetadata(state);
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
@@ -566,14 +577,14 @@ function dispatchLocked(
     state.inPassiveListener = false;
     if (targetKey !== undefined) {
       try {
-        setEventTarget(event, targetForKey(targetKey));
+        setEventTarget(event, clearTargets ? null : targetForKey(targetKey));
       } catch {}
     }
     if (relatedCaptured) {
       // Put back the value read before dispatch. Page code can store
       // anything in relatedTarget; dispatch never checks it.
       try {
-        setEventRelatedTarget(event, origRelated as Idl.EventTarget | null);
+        setEventRelatedTarget(event, clearTargets ? null : (origRelated as Idl.EventTarget | null));
       } catch {}
     }
     try {
