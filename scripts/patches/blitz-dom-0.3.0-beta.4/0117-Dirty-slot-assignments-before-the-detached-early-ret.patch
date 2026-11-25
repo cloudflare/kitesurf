@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Wed, 25 Nov 2026 18:20:43 +0000
+Subject: [PATCH] Dirty slot assignments before the detached early return in
+ set_attribute
+
+---
+ src/mutator.rs | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/src/mutator.rs b/src/mutator.rs
+index 6f2247f..45a5f1d 100644
+--- a/src/mutator.rs
++++ b/src/mutator.rs
+@@ -596,14 +596,16 @@ impl DocumentMutator<'_> {
+             return;
+         }
+
+-        // If node if not in the document, then don't apply any special behaviours
+-        // and simply set the attribute value
+-        if !node.flags.is_in_document() {
++        // If node is not in the document, skip connected-only behaviours, but still dirty slot
++        // assignment so detached shadow hosts update on `slot` / `name` writes.
++        if !node_is_in_document {
++            self.note_possible_slot_reassignment(node_id, &name.local);
+             return;
+         }
+
+         // Custom widgets replace the element's built-in tag-specific behaviour
+         #[cfg(feature = "custom-widget")]
+         if element.custom_widget_data().is_some() {
++            self.note_possible_slot_reassignment(node_id, &name.local);
+             return;
+         }

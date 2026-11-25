@@ -875,3 +875,32 @@ fn restyled_nested_shadow_style_elements_cascade_in_tree_order() {
         Some(format!("rgb({}, 0, 0)", STYLES - 1))
     );
 }
+
+#[test]
+fn detached_shadow_host_recomputes_slots_on_slot_and_name_attr_writes() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = dom.create_element("div");
+    let root = dom.attach_shadow(host, "open") as u32;
+    let slot = dom.create_element("slot");
+    let child = dom.create_element("p");
+    assert!(dom.append_child_node(root, slot));
+    assert!(dom.append_child_node(host, child));
+
+    assert_eq!(dom.assigned_nodes_of(slot), vec![child]);
+    assert_eq!(dom.assigned_slot_of(child), slot as i32);
+
+    // Giving the child a non-matching slot name must unassign it even while host is detached.
+    assert!(dom.set_attribute(child, "slot", "foo"));
+    assert_eq!(dom.assigned_nodes_of(slot), Vec::<u32>::new());
+    assert_eq!(dom.assigned_slot_of(child), -1);
+
+    // Renaming the slot to match must reassign it while host is still detached.
+    assert!(dom.set_attribute(slot, "name", "foo"));
+    assert_eq!(dom.assigned_nodes_of(slot), vec![child]);
+    assert_eq!(dom.assigned_slot_of(child), slot as i32);
+
+    // Renaming the slot away must unassign it again.
+    assert!(dom.set_attribute(slot, "name", "bar"));
+    assert_eq!(dom.assigned_nodes_of(slot), Vec::<u32>::new());
+    assert_eq!(dom.assigned_slot_of(child), -1);
+}
