@@ -39,6 +39,7 @@ import {
   pageUrl,
   activeElement,
   setActiveElement,
+  applyDeclarativeShadowRoots,
 } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
@@ -1396,6 +1397,11 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     syncCheckedFromAttrs(this);
+  }
+  // Unlike the innerHTML setter, this also converts `<template shadowrootmode>` descendants.
+  setHTMLUnsafe(html: string): void {
+    this.innerHTML = String(html);
+    applyDeclarativeShadowRoots(this);
   }
   get content(): DocumentFragmentImpl | undefined {
     if (!isTemplateElement(this._id)) return undefined;

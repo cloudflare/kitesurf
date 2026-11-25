@@ -21,6 +21,8 @@ import {
   elementDocument,
   setCollectionsClasses,
   shadowRootModes,
+  shadowRootFlags,
+  applyDeclarativeShadowRoots,
   isShadowRootNode,
   DOCUMENT_ID,
   getExternalSheetRules,
@@ -493,17 +495,17 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   }
   // Only named slot assignment is implemented; the other options report
   // their defaults.
-  get delegatesFocus() {
-    return false;
+  get delegatesFocus(): boolean {
+    return shadowRootFlags.get(this._id)?.delegatesFocus ?? false;
   }
   get slotAssignment(): Idl.SlotAssignmentMode {
     return "named";
   }
-  get clonable() {
-    return false;
+  get clonable(): boolean {
+    return shadowRootFlags.get(this._id)?.clonable ?? false;
   }
-  get serializable() {
-    return false;
+  get serializable(): boolean {
+    return shadowRootFlags.get(this._id)?.serializable ?? false;
   }
   // Focus inside this shadow tree, retargeted to its boundary.
   get activeElement(): Element | null {
@@ -544,6 +546,11 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   replaceChildren(...nodes: Array<NodeBase | string>): void {
     super.replaceChildren(...nodes);
     shadowAdoptedStyleSheets.get(this)?.reattach();
+  }
+  // Unlike innerHTML, this parses `<template shadowrootmode>` into declarative roots.
+  setHTMLUnsafe(html: string): void {
+    this.innerHTML = String(html);
+    applyDeclarativeShadowRoots(this);
   }
   private _adopted(): AdoptedStyleSheets {
     let adopted = shadowAdoptedStyleSheets.get(this);

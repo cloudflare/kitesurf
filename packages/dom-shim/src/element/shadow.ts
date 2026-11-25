@@ -6,7 +6,15 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { declarativeShadowRoots, dom, nodeFor, shadowRootFor, shadowRootModes } from "../state.js";
+import {
+  declarativeShadowRoots,
+  dom,
+  nodeFor,
+  setApplyDeclarativeShadowRoots,
+  shadowRootFlags,
+  shadowRootFor,
+  shadowRootModes,
+} from "../state.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
@@ -153,6 +161,11 @@ HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
     throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
   }
   shadowRootModes.set(rootId, mode);
+  shadowRootFlags.set(rootId, {
+    delegatesFocus: Boolean(opts?.delegatesFocus),
+    clonable: Boolean(opts?.clonable),
+    serializable: Boolean(opts?.serializable),
+  });
   try {
     // Depth 0 keeps the event small whatever the root holds; clients request its children.
     const root = dom.nodeSubtree(rootId, 0, false);
@@ -190,37 +203,62 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
   } catch {
     return;
   }
-  if (!tpls || !tpls.length) return;
-  for (let i = 0; i < tpls.length; i++) {
-    // The selector returns element wrappers, though NodeList types items as Node.
-    const tpl = tpls[i] as Element;
-    const hostNode = tpl.parentNode;
-    if (!hostNode || hostNode.nodeType !== ELEMENT_NODE) continue;
-    // nodeFor wraps every element node in an HTMLElement subclass, including namespace aliases.
-    const host = hostNode as HTMLElement;
-    const mode = tpl.getAttribute("shadowrootmode");
-    if (mode !== "open" && mode !== "closed") continue;
-    // A host keeps its first declared root; a later template stays an ordinary template.
-    if (dom.shadowRootId(host._id) >= 0) continue;
-    let shadow: Idl.ShadowRoot;
+  if (tpls) {
+    for (let i = 0; i < tpls.length; i++) {
+      // The selector returns element wrappers, though NodeList types items as Node.
+      const tpl = tpls[i] as Element;
+      const hostNode = tpl.parentNode;
+      if (!hostNode || hostNode.nodeType !== ELEMENT_NODE) continue;
+      // nodeFor wraps every element node in an HTMLElement subclass, including namespace aliases.
+      const host = hostNode as HTMLElement;
+      const mode = (tpl.getAttribute("shadowrootmode") || "").toLowerCase();
+      if (mode !== "open" && mode !== "closed") continue;
+      // A host keeps its first declared root; a later template stays an ordinary template.
+      if (dom.shadowRootId(host._id) >= 0) continue;
+      let shadow: Idl.ShadowRoot;
+      try {
+        shadow = host.attachShadow({
+          mode,
+          delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
+          clonable: tpl.hasAttribute("shadowrootclonable"),
+          serializable: tpl.hasAttribute("shadowrootserializable"),
+        });
+      } catch {
+        continue;
+      }
+      const declaredId = dom.shadowRootId(host._id);
+      if (declaredId >= 0) declarativeShadowRoots.add(declaredId);
+      try {
+        const content = tpl.content;
+        while (content && content.firstChild) shadow.appendChild(content.firstChild);
+        tpl.remove();
+      } catch {}
+      // Nested declarations become reachable only after the outer template content moves.
+      applyDeclarativeShadowRoots(shadow);
+    }
+  }
+  // A template's content is not in the document tree, so declarations inside it are only
+  // reachable by recursing into every remaining template.
+  let templates: Idl.NodeList | null = null;
+  try {
+    templates = root.querySelectorAll("template");
+  } catch {
+    return;
+  }
+  if (!templates) return;
+  for (let i = 0; i < templates.length; i++) {
+    const tpl = templates[i] as Element;
+    let content: Idl.DocumentFragment | null = null;
     try {
-      shadow = host.attachShadow({
-        mode,
-        delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
-      });
+      content = tpl.content ?? null;
     } catch {
       continue;
     }
-    const declaredId = dom.shadowRootId(host._id);
-    if (declaredId >= 0) declarativeShadowRoots.add(declaredId);
-    try {
-      const content = tpl.content;
-      while (content && content.firstChild) shadow.appendChild(content.firstChild);
-      tpl.remove();
-    } catch {}
-    // Nested declarations become reachable only after the outer template content moves.
-    applyDeclarativeShadowRoots(shadow);
+    if (content) applyDeclarativeShadowRoots(content);
   }
 }
+
+// element.ts and collections.ts call this through state to avoid an import cycle.
+setApplyDeclarativeShadowRoots(applyDeclarativeShadowRoots);
 
 export { HTMLSlotElement };

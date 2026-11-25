@@ -311,6 +311,16 @@ export function setDocumentId(id: number): void {
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
 
+export interface ShadowRootFlags {
+  delegatesFocus: boolean;
+  clonable: boolean;
+  serializable: boolean;
+}
+
+// The attachShadow() init flags for a root, by root id. A root without an entry reports
+// every flag false, which is what an omitted init member means.
+export const shadowRootFlags: Map<number, ShadowRootFlags> = new Map();
+
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();
@@ -564,6 +574,19 @@ export function parseFragmentInContext(...args: Parameters<ParseFragmentInContex
   wired(parseFragmentInContextFn, "parseFragmentInContext")(...args);
 }
 
+// element/shadow.ts owns the declarative conversion, but element.ts and collections.ts need it
+// for setHTMLUnsafe. element/shadow.ts imports element.ts, so a direct import there would cycle.
+type ApplyDeclarativeShadowRoots = typeof import("./element/shadow.js").applyDeclarativeShadowRoots;
+let applyDeclarativeShadowRootsFn: ApplyDeclarativeShadowRoots | null = null;
+export function setApplyDeclarativeShadowRoots(fn: ApplyDeclarativeShadowRoots): void {
+  applyDeclarativeShadowRootsFn = fn;
+}
+export function applyDeclarativeShadowRoots(
+  ...args: Parameters<ApplyDeclarativeShadowRoots>
+): void {
+  wired(applyDeclarativeShadowRootsFn, "applyDeclarativeShadowRoots")(...args);
+}
+
 type ScopedQuerySelector = typeof ScopedQuerySelectorImpl;
 type ScopedQuerySelectorAll = typeof ScopedQuerySelectorAllImpl;
 let scopedQuerySelectorFn: ScopedQuerySelector | null = null;
@@ -651,6 +674,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   cookieString = typeof cookies === "string" ? cookies : "";
   listenerRegistry.clear();
   shadowRootModes.clear();
+  shadowRootFlags.clear();
   declarativeShadowRoots.clear();
 
   documentImpl = null;

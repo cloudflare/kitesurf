@@ -4,7 +4,14 @@
 
 // Stores input dirty-state and runs form-control clone and attribute-change steps.
 
-import { dom, elementDocument } from "../../state.js";
+import {
+  dom,
+  elementDocument,
+  shadowRootFlags,
+  shadowRootModes,
+  shadowRootFor,
+} from "../../state.js";
+import { ELEMENT_NODE } from "../../constants.js";
 import { inputState, type InputControlState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import { computeStep, sanitizeValue } from "../../input-types.js";
@@ -12,7 +19,7 @@ import { markRuntimeCreatedScript, copyScriptStartedFlag } from "../../mutations
 import { asciiLowercaseFast } from "../reflect.js";
 import { resolveFormOwner } from "./listed.js";
 import { isHtmlTag } from "../html-tag.js";
-import type { NodeBase } from "../../node-base.js";
+import { NodeBase } from "../../node-base.js";
 import type { Element } from "../element.js";
 import type { HTMLInputElement } from "./input.js";
 
@@ -31,8 +38,57 @@ function runCloneStepsDeep(src: NodeBase | null, clone: NodeBase | null): void {
   }
 }
 
+interface ShadowHost {
+  attachShadow(init: {
+    mode: "open" | "closed";
+    delegatesFocus: boolean;
+    clonable: boolean;
+    serializable: boolean;
+  }): { appendChild(node: NodeBase): unknown };
+}
+
+// DOM "clone a node" step 2.4: a clonable shadow root clones with its host, even when the
+// host itself is cloned shallowly.
+function cloneClonableShadowRoot(src: NodeBase, clone: NodeBase): void {
+  if (src.nodeType !== ELEMENT_NODE || src._id < 0 || clone._id < 0) return;
+  let srcShadowId: number;
+  try {
+    srcShadowId = dom.shadowRootId(src._id);
+  } catch {
+    return;
+  }
+  if (srcShadowId < 0) return;
+  const flags = shadowRootFlags.get(srcShadowId);
+  if (!flags?.clonable) return;
+  const srcShadow = shadowRootFor(srcShadowId);
+  const host = clone as NodeBase & Partial<ShadowHost>;
+  if (!srcShadow || typeof host.attachShadow !== "function") return;
+
+  let cloneShadow: ReturnType<ShadowHost["attachShadow"]>;
+  try {
+    cloneShadow = host.attachShadow({
+      mode: shadowRootModes.get(srcShadowId) ?? "open",
+      delegatesFocus: flags.delegatesFocus,
+      clonable: true,
+      serializable: flags.serializable,
+    });
+  } catch {
+    return;
+  }
+
+  for (const child of Array.from(srcShadow.childNodes)) {
+    // Adopted-stylesheet mirrors are shim bookkeeping, not part of the root's tree.
+    if (child.nodeType === ELEMENT_NODE && (child as Element).hasAttribute("data-ks-adopted")) {
+      continue;
+    }
+    const childClone = child.cloneNode(true);
+    if (childClone instanceof NodeBase) cloneShadow.appendChild(childClone);
+  }
+}
+
 function runCloneSteps(src: NodeBase | null, clone: NodeBase | null): void {
   if (!src || !clone) return;
+  cloneClonableShadowRoot(src, clone);
   const tag = src.nodeName || src._info?.nodeName;
   if (tag === "SCRIPT") {
     try {
