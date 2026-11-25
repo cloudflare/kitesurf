@@ -5,6 +5,7 @@
 // Selects an element wrapper class from its HTML tag and namespace.
 
 import type { WrapperInfo } from "../node-base.js";
+import { HTML_NS } from "../constants.js";
 import { HTMLElement } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
@@ -221,9 +222,13 @@ function resolveElementClass(localName: string, namespaceURI: string | null): El
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;
   const raw = String(localName || "");
-  const mapped = TAG_TO_CLASS[tag];
+  // The HTML interface table has lowercase keys, so a non-lowercase local name in the HTML
+  // namespace must not fold to one. A null namespace keeps counting as HTML here.
+  // https://dom.spec.whatwg.org/#concept-element-interface
+  const tableMatches = namespaceURI !== HTML_NS || raw === tag;
+  const mapped = tableMatches ? TAG_TO_CLASS[tag] : undefined;
   if (mapped) return mapped;
-  if (KNOWN_PLAIN_TAGS.has(tag)) return HTMLElement;
+  if (tableMatches && KNOWN_PLAIN_TAGS.has(tag)) return HTMLElement;
   if (VALID_CUSTOM_NAME_RE.test(raw)) return HTMLElement;
   return HTMLUnknownElement;
 }

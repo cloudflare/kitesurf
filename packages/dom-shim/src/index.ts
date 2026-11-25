@@ -475,7 +475,15 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       } else {
         const elemNsEntry = elemNs.get(nodeId);
         const elemNsValue = elemNsEntry ? elemNsEntry.ns : HTML_NS;
-        const Cls = resolveElementClass(info.localName, elemNsValue);
+        // wasm only sees the lowercased HTML name, so the interface lookup takes the case the
+        // caller gave, kept in the qname. createElement keeps it whole; createElementNS drops
+        // its prefix. https://dom.spec.whatwg.org/#concept-element-interface
+        let interfaceName = info.localName;
+        if (elemNsEntry) {
+          const { qname } = elemNsEntry;
+          interfaceName = elemNsEntry.viaNS === false ? qname : qname.slice(qname.indexOf(":") + 1);
+        }
+        const Cls = resolveElementClass(interfaceName, elemNsValue);
         node = new Cls(nodeId, info, InternalElementCtorToken);
         if (elemNsValue === HTML_NS && (info.localName === "form" || info.localName === "select")) {
           node = makeNamedAccessProxy(node, info.localName);
