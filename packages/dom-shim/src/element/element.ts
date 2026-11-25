@@ -6,6 +6,7 @@
 
 import type { KsAttributeNamespace } from "../../../core/pkg/kitesurf_core";
 import type { WrapperInfo } from "../node-base.js";
+import { clearDisconnectedFocus } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { makeStyleDeclaration, type StyleDeclarationBackend } from "../style-declaration.js";
 import type { EventHandlerName } from "../event-handler-names.js";
@@ -626,6 +627,8 @@ class Element extends NodeBase implements Idl.Element {
     this.setAttribute("class", String(value));
   }
   get sheet(): Idl.CSSStyleSheet | null {
+    // CSSOM: a style or stylesheet link has no sheet while disconnected.
+    if (!this.isConnected) return null;
     const tag = this.tagName;
     if (tag === "STYLE") {
       return makeStyleSheetStub(this);
@@ -1376,6 +1379,7 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     recordOp({ kind: "setInnerHtml", node: this._id, ...parse });
+    clearDisconnectedFocus();
     // The replaced children are detached but still exist in wasm, so their ids are readable. A
     // dropped subtree captured and forgot its names already, so only the kept ones are left.
     for (const childId of oldChildIds) {

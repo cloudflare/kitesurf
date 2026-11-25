@@ -18,7 +18,6 @@ import {
   mintedNode,
   makeNodeList,
   makeHtmlCollection,
-  activeElement,
   readyState,
   cookieString,
   cookieWrites,
@@ -114,6 +113,7 @@ import {
   filterByQualifiedName,
   makeStyleSheetList,
   adoptedStyleSheets,
+  retargetActiveElement,
   toAdoptedSheets,
   type DocumentFragmentImpl,
   type HtmlCollectionCls,
@@ -772,9 +772,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const sheets = toAdoptedSheets(v);
     adoptedStyleSheets.splice(0, adoptedStyleSheets.length, ...sheets);
   }
-  // body when nothing has focus.
+  // The retargeted focus; body when nothing has focus.
   get activeElement() {
-    return activeElement || this.body || null;
+    return retargetActiveElement(this) || this.body || null;
   }
   get timeline(): ReturnType<typeof getDocumentTimeline> {
     return getDocumentTimeline();

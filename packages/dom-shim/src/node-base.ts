@@ -27,6 +27,8 @@ import {
   createElementNSInternal,
   createTextNodeInternal,
   inScriptlessDocument,
+  activeElement,
+  setActiveElement,
 } from "./state.js";
 import { recordOp, recordCdpMutation } from "./record.js";
 import {
@@ -113,6 +115,17 @@ import {
 } from "./window.js";
 
 const MAX_CONNECTED_NODE_ANCESTOR_HOPS = 8192;
+
+// A removal can disconnect the focused element; re-adding the host must not
+// silently restore focus, so the removal clears it instead.
+export function clearDisconnectedFocus(): void {
+  if (activeElement && !activeElement.isConnected) {
+    setActiveElement(null);
+    try {
+      dom.clearFocus();
+    } catch {}
+  }
+}
 
 function notifyConnectedCallbacks(child: NodeBase): void {
   const hook = ksInternals.notifyConnected;
@@ -1035,6 +1048,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (observed && (existing.length > 0 || added.length > 0)) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    clearDisconnectedFocus();
   }
   get childNodes(): NodeListCls<NodeBase> {
     return ownChildNodes(this);
@@ -1520,6 +1534,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
+    clearDisconnectedFocus();
     return child;
   }
   replaceChild<T extends NodeBase>(newChild: NodeBase, oldChild: T): T {
@@ -1637,6 +1652,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
+    clearDisconnectedFocus();
     return oldChild;
   }
   before(...nodes: Array<NodeBase | string>): void {

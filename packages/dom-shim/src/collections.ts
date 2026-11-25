@@ -21,12 +21,14 @@ import {
   elementDocument,
   setCollectionsClasses,
   shadowRootModes,
+  isShadowRootNode,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
   parseCounterStyleRule,
   createElementInternal,
   createDocumentFragmentInternal,
+  activeElement,
   type RuleStyleDeclarationStore,
   type NodeListSeqKey,
 } from "./state.js";
@@ -61,7 +63,8 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees } from "./node-base.js";
+import type { DetachedDocument } from "./document.js";
+import { clearDisconnectedFocus, cloneWrapper, dropUnwrappedSubtrees } from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 function ksState() {
@@ -422,13 +425,45 @@ Object.defineProperty(DocumentFragmentImpl.prototype, "tagName", {
   configurable: true,
 });
 
+// A retargeting walk crosses one boundary per nested shadow root; a cycle is
+// impossible, so this only bounds a corrupted host chain.
+const MAX_ACTIVE_ELEMENT_RETARGET_HOPS = 64;
+
+// The focused element as contextRoot sees it: HTML §6.6.4 with the DOM §4.2.1
+// retargeting algorithm. Focus that left the document is cleared, not reported.
+export function retargetActiveElement(contextRoot: NodeBase): Element | null {
+  const focused = activeElement;
+  if (!focused) return null;
+  if (!focused.isConnected) {
+    clearDisconnectedFocus();
+    return null;
+  }
+
+  const ancestorRoots = new Set<unknown>();
+  let root: NodeBase | DetachedDocument | null = contextRoot;
+  for (let i = 0; i < MAX_ACTIVE_ELEMENT_RETARGET_HOPS && root; i++) {
+    ancestorRoots.add(root);
+    if (!isShadowRootNode(root) || !root.host) break;
+    root = root.host.getRootNode();
+  }
+
+  let candidate: Element = focused;
+  for (let i = 0; i < MAX_ACTIVE_ELEMENT_RETARGET_HOPS; i++) {
+    const candidateRoot = candidate.getRootNode();
+    if (!isShadowRootNode(candidateRoot) || ancestorRoots.has(candidateRoot)) break;
+    if (!candidateRoot.host) return null;
+    candidate = candidateRoot.host;
+  }
+  return candidate.getRootNode() === contextRoot ? candidate : null;
+}
+
 // A shadow root backed by the wasm ShadowRoot node (attachShadow). It
 // extends the fragment class so nodeType, nodeName and the queries fit.
 // ShadowRoot has no constructor, so `new ShadowRoot()` throws; internal
 // mints flip a one-shot token (mintShadowRoot).
 let __shadowRootAllowConstruct = false;
 // root.styleSheets is [SameObject].
-const shadowStyleSheets = new WeakMap<ShadowRootImpl, EmptyStyleSheetList>();
+const shadowStyleSheets = new WeakMap<ShadowRootImpl, Idl.StyleSheetList>();
 const shadowAdoptedStyleSheets = new WeakMap<ShadowRootImpl, AdoptedStyleSheets>();
 class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   constructor(nodeId: number, info: WrapperInfo) {
@@ -470,15 +505,15 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   get serializable() {
     return false;
   }
-  // Focus inside shadow trees is not modelled.
-  get activeElement() {
-    return null;
+  // Focus inside this shadow tree, retargeted to its boundary.
+  get activeElement(): Element | null {
+    return retargetActiveElement(this);
   }
-  // Per-shadow-root sheets are not enumerated, so the list is always empty.
-  get styleSheets(): EmptyStyleSheetList {
+  // The root's own <style> and stylesheet <link> elements, in tree order.
+  get styleSheets(): Idl.StyleSheetList {
     let sheets = shadowStyleSheets.get(this);
     if (!sheets) {
-      sheets = new EmptyStyleSheetList();
+      sheets = makeShadowStyleSheetList(this);
       shadowStyleSheets.set(this, sheets);
     }
     return sheets;
@@ -520,16 +555,108 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   }
 }
 
-// The minimal StyleSheetList shape a shadow root's styleSheets needs.
-class EmptyStyleSheetList implements Idl.StyleSheetList {
-  readonly length = 0;
+// The live StyleSheetList behind a shadow root's styleSheets. The prototype
+// serves item() and @@iterator; the proxy in makeShadowStyleSheetList answers
+// length and the indexes from the current tree.
+class ShadowStyleSheetListCls implements Idl.StyleSheetList {
   readonly [index: number]: Idl.CSSStyleSheet;
-  item(_i: number): Idl.CSSStyleSheet | null {
-    return null;
+  get length(): number {
+    return readShadowStyleSheets(this).length;
   }
-  [Symbol.iterator](): Iterator<Idl.CSSStyleSheet> {
-    return [][Symbol.iterator]();
+  item(index: number): Idl.CSSStyleSheet | null {
+    const sheets = readShadowStyleSheets(this);
+    const i = Number(index) >>> 0;
+    return i < sheets.length ? sheets[i] : null;
   }
+  [Symbol.iterator](): ArrayIterator<Idl.CSSStyleSheet> {
+    return readShadowStyleSheets(this)[Symbol.iterator]();
+  }
+}
+const shadowStyleSheetReaders = new WeakMap<object, () => CSSStyleSheetCtor[]>();
+
+function readShadowStyleSheets(list: object): CSSStyleSheetCtor[] {
+  const read = shadowStyleSheetReaders.get(list);
+  if (!read) throw new TypeError("Illegal invocation");
+  return read();
+}
+
+// Depth-first tree order, staying inside the root: wasm keeps a shadow root
+// out of its host's children, so the walk never enters a nested tree.
+function collectShadowStyleSheets(root: ShadowRootImpl): CSSStyleSheetCtor[] {
+  if (!root.isConnected) return [];
+  const sheets: CSSStyleSheetCtor[] = [];
+  const pending: number[] = [];
+  pushReversed(pending, dom.childIds(root._id));
+  while (pending.length > 0) {
+    const id = pending.pop();
+    if (id === undefined) break;
+    const node = elementFor(id);
+    // Only an element has element children, so a text or comment ends the walk.
+    if (!node) continue;
+    const sheet = styleSheetOfNode(node);
+    if (sheet) sheets.push(sheet);
+    pushReversed(pending, dom.childIds(id));
+  }
+  return sheets;
+}
+
+function pushReversed(out: number[], ids: Uint32Array): void {
+  for (let i = ids.length - 1; i >= 0; i--) out.push(ids[i]);
+}
+
+// A <style>, or a <link> whose rel tokens include stylesheet. Adopted-sheet
+// mirrors are real <style> children of the root but are not its own sheets.
+function styleSheetOfNode(node: Element): CSSStyleSheetCtor | null {
+  if (node.tagName === "STYLE") {
+    return node.hasAttribute("data-ks-adopted") ? null : makeStyleSheetStub(node);
+  }
+  if (node.tagName === "LINK") {
+    const rel = (node.getAttribute("rel") || "").toLowerCase();
+    return rel.split(/\s+/).includes("stylesheet") ? makeStyleSheetStub(node) : null;
+  }
+  return null;
+}
+
+function makeShadowStyleSheetList(root: ShadowRootImpl): Idl.StyleSheetList {
+  const read = () => collectShadowStyleSheets(root);
+  const target: ShadowStyleSheetListCls = Object.create(ShadowStyleSheetListCls.prototype);
+  const proxy = new Proxy(target, {
+    get(t, prop, receiver) {
+      if (prop === "length") return read().length;
+      if (isIndexKey(prop)) {
+        const sheets = read();
+        const index = Number(prop);
+        return index < sheets.length ? sheets[index] : undefined;
+      }
+      return Reflect.get(t, prop, receiver);
+    },
+    has(t, prop) {
+      if (prop === "length") return true;
+      if (isIndexKey(prop)) return Number(prop) < read().length;
+      return prop in t;
+    },
+    ownKeys(t) {
+      const sheets = read();
+      const keys: (string | symbol)[] = [];
+      for (let i = 0; i < sheets.length; i++) keys.push(String(i));
+      const seen = new Set(keys);
+      for (const key of Reflect.ownKeys(t)) {
+        if (!seen.has(key)) keys.push(key);
+      }
+      return keys;
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (isIndexKey(prop)) {
+        const index = Number(prop);
+        const sheets = read();
+        if (index < sheets.length) return indexDescriptor(sheets[index]);
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+  });
+  shadowStyleSheetReaders.set(target, read);
+  shadowStyleSheetReaders.set(proxy, read);
+  return proxy;
 }
 
 function mintShadowRoot(nodeId: number, info: WrapperInfo): ShadowRootImpl {
