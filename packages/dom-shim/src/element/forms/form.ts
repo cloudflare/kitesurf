@@ -5,10 +5,13 @@
 // Implements form ownership, associated-control collections, and submit/reset behavior.
 
 import type * as Idl from "../../idl/types.generated.js";
-import { HTML_NS } from "../../constants.js";
+import {
+  DOCUMENT_POSITION_FOLLOWING,
+  DOCUMENT_POSITION_PRECEDING,
+  HTML_NS,
+} from "../../constants.js";
 import {
   makeHtmlCollection,
-  elementDocument,
   HTMLFormControlsCollectionCls,
   makeNodeList,
   ksGlobal,
@@ -33,7 +36,7 @@ import {
   defineReflectedBoolean,
 } from "../reflect.js";
 import { inputTypeOf, inputStateOf, ksPushInputText } from "./input-state.js";
-import { formListedDescendants, isFormListed } from "./listed.js";
+import { formListedDescendants, isFormListed, resolveFormOwner } from "./listed.js";
 import { selectOptions, resyncSelectLabel } from "./select-options.js";
 import {
   namedTargetIframe,
@@ -131,6 +134,51 @@ function resetSelect(select: HTMLSelectElement) {
   resyncSelectLabel(select);
 }
 
+interface QuerySelectorTree {
+  querySelectorAll(selector: string): ArrayLike<Element>;
+}
+
+// A document, detached document or shadow root queries only its own tree.
+function isQuerySelectorTree(root: object): root is QuerySelectorTree {
+  return typeof Reflect.get(root, "querySelectorAll") === "function";
+}
+
+// Tree order, for merging a form's descendants with the controls outside it.
+function compareTreeOrder(a: Element, b: Element): number {
+  const position = a.compareDocumentPosition(b);
+  if (position & DOCUMENT_POSITION_FOLLOWING) return -1;
+  if (position & DOCUMENT_POSITION_PRECEDING) return 1;
+  return 0;
+}
+
+// A control belongs to the form when the engine's ownership walk lands on it. Compute it here:
+// a control's form getter is page-patchable, and not every listed interface exposes one.
+function isOwnedBy(control: Element, form: HTMLFormElement): boolean {
+  const owner = resolveFormOwner(control);
+  return owner !== null && formBehindProxy(owner) === form;
+}
+
+// Controls outside the form associate through its ID, so they come from the form's own tree:
+// a shadow root's externals are not the document's.
+function externalFormControls(
+  form: HTMLFormElement,
+  formId: string,
+  seen: Set<Element>,
+): Element[] {
+  const root = form.getRootNode();
+  if (!isQuerySelectorTree(root)) return [];
+  try {
+    const matches = Array.from(root.querySelectorAll("[form]"));
+    // Compare the attribute value, never a selector built from the ID.
+    return matches.filter(
+      (e) =>
+        !seen.has(e) && e.getAttribute("form") === formId && isFormListed(e) && isOwnedBy(e, form),
+    );
+  } catch {
+    return [];
+  }
+}
+
 interface HTMLFormElement extends Pick<Idl.HTMLFormElement, "rel"> {}
 
 class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
@@ -139,32 +187,24 @@ class HTMLFormElement extends HTMLElement implements Idl.HTMLFormElement {
     const form = formBehindProxy(this);
     const cached = elementsCollections.get(form);
     if (cached) return cached;
-    const ownedHere = (control: Element): boolean => {
-      const owner = control.form;
-      return !!owner && formBehindProxy(owner) === form;
-    };
     const coll = makeHtmlCollection<HTMLFormControlsCollection>(() => {
       const out: Element[] = [];
       const seen = new Set<Element>();
       for (const control of formListedDescendants(form)) {
-        if (ownedHere(control)) {
-          out.push(control);
-          seen.add(control);
-        }
+        if (!isOwnedBy(control, form)) continue;
+        out.push(control);
+        seen.add(control);
       }
       const formId = elementAttributes.get.call(form, "id");
-      if (formId) {
-        const doc = elementDocument(form);
-        try {
-          const externals = doc.querySelectorAll(`[form="${formId}"]`);
-          for (const e of externals) {
-            if (!seen.has(e) && isFormListed(e) && ownedHere(e)) {
-              out.push(e);
-              seen.add(e);
-            }
-          }
-        } catch {}
+      let addedExternal = false;
+      if (formId && form.isConnected) {
+        for (const e of externalFormControls(form, formId, seen)) {
+          out.push(e);
+          seen.add(e);
+          addedExternal = true;
+        }
       }
+      if (addedExternal) out.sort(compareTreeOrder);
       return out;
     }, HTMLFormControlsCollectionCls);
     elementsCollections.set(form, coll);

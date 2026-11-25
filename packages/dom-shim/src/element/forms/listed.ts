@@ -5,7 +5,6 @@
 // Resolves form owners and collects the controls listed by a form.
 
 import type * as Idl from "../../idl/types.generated.js";
-import { elementDocument } from "../../state.js";
 import { formBehindProxy } from "../../registries.js";
 import { htmlTagOf, isHtmlTag } from "../html-tag.js";
 import type { Element } from "../element.js";
@@ -18,12 +17,28 @@ import type { HTMLOutputElement } from "./output.js";
 import type { HTMLSelectElement } from "./select.js";
 import type { HTMLTextAreaElement } from "./textarea.js";
 
+interface IdLookupTree {
+  getElementById(id: string): Element | null;
+}
+
+// A document, detached document or shadow root keeps an ID map over its own tree.
+function isIdLookupTree(root: object): root is IdLookupTree {
+  return typeof Reflect.get(root, "getElementById") === "function";
+}
+
+// https://html.spec.whatwg.org/#reset-the-form-owner
 function resolveFormOwner(control: Element): HTMLFormElement | null {
   const ref = control.getAttribute("form");
-  if (ref) {
-    const doc = elementDocument(control);
-    const owner = doc.getElementById(ref);
-    if (isHtmlTag(owner, "form")) return owner;
+  if (ref !== null) {
+    // A present form attribute decides the owner outright: an empty or unmatched
+    // value never falls back to an ancestor form.
+    if (ref === "" || !control.isConnected) return null;
+    // The ID names an element in the control's own tree, so a control in a shadow
+    // root or a detached tree never resolves a form in the document.
+    const root = control.getRootNode();
+    if (!isIdLookupTree(root)) return null;
+    const owner = root.getElementById(ref);
+    return isHtmlTag(owner, "form") ? owner : null;
   }
   let n = control.parentNode;
   while (n) {
