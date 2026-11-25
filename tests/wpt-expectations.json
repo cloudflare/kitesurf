@@ -2686,8 +2686,8 @@
     "reason": "T18 enrollment (css-display): 0/4 subtests pass"
   },
   "/css/css-display/textarea-display.html": {
-    "expected": "FAIL",
-    "reason": "T18 enrollment (css-display): 0/1 subtests pass"
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: the UA sheet now gives textarea display: inline-block like input (HTML rendering section)."
   },
   "/css/css-flexbox/break-nested-float-in-flex-item-001-print.html": {
     "expected": "PASS",
@@ -8016,8 +8016,8 @@
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/variable-invalidation.html": {
-    "expected": "FAIL",
-    "reason": "T18 enrollment (css-variables): 0/4 subtests pass"
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: inline style.setProperty honours its priority argument and removeProperty returns the value without !important."
   },
   "/css/css-variables/variable-presentation-attribute.html": {
     "expected": "FAIL",
@@ -8681,8 +8681,8 @@
     "reason": "CSS zoom is not implemented, so client* are not divided by the effective zoom."
   },
   "/css/cssom-view/dom-element-scroll.html": {
-    "expected": "FAIL",
-    "reason": "3/4 subtests pass. Remaining fail: 'Element test for not having scrolling box' expects scrollLeft writes on an element WITHOUT a scroll container to NOT take effect. Our setter no-ops correctly for overflow:visible BUT this fixture uses 'display: inline' which we treat as overflowsX=false (correct). The fail is actually that the test queries an element where overflowsX returns true under our model but Chrome's model says no scroll container \u2014 display: inline disqualifies even with overflow:auto."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: scrollTo, scroll and scrollBy gate each axis on the computed overflow, matching the scrollLeft/scrollTop setters."
   },
   "/css/cssom-view/element-scroll-arguments.html": {
     "expected": "PASS",
@@ -10974,8 +10974,8 @@
     "reason": null
   },
   "/dom/nodes/NodeList-live-mutations.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: length is an accessor on the NodeList prototype, so it is no longer reported as an own property."
   },
   "/dom/nodes/NodeList-static-length-getter-tampered-1.html": {
     "expected": "TIMEOUT",
@@ -11062,8 +11062,8 @@
     "reason": null
   },
   "/dom/nodes/ParentNode-replaceChildren.html": {
-    "expected": "FAIL",
-    "reason": "Three Document.replaceChildren() subtests throw HierarchyRequestError: the pre-insertion check counts the existing doctype or element that replaceChildren removes. FAILs on main and in 3/3 local runs."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: a detached document validates replaceChildren against the prospective children, expands fragments and routes doctypes."
   },
   "/dom/nodes/ProcessingInstruction-escapes-1.xhtml": {
     "expected": "FAIL",
@@ -12811,12 +12811,12 @@
     "reason": null
   },
   "/fetch/api/headers/header-values-normalize.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: XMLHttpRequest.setRequestHeader validates the name as an HTTP token and normalizes the value per Fetch."
   },
   "/fetch/api/headers/header-values.any.html": {
-    "expected": "FAIL",
-    "reason": "doom-on-kitesurf fetch-backed XHR: the XHR echo leg completes so the harness finishes (was TIMEOUT). Remaining failures are header-value normalization details."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: XMLHttpRequest.setRequestHeader validates the name as an HTTP token and normalizes the value per Fetch, so the invalid-value legs now throw SyntaxError."
   },
   "/fetch/api/headers/headers-basic.any.html": {
     "expected": "FAIL",
@@ -16918,8 +16918,8 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/custom-attrs.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: dataset addresses the null-namespace attribute instead of matching the first attribute by local name."
   },
   "/html/dom/elements/global-attributes/data_unicode_attr.html": {
     "expected": "PASS",
@@ -17390,8 +17390,8 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/lang-attribute.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: :lang() reads lang only on HTML/SVG/MathML elements and gives xml:lang precedence."
   },
   "/html/dom/elements/global-attributes/lang-xmllang-01.html": {
     "expected": "FAIL",
@@ -17450,16 +17450,16 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/html/dom/elements/global-attributes/the-translate-attribute-007.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: translate reflects the HTML translation mode, inheriting through parentElement and defaulting to true."
   },
   "/html/dom/elements/global-attributes/the-translate-attribute-008.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/dom/elements/global-attributes/the-translate-attribute-009.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: translate reflects the HTML translation mode, inheriting through parentElement and defaulting to true."
   },
   "/html/dom/elements/global-attributes/the-translate-attribute-010.html": {
     "expected": "PASS",
@@ -17478,16 +17478,16 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/translate-enumerated-ascii-case-insensitive.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: translate parses yes/no with ASCII-only case folding, so a non-ASCII lookalike inherits instead of matching."
   },
   "/html/dom/elements/global-attributes/translate-inherit-no-parent-element.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: translate falls back to translate-enabled when there is no parent element, and never crosses a shadow root."
   },
   "/html/dom/elements/global-attributes/translate-non-html-translation-mode.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: a non-HTML element cannot set a translation mode with its lang attribute, so it inherits from the nearest HTML ancestor."
   },
   "/html/dom/elements/name-content-attribute-and-property.html": {
     "expected": "PASS",
@@ -18739,8 +18739,8 @@
     "reason": null
   },
   "/html/semantics/forms/the-form-element/form-elements-filter.html": {
-    "expected": "FAIL",
-    "reason": "1/2 pass. Remaining: form.elements must include every listed-element type (output1 / select1 / textarea1 / etc.) \u2014 our HTMLFormControlsCollection now indexes by name, but the WPT also exercises attachShadow + slotted-control inclusion which is shadow-DOM territory. Out of scope per AGENTS.md."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: form.elements merges externally associated controls in tree order and resolves a form owner inside the control tree."
   },
   "/html/semantics/forms/the-form-element/form-elements-interfaces-01.html": {
     "expected": "PASS",
@@ -20340,8 +20340,8 @@
     "reason": "Focus tracking inside shadow trees not implemented (kitesurf has no notion of a focused element in a shadow root)."
   },
   "/shadow-dom/form-control-form-attribute.html": {
-    "expected": "FAIL",
-    "reason": "2/3 subtests. Form-control association crosses shadow boundaries in kitesurf \u2014 form-element and input.list lookup should stop at the shadow root but currently walks up the raw DOM tree."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: a form attribute resolves its ID inside the control's own tree and never falls back to an ancestor form, so shadow-tree controls associate correctly."
   },
   "/shadow-dom/host-with-namespace.xhtml": {
     "expected": "TIMEOUT",
@@ -23412,8 +23412,8 @@
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; 22/28 subtests). First failing subtest: container: 0 \u2014 assert_equals: offsetTop expected 2 but got -2 Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/cssom-view/offsetParent-fixed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: position: fixed resolves offsetParent to the nearest ancestor that establishes its containing block."
   },
   "/css/cssom-view/offsetParent-block-in-inline.html": {
     "expected": "PASS",
@@ -23504,8 +23504,8 @@
     "reason": null
   },
   "/css/css-lists/counter-reset-increment-overflow-underflow.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: an increment that overflows i32 leaves the counter unchanged instead of clamping to i32::MAX/i32::MIN."
   },
   "/css/css-lists/counter-reset-increment-set-display-contents.html": {
     "expected": "FAIL",
@@ -23528,8 +23528,8 @@
     "reason": null
   },
   "/css/css-lists/counter-reset-reversed-list-item.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: a reversed list-item origin counts its own implicit -1 increment when choosing its auto start."
   },
   "/css/css-lists/counter-reset-reversed-multiple.html": {
     "expected": "PASS",
