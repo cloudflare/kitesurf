@@ -33,6 +33,7 @@ import {
   createCommentInternal,
   createDocumentFragmentInternal,
   opts,
+  runCloneSteps,
 } from "./state.js";
 import { scrollOffset } from "./layout/scroll.js";
 import {
@@ -132,6 +133,7 @@ import {
   type CommentNode,
   DocumentTypeNode,
   cloneWrapper,
+  cloneTemplateContent,
   assertDocumentInsertAllowed,
   compareDocumentPosition,
   documentBaseURI,
@@ -545,7 +547,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return node;
   }
 
-  // Partial importNode: elements, text, comments, attrs and fragments.
+  // Partial importNode: elements, text, comments, PIs, attrs and fragments.
   // The clone is not in xmlOwned, so tagName follows HTML rules.
   importNode(
     node: NodeBase,
@@ -556,6 +558,8 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     if (isShadowRootNode(node)) {
       throw new DOMException("importNode: cannot import a ShadowRoot", "NotSupportedError");
     }
+    // deep is either a boolean or ImportNodeOptions; selfOnly means "no children".
+    const cloneChildren = typeof deep === "object" ? deep?.selfOnly !== true : Boolean(deep);
     if (node.nodeType === ELEMENT_NODE) {
       // An element clones through createElementNS, which records its
       // namespace and qualified name; only attribute names and values are
@@ -569,13 +573,23 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       try {
         copyImportedAttributes(el, clone);
       } catch {}
-      if (deep && node.childNodes) {
+      // DOM §4.2.5: importing runs the clone steps, so a clonable shadow root, form
+      // state and script state come across even for a shallow import.
+      try {
+        runCloneSteps(node, clone);
+      } catch {}
+      if (cloneChildren && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const child = node.childNodes[i];
           const childClone = this.importNode(child, true);
           // A child is never a document, so its import is a wrapper (with an _id).
           if (childClone && "_id" in childClone) clone.appendChild(childClone);
         }
+        // A template's materialized .content is not in its child list; its own cloning
+        // steps deep-copy it, including templates nested inside it.
+        try {
+          cloneTemplateContent(node, clone);
+        } catch {}
       }
       return clone;
     }
@@ -584,6 +598,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     if (node.nodeType === COMMENT_NODE) {
       return this.createComment(node.nodeValue || "");
+    }
+    if (node.nodeType === PROCESSING_INSTRUCTION_NODE) {
+      return this.createProcessingInstruction(node.nodeName, node.nodeValue || "");
     }
     if (node.nodeType === ATTRIBUTE_NODE) {
       // Attr. AttrCls.cloneNode copies namespace, prefix, localName and value
@@ -594,7 +611,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     }
     if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
       const frag = this.createDocumentFragment();
-      if (deep && node.childNodes) {
+      if (cloneChildren && node.childNodes) {
         for (let i = 0; i < node.childNodes.length; i++) {
           const childClone = this.importNode(node.childNodes[i], true);
           // A child is never a document, so its import is a wrapper (with an _id).

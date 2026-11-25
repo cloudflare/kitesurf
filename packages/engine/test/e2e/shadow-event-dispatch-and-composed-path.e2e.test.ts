@@ -647,3 +647,136 @@ test("light-DOM propagation and closed-tree visibility are unchanged", async ({ 
     "window",
   ]);
 });
+
+test("shadowRoot.id is an expando and retargeted hosts are AT_TARGET", async ({ page }) => {
+  await setContent(page, "<!doctype html><html><body></body></html>");
+
+  const report = (await page.evaluate(() => {
+    // DocumentFragment and ShadowRoot have no id attribute per spec. Element.prototype.id
+    // reads and writes a wasm attribute they do not have, so it is shadowed to an expando.
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = host.attachShadow({ mode: "closed" });
+    const fragment = document.createDocumentFragment();
+    const idOf = (node: object): unknown => Reflect.get(node, "id");
+    const setId = (node: object, value: unknown): void => {
+      Reflect.set(node, "id", value);
+    };
+    const dropId = (node: object): void => {
+      Reflect.deleteProperty(node, "id");
+    };
+    const ownsId = (node: object): boolean => Object.prototype.hasOwnProperty.call(node, "id");
+
+    const before = {
+      rootIsUndefined: idOf(root) === undefined,
+      fragmentIsUndefined: idOf(fragment) === undefined,
+      rootOwnsId: ownsId(root),
+    };
+    setId(root, "sr");
+    setId(fragment, "frag");
+    const afterWrite = {
+      root: idOf(root),
+      fragment: idOf(fragment),
+      rootOwnsId: ownsId(root),
+    };
+    setId(root, "sr2");
+    const afterUpdate = idOf(root);
+    dropId(root);
+    const afterDelete = { rootIsUndefined: idOf(root) === undefined, rootOwnsId: ownsId(root) };
+
+    // Negative control: a light-DOM Element.id still reflects the id attribute.
+    const light = document.createElement("div");
+    light.id = "light";
+    const elementIdAfterSet = light.id;
+    light.setAttribute("id", "attr");
+    const elementIdAfterAttr = light.id;
+
+    // WPT capturing-and-bubbling-event-listeners-across-shadow-trees.html test2: the host is
+    // AT_TARGET in both passes because the target retargets to it.
+    const test2 = document.createElement("div");
+    document.body.append(test2);
+    const phaseHost = test2.appendChild(document.createElement("div"));
+    const phaseRoot = phaseHost.attachShadow({ mode: "open" });
+    const phaseTarget = phaseRoot.appendChild(document.createElement("span"));
+
+    const order: string[] = [];
+    const log = (name: string, capture: boolean) => (event: Event) => {
+      order.push(`${name}(${capture ? "cap" : "bub"},${event.eventPhase})`);
+    };
+    // Bubble listeners are registered first: registration order must not change the pass order.
+    phaseTarget.addEventListener("phase", log("target", false));
+    phaseTarget.addEventListener("phase", log("target", true), true);
+    phaseRoot.addEventListener("phase", log("shadowRoot", false));
+    phaseRoot.addEventListener("phase", log("shadowRoot", true), true);
+    phaseHost.addEventListener("phase", log("host", false));
+    phaseHost.addEventListener("phase", log("host", true), true);
+    test2.addEventListener("phase", log("test2", false));
+    test2.addEventListener("phase", log("test2", true), true);
+    phaseTarget.dispatchEvent(new Event("phase", { bubbles: true, composed: true }));
+
+    // A composed, non-bubbling event still runs capture and bubble listeners at the target and
+    // at each retargeted host, but not at the shadow root or the light ancestors.
+    const nonBubbling: string[] = [];
+    const logNon = (name: string, capture: boolean) => (event: Event) => {
+      nonBubbling.push(`${name}(${capture ? "cap" : "bub"},${event.eventPhase})`);
+    };
+    phaseTarget.addEventListener("nb", logNon("target", true), true);
+    phaseTarget.addEventListener("nb", logNon("target", false));
+    phaseRoot.addEventListener("nb", logNon("shadowRoot", true), true);
+    phaseRoot.addEventListener("nb", logNon("shadowRoot", false));
+    phaseHost.addEventListener("nb", logNon("host", true), true);
+    phaseHost.addEventListener("nb", logNon("host", false));
+    test2.addEventListener("nb", logNon("test2", true), true);
+    test2.addEventListener("nb", logNon("test2", false));
+    phaseTarget.dispatchEvent(new Event("nb", { bubbles: false, composed: true }));
+
+    return {
+      before,
+      afterWrite,
+      afterUpdate,
+      afterDelete,
+      elementIdAfterSet,
+      elementIdAfterAttr,
+      order,
+      nonBubbling,
+    };
+  })) as {
+    before: { rootIsUndefined: boolean; fragmentIsUndefined: boolean; rootOwnsId: boolean };
+    afterWrite: { root: unknown; fragment: unknown; rootOwnsId: boolean };
+    afterUpdate: unknown;
+    afterDelete: { rootIsUndefined: boolean; rootOwnsId: boolean };
+    elementIdAfterSet: string;
+    elementIdAfterAttr: string;
+    order: string[];
+    nonBubbling: string[];
+  };
+
+  expect(report.before).toEqual({
+    rootIsUndefined: true,
+    fragmentIsUndefined: true,
+    rootOwnsId: false,
+  });
+  expect(report.afterWrite).toEqual({ root: "sr", fragment: "frag", rootOwnsId: true });
+  expect(report.afterUpdate).toBe("sr2");
+  expect(report.afterDelete).toEqual({ rootIsUndefined: true, rootOwnsId: false });
+  expect(report.elementIdAfterSet).toBe("light");
+  expect(report.elementIdAfterAttr).toBe("attr");
+  expect(report.order).toEqual([
+    "test2(cap,1)",
+    "host(cap,2)",
+    "shadowRoot(cap,1)",
+    "target(cap,2)",
+    "target(bub,2)",
+    "shadowRoot(bub,3)",
+    "host(bub,2)",
+    "test2(bub,3)",
+  ]);
+  expect(report.nonBubbling).toEqual([
+    "test2(cap,1)",
+    "host(cap,2)",
+    "shadowRoot(cap,1)",
+    "target(cap,2)",
+    "target(bub,2)",
+    "host(bub,2)",
+  ]);
+});

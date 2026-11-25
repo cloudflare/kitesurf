@@ -139,6 +139,70 @@ test("a deep clone of unmaterialized template content copies it once", async ({ 
   });
 });
 
+test("importNode copies nested template content and honours selfOnly", async ({ page }) => {
+  await setContent(page, "<!doctype html><html><body></body></html>");
+
+  const result = await page.evaluate(() => {
+    // createTestTree shape: the imported content holds an element with a nested template.
+    const outer = document.createElement("template");
+    outer.innerHTML =
+      '<div id="outerHost"><template id="inner"><span id="innerTarget">x</span></template></div>';
+    const sourceInner = outer.content.querySelector("#inner") as HTMLTemplateElement;
+    // Materialize the nested content: importing must copy it, not the empty child list.
+    void sourceInner.content;
+
+    const imported = document.importNode(outer.content, true);
+    const importedInner = imported.querySelector("#inner") as HTMLTemplateElement | null;
+
+    // selfOnly imports the element alone: no children and no template content.
+    const host = document.createElement("div");
+    host.innerHTML = '<p id="child">c</p><template id="tpl"><b id="deep">d</b></template>';
+    const tpl = host.querySelector("#tpl") as HTMLTemplateElement;
+    void tpl.content;
+    const selfOnlyHost = document.importNode(host, { selfOnly: true });
+    const selfOnlyTemplate = document.importNode(tpl, { selfOnly: true });
+    // Negative control: the default deep import still copies children and content.
+    const deepHost = document.importNode(host, true);
+    const deepTemplate = deepHost.querySelector("#tpl") as HTMLTemplateElement | null;
+
+    const pi = document.createProcessingInstruction("target", "data");
+    const importedPi = document.importNode(pi);
+
+    return {
+      importedContentChildren: imported.childNodes.length,
+      importedInnerTarget: importedInner?.content.querySelector("#innerTarget")?.id ?? null,
+      importedInnerText: importedInner?.content.querySelector("#innerTarget")?.textContent ?? null,
+      importedInnerIsCopy:
+        importedInner?.content.querySelector("#innerTarget") !==
+        sourceInner.content.querySelector("#innerTarget"),
+      sourceInnerTarget: sourceInner.content.querySelector("#innerTarget")?.id ?? null,
+      selfOnlyHostChildren: selfOnlyHost.childNodes.length,
+      selfOnlyTemplateContent: selfOnlyTemplate.content.childNodes.length,
+      deepHostChildren: deepHost.childNodes.length,
+      deepTemplateTarget: deepTemplate?.content.querySelector("#deep")?.id ?? null,
+      importedPi: {
+        nodeType: importedPi.nodeType,
+        target: importedPi.target,
+        data: importedPi.data,
+        isCopy: importedPi !== pi,
+      },
+    };
+  });
+
+  expect(result).toEqual({
+    importedContentChildren: 1,
+    importedInnerTarget: "innerTarget",
+    importedInnerText: "x",
+    importedInnerIsCopy: true,
+    sourceInnerTarget: "innerTarget",
+    selfOnlyHostChildren: 0,
+    selfOnlyTemplateContent: 0,
+    deepHostChildren: 2,
+    deepTemplateTarget: "deep",
+    importedPi: { nodeType: 7, target: "target", data: "data", isCopy: true },
+  });
+});
+
 test("slots exclude ProcessingInstruction children and keep Element and Text", async ({ page }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
 

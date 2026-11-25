@@ -427,6 +427,24 @@ Object.defineProperty(DocumentFragmentImpl.prototype, "tagName", {
   configurable: true,
 });
 
+// id is not on DocumentFragment or ShadowRoot per spec; shadow Element.prototype.id so
+// reads return undefined and writes create a normal own expando property.
+Object.defineProperty(DocumentFragmentImpl.prototype, "id", {
+  get: function id() {
+    return undefined;
+  },
+  set: function id(value: unknown) {
+    Object.defineProperty(this, "id", {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  },
+  enumerable: false,
+  configurable: true,
+});
+
 // A retargeting walk crosses one boundary per nested shadow root; a cycle is
 // impossible, so this only bounds a corrupted host chain.
 const MAX_ACTIVE_ELEMENT_RETARGET_HOPS = 64;

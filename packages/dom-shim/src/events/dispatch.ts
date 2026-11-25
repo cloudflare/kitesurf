@@ -693,37 +693,28 @@ function dispatchOnKeyInnerUnsafe(
   }
   state.path = pathTargets;
 
-  state.eventPhase = 1;
-  for (let i = path.length - 1; i > 0; i--) {
+  // Pass 1 (capturing): outermost to target; retargeted hosts and target itself are AT_TARGET.
+  for (let i = path.length - 1; i >= 0; i--) {
     if (state.stopPropagation) break;
     const entry = path[i];
+    state.eventPhase = entry.target === entry.key ? 2 : 1;
     const list = listenersFor(entry.key, metadata.type, false);
     if (!list || list.length === 0) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
     invokeEntryListeners(entry, list, event, state, true);
   }
 
-  if (!state.stopPropagation) {
-    state.eventPhase = 2;
-    const list = listenersFor(targetKey, metadata.type, false);
-    if (list && list.length > 0 && applyRetargeting(event, path[0], targetKey, origRelatedId)) {
-      invokeEntryListeners(path[0], list, event, state, true);
-      if (!state.stopImmediatePropagation && !state.stopPropagation) {
-        invokeEntryListeners(path[0], list, event, state, false);
-      }
-    }
-  }
-
-  if (!state.stopPropagation && metadata.bubbles) {
-    state.eventPhase = 3;
-    for (let i = 1; i < path.length; i++) {
-      if (state.stopPropagation) break;
-      const entry = path[i];
-      const list = listenersFor(entry.key, metadata.type, false);
-      if (!list || list.length === 0) continue;
-      if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-      invokeEntryListeners(entry, list, event, state, false);
-    }
+  // Pass 2 (bubbling): target to outermost; AT_TARGET entries fire even when bubbles is false.
+  for (let i = 0; i < path.length; i++) {
+    if (state.stopPropagation) break;
+    const entry = path[i];
+    const isAtTarget = entry.target === entry.key;
+    if (!isAtTarget && !metadata.bubbles) continue;
+    state.eventPhase = isAtTarget ? 2 : 3;
+    const list = listenersFor(entry.key, metadata.type, false);
+    if (!list || list.length === 0) continue;
+    if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
+    invokeEntryListeners(entry, list, event, state, false);
   }
 
   return !(metadata.cancelable && isEventDefaultPrevented(event));
