@@ -29,8 +29,27 @@ type FormDataEntry = { name: string; value: string | File };
 const BlobCtor: typeof Blob = ksGlobal.Blob;
 const FileCtor: typeof File = ksGlobal.File;
 
+// WebIDL USVString conversion: each unpaired surrogate becomes U+FFFD.
+// https://webidl.spec.whatwg.org/#idl-USVString
+function toUsvString(value: string): string {
+  let result = "";
+  for (let i = 0; i < value.length; i++) {
+    const unit = value.charCodeAt(i);
+    const next = value.charCodeAt(i + 1);
+    if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+      result += value.slice(i, i + 2);
+      i++;
+    } else if (unit >= 0xd800 && unit <= 0xdfff) {
+      result += "\uFFFD";
+    } else {
+      result += value[i];
+    }
+  }
+  return result;
+}
+
 function entryValue(value: unknown, filename: string | undefined): string | File {
-  if (!(value instanceof BlobCtor)) return String(value);
+  if (!(value instanceof BlobCtor)) return toUsvString(String(value));
   const isFile = value instanceof FileCtor;
   if (isFile && filename === undefined) return value;
   const name = filename !== undefined ? filename : isFile ? value.name : "blob";
@@ -99,8 +118,9 @@ class FormData implements Idl.FormData {
     const els = formBehindProxy(form).elements;
     for (let i = 0; i < els.length; i++) {
       const el = els[i];
-      const name = el.getAttribute && el.getAttribute("name");
-      if (!name) continue;
+      const rawName = el.getAttribute && el.getAttribute("name");
+      if (!rawName) continue;
+      const name = toUsvString(rawName);
       if (isDisabledInFormContext(el)) continue;
       if (el instanceof HTMLFieldSetElement) continue;
       if (el instanceof HTMLObjectElement) continue;
@@ -108,35 +128,35 @@ class FormData implements Idl.FormData {
         const t = inputTypeOf(el);
         if (t === "checkbox" || t === "radio") {
           if (!el.checked) continue;
-          this.#entries.push({ name, value: el.value });
+          this.#entries.push({ name, value: toUsvString(el.value) });
         } else if (t === "submit" || t === "image" || t === "reset" || t === "button") {
           if (el !== submitterEl) continue;
-          this.#entries.push({ name, value: el.value });
+          this.#entries.push({ name, value: toUsvString(el.value) });
         } else if (t === "hidden" && name.toLowerCase() === "_charset_") {
           this.#entries.push({ name, value: "UTF-8" });
         } else if (t === "file") {
           appendFileEntries(this.#entries, name, fileInputFiles.get(el._id) || []);
         } else {
-          this.#entries.push({ name, value: el.value });
+          this.#entries.push({ name, value: toUsvString(el.value) });
         }
         continue;
       }
       if (el instanceof HTMLTextAreaElement) {
-        this.#entries.push({ name, value: el.value });
+        this.#entries.push({ name, value: toUsvString(el.value) });
         continue;
       }
       if (el instanceof HTMLSelectElement) {
         const opts: HTMLOptionElement[] = selectOptions(el);
         for (const o of opts) {
           if (o.selected && !o.disabled) {
-            this.#entries.push({ name, value: o.value });
+            this.#entries.push({ name, value: toUsvString(o.value) });
           }
         }
         continue;
       }
       if (el instanceof HTMLButtonElement) {
         if (el !== submitterEl) continue;
-        this.#entries.push({ name, value: el.value });
+        this.#entries.push({ name, value: toUsvString(el.value) });
         continue;
       }
       if (el instanceof HTMLOutputElement) {
@@ -148,32 +168,32 @@ class FormData implements Idl.FormData {
     if (arguments.length >= 3) requireBlobWithFilename(value, "append");
     // WebIDL DOMString conversion: null and undefined become "null" and
     // "undefined".
-    const fname = filename !== undefined ? String(filename) : undefined;
-    this.#entries.push({ name: String(name), value: entryValue(value, fname) });
+    const fname = filename !== undefined ? toUsvString(String(filename)) : undefined;
+    this.#entries.push({ name: toUsvString(String(name)), value: entryValue(value, fname) });
   }
   delete(name: string) {
-    const n = String(name);
+    const n = toUsvString(String(name));
     this.#entries = this.#entries.filter((e) => e.name !== n);
   }
   get(name: string) {
-    const n = String(name);
+    const n = toUsvString(String(name));
     for (const e of this.#entries) {
       if (e.name === n) return e.value;
     }
     return null;
   }
   getAll(name: string) {
-    const n = String(name);
+    const n = toUsvString(String(name));
     return this.#entries.filter((e) => e.name === n).map((e) => e.value);
   }
   has(name: string) {
-    const n = String(name);
+    const n = toUsvString(String(name));
     return this.#entries.some((e) => e.name === n);
   }
   set(name: string, value: string | Idl.Blob, filename?: string) {
     if (arguments.length >= 3) requireBlobWithFilename(value, "set");
-    const n = String(name);
-    const fname = filename !== undefined ? String(filename) : undefined;
+    const n = toUsvString(String(name));
+    const fname = filename !== undefined ? toUsvString(String(filename)) : undefined;
     const e: FormDataEntry = { name: n, value: entryValue(value, fname) };
     const out: FormDataEntry[] = [];
     let replaced = false;
