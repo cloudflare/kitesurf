@@ -4042,6 +4042,14 @@ export function installGlobals(
         if (FORBIDDEN_REQ_HEADERS.has(normalizedName)) return true;
         return normalizedName.startsWith("proxy-") || normalizedName.startsWith("sec-");
       };
+      // RFC 9110 tchar; Fetch's header name is an HTTP token.
+      const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+      const isHttpToken = (name: string): boolean => HTTP_TOKEN.test(name);
+      // Fetch "normalize a header value": strip HTTP whitespace, then reject NUL, LF and CR.
+      const normalizeHeaderValue = (value: string): string | null => {
+        const trimmed = value.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
+        return /[\0\n\r]/.test(trimmed) ? null : trimmed;
+      };
       class XMLHttpRequestCls extends EventTargetConstructor {
         declare readyState: number;
         declare status: number;
@@ -4221,9 +4229,17 @@ export function installGlobals(
               "InvalidStateError",
             );
           }
+          const headerName = String(name);
+          const headerValue = normalizeHeaderValue(String(value));
+          if (!isHttpToken(headerName) || headerValue === null) {
+            throw new ksGlobal.DOMException(
+              "XMLHttpRequest.setRequestHeader: invalid header name or value",
+              "SyntaxError",
+            );
+          }
           // SAFETY: SandboxOutbound also blocks forged UA-owned request headers.
-          if (this._reqHeaders && !isForbiddenRequestHeader(String(name))) {
-            this._reqHeaders.push([String(name), String(value)]);
+          if (this._reqHeaders && !isForbiddenRequestHeader(headerName)) {
+            this._reqHeaders.push([headerName, headerValue]);
           }
         }
         send(body) {
