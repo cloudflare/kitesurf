@@ -12,6 +12,7 @@ import {
   windowProxy,
   documentImpl,
   dom,
+  DOCUMENT_ID,
   nodeFor,
   listenerRegistry,
 } from "../state.js";
@@ -24,10 +25,12 @@ import {
   KsErrorEvent,
   type KsEvent,
   type EventState,
+  EMPTY_ROOT_CHAIN,
   eventState,
   exposesRelatedTarget,
   isEventDefaultPrevented,
   isEventInPassiveListener,
+  rootChainOf,
   setEventCurrentTarget,
   setEventInPassiveListener,
   setEventTarget,
@@ -52,9 +55,14 @@ interface DispatchMetadata {
 // A node id, WINDOW_KEY, or a non-node EventTarget itself.
 type EventTargetKey = number | string | Idl.EventTarget;
 
+// One hop of a dispatch path, with the retargeted values fixed at dispatch start so a
+// listener that moves nodes cannot change what later listeners see.
 interface PropagationEntry {
   key: EventTargetKey;
   target: EventTargetKey;
+  relatedTarget: EventTargetKey | null;
+  inShadowTree: boolean;
+  rootChain: ReadonlySet<number>;
 }
 
 export function setContentAttrHydrator(fn: (target: Idl.EventTarget, type: string) => void): void {
@@ -283,24 +291,30 @@ function flatParentId(nodeId: number): number {
   }
 }
 
+function shadowRootOf(nodeId: number): number {
+  try {
+    return dom.shadowHostId(nodeId) >= 0 ? nodeId : dom.containingShadowRootId(nodeId);
+  } catch {
+    return -1;
+  }
+}
+
+function isShadowNodeKey(key: EventTargetKey | null): boolean {
+  return typeof key === "number" && shadowRootOf(key) >= 0;
+}
+
 function retargetId(aId: number, bKey: EventTargetKey): number {
   let a = aId;
   let safety = 0;
   while (safety++ < MAX_SHADOW_ROOT_HOPS) {
-    let rootA = -1;
-    try {
-      rootA = dom.shadowHostId(a) >= 0 ? a : dom.containingShadowRootId(a);
-    } catch {}
+    const rootA = shadowRootOf(a);
     if (rootA < 0) return a;
     let contains = false;
     if (typeof bKey === "number") {
       let b = bKey;
       let s2 = 0;
       while (s2++ < MAX_SHADOW_ROOT_HOPS) {
-        let rootB = -1;
-        try {
-          rootB = dom.shadowHostId(b) >= 0 ? b : dom.containingShadowRootId(b);
-        } catch {}
+        const rootB = shadowRootOf(b);
         if (rootB < 0) break;
         if (rootB === rootA) {
           contains = true;
@@ -325,34 +339,72 @@ function retargetId(aId: number, bKey: EventTargetKey): number {
   return a;
 }
 
+function nonNodeEntry(key: EventTargetKey, origRelatedId: number): PropagationEntry {
+  return {
+    key,
+    target: key,
+    relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, key) : null,
+    inShadowTree: false,
+    rootChain: EMPTY_ROOT_CHAIN,
+  };
+}
+
+// Build the event path per DOM §2.9, with every shadow-adjusted value frozen here so the
+// rest of dispatch never has to consult a tree a listener may have changed.
+// https://dom.spec.whatwg.org/#concept-event-dispatch
 export function propagationPath(
   targetKey: EventTargetKey,
   composed?: boolean,
   eventType?: string,
+  origRelatedId = -1,
 ): PropagationEntry[] {
-  if (targetKey === WINDOW_KEY) return [{ key: WINDOW_KEY, target: WINDOW_KEY }];
-  if (isObjectKey(targetKey)) return [{ key: targetKey, target: targetKey }];
-  if (typeof targetKey !== "number") return [{ key: WINDOW_KEY, target: WINDOW_KEY }];
+  if (targetKey === WINDOW_KEY) return [nonNodeEntry(WINDOW_KEY, origRelatedId)];
+  if (isObjectKey(targetKey)) return [nonNodeEntry(targetKey, origRelatedId)];
+  if (typeof targetKey !== "number") return [nonNodeEntry(WINDOW_KEY, origRelatedId)];
 
-  let stopAtRoot = -1;
-  if (composed === false) {
-    try {
-      stopAtRoot =
-        dom.shadowHostId(targetKey) >= 0 ? targetKey : dom.containingShadowRootId(targetKey);
-    } catch {}
-  }
+  const targetRootId = shadowRootOf(targetKey);
+  // A non-composed event stops at the target's own shadow root.
+  const stopAtRoot = composed === false ? targetRootId : -1;
 
-  const path: PropagationEntry[] = [];
-  let cur = targetKey;
-  let safety = 0;
-  while (cur != null && cur >= 0 && safety < MAX_EVENT_PATH_HOPS) {
-    path.push({ key: cur, target: retargetId(targetKey, cur) });
-    if (cur === stopAtRoot) return path;
-    cur = flatParentId(cur);
-    safety++;
+  const path: PropagationEntry[] = [
+    {
+      key: targetKey,
+      target: targetKey,
+      relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, targetKey) : null,
+      inShadowTree: targetRootId >= 0,
+      rootChain: rootChainOf(targetKey),
+    },
+  ];
+  if (targetKey !== stopAtRoot) {
+    let cur = flatParentId(targetKey);
+    let safety = 0;
+    while (cur != null && cur >= 0 && safety < MAX_EVENT_PATH_HOPS) {
+      const curChain = rootChainOf(cur);
+      const retargetedRelated = origRelatedId >= 0 ? retargetId(origRelatedId, cur) : null;
+      // Step 5.9.5.3: an unrelated relatedTarget ends the path at its own ancestor.
+      const targetRootIsAncestor = targetRootId < 0 || curChain.has(targetRootId);
+      if (!targetRootIsAncestor && retargetedRelated === cur) break;
+      path.push({
+        key: cur,
+        target: retargetId(targetKey, cur),
+        relatedTarget: retargetedRelated,
+        inShadowTree: shadowRootOf(cur) >= 0,
+        rootChain: curChain,
+      });
+      if (cur === stopAtRoot) break;
+      cur = flatParentId(cur);
+      safety++;
+    }
   }
-  if (eventType !== "load") {
-    path.push({ key: WINDOW_KEY, target: retargetId(targetKey, WINDOW_KEY) });
+  // Window is only in the path of a tree that reaches the page document.
+  if (eventType !== "load" && path[path.length - 1].key === DOCUMENT_ID) {
+    path.push({
+      key: WINDOW_KEY,
+      target: retargetId(targetKey, WINDOW_KEY),
+      relatedTarget: origRelatedId >= 0 ? retargetId(origRelatedId, WINDOW_KEY) : null,
+      inShadowTree: false,
+      rootChain: EMPTY_ROOT_CHAIN,
+    });
   }
   return path;
 }
@@ -373,9 +425,8 @@ function applyRetargeting(
 ): boolean {
   setEventTarget(event, targetForKey(entry.target));
   if (origRelatedId >= 0) {
-    const retargetedRelated = retargetId(origRelatedId, entry.key);
-    setEventRelatedTarget(event, targetForKey(retargetedRelated));
-    if (retargetedRelated === entry.target && origRelatedId !== targetKey) {
+    setEventRelatedTarget(event, targetForKey(entry.relatedTarget));
+    if (entry.relatedTarget === entry.target && origRelatedId !== targetKey) {
       return false;
     }
   }
@@ -528,9 +579,10 @@ function dispatchLocked(
   eventsInFlight.add(event);
   let targetKey: EventTargetKey | undefined;
   let clearTargets = false;
+  let finalTarget: Idl.EventTarget | null = null;
+  let finalRelated: Idl.EventTarget | null = null;
   let origRelated: unknown;
   let origRelatedId = -1;
-  let retargetedRelated: Idl.EventTarget | null = null;
   let relatedCaptured = false;
   let prevGlobalEvent: unknown;
   let prevWindowEvent: unknown;
@@ -547,16 +599,6 @@ function dispatchLocked(
       throw new DOMException("Event is uninitialized", "InvalidStateError");
     }
     targetKey = resolveTargetKey();
-    // A shadow-tree target ends dispatch with no target. The spec clears target and
-    // relatedTarget in its final steps; the shim does it in the finally block below.
-    // https://dom.spec.whatwg.org/#concept-event-dispatch
-    if (typeof targetKey === "number") {
-      try {
-        const shadowRoot =
-          dom.shadowHostId(targetKey) >= 0 ? targetKey : dom.containingShadowRootId(targetKey);
-        clearTargets = shadowRoot >= 0;
-      } catch {}
-    }
     const metadata = snapshotDispatchMetadata(state);
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
@@ -565,14 +607,20 @@ function dispatchLocked(
       ? Reflect.get(origRelated, "_id")
       : undefined;
     origRelatedId = typeof relatedId === "number" ? relatedId : -1;
-    // Retarget before dispatch, as the spec's path structs do: page code can move the
-    // related node out of its shadow tree before dispatch returns.
-    if (origRelatedId >= 0) {
-      retargetedRelated = targetForKey(retargetId(origRelatedId, WINDOW_KEY));
-    }
+    // The path, its retargeting, and the values dispatch leaves behind are all fixed here,
+    // before any listener can move nodes. The spec's final steps clear target and
+    // relatedTarget when the last path item is still inside a shadow tree.
+    // https://dom.spec.whatwg.org/#concept-event-dispatch
     const key = targetKey;
+    const path = propagationPath(key, metadata.composed, metadata.type, origRelatedId);
+    const lastItem = path[path.length - 1];
+    const finalTargetKey = lastItem ? lastItem.target : key;
+    const finalRelatedKey = lastItem ? lastItem.relatedTarget : null;
+    clearTargets = isShadowNodeKey(finalTargetKey) || isShadowNodeKey(finalRelatedKey);
+    finalTarget = targetForKey(finalTargetKey);
+    finalRelated = finalRelatedKey !== null ? targetForKey(finalRelatedKey) : null;
     return ksSpan("dom.dispatchEvent", { event_type: safeEventType(metadata.type) }, () =>
-      dispatchOnKeyInnerUnsafe(key, event, state, metadata, origRelatedId),
+      dispatchOnKeyInnerUnsafe(key, event, state, metadata, origRelatedId, path),
     );
   } finally {
     state.currentTarget = null;
@@ -580,10 +628,11 @@ function dispatchLocked(
     state.stopPropagation = false;
     state.stopImmediatePropagation = false;
     state.path = null;
+    state.currentRootChain = null;
     state.inPassiveListener = false;
     if (targetKey !== undefined) {
       try {
-        setEventTarget(event, clearTargets ? null : targetForKey(targetKey));
+        setEventTarget(event, clearTargets ? null : finalTarget);
       } catch {}
     }
     if (relatedCaptured) {
@@ -591,10 +640,7 @@ function dispatchLocked(
         if (clearTargets) {
           setEventRelatedTarget(event, null);
         } else if (origRelatedId >= 0) {
-          // The last invoke retargets against the outermost path item, the window, so that
-          // shadow-adjusted value is what dispatch leaves behind.
-          // https://dom.spec.whatwg.org/#concept-event-dispatch
-          setEventRelatedTarget(event, retargetedRelated);
+          setEventRelatedTarget(event, finalRelated);
         } else {
           // Page code can store anything in relatedTarget; dispatch never checks it.
           setEventRelatedTarget(event, origRelated as Idl.EventTarget | null);
@@ -619,6 +665,7 @@ function dispatchOnKeyInnerUnsafe(
   state: EventState,
   metadata: DispatchMetadata,
   origRelatedId: number,
+  path: PropagationEntry[],
 ): boolean {
   try {
     const handlerName = "on" + metadata.type;
@@ -629,15 +676,6 @@ function dispatchOnKeyInnerUnsafe(
   } catch {}
   state.dispatched = true;
   setEventTarget(event, targetForKey(targetKey));
-  try {
-    ksGlobal.event = event;
-  } catch {}
-  if (windowObj) {
-    try {
-      windowObj.event = event;
-    } catch {}
-  }
-  const path = propagationPath(targetKey, metadata.composed, metadata.type);
   if (contentAttrHydrator) {
     for (const entry of path) {
       const t = targetForKey(entry.key);
@@ -648,9 +686,12 @@ function dispatchOnKeyInnerUnsafe(
       }
     }
   }
-  state.path = path
-    .map((entry) => targetForKey(entry.key))
-    .filter((target): target is Idl.EventTarget => target != null);
+  const pathTargets: Array<{ target: Idl.EventTarget; rootChain: ReadonlySet<number> }> = [];
+  for (const entry of path) {
+    const target = targetForKey(entry.key);
+    if (target) pathTargets.push({ target, rootChain: entry.rootChain });
+  }
+  state.path = pathTargets;
 
   state.eventPhase = 1;
   for (let i = path.length - 1; i > 0; i--) {
@@ -659,18 +700,16 @@ function dispatchOnKeyInnerUnsafe(
     const list = listenersFor(entry.key, metadata.type, false);
     if (!list || list.length === 0) continue;
     if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-    setEventCurrentTarget(event, targetForKey(entry.key));
-    invokeListeners(list, event, true);
+    invokeEntryListeners(entry, list, event, state, true);
   }
 
   if (!state.stopPropagation) {
     state.eventPhase = 2;
     const list = listenersFor(targetKey, metadata.type, false);
     if (list && list.length > 0 && applyRetargeting(event, path[0], targetKey, origRelatedId)) {
-      setEventCurrentTarget(event, targetForKey(targetKey));
-      invokeListeners(list, event, true);
+      invokeEntryListeners(path[0], list, event, state, true);
       if (!state.stopImmediatePropagation && !state.stopPropagation) {
-        invokeListeners(list, event, false);
+        invokeEntryListeners(path[0], list, event, state, false);
       }
     }
   }
@@ -683,12 +722,55 @@ function dispatchOnKeyInnerUnsafe(
       const list = listenersFor(entry.key, metadata.type, false);
       if (!list || list.length === 0) continue;
       if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-      setEventCurrentTarget(event, targetForKey(entry.key));
-      invokeListeners(list, event, false);
+      invokeEntryListeners(entry, list, event, state, false);
     }
   }
 
   return !(metadata.cancelable && isEventDefaultPrevented(event));
+}
+
+// `window.event` is only visible to listeners outside the shadow trees in the path, and
+// composedPath() reveals the closed roots the current listener can already see.
+function invokeEntryListeners(
+  entry: PropagationEntry,
+  list: ListenerEntry[],
+  event: KsEvent,
+  state: EventState,
+  capture: boolean,
+): void {
+  let prevGlobal: unknown;
+  let prevWindow: unknown;
+  try {
+    prevGlobal = ksGlobal.event;
+  } catch {}
+  if (windowObj) {
+    try {
+      prevWindow = windowObj.event;
+    } catch {}
+  }
+  const visible = entry.inShadowTree ? undefined : event;
+  try {
+    ksGlobal.event = visible;
+  } catch {}
+  if (windowObj) {
+    try {
+      windowObj.event = visible;
+    } catch {}
+  }
+  state.currentRootChain = entry.rootChain;
+  setEventCurrentTarget(event, targetForKey(entry.key));
+  try {
+    invokeListeners(list, event, capture);
+  } finally {
+    try {
+      ksGlobal.event = prevGlobal;
+    } catch {}
+    if (windowObj) {
+      try {
+        windowObj.event = prevWindow;
+      } catch {}
+    }
+  }
 }
 
 function invokeListenerCallback(listener: ListenerEntry["listener"], event: KsEvent): void {

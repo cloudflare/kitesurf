@@ -10,7 +10,10 @@ import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../w
 import { dom, shadowRootModes } from "../state.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
-function rootChainOf(nodeId: number): Set<number> {
+export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
+
+// The shadow roots enclosing a node, from the innermost out, including a root node itself.
+export function rootChainOf(nodeId: number): Set<number> {
   const chain = new Set<number>();
   if (nodeId == null || nodeId < 0) return chain;
   let cur = nodeId;
@@ -48,7 +51,10 @@ export interface EventState {
   inPassiveListener: boolean;
   initialized: boolean;
   dispatched: boolean;
-  path: Idl.EventTarget[] | null;
+  // Snapshot of the dispatch path: invocation target plus the shadow roots enclosing it.
+  path: Array<{ target: Idl.EventTarget; rootChain: ReadonlySet<number> }> | null;
+  // Shadow roots visible to the listener currently running, for composedPath().
+  currentRootChain: ReadonlySet<number> | null;
 }
 
 let stateOf!: (event: object) => EventState | undefined;
@@ -84,12 +90,6 @@ export function setEventCurrentTarget(
   value: Idl.EventTarget | null | undefined,
 ): void {
   if (event) eventState(event).currentTarget = value ?? null;
-}
-
-function nodeIdOf(target: unknown): number {
-  const id =
-    typeof target === "object" && target !== null ? (target as { _id?: unknown })._id : undefined;
-  return typeof id === "number" ? id : -1;
 }
 
 function domString(value: unknown, fallback: string): string {
@@ -130,6 +130,7 @@ export class KsEvent implements Idl.Event {
       initialized: true,
       dispatched: false,
       path: null,
+      currentRootChain: null,
     };
     __ks_trustedFlags.set(this, false);
     Object.defineProperty(this, "isTrusted", {
@@ -197,19 +198,18 @@ export class KsEvent implements Idl.Event {
     s.initialized = true;
   }
   composedPath() {
-    const full = this.#state.path ? this.#state.path.slice() : [];
-    if (full.length === 0) return full;
-    const visible = rootChainOf(nodeIdOf(this.currentTarget));
-    return full.filter((t) => {
-      const id = nodeIdOf(t);
-      if (id < 0) return true;
-      for (const rootId of rootChainOf(id)) {
-        if (shadowRootModes.get(rootId) === "closed" && !visible.has(rootId)) {
-          return false;
+    const full = this.#state.path ?? [];
+    if (full.length === 0) return [];
+    // The snapshot is fixed at dispatch start, so listeners that move nodes cannot change it.
+    const visible = this.#state.currentRootChain ?? EMPTY_ROOT_CHAIN;
+    return full
+      .filter((entry) => {
+        for (const rootId of entry.rootChain) {
+          if (shadowRootModes.get(rootId) === "closed" && !visible.has(rootId)) return false;
         }
-      }
-      return true;
-    });
+        return true;
+      })
+      .map((entry) => entry.target);
   }
   preventDefault() {
     const s = this.#state;
