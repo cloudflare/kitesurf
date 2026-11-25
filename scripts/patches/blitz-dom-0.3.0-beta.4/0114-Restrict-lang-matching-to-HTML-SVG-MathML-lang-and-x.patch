@@ -14,11 +14,11 @@ namespace counts only on HTML, SVG and MathML elements, `xml:lang` counts
 on every element and wins over `lang`, and an empty value still sets an
 explicitly unknown language so it stops inheritance.
 ---
- src/stylo.rs | 38 ++++++++++++++++++++++++++++++++++----
- 1 file changed, 34 insertions(+), 4 deletions(-)
+ src/stylo.rs | 42 ++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 38 insertions(+), 4 deletions(-)
 
 diff --git a/src/stylo.rs b/src/stylo.rs
-index 5a1d309..07f3304 100644
+index 5a1d309..c66a6f8 100644
 --- a/src/stylo.rs
 +++ b/src/stylo.rs
 @@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,7 @@ index 5a1d309..07f3304 100644
  use crate::node::Node;
  use crate::node::NodeData;
  use crate::stylo_to_parley::has_inline_background;
-@@ -608,6 +609,33 @@ impl<'a> TNode for BlitzNode<'a> {
+@@ -608,6 +609,37 @@ impl<'a> TNode for BlitzNode<'a> {
      }
  }
 
@@ -40,7 +40,11 @@ index 5a1d309..07f3304 100644
 +/// that is explicitly unknown, so it still counts as set.
 +/// https://html.spec.whatwg.org/multipage/dom.html#the-lang-and-xml:lang-attributes
 +fn element_lang_attr(elem: &ElementData) -> Option<&str> {
-+    let accepts_lang = *elem.namespace() == ns!(html)
++    // Elements built without a namespace keep HTML semantics: the engine's HTML
++    // elements are all in the HTML namespace, so only foreign namespaces are
++    // ignored here. https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
++    let accepts_lang = *elem.namespace() == ns!()
++        || *elem.namespace() == ns!(html)
 +        || *elem.namespace() == ns!(svg)
 +        || *elem.namespace() == ns!(mathml);
 +    let mut lang = None;
@@ -63,7 +67,7 @@ index 5a1d309..07f3304 100644
  impl selectors::Element for BlitzNode<'_> {
      type Impl = SelectorImpl;
 
-@@ -795,8 +823,8 @@ impl selectors::Element for BlitzNode<'_> {
+@@ -795,8 +827,8 @@ impl selectors::Element for BlitzNode<'_> {
              NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
              NonTSPseudoClass::Indeterminate => false,
              NonTSPseudoClass::Lang(ref lang_arg) => {
@@ -74,7 +78,7 @@ index 5a1d309..07f3304 100644
                  let arg = lang_arg.as_ref();
                  if arg.is_empty() {
                      false
-@@ -804,8 +832,10 @@ impl selectors::Element for BlitzNode<'_> {
+@@ -804,8 +836,10 @@ impl selectors::Element for BlitzNode<'_> {
                      let mut cur = Some(*self);
                      let effective_lang = loop {
                          let Some(node) = cur else { break None };
