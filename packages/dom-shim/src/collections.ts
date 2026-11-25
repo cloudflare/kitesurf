@@ -24,6 +24,8 @@ import {
   shadowRootFlags,
   applyDeclarativeShadowRoots,
   isShadowRootNode,
+  elementFromPointForRoot,
+  elementsFromPointForRoot,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
@@ -511,13 +513,13 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
-  // Only named slot assignment is implemented; the other options report
-  // their defaults.
+  // attachShadow() records these init flags per root; a root without an entry
+  // reports the DOM defaults.
   get delegatesFocus(): boolean {
     return shadowRootFlags.get(this._id)?.delegatesFocus ?? false;
   }
   get slotAssignment(): Idl.SlotAssignmentMode {
-    return "named";
+    return shadowRootFlags.get(this._id)?.slotAssignment ?? "named";
   }
   get clonable(): boolean {
     return shadowRootFlags.get(this._id)?.clonable ?? false;
@@ -528,6 +530,13 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   // Focus inside this shadow tree, retargeted to its boundary.
   get activeElement(): Element | null {
     return retargetActiveElement(this);
+  }
+  // DocumentOrShadowRoot hit testing, retargeted to this root's tree.
+  elementFromPoint(x: number, y: number): Element | null {
+    return elementFromPointForRoot(this, x, y);
+  }
+  elementsFromPoint(x: number, y: number): Element[] {
+    return elementsFromPointForRoot(this, x, y);
   }
   // The root's own <style> and stylesheet <link> elements, in tree order.
   get styleSheets(): Idl.StyleSheetList {

@@ -393,7 +393,6 @@
   "HTMLSelectElement.prototype.showPicker(): missing operation",
   "HTMLSelectedContentElement.prototype: does not inherit from HTMLElement.prototype",
   "HTMLSelectedContentElement: interface object does not inherit from HTMLElement",
-  "HTMLSlotElement.prototype.assign(): missing operation",
   "HTMLStyleElement.prototype.blocking: no setter",
   "HTMLStyleElement.prototype.disabled: inherited, not own",
   "HTMLStyleElement.prototype.sheet: inherited, not own",

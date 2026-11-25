@@ -1076,6 +1076,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       recordChildListMutation(this, added, existing, null, null);
     }
     clearDisconnectedFocus();
+    maybeScheduleSlotchange(this._id);
   }
   get childNodes(): NodeListCls<NodeBase> {
     return ownChildNodes(this);
@@ -1213,7 +1214,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return liveWindow().document;
   }
   appendChild<T extends NodeBase>(child: T): T {
-    maybeScheduleSlotchange(this._id);
     if (!child) throw notSupported("appendChild: null/undefined child");
     settleTemplateContent(this);
     // A DOMParser node carries its handle in the private registry.
@@ -1271,6 +1271,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      maybeScheduleSlotchange(this._id);
       return child;
     }
     if (typeof child._id === "number" && child._id >= 0) {
@@ -1328,6 +1329,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       else installConnectedNamedGlobals(child._id);
       notifySubtreeInserts(child);
       notifyConnectedCallbacks(child);
+      maybeScheduleSlotchange(this._id);
       return child;
     }
     if (typeof child._serializeForAppend === "function") {
@@ -1338,7 +1340,6 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     throw notSupported("appendChild: unsupported child node");
   }
   insertBefore(newChild: NodeBase, refChild: NodeBase | null) {
-    maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
     if (arguments.length < 2) {
       throw new TypeError(
@@ -1430,6 +1431,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      maybeScheduleSlotchange(this._id);
       return newChild;
     }
     const newId = newChild._id;
@@ -1513,10 +1515,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     else installConnectedNamedGlobals(newChild._id);
     notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
+    maybeScheduleSlotchange(this._id);
     return newChild;
   }
   removeChild<T extends NodeBase>(child: T): T {
-    maybeScheduleSlotchange(this._id);
     if (child == null || (typeof child !== "object" && typeof child !== "function")) {
       throw new TypeError("removeChild: argument must be a Node");
     }
@@ -1562,10 +1564,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
     clearDisconnectedFocus();
+    maybeScheduleSlotchange(this._id);
     return child;
   }
   replaceChild<T extends NodeBase>(newChild: NodeBase, oldChild: T): T {
-    maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);
     assertCanHaveChildren(this, "replaceChild");
     if (!newChild) {
@@ -1680,6 +1682,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
     clearDisconnectedFocus();
+    maybeScheduleSlotchange(this._id);
     return oldChild;
   }
   before(...nodes: Array<NodeBase | string>): void {
@@ -1790,6 +1793,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (added.length > 0 || existing.length > 0) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    maybeScheduleSlotchange(this._id);
   }
 
   insertAdjacentElement(position: string, element: Element): Idl.Element | null {

@@ -311,10 +311,15 @@ export function setDocumentId(id: number): void {
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
 
+// The `is` option a custom element was created with (document.createElement(tag, { is })).
+// attachShadow() reads it to look up a customized built-in's disabledFeatures.
+export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
+
 export interface ShadowRootFlags {
   delegatesFocus: boolean;
   clonable: boolean;
   serializable: boolean;
+  slotAssignment: "named" | "manual";
 }
 
 // The attachShadow() init flags for a root, by root id. A root without an entry reports
@@ -585,6 +590,30 @@ export function applyDeclarativeShadowRoots(
   ...args: Parameters<ApplyDeclarativeShadowRoots>
 ): void {
   wired(applyDeclarativeShadowRootsFn, "applyDeclarativeShadowRoots")(...args);
+}
+
+// document.ts owns the hit-test walk, but collections.ts needs it for ShadowRoot and importing
+// document.ts there would cycle (document.ts imports the collection classes).
+type ElementFromPointForRoot = (root: NodeBase, x: number, y: number) => Element | null;
+type ElementsFromPointForRoot = (root: NodeBase, x: number, y: number) => Element[];
+let elementFromPointForRootFn: ElementFromPointForRoot | null = null;
+let elementsFromPointForRootFn: ElementsFromPointForRoot | null = null;
+export function setElementFromPointForRoot(
+  one: ElementFromPointForRoot,
+  many: ElementsFromPointForRoot,
+): void {
+  elementFromPointForRootFn = one;
+  elementsFromPointForRootFn = many;
+}
+export function elementFromPointForRoot(
+  ...args: Parameters<ElementFromPointForRoot>
+): ReturnType<ElementFromPointForRoot> {
+  return wired(elementFromPointForRootFn, "elementFromPointForRoot")(...args);
+}
+export function elementsFromPointForRoot(
+  ...args: Parameters<ElementsFromPointForRoot>
+): ReturnType<ElementsFromPointForRoot> {
+  return wired(elementsFromPointForRootFn, "elementsFromPointForRoot")(...args);
 }
 
 type ScopedQuerySelector = typeof ScopedQuerySelectorImpl;

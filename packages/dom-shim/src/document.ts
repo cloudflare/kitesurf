@@ -14,6 +14,7 @@ import {
   nodeFor,
   elementFor,
   isElementNode,
+  isShadowRootNode as isShadowRootWrapper,
   isDoctypeNode,
   mintedNode,
   makeNodeList,
@@ -34,6 +35,8 @@ import {
   createDocumentFragmentInternal,
   opts,
   runCloneSteps,
+  customElementIsValue,
+  setElementFromPointForRoot,
 } from "./state.js";
 import { scrollOffset } from "./layout/scroll.js";
 import {
@@ -281,6 +284,125 @@ function foreignDocumentMethod<K extends ForeignDocumentMethod>(
   if (typeof method !== "function" || method === DocumentImpl.prototype[name]) return null;
   return method as DocumentImpl[K];
 }
+
+// The shadow-including inclusive ancestor test, walking root by root: a node is
+// its own root's shadow-including inclusive ancestor.
+const MAX_SHADOW_RETARGET_HOPS = 64;
+// A flat-tree walk crosses one boundary per nested tree; this only bounds a
+// corrupted parent chain.
+const MAX_ELEMENTS_FROM_POINT_HOPS = 512;
+
+function isShadowIncludingInclusiveAncestor(ancestorRoot: NodeBase, node: NodeBase): boolean {
+  let cur: NodeBase | DetachedDocument | null = node.getRootNode();
+  for (let hops = 0; hops < MAX_SHADOW_RETARGET_HOPS && cur; hops++) {
+    if (cur === ancestorRoot) return true;
+    if (!isShadowRootWrapper(cur)) return false;
+    const hostId = dom.shadowHostId(cur._id);
+    const host = hostId >= 0 ? elementFor(hostId) : null;
+    cur = host ? host.getRootNode() : null;
+  }
+  return cur === ancestorRoot;
+}
+
+// Retarget an element to the tree a DocumentOrShadowRoot sees, crossing each
+// shadow boundary whose root is not inside that context.
+function retargetElementForRoot(el: Element | null, contextRoot: NodeBase): Element | null {
+  let cur = el;
+  for (let hops = 0; hops < MAX_SHADOW_RETARGET_HOPS; hops++) {
+    if (!cur) return null;
+    const root = cur.getRootNode();
+    if (!isShadowRootWrapper(root) || isShadowIncludingInclusiveAncestor(root, contextRoot)) {
+      return cur;
+    }
+    const hostId = dom.shadowHostId(root._id);
+    cur = hostId >= 0 ? elementFor(hostId) : null;
+  }
+  return cur;
+}
+
+// The topmost element at a viewport point, before retargeting for a context root.
+function rawElementFromPoint(x: number, y: number): Element | null {
+  const px = Number(x) || 0;
+  const py = Number(y) || 0;
+  if (hitTestViaPaint) {
+    try {
+      const id = hitTestViaPaint(px, py);
+      if (id >= 0) return elementFor(id);
+    } catch {}
+  }
+  const scroll = scrollOffset();
+  const dx = px + scroll.x;
+  const dy = py + scroll.y;
+  if (layoutMode() === "off") {
+    const id = cheapHit(dx, dy);
+    if (id < 0) return null;
+    return elementFor(id);
+  }
+  // A wasm panic unwinds and the DOM survives, so fall back to the cheap walker.
+  // Returning null would route the click to body and the input would
+  // never focus.
+  try {
+    const id = dom.elementFromPoint(dx, dy);
+    if (id >= 0) return elementFor(id);
+    // A clean miss: the cheap walker would just guess body.
+    return null;
+  } catch {
+    // wasm panic.
+  }
+  try {
+    const id = cheapHit(dx, dy);
+    if (id >= 0) return elementFor(id);
+  } catch {}
+  return null;
+}
+
+// One step up the flat tree: a slotted node moves to its slot, shadow content
+// moves to its host, and light content moves to its parent element.
+function flatTreeParentElement(el: Element): Element | null {
+  let slotId = -1;
+  try {
+    slotId = dom.assignedSlotOf(el._id);
+  } catch {}
+  if (slotId >= 0) return elementFor(slotId);
+  let parentId = -1;
+  try {
+    parentId = dom.parentId(el._id);
+  } catch {
+    return null;
+  }
+  if (parentId < 0) return null;
+  let hostId = -1;
+  try {
+    hostId = dom.shadowHostId(parentId);
+  } catch {}
+  if (hostId >= 0) return elementFor(hostId);
+  const parent = elementFor(parentId);
+  return parent && parent.nodeType === ELEMENT_NODE ? parent : null;
+}
+
+export function elementFromPointForRoot(root: NodeBase, x: number, y: number): Element | null {
+  return retargetElementForRoot(rawElementFromPoint(x, y), root);
+}
+
+export function elementsFromPointForRoot(root: NodeBase, x: number, y: number): Element[] {
+  let cur = rawElementFromPoint(x, y);
+  if (!cur) return [];
+  const result: Element[] = [];
+  const seen = new Set<Element>();
+  for (let hops = 0; hops < MAX_ELEMENTS_FROM_POINT_HOPS && cur; hops++) {
+    const retargeted = retargetElementForRoot(cur, root);
+    if (retargeted && !seen.has(retargeted)) {
+      seen.add(retargeted);
+      result.push(retargeted);
+    }
+    cur = flatTreeParentElement(cur);
+  }
+  return result;
+}
+
+// collections.ts reaches these through state's wiring, so document.ts keeps
+// owning the hit test without a module cycle.
+setElementFromPointForRoot(elementFromPointForRoot, elementsFromPointForRoot);
 
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
@@ -899,7 +1021,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ----- Document mutation surface --------------------------------
   // Detached nodes remain in the wasm tree until navigation discards the isolate.
   createElement(localName: string, options?: string | Idl.ElementCreationOptions): Element;
-  createElement(tagName: string): Element {
+  createElement(tagName: string, options?: string | Idl.ElementCreationOptions): Element {
     const t = String(tagName);
     if (t.length === 0 || !isValidXmlName(t)) {
       throw new DOMException(
@@ -921,6 +1043,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       viaNS: false,
     });
     const node = mintedNode(id, ELEMENT_NODE);
+    if (typeof options === "object" && options !== null && typeof options.is === "string") {
+      customElementIsValue.set(node, options.is);
+    }
     // A defined custom element is constructed synchronously, so its
     // constructor has run when createElement returns. github's behaviors.js
     // reads `createElement("turbo-frame").delegate`, set in the constructor.
@@ -1362,43 +1487,10 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   elementFromPoint(x: number, y: number): Element | null {
-    const px = Number(x) || 0;
-    const py = Number(y) || 0;
-    if (hitTestViaPaint) {
-      try {
-        const id = hitTestViaPaint(px, py);
-        if (id >= 0) return elementFor(id);
-      } catch {}
-    }
-    const scroll = scrollOffset();
-    const dx = px + scroll.x;
-    const dy = py + scroll.y;
-    if (layoutMode() === "off") {
-      const id = cheapHit(dx, dy);
-      if (id < 0) return null;
-      return elementFor(id);
-    }
-    // A wasm panic unwinds and the DOM survives, so fall back to the cheap walker.
-    // Returning null would route the click to body and the input would
-    // never focus.
-    try {
-      const id = dom.elementFromPoint(dx, dy);
-      if (id >= 0) return elementFor(id);
-      // A clean miss: the cheap walker would just guess body.
-      return null;
-    } catch {
-      // wasm panic.
-    }
-    try {
-      const id = cheapHit(dx, dy);
-      if (id >= 0) return elementFor(id);
-    } catch {}
-    return null;
+    return elementFromPointForRoot(this, x, y);
   }
   elementsFromPoint(x: number, y: number): Element[] {
-    // The current hit test returns only the topmost match.
-    const top = this.elementFromPoint(x, y);
-    return top ? [top] : [];
+    return elementsFromPointForRoot(this, x, y);
   }
 }
 

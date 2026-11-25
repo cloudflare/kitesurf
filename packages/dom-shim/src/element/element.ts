@@ -1344,7 +1344,6 @@ class Element extends NodeBase implements Idl.Element {
     ksSpan("dom.innerHTML", { html_bytes: htmlText.length }, () => this.__setInnerHTML(htmlText));
   }
   __setInnerHTML(htmlText: string, scriptingOff = inScriptlessDocument(this)): void {
-    maybeScheduleSlotchange(this._id);
     const parse = { html: htmlText, ...(scriptingOff && { scriptingOff }) };
     // Keep old child wrappers for childList records that expose them in removedNodes.
     if (isTemplateElement(this._id)) {
@@ -1369,6 +1368,7 @@ class Element extends NodeBase implements Idl.Element {
         }
       }
       syncCheckedFromAttrs(frag);
+      maybeScheduleSlotchange(this._id);
       return;
     }
     const observed = hasChildListObserver(this._id);
@@ -1400,6 +1400,7 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     syncCheckedFromAttrs(this);
+    maybeScheduleSlotchange(this._id);
   }
   // Unlike the innerHTML setter, this also converts `<template shadowrootmode>` descendants.
   setHTMLUnsafe(html: string): void {

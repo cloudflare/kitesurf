@@ -7,8 +7,10 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import {
+  customElementIsValue,
   declarativeShadowRoots,
   dom,
+  ksGlobalByKey,
   nodeFor,
   setApplyDeclarativeShadowRoots,
   shadowRootFlags,
@@ -18,6 +20,7 @@ import {
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
+import { scheduleSlotchangeDelivery } from "../events/slotchange.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
@@ -68,7 +71,8 @@ function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number
   return result;
 }
 
-// Slots take their assigned nodes from the wasm DOM; there is no assign().
+// Slots take their assigned nodes from the wasm DOM. A manual-assignment root's
+// assign() replaces the slot's author-ordered list.
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
@@ -83,6 +87,29 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   }
   assignedElements(options?: Idl.AssignedNodesOptions): Idl.Element[] {
     return this.assignedNodes(options).filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
+  }
+  // DOM §4.2.3: every argument must be an Element or Text.
+  // https://dom.spec.whatwg.org/#dom-htmlslotelement-assign
+  assign(...nodes: Array<Idl.Element | Idl.Text>): void {
+    const ids = new Uint32Array(nodes.length);
+    for (let i = 0; i < nodes.length; i++) {
+      const node: unknown = nodes[i];
+      const nodeType =
+        typeof node === "object" && node !== null ? Reflect.get(node, "nodeType") : undefined;
+      const id = typeof node === "object" && node !== null ? Reflect.get(node, "_id") : undefined;
+      if (
+        (nodeType !== ELEMENT_NODE && nodeType !== TEXT_NODE) ||
+        typeof id !== "number" ||
+        id < 0
+      ) {
+        throw new TypeError(
+          "Failed to execute 'assign' on 'HTMLSlotElement': parameter is not an Element or Text",
+        );
+      }
+      ids[i] = id;
+    }
+    dom.assignSlot(this._id, ids);
+    scheduleSlotchangeDelivery();
   }
 }
 // DOM §4.9: built-in HTML elements allowed to host a shadow root.
@@ -135,6 +162,14 @@ HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
       "Failed to execute 'attachShadow' on 'Element': mode must be 'open' or 'closed'",
     );
   }
+  const rawSlotAssignment = opts?.slotAssignment;
+  const slotAssignment: "named" | "manual" =
+    rawSlotAssignment === undefined ? "named" : rawSlotAssignment;
+  if (slotAssignment !== "named" && slotAssignment !== "manual") {
+    throw new TypeError(
+      "Failed to execute 'attachShadow' on 'Element': slotAssignment must be 'named' or 'manual'",
+    );
+  }
   if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
     throw new DOMException(
       "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
@@ -160,7 +195,27 @@ HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
       "NotSupportedError",
     );
   }
-  const rootId = dom.attachShadow(this._id, mode);
+  // HTML §4.13.3: a custom element whose definition disables shadow roots cannot attach one.
+  const customElements: unknown = ksGlobalByKey.customElements;
+  const checkDisabled =
+    customElements && typeof customElements === "object"
+      ? Reflect.get(customElements, Symbol.for("kitesurf.customElementDisabledFeatures"))
+      : undefined;
+  if (typeof checkDisabled === "function") {
+    const isAttr = customElementIsValue.get(this) ?? this.getAttribute("is") ?? "";
+    const isDisabled = checkDisabled as (
+      localName: string,
+      isAttr: string,
+      feature: string,
+    ) => boolean;
+    if (isDisabled(this.localName, isAttr, "shadow")) {
+      throw new DOMException(
+        "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element",
+        "NotSupportedError",
+      );
+    }
+  }
+  const rootId = dom.attachShadow(this._id, mode, slotAssignment === "manual");
   if (rootId < 0) {
     throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
   }
@@ -169,6 +224,7 @@ HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
     delegatesFocus: Boolean(opts?.delegatesFocus),
     clonable: Boolean(opts?.clonable),
     serializable: Boolean(opts?.serializable),
+    slotAssignment,
   });
   try {
     // Depth 0 keeps the event small whatever the root holds; clients request its children.
@@ -224,6 +280,7 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
         shadow = host.attachShadow({
           mode,
           delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
+          slotAssignment: "named",
           clonable: tpl.hasAttribute("shadowrootclonable"),
           serializable: tpl.hasAttribute("shadowrootserializable"),
         });

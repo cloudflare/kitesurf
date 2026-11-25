@@ -46,6 +46,7 @@ interface ShadowHost {
     delegatesFocus: boolean;
     clonable: boolean;
     serializable: boolean;
+    slotAssignment?: "named" | "manual";
   }): { appendChild(node: NodeBase): unknown };
 }
 
@@ -73,6 +74,7 @@ function cloneClonableShadowRoot(src: NodeBase, clone: NodeBase): void {
       delegatesFocus: flags.delegatesFocus,
       clonable: true,
       serializable: flags.serializable,
+      slotAssignment: flags.slotAssignment,
     });
   } catch {
     return;

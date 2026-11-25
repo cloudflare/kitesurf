@@ -9,6 +9,7 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
+import { drainSignalSlots } from "../events/slotchange.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
@@ -168,7 +169,7 @@ function makeRecord(
 
 let moDeliveryScheduled = false;
 
-function scheduleMoDelivery() {
+export function scheduleMoDelivery(): void {
   if (moDeliveryScheduled) return;
   moDeliveryScheduled = true;
   const fire = () => {
@@ -189,6 +190,8 @@ function scheduleMoDelivery() {
         } catch {}
       }
     }
+    // slotchange follows every MutationObserver callback queued for this mutation.
+    drainSignalSlots();
   };
   if (typeof queueMicrotask === "function") {
     queueMicrotask(fire);

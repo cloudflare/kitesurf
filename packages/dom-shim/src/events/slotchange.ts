@@ -2,68 +2,45 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Coalesces slot-assignment checks and dispatches trusted events when assigned nodes change.
+// Drains the wasm slot-change signal queue and dispatches trusted `slotchange` events.
 
 import { dom, nodeFor } from "../state.js";
+import { scheduleMoDelivery } from "../mutations/observer.js";
 import { KsEvent } from "./event.js";
 import { dispatchTrustedOnKey } from "./dispatch.js";
 
-const snapshots: Map<number, string> = new Map();
-const pendingRoots: Set<number> = new Set();
-let scheduled = false;
+// A slotchange listener can assign slots again; bound the recursive delivery.
+const MAX_SLOTCHANGE_DELIVERY_PASSES = 64;
 
-function affectedRoot(nodeId: number): number {
-  try {
-    if (dom.shadowHostId(nodeId) >= 0) return nodeId;
-    const asHost = dom.shadowRootId(nodeId);
-    if (asHost >= 0) return asHost;
-    return dom.containingShadowRootId(nodeId);
-  } catch {
-    return -1;
-  }
+// Delivery rides the MutationObserver microtask, so slotchange always follows
+// the records for the mutation that changed the assignment.
+export function scheduleSlotchangeDelivery(): void {
+  scheduleMoDelivery();
 }
 
 /**
- * Queues a microtask scan for the affected root.
- * `slotchange` fires only when assigned-node IDs change.
+ * Recomputes slot assignment after a DOM mutation and queues its slotchange
+ * events. The wasm flush is O(1) when nothing is dirty.
  */
-export function maybeScheduleSlotchange(nodeId: number): void {
-  if (nodeId == null || nodeId < 0) return;
-  const rootId = affectedRoot(nodeId);
-  if (rootId < 0) return;
-  pendingRoots.add(rootId);
-  if (scheduled) return;
-  scheduled = true;
-  queueMicrotask(scanPendingRoots);
+export function maybeScheduleSlotchange(_nodeId?: number): void {
+  try {
+    dom.flushSlotAssignments();
+  } catch {}
+  scheduleSlotchangeDelivery();
 }
 
-function scanPendingRoots(): void {
-  scheduled = false;
-  const roots = Array.from(pendingRoots);
-  pendingRoots.clear();
-  for (const rootId of roots) {
+export function drainSignalSlots(): void {
+  for (let pass = 0; pass < MAX_SLOTCHANGE_DELIVERY_PASSES; pass++) {
     let slotIds: number[];
     try {
-      slotIds = Array.from(dom.querySelectorAllInSubtree(rootId, "slot"));
+      slotIds = Array.from(dom.drainSignalSlots());
     } catch {
-      continue;
+      break;
     }
+    if (slotIds.length === 0) break;
     for (const slotId of slotIds) {
-      let assigned: number[];
-      try {
-        assigned = Array.from(dom.assignedNodesOf(slotId));
-      } catch {
-        continue;
-      }
-      const key = assigned.join(",");
-      const prev = snapshots.get(slotId) ?? "";
-      if (key === prev) continue;
-      snapshots.set(slotId, key);
       const slot = nodeFor(slotId);
-      if (!slot || typeof slot.dispatchEvent !== "function") {
-        snapshots.delete(slotId);
-        continue;
-      }
+      if (!slot || typeof slot.dispatchEvent !== "function") continue;
       try {
         dispatchTrustedOnKey(
           slotId,
