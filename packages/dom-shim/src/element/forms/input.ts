@@ -5,7 +5,7 @@
 // Implements HTMLInputElement values, checkedness, type-specific state, files, and selection.
 
 import type * as Idl from "../../idl/types.generated.js";
-import { dom, elementDocument } from "../../state.js";
+import { dom, isElementNode } from "../../state.js";
 import { inputState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import {
@@ -53,10 +53,42 @@ import {
 } from "./selection.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
-import { activationBehavior, attributeChangeSteps } from "../element.js";
+import { activationBehavior, attributeChangeSteps, type Element } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLDataListElement } from "../html-classes.js";
 import type { HTMLFormElement } from "./form.js";
+
+interface IdLookupTree {
+  getElementById(id: string): Element | null;
+}
+
+// A document, detached document, shadow root or fragment keeps an ID map over its own tree.
+function isIdLookupTree(root: object): root is IdLookupTree {
+  return typeof Reflect.get(root, "getElementById") === "function";
+}
+
+// A disconnected element has no ID map, so its tree is walked from the root, root included.
+function firstDescendantOrSelfWithId(root: Element, id: string): Element | null {
+  if (root.getAttribute("id") === id) return root;
+  const children = root.children;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!child) continue;
+    const found = firstDescendantOrSelfWithId(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+// The list attribute names an ID in the input's own tree, so an input in a shadow root or a
+// detached tree never resolves a datalist in the document.
+// https://html.spec.whatwg.org/multipage/input.html#concept-input-list
+function elementWithIdInTree(input: Element, id: string): Element | null {
+  const root = input.getRootNode();
+  if (isElementNode(root)) return firstDescendantOrSelfWithId(root, id);
+  if (isIdLookupTree(root)) return root.getElementById(id);
+  return null;
+}
 
 interface HTMLInputElement extends Pick<
   Idl.HTMLInputElement,
@@ -365,8 +397,9 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   get list() {
     const ref = this.getAttribute("list");
     if (!ref) return null;
-    const doc = elementDocument(this);
-    const el = doc.getElementById(ref);
+    const el = elementWithIdInTree(this, ref);
+    // The first element with that ID decides: a non-datalist there never falls through
+    // to a later datalist with the same ID.
     return el instanceof HTMLDataListElement ? el : null;
   }
   get labels() {
