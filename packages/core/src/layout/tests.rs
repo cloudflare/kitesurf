@@ -9,6 +9,7 @@ mod abspos_containing_block;
 mod block_align_content;
 mod block_pseudo_in_inline;
 mod box_decorations;
+mod counter_reversed_and_overflow;
 mod display_none_release;
 mod float_cache_incremental;
 mod float_relative_insets;
