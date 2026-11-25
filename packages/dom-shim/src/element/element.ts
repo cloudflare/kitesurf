@@ -2564,6 +2564,26 @@ class Element extends NodeBase implements Idl.Element {
     function isInvalidDatasetName(name: string) {
       return /-[a-z]/.test(name);
     }
+    // setAttribute keys by qualified name, so it would overwrite a namespaced attribute
+    // sharing this local name. setAttributeNS(null, ...) writes the null-namespace one;
+    // the plain path stays for the ordinary case, which updates in place.
+    // https://dom.spec.whatwg.org/#concept-element-attributes-set-value
+    function writeDataAttr(name: string, value: string) {
+      const nsMap = attrNs.get(target._id);
+      let hasNullNamespaceEntry = false;
+      let plainKeyOwnedByNamespaced = false;
+      if (nsMap) {
+        for (const [key, info] of nsMap) {
+          if (info.ns === null && info.localName === name) hasNullNamespaceEntry = true;
+          else if (info.ns !== null && key === name) plainKeyOwnedByNamespaced = true;
+        }
+      }
+      if (hasNullNamespaceEntry || plainKeyOwnedByNamespaced) {
+        target.setAttributeNS(null, name, value);
+      } else {
+        target.setAttribute(name, value);
+      }
+    }
     const DSM = ksGlobal.DOMStringMap;
     const backing: Record<string, string> = Object.create(
       DSM && DSM.prototype ? DSM.prototype : Object.prototype,
@@ -2571,7 +2591,7 @@ class Element extends NodeBase implements Idl.Element {
     return new Proxy(backing, {
       get(t, prop, receiver) {
         if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          const v = target.getAttribute("data-" + camelToDash(prop));
+          const v = target.getAttributeNS(null, "data-" + camelToDash(prop));
           if (v !== null) return v;
         }
         return Reflect.get(t, prop, receiver);
@@ -2584,19 +2604,19 @@ class Element extends NodeBase implements Idl.Element {
             "SyntaxError",
           );
         }
-        target.setAttribute("data-" + camelToDash(prop), String(value));
+        writeDataAttr("data-" + camelToDash(prop), String(value));
         return true;
       },
       has(t, prop) {
         if (typeof prop === "string" && !isInvalidDatasetName(prop)) {
-          if (target.hasAttribute("data-" + camelToDash(prop))) return true;
+          if (target.hasAttributeNS(null, "data-" + camelToDash(prop))) return true;
         }
         return Reflect.has(t, prop);
       },
       deleteProperty(_t, prop) {
         if (typeof prop !== "string") return false;
         if (isInvalidDatasetName(prop)) return true;
-        target.removeAttribute("data-" + camelToDash(prop));
+        target.removeAttributeNS(null, "data-" + camelToDash(prop));
         return true;
       },
       ownKeys() {
@@ -2606,7 +2626,7 @@ class Element extends NodeBase implements Idl.Element {
         if (typeof prop !== "string") return undefined;
         if (!listDataAttrs().includes(prop)) return undefined;
         return {
-          value: target.getAttribute("data-" + camelToDash(prop)),
+          value: target.getAttributeNS(null, "data-" + camelToDash(prop)),
           writable: true,
           enumerable: true,
           configurable: true,
