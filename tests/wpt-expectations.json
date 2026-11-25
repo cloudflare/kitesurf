@@ -20223,8 +20223,8 @@
     "reason": "Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/Element-interface-attachShadow-custom-element.html": {
-    "expected": "FAIL",
-    "reason": "3/6 subtests. attachShadow on a custom element in the \"not yet defined\" state doesn't throw NotSupportedError; also the disabledFeatures check isn't wired to attachShadow."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: captured customElements.define disabledFeatures/extends and enforced disabledFeatures=[\"shadow\"] in attachShadow."
   },
   "/shadow-dom/Element-interface-attachShadow.html": {
     "expected": "FAIL",
@@ -20247,8 +20247,8 @@
     "reason": "Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/MouseEvent-prototype-offsetX-offsetY.html": {
-    "expected": "FAIL",
-    "reason": "Shadow-DOM gap without a categorized reason yet."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented CSSOM View MouseEvent.prototype.offsetX/offsetY relative to retargeted target padding edge."
   },
   "/shadow-dom/ShadowRoot-interface.html": {
     "expected": "PASS",
@@ -20352,32 +20352,32 @@
     "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
   },
   "/shadow-dom/imperative-slot-api-cross-shadow-root.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment and cross-shadow-root slotchange signaling."
   },
   "/shadow-dom/imperative-slot-api-disconnected.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment with disconnected slot handling and previous-slot slotchange signaling."
   },
   "/shadow-dom/imperative-slot-api-slotchange.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment and Rust FIFO signal_slots delivery."
   },
   "/shadow-dom/imperative-slot-api.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented ShadowRootInit.slotAssignment=\"manual\" and HTMLSlotElement.prototype.assign."
   },
   "/shadow-dom/imperative-slot-assign-not-slotable-crash.html": {
     "expected": "PASS",
     "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
   },
   "/shadow-dom/imperative-slot-fallback-clear.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment and parent CONSTRUCT_BOX damage on fallback/assigned transitions."
   },
   "/shadow-dom/imperative-slot-layout-invalidation-001.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment with layout invalidation (reftest byte-equal)."
   },
   "/shadow-dom/innerHTML-setter.xhtml": {
     "expected": "FAIL",
@@ -20392,8 +20392,8 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/manual-slot-assignment-no-wrong-unassign.html": {
-    "expected": "FAIL",
-    "reason": "Shadow-DOM gap without a categorized reason yet."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment without disturbing named slot assignments (reftest byte-equal)."
   },
   "/shadow-dom/nested-hover-pseudo-class-removal.html": {
     "expected": "PASS",
@@ -20404,8 +20404,8 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/offsetParent-across-shadow-boundaries.html": {
-    "expected": "FAIL",
-    "reason": "Shadow-DOM gap without a categorized reason yet."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: updated offsetParent to walk flat_tree_parent filtered by shadow-including ancestors and fixed containing blocks."
   },
   "/shadow-dom/offsetTop-offsetLeft-across-shadow-boundaries.html": {
     "expected": "PASS",
@@ -20460,8 +20460,8 @@
     "reason": "Rebaselined 2026-09-16: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline. Previous pin: Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/slot-fallback-content-006.html": {
-    "expected": "FAIL",
-    "reason": "Shadow-DOM gap without a categorized reason yet."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented manual slot assignment fallback clearing and restoration (reftest byte-equal)."
   },
   "/shadow-dom/slot-fallback-content-007.html": {
     "expected": "PASS",
@@ -20488,8 +20488,8 @@
     "reason": "20/32 subtests. slotchange event dispatch has coverage gaps: doesn't fire when the assigned-nodes change happens while the slot is not yet in the flat tree (host-not-yet-in-document ordering) and inner-slot targeting for nested shadow trees mismatches Chrome by identity (wrapper churn)."
   },
   "/shadow-dom/slotchange.html": {
-    "expected": "TIMEOUT",
-    "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented Rust FIFO signal_slots including empty-slot fallback mutations."
   },
   "/shadow-dom/slots-fallback-in-document.html": {
     "expected": "PASS",
