@@ -8,7 +8,7 @@ import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { declarativeShadowRoots, dom, nodeFor, shadowRootFor, shadowRootModes } from "../state.js";
 import type { NodeBase } from "../node-base.js";
-import { ELEMENT_NODE, HTML_NS } from "../constants.js";
+import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
@@ -17,24 +17,60 @@ import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 // tag-attributes.ts installs name.
 interface HTMLSlotElement extends Pick<Idl.HTMLSlotElement, "name"> {}
 
+function isSlotInShadowTree(slotId: number): boolean {
+  try {
+    return dom.containingShadowRootId(slotId) >= 0;
+  } catch {
+    return false;
+  }
+}
+
+function directAssignedNodes(slotId: number): NodeBase[] {
+  return Array.from(dom.assignedNodesOf(slotId))
+    .map((id) => nodeFor(id))
+    .filter((n): n is NodeBase => n !== null);
+}
+
+// DOM "find flattened slottables": a slot's assigned nodes, recursing through
+// nested slots and using its own slottable children when nothing is assigned.
+// https://dom.spec.whatwg.org/#find-flattened-slottables
+function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number>()): NodeBase[] {
+  if (!isSlotInShadowTree(slot._id) || visited.has(slot._id)) return [];
+  visited.add(slot._id);
+
+  let slottables = directAssignedNodes(slot._id);
+  if (slottables.length === 0) {
+    slottables = Array.from(slot.childNodes).filter(
+      (n) => n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE,
+    );
+  }
+
+  const result: NodeBase[] = [];
+  for (const node of slottables) {
+    if (node instanceof HTMLSlotElement && isSlotInShadowTree(node._id)) {
+      result.push(...findFlattenedSlottables(node, visited));
+    } else {
+      result.push(node);
+    }
+  }
+  return result;
+}
+
 // Slots take their assigned nodes from the wasm DOM; there is no assign().
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLSlotElement");
   }
-  assignedNodes(_options?: Idl.AssignedNodesOptions): Idl.Node[] {
-    // Limitation: flatten is accepted but nested slot flattening is not implemented.
+  assignedNodes(options?: Idl.AssignedNodesOptions): Idl.Node[] {
     try {
-      return Array.from(dom.assignedNodesOf(this._id))
-        .map((id) => nodeFor(id))
-        .filter((n): n is NodeBase => n !== null);
+      return options?.flatten ? findFlattenedSlottables(this) : directAssignedNodes(this._id);
     } catch {
       return [];
     }
   }
-  assignedElements(_options?: Idl.AssignedNodesOptions): Idl.Element[] {
-    return this.assignedNodes().filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
+  assignedElements(options?: Idl.AssignedNodesOptions): Idl.Element[] {
+    return this.assignedNodes(options).filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
   }
 }
 // DOM §4.9: built-in HTML elements allowed to host a shadow root.
