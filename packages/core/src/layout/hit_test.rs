@@ -79,6 +79,8 @@ impl DomHandle {
                         Some(parent) => id = parent,
                         None => return -1,
                     },
+                    // A hit on shadow content reports its host, not the root.
+                    NodeData::ShadowRoot(sr) => id = sr.host,
                     _ => return self.external_node_id_i32(id),
                 }
             }

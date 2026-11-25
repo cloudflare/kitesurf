@@ -4,15 +4,17 @@
 
 //! Shadow roots and slot assignment.
 
-use blitz_dom::node::ShadowRootMode;
+use blitz_dom::node::{ShadowRootMode, SlotAssignmentMode};
 use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
 
 #[wasm_bindgen]
 impl DomHandle {
+    /// `Element.attachShadow({ mode, slotAssignment })`. `manual` selects
+    /// `slotAssignment: "manual"`; the JS shim passes `None` for "named".
     #[wasm_bindgen(js_name = "attachShadow")]
-    pub fn attach_shadow(&self, host_id: u32, mode: &str) -> i32 {
+    pub fn attach_shadow_with_manual(&self, host_id: u32, mode: &str, manual: Option<bool>) -> i32 {
         let mode = match mode {
             "open" => ShadowRootMode::Open,
             "closed" => ShadowRootMode::Closed,
@@ -32,8 +34,13 @@ impl DomHandle {
         if !is_element {
             return -1;
         }
+        let slot_assignment = if manual == Some(true) {
+            SlotAssignmentMode::Manual
+        } else {
+            SlotAssignmentMode::Named
+        };
         let mut mutr = doc.mutate();
-        let id = mutr.attach_shadow(host_id, mode);
+        let id = mutr.attach_shadow_with_assignment(host_id, mode, slot_assignment);
         drop(mutr);
         self.layout_dirty.set(true);
         self.external_node_id_i32(id)
@@ -156,5 +163,53 @@ impl DomHandle {
             .and_then(|n| n.shadow_root_data())
             .map(|d| self.external_node_id_i32(d.host))
             .unwrap_or(-1)
+    }
+
+    /// `HTMLSlotElement.assign(...nodes)`: unresolvable ids are skipped.
+    #[wasm_bindgen(js_name = "assignSlot")]
+    pub fn assign_slot(&self, slot_id: u32, node_ids: Vec<u32>) {
+        let Some(slot_id) = self.resolve_node_id(slot_id) else {
+            return;
+        };
+        let resolved: Vec<_> = node_ids
+            .iter()
+            .filter_map(|&id| self.resolve_node_id(id))
+            .collect();
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        doc.assign_slot(slot_id, &resolved);
+        drop(doc);
+        self.layout_dirty.set(true);
+    }
+
+    #[wasm_bindgen(js_name = "flushSlotAssignments")]
+    pub fn flush_slot_assignments_exported(&self) {
+        if let Ok(mut doc) = self.doc.try_borrow_mut() {
+            doc.flush_slot_assignments();
+        }
+    }
+
+    /// The slots whose assignees changed, for the host to fire `slotchange`.
+    #[wasm_bindgen(js_name = "drainSignalSlots")]
+    pub fn drain_signal_slots(&self) -> Vec<u32> {
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return Vec::new();
+        };
+        doc.flush_slot_assignments();
+        let slots = doc.take_signal_slots();
+        drop(doc);
+        slots
+            .into_iter()
+            .map(|id| self.external_node_id(id))
+            .collect()
+    }
+}
+
+impl DomHandle {
+    /// Host-test entry point for `attachShadow` with named slot assignment.
+    /// The wasm binding takes the optional `manual` flag as a third argument.
+    pub fn attach_shadow(&self, host_id: u32, mode: &str) -> i32 {
+        self.attach_shadow_with_manual(host_id, mode, None)
     }
 }

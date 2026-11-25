@@ -128,3 +128,104 @@ fn an_absolute_box_still_returns_a_positioned_ancestor() {
         .expect("absolute child metrics");
     assert_eq!(metrics.parent, f64::from(cb_id));
 }
+
+/// A slotted child whose containing block lives in the shadow tree still
+/// reports a shadow-including ancestor, since CSSOM excludes shadow content
+/// from `offsetParent`.
+#[test]
+fn a_fixed_slotted_box_uses_the_light_dom_ancestor() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+      <div id="container" style="position:relative;width:200px;height:120px">
+        <div id="host"></div>
+      </div></body>"#;
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    let host = query_selector_id(&dom, "#host");
+    let root = u32::try_from(dom.attach_shadow(host, "open")).expect("shadow root attached");
+    let shadow_html = r#"<div style="transform: translateX(10px)"><slot></slot></div>"#;
+    let ops = format!(
+        r#"[{{"kind":"setInnerHtml","node":{root},"html":"{}"}}]"#,
+        shadow_html.replace('"', "\\\""),
+    );
+    dom.apply_ops(&ops).expect("shadow content parsed");
+    let child = dom.create_element("div");
+    assert!(dom.set_attribute(child, "id", "t"));
+    assert!(dom.set_attribute(
+        child,
+        "style",
+        "position:fixed;left:12px;top:8px;width:20px;height:20px"
+    ));
+    assert!(dom.append_child_node(host, child));
+    dom.resolve_layout();
+
+    let container = query_selector_id(&dom, "#container");
+    let t = query_selector_id(&dom, "#t");
+    let metrics = dom.offset_metrics_for(t).expect("fixed slotted metrics");
+    assert_eq!(
+        metrics.parent,
+        f64::from(container),
+        "the shadow-tree transform cannot be the offsetParent"
+    );
+}
+
+#[test]
+fn a_static_box_slotted_into_a_shadow_fixed_box_has_no_offset_parent() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+      <div id="container" style="position:relative;width:200px;height:120px">
+        <div id="host"></div>
+      </div></body>"#;
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    let host = query_selector_id(&dom, "#host");
+    let root = u32::try_from(dom.attach_shadow(host, "open")).expect("shadow root attached");
+    let shadow_html = r#"<div style="position:fixed;width:100px;height:50px"><slot></slot></div>"#;
+    let ops = format!(
+        r#"[{{"kind":"setInnerHtml","node":{root},"html":"{}"}}]"#,
+        shadow_html.replace('"', "\\\""),
+    );
+    dom.apply_ops(&ops).expect("shadow content parsed");
+    let child = dom.create_element("span");
+    assert!(dom.set_attribute(child, "id", "t"));
+    assert!(dom.set_attribute(child, "style", "width:20px;height:20px"));
+    assert!(dom.append_child_node(host, child));
+    dom.resolve_layout();
+
+    let t = query_selector_id(&dom, "#t");
+    let metrics = dom.offset_metrics_for(t).expect("static slotted metrics");
+    assert_eq!(
+        metrics.parent, -1.0,
+        "a shadow-tree fixed box is not a shadow-including ancestor, and no light ancestor establishes its containing block"
+    );
+}
+
+#[test]
+fn a_static_box_slotted_into_a_shadow_relative_box_uses_the_light_dom_ancestor() {
+    let html = r#"<!DOCTYPE html><body style="margin:0">
+      <div id="container" style="position:relative;width:200px;height:120px">
+        <div id="host"></div>
+      </div></body>"#;
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    let host = query_selector_id(&dom, "#host");
+    let root = u32::try_from(dom.attach_shadow(host, "open")).expect("shadow root attached");
+    let shadow_html = r#"<div style="position:relative"><slot></slot></div>"#;
+    let ops = format!(
+        r#"[{{"kind":"setInnerHtml","node":{root},"html":"{}"}}]"#,
+        shadow_html.replace('"', "\\\""),
+    );
+    dom.apply_ops(&ops).expect("shadow content parsed");
+    let child = dom.create_element("span");
+    assert!(dom.set_attribute(child, "id", "t"));
+    assert!(dom.set_attribute(child, "style", "width:20px;height:20px"));
+    assert!(dom.append_child_node(host, child));
+    dom.resolve_layout();
+
+    let container = query_selector_id(&dom, "#container");
+    let t = query_selector_id(&dom, "#t");
+    let metrics = dom.offset_metrics_for(t).expect("static slotted metrics");
+    assert_eq!(
+        metrics.parent,
+        f64::from(container),
+        "the shadow-tree relative box is skipped in favour of the light ancestor"
+    );
+}

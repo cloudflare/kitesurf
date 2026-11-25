@@ -1567,7 +1567,9 @@ impl DomHandle {
                     if n.is_element() && no_box(n.display_constructed_as()) {
                         return false;
                     }
-                    cur = n.parent_id();
+                    // The flat tree decides what renders: a slotted node is
+                    // hidden when its slot or a shadow-tree ancestor has no box.
+                    cur = n.flat_tree_parent();
                 }
                 true
             };
@@ -1627,38 +1629,66 @@ impl DomHandle {
                 // `display: contents` generates no box, so it is never an offsetParent.
                 !styles.clone_display().is_contents() && establishes_fixed_containing_block(&styles)
             };
-            let offset_parent: Option<NodeId> = if own_position == Position::Fixed {
+            // Whether `candidate` is a DOM (shadow-including) ancestor of
+            // `start`. `ShadowRoot.parent_id()` is its host, so this walk
+            // crosses shadow boundaries exactly once per root.
+            let is_shadow_including_ancestor = |candidate: NodeId, start: NodeId| -> bool {
+                let mut cur = doc.get_node(start).and_then(|n| n.parent_id());
+                for _ in 0..4096 {
+                    let Some(id) = cur else { return false };
+                    if id == candidate {
+                        return true;
+                    }
+                    cur = doc.get_node(id).and_then(|n| n.parent_id());
+                }
+                false
+            };
+            // CSSOM View's offsetParent walk follows the flat tree: a slotted
+            // node's ancestors are its slot's ancestors, not its light parent's.
+            let offset_parent: Option<NodeId> = {
                 let mut found = None;
-                let mut cur = node.parent_id();
-                while let Some(pid) = cur {
+                let mut need_fixed_cb = own_position == Position::Fixed;
+                let mut cur = node.flat_tree_parent();
+                for _ in 0..4096 {
+                    let Some(pid) = cur else { break };
                     let Some(p) = doc.get_node(pid) else { break };
-                    // The root element is never an offsetParent, even when it has a transform.
-                    if pid != root_element_id && is_fixed_offset_parent(p) {
-                        found = Some(pid);
+                    // The root element is never an offsetParent, even with a transform.
+                    if pid == root_element_id {
                         break;
                     }
-                    cur = p.parent_id();
-                }
-                found
-            } else {
-                let mut found = None;
-                let mut cur = node.parent_id();
-                while let Some(pid) = cur {
-                    let Some(p) = doc.get_node(pid) else { break };
                     if p.is_element() && generates_box(p) {
                         let p_pos = p
                             .primary_styles()
                             .map(|s| s.clone_position())
                             .unwrap_or(Position::Static);
-                        let p_name = local_name(p).unwrap_or_default();
-                        let table_part = own_position == Position::Static
-                            && matches!(p_name.as_str(), "td" | "th" | "table");
-                        if p_pos != Position::Static || p_name == "body" || table_part {
-                            found = Some(pid);
-                            break;
+                        let p_is_ancestor = is_shadow_including_ancestor(pid, node.id());
+                        if need_fixed_cb {
+                            if is_fixed_offset_parent(p) {
+                                if p_is_ancestor {
+                                    found = Some(pid);
+                                    break;
+                                }
+                                // The containing block is inside the shadow tree,
+                                // which CSSOM excludes from offsetParent. Only a
+                                // fixed ancestor continues that chain.
+                                need_fixed_cb = p_pos == Position::Fixed;
+                            }
+                        } else if p_is_ancestor {
+                            let p_name = local_name(p).unwrap_or_default();
+                            let table_part = own_position == Position::Static
+                                && matches!(p_name.as_str(), "td" | "th" | "table");
+                            if p_pos != Position::Static || p_name == "body" || table_part {
+                                found = Some(pid);
+                                break;
+                            }
+                        } else if p_pos == Position::Fixed {
+                            // Slotted inside a shadow-tree fixed box: keep
+                            // climbing for a fixed containing block that is
+                            // also a shadow-including ancestor.
+                            need_fixed_cb = true;
                         }
                     }
-                    cur = p.parent_id();
+                    cur = p.flat_tree_parent();
                 }
                 found
             };
