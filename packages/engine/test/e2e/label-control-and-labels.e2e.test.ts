@@ -31,7 +31,7 @@ test("label.control follows for and labelability", async ({ page }) => {
       if (!el) throw new Error(`missing input ${selector}`);
       return el;
     };
-    const labelIds = (control: HTMLInputElement) => Array.from(control.labels, (l) => l.id);
+    const labelIds = (control: HTMLInputElement) => Array.from(control.labels ?? [], (l) => l.id);
 
     return {
       // An empty `for` names no element and must not fall back to the descendants.
@@ -90,9 +90,9 @@ test("control.labels lists labels in tree order", async ({ page }) => {
       outerControls: label("outer").control === input("t"),
       innerControls: label("inner").control === input("t"),
       afterControls: label("after").control === input("t"),
-      labels: Array.from(input("t").labels, (l) => l.id),
+      labels: Array.from(input("t").labels ?? [], (l) => l.id),
       // Both ancestor labels control the nested input; the outermost comes first.
-      nestedLabels: Array.from(input("nested").labels, (l) => l.id),
+      nestedLabels: Array.from(input("nested").labels ?? [], (l) => l.id),
     };
   });
 
@@ -123,7 +123,7 @@ test("a detached label resolves for in its own tree, never in the document", asy
     return {
       standaloneControl: detached.control === null,
       nestedControl: nestedLabel.control === nestedInput,
-      nestedLabels: Array.from(nestedInput.labels, (l) => l === nestedLabel),
+      nestedLabels: Array.from(nestedInput.labels ?? [], (l) => l === nestedLabel),
     };
   });
 
@@ -151,8 +151,8 @@ test("a label associates with a control in its shadow tree, not the light DOM", 
 
     return {
       labelControl: shadowLabel.control === shadowInput,
-      shadowLabels: Array.from(shadowInput.labels, (l) => l === shadowLabel),
-      lightLabels: lightInput.labels.length,
+      shadowLabels: Array.from(shadowInput.labels ?? [], (l) => l === shadowLabel),
+      lightLabels: lightInput.labels?.length ?? 0,
     };
   });
 
@@ -186,10 +186,10 @@ test("wrapped and for labels keep labelling and activating their control", async
     return {
       wrappedControl: label("wrapped").control === input("wrapped-box"),
       wrappedForm: label("wrapped").form === form,
-      wrappedLabels: Array.from(input("wrapped-box").labels, (l) => l.id),
+      wrappedLabels: Array.from(input("wrapped-box").labels ?? [], (l) => l.id),
       explicitControl: label("explicit").control === input("explicit-box"),
       explicitForm: label("explicit").form === form,
-      explicitLabels: Array.from(input("explicit-box").labels, (l) => l.id),
+      explicitLabels: Array.from(input("explicit-box").labels ?? [], (l) => l.id),
     };
   });
 
