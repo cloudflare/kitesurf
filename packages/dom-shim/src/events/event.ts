@@ -7,7 +7,7 @@
 import type * as Idl from "../idl/types.generated.js";
 import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
-import { dom, shadowRootModes } from "../state.js";
+import { dom, ksGlobal, shadowRootModes } from "../state.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
@@ -767,6 +767,120 @@ type MouseEventShimInit = Idl.MouseEventInit & {
   movementY?: number;
   pseudoTarget?: unknown;
 };
+// The subset of Element that offsetX/offsetY reads. Dispatch retargets state.target per
+// listener, so the value here is already the listener's view of the target.
+interface MouseOffsetElement {
+  nodeType: number;
+  localName?: string;
+  assignedSlot?: MouseOffsetElement | null;
+  parentElement?: MouseOffsetElement | null;
+  clientLeft?: number;
+  clientTop?: number;
+  getRootNode?(): unknown;
+  getBoundingClientRect?(): { left: number; top: number };
+}
+
+function isMouseOffsetElement(value: unknown): value is MouseOffsetElement {
+  return typeof value === "object" && value !== null && Reflect.get(value, "nodeType") === 1;
+}
+
+// Inline tags with their own layout box, so offsetX/offsetY do not walk past them.
+const REPLACED_INLINE_TAGS: ReadonlySet<string> = new Set([
+  "img",
+  "input",
+  "textarea",
+  "select",
+  "button",
+  "canvas",
+  "svg",
+  "video",
+  "audio",
+  "iframe",
+  "embed",
+  "object",
+]);
+
+const MAX_MOUSE_OFFSET_ANCESTOR_HOPS = 256;
+
+function mouseOffsetLocalName(el: MouseOffsetElement): string {
+  return String(el.localName ?? "").toLowerCase();
+}
+
+function mouseOffsetDisplay(el: MouseOffsetElement): string | null {
+  try {
+    const style: unknown = ksGlobal.getComputedStyle(el);
+    if (style === null || typeof style !== "object") return null;
+    const display: unknown = Reflect.get(style, "display");
+    return typeof display === "string" ? display : null;
+  } catch {
+    return null;
+  }
+}
+
+// The flat-tree parent: the assigned slot when slotted, otherwise the parent, crossing a
+// shadow boundary to the host.
+function mouseOffsetParent(el: MouseOffsetElement): MouseOffsetElement | null {
+  const slot: unknown = el.assignedSlot;
+  if (isMouseOffsetElement(slot)) return slot;
+  const parent: unknown = el.parentElement;
+  if (isMouseOffsetElement(parent)) return parent;
+  let root: unknown;
+  try {
+    root = el.getRootNode?.();
+  } catch {
+    return null;
+  }
+  if (root === null || typeof root !== "object" || Reflect.get(root, "nodeType") !== 11)
+    return null;
+  const host: unknown = Reflect.get(root, "host");
+  return isMouseOffsetElement(host) ? host : null;
+}
+
+// CSSOM View §8 measures against the target's first CSS layout box, so a non-replaced inline
+// box uses its nearest block container instead.
+// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+function mouseOffsetReferenceBox(target: MouseOffsetElement): MouseOffsetElement {
+  if (REPLACED_INLINE_TAGS.has(mouseOffsetLocalName(target))) return target;
+  if (mouseOffsetDisplay(target) !== "inline") return target;
+
+  let box = target;
+  for (let hops = 0; hops < MAX_MOUSE_OFFSET_ANCESTOR_HOPS; hops++) {
+    const next = mouseOffsetParent(box);
+    if (next === null) break;
+    box = next;
+    if (REPLACED_INLINE_TAGS.has(mouseOffsetLocalName(box))) break;
+    if (mouseOffsetDisplay(box) !== "inline") break;
+  }
+  return box;
+}
+
+function computeMouseOffset(
+  ev: KsMouseEvent,
+  clientX: number,
+  clientY: number,
+  pageX: number,
+  pageY: number,
+): [number, number] {
+  const state = eventState(ev);
+  // Outside dispatch, or with a target that has no layout box, offsetX/offsetY equal pageX/pageY.
+  if (state.eventPhase === 0) return [pageX, pageY];
+  const target = state.target;
+  if (!isMouseOffsetElement(target)) return [pageX, pageY];
+
+  const box = mouseOffsetReferenceBox(target);
+  let rect: { left: number; top: number } | null = null;
+  try {
+    rect = box.getBoundingClientRect?.() ?? null;
+  } catch {
+    rect = null;
+  }
+  if (rect === null) return [pageX, pageY];
+
+  const borderLeft = Number(box.clientLeft) || 0;
+  const borderTop = Number(box.clientTop) || 0;
+  return [clientX - (rect.left + borderLeft), clientY - (rect.top + borderTop)];
+}
+
 export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
   // pseudoTarget is not in the pinned IDL. PageScript sets it after
   // hit-testing the constructed event, so it keeps a setter.
@@ -828,6 +942,12 @@ export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
   }
   get pageY() {
     return this.#pageY;
+  }
+  get offsetX(): number {
+    return computeMouseOffset(this, this.#clientX, this.#clientY, this.#pageX, this.#pageY)[0];
+  }
+  get offsetY(): number {
+    return computeMouseOffset(this, this.#clientX, this.#clientY, this.#pageX, this.#pageY)[1];
   }
   get movementX(): number {
     return this.#movementX;

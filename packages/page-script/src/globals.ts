@@ -326,6 +326,9 @@ let evalPatched = false;
 // HTMLElement constructor. Module-level: only the first installGlobals defines customElements,
 // but every call re-wraps HTMLElement, so both must see the same map.
 const ctorTagNames = new WeakMap<object, string>();
+// Registered symbol on globalThis.customElements: (localName, isAttr, feature) => boolean.
+// dom-shim's attachShadow reads it to honour CustomElementRegistry.define's disabledFeatures.
+const CUSTOM_ELEMENT_DISABLED_FEATURES = Symbol.for("kitesurf.customElementDisabledFeatures");
 
 export function installGlobals(
   doc: ShimDocument | null,
@@ -2920,6 +2923,12 @@ export function installGlobals(
       const failedElements = new WeakSet<object>();
       const queuedAttributeChanges = new WeakMap<object, any[][]>();
       const whenDefinedResolvers = new Map();
+      // HTML §4.13.3 define() step 14.3: snapshot Get(constructor, "disabledFeatures") and the
+      // options.extends value so attachShadow can answer without touching the page's constructor.
+      const disabledFeaturesByName = new Map<
+        string,
+        { extendsTag: string | null; features: Set<string> }
+      >();
       const upgradeCustomElement = (
         element: any,
         customElementConstructor: any,
@@ -3126,8 +3135,16 @@ export function installGlobals(
         } catch {}
       };
       globalThis.customElements = {
-        define(tagName, customElementConstructor) {
+        define(tagName, customElementConstructor, options) {
           if (registry.has(tagName)) return;
+          const disabledFeatures = customElementConstructor?.disabledFeatures;
+          const features = new Set<string>();
+          if (disabledFeatures !== undefined) {
+            for (const feature of Array.from(disabledFeatures)) features.add(String(feature));
+          }
+          const extendsTag =
+            options && typeof options.extends === "string" ? String(options.extends) : null;
+          disabledFeaturesByName.set(String(tagName), { extendsTag, features });
           const observedAttributeNames = new Set<string>();
           if (typeof customElementConstructor?.prototype?.attributeChangedCallback === "function") {
             for (const attribute of Array.from(customElementConstructor.observedAttributes || [])) {
@@ -3166,6 +3183,20 @@ export function installGlobals(
         },
         polyfillWrapFlushCallback() {},
       };
+      Object.defineProperty(globalThis.customElements, CUSTOM_ELEMENT_DISABLED_FEATURES, {
+        value(localName: string, isAttr: string, feature: string): boolean {
+          const name = String(localName);
+          if (isAttr) {
+            const entry = disabledFeaturesByName.get(String(isAttr));
+            return entry !== undefined && entry.extendsTag === name && entry.features.has(feature);
+          }
+          if (!name.includes("-")) return false;
+          const entry = disabledFeaturesByName.get(name);
+          return entry !== undefined && entry.extendsTag === null && entry.features.has(feature);
+        },
+        enumerable: false,
+        configurable: true,
+      });
     }
     installIdleCallbackGlobals();
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {
@@ -4749,7 +4780,7 @@ export function installGlobals(
       closed: false,
       crossOriginIsolated: false,
       customElements: {
-        define() {},
+        define(_tagName?: unknown, _constructor?: unknown, _options?: unknown) {},
         get() {
           return undefined;
         },
@@ -4757,6 +4788,9 @@ export function installGlobals(
           return Promise.resolve();
         },
         upgrade() {},
+        [CUSTOM_ELEMENT_DISABLED_FEATURES]() {
+          return false;
+        },
       },
       external: {
         AddSearchProvider() {},

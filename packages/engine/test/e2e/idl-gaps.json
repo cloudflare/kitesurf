@@ -490,8 +490,6 @@
   "MimeTypeArray.prototype.namedItem(): missing operation",
   "MouseEvent.prototype.layerX: missing attribute",
   "MouseEvent.prototype.layerY: missing attribute",
-  "MouseEvent.prototype.offsetX: missing attribute",
-  "MouseEvent.prototype.offsetY: missing attribute",
   "NavigateEvent.prototype.canIntercept: missing attribute",
   "NavigateEvent.prototype.destination: missing attribute",
   "NavigateEvent.prototype.downloadRequest: missing attribute",
