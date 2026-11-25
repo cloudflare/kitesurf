@@ -8,7 +8,8 @@ import { setContent } from "./set-content";
 interface ClearTargetsReport {
   uncleared: string[];
   moved: { target: boolean; relatedTarget: boolean; reparented: boolean };
-  retarget: { target: boolean; relatedTargetRestored: boolean };
+  retarget: { target: boolean; relatedTarget: boolean; lightRelatedTarget: boolean };
+  sameShadowTree: { target: boolean; relatedTarget: boolean };
   light: { target: boolean; relatedTarget: boolean };
   documentTarget: boolean;
   dispatchReturns: { prevented: boolean; plain: boolean };
@@ -60,12 +61,22 @@ test("dispatch on a shadow-tree target clears target and relatedTarget", async (
       reparented: moved.parentNode === document.body,
     };
 
-    // A light-DOM target is not cleared; relatedTarget goes back to its pre-dispatch value.
+    // A light-DOM target is not cleared; relatedTarget ends shadow-adjusted against the
+    // window, which for a shadow-tree value is its host.
     const retargetEvent = new FocusEvent("demo", { relatedTarget: shadow });
     host.dispatchEvent(retargetEvent);
 
     const light = document.createElement("div");
     document.body.append(light);
+
+    // A light-DOM relatedTarget is already shadow-adjusted, so dispatch leaves it unchanged.
+    const lightRelatedEvent = new FocusEvent("demo", { relatedTarget: light });
+    host.dispatchEvent(lightRelatedEvent);
+
+    // A shadow-tree target clears a relatedTarget that shares its shadow tree.
+    const sameTreeEvent = new FocusEvent("demo", { relatedTarget: inner });
+    slot.dispatchEvent(sameTreeEvent);
+
     const lightEvent = new FocusEvent("demo", { relatedTarget: host });
     light.dispatchEvent(lightEvent);
     const documentEvent = new FocusEvent("demo");
@@ -94,7 +105,12 @@ test("dispatch on a shadow-tree target clears target and relatedTarget", async (
       moved: movedReport,
       retarget: {
         target: retargetEvent.target === host,
-        relatedTargetRestored: retargetEvent.relatedTarget === shadow,
+        relatedTarget: retargetEvent.relatedTarget === host,
+        lightRelatedTarget: lightRelatedEvent.relatedTarget === light,
+      },
+      sameShadowTree: {
+        target: sameTreeEvent.target === null,
+        relatedTarget: sameTreeEvent.relatedTarget === null,
       },
       light: {
         target: lightEvent.target === light,
@@ -113,7 +129,8 @@ test("dispatch on a shadow-tree target clears target and relatedTarget", async (
 
   expect(report.uncleared).toEqual([]);
   expect(report.moved).toEqual({ target: true, relatedTarget: true, reparented: true });
-  expect(report.retarget).toEqual({ target: true, relatedTargetRestored: true });
+  expect(report.retarget).toEqual({ target: true, relatedTarget: true, lightRelatedTarget: true });
+  expect(report.sameShadowTree).toEqual({ target: true, relatedTarget: true });
   expect(report.light).toEqual({ target: true, relatedTarget: true });
   expect(report.documentTarget).toBe(true);
   expect(report.dispatchReturns).toEqual({ prevented: false, plain: true });

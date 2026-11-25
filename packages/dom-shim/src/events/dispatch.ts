@@ -530,6 +530,7 @@ function dispatchLocked(
   let clearTargets = false;
   let origRelated: unknown;
   let origRelatedId = -1;
+  let retargetedRelated: Idl.EventTarget | null = null;
   let relatedCaptured = false;
   let prevGlobalEvent: unknown;
   let prevWindowEvent: unknown;
@@ -564,6 +565,11 @@ function dispatchLocked(
       ? Reflect.get(origRelated, "_id")
       : undefined;
     origRelatedId = typeof relatedId === "number" ? relatedId : -1;
+    // Retarget before dispatch, as the spec's path structs do: page code can move the
+    // related node out of its shadow tree before dispatch returns.
+    if (origRelatedId >= 0) {
+      retargetedRelated = targetForKey(retargetId(origRelatedId, WINDOW_KEY));
+    }
     const key = targetKey;
     return ksSpan("dom.dispatchEvent", { event_type: safeEventType(metadata.type) }, () =>
       dispatchOnKeyInnerUnsafe(key, event, state, metadata, origRelatedId),
@@ -581,10 +587,18 @@ function dispatchLocked(
       } catch {}
     }
     if (relatedCaptured) {
-      // Put back the value read before dispatch. Page code can store
-      // anything in relatedTarget; dispatch never checks it.
       try {
-        setEventRelatedTarget(event, clearTargets ? null : (origRelated as Idl.EventTarget | null));
+        if (clearTargets) {
+          setEventRelatedTarget(event, null);
+        } else if (origRelatedId >= 0) {
+          // The last invoke retargets against the outermost path item, the window, so that
+          // shadow-adjusted value is what dispatch leaves behind.
+          // https://dom.spec.whatwg.org/#concept-event-dispatch
+          setEventRelatedTarget(event, retargetedRelated);
+        } else {
+          // Page code can store anything in relatedTarget; dispatch never checks it.
+          setEventRelatedTarget(event, origRelated as Idl.EventTarget | null);
+        }
       } catch {}
     }
     try {
