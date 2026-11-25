@@ -222,9 +222,27 @@ test("a hidden input is not labelable", async ({ page }) => {
     const hidden = document.querySelector<HTMLInputElement>("#h");
     if (!control || !hidden) throw new Error("missing hidden input or label");
 
-    // HTMLInputElement.labels answers null for a hidden input in this shim.
-    return { control: control.control === null, labels: hidden.labels === null };
+    // A control that is not labelable answers an empty NodeList, never null.
+    const hiddenControl = control.control === null;
+    const labels = hidden.labels;
+    if (labels === null) throw new Error("HTMLInputElement.labels answered null");
+    const emptyLabels = {
+      length: labels.length,
+      isArrayLike: Array.isArray(Array.from(labels)),
+    };
+
+    // The list is per element and live: the same object starts reporting the label.
+    hidden.type = "text";
+    const labelableLabels = Array.from(labels, (l) => l.id);
+    const stable = hidden.labels === labels;
+
+    return { control: hiddenControl, emptyLabels, stable, labelableLabels };
   });
 
-  expect(result).toEqual({ control: true, labels: true });
+  expect(result).toEqual({
+    control: true,
+    emptyLabels: { length: 0, isArrayLike: true },
+    stable: true,
+    labelableLabels: ["h-label"],
+  });
 });
