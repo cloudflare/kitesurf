@@ -222,27 +222,43 @@ test("a hidden input is not labelable", async ({ page }) => {
     const hidden = document.querySelector<HTMLInputElement>("#h");
     if (!control || !hidden) throw new Error("missing hidden input or label");
 
-    // A control that is not labelable answers an empty NodeList, never null.
+    // HTML 4.10.4: input[type=hidden] is not labelable, so .labels is null.
     const hiddenControl = control.control === null;
-    const labels = hidden.labels;
-    if (labels === null) throw new Error("HTMLInputElement.labels answered null");
-    const emptyLabels = {
-      length: labels.length,
-      isArrayLike: Array.isArray(Array.from(labels)),
-    };
+    const initialNull = hidden.labels === null;
 
-    // The list is per element and live: the same object starts reporting the label.
     hidden.type = "text";
-    const labelableLabels = Array.from(labels, (l) => l.id);
-    const stable = hidden.labels === labels;
+    const labels = hidden.labels;
+    if (labels === null) throw new Error("HTMLInputElement.labels answered null for type=text");
+    const textLabels = Array.from(labels, (l) => l.id);
 
-    return { control: hiddenControl, emptyLabels, stable, labelableLabels };
+    // Switching back to hidden makes .labels null while any retained list empties live.
+    hidden.type = "hidden";
+    const hiddenAgainNull = hidden.labels === null;
+    const retainedLengthWhenHidden = labels.length;
+
+    // Switching back to a labelable type returns the [SameObject] NodeList.
+    hidden.type = "checkbox";
+    const sameObject = hidden.labels === labels;
+    const checkboxLabels = Array.from(labels, (l) => l.id);
+
+    return {
+      control: hiddenControl,
+      initialNull,
+      textLabels,
+      hiddenAgainNull,
+      retainedLengthWhenHidden,
+      sameObject,
+      checkboxLabels,
+    };
   });
 
   expect(result).toEqual({
     control: true,
-    emptyLabels: { length: 0, isArrayLike: true },
-    stable: true,
-    labelableLabels: ["h-label"],
+    initialNull: true,
+    textLabels: ["h-label"],
+    hiddenAgainNull: true,
+    retainedLengthWhenHidden: 0,
+    sameObject: true,
+    checkboxLabels: ["h-label"],
   });
 });

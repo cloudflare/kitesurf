@@ -403,7 +403,8 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
     return el instanceof HTMLDataListElement ? el : null;
   }
   get labels() {
-    // A control that is not labelable, such as type=hidden, has no labels: an empty list, not null.
+    // HTML 4.10.4: non-labelable controls (input type=hidden) return null.
+    if (inputTypeOf(this) === "hidden") return null;
     return labelsForControl(this);
   }
   get files() {
