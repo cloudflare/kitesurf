@@ -10131,8 +10131,8 @@
     "reason": null
   },
   "/dom/events/mouse-event-retarget.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: passes after Shadow DOM event retargeting and MouseEvent offset/dispatch fixes."
   },
   "/dom/events/no-focus-events-at-clicking-editable-content-in-link.html": {
     "expected": "PASS",
