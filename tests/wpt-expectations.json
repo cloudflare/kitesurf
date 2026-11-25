@@ -20235,12 +20235,12 @@
     "reason": "2/3 subtests. Same DocumentFragment leak issue as attachShadow: shadowRoot is on HTMLElement.prototype not Element.prototype."
   },
   "/shadow-dom/Extensions-to-Event-Interface.html": {
-    "expected": "FAIL",
-    "reason": "10/16 subtests. Event.composedPath() emits a trailing undefined entry when the event crosses a shadow boundary \u2014 mismatched flat-tree walk in the retarget path in blitz-dom."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: fixed event propagationPath connected-only window, relatedTarget cross-shadow pruning, and snapshotted composedPath visibility."
   },
   "/shadow-dom/HTMLSlotElement-interface.html": {
-    "expected": "FAIL",
-    "reason": "7/18 subtests. HTMLSlotElement prototype-chain identity mismatch (ends up not === HTMLElement instance via idl brand check) plus assignedNodes bugs: default-slot returns elements whose slot=\"\" attribute is not empty, and slot-attribute mutations don't re-run the slot-assignment algorithm."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented assignedNodes({flatten:true})/assignedElements(options), excluded ProcessingInstruction nodes from slots, and dirtied slot assignments on detached host attribute writes."
   },
   "/shadow-dom/HighlightRegistry-highlightsFromPoint.html": {
     "expected": "FAIL",
@@ -20251,12 +20251,12 @@
     "reason": "Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/ShadowRoot-interface.html": {
-    "expected": "FAIL",
-    "reason": "8/12 subtests. Focus inside shadow trees isn't modelled (ShadowRoot.activeElement always null); ShadowRoot.styleSheets returns an empty StyleSheetList \u2014 should be null for disconnected roots and enumerate real sheets otherwise."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented ShadowRoot.activeElement retargeting, live ShadowRoot.styleSheets, and connected-only Element.sheet."
   },
   "/shadow-dom/Slottable-mixin.html": {
-    "expected": "FAIL",
-    "reason": "2/4 subtests. Text.assignedSlot works for named slots but not for slotchange after slot=\"\" mutation (slot algo re-run gap)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: moved assignedSlot onto Element and Text prototypes, added ProcessingInstruction interface, and dirtied slot assignments on detached host attribute writes."
   },
   "/shadow-dom/accesskey.tentative.html": {
     "expected": "TIMEOUT",
@@ -20276,8 +20276,8 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/capturing-and-bubbling-event-listeners-across-shadow-trees.html": {
-    "expected": "FAIL",
-    "reason": "Shadow-DOM gap without a categorized reason yet."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: fixed DOM 2.9 two-pass AT_TARGET eventPhase at retargeted shadow hosts, DocumentFragment.id expando, and importNode template cloning."
   },
   "/shadow-dom/cross-shadow-boundary-selection-remove-splittext-crash.html": {
     "expected": "PASS",
@@ -20300,44 +20300,44 @@
     "reason": "testdriver bridge: the test now runs instead of timing out, and fails because a pointer drag produces no dragenter/dragleave \u2014 HTML drag and drop is not implemented."
   },
   "/shadow-dom/event-composed-path-after-dom-mutation.html": {
-    "expected": "TIMEOUT",
-    "reason": "2/9 subtests. composed:false events cross the shadow root boundary incorrectly, and the composedPath computation includes retargeted extras that spec-Chrome doesn't."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: snapshotted composedPath root chains at dispatch start and fixed importNode template cloning."
   },
   "/shadow-dom/event-composed-path-with-related-target.html": {
-    "expected": "FAIL",
-    "reason": "2/9 subtests. composed:false events cross the shadow root boundary incorrectly, and the composedPath computation includes retargeted extras that spec-Chrome doesn't."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented DOM 2.9 relatedTarget cross-shadow path pruning, DocumentFragment.id expando, and importNode template cloning."
   },
   "/shadow-dom/event-composed-path.html": {
-    "expected": "FAIL",
-    "reason": "2/9 subtests. composed:false events cross the shadow root boundary incorrectly, and the composedPath computation includes retargeted extras that spec-Chrome doesn't."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: connected-only window propagation, DocumentFragment.id expando, and importNode template cloning."
   },
   "/shadow-dom/event-composed.html": {
-    "expected": "FAIL",
-    "reason": "2/9 subtests. composed:false events cross the shadow root boundary incorrectly, and the composedPath computation includes retargeted extras that spec-Chrome doesn't."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: connected-only window propagation and DocumentFragment.id expando."
   },
   "/shadow-dom/event-dispatch-order.tentative.html": {
-    "expected": "FAIL",
-    "reason": "Event dispatch order in nested shadow trees mismatches Chrome (one event fires before its expected predecessor)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: fixed DOM 2.9 two-pass AT_TARGET eventPhase at retargeted shadow hosts and DocumentFragment.id expando."
   },
   "/shadow-dom/event-on-pseudo-element-crash.html": {
     "expected": "PASS",
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/event-post-dispatch-no-listeners.html": {
-    "expected": "FAIL",
-    "reason": "3/16 subtests. Post-dispatch event target introspection returns pre-retarget targets in many cases \u2014 event.target is not stamped to the composed-path outer node when a listener reads it after propagation."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: derived clearTargets and post-dispatch target from the outermost path entry and fixed importNode template cloning."
   },
   "/shadow-dom/event-post-dispatch.html": {
-    "expected": "FAIL",
-    "reason": "3/16 subtests. Post-dispatch event target introspection returns pre-retarget targets in many cases \u2014 event.target is not stamped to the composed-path outer node when a listener reads it after propagation."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: derived clearTargets and post-dispatch targets from the outermost path entry, gated window.event per invocation target, and fixed importNode template cloning."
   },
   "/shadow-dom/execcommand-insertList-in-shadow.html": {
     "expected": "FAIL",
     "reason": "document.execCommand is a no-op (returns false); intended out-of-scope."
   },
   "/shadow-dom/focus-within-shadow.html": {
-    "expected": "FAIL",
-    "reason": "Focus tracking inside shadow trees not implemented (kitesurf has no notion of a focused element in a shadow root)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented Document/ShadowRoot activeElement retargeting and preserved shadow focus across light-DOM clears."
   },
   "/shadow-dom/form-control-form-attribute.html": {
     "expected": "PASS",
@@ -20384,8 +20384,8 @@
     "reason": "1/4 subtests. XHTML innerHTML setter parsing differs from HTML setter and doesn't re-parse subtree correctly."
   },
   "/shadow-dom/input-element-list.html": {
-    "expected": "FAIL",
-    "reason": "2/3 subtests. Form-control association crosses shadow boundaries in kitesurf \u2014 form-element and input.list lookup should stop at the shadow root but currently walks up the raw DOM tree."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: scoped HTMLInputElement.list ID resolution to this.getRootNode()."
   },
   "/shadow-dom/invalidate-shadow-dom-crash.html": {
     "expected": "PASS",
@@ -20428,8 +20428,8 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/shadow-root-clonable.html": {
-    "expected": "FAIL",
-    "reason": "2/6 subtests. shadowRoot.clonable and the cloneNode-of-host-carries-shadow-tree path aren't implemented; ShadowRoot.cloneNode still throws (blitz-dom deep-clone doesn't know about shadow trees)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: persisted ShadowRootInit flags, implemented clonable shadow-root cloning, setHTMLUnsafe, and template declarative shadow root recursion."
   },
   "/shadow-dom/shadow-style-invalidation-vw-units.html": {
     "expected": "FAIL",
@@ -20492,16 +20492,16 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/slots-fallback-in-document.html": {
-    "expected": "FAIL",
-    "reason": "Slot fallback content in the flat-tree assigned-nodes result includes whitespace text nodes that shouldn't be there (should skip inter-element whitespace when computing fallback)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented WHATWG DOM find flattened slottables with shadow-tree-only fallback and fixed importNode template cloning."
   },
   "/shadow-dom/slots-fallback.html": {
-    "expected": "FAIL",
-    "reason": "Slot fallback content in the flat-tree assigned-nodes result includes whitespace text nodes that shouldn't be there (should skip inter-element whitespace when computing fallback)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented WHATWG DOM find flattened slottables with fallback children and fixed importNode template cloning."
   },
   "/shadow-dom/slots.html": {
-    "expected": "FAIL",
-    "reason": "12/26 subtests. Slotting through nested shadow trees (open>closed, closed>open, etc.) works for the first level but mutation triggers (appendChild, slot= attr change) don't re-run the assignment."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-25: implemented flattened slottables, detached host slot dirtying, and importNode template cloning."
   },
   "/shadow-dom/touch-event-retargeting-leak.html": {
     "expected": "FAIL",
