@@ -258,7 +258,7 @@ function isIndexKey(prop: PropertyKey): prop is string {
 }
 
 // A live collection property: read-only and configurable, re-reported on every read.
-// Indexes enumerate; `length` and named properties do not.
+// Indexes enumerate; named properties do not.
 function indexDescriptor(value: unknown): PropertyDescriptor {
   return { value, writable: false, enumerable: true, configurable: true };
 }
@@ -276,11 +276,12 @@ const nodeListHandler: ProxyHandler<NodeListCls> = {
   },
   // The target's own keys are the page's expandos. A Proxy must list them,
   // since Object.defineProperty makes them non-configurable by default.
+  // `length` is an IDL attribute on the NodeList prototype, not an own
+  // property; the get and has traps still answer it from the live list.
   ownKeys(t) {
     const list = readNodeList(t);
     const keys: (string | symbol)[] = [];
     for (let i = 0; i < list.length; i++) keys.push(String(i));
-    keys.push("length");
     const seen = new Set(keys);
     for (const key of Reflect.ownKeys(t)) {
       if (!seen.has(key)) keys.push(key);
@@ -288,7 +289,6 @@ const nodeListHandler: ProxyHandler<NodeListCls> = {
     return keys;
   },
   getOwnPropertyDescriptor(t, prop) {
-    if (prop === "length") return hiddenDescriptor(readNodeList(t).length);
     if (isIndexKey(prop)) {
       const index = Number(prop);
       const list = readNodeList(t);

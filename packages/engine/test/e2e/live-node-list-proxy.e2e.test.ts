@@ -20,6 +20,23 @@ const html = `<div id="a"><i id="a1"></i><i id="a2"></i></div>
       left.values === Array.prototype.values, left[Symbol.iterator] === Array.prototype[Symbol.iterator]];
     var indexes = [left["01"].id, "01" in left, "2" in left, "length" in left,
       left[2] === undefined, left.item(2), left.item.call({}, 0)];
+    var nodeIds = function (nodes) {
+      return Array.from(nodes, function (node) { return node.id; });
+    };
+    var forEachIds = [];
+    left.forEach(function (node) { forEachIds.push(node.id); });
+    var controls = {
+      length: left.length,
+      hasLength: "length" in left,
+      item: [left.item(0).id, left.item(1).id],
+      index: [left[0].id, left[1].id],
+      arrayFrom: nodeIds(left),
+      forEach: forEachIds,
+      values: nodeIds(left.values()),
+      iterator: nodeIds(left[Symbol.iterator]()),
+      objectKeys: Object.keys(left),
+      ownNames: Object.getOwnPropertyNames(left),
+    };
     var strictWrites = (function () {
       "use strict";
       var indexError, lengthError;
@@ -41,7 +58,7 @@ const html = `<div id="a"><i id="a1"></i><i id="a2"></i></div>
       keys: keys,
       values: [left.extra, left.fixed, left[symbol],
         Reflect.get(left, "receiverKey", { marker: "receiver" })],
-      length: [lengthDesc.value, lengthDesc.writable, lengthDesc.enumerable, lengthDesc.configurable],
+      hasOwnLengthDescriptor: lengthDesc !== undefined,
       index: [indexDesc.value.id, indexDesc.writable, indexDesc.enumerable, indexDesc.configurable],
     };
     var addedA = document.createElement("i");
@@ -51,8 +68,8 @@ const html = `<div id="a"><i id="a1"></i><i id="a2"></i></div>
     b.removeChild(b.firstChild);
     var afterB = [left.length, left[2].id, right.length, right[0] === undefined, right.item(0)];
     globalThis.__liveNodeListReport = JSON.stringify({
-      initial: initial, methods: methods, indexes: indexes, strictWrites: strictWrites,
-      reflection: reflection, afterA: afterA, afterB: afterB,
+      initial: initial, methods: methods, indexes: indexes, controls: controls,
+      strictWrites: strictWrites, reflection: reflection, afterA: afterA, afterB: afterB,
     });
   })();
 </script>`;
@@ -66,11 +83,23 @@ test("live child NodeLists keep independent contents and proxy behavior", async 
     initial: [true, true, true, 2, "a1", "a2", 1, "b1"],
     methods: [true, true, true],
     indexes: ["a2", true, false, true, true, null, null],
+    controls: {
+      length: 2,
+      hasLength: true,
+      item: ["a1", "a2"],
+      index: ["a1", "a2"],
+      arrayFrom: ["a1", "a2"],
+      forEach: ["a1", "a2"],
+      values: ["a1", "a2"],
+      iterator: ["a1", "a2"],
+      objectKeys: ["0", "1"],
+      ownNames: ["0", "1"],
+    },
     strictWrites: ["TypeError", "TypeError"],
     reflection: {
-      keys: ["0", "1", "length", "extra", "fixed", "receiverKey", "symbol"],
+      keys: ["0", "1", "extra", "fixed", "receiverKey", "symbol"],
       values: ["ordinary", "string", "symbol", "receiver"],
-      length: [2, false, false, true],
+      hasOwnLengthDescriptor: false,
       index: ["a1", false, true, true],
     },
     afterA: [3, "a3", 1, "b1"],
