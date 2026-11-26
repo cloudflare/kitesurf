@@ -9786,8 +9786,8 @@
     "reason": null
   },
   "/dom/attributes-are-nodes.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: Attr insertion throws HierarchyRequestError."
   },
   "/dom/collections/HTMLCollection-as-prototype.html": {
     "expected": "PASS",
@@ -10447,20 +10447,20 @@
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_bmp.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_css.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_datauri_02.html": {
     "expected": "TIMEOUT",
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_gif.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_html.html": {
     "expected": "PASS",
@@ -10471,24 +10471,24 @@
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_jpg.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_mimeheader_01.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType (text/xml) on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_mimeheader_02.html": {
     "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_png.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_txt.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: preserved response contentType on iframe documents."
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_xml.html": {
     "expected": "PASS",
@@ -10511,8 +10511,8 @@
     "reason": null
   },
   "/dom/nodes/Document-createCDATASection-xhtml.xhtml": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: createCDATASection coerces DOMString via String(data)."
   },
   "/dom/nodes/Document-createCDATASection.html": {
     "expected": "TIMEOUT",
@@ -10862,8 +10862,8 @@
     "reason": null
   },
   "/dom/nodes/Node-cloneNode-XMLDocument.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: DetachedDocument.cloneNode preserves XMLDocument prototype."
   },
   "/dom/nodes/Node-cloneNode-document-with-doctype.html": {
     "expected": "FAIL",
@@ -10958,12 +10958,12 @@
     "reason": null
   },
   "/dom/nodes/Node-removeChild.html": {
-    "expected": "FAIL",
-    "reason": "10/28 pass. 9 fails rely on frames[0].document (iframes); 9 fails on synthetic-document NotFoundError + assert_equals output where DetachedDocument toString lacks 'Document node with N child' formatting."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: ParsedElement.removeChild throws NotFoundError for non-child nodes."
   },
   "/dom/nodes/Node-replaceChild.html": {
-    "expected": "FAIL",
-    "reason": "22/29 pass. Remaining 7 fails are replace-specific edge cases (replaceChild fragment-with-comments-around-element, replaceChild adopting a node across documents, MutationObserver self-replace edge cases) not covered by the insertBefore-shaped pre-insertion validator."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: DetachedDocument.replaceChild enforces doctype order and clears replaced doctype parent."
   },
   "/dom/nodes/Node-textContent.html": {
     "expected": "PASS",
@@ -11186,16 +11186,16 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-20.htm": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: added HTMLTableElement.prototype.tBodies."
   },
   "/dom/nodes/getElementsByClassName-21.htm": {
     "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-22.htm": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: added HTMLTableElement.prototype.tBodies."
   },
   "/dom/nodes/getElementsByClassName-23.htm": {
     "expected": "PASS",
@@ -11206,8 +11206,8 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-25.htm": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: added HTMLTableElement.prototype.tBodies."
   },
   "/dom/nodes/getElementsByClassName-26.htm": {
     "expected": "PASS",
@@ -20484,8 +20484,8 @@
     "reason": "slotchange doesn't fire on the custom element upgrade path (customElements.upgrade interaction with slot assignment)."
   },
   "/shadow-dom/slotchange-event.html": {
-    "expected": "FAIL",
-    "reason": "20/32 subtests. slotchange event dispatch has coverage gaps: doesn't fire when the assigned-nodes change happens while the slot is not yet in the flat tree (host-not-yet-in-document ordering) and inner-slot targeting for nested shadow trees mismatches Chrome by identity (wrapper churn)."
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: snapshot signal_slots before MutationObserver callbacks per DOM 4.3.3."
   },
   "/shadow-dom/slotchange.html": {
     "expected": "PASS",
@@ -21128,8 +21128,8 @@
     "reason": null
   },
   "/uievents/ui_event_pseudo_target.html": {
-    "expected": "FAIL",
-    "reason": "UIEvent.pseudoTarget is not implemented"
+    "expected": "PASS",
+    "reason": "Rebaselined 2026-11-26: moved pseudoTarget getter/setter from MouseEvent to UIEvent."
   },
   "/url/IdnaTestV2-removed.any.html": {
     "expected": "PASS",
