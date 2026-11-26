@@ -10319,8 +10319,7 @@
     "reason": null
   },
   "/dom/interface-objects.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/lists/DOMTokenList-Iterable.html": {
     "expected": "PASS",
@@ -10443,8 +10442,7 @@
     "reason": "HTML meta replacement and x-user-defined labels report their canonical encodings through Document's encoding getters."
   },
   "/dom/nodes/Document-constructor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_bmp.html": {
     "expected": "PASS",
@@ -10467,8 +10465,7 @@
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_javascripturi.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_jpg.html": {
     "expected": "PASS",
@@ -10531,8 +10528,7 @@
     "reason": null
   },
   "/dom/nodes/Document-createElementNS.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Document-createEvent-touchevent.window.html": {
     "expected": "PASS",
@@ -10781,8 +10777,7 @@
     "reason": null
   },
   "/dom/nodes/Element-tagName.html": {
-    "expected": "FAIL",
-    "reason": "5/6 subtests pass after the dom/nodes cross-doc instanceof + XHTML case-preservation fix (2026-06-27) \u2014 was 4/6. The two createDocument(NS, qname) subtests now pass (case-preserved tagName on XML-mode parsed elements + correct uppercase on importNode into HTML doc). Remaining 1: DOMParser.parseFromString('text/xml') wraps the root in <html>, so xmlel.tagName returns 'html' instead of 'div' \u2014 a separate XML-mode parser bug (XML namespace mangling)."
+    "expected": "PASS"
   },
   "/dom/nodes/Element-webkitMatchesSelector.html": {
     "expected": "FAIL",
@@ -10866,8 +10861,7 @@
     "reason": "Rebaselined 2026-11-26: DetachedDocument.cloneNode preserves XMLDocument prototype."
   },
   "/dom/nodes/Node-cloneNode-document-with-doctype.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined to actual"
+    "expected": "PASS"
   },
   "/dom/nodes/Node-cloneNode-on-inactive-document-crash.html": {
     "expected": "PASS",
@@ -10922,8 +10916,7 @@
     "reason": null
   },
   "/dom/nodes/Node-mutation-adoptNode.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Node-nodeName-xhtml.xhtml": {
     "expected": "FAIL",
@@ -10938,8 +10931,7 @@
     "reason": null
   },
   "/dom/nodes/Node-normalize.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Node-parentElement.html": {
     "expected": "PASS",
@@ -11102,8 +11094,7 @@
     "reason": null
   },
   "/dom/nodes/attributes-namednodemap-cross-document.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/attributes-namednodemap.html": {
     "expected": "PASS",
@@ -11270,17 +11261,14 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/dom/nodes/insertion-removing-steps/later-script-removed-by-earlier-script.html": {
-    "expected": "FAIL",
-    "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
+    "expected": "PASS"
   },
   "/dom/nodes/insertion-removing-steps/script-does-not-run-on-child-removal.window.html": {
     "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/name-validation.html": {
-    "expected": "FAIL",
-    "reason": "5/5 subtests fail. Spec strictness around XML name characters in createElement/createElementNS/setAttribute/setAttributeNS/createDocumentType. We reject some valid chars and accept some invalid ones. Deep gap, defer.",
-    "timeout": 35000
+    "expected": "PASS"
   },
   "/dom/nodes/node-appendchild-crash.html": {
     "expected": "PASS",
@@ -11632,9 +11620,7 @@
     "timeout": 25000
   },
   "/dom/window-extends-event-target.html": {
-    "expected": "FAIL",
-    "reason": "needs >20s budget under -j 4 parallel contention",
-    "timeout": 25000
+    "expected": "PASS"
   },
   "/domparsing/DOMParser-parseFromString-encoding.html": {
     "expected": "SKIP",
