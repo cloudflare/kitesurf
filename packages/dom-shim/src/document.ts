@@ -431,7 +431,10 @@ export function elementsFromPointForRoot(root: NodeBase, x: number, y: number): 
   const seen = new Set<Element>();
   for (let hops = 0; hops < MAX_ELEMENTS_FROM_POINT_HOPS && cur; hops++) {
     const retargeted = retargetElementForRoot(cur, root);
-    if (retargeted && !seen.has(retargeted) && !isDisplayContents(retargeted)) {
+    // `display: contents` has no box, so it is omitted from the list. The exception
+    // is the initial hit target: a `<slot>` holding fallback text generates the text's
+    // box, so CSSOM View reports it even though its own display is `contents`.
+    if (retargeted && !seen.has(retargeted) && !(hops > 0 && isDisplayContents(retargeted))) {
       seen.add(retargeted);
       result.push(retargeted);
     }
@@ -1266,10 +1269,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     validatePIArgs(target, data);
     return mintProcessingInstruction(String(target ?? ""), String(data ?? ""));
   }
-  // A Text node stamped with nodeType 4. Limitation: the spec throws for
-  // HTML documents, but this does not.
+  // A CDATA section is only creatable in a non-HTML document (e.g. XHTML/XML).
+  // https://dom.spec.whatwg.org/#dom-document-createcdatasection
   createCDATASection(data: string): Idl.CDATASection {
-    // WebIDL DOMString conversion preserves "null" and "undefined".
+    if (this.contentType === "text/html") {
+      throw new DOMException(
+        "createCDATASection: CDATA sections are not supported in HTML documents",
+        "NotSupportedError",
+      );
+    }
     const str = String(data);
     if (str.includes("]]>")) {
       throw new DOMException(
@@ -1277,14 +1285,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "InvalidCharacterError",
       );
     }
-    const t = this.createTextNode(str);
-    Object.defineProperty(t, "nodeType", { value: 4, enumerable: false, configurable: true });
+    const t = createTextNodeInternal(str);
+    Object.defineProperty(t, "nodeType", { value: 4, enumerable: false });
     Object.defineProperty(t, "nodeName", {
       value: "#cdata-section",
       enumerable: false,
-      configurable: true,
     });
-    return t;
+    return t as Idl.CDATASection;
   }
   // The wasm node is a <div>; fragmentIds makes nodeFor wrap it as a
   // DocumentFragment. Limitation: a "div" selector can match the fragment.
@@ -1536,9 +1543,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   get currentScript() {
-    const src = ksState().currentScriptSrc;
-    if (typeof src !== "string") return null;
     const st = ksState();
+    const src = st.currentScriptSrc;
+    if (typeof src !== "string") return null;
+    if (typeof st.currentScriptNodeId === "number" && st.currentScriptNodeId >= 0) {
+      const exact = elementFor(st.currentScriptNodeId);
+      if (exact) return exact;
+    }
     const bodyKey = st.currentScriptBodyKey;
     if (
       src === "" &&
@@ -1801,6 +1812,9 @@ class DetachedDocument implements Idl.Document {
   // The namespace createDocument() was given; null for createHTMLDocument
   // and DOMParser. contentType and the element factories branch on it.
   declare _createElementNs: string | null | undefined;
+  // The host `<iframe>` element, stamped by the page-script installer on frame
+  // documents. Its connectedness decides the document's.
+  declare __ksHostIframe: { isConnected?: boolean } | undefined;
   // A Document's nodeValue is null and setting it does nothing.
   get nodeValue() {
     return null;
@@ -1837,12 +1851,14 @@ class DetachedDocument implements Idl.Document {
   get parentElement() {
     return null;
   }
-  // A document is its own root, so it is always connected.
+  // A document is its own root, so a created document is connected. An iframe
+  // document instead follows its host iframe: the page-script installer stamps
+  // `__ksHostIframe` on documents it builds for a frame.
   getRootNode(_options?: Idl.GetRootNodeOptions) {
     return this;
   }
   get isConnected() {
-    return true;
+    return this.__ksHostIframe ? Boolean(this.__ksHostIframe.isConnected) : true;
   }
   // Text can't sit directly under a document, so normalize each child.
   normalize() {

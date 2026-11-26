@@ -407,7 +407,7 @@ test("iframe documents preserve the response media type as contentType", async (
   });
 });
 
-test("live document CDATA sections coerce their data and reject the terminator", async ({
+test("HTML document rejects CDATA sections while XML documents coerce data and reject the terminator", async ({
   page,
 }) => {
   await setContent(page, "<!doctype html><html><body></body></html>");
@@ -424,9 +424,7 @@ test("live document CDATA sections coerce their data and reject the terminator",
     const doc = document.implementation.createDocument(null, "root", null);
     const asString = (value: unknown): string => value as string;
     return {
-      liveNull: document.createCDATASection(asString(null)).textContent,
-      liveUndefined: document.createCDATASection(asString(undefined)).textContent,
-      liveTerminator: errorName(() => document.createCDATASection(" ]]>  ")),
+      liveHtmlError: errorName(() => document.createCDATASection("x")),
       detachedNull: doc.createCDATASection(asString(null)).textContent,
       detachedUndefined: doc.createCDATASection(asString(undefined)).textContent,
       detachedTerminator: errorName(() => doc.createCDATASection(" ]]>  ")),
@@ -435,9 +433,7 @@ test("live document CDATA sections coerce their data and reject the terminator",
   });
 
   expect(result).toEqual({
-    liveNull: "null",
-    liveUndefined: "undefined",
-    liveTerminator: "InvalidCharacterError",
+    liveHtmlError: "NotSupportedError",
     detachedNull: "null",
     detachedUndefined: "undefined",
     detachedTerminator: "InvalidCharacterError",

@@ -54,12 +54,14 @@ export interface KitesurfInternalState {
         domIndex?: number,
         bodyKey?: string,
         rawSrc?: string,
+        nodeId?: number,
       ) => void)
     | null;
   currentScriptSrc: string | undefined;
   currentScriptRawSrc?: string | undefined;
   currentScriptDomIndex?: number | undefined;
   currentScriptBodyKey?: string | undefined;
+  currentScriptNodeId?: number | undefined;
 
   endClassicScript: (() => Promise<void>) | null;
   // Reports a caught script error to the Runtime.exceptionThrown buffer. The classic bundle

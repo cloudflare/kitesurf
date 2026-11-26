@@ -52,8 +52,10 @@ import {
 import { RangeImpl } from "./range.js";
 import {
   adoptIntoDom,
+  adoptedParsedDocument,
   NodeBase,
   parsedAttrs,
+  recordParsedChildListMutation,
   type AdoptableNode,
   type DocumentTypeNode,
 } from "./node-base.js";
@@ -258,6 +260,7 @@ function adoptLiveWrapper(parent: ParsedElement, child: NodeBase): void {
 // https://dom.spec.whatwg.org/#concept-node-adopt
 function stampNodeDocument(node: NodeBase, ownerDoc: ParsedOwnerDocument): void {
   nodeOwnerDoc.set(node, ownerDoc);
+  adoptedParsedDocument.set(node, ownerDoc);
   let children: NodeBase[] = [];
   try {
     children = Array.from(node.childNodes);
@@ -322,6 +325,64 @@ class ParsedElement {
     } catch {
       return "";
     }
+  }
+  // DOM §4.4 "string replace all": an element's textContent replaces every child
+  // with one Text node, even when the old child was a CDATASection with equal data.
+  // https://dom.spec.whatwg.org/#dom-node-textcontent
+  set textContent(value: string | null) {
+    if (this.nodeType !== ELEMENT_NODE && this.nodeType !== DOCUMENT_FRAGMENT_NODE) {
+      this.nodeValue = value;
+      return;
+    }
+    const doc = this.ownerDocument;
+    if (!doc || !doc._mutable) {
+      throw notSupported("textContent on DOMParser result (read-only)");
+    }
+    const handle = requireParsedHandle(this);
+    const removed: ParsedElement[] = [];
+    for (const child of this.childNodes) {
+      if (!child) continue;
+      removed.push(child);
+      try {
+        handle.removeNode(child._id);
+      } catch {}
+    }
+    const added: ParsedElement[] = [];
+    const text = String(value ?? "");
+    if (text.length > 0) {
+      const node = parsedNodeFor(handle, handle.createTextNode(text), doc);
+      node.ownerDocument = doc;
+      added.push(node);
+      try {
+        handle.appendChildNode(this._id, node._id);
+      } catch {}
+    }
+    if (removed.length > 0 || added.length > 0) {
+      recordParsedChildListMutation(this, added, removed);
+    }
+  }
+  // The shadow-including root is the document only for a node the parser kept in
+  // its tree; an unappended element is its own root and is not connected.
+  get isConnected(): boolean {
+    // Parsed wrappers reach their document through parentNode; the live wrappers
+    // in the chain are only compared by type and identity here.
+    let root: unknown = this;
+    while (root && typeof root === "object" && Reflect.get(root, "nodeType") !== DOCUMENT_NODE) {
+      root = Reflect.get(root, "parentNode");
+    }
+    return root === this.ownerDocument && Boolean(this.ownerDocument?.isConnected);
+  }
+  // CharacterData.data reads the same backing value nodeValue does.
+  get data(): string {
+    const type = this.nodeType;
+    if (type !== TEXT_NODE && type !== CDATA_SECTION_NODE && type !== COMMENT_NODE) return "";
+    let info;
+    try {
+      info = requireParsedHandle(this).nodeInfo(this._id);
+    } catch {
+      return "";
+    }
+    return info ? info.nodeValue || "" : "";
   }
   get innerText(): string | undefined {
     if (this.namespaceURI === SVG_NS || this.namespaceURI === MATHML_NS) {
@@ -1068,6 +1129,9 @@ class ParsedDocument {
   // A clone exposes its doctype as a child node, as the DOM requires; the
   // source keeps it out of childNodes because Blitz drops it.
   declare _doctypeChild: DocumentTypeNode | undefined;
+  // The host `<iframe>` element, stamped by the page-script installer on frame
+  // documents. A DOMParser document has none and is therefore not connected.
+  declare __ksHostIframe: { isConnected?: boolean } | undefined;
   declare _id: number;
   declare nodeType: number;
   declare nodeName: string;
@@ -1092,6 +1156,10 @@ class ParsedDocument {
     if (domHandleFinalizer) {
       registerFinalizationHeld(domHandleFinalizer, this, handle);
     }
+  }
+  // A frame document follows its host iframe; a DOMParser document has no host.
+  get isConnected(): boolean {
+    return Boolean(this.__ksHostIframe?.isConnected);
   }
   get URL(): string {
     return this._baseUrl;

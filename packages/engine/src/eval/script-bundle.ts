@@ -50,6 +50,11 @@ interface ClassicSegment {
 // line for each one before the page runs; above this many generated lines the map is omitted.
 const MAX_CLASSIC_SOURCE_MAP_LINES = 50_000;
 
+// Each classic <script> runs as its own task in a browser, so microtasks queued by one script
+// (promise callbacks, MutationObserver, slotchange) run before the next script starts.
+// https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+const CLASSIC_MICROTASK_CHECKPOINT = "await Promise.resolve();\n";
+
 function buildClassicSourceMap(segments: ClassicSegment[], totalLines: number): string {
   if (segments.length === 0) return "";
   const sources = segments.map((s) => s.source);
@@ -345,6 +350,16 @@ export function buildScriptBundle(
     acc.parts.push(seg);
     acc.lines += countLines(seg);
   };
+  // Only between two segments that actually emit source: a single segment gets no checkpoint,
+  // and a skipped empty segment neither needs one nor leaves a trailing await.
+  const appendClassicMicrotaskCheckpoint = (
+    acc: { parts: string[]; lines: number },
+    nextSource: string,
+  ): void => {
+    if (!nextSource || acc.parts.length === 0) return;
+    acc.parts.push(CLASSIC_MICROTASK_CHECKPOINT);
+    acc.lines += countLines(CLASSIC_MICROTASK_CHECKPOINT);
+  };
   const segLabel = (d: ParentScriptDescriptor, idx: number): string =>
     d.src ? d.src : `inline#${idx}`;
   const segSourceBody = (d: ParentScriptDescriptor): string =>
@@ -352,6 +367,7 @@ export function buildScriptBundle(
   for (const d of regularInline) {
     const segment = buildClassicSegment(d, regularIdx);
     for (const name of segment.lexicalNames) regularLexical.add(name);
+    appendClassicMicrotaskCheckpoint(regularAcc, segment.source);
     pushSegment(
       regularAcc,
       segment.source,
@@ -371,6 +387,7 @@ export function buildScriptBundle(
   for (const d of regularDeferred) {
     const segment = buildClassicSegment(d, regularIdx);
     for (const name of segment.lexicalNames) regularLexical.add(name);
+    appendClassicMicrotaskCheckpoint(regularAcc, segment.source);
     pushSegment(
       regularAcc,
       segment.source,

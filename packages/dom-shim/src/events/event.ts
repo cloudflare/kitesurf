@@ -5,6 +5,7 @@
 // Defines Event classes and stores the private state used during dispatch.
 
 import type * as Idl from "../idl/types.generated.js";
+import { WEBIDL_RUNTIME } from "../idl/runtime.generated.js";
 import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
 import { dom, ksGlobal, shadowRootModes } from "../state.js";
@@ -101,6 +102,13 @@ function nullableDomString(value: unknown): string | null {
 function unsignedLong(value: unknown): number {
   return value === undefined ? 0 : Number(value) >>> 0;
 }
+// Event.timeStamp shares performance.now()'s clock, including its time origin. Fall back to the
+// wall clock only where performance is unavailable.
+function eventTimeStamp(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
 
 export class KsEvent implements Idl.Event {
   declare readonly isTrusted: boolean;
@@ -118,7 +126,7 @@ export class KsEvent implements Idl.Event {
       bubbles: !!i.bubbles,
       cancelable: !!i.cancelable,
       composed: !!i.composed,
-      timeStamp: Date.now(),
+      timeStamp: eventTimeStamp(),
       target: null,
       currentTarget: null,
       relatedTarget: null,
@@ -342,6 +350,17 @@ export class KsPageTransitionEvent extends KsEvent implements Idl.PageTransition
   }
   get persisted() {
     return this.#persisted;
+  }
+}
+
+export class KsGamepadEvent extends KsEvent {
+  readonly #gamepad: unknown;
+  constructor(type: string, init?: (Idl.EventInit & { gamepad?: unknown }) | null) {
+    super(type, init);
+    this.#gamepad = init?.gamepad ?? null;
+  }
+  get gamepad(): unknown {
+    return this.#gamepad;
   }
 }
 
@@ -1454,6 +1473,7 @@ const EVENT_IFACES: Array<[Function, IdlInterfaceName]> = [
   [KsHashChangeEvent, "HashChangeEvent"],
   [KsPopStateEvent, "PopStateEvent"],
   [KsPageTransitionEvent, "PageTransitionEvent"],
+  [KsGamepadEvent, "GamepadEvent" as IdlInterfaceName],
   [KsTransitionEvent, "TransitionEvent"],
   [KsAnimationEvent, "AnimationEvent"],
   [KsBeforeUnloadEvent, "BeforeUnloadEvent"],
@@ -1478,5 +1498,10 @@ const EVENT_IFACES: Array<[Function, IdlInterfaceName]> = [
   [KsKeyboardEvent, "KeyboardEvent"],
 ];
 for (const [cls, name] of EVENT_IFACES) {
-  finalizeInterface(cls, idlInterfaceMeta(name, { brandOps: true, brandAttrs: true }));
+  // GamepadEvent is not in the generated WebIDL runtime slice, so finalize it from its own name.
+  const meta =
+    name in WEBIDL_RUNTIME
+      ? idlInterfaceMeta(name, { brandOps: true, brandAttrs: true })
+      : { name, length: 1, brandOps: true, brandAttrs: true };
+  finalizeInterface(cls, meta);
 }

@@ -115,6 +115,8 @@ function activateFormButton(
   const form = control.form;
   if (!form) return;
   if (kind === "submit") {
+    // HTML §4.10.21.3 step 1: a disconnected form does not submit.
+    if (!form.isConnected) return;
     try {
       form.__ksRequestSubmit(control);
     } catch {

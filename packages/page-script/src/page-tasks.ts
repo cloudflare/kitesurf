@@ -101,6 +101,14 @@ export function hasPendingAnimationFrames(): boolean {
   return rafQueue.size > 0;
 }
 
+// A layout change can move a new element under a stationary pointer. The pointer state lives in
+// index.ts, which installs its hover recheck here so every animation frame runs it.
+let layoutHoverRecheck: (() => void) | null = null;
+
+export function setLayoutHoverRecheck(recheck: (() => void) | null): void {
+  layoutHoverRecheck = recheck;
+}
+
 function rafFrameDueAt(): number {
   return rafDriverTurn ? rafBatchDueAt : rafNextFrameAt;
 }
@@ -171,6 +179,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     if (rafQueue.size > 0) rafNextFrameAt = rafBatchDueAt;
   }
   recheckIntersectionObservers("frame");
+  layoutHoverRecheck?.();
   lastPumpMs = Date.now() - pumpStartedAt;
   scheduleRafBackstop();
   return callbacksRun;

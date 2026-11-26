@@ -1409,6 +1409,7 @@ export function installGlobals(
     if (built.DeviceOrientationEvent)
       globalThis.DeviceOrientationEvent = built.DeviceOrientationEvent;
     if (built.DragEvent) globalThis.DragEvent = built.DragEvent;
+    if (built.GamepadEvent) globalThis.GamepadEvent = built.GamepadEvent;
     if (built.MessageEvent) ksGlobal.MessageEvent = built.MessageEvent;
     if (built.StorageEvent) globalThis.StorageEvent = built.StorageEvent;
     if (built.TextEvent) globalThis.TextEvent = built.TextEvent;
@@ -3107,35 +3108,47 @@ export function installGlobals(
         tagName: string;
         customElementConstructor: any;
       }> = [];
+      // Shadow-including tree order: each element, then its shadow root's subtree, then its
+      // next sibling. https://dom.spec.whatwg.org/#concept-shadow-including-tree-order
       const collectCustomElements = (tagName: string): any[] => {
         const elements: any[] = [];
+        const wantedTagName = String(tagName).toLowerCase();
         const visitRoot = (root: any, shadowDepth: number) => {
           if (shadowDepth > MAX_CUSTOM_ELEMENT_SHADOW_DEPTH || !root?.querySelectorAll) {
             return;
           }
           try {
-            for (const element of root.querySelectorAll(tagName)) elements.push(element);
             for (const element of root.querySelectorAll("*")) {
-              if (element.shadowRoot) {
-                visitRoot(element.shadowRoot, shadowDepth + 1);
-              }
+              if (element.localName === wantedTagName) elements.push(element);
+              if (element.shadowRoot) visitRoot(element.shadowRoot, shadowDepth + 1);
             }
           } catch {}
         };
         visitRoot(document, 0);
         return elements;
       };
+      // HTML §4.13.3: define() upgrades existing candidates before it returns. A constructor may
+      // define another element, so drain until the queue is empty; a nested pass leaves its own
+      // upgrade on the queue for the pass already running.
+      let drainingUpgrades = false;
       const drainUpgrades = () => {
-        if (pendingUpgrades.length === 0) return;
-        const upgradesToDrain = pendingUpgrades.splice(0, pendingUpgrades.length);
-        for (const pendingUpgrade of upgradesToDrain) {
-          const { tagName, customElementConstructor } = pendingUpgrade;
-          for (const element of collectCustomElements(tagName)) {
-            upgradeCustomElement(element, customElementConstructor, {
-              tagName,
-              fireConnectedCallback: true,
-            });
+        if (drainingUpgrades) return;
+        drainingUpgrades = true;
+        try {
+          while (pendingUpgrades.length > 0) {
+            const upgradesToDrain = pendingUpgrades.splice(0, pendingUpgrades.length);
+            for (const pendingUpgrade of upgradesToDrain) {
+              const { tagName, customElementConstructor } = pendingUpgrade;
+              for (const element of collectCustomElements(tagName)) {
+                upgradeCustomElement(element, customElementConstructor, {
+                  tagName,
+                  fireConnectedCallback: true,
+                });
+              }
+            }
           }
+        } finally {
+          drainingUpgrades = false;
         }
       };
       state.drainCustomElementUpgrades = drainUpgrades;
@@ -3199,6 +3212,7 @@ export function installGlobals(
             ctorTagNames.set(customElementConstructor, String(tagName));
           } catch {}
           pendingUpgrades.push({ tagName, customElementConstructor });
+          drainUpgrades();
           const resolvers = whenDefinedResolvers.get(tagName);
           if (resolvers) {
             resolvers.forEach((resolve) => resolve(customElementConstructor));
@@ -4165,19 +4179,21 @@ export function installGlobals(
           try {
             event = new (shimEventCtor("Event"))(name);
           } catch {}
-          const handler = (this as any)["on" + name];
-          if (typeof handler === "function") {
-            try {
-              handler.call(this, event);
-            } catch (error) {
-              try {
-                console.error("XHR on" + name + " threw:", error);
-              } catch {}
-            }
-          }
           if (event) {
+            // The on* accessors are listeners, so dispatch reaches the page's handler once.
             try {
               (this as any).dispatchEvent(event);
+            } catch {}
+            return;
+          }
+          // Without an Event constructor the on* listeners cannot run; call the handler directly.
+          const handler = (this as any)["on" + name];
+          if (typeof handler !== "function") return;
+          try {
+            handler.call(this, null);
+          } catch (error) {
+            try {
+              console.error("XHR on" + name + " threw:", error);
             } catch {}
           }
         }
@@ -4556,6 +4572,52 @@ export function installGlobals(
           return out;
         }
       }
+      // XHR's IDL event handler attributes: the setter registers one listener per type, so the
+      // request's own events and dispatchEvent("load") both reach the page's handler.
+      const XHR_EVENT_HANDLER_TYPES = [
+        "abort",
+        "error",
+        "load",
+        "loadend",
+        "loadstart",
+        "progress",
+        "readystatechange",
+        "timeout",
+      ];
+      const xhrEventHandlers = new WeakMap<
+        object,
+        Map<string, { handler: Function; listener: (event: unknown) => void }>
+      >();
+      const defineXhrEventHandler = (type: string) => {
+        Object.defineProperty(XMLHttpRequestCls.prototype, "on" + type, {
+          configurable: true,
+          enumerable: true,
+          get(this: any) {
+            return xhrEventHandlers.get(this)?.get(type)?.handler ?? null;
+          },
+          set(this: any, value: unknown) {
+            let handlers = xhrEventHandlers.get(this);
+            if (!handlers) {
+              handlers = new Map();
+              xhrEventHandlers.set(this, handlers);
+            }
+            const previous = handlers.get(type);
+            if (previous) {
+              handlers.delete(type);
+              try {
+                this.removeEventListener(type, previous.listener);
+              } catch {}
+            }
+            if (typeof value !== "function") return;
+            const listener = (event: unknown) => value.call(this, event);
+            handlers.set(type, { handler: value, listener });
+            try {
+              this.addEventListener(type, listener);
+            } catch {}
+          },
+        });
+      };
+      for (const type of XHR_EVENT_HANDLER_TYPES) defineXhrEventHandler(type);
       const XHR_CONSTS = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
       for (const [name, value] of Object.entries(XHR_CONSTS)) {
         (XMLHttpRequestCls as any)[name] = value;

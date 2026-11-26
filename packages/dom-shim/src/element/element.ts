@@ -54,7 +54,7 @@ import {
 import { hasLayoutBox, getRect } from "../layout/cheap.js";
 import { isToolFormActive, isToolSubmitActive } from "../model-context.js";
 import { maybeScheduleSlotchange } from "../events/slotchange.js";
-import { dispatchTrustedEvent } from "../events/dispatch.js";
+import { dispatchTrustedEvent, reportException } from "../events/dispatch.js";
 import {
   installConnectedNamedGlobals,
   namedGlobalIdOf,
@@ -115,10 +115,16 @@ import {
   registerTransientObservers,
   recordChildListMutation,
 } from "../mutations/observer.js";
-import { KsPointerEvent, KsInputEvent, KsEvent, KsFocusEvent } from "../events/event.js";
-import type { KsMouseEvent } from "../events/event.js";
+import {
+  KsPointerEvent,
+  KsInputEvent,
+  KsEvent,
+  KsFocusEvent,
+  KsMouseEvent,
+} from "../events/event.js";
 import {
   NodeBase,
+  registerNonElementClickDispatcher,
   isTemplateElement,
   ensureTemplateContent,
   subtreeHasCachedWrapper,
@@ -403,57 +409,226 @@ function findCheckedRadioPeer(el: Element): Element | null {
   return null;
 }
 
-// Legacy pre-activation and post-dispatch `input`/`change` for checkbox/radio
-// click events per HTML §4.10.5.1.15–16 (applies to both `click()` and
-// `dispatchEvent(new MouseEvent("click"))`).
+// The checkbox/radio kinds with legacy-pre-activation behavior.
 // https://html.spec.whatwg.org/multipage/input.html#checkbox-state-(type=checkbox)
-function runCheckableClickActivation<T>(el: Element, ev: Idl.Event, dispatch: () => T): T {
-  const tag = (el.nodeName || "").toUpperCase();
-  const type = tag === "INPUT" ? String(el.type || "").toLowerCase() : "";
-  const isCheckable =
-    tag === "INPUT" &&
-    (type === "checkbox" || type === "radio") &&
-    el.disabled !== true &&
-    !activeCheckableClicks.has(el);
-  if (!isCheckable) return dispatch();
+type CheckableKind = "checkbox" | "radio";
+
+function checkableKindOf(el: Element): CheckableKind | null {
+  if ((el.nodeName || "").toUpperCase() !== "INPUT") return null;
+  const type = String(el.type || "").toLowerCase();
+  return type === "checkbox" || type === "radio" ? type : null;
+}
+
+// Only the first <summary> child of a <details> is its disclosure control.
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#the-summary-element
+function isFirstSummaryOfDetails(el: Element): boolean {
+  const details = el.parentNode;
+  if (!details || (details.nodeName || "").toUpperCase() !== "DETAILS") return false;
+  // A DETAILS nodeName identifies an element wrapper; NodeBase types parentNode broadly.
+  const kids: ArrayLike<NodeBase> = (details as Element).childNodes || [];
+  for (let i = 0; i < kids.length; i++) {
+    const child = kids[i];
+    if (child && (child.nodeName || "").toUpperCase() === "SUMMARY") return child === el;
+  }
+  return false;
+}
+
+// An element with an activation behavior ends the activation-target walk.
+// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
+function hasActivationBehavior(el: Element): boolean {
+  switch ((el.nodeName || "").toUpperCase()) {
+    case "INPUT": {
+      const type = String(el.type || "").toLowerCase();
+      if (type === "checkbox" || type === "radio") return true;
+      const submits = type === "submit" || type === "reset" || type === "image";
+      return submits && Reflect.get(el, "form") != null;
+    }
+    case "BUTTON": {
+      const type = String(el.type || "");
+      return (type === "submit" || type === "reset") && Reflect.get(el, "form") != null;
+    }
+    case "A":
+    case "AREA":
+      return el.hasAttribute("href");
+    case "SUMMARY":
+      // Every summary has activation behavior; only the first child of a
+      // details toggles anything, and that early return lives in the behavior.
+      return true;
+    case "LABEL":
+      return true;
+    default:
+      return false;
+  }
+}
+
+// DOM §2.9 picks one activation target per click: the target itself, else the
+// nearest ancestor with an activation behavior, and ancestors only while the
+// event bubbles. A control nested in another control never activates both.
+// https://dom.spec.whatwg.org/#concept-event-dispatch
+function findActivationTarget(eventTarget: Element, bubbles: boolean): Element | null {
+  let node: NodeBase | DetachedDocument | null = eventTarget;
+  while (node && node.nodeType === ELEMENT_NODE) {
+    if (hasActivationBehavior(node as Element)) return node as Element;
+    if (!bubbles) return null;
+    node = node.parentNode;
+  }
+  return null;
+}
+
+// HTML's legacy-pre-activation behavior toggles the control before its click
+// listeners run and reverts when they cancel the event. dispatchEvent runs it
+// for a disabled control too; click() skips disabled controls before dispatch.
+// https://html.spec.whatwg.org/multipage/input.html#checkbox-state-(type=checkbox)
+function runCheckablePreActivation(el: Element, ev: Idl.Event): (() => void) | null {
+  const kind = checkableKindOf(el);
+  if (!kind || activeCheckableClicks.has(el)) return null;
 
   const preChecked = !!el.checked;
   const preIndeterminate = !!Reflect.get(el, "indeterminate");
-  const prevCheckedRadio = type === "radio" && !preChecked ? findCheckedRadioPeer(el) : null;
+  const prevCheckedRadio = kind === "radio" && !preChecked ? findCheckedRadioPeer(el) : null;
   activeCheckableClicks.add(el);
-  setCheckedRawOn(el, type === "checkbox" ? !preChecked : true);
+  setCheckedRawOn(el, kind === "checkbox" ? !preChecked : true);
   Reflect.set(el, "indeterminate", false);
-  let result: T;
-  try {
-    result = dispatch();
-  } finally {
+  return () => {
     activeCheckableClicks.delete(el);
-  }
-  if (ev.defaultPrevented) {
+    if (!ev.defaultPrevented) return;
     setCheckedRawOn(el, preChecked);
     Reflect.set(el, "indeterminate", preIndeterminate);
     if (prevCheckedRadio) setCheckedRawOn(prevCheckedRadio, true);
-    return result;
+  };
+}
+
+// HTML's post-click `input` and `change` for a checkbox or radio that stayed
+// toggled. A disconnected control fires neither.
+// https://html.spec.whatwg.org/multipage/input.html#checkbox-state-(type=checkbox)
+function fireCheckableInputAndChange(el: Element): void {
+  if (!el.isConnected) return;
+  try {
+    dispatchTrustedEvent(
+      el,
+      new KsInputEvent("input", { bubbles: true, cancelable: false, composed: true }),
+    );
+  } catch {}
+  try {
+    dispatchTrustedEvent(el, new KsEvent("change", { bubbles: true, cancelable: false }));
+  } catch {}
+}
+
+const JAVASCRIPT_URL_SCHEME = "javascript:";
+
+// The source a javascript: URL runs, or null for any other URL. The URL parser
+// lowercases the scheme and percent-encodes the source, so compare the scheme
+// and decode the rest.
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#javascript-protocol
+function javascriptUrlSource(href: string): string | null {
+  const trimmed = href.trimStart();
+  if (!trimmed.toLowerCase().startsWith(JAVASCRIPT_URL_SCHEME)) return null;
+  const source = trimmed.slice(JAVASCRIPT_URL_SCHEME.length);
+  try {
+    return decodeURIComponent(source);
+  } catch {
+    return source;
   }
-  if (el.isConnected) {
-    try {
-      dispatchTrustedEvent(
-        el,
-        new KsInputEvent("input", { bubbles: true, cancelable: false, composed: true }),
-      );
-    } catch {}
-    try {
-      dispatchTrustedEvent(el, new KsEvent("change", { bubbles: true, cancelable: false }));
-    } catch {}
+}
+
+// A javascript: URL runs in this window's realm instead of navigating. A
+// script-disabled document never runs it.
+function runJavascriptUrl(el: Element, source: string): void {
+  if (inScriptlessDocument(el)) return;
+  try {
+    // A member call is an indirect eval, so the source runs in the global scope.
+    const evaluate: unknown = Reflect.get(ksGlobal, "eval");
+    if (typeof evaluate === "function") Reflect.apply(evaluate, ksGlobal, [source]);
+  } catch (thrown) {
+    reportException(thrown);
+  }
+}
+
+// A hyperlink's activation behavior follows its href. A javascript: href
+// evaluates in place, so a synthetic click never starts a top-level navigation.
+// https://html.spec.whatwg.org/multipage/links.html#following-hyperlinks-2
+function followHyperlink(el: Element): void {
+  const href = el.getAttribute("href");
+  if (typeof href !== "string" || href.length === 0) return;
+  const source = javascriptUrlSource(href);
+  if (source !== null) {
+    runJavascriptUrl(el, source);
+    return;
+  }
+  try {
+    if (windowObj && windowObj.location) windowObj.location.href = href;
+  } catch {}
+}
+
+// Limitation: HTML queues a ToggleEvent after the open attribute changes; this
+// fires a plain event at once.
+// https://html.spec.whatwg.org/multipage/interactive-elements.html#the-summary-element
+function toggleDetailsForSummary(summary: Element): void {
+  if (!isFirstSummaryOfDetails(summary)) return;
+  const details = summary.parentNode;
+  if (!details || (details.nodeName || "").toUpperCase() !== "DETAILS") return;
+  const detailsElement = details as Element;
+  if (detailsElement.hasAttribute("open")) detailsElement.removeAttribute("open");
+  else detailsElement.setAttribute("open", "");
+  try {
+    dispatchTrustedEvent(
+      detailsElement,
+      new KsEvent("toggle", { bubbles: false, cancelable: false }),
+    );
+  } catch {}
+}
+
+// The one activation target's behavior after a click nobody canceled.
+// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
+function runActivationBehavior(target: Element, eventTarget: Element, ev: Idl.Event): void {
+  if (ev.defaultPrevented) return;
+  const tag = (target.nodeName || "").toUpperCase();
+  if (tag === "A" || tag === "AREA") followHyperlink(target);
+  else if (tag === "SUMMARY") toggleDetailsForSummary(target);
+  else if (tag === "LABEL") activateLabel(eventTarget);
+  else target[activationBehavior]();
+}
+
+// One click dispatch, wrapped in the activation target's pre-activation and
+// activation behavior so every dispatch path activates at most one element.
+function dispatchClick(
+  eventTarget: Element,
+  activationTarget: Element,
+  ev: Idl.Event,
+  dispatch: () => boolean,
+): boolean {
+  const revertCheckable = runCheckablePreActivation(activationTarget, ev);
+  let result: boolean;
+  try {
+    result = dispatch();
+  } finally {
+    revertCheckable?.();
+  }
+  if (!ev.defaultPrevented) {
+    if (revertCheckable) fireCheckableInputAndChange(activationTarget);
+    runActivationBehavior(activationTarget, eventTarget, ev);
   }
   return result;
 }
 
+// Marks the event whose activation steps runClickSteps already owns, so
+// Element.dispatchEvent only dispatches it instead of activating twice.
+const clickStepsEvents = new WeakSet<object>();
+
+registerNonElementClickDispatcher((node, event, dispatchRaw) => {
+  if (!(event instanceof KsMouseEvent) || clickStepsEvents.has(event)) {
+    return dispatchRaw();
+  }
+  const parent = node.parentNode;
+  if (!parent || parent.nodeType !== ELEMENT_NODE) return dispatchRaw();
+  const activationTarget = findActivationTarget(parent as Element, true);
+  if (!activationTarget) return dispatchRaw();
+  return dispatchClick(parent as Element, activationTarget, event, dispatchRaw);
+});
+
 // The forwarded click runs this same algorithm directly, not a page-replaceable control.click().
 // Forwarding data stays on the call stack so reentrant or later scripted clicks cannot inherit it.
 function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
-  const tag = (el.nodeName || "").toUpperCase();
-
   // Disabled controls skip click. Limitation: a disabled fieldset ancestor does not.
   if (el.disabled === true) {
     return;
@@ -469,64 +644,18 @@ function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
     pointerType: "",
     ...(forwarded ? forwarded.init : {}),
   });
-  runCheckableClickActivation(el, ev, () => {
-    if (forwarded && forwarded.trusted) dispatchTrustedEvent(el, ev);
-    else el.dispatchEvent(ev);
-  });
-
-  if (!ev.defaultPrevented && tag === "A") {
-    const rawHref = el.getAttribute && el.getAttribute("href");
-    if (typeof rawHref === "string" && rawHref.length > 0) {
-      try {
-        if (windowObj && windowObj.location) {
-          windowObj.location.href = rawHref;
-        }
-      } catch {}
+  const dispatch = (): boolean => {
+    if (forwarded && forwarded.trusted) return dispatchTrustedEvent(el, ev);
+    clickStepsEvents.add(ev);
+    try {
+      return el.dispatchEvent(ev);
+    } finally {
+      clickStepsEvents.delete(ev);
     }
-  }
-
-  if (!ev.defaultPrevented) el[activationBehavior]();
-
-  // Only the first summary child toggles its details. Limitation: HTML queues a
-  // ToggleEvent after the open attribute changes; this fires a plain event at once.
-  // https://html.spec.whatwg.org/#the-summary-element
-  if (!ev.defaultPrevented) {
-    let summaryEl: NodeBase | DetachedDocument | null = el;
-    while (
-      summaryEl &&
-      summaryEl.nodeType === ELEMENT_NODE &&
-      (summaryEl.nodeName || "").toUpperCase() !== "SUMMARY"
-    )
-      summaryEl = summaryEl.parentNode;
-    const details =
-      summaryEl && (summaryEl.nodeName || "").toUpperCase() === "SUMMARY"
-        ? summaryEl.parentNode
-        : null;
-    if (details && (details.nodeName || "").toUpperCase() === "DETAILS") {
-      // A DETAILS nodeName identifies an element wrapper; NodeBase types parentNode broadly.
-      const detailsElement = details as Element;
-      let firstSummary: NodeBase | null = null;
-      const kids: ArrayLike<NodeBase> = detailsElement.childNodes || [];
-      for (let i = 0; i < kids.length; i++) {
-        const c = kids[i];
-        if (c && (c.nodeName || "").toUpperCase() === "SUMMARY") {
-          firstSummary = c;
-          break;
-        }
-      }
-      if (firstSummary === summaryEl) {
-        if (detailsElement.hasAttribute("open")) detailsElement.removeAttribute("open");
-        else detailsElement.setAttribute("open", "");
-        try {
-          dispatchTrustedEvent(
-            detailsElement,
-            new KsEvent("toggle", { bubbles: false, cancelable: false }),
-          );
-        } catch {}
-      }
-    }
-  }
-  if (!ev.defaultPrevented) activateLabel(el);
+  };
+  const activationTarget = findActivationTarget(el, true);
+  if (activationTarget) dispatchClick(el, activationTarget, ev, dispatch);
+  else dispatch();
 }
 
 // PageScript receives this function in buildDocument's private result, not on the page global.
@@ -535,6 +664,23 @@ export function activateLabel(target: unknown, original: KsMouseEvent | null = n
   if (!control) return;
   runClickSteps(control, forwardedClickFrom(original));
   focusForwardedTextControl(control);
+}
+
+function dispatchFocusEvent(
+  target: Element,
+  type: string,
+  bubbles: boolean,
+  relatedTarget: Element | null,
+): void {
+  try {
+    target.dispatchEvent(
+      new KsFocusEvent(type, { bubbles, cancelable: false, composed: true, relatedTarget }),
+    );
+  } catch {}
+}
+
+interface Element {
+  attachShadow(init: Idl.ShadowRootInit): Idl.ShadowRoot;
 }
 
 class Element extends NodeBase implements Idl.Element {
@@ -1661,14 +1807,17 @@ class Element extends NodeBase implements Idl.Element {
       );
     }
   }
-  // Limitation: there is no click-in-progress flag. Activation runs for this element
-  // or its summary ancestor instead of through the dispatch path.
-  // https://html.spec.whatwg.org/#dom-click
+  // A click activates its single activation target around this dispatch; click()
+  // marks its own event because runClickSteps already owns those steps.
+  // https://dom.spec.whatwg.org/#concept-event-dispatch
   override dispatchEvent(event: Idl.Event): boolean {
-    if (event && event.type === "click") {
-      return runCheckableClickActivation(this, event, () => super.dispatchEvent(event));
+    if (!(event instanceof KsMouseEvent) || event.type !== "click") {
+      return super.dispatchEvent(event);
     }
-    return super.dispatchEvent(event);
+    if (clickStepsEvents.has(event)) return super.dispatchEvent(event);
+    const activationTarget = findActivationTarget(this, event.bubbles);
+    if (!activationTarget) return super.dispatchEvent(event);
+    return dispatchClick(this, activationTarget, event, () => super.dispatchEvent(event));
   }
   click(): void {
     runClickSteps(this, null);
@@ -1770,6 +1919,7 @@ class Element extends NodeBase implements Idl.Element {
     };
 
     const htmlId = dom.querySelector("html");
+    const bodyId = dom.querySelector("body");
     const targetVr = getRect(this._id);
     const targetSize = { w: targetVr.width, h: targetVr.height };
 
@@ -1786,15 +1936,26 @@ class Element extends NodeBase implements Idl.Element {
       }
     } catch {}
 
-    let cur = this._id;
+    // The root element and body scroll the viewport, which only setScrollOffset
+    // may move; writing an element offset on either would fire an element scrollend.
+    const scrollsViewport = this._id === htmlId || this._id === bodyId;
+    let cur = -1;
     let safety = 0;
-    try {
-      cur = dom.parentId(cur);
-    } catch {
-      cur = -1;
+    if (!scrollsViewport) {
+      try {
+        cur = dom.parentId(this._id);
+      } catch {
+        cur = -1;
+      }
     }
 
-    while (cur != null && cur >= 0 && cur !== htmlId && safety < MAX_SCROLL_CHAIN_HOPS) {
+    while (
+      cur != null &&
+      cur >= 0 &&
+      cur !== htmlId &&
+      cur !== bodyId &&
+      safety < MAX_SCROLL_CHAIN_HOPS
+    ) {
       safety++;
       const info = nodeScrollInfoSafe(cur);
       if (info && (info.overflowsX || info.overflowsY)) {
@@ -1840,7 +2001,11 @@ class Element extends NodeBase implements Idl.Element {
     const docLeft = elViewportX + cur2.x;
     const targetY = computeAxis(docTop, targetSize.h, viewportH, cur2.y, block);
     const targetX = computeAxis(docLeft, targetSize.w, viewportW, cur2.x, inline);
-    setScrollOffset(Math.max(0, targetX), Math.max(0, targetY));
+    const nextX = Math.max(0, targetX);
+    const nextY = Math.max(0, targetY);
+    // Scrolling the inner containers can already have brought the target fully
+    // into the viewport; a zero delta must not fire a document scrollend.
+    if (nextX !== cur2.x || nextY !== cur2.y) setScrollOffset(nextX, nextY);
   }
   scrollTo(_xOrOptions?: unknown, _y?: unknown): Promise<void> {
     const self = this;
@@ -2670,63 +2835,39 @@ class Element extends NodeBase implements Idl.Element {
       },
     });
   }
-  // Fires blur, focusout, focus, then focusin. Limitation: this does not check whether
-  // the element can take focus or scroll it into view.
+  // Fires blur, focusout, focus, then focusin. The old element stops being active
+  // before its blur/focusout listeners run; this one becomes active before
+  // focus/focusin, as Chrome does. Limitation: focusability is not checked.
   // https://w3c.github.io/uievents/#events-focusevent-event-order
   focus(): void {
-    const old = activeElement;
-    if (old === this) return;
+    const prev = activeElement;
+    if (prev === this) return;
+    // A focus move across documents exposes no relatedTarget.
+    const sameDocument = prev === null || prev.ownerDocument === this.ownerDocument;
+    const outgoingRelatedTarget = sameDocument ? this : null;
+    const incomingRelatedTarget = sameDocument ? prev : null;
+
+    if (prev) {
+      setActiveElement(null);
+      try {
+        dom.clearFocus();
+        markDamageNode(prev._id);
+        bumpMutationSeq();
+      } catch {}
+      dispatchFocusEvent(prev, "blur", false, outgoingRelatedTarget);
+      dispatchFocusEvent(prev, "focusout", true, outgoingRelatedTarget);
+    }
+
     setActiveElement(this);
     try {
       if (typeof this._id === "number" && this._id >= 0) {
         dom.setFocus(this._id);
-        if (old) markDamageNode(old._id);
         markDamageNode(this._id);
         bumpMutationSeq();
       }
     } catch {}
-    if (old) {
-      try {
-        old.dispatchEvent(
-          new KsFocusEvent("blur", {
-            bubbles: false,
-            cancelable: false,
-            composed: true,
-            relatedTarget: this,
-          }),
-        );
-      } catch {}
-      try {
-        old.dispatchEvent(
-          new KsFocusEvent("focusout", {
-            bubbles: true,
-            cancelable: false,
-            composed: true,
-            relatedTarget: this,
-          }),
-        );
-      } catch {}
-    }
-    try {
-      this.dispatchEvent(
-        new KsFocusEvent("focus", {
-          bubbles: false,
-          cancelable: false,
-          composed: true,
-          relatedTarget: old || null,
-        }),
-      );
-    } catch {}
-    try {
-      this.dispatchEvent(
-        new KsFocusEvent("focusin", {
-          bubbles: true,
-          cancelable: false,
-          composed: true,
-          relatedTarget: old || null,
-        }),
-      );
-    } catch {}
+    dispatchFocusEvent(this, "focus", false, incomingRelatedTarget);
+    dispatchFocusEvent(this, "focusin", true, incomingRelatedTarget);
   }
   blur(): void {
     if (activeElement !== this) return;
@@ -2736,26 +2877,8 @@ class Element extends NodeBase implements Idl.Element {
       markDamageNode(this._id);
       bumpMutationSeq();
     } catch {}
-    try {
-      this.dispatchEvent(
-        new KsFocusEvent("blur", {
-          bubbles: false,
-          cancelable: false,
-          composed: true,
-          relatedTarget: null,
-        }),
-      );
-    } catch {}
-    try {
-      this.dispatchEvent(
-        new KsFocusEvent("focusout", {
-          bubbles: true,
-          cancelable: false,
-          composed: true,
-          relatedTarget: null,
-        }),
-      );
-    } catch {}
+    dispatchFocusEvent(this, "blur", false, null);
+    dispatchFocusEvent(this, "focusout", true, null);
   }
   // Limitation: pointer capture does not persist between input events.
   hasPointerCapture(_pointerId: number) {

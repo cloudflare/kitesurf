@@ -12,6 +12,7 @@ import { globalizeForBoa } from "./boa-classic.ts";
 import { getInternalState, sendUpstreamEvent } from "./internal-state.js";
 import { importModule, startupInsertedBaked } from "./startup-probe.ts";
 import { nativeSetTimeout } from "./native-scheduling.ts";
+import type { ShimNode } from "./types.ts";
 import { fetchInsertedScript, resourceInflight } from "./resource-fetch.ts";
 import {
   clearEntryModuleGateAttributes,
@@ -35,15 +36,18 @@ import {
 import { state } from "./state.ts";
 
 // Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
-// apps insert ~70): the byte budget only applies after a fetch, and unique URLs skip dedupe.
-// One script is capped at 8 MiB; the page's total is higher, so a page with several large
-// bundles (an embedded agent plus its chunks) is not cut off partway.
+// apps insert ~70): the byte budget only applies after a fetch, and every element gets its
+// own fetch. One script is capped at 8 MiB; the page's total is higher, so a page with
+// several large bundles (an embedded agent plus its chunks) is not cut off partway.
 const MAX_INSERTED_SCRIPT_BYTES = 8 * 1024 * 1024;
 const MAX_INSERTED_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_INSERTED_SCRIPTS = 1024;
 let insertedBytes = 0;
 let insertedCount = 0;
-const startedUrls = new Set<string>();
+// HTML's "already started" flag belongs to the script element, not its URL: a second
+// element for a URL that already ran still fetches and runs, while re-inserting the same
+// element does nothing. https://html.spec.whatwg.org/#already-started
+const startedScriptIds = new Set<number>();
 const bakedByUrl = new Map(startupInsertedBaked.map((e) => [e.url, e]));
 export function evalInsertedOnBoa(source: string, url?: string): void {
   if (url) ks_eval_page_at(globalizeForBoa(source), url);
@@ -64,6 +68,24 @@ function resolveUrl(src: string): string | null {
     return new URL(src, state.documentUrl || state.pageUrl || undefined).toString();
   } catch {
     return null;
+  }
+}
+
+// HTML §4.12.1.1 step 7: document.currentScript is set unless the script's root at execution time
+// is a shadow root. A script removed from a shadow tree before it runs has itself as its root, so
+// it is no longer in a shadow tree and does set currentScript.
+function isInShadowTree(nodeId: number): boolean {
+  if (nodeId < 0) return false;
+  try {
+    let node: ShimNode | null = state.resolveNodeId(nodeId);
+    while (node?.parentNode) node = node.parentNode;
+    return (
+      !!node &&
+      Reflect.get(Object(node), "nodeType") === 11 &&
+      Reflect.get(Object(node), "host") != null
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -395,14 +417,14 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   }
   const url = resolveUrl(rawSrc);
   if (!url) return;
-  if (startedUrls.has(url)) return;
+  if (info.id >= 0 && startedScriptIds.has(info.id)) return;
   if (insertedCount >= MAX_INSERTED_SCRIPTS) {
     console.warn(
       `[ks-inserted-script] budget: skipping ${url} (cap ${MAX_INSERTED_SCRIPTS} per navigate)`,
     );
     return;
   }
-  startedUrls.add(url);
+  if (info.id >= 0) startedScriptIds.add(info.id);
   insertedCount++;
 
   const meta = {
@@ -411,7 +433,7 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
     nonce: info.nonce || null,
   };
 
-  const inflightKey = "inserted-script:" + url;
+  const inflightKey = "inserted-script:" + info.id + ":" + url;
   resourceInflight.add(inflightKey);
 
   const body = async () => {
@@ -477,7 +499,7 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
       const cs = getInternalState();
       if (info.written) writtenExecuting++;
       try {
-        cs.setCurrentScript?.(url, -1, "", rawSrc);
+        if (!isInShadowTree(info.id)) cs.setCurrentScript?.(url, -1, "", rawSrc, info.id);
         if (bakedModule) {
           await runBaked(bakedModule);
           sendUpstreamEvent({

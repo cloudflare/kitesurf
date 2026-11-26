@@ -156,8 +156,8 @@ function isValidShadowHostName(localName: string): boolean {
   );
 }
 
-// Keep attachShadow on HTMLElement because DocumentFragmentImpl extends Element.
-HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
+// https://dom.spec.whatwg.org/#dom-element-attachshadow
+Element.prototype.attachShadow = function (this: Element, opts) {
   const mode = opts && opts.mode;
   if (mode !== "open" && mode !== "closed") {
     throw new TypeError(

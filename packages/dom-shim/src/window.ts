@@ -357,6 +357,17 @@ interface ParentWindowStub {
   parent?: ParentWindowStub;
   top?: ParentWindowStub;
 }
+// window.open() returns a minimal window with its own live about:blank document.
+interface PopupWindowStub {
+  closed: boolean;
+  document: Idl.Document | null;
+  location: { href: string; toString(): string };
+  focus(): void;
+  blur(): void;
+  print(): void;
+  postMessage(): void;
+  close(): void;
+}
 // The window object (windowObj) and its Proxy (window) share this type.
 export type ShimWindow = ReturnType<typeof installWindow>["windowObj"];
 
@@ -558,7 +569,7 @@ function buildWindow(document: DocumentImpl) {
     },
     get length() {
       try {
-        return documentImpl?.querySelectorAll("iframe").length ?? 0;
+        return documentImpl ? activeIframes(documentImpl).length : 0;
       } catch {
         return 0;
       }
@@ -939,7 +950,7 @@ function buildWindow(document: DocumentImpl) {
           "SyntaxError",
         );
       }
-      const stub = {
+      const stub: PopupWindowStub = {
         closed: false,
         document: null,
         location: {
@@ -956,6 +967,16 @@ function buildWindow(document: DocumentImpl) {
           stub.closed = true;
         },
       };
+      try {
+        const popupDocument = document.implementation.createHTMLDocument("");
+        Object.defineProperty(popupDocument, "defaultView", {
+          value: stub,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        stub.document = popupDocument;
+      } catch {}
       return stub;
     },
   };
@@ -1733,6 +1754,7 @@ function namedGlobalValue(name: string): unknown {
 interface NamedIframe {
   getAttribute?(name: string): string | null;
   readonly contentWindow?: unknown;
+  __ks_iframeContentWindow?: unknown;
 }
 interface IframeRoot {
   querySelectorAll(selector: "iframe"): Iterable<NamedIframe>;
@@ -1749,11 +1771,20 @@ function documentIframes(doc: IframeRoot): NamedIframe[] {
   }
   return iframesList;
 }
+// Only an iframe whose insertion steps have created its child navigable is in the frame
+// tree; later iframes in the same append have no content window yet.
+// https://html.spec.whatwg.org/multipage/document-sequences.html#child-navigable
+function activeIframes(doc: IframeRoot): NamedIframe[] {
+  const all = documentIframes(doc);
+  const active = all.filter((iframe) => iframe.__ks_iframeContentWindow != null);
+  // Unit tests build iframes without PageScript's navigables, so all of them count there.
+  return active.length > 0 ? active : all;
+}
 
 type NamedIframeAccess = { matched: false } | { matched: true; value: unknown };
 
 function namedIframeAccess(doc: IframeRoot, prop: string): NamedIframeAccess {
-  for (const iframe of documentIframes(doc)) {
+  for (const iframe of activeIframes(doc)) {
     try {
       if (iframe.getAttribute?.("name") === prop) {
         return { matched: true, value: iframe.contentWindow ?? undefined };
@@ -1768,7 +1799,7 @@ function namedAccess(prop: PropertyKey) {
   if (/^\d+$/.test(prop)) {
     try {
       const doc = documentImpl;
-      const iframes = doc?.querySelectorAll ? documentIframes(doc) : undefined;
+      const iframes = doc?.querySelectorAll ? activeIframes(doc) : undefined;
       const el = iframes ? iframes[Number(prop)] : undefined;
       return el ? (el.contentWindow ?? undefined) : undefined;
     } catch {

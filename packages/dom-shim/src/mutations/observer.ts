@@ -15,6 +15,9 @@ import type { NodeBase } from "../node-base.js";
 
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
 const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
+// A subtree insert walks shadow roots too, so bound the walk: one append must not scan an
+// unbounded tree when a page builds a huge fragment first.
+const SUBTREE_RESOURCE_WALK_LIMIT = 100_000;
 
 type MutationKind = "attributes" | "characterData" | "childList";
 
@@ -52,6 +55,7 @@ type LinkishNode = {
   nonce?: unknown;
   isConnected?: unknown;
   textContent?: unknown;
+  childNodes?: ArrayLike<LinkishNode>;
   getAttribute?: (name: string) => unknown;
   hasAttribute?: (name: string) => boolean;
   getRootNode?: (options?: { composed?: boolean }) => unknown;
@@ -436,21 +440,44 @@ export function recordChildListMutation(
   });
 }
 
+// An iframe gets its browsing context when it is inserted, even into a detached tree. Remember
+// those, so connecting that tree does not attach a second frame or fire load twice.
+const attachedIframeIds = new Set<number>();
+
+function iframeAttachedOutsideDocument(el: LinkishNode): boolean {
+  let id: unknown;
+  try {
+    id = el._id;
+  } catch {
+    return false;
+  }
+  return typeof id === "number" && attachedIframeIds.has(id);
+}
+
 function notifyIframeInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
   const hook = getInternalState().afterIframeInsert;
   if (typeof hook !== "function") return;
+  const fire = (el: LinkishNode): void => {
+    // HTML §4.8.5: an <iframe> creates its child navigable only once connected.
+    let connected = false;
+    try {
+      connected = el.getRootNode?.({ composed: true }) === ksGlobal.document;
+    } catch {}
+    if (!connected) return;
+    if (iframeAttachedOutsideDocument(el)) return;
+    let id: unknown;
+    try {
+      id = el._id;
+    } catch {}
+    if (typeof id === "number" && id >= 0) attachedIframeIds.add(id);
+    try {
+      hook(el);
+    } catch {}
+  };
   try {
     const tag = String(insertedNode.tagName ?? "").toUpperCase();
-    if (tag === "IFRAME") {
-      try {
-        hook(insertedNode);
-      } catch {}
-    }
-    for (const el of nested) {
-      try {
-        hook(el);
-      } catch {}
-    }
+    if (tag === "IFRAME") fire(insertedNode);
+    for (const el of nested) fire(el);
   } catch {}
 }
 
@@ -463,6 +490,11 @@ interface RemovedNode {
 }
 
 function notifyIframeRemove(hook: (element: unknown) => void, element: unknown) {
+  let id: unknown;
+  try {
+    id = Reflect.get(Object(element), "_id");
+  } catch {}
+  if (typeof id === "number") attachedIframeIds.delete(id);
   try {
     hook(element);
   } catch {}
@@ -559,6 +591,37 @@ export function copyScriptStartedFlag(src: LinkishNode, clone: LinkishNode): voi
   if (started) executedScriptIds.add(cloneId);
 }
 
+// document.currentScript is null inside a script that is not in a document tree. An inline
+// insert runs inside the hook, so clear the enclosing script's value for it and put it back.
+function runWithCurrentScriptInTree(inDocumentTree: boolean, run: () => void): void {
+  if (inDocumentTree) {
+    run();
+    return;
+  }
+  const st = getInternalState();
+  const previous = {
+    src: st.currentScriptSrc,
+    domIndex: st.currentScriptDomIndex,
+    bodyKey: st.currentScriptBodyKey,
+    rawSrc: st.currentScriptRawSrc,
+    nodeId: st.currentScriptNodeId,
+  };
+  st.setCurrentScript?.(null);
+  try {
+    run();
+  } finally {
+    if (previous.src === undefined) st.setCurrentScript?.(null);
+    else
+      st.setCurrentScript?.(
+        previous.src,
+        previous.domIndex,
+        previous.bodyKey,
+        previous.rawSrc,
+        previous.nodeId,
+      );
+  }
+}
+
 function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
   const hook = getInternalState().afterScriptInsert;
   if (typeof hook !== "function") return;
@@ -584,6 +647,11 @@ function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): 
       connected = el.isConnected === true;
     } catch {}
     if (!connected) return;
+    let inDocumentTree = false;
+    try {
+      inDocumentTree =
+        typeof el.getRootNode === "function" && el.getRootNode() === ksGlobal.document;
+    } catch {}
     let type = "";
     try {
       type = String(el.getAttribute?.("type") || "")
@@ -632,7 +700,9 @@ function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): 
     executedScriptIds.add(id);
     const written = writtenScriptIds.has(id);
     try {
-      hook({ id, src, type, source, integrity, nonce, crossOrigin, written });
+      runWithCurrentScriptInTree(inDocumentTree, () => {
+        hook({ id, src, type, source, integrity, nonce, crossOrigin, written });
+      });
     } catch {}
   };
   try {
@@ -642,24 +712,78 @@ function notifyScriptInserts(insertedNode: LinkishNode, nested: LinkishNode[]): 
   } catch {}
 }
 
-export function notifySubtreeInserts(insertedNode: LinkishNode): void {
-  // Snapshot resource descendants before insertion hooks can mutate the subtree.
-  const iframes: LinkishNode[] = [];
-  const scripts: LinkishNode[] = [];
-  const links: LinkishNode[] = [];
+interface ResourceDescendants {
+  iframes: LinkishNode[];
+  scripts: LinkishNode[];
+  links: LinkishNode[];
+}
+
+// A closed root is hidden from the public shadowRoot getter, so the host's wasm lookup is the
+// only way to reach it.
+function shadowRootOf(node: LinkishNode): LinkishNode | null {
+  let id: unknown;
   try {
-    if (typeof insertedNode.querySelectorAll === "function") {
-      for (const el of Array.from(insertedNode.querySelectorAll("iframe,script,link"))) {
-        const tag = String(el.localName ?? "").toLowerCase();
-        if (tag === "iframe") iframes.push(el);
-        else if (tag === "script") scripts.push(el);
-        else if (tag === "link") links.push(el);
+    id = node._id;
+  } catch {
+    return null;
+  }
+  if (typeof id !== "number" || id < 0) return null;
+  try {
+    const rootId = dom.shadowRootId(id);
+    return rootId >= 0 ? nodeFor(rootId) : null;
+  } catch {
+    return null;
+  }
+}
+
+// querySelectorAll stops at a shadow boundary. Walk the shadow-including tree instead, so a
+// script inside an open or closed root attached to the inserted subtree is still found.
+function collectResourceDescendants(root: LinkishNode): ResourceDescendants {
+  const found: ResourceDescendants = { iframes: [], scripts: [], links: [] };
+  const seen = new Set<LinkishNode>();
+  const stack: LinkishNode[] = [];
+  const pushChildren = (node: LinkishNode): void => {
+    let kids: ArrayLike<LinkishNode> | null = null;
+    try {
+      kids = node.childNodes ?? null;
+    } catch {
+      kids = null;
+    }
+    if (kids) {
+      for (let i = kids.length - 1; i >= 0; i--) {
+        const kid = kids[i];
+        if (kid && !seen.has(kid)) stack.push(kid);
       }
     }
+    // Only an element can host a root, and a text node's localName is undefined.
+    const shadow = typeof node.localName === "string" ? shadowRootOf(node) : null;
+    if (shadow && !seen.has(shadow)) stack.push(shadow);
+  };
+  pushChildren(root);
+  let remaining = SUBTREE_RESOURCE_WALK_LIMIT;
+  while (stack.length > 0 && remaining > 0) {
+    remaining--;
+    const node = stack.pop();
+    if (!node || seen.has(node)) continue;
+    seen.add(node);
+    const tag = String(node.localName ?? node.tagName ?? "").toLowerCase();
+    if (tag === "iframe") found.iframes.push(node);
+    else if (tag === "script") found.scripts.push(node);
+    else if (tag === "link") found.links.push(node);
+    pushChildren(node);
+  }
+  return found;
+}
+
+export function notifySubtreeInserts(insertedNode: LinkishNode): void {
+  // Snapshot resource descendants before insertion hooks can mutate the subtree.
+  let resources: ResourceDescendants = { iframes: [], scripts: [], links: [] };
+  try {
+    resources = collectResourceDescendants(insertedNode);
   } catch {}
-  notifyIframeInserts(insertedNode, iframes);
-  notifyScriptInserts(insertedNode, scripts);
-  notifyLinkInserts(insertedNode, links);
+  notifyIframeInserts(insertedNode, resources.iframes);
+  notifyScriptInserts(insertedNode, resources.scripts);
+  notifyLinkInserts(insertedNode, resources.links);
 }
 
 export function recordCharacterDataMutation(node: NodeBase, oldValue: string): void {

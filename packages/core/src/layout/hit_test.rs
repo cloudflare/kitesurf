@@ -65,11 +65,27 @@ impl DomHandle {
         };
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let Some(hit) = doc.hit(x, y) else {
-                return -1;
+                // Inside the viewport but over no box (for example the canvas
+                // exposed below a zero-height body): the root element is the
+                // hit target. Outside the viewport there is no target.
+                let (viewport_width, viewport_height) = doc.viewport().logical_size();
+                if x < 0.0 || y < 0.0 || x >= viewport_width || y >= viewport_height {
+                    return -1;
+                }
+                return doc
+                    .try_root_element()
+                    .map_or(-1, |root| self.external_node_id_i32(root.id()));
             };
-            // CSSOM View returns an Element; map anonymous/text hits to the nearest
-            // real element.
-            let mut id = hit.node_id;
+            // CSSOM View returns an Element. A text hit reports the inline
+            // formatting root (often the shadow host), so resolve the exact
+            // text node first: its DOM parent is what the spec returns, and a
+            // `display: contents` <slot> is otherwise skipped entirely.
+            let mut id = if hit.is_text {
+                doc.dom_caret_from_point(x, y)
+                    .map_or(hit.node_id, |(text_id, _)| text_id)
+            } else {
+                hit.node_id
+            };
             loop {
                 let Some(node) = doc.get_node(id) else {
                     return -1;

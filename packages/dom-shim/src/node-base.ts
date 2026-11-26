@@ -1032,8 +1032,29 @@ class KsEventTarget implements Idl.EventTarget {
     removeListener(eventTargetKey(this), type, listener, options);
   }
   dispatchEvent(event: Idl.Event): boolean {
-    return dispatchOnKey(() => eventTargetKey(this), event);
+    const dispatchRaw = () => dispatchOnKey(() => eventTargetKey(this), event);
+    if (
+      nonElementClickDispatcher &&
+      this instanceof NodeBase &&
+      this.nodeType !== ELEMENT_NODE &&
+      event &&
+      event.type === "click" &&
+      event.bubbles
+    ) {
+      return nonElementClickDispatcher(this, event, dispatchRaw);
+    }
+    return dispatchRaw();
   }
+}
+
+let nonElementClickDispatcher:
+  | ((node: NodeBase, event: Idl.Event, dispatchRaw: () => boolean) => boolean)
+  | null = null;
+
+export function registerNonElementClickDispatcher(
+  fn: (node: NodeBase, event: Idl.Event, dispatchRaw: () => boolean) => boolean,
+): void {
+  nonElementClickDispatcher = fn;
 }
 
 function parentChildArray(node: NodeBase): ArrayLike<NodeBase> | null {
@@ -1052,6 +1073,42 @@ function indexById(kids: ArrayLike<NodeBase>, id: number): number {
 // a synthetic node (doctype, processing instruction) builds by hand.
 export type WrapperInfo = Pick<KsNodeInfo, "nodeType" | "nodeName" | "localName" | "nodeValue"> &
   Partial<KsNodeInfo>;
+
+// A live wrapper adopted into a parsed document cannot join its wasm tree, so the
+// parsed document that now owns it is kept here; Node.isConnected reads it.
+export const adoptedParsedDocument = new WeakMap<object, { readonly isConnected: boolean }>();
+
+// The host `<iframe>` element stamped on a frame document by the page-script installer.
+type HostIframeDocument = { __ksHostIframe?: { isConnected?: boolean } };
+
+// A document is connected when it is the live document, or when it is an iframe
+// document whose host iframe is still in a tree. ParsedDocument and DetachedDocument
+// implement the second case themselves; a DocumentImpl is only ever the live document.
+function documentIsConnected(doc: TreeParent): boolean {
+  if (doc === liveDocument()) return true;
+  // NodeBase's hasInstance accepts any object with a numeric nodeType, so test the
+  // prototype to tell a DocumentImpl from a DetachedDocument or ParsedDocument.
+  if (NodeBase.prototype.isPrototypeOf(doc)) {
+    return Boolean((doc as HostIframeDocument).__ksHostIframe?.isConnected);
+  }
+  return doc.isConnected === true;
+}
+
+// The observer queue only reads `_id` from the target and the node lists, so a
+// parsed wrapper (parser.ts) can record through this adapter.
+export function recordParsedChildListMutation(
+  parent: object,
+  addedNodes: object[],
+  removedNodes: object[],
+): void {
+  recordChildListMutation(
+    parent as NodeBase,
+    addedNodes as NodeBase[],
+    removedNodes as NodeBase[],
+    null,
+    null,
+  );
+}
 
 class NodeBase extends KsEventTarget implements Idl.Node {
   // Installed on the prototype below the class.
@@ -2105,12 +2162,14 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     );
   }
 
-  get isConnected() {
+  get isConnected(): boolean {
     let n: TreeParent | null = this;
     const seen = new Set<TreeParent>();
     for (let i = 0; i < MAX_CONNECTED_NODE_ANCESTOR_HOPS; i++) {
       if (!n) return false;
-      if (n.nodeType === DOCUMENT_NODE) return true;
+      const adoptedDoc = adoptedParsedDocument.get(n);
+      if (adoptedDoc) return adoptedDoc.isConnected === true;
+      if (n.nodeType === DOCUMENT_NODE) return documentIsConnected(n);
       if (seen.has(n)) return false;
       seen.add(n);
       n = n.parentNode || (isShadowRootNode(n) && n.host ? n.host : null);

@@ -166,6 +166,7 @@ import {
   pushException,
   resetExceptionBuffer,
   setExceptionPushedHook,
+  type PushExceptionOptions,
 } from "./exception-buffer.ts";
 import { installPromiseRejectionEvents } from "./promise-rejection-events.ts";
 import {
@@ -388,6 +389,7 @@ import {
   pumpPageTask,
   pausePageTaskPump,
   runPageTaskOrQueue,
+  setLayoutHoverRecheck,
   timerWheelStats,
   timersScheduledCount,
 } from "./page-tasks.ts";
@@ -511,6 +513,50 @@ function scrollToFragment(url: string): void {
 
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
+
+// HTML's "report an exception" also fires an `error` event at the window, so `window.onerror` and
+// error listeners see every uncaught script error.
+// https://html.spec.whatwg.org/multipage/webappapis.html#report-the-exception
+function dispatchUncaughtErrorEvent(thrown: unknown): void {
+  const ErrorEventConstructor: any = ksEventCtors.ErrorEvent || ksGlobal.ErrorEvent;
+  const win: any = ksGlobal.window ?? globalThis;
+  if (
+    typeof ErrorEventConstructor !== "function" ||
+    !win ||
+    typeof win.dispatchEvent !== "function"
+  ) {
+    return;
+  }
+  let message = "Uncaught " + String(thrown);
+  try {
+    const messageValue: unknown = thrown ? Reflect.get(Object(thrown), "message", thrown) : null;
+    if (messageValue) message = "Uncaught Error: " + String(messageValue);
+  } catch {}
+  const previousEvent = win.event;
+  try {
+    const event = new ErrorEventConstructor("error", {
+      message,
+      error: thrown,
+      cancelable: true,
+      bubbles: false,
+    });
+    win.event = event;
+    win.dispatchEvent(event);
+  } catch {
+  } finally {
+    try {
+      win.event = previousEvent;
+    } catch {}
+  }
+}
+
+// The one path a caught classic-script throw takes: the page's error handler runs, then the CDP
+// exception buffer records it. dom-shim's reportException covers listener and timer throws, so a
+// given throw reaches only one of the two dispatchers.
+function reportUncaughtException(thrown: unknown, opts: PushExceptionOptions): void {
+  dispatchUncaughtErrorEvent(thrown);
+  pushException(thrown, opts);
+}
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -765,7 +811,11 @@ function scrollForKey(key: string, init: KeyScrollInit | undefined): void {
 }
 
 const MAX_ANCESTOR_CHAIN_NODES = 512;
+const DOCUMENT_FRAGMENT_NODE_TYPE = 11;
 
+// The composed ancestor chain: a node in a shadow tree continues at its host, so a boundary
+// event fired as the pointer leaves the shadow still reaches the host and its ancestors.
+// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
 function __ksAncestorChain(node: any): any[] {
   const chain: any[] = [];
   let currentNode = node;
@@ -773,7 +823,9 @@ function __ksAncestorChain(node: any): any[] {
     chain.push(currentNode);
     let next: any = null;
     try {
-      next = currentNode.parentNode || null;
+      const shadowHost =
+        currentNode.nodeType === DOCUMENT_FRAGMENT_NODE_TYPE ? currentNode.host : null;
+      next = currentNode.parentNode || shadowHost || null;
     } catch {
       next = null;
     }
@@ -801,9 +853,19 @@ function __ksIsConnected(node: any): boolean {
   }
 }
 
+// A boundary event's target is an element; a shadow root in the chain stands for its host, which
+// the chain already reaches, so it is never dispatched at.
+function __ksIsBoundaryTarget(node: any): boolean {
+  try {
+    return !!node && node.nodeType !== DOCUMENT_FRAGMENT_NODE_TYPE;
+  } catch {
+    return false;
+  }
+}
+
 function __ksFirstConnected(chain: any[]): any {
   for (const candidate of chain) {
-    if (__ksIsConnected(candidate)) return candidate;
+    if (__ksIsBoundaryTarget(candidate) && __ksIsConnected(candidate)) return candidate;
   }
   return null;
 }
@@ -850,8 +912,10 @@ function __ksFireBoundaryEvent(
 
 function __ksDispatchBoundaryEvents(from: any, to: any, init: any): void {
   const common = __ksCommonAncestor(from, to);
-  const fire = (node: any, type: string, related: any, bubbles: boolean) =>
+  const fire = (node: any, type: string, related: any, bubbles: boolean) => {
+    if (!__ksIsBoundaryTarget(node)) return;
     __ksFireBoundaryEvent(node, type, related, bubbles, init);
+  };
   const isElement = (node: any) => {
     try {
       return node && node.nodeType === 1;
@@ -880,6 +944,97 @@ function __ksDispatchBoundaryEvents(from: any, to: any, init: any): void {
     }
   }
 }
+
+// The modifier state of the pointer. A boundary event caused by a layout change or a modifier
+// keypress reports it, even though no mouse event moved the pointer.
+interface __KsModifiers {
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+}
+
+let __ksModifiers: __KsModifiers = {
+  altKey: false,
+  ctrlKey: false,
+  metaKey: false,
+  shiftKey: false,
+};
+
+// Records a pointer or key event's modifiers and reports whether they changed.
+function __ksNoteModifiers(init: Partial<__KsModifiers> | null | undefined): boolean {
+  const next: __KsModifiers = {
+    altKey: !!init?.altKey,
+    ctrlKey: !!init?.ctrlKey,
+    metaKey: !!init?.metaKey,
+    shiftKey: !!init?.shiftKey,
+  };
+  const changed =
+    next.altKey !== __ksModifiers.altKey ||
+    next.ctrlKey !== __ksModifiers.ctrlKey ||
+    next.metaKey !== __ksModifiers.metaKey ||
+    next.shiftKey !== __ksModifiers.shiftKey;
+  __ksModifiers = next;
+  return changed;
+}
+
+// Resolves :hover against the pointer before the page sees the event, as a browser does; the
+// cascade then reflects it in computed style.
+// https://drafts.csswg.org/selectors-4/#the-hover-pseudo
+function __ksSyncHoverAtPoint(clientX: number, clientY: number): void {
+  try {
+    const hoverChanged = (
+      state.dom as { setHoverAt?: (x: number, y: number) => boolean } | null
+    )?.setHoverAt?.(clientX + state.scrollX, clientY + state.scrollY);
+    // A hover restyle is not a DOM mutation, so bump the sequence computed-style caches key on.
+    if (!hoverChanged) return;
+    const internalState = getInternalState();
+    internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
+    internalState.lastMutationAt = Date.now();
+  } catch {}
+}
+
+// The over target left the tree under the pointer: report the over event at the nearest ancestor
+// that is still connected, and never at the removed node.
+function __ksSettleDisconnectedOverTarget(init: any): void {
+  if (!__ksOverTarget || __ksIsConnected(__ksOverTarget)) return;
+  const recomputed = __ksFirstConnected(__ksOverChain);
+  __ksSetOverTarget(recomputed);
+  __ksFireBoundaryEvent(recomputed, "pointerover", null, true, init);
+  __ksFireBoundaryEvent(recomputed, "mouseover", null, true, init);
+}
+
+interface __KsBoundaryInit extends __KsModifiers {
+  clientX: number;
+  clientY: number;
+}
+
+function __ksBoundaryInit(clientX: number, clientY: number): __KsBoundaryInit {
+  return { ...__ksModifiers, clientX, clientY };
+}
+
+// A layout change or a modifier keypress can move a new element under a stationary pointer.
+// Chrome re-runs the hit test and fires the boundary events the move would have fired.
+// https://w3c.github.io/uievents/#event-type-mouseover
+function recheckHoverBoundaryEvents(): void {
+  const position = lastMousePosition;
+  if (!position || !__ksOverTarget || !state.document) return;
+  const { x: clientX, y: clientY } = position;
+  const init = __ksBoundaryInit(clientX, clientY);
+  let target = mouseTargetAtPoint("mousemove", clientX, clientY, null);
+  if (!target) {
+    target = state.document.body || state.document.documentElement || state.document;
+  }
+  // The record that triggered this recheck was rendered before the hover moved.
+  __ksSyncHoverAtPoint(clientX, clientY);
+  __ksSettleDisconnectedOverTarget(init);
+  if (target === __ksOverTarget) return;
+  const from = __ksOverTarget;
+  __ksSetOverTarget(target, __ksAncestorChain(target));
+  __ksDispatchBoundaryEvents(from, target, init);
+}
+
+setLayoutHoverRecheck(recheckHoverBoundaryEvents);
 
 function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) {
   contentWindow.postMessage = function (...args: any[]) {
@@ -1182,6 +1337,44 @@ function __makeCrossOriginContentWindow(iframeElement: any, url: string) {
   return contentWindow;
 }
 
+// A same-origin frame's Comment and Text constructors create nodes owned by the frame's document,
+// not the embedder's: `new frame.contentWindow.Text("x").ownerDocument` is the frame document.
+// https://dom.spec.whatwg.org/#dom-document-createtextnode
+function __installFrameCharacterDataConstructors(contentWindow: any): void {
+  const constructors = [
+    ["Comment", "createComment"],
+    ["Text", "createTextNode"],
+  ] as const;
+  for (const [name, createName] of constructors) {
+    const Base: any = ksGlobal[name];
+    if (typeof Base !== "function") continue;
+    // A frame document's nodes are its own classes, so the constructor's prototype comes from the
+    // first node it makes, which keeps instanceof true for that frame. Resolving it lazily means
+    // a page that never calls the constructor creates no extra nodes.
+    let prototype = Base.prototype;
+    const FrameNode = function (data?: unknown) {
+      // An omitted or undefined data argument defaults to ""; DOMString conversion keeps "null".
+      const value = data === undefined ? "" : String(data);
+      try {
+        const doc: any = contentWindow.document;
+        const create = doc ? doc[createName] : null;
+        if (typeof create === "function") {
+          const node = Reflect.apply(create, doc, [value]);
+          if (prototype === Base.prototype) {
+            prototype = Object.getPrototypeOf(node);
+            Object.defineProperty(FrameNode, "prototype", { value: prototype });
+          }
+          return node;
+        }
+      } catch {}
+      return new Base(value);
+    };
+    try {
+      contentWindow[name] = FrameNode;
+    } catch {}
+  }
+}
+
 // A same-origin frame's window exposes its realm's standard globals and DOM
 // element constructors (such as HTMLScriptElement, whose prototype pages read).
 // https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
@@ -1281,6 +1474,7 @@ function __decorateContentWindow(contentWindow: any) {
       contentWindow[globalName] = pageGlobal[globalName];
     }
   }
+  __installFrameCharacterDataConstructors(contentWindow);
 }
 
 const iframeElementsByFrameId = new Map<string, unknown>();
@@ -1834,6 +2028,19 @@ function setFrameReferrer(doc: FrameDocument | null, referrer: string): void {
   if (doc) doc._referrer = referrer;
 }
 
+// A frame document knows the element that hosts it, so a page that walks up from the document
+// still reaches its <iframe> after the element left the tree.
+function stampHostIframe(doc: unknown, iframeEl: unknown): void {
+  if (!isObjectRecord(doc) || !iframeEl) return;
+  try {
+    Object.defineProperty(doc, "__ksHostIframe", {
+      value: iframeEl,
+      configurable: true,
+      writable: true,
+    });
+  } catch {}
+}
+
 function installPlaceholderContentDocument(
   iframeEl: any,
   url: string,
@@ -1893,6 +2100,7 @@ function installPlaceholderContentDocument(
         configurable: true,
       });
     } catch {}
+    stampHostIframe(contentDoc, iframeEl);
   }
   iframeEl.__ks_iframeContentDocument = contentDoc;
   iframeEl.__ks_iframeContentWindow = contentWindow;
@@ -2066,6 +2274,7 @@ async function loadDynamicIframe(
       });
     } catch {}
     setFrameReferrer(newDoc, frameNavigationReferrer(finalUrl));
+    stampHostIframe(newDoc, iframeEl);
     const existingWin = iframeEl.__ks_iframeContentWindow;
     if (existingWin) {
       existingWin.document = newDoc;
@@ -2080,6 +2289,7 @@ async function loadDynamicIframe(
     iframeEl.__ks_iframeContentDocument = newDoc;
   } else {
     const placeholderDoc: unknown = iframeEl.__ks_iframeContentDocument;
+    stampHostIframe(placeholderDoc, iframeEl);
     if (isObjectRecord(placeholderDoc)) {
       try {
         if (!Reflect.set(placeholderDoc, "_characterSet", characterSet, placeholderDoc)) {
@@ -2921,7 +3131,7 @@ function mouseTargetAtPoint(
   eventType: string,
   clientX: number,
   clientY: number,
-  event: MouseInputEvent,
+  event: MouseInputEvent | null,
 ): MouseTarget | null {
   let targetEl: MouseTarget | null = null;
   try {
@@ -2942,6 +3152,7 @@ function mouseTargetAtPoint(
     }
     if (
       targetEl &&
+      event &&
       eventType !== "mousemove" &&
       eventType !== "wheel" &&
       typeof paint.pseudoKindAtPoint === "function" &&
@@ -3886,7 +4097,7 @@ async function runClassicRegularBucket(
     const CLASSIC_BUCKET_ERROR_DETAIL_CHARS = 200;
     const detail = classicBucketErrorDetail(error);
     bundleExec.push("classic:threw(" + detail.slice(0, CLASSIC_BUCKET_ERROR_DETAIL_CHARS) + ")");
-    pushException(error, {
+    reportUncaughtException(error, {
       scriptId: "bundle:classic-regular",
       url: "/__ks_user_classic_regular.js",
       text: "Uncaught",
@@ -4510,7 +4721,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     };
     // The classic bundle catches each script's throw, so it reports through here; the buffer
     // lives in this module, not in the separately bundled internal state.
-    getInternalState().pushException = pushException;
+    getInternalState().pushException = reportUncaughtException;
     getInternalState().endClassicScript = async () => {
       try {
         await drainSettleMicrotasks();
@@ -4702,7 +4913,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 );
                 bundleExec.push("module:err[" + moduleIndex + "]=" + errorMessage);
               }
-              pushException(error, {
+              reportUncaughtException(error, {
                 scriptId: "bundle:module-" + moduleIndex,
                 url: moduleUrl || "/__ks_user_module_" + moduleIndex + ".js",
                 text: "Uncaught",
@@ -4812,7 +5023,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               );
             }
           } catch (err) {
-            pushException(err, {
+            reportUncaughtException(err, {
               scriptId: "bundle:classic-async",
               url: "/__ks_user_classic_async.js",
               text: "Uncaught",
@@ -5664,21 +5875,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
       if (eventType === "mousemove" || eventType === "mousedown" || eventType === "mouseup") {
         lastMousePosition = { x: clientX, y: clientY };
-        // Resolve :hover against the pointer before the page sees the event, as
-        // a browser does; the cascade then reflects it in computed style.
-        // https://drafts.csswg.org/selectors-4/#the-hover-pseudo
-        try {
-          const hoverChanged = (
-            state.dom as { setHoverAt?: (x: number, y: number) => boolean } | null
-          )?.setHoverAt?.(clientX + state.scrollX, clientY + state.scrollY);
-          // A hover restyle is not a DOM mutation, so bump the sequence that
-          // computed-style caches key on.
-          if (hoverChanged) {
-            const internalState = getInternalState();
-            internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
-            internalState.lastMutationAt = Date.now();
-          }
-        } catch {}
+        __ksNoteModifiers(init);
+        __ksSyncHoverAtPoint(clientX, clientY);
       }
       const POINTER_EVENT_TYPES = ["click", "auxclick", "dblclick", "contextmenu"];
       let event: MouseInputEvent;
@@ -5703,12 +5901,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         targetEl = state.document.body || state.document.documentElement || state.document;
       }
 
-      if (__ksOverTarget && !__ksIsConnected(__ksOverTarget)) {
-        const recomputed = __ksFirstConnected(__ksOverChain);
-        __ksSetOverTarget(recomputed);
-        __ksFireBoundaryEvent(recomputed, "pointerover", null, true, eventInit);
-        __ksFireBoundaryEvent(recomputed, "mouseover", null, true, eventInit);
-      }
+      __ksSettleDisconnectedOverTarget(eventInit);
 
       const targetChain = __ksAncestorChain(targetEl);
       if (eventType === "mousemove" && __ksOverTarget !== targetEl) {
@@ -6066,6 +6259,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     internalState.pendingSubmitNav = null;
     try {
       const eventType = String(type || "keydown");
+      // A modifier press re-runs the hover hit test before the key reaches the page: the pointer
+      // has not moved, but the boundary events it reports carry the new modifier state.
+      if ((eventType === "keydown" || eventType === "keyup") && __ksNoteModifiers(init)) {
+        recheckHoverBoundaryEvents();
+      }
       const event = new KeyboardEventConstructor(
         eventType,
         eventType === "keypress" ? keypressInit(init) : { ...(init || {}), composed: true },
@@ -7128,6 +7326,9 @@ function finishQueryDomRecordScene(
   state.lastRecordViewportW = state.paintViewportW;
   state.lastRecordViewportH = state.paintViewportH;
   recheckIntersectionObservers("layout");
+  // A layout change can move a new element under a stationary pointer, so the hover boundary
+  // events are re-derived from the recorded pointer position after every recorded layout.
+  recheckHoverBoundaryEvents();
   const resourceBatch = inlineQueryDomSceneResources(context, scene);
   return queryDomRecordSceneResponse(context, rendered, outSeq, resourceBatch);
 }
