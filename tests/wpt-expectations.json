@@ -3283,7 +3283,7 @@
     "reason": null
   },
   "/css/css-grid/parsing/grid-columns-rows-get-set-multiple.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/parsing/grid-content-sized-columns-resolution.html": {
@@ -3307,7 +3307,7 @@
     "reason": null
   },
   "/css/css-grid/parsing/grid-shorthand-serialization.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/parsing/grid-shorthand-valid.html": {
@@ -26172,7 +26172,7 @@
     "reason": null
   },
   "/css/css-grid/grid-flex-spanning-items-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-flexible-track-fractional-flex-factor.html": {
@@ -26288,11 +26288,11 @@
     "reason": null
   },
   "/css/css-grid/stretch-grid-item-checkbox-input.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/stretch-grid-item-radio-input.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/stretch-grid-item-text-input-overflow.html": {
@@ -26924,7 +26924,7 @@
     "reason": null
   },
   "/css/css-grid/grid-items/aspect-ratio-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/explicitly-sized-grid-item-as-table.html": {
@@ -26944,7 +26944,7 @@
     "reason": null
   },
   "/css/css-grid/grid-items/grid-inline-items-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-items/grid-inline-items-003.html": {
@@ -27576,19 +27576,19 @@
     "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/grid-abspos-staticpos-align-items-center-large-border-padding.html": {
@@ -27852,7 +27852,7 @@
     "reason": null
   },
   "/css/css-grid/abspos/grid-paint-positioned-children-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/abspos/grid-positioned-children-writing-modes-001.html": {
@@ -28148,7 +28148,7 @@
     "reason": null
   },
   "/css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/grid-definition/grid-auto-repeat-aspect-ratio-002.html": {
@@ -28308,35 +28308,35 @@
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-007.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-as-flex-item-should-not-shrink-to-fit-008.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/layout-algorithm/grid-find-fr-size-restart-algorithm.html": {
@@ -28420,11 +28420,11 @@
     "reason": null
   },
   "/css/css-grid/alignment/grid-baseline-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-baseline-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-baseline-003.html": {
@@ -28704,11 +28704,11 @@
     "reason": null
   },
   "/css/css-grid/alignment/grid-gutters-009.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-gutters-010.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-gutters-011.html": {
@@ -28744,7 +28744,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/grid-inline-baseline.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-item-aspect-ratio-stretch-1.html": {
@@ -28808,11 +28808,11 @@
     "reason": null
   },
   "/css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-2.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-3.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-item-no-aspect-ratio-stretch-4.html": {
@@ -28844,23 +28844,23 @@
     "reason": null
   },
   "/css/css-grid/alignment/grid-self-alignment-baseline-with-grid-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-self-alignment-baseline-with-grid-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-self-alignment-baseline-with-grid-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-self-alignment-baseline-with-grid-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/grid-self-alignment-stretch-input-range.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/replaced-alignment-with-aspect-ratio-001.html": {
@@ -28928,7 +28928,7 @@
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-008.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/alignment/self-baseline/grid-self-baseline-changes-grid-area-size-001.html": {
