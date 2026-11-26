@@ -7,6 +7,7 @@
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
+  nodeOwnerDoc,
   parsedHandle,
   parsedHandleXml,
   registerFinalizationHeld,
@@ -51,9 +52,9 @@ import {
 import { RangeImpl } from "./range.js";
 import {
   adoptIntoDom,
+  NodeBase,
   parsedAttrs,
   type AdoptableNode,
-  type NodeBase,
   type DocumentTypeNode,
 } from "./node-base.js";
 import { ALL_EVENT_HANDLERS } from "./event-handler-names.js";
@@ -216,6 +217,52 @@ function normalizeParsedSubtree(parent: unknown): void {
       }
     }
   }
+}
+
+// Node types a parsed element can hold and a live wrapper can adopt: a
+// Document, DocumentFragment or doctype cannot be an element child, and moving
+// its contents would need a second handle, so those keep the unsupported path.
+const ADOPTABLE_LIVE_NODE_TYPES: ReadonlySet<number> = new Set([
+  ELEMENT_NODE,
+  TEXT_NODE,
+  CDATA_SECTION_NODE,
+  PROCESSING_INSTRUCTION_NODE,
+  COMMENT_NODE,
+]);
+
+// A live wrapper is a NodeBase the page built in its own tree: it has no parser
+// handle, so its node id names a node in the page's wasm tree, not a parsed one.
+function isLiveWrapper(node: AdoptableNode): node is NodeBase {
+  return (
+    node instanceof NodeBase &&
+    typeof node._id === "number" &&
+    node._id >= 0 &&
+    ADOPTABLE_LIVE_NODE_TYPES.has(node.nodeType)
+  );
+}
+
+// A live node cannot move between wasm trees, so appending it into a parsed
+// document leaves it in the page's tree and the parsed tree never lists it. Its
+// node document changes instead, which is what the tree-independent reads use:
+// tagName casing, and the HTML-ness getElementsByTagName captures.
+function adoptLiveWrapper(parent: ParsedElement, child: NodeBase): void {
+  const ownerDoc = parent.ownerDocument;
+  if (!ownerDoc) return;
+  const oldParent = child.parentNode;
+  if (oldParent) oldParent.removeChild(child);
+  stampNodeDocument(child, ownerDoc);
+}
+
+// The part of "adopt" a parsed destination can reach for a live subtree: every
+// wrapper in it reports the parsed document as its owner.
+// https://dom.spec.whatwg.org/#concept-node-adopt
+function stampNodeDocument(node: NodeBase, ownerDoc: ParsedOwnerDocument): void {
+  nodeOwnerDoc.set(node, ownerDoc);
+  let children: NodeBase[] = [];
+  try {
+    children = Array.from(node.childNodes);
+  } catch {}
+  for (const child of children) stampNodeDocument(child, ownerDoc);
 }
 
 class ParsedElement {
@@ -577,6 +624,10 @@ class ParsedElement {
     if (!candidate) throw notSupported("appendChild: null/undefined child");
     const handle = requireParsedHandle(this);
     const candidateDom = parsedHandle(candidate);
+    if (!candidateDom && isLiveWrapper(candidate)) {
+      adoptLiveWrapper(this, candidate);
+      return child;
+    }
     if (candidateDom && candidateDom !== handle) {
       adoptIntoDom(handle, candidate, this.ownerDocument);
     }
@@ -1056,6 +1107,12 @@ class ParsedDocument {
   }
   get compatMode(): string {
     return this._compatMode;
+  }
+  __ksSetUrl(url: string): void {
+    try {
+      const handle = requireParsedHandle(this) as DomHandle & { setUrl?: (u: string) => void };
+      handle.setUrl?.(url);
+    } catch {}
   }
   get location(): null {
     return null;

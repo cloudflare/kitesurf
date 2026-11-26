@@ -472,7 +472,7 @@ export function createTestdriverBridge({ page, session }) {
     }
   }
 
-  async function keyUp(value) {
+  async function keyUp(value, modifiers) {
     const k = resolveKey(value);
     const bit = MODIFIER_BIT[k.key];
     state.heldKeys.delete(value);
@@ -492,18 +492,36 @@ export function createTestdriverBridge({ page, session }) {
       code: k.code,
       windowsVirtualKeyCode: k.keyCode,
       location: k.location,
-      modifiers: state.modifiers | (k.shifted ? MOD_SHIFT : 0),
+      modifiers: modifiers ?? state.modifiers | (k.shifted ? MOD_SHIFT : 0),
       text: "",
     });
   }
 
+  async function releaseModifiers(sticky) {
+    while (sticky.length > 0) {
+      await keyUp(sticky.pop());
+    }
+  }
+
   async function sendKeys(keys) {
     const sticky = [];
-    for (const ch of String(keys)) {
+    const chars = [...String(keys)];
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
       const isModifier = MODIFIER_BIT[resolveKey(ch).key] !== undefined;
       if (!isModifier) {
         await keyDown(ch);
-        await keyUp(ch);
+        // Release held modifiers before the final keyup. A trailing modifier
+        // keyup would otherwise arrive after the test harness has started the
+        // next subtest and settle that subtest's keyup listener early. The
+        // final keyup keeps the modifier state it had while the key was down.
+        if (i === chars.length - 1 && sticky.length > 0) {
+          const modifiers = state.modifiers | (resolveKey(ch).shifted ? MOD_SHIFT : 0);
+          await releaseModifiers(sticky);
+          await keyUp(ch, modifiers);
+        } else {
+          await keyUp(ch);
+        }
         continue;
       }
       const at = sticky.indexOf(ch);
@@ -515,9 +533,7 @@ export function createTestdriverBridge({ page, session }) {
         await keyUp(ch);
       }
     }
-    for (let i = sticky.length - 1; i >= 0; i--) {
-      await keyUp(sticky[i]);
-    }
+    await releaseModifiers(sticky);
   }
 
   async function click(x, y) {

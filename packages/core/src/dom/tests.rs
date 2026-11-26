@@ -20,6 +20,7 @@ mod outer_html;
 mod scan;
 mod selector_queries;
 mod shadow_dom;
+mod target_and_mixed_case;
 mod template_resources;
 mod text_selection;
 mod xml;

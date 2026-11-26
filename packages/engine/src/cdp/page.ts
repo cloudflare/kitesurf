@@ -897,6 +897,7 @@ export async function handlePage(
       target.docReferrerPolicy = null;
       target.docReferrer = null;
       target.docCharset = null;
+      target.docContentType = null;
       teardownOopifStubs(target, "parent navigate", ctx);
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
       target.frames = new Map();
@@ -1189,6 +1190,7 @@ export async function handlePage(
           const decoded = decodeHtmlBytes(buf, ct);
           let html = decoded.html;
           target.docCharset = decoded.charset;
+          target.docContentType = ct;
           const sniffHead = html.replace(/^\uFEFF?\s*/, "");
           if (ct.includes("application/xhtml") && sniffHead.startsWith("<html")) {
             html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
@@ -1394,6 +1396,7 @@ export async function handlePage(
       target.docCsp = null;
       target.docCspReportOnly = null;
       target.docCharset = null;
+      target.docContentType = null;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
@@ -2438,6 +2441,7 @@ async function pushNavigateToPageScriptInner(
         ...(traced ? { traced: true } : {}),
         expectIframeInstalls: owesIframeInstalls,
         ...(target.docCharset ? { charset: target.docCharset } : {}),
+        ...(target.docContentType ? { contentType: target.docContentType } : {}),
         ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
           ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
           : {}),

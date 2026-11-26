@@ -4143,6 +4143,7 @@ export function installGlobals(
         declare _ctrl: AbortController | null | undefined;
         declare _jsonCache: unknown;
         declare _blobCache: unknown;
+        declare _responseDoc: unknown;
         constructor() {
           super();
           this.readyState = 0;
@@ -4157,6 +4158,7 @@ export function installGlobals(
           this._buf = null;
           this._resHeaders = null;
           this._sent = false;
+          this._responseDoc = undefined;
         }
         _fire(name) {
           let event: InstanceType<ShimEventCtors["Event"]> | null = null;
@@ -4221,6 +4223,7 @@ export function installGlobals(
             }
             return this._jsonCache;
           }
+          if (responseType === "document") return this._getDocumentResponse();
           return null;
         }
         get responseText() {
@@ -4234,7 +4237,59 @@ export function installGlobals(
           return this._text;
         }
         get responseXML() {
-          return null;
+          const responseType = this._responseType;
+          if (responseType !== "" && responseType !== "document") {
+            throw new ksGlobal.DOMException(
+              "XMLHttpRequest.responseXML: responseType is '" + responseType + "'",
+              "InvalidStateError",
+            );
+          }
+          return this._getDocumentResponse();
+        }
+        // XHR §4.7.6: parse the received bytes only when the response is done and its final MIME
+        // type is HTML (document mode only) or an XML type; the tree keeps the response media type.
+        _getDocumentResponse() {
+          if (this._responseDoc !== undefined) return this._responseDoc;
+          if (
+            this.readyState !== 4 ||
+            this._abortedFlag ||
+            this._timedOut ||
+            (this._text === "" && !this._buf)
+          ) {
+            return null;
+          }
+          const finalMime = this._mimeFor().split(";")[0].trim().toLowerCase() || "text/xml";
+          if (this._responseType === "" && finalMime === "text/html") return null;
+          let parserMime;
+          if (finalMime === "text/html") {
+            parserMime = "text/html";
+          } else if (
+            finalMime === "text/xml" ||
+            finalMime === "application/xml" ||
+            finalMime.endsWith("+xml")
+          ) {
+            if (finalMime === "application/xhtml+xml") parserMime = "application/xhtml+xml";
+            else if (finalMime === "image/svg+xml") parserMime = "image/svg+xml";
+            else if (finalMime === "text/xml") parserMime = "text/xml";
+            else parserMime = "application/xml";
+          } else {
+            return null;
+          }
+          let parsed: unknown;
+          try {
+            const DOMParserConstructor = ksGlobal.DOMParser;
+            if (typeof DOMParserConstructor !== "function") return null;
+            parsed = new DOMParserConstructor().parseFromString(this._text, parserMime);
+          } catch {
+            return null;
+          }
+          if (typeof parsed !== "object" || parsed === null) return null;
+          try {
+            (parsed as { _contentType: string })._contentType = finalMime;
+            (parsed as { _baseUrl: string })._baseUrl = this.responseURL || this._url;
+          } catch {}
+          this._responseDoc = parsed;
+          return parsed;
         }
         _mimeFor() {
           if (this._overrideMimeType) return this._overrideMimeType;
@@ -4289,6 +4344,7 @@ export function installGlobals(
           this._resHeaders = null;
           this._blobCache = undefined;
           this._jsonCache = undefined;
+          this._responseDoc = undefined;
           this._rsc(1);
         }
         setRequestHeader(name, value) {
@@ -4362,6 +4418,7 @@ export function installGlobals(
                 this._rsc(3);
                 this._buf = buf;
                 this._text = txt;
+                this._responseDoc = undefined;
                 this._rsc(4);
                 this._fire("load");
                 this._fire("loadend");
@@ -4429,6 +4486,7 @@ export function installGlobals(
               this._rsc(3);
               if (wantsBinary) this._buf = responseBuffer;
               else this._text = responseText;
+              this._responseDoc = undefined;
               this._rsc(4);
               this._fire("load");
               this._fire("loadend");
@@ -4442,7 +4500,12 @@ export function installGlobals(
         }
         _wantsText() {
           const responseType = this._responseType;
-          return responseType === "" || responseType === "text" || responseType === "json";
+          return (
+            responseType === "" ||
+            responseType === "text" ||
+            responseType === "json" ||
+            responseType === "document"
+          );
         }
         abort() {
           this._abortedFlag = true;
@@ -4459,6 +4522,7 @@ export function installGlobals(
           this.readyState = 0;
           this._sent = false;
           this.status = 0;
+          this._responseDoc = undefined;
         }
         overrideMimeType(mime) {
           if (this.readyState === 3 || this.readyState === 4) {

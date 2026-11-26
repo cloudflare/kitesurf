@@ -11,12 +11,14 @@ import {
   declarativeShadowRoots,
   dom,
   ksGlobalByKey,
+  liveDocument,
   nodeFor,
   setApplyDeclarativeShadowRoots,
   shadowRootFlags,
   shadowRootFor,
   shadowRootModes,
 } from "../state.js";
+import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
@@ -242,6 +244,10 @@ HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
   // here was a broken invariant, as mintedNode treats one.
   if (!root)
     throw new TypeError(`dom-shim: new shadow root ${rootId} did not wrap as a ShadowRoot`);
+  // DOM "attach a shadow root": the root's node document is its host's. The
+  // live document has no registry entry, so only a foreign host is stamped.
+  const hostOwner = this.ownerDocument;
+  if (hostOwner && hostOwner !== liveDocument()) nodeOwnerDoc.set(root, hostOwner);
   return root;
 };
 

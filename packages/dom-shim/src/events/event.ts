@@ -719,6 +719,14 @@ export class KsUIEvent extends KsEvent implements Idl.UIEvent {
   get which() {
     return this.#which;
   }
+  // Legacy Gecko/Blink coordinates (uievents#398). A plain UIEvent has no layout box, so the
+  // base interface answers 0 and MouseEvent computes the layer-relative position.
+  get layerX(): number {
+    return 0;
+  }
+  get layerY(): number {
+    return 0;
+  }
   initUIEvent(
     type: string,
     bubbles?: boolean,
@@ -782,8 +790,8 @@ type MouseEventShimInit = Idl.MouseEventInit &
     movementX?: number;
     movementY?: number;
   };
-// The subset of Element that offsetX/offsetY reads. Dispatch retargets state.target per
-// listener, so the value here is already the listener's view of the target.
+// The subset of Element that offsetX/offsetY and layerX/layerY read. Dispatch retargets
+// state.target per listener, so the value here is already the listener's view of the target.
 interface MouseOffsetElement {
   nodeType: number;
   localName?: string;
@@ -869,6 +877,14 @@ function mouseOffsetReferenceBox(target: MouseOffsetElement): MouseOffsetElement
   return box;
 }
 
+function boundingRectOf(el: MouseOffsetElement): { left: number; top: number } | null {
+  try {
+    return el.getBoundingClientRect?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 function computeMouseOffset(
   ev: KsMouseEvent,
   clientX: number,
@@ -883,17 +899,69 @@ function computeMouseOffset(
   if (!isMouseOffsetElement(target)) return [pageX, pageY];
 
   const box = mouseOffsetReferenceBox(target);
-  let rect: { left: number; top: number } | null = null;
-  try {
-    rect = box.getBoundingClientRect?.() ?? null;
-  } catch {
-    rect = null;
-  }
+  const rect = boundingRectOf(box);
   if (rect === null) return [pageX, pageY];
 
   const borderLeft = Number(box.clientLeft) || 0;
   const borderTop = Number(box.clientTop) || 0;
   return [clientX - (rect.left + borderLeft), clientY - (rect.top + borderTop)];
+}
+
+// layerX/layerY measure from the border box of the nearest ancestor that establishes a
+// positioning, transform, or stacking layer; without one they equal pageX/pageY.
+// https://github.com/w3c/uievents/issues/398
+const LAYER_WILL_CHANGE_KEYWORDS = /\b(?:transform|position)\b/;
+
+function styleEstablishesLayer(style: object): boolean {
+  const position: unknown = Reflect.get(style, "position");
+  if (typeof position === "string" && position !== "" && position !== "static") return true;
+  const transform: unknown = Reflect.get(style, "transform");
+  if (typeof transform === "string" && transform !== "" && transform !== "none") return true;
+  const filter: unknown = Reflect.get(style, "filter");
+  if (typeof filter === "string" && filter !== "" && filter !== "none") return true;
+  const willChange: unknown = Reflect.get(style, "willChange");
+  return typeof willChange === "string" && LAYER_WILL_CHANGE_KEYWORDS.test(willChange);
+}
+
+function elementEstablishesLayer(el: MouseOffsetElement): boolean {
+  let style: unknown;
+  try {
+    style = ksGlobal.getComputedStyle(el);
+  } catch {
+    return false;
+  }
+  if (style === null || typeof style !== "object") return false;
+  return styleEstablishesLayer(style);
+}
+
+function mouseLayerElement(target: MouseOffsetElement): MouseOffsetElement | null {
+  let el: MouseOffsetElement | null = target;
+  for (let hops = 0; hops < MAX_MOUSE_OFFSET_ANCESTOR_HOPS && el !== null; hops++) {
+    if (elementEstablishesLayer(el)) return el;
+    el = mouseOffsetParent(el);
+  }
+  return null;
+}
+
+function computeMouseLayer(
+  ev: KsMouseEvent,
+  clientX: number,
+  clientY: number,
+  pageX: number,
+  pageY: number,
+): [number, number] {
+  const state = eventState(ev);
+  // Outside dispatch, or with a target that has no layout box, layerX/layerY equal pageX/pageY.
+  if (state.eventPhase === 0) return [pageX, pageY];
+  const target = state.target;
+  if (!isMouseOffsetElement(target)) return [pageX, pageY];
+
+  const layer = mouseLayerElement(target);
+  if (layer === null) return [pageX, pageY];
+
+  const rect = boundingRectOf(layer);
+  if (rect === null) return [pageX, pageY];
+  return [Math.round(clientX - rect.left), Math.round(clientY - rect.top)];
 }
 
 export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
@@ -953,6 +1021,12 @@ export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
   }
   get offsetY(): number {
     return computeMouseOffset(this, this.#clientX, this.#clientY, this.#pageX, this.#pageY)[1];
+  }
+  get layerX(): number {
+    return computeMouseLayer(this, this.#clientX, this.#clientY, this.#pageX, this.#pageY)[0];
+  }
+  get layerY(): number {
+    return computeMouseLayer(this, this.#clientX, this.#clientY, this.#pageX, this.#pageY)[1];
   }
   get movementX(): number {
     return this.#movementX;

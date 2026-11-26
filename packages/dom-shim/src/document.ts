@@ -157,6 +157,19 @@ function asciiLowercase(value: string): string {
   return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
 }
 
+// Parsing hints buildDocument may pass in BuildDocumentOpts. They stay
+// optional here so this module type-checks whether or not that wiring has
+// landed yet; undefined keeps the previous fallbacks.
+interface DocumentBuildHints {
+  contentType?: string;
+  compatMode?: string;
+  doctypeInfo?: { name: string; publicId: string; systemId: string } | null;
+}
+
+function documentHints(): DocumentBuildHints {
+  return (opts ?? {}) as DocumentBuildHints;
+}
+
 // https://github.com/whatwg/dom/pull/1079 name productions. An element local
 // name starts with an ASCII letter, or `:`, `_`, or a non-ASCII code point.
 // A namespace prefix is non-empty and rejects only NUL, ASCII whitespace,
@@ -434,6 +447,8 @@ setElementFromPointForRoot(elementFromPointForRoot, elementsFromPointForRoot);
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
+  // Set once removeChild takes the synthetic doctype out of the document.
+  declare _doctypeRemoved: boolean | undefined;
   declare _docChildNodes: NodeListCls<NodeBase> | undefined;
   declare _doctypeMarker: string | null;
   declare _implementation: DOMImplementationCls | undefined;
@@ -537,7 +552,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return documentCharacterSet();
   }
   get contentType() {
-    return "text/html";
+    return documentHints().contentType || "text/html";
   }
   // A Document's ownerDocument is null. NodeBase's default would return
   // the live document itself.
@@ -573,13 +588,19 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     cookieWrites.push(raw);
   }
   // Blitz drops doctypes during parse, so keep a synthetic node for this document.
-  get doctype(): DocumentTypeNode {
+  get doctype(): DocumentTypeNode | null {
+    if (this._doctypeRemoved) return null;
+    const info = documentHints().doctypeInfo;
+    // A null hint says the source has no doctype; undefined keeps the
+    // marker-based fallback for callers that do not pass the hint.
+    if (info === null && !this._doctypeMarker) return null;
     if (!this._doctype) {
+      const { name, publicId, systemId } = info ?? { name: "html", publicId: "", systemId: "" };
       const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
       Object.defineProperty(synth, "_info", {
         value: {
           nodeType: DOCTYPE_NODE,
-          nodeName: "html",
+          nodeName: name,
           localName: "",
           nodeValue: "",
         },
@@ -590,15 +611,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         enumerable: false,
       });
       Object.defineProperty(synth, "name", {
-        value: "html",
+        value: name,
         enumerable: false,
       });
       Object.defineProperty(synth, "publicId", {
-        value: "",
+        value: publicId,
         enumerable: false,
       });
       Object.defineProperty(synth, "systemId", {
-        value: "",
+        value: systemId,
         enumerable: false,
       });
       Object.defineProperty(this, "_doctype", {
@@ -633,7 +654,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           if (doctypeIdx < 0) doctypeIdx = wasmKids.length;
         }
         const doctype = self.doctype;
-        if (syntheticParent.get(doctype) !== self) return wasmKids;
+        if (!doctype || syntheticParent.get(doctype) !== self) return wasmKids;
         return [...wasmKids.slice(0, doctypeIdx), doctype, ...wasmKids.slice(doctypeIdx)];
       });
       Object.defineProperty(this, "_docChildNodes", {
@@ -644,6 +665,31 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       return list;
     }
     return this._docChildNodes;
+  }
+  // The synthetic doctype has no wasm parent, so NodeBase.removeChild cannot
+  // find it. Drop it from the document's bookkeeping instead.
+  removeChild<T extends NodeBase>(node: T): T {
+    const doctype: NodeBase | undefined = this._doctype;
+    if (node && doctype && node === doctype && !this._doctypeRemoved) {
+      // Iterators read the old parent and siblings, so reposition them before
+      // the doctype leaves childNodes.
+      runIteratorPreRemove(node);
+      this._doctypeRemoved = true;
+      syntheticParent.delete(node);
+      bumpMutationSeq(undefined, true);
+      return node;
+    }
+    return super.removeChild(node);
+  }
+  insertBefore(node: NodeBase, refChild: NodeBase | null): NodeBase {
+    const doctype: NodeBase | undefined = this._doctype;
+    if (node && doctype && node === doctype && this._doctypeRemoved) {
+      this._doctypeRemoved = false;
+      syntheticParent.set(node, this);
+      bumpMutationSeq(undefined, true);
+      return node;
+    }
+    return super.insertBefore(node, refChild);
   }
 
   // Reject document roots before changing node ownership.
@@ -1074,19 +1120,30 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         "InvalidCharacterError",
       );
     }
-    const asciiLower = t.replace(/[A-Z]/g, (c) => c.toLowerCase());
-    const id = dom.createElement(asciiLower);
-    if (asciiLower === "script") {
+    // DOM 4.5: an HTML document ASCII-lowercases the name; an XML/XHTML
+    // document keeps it, so createElement("I") and createElement("i") stay
+    // distinct there. Both create an element in the HTML namespace.
+    const isHtmlDocument = this.contentType === "text/html";
+    const localName = isHtmlDocument ? t.replace(/[A-Z]/g, (c) => c.toLowerCase()) : t;
+    // The HTML entry point lowercases its wasm tag; the verbatim one keeps
+    // the case an XML document needs for selectors and serialization.
+    const id = isHtmlDocument
+      ? dom.createElement(localName)
+      : dom.createElementVerbatim(localName, HTML_NS);
+    if (localName === "script") {
       markRuntimeCreatedScript(id);
       markForceAsyncScript(id);
     }
     // createElement never splits on a colon: prefix is null. viaNS=false
     // keeps the localName getter from slicing the qname.
     elemNs.set(id, {
-      qname: asciiLower,
+      qname: localName,
       ns: HTML_NS,
       viaNS: false,
     });
+    // The fast path answers from the wasm node name, not this qname; keep it
+    // away from an XML element whose case it cannot reproduce.
+    if (!isHtmlDocument) fastpathMarkSpecial(id);
     const node = mintedNode(id, ELEMENT_NODE);
     if (typeof options === "object" && options !== null && typeof options.is === "string") {
       customElementIsValue.set(node, options.is);
@@ -1095,7 +1152,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // constructor has run when createElement returns. github's behaviors.js
     // reads `createElement("turbo-frame").delegate`, set in the constructor.
     // No connectedCallback: the element is detached.
-    upgradeIfCustomElement(node, asciiLower);
+    upgradeIfCustomElement(node, localName);
     return node;
   }
 
@@ -2823,6 +2880,11 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   SharedDocumentTypeGaps &
   ThisType<DocumentImpl | DetachedDocument> = {
   get compatMode() {
+    // Only the live document knows the parser's mode; created documents are
+    // always no-quirks.
+    if (this === liveDocument() && documentHints().compatMode === "BackCompat") {
+      return "BackCompat";
+    }
     return "CSS1Compat";
   },
   // The response's Last-Modified header isn't kept, so this is the current

@@ -498,9 +498,10 @@ function adoptSubtreeIntoDocument(node: NodeBase, targetDoc: NodeOwnerDocument):
 
 function adoptNodeAndDescendants(node: NodeBase, targetDoc: NodeOwnerDocument): void {
   const isLive = targetDoc === liveDocument();
-  // DetachedDocument.adoptNode reads XML as `!this._isHtml`, so a `new Document()`
-  // (whose _isHtml is unset) counts as XML too.
-  const isXml = !isLive && !(targetDoc as { _isHtml?: boolean })._isHtml;
+  // contentType covers every document class: a `new Document()` and a DOMParser
+  // XML result are XML, while createHTMLDocument and a parsed HTML document are
+  // not. ParsedDocument has no _isHtml field, so it must not be read here.
+  const isXml = !isLive && targetDoc.contentType !== "text/html";
   const stamp = (n: NodeBase) => {
     if (isLive) nodeOwnerDoc.delete(n);
     else nodeOwnerDoc.set(n, targetDoc);
@@ -894,6 +895,33 @@ function isTemplateElement(id: unknown): boolean {
 
 const TEMPLATE_CONTENT_FRAGMENT_TAG = "#document-fragment";
 
+// HTML §4.12.3: a document with a browsing context owns one shared inert
+// document for all its templates; an inert document is its own owner, which
+// also stops a template created there from recursing into a new one.
+// https://html.spec.whatwg.org/multipage/scripting.html#template-contents-owner-document
+const templateContentsOwnerDocuments = new WeakMap<object, NodeOwnerDocument>();
+
+function templateContentsOwnerDocumentFor(ownerDoc: NodeOwnerDocument): NodeOwnerDocument {
+  if (Reflect.get(ownerDoc, "defaultView") == null) return ownerDoc;
+  let inertDoc = templateContentsOwnerDocuments.get(ownerDoc);
+  if (!inertDoc) {
+    // Every document class shares the one DOMImplementation factory, and the
+    // created document carries no browsing context. The generated Idl type
+    // widens createHTMLDocument's result to the Document interface, while the
+    // implementation always answers a DetachedDocument.
+    inertDoc = liveDocument().implementation.createHTMLDocument("") as DetachedDocument;
+    templateContentsOwnerDocuments.set(ownerDoc, inertDoc);
+  }
+  return inertDoc;
+}
+
+// The template element's node document, falling back to the page's for a
+// template the parser created without a wrapper of its own.
+function templateNodeDocument(templateId: number): NodeOwnerDocument {
+  const template = nodeFor(templateId);
+  return template?.ownerDocument ?? liveDocument();
+}
+
 // Gives the template an empty content fragment without moving its current children into it.
 function createTemplateContentFragment(templateId: number): DocumentFragmentImpl {
   // The backing tag lets Rust keep template contents inert, unlike other detached elements.
@@ -903,6 +931,9 @@ function createTemplateContentFragment(templateId: number): DocumentFragmentImpl
   // otherwise outerHTML of the template, or of any ancestor, would lose it.
   dom.setTemplateContents(templateId, fragId);
   const frag = nodeFor(fragId) as DocumentFragmentImpl;
+  // Content is never a child of the template, so its node document is the
+  // template's template contents owner, not the template's own document.
+  nodeOwnerDoc.set(frag, templateContentsOwnerDocumentFor(templateNodeDocument(templateId)));
   templateContentFragment.set(templateId, frag);
   templateOfContent.set(fragId, templateId);
   return frag;
@@ -913,6 +944,7 @@ function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
   if (frag) return frag;
   frag = createTemplateContentFragment(templateId);
   const fragId = frag._id;
+  const fragOwner = frag.ownerDocument;
   let kids: number[];
   try {
     kids = Array.from(dom.childIds(templateId));
@@ -926,6 +958,10 @@ function ensureTemplateContent(templateId: number): DocumentFragmentImpl {
     try {
       dom.appendChildNode(fragId, kidId);
     } catch {}
+    // The parser left these under the element as its own children, so they
+    // still carry the template's document; content belongs to the inert one.
+    const kid = nodeFor(kidId);
+    if (kid && fragOwner) adoptSubtreeIntoDocument(kid, fragOwner);
   }
   if (kids.length > 0) {
     bumpMutationSeq();

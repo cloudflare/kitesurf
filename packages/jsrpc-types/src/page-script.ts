@@ -54,6 +54,7 @@ export interface NavigateSource {
 
 export interface NavigateOptions {
   cookies?: string;
+  contentType?: string;
   connectionId?: string;
   mainFrameId?: string;
   cookieKey?: string;

@@ -1694,6 +1694,43 @@ function handleDynamicIframeInsert(iframeEl: any) {
   );
 }
 
+// A parent-hosted iframe facade has no event target, so a script's
+// `window.onbeforeunload` is the only unload hook it keeps. Invoke it before
+// the document is replaced, with `window.event` set while the result is coerced,
+// as HTML's event handler processing algorithm does.
+function dispatchIframeBeforeUnload(iframeEl: any): void {
+  const contentWindow = iframeEl?.__ks_iframeContentWindow;
+  const handler = contentWindow?.onbeforeunload;
+  const EventConstructor = ksEventCtors.BeforeUnloadEvent ?? ksEventCtors.Event;
+  if (typeof handler !== "function" || typeof EventConstructor !== "function") return;
+  let event: unknown;
+  try {
+    const Ctor = EventConstructor as new (type: string, init?: Record<string, unknown>) => unknown;
+    event = new Ctor("beforeunload", { bubbles: false, cancelable: true });
+  } catch {
+    return;
+  }
+  const previous = contentWindow.event;
+  try {
+    contentWindow.event = event;
+    const result = handler.call(contentWindow, event);
+    if (result !== null && result !== undefined) String(result);
+  } catch (error) {
+    warnIframeFailure(error, { operation: "beforeunload handler" });
+  } finally {
+    contentWindow.event = previous;
+  }
+}
+
+function iframeFacadeUrl(iframeEl: any): string {
+  try {
+    const location = iframeEl?.__ks_iframeContentWindow?.location;
+    return location ? String(location) : "";
+  } catch {
+    return "";
+  }
+}
+
 function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: IframePost) {
   if (!iframeEl) return;
   if (!iframeEl.__ks_iframeContentWindow) return;
@@ -1743,6 +1780,12 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
   if (javascriptSource !== null) {
     runJavascriptUrlNavigation(iframeEl, frameId, resolvedUrl, sandboxAttr);
     return;
+  }
+  // The child's unload handlers run before its document is replaced. A location
+  // write is always a navigation, even to the same URL (reload); an attribute
+  // change only navigates when the resolved URL differs.
+  if (isLocationNavigation || iframeFacadeUrl(iframeEl) !== resolvedUrl) {
+    dispatchIframeBeforeUnload(iframeEl);
   }
   const isCrossOriginNav =
     facadeMustBeCrossOrigin(sandbox, resolvedUrl) && !isAboutBlankUrl(resolvedUrl) && !!src;
@@ -1955,6 +1998,12 @@ async function loadDynamicIframe(
       } else {
         const fetched = await fetchDynamicIframeBody(url, post);
         finalUrl = fetched.finalUrl;
+        // HTTP fetch responses drop the request URL's fragment; preserve it so
+        // :target selectors and location.hash see the requested fragment.
+        const hashIdx = url.indexOf("#");
+        if (hashIdx >= 0 && !finalUrl.includes("#")) {
+          finalUrl += url.slice(hashIdx);
+        }
         contentType = fetched.contentType;
         if (fetched.refused) {
           // Replace any previously displayed child with a blank document.
@@ -1993,6 +2042,7 @@ async function loadDynamicIframe(
         // reports the response's media type (image/gif, text/plain, text/css).
         const actualMime = mediaTypeEssence(contentType);
         if (actualMime) parsedDocument._contentType = actualMime;
+        setParsedDocumentUrl(parsedDocument, finalUrl);
         newDoc = parsedDocument;
       }
     } catch (err) {
@@ -2117,9 +2167,74 @@ function compileEventAttribute(element: any, handlerName: string): void {
 // The media type of a Content-Type header without parameters, lowercased, or
 // null when the header is absent or empty. `document.contentType` reports this
 // form, not the DOMParser type the tree was built with.
+function setParsedDocumentUrl(doc: unknown, url: string): void {
+  if (!doc || typeof doc !== "object" || !url) return;
+  try {
+    const fn = Reflect.get(doc, "__ksSetUrl");
+    if (typeof fn === "function") fn.call(doc, url);
+  } catch {}
+}
+
 function mediaTypeEssence(contentType: string | null | undefined): string | null {
   if (typeof contentType !== "string" || contentType.trim().length === 0) return null;
   return contentType.split(";")[0].trim().toLowerCase() || null;
+}
+
+interface DocumentDoctypeInfo {
+  name: string;
+  publicId: string;
+  systemId: string;
+}
+
+// The doctype is at the start of the source, so a bounded prefix finds it without
+// decoding the whole document before the source is released.
+const DOCTYPE_SCAN_BYTES = 4096;
+// Skips the BOM (which `\s` matches), an XML declaration, comments and whitespace,
+// then reads `<!DOCTYPE name [PUBLIC "p" ["s"] | SYSTEM "s"]>`. The comment body is
+// tempered so repeated empty comments cannot backtrack quadratically.
+const LEADING_DOCTYPE =
+  /^(?:\s|<\?xml[^>]*\?>|<!--(?:(?!-->)[\s\S])*-->)*<!doctype(?:\s+([^\s>]+))?([^>]*)>/i;
+
+// The source's leading doctype, parsed like parser.ts's leadingDoctype. HTML
+// lowercases the name; XML/XHTML keeps it, because the tokenizer is case-sensitive.
+function leadingDoctypeInfo(
+  source: NavigateSource,
+  docContentType: string,
+): DocumentDoctypeInfo | null {
+  let prefix: string;
+  try {
+    prefix = new TextDecoder().decode(source.utf8.subarray(0, DOCTYPE_SCAN_BYTES));
+  } catch {
+    return null;
+  }
+  const match = LEADING_DOCTYPE.exec(prefix);
+  if (!match) return null;
+  const rest = match[2] ?? "";
+  const quoted = (text: string) => /^\s*("([^"]*)"|'([^']*)')/.exec(text);
+  let publicId = "";
+  let systemId = "";
+  const keyword = /^\s*(public|system)/i.exec(rest);
+  if (keyword) {
+    let after = rest.slice(keyword[0].length);
+    const first = quoted(after);
+    if (first) {
+      const value = first[2] ?? first[3] ?? "";
+      after = after.slice(first[0].length);
+      if ((keyword[1] ?? "").toLowerCase() === "public") {
+        publicId = value;
+        const second = quoted(after);
+        if (second) systemId = second[2] ?? second[3] ?? "";
+      } else {
+        systemId = value;
+      }
+    }
+  }
+  const name = match[1] ?? "";
+  return {
+    name: docContentType === "text/html" ? name.toLowerCase() : name,
+    publicId,
+    systemId,
+  };
 }
 
 // Returns one of DOMParser's supported types, as parseFromString declares
@@ -4025,6 +4140,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "parse");
 
     const sourceDoctype = source.doctype;
+    // The response media type is not part of NavigateSource yet; read the optional
+    // navigate option and fall back to HTML, the type every other document uses.
+    const rawContentType = (navigateOptions as { contentType?: unknown } | undefined)?.contentType;
+    const docContentType =
+      mediaTypeEssence(typeof rawContentType === "string" ? rawContentType : null) || "text/html";
+    const doctypeInfo = leadingDoctypeInfo(source, docContentType);
+    // XML/XHTML is always no-quirks. HTML is quirks only when it has no doctype.
+    const compatMode: "CSS1Compat" | "BackCompat" =
+      docContentType !== "text/html" || doctypeInfo !== null ? "CSS1Compat" : "BackCompat";
     const marker = sourceDoctype
       ? `__kitesurf_doctype_${Math.random().toString(36).slice(2)}__`
       : null;
@@ -4099,6 +4223,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         formsAllowed: state.sandbox.forms,
         topNavigationAllowed: state.sandbox.topNavigation,
         doctypeMarker: marker,
+        contentType: docContentType,
+        compatMode,
+        doctypeInfo,
         userAgent: startupUserAgent,
         referrer: startupReferrer,
         canonicalizeInlineStyle: (css: string) => {
@@ -4186,7 +4313,16 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           // A same-document change, including a history traversal, commits now;
           // a cross-document one waits for the new document, so the current one
           // keeps its URL until then.
-          if (kind !== "navigate") state.documentUrl = newUrl;
+          if (kind !== "navigate") {
+            // `:target` and other URL-dependent selectors live in the Rust tree, so it
+            // must see the new URL before any computed-style cache reads it.
+            try {
+              (state.dom as { setUrl?: (url: string) => void } | null)?.setUrl?.(newUrl);
+            } catch {}
+            const internalState = getInternalState();
+            internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
+            state.documentUrl = newUrl;
+          }
           if (kind === "hash" && previous !== newUrl && state.window) {
             const stateForPopstate = state.window.history?.state ?? null;
             queuePageTask(() => {
@@ -5186,6 +5322,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               writable: true,
             });
           } catch {}
+          setParsedDocumentUrl(contentDoc, typeof url === "string" && url ? url : documentUrl);
         }
       }
     } catch (err) {

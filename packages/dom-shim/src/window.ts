@@ -1050,7 +1050,14 @@ function buildWindow(document: DocumentImpl) {
           }
           return res;
         }
-        return fn.call(this, event);
+        const result = fn.call(this, event);
+        // HTML's event handler processing algorithm coerces an
+        // OnBeforeUnloadEventHandler's return value to a string while
+        // `window.event` still names the event, so a `toString()` sees it.
+        if (eventType === "beforeunload" && result !== null && result !== undefined) {
+          return String(result);
+        }
+        return result;
       };
       winHandlerSlots.set(eventType, { fn: value, wrapper });
       windowObj.addEventListener(eventType, wrapper, false);

@@ -328,6 +328,7 @@ export interface TargetState {
   docCsp?: string | null;
   docCspReportOnly?: string | null;
   docCharset?: string | null;
+  docContentType?: string | null;
   blankReady?: Promise<void> | null;
   frames: Map<string, FrameState>;
   pageScript: PageScriptStub | null;
