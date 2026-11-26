@@ -2122,6 +2122,7 @@ class Element extends NodeBase implements Idl.Element {
           const isLonghandWrite = parsed.length === 1 && cssPropToCamel(parsed[0].name) === k;
           if (isLonghandWrite) {
             delete shorthandValues[k];
+            invalidateShorthandsContaining(k);
           } else {
             shorthandValues[k] = rawVal;
           }
@@ -2258,6 +2259,14 @@ class Element extends NodeBase implements Idl.Element {
         longhandKeysCache.set(key, keys);
         return keys;
       };
+      // A cached shorthand is only valid while every longhand it covers still
+      // holds the value the shorthand produced. Writing a longhand can make the
+      // shorthand non-roundtrippable, so drop it and let Stylo decide.
+      const invalidateShorthandsContaining = (longhand: string) => {
+        for (const shorthand of Object.keys(shorthandValues)) {
+          if (longhandKeysOf(shorthand).includes(longhand)) delete shorthandValues[shorthand];
+        }
+      };
       const removeKey = (key: string) => {
         const had = data[key] !== undefined;
         delete data[key];
@@ -2322,6 +2331,7 @@ class Element extends NodeBase implements Idl.Element {
         suspendFlush = true;
         for (const k of Object.keys(data)) delete data[k];
         for (const k of Object.keys(rawValues)) delete rawValues[k];
+        for (const k of Object.keys(shorthandValues)) delete shorthandValues[k];
         parseCssTextInto(String(text == null ? "" : text), data);
         parseCssTextInto(String(text == null ? "" : text), rawValues);
         suspendFlush = false;

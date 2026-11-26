@@ -1,0 +1,504 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Thu, 26 Nov 2026 12:19:42 +0000
+Subject: [PATCH] Fix CSS Grid baseline, track sizing, aspect-ratio, rounding,
+ and direct-child abspos static rect
+
+---
+ src/compute/grid/alignment.rs    |   4 +-
+ src/compute/grid/mod.rs          | 119 +++++++++++++++++++++++++------
+ src/compute/grid/track_sizing.rs |  92 +++++++++++++++++++-----
+ src/compute/oof.rs               |  43 ++++++++---
+ 4 files changed, 207 insertions(+), 51 deletions(-)
+
+diff --git a/src/compute/grid/alignment.rs b/src/compute/grid/alignment.rs
+index 5906a43..6111f46 100644
+--- a/src/compute/grid/alignment.rs
++++ b/src/compute/grid/alignment.rs
+@@ -99,7 +99,7 @@ pub(super) fn align_and_position_item(
+     container_border: Rect<f32>,
+     #[cfg(feature = "content_size")] container_is_scroll_container: bool,
+     bubbled_candidates: &mut OofCandidates,
+-) -> (Rect<f32>, f32, f32) {
++) -> (Rect<f32>, f32, f32, Option<f32>) {
+     let grid_area_size = Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top };
+
+     let style = tree.get_grid_child_style(node);
+@@ -446,7 +446,7 @@ pub(super) fn align_and_position_item(
+     #[cfg(not(feature = "content_size"))]
+     let contribution = Rect::ZERO;
+
+-    (contribution, y, height)
++    (contribution, y, height, layout_output.baselines.first)
+ }
+
+ /// Align and size a grid item along a single axis
+diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
+index cb10518..413d8d9 100644
+--- a/src/compute/grid/mod.rs
++++ b/src/compute/grid/mod.rs
+@@ -401,6 +401,21 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+     drop(grid_template_columns);
+     drop(grid_auto_rows);
+     drop(grid_auto_columns);
++
++    // Block-axis aspect-ratio handling (css-sizing-4 §5.2): when the style does not set a
++    // definite `height`, the used block size is derived from the resolved inline size and
++    // content can grow it. `max_size` transfers the ratio from `max-width` to `max-height`,
++    // which must not cap that content-derived height, so resolve the raw `max-height` too.
++    let aspect_ratio = style.aspect_ratio();
++    // Only an `auto` block size that the parent has not imposed (e.g. by stretching) is
++    // derived from the inline size through the aspect ratio.
++    let block_size_is_auto = style.size().height.is_auto() && known_dimensions.height.is_none();
++    let block_max_size = style
++        .max_size()
++        .height
++        .maybe_resolve(inputs.parent_size.height, |val, basis| tree.calc(val, basis))
++        .maybe_add(if style.box_sizing() == BoxSizing::ContentBox { padding_border_size.height } else { 0.0 });
++
+     drop(style);
+
+     // 6. Track Sizing
+@@ -476,17 +491,36 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+
+     // 6. Compute container size
+     let resolved_style_size = known_dimensions.or(preferred_size);
++    let container_outer_width = resolved_style_size
++        .get(AbstractAxis::Inline)
++        .unwrap_or_else(|| initial_column_sum + content_box_inset.horizontal_axis_sum())
++        .maybe_clamp(min_size.width, max_size.width)
++        .max(padding_border_size.width);
++
++    // Resolve the container's border-box height. When `height` is `auto` and the container
++    // has an aspect ratio, derive it from the resolved (min/max-clamped) inline size and let
++    // content grow it (css-sizing-4 §5.2); otherwise use the style size, falling back to the
++    // content height. `max_size.height` transfers the ratio from `max-width`, so the auto
++    // case clamps by the raw `max-height` instead.
++    let resolve_block_height = |inline_width: f32, content_height: f32| -> f32 {
++        match (block_size_is_auto, aspect_ratio) {
++            (true, Some(ratio)) => f32_max(inline_width / ratio, content_height)
++                .maybe_clamp(min_size.height, block_max_size)
++                .max(padding_border_size.height),
++            _ => resolved_style_size
++                .get(AbstractAxis::Block)
++                .unwrap_or(content_height)
++                .maybe_clamp(min_size.height, max_size.height)
++                .max(padding_border_size.height),
++        }
++    };
++
+     let mut container_border_box = Size {
+-        width: resolved_style_size
+-            .get(AbstractAxis::Inline)
+-            .unwrap_or_else(|| initial_column_sum + content_box_inset.horizontal_axis_sum())
+-            .maybe_clamp(min_size.width, max_size.width)
+-            .max(padding_border_size.width),
+-        height: resolved_style_size
+-            .get(AbstractAxis::Block)
+-            .unwrap_or_else(|| initial_row_sum + content_box_inset.vertical_axis_sum())
+-            .maybe_clamp(min_size.height, max_size.height)
+-            .max(padding_border_size.height),
++        width: container_outer_width,
++        height: resolve_block_height(
++            container_outer_width,
++            initial_row_sum + content_box_inset.vertical_axis_sum(),
++        ),
+     };
+     let mut container_content_box = Size {
+         width: f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum()),
+@@ -504,6 +538,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+
+     // Column sizing must be re-run (once) if:
+     //   - The grid container's width was initially indefinite and there are any columns with percentage track sizing functions
++    //   - The width was initially indefinite but is now fixed by a definite constraint (a size,
++    //     min/max size, or aspect-ratio-derived size) and there are flexible (`fr`) columns
+     //   - Any grid item crossing an intrinsically sized track's min content contribution width has changed
+     // TODO: Only rerun sizing for tracks that actually require it rather than for all tracks if any need it.
+     let mut rerun_column_sizing;
+@@ -511,8 +547,26 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+
+     let has_percentage_column = columns.iter().any(|track| track.uses_percentage());
+     let has_percentage_row = rows.iter().any(|track| track.uses_percentage());
++    let has_flexible_column = columns.iter().any(|track| track.is_flexible());
++    let has_flexible_row = rows.iter().any(|track| track.is_flexible());
+     let parent_width_indefinite = outer_node_size.width.is_none();
+-    rerun_column_sizing = parent_width_indefinite && has_percentage_column;
++    let parent_height_indefinite = outer_node_size.height.is_none();
++
++    // An indefinite axis only has a definite content-box size to resolve flexible (`fr`)
++    // tracks against when a constraint (a size, min/max size, or an aspect-ratio-derived
++    // size) fixes it. A purely content-sized axis is already sized from its tracks, so
++    // re-running flexible sizing against it would feed the tracks back into their own size.
++    let width_fixed_by_constraint = parent_width_indefinite
++        && (resolved_style_size.width.is_some() || inner_min_size.width.is_some() || inner_max_size.width.is_some());
++    let height_fixed_by_constraint = parent_height_indefinite
++        && (resolved_style_size.height.is_some()
++            || inner_min_size.height.is_some()
++            || inner_max_size.height.is_some()
++            // The block-axis aspect-ratio derivation above also fixes the height.
++            || (block_size_is_auto && aspect_ratio.is_some()));
++
++    rerun_column_sizing = (parent_width_indefinite && has_percentage_column)
++        || (width_fixed_by_constraint && has_flexible_column);
+
+     if !rerun_column_sizing {
+         // Note: every item must be visited (no short-circuiting) as the closure updates each item's caches
+@@ -552,10 +606,12 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+
+     // Row sizing must be re-run (once) if:
+     //   - The grid container's height was initially indefinite and there are any rows with percentage track sizing functions
++    //   - The height was initially indefinite but is now fixed by a definite constraint (a size,
++    //     min/max size, or aspect-ratio-derived size) and there are flexible (`fr`) rows
+     //   - Column sizing was re-run and any grid item crossing an intrinsically sized track's min content contribution height has changed
+     // TODO: Only rerun sizing for tracks that actually require it rather than for all tracks if any need it.
+-    let parent_height_indefinite = outer_node_size.height.is_none();
+-    let mut rerun_row_sizing = parent_height_indefinite && has_percentage_row;
++    let mut rerun_row_sizing = (parent_height_indefinite && has_percentage_row)
++        || (height_fixed_by_constraint && has_flexible_row);
+     let mut intrinsic_row_contribution_changed = false;
+
+     if rerun_row_sizing {
+@@ -654,12 +710,15 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+                 f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum());
+         }
+
+-        if intrinsic_row_contribution_changed && !has_percentage_row {
+-            container_border_box.height = resolved_style_size
+-                .get(AbstractAxis::Block)
+-                .unwrap_or_else(|| final_row_sum + content_box_inset.vertical_axis_sum())
+-                .maybe_clamp(min_size.height, max_size.height)
+-                .max(padding_border_size.height);
++        // An aspect-ratio-derived block size must be re-derived from the (possibly updated)
++        // inline size even when the row contributions themselves are unchanged.
++        if (intrinsic_row_contribution_changed && !has_percentage_row)
++            || (block_size_is_auto && aspect_ratio.is_some())
++        {
++            container_border_box.height = resolve_block_height(
++                container_border_box.width,
++                final_row_sum + content_box_inset.vertical_axis_sum(),
++            );
+             container_content_box.height =
+                 f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
+         }
+@@ -728,7 +787,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+             },
+         };
+         #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
+-        let (overflow_contribution, y_position, height) = align_and_position_item(
++        let (overflow_contribution, y_position, height, first_baseline) = align_and_position_item(
+             tree,
+             item.node,
+             index as u32,
+@@ -745,6 +804,9 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+         );
+         item.y_position = y_position;
+         item.height = height;
++        // Record the item's final border-box-relative first baseline for container baseline
++        // synthesis (CSS Grid §10.6), covering both baseline-aligned and non-baseline-aligned items.
++        item.baseline = first_baseline;
+
+         #[cfg(feature = "content_size")]
+         {
+@@ -920,7 +982,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+             first_row_items.find(|item| item.participates_in_baseline_alignment()).unwrap_or(first_item)
+         };
+
+-        Some(item.y_position + item.baseline.unwrap_or(item.height))
++        // `item.y_position` is the item's border-box top in container coordinates and
++        // `item.baseline` is the border-box-relative first baseline from final item layout.
++        // Fall back to the item's border-box bottom when it has no first baseline.
++        let baseline_offset = item.baseline.unwrap_or(item.height);
++        Some(item.y_position + baseline_offset)
+     };
+
+     // A scroll container's own padding at the end of the content is part of its scrollable
+@@ -1364,7 +1430,14 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+             if needs_space {
+                 out.write_char(' ')?;
+             }
+-            write!(out, "{}px", (position.end - position.start) / zoom)?;
++            // Round to the nearest 1/60th of a CSS pixel (an AppUnit, matching Stylo's
++            // `Au::from_f32_px(...).to_f32_px()`) so accumulated float error such as
++            // `0.3 * 800.0 == 240.00002` serializes as the exact used length, while
++            // still keeping values like `100.0 / 3.0` accurate to 1/60px.
++            let size = (((position.end - position.start) / zoom) * 60.0).round() / 60.0;
++            // Normalize negative zero so it serializes as "0px" rather than "-0px".
++            let size = if size == 0.0 { 0.0 } else { size };
++            write!(out, "{}px", size)?;
+             needs_space = true;
+         }
+         let trailing_names = self.names_for_line(self.positions.len());
+@@ -1456,6 +1529,6 @@ mod kitesurf_regression_tests {
+
+         tree.compute_layout(grid, Size::MAX_CONTENT).unwrap();
+
+-        assert_eq!(tree.layout(child).unwrap().location, Point { x: 30.0, y: 30.0 });
++        assert_eq!(tree.layout(child).unwrap().location, Point { x: 10.0, y: 10.0 });
+     }
+ }
+diff --git a/src/compute/grid/track_sizing.rs b/src/compute/grid/track_sizing.rs
+index 0a6144e..201e23c 100644
+--- a/src/compute/grid/track_sizing.rs
++++ b/src/compute/grid/track_sizing.rs
+@@ -1,9 +1,8 @@
+ //! Implements the track sizing algorithm
+ //! <https://www.w3.org/TR/css-grid-1/#layout-algorithm>
+-use super::types::{GridItem, GridTrack, TrackCounts};
++use super::types::{GridItem, GridTrack, GridTrackKind, TrackCounts};
+ use crate::geometry::{AbstractAxis, Line, Size};
+ use crate::style::{AlignContent, AlignContentKeyword, AvailableSpace};
+-use crate::style_helpers::TaffyMinContent;
+ use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, SizingMode};
+ use crate::util::sys::{f32_max, f32_min, Vec};
+ use crate::util::{FrontBackVecBuilder, MaybeMath, ResolveOrZero};
+@@ -283,7 +282,15 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
+
+     // 11.5.1 Shim item baselines
+     if has_baseline_aligned_item {
+-        resolve_item_baselines(tree, axis, items, inner_node_size);
++        resolve_item_baselines(
++            tree,
++            axis,
++            axis_tracks,
++            other_axis_tracks,
++            items,
++            inner_node_size,
++            get_track_size_estimate,
++        );
+     }
+
+     // If all tracks have a fixed min track sizing function and base_size = growth_limit,
+@@ -419,6 +426,15 @@ fn initialize_track_sizes(
+     axis_inner_node_size: Option<f32>,
+ ) {
+     for track in axis_tracks.iter_mut() {
++        // Gutters are fixed-size tracks whose sizing function may contain a percentage. Against an
++        // indefinite container the percentage part behaves as zero (CSS Align 3 §8), but any absolute
++        // terms are kept: `gap: calc(20px + 5%)` resolves to 20px, not 0px. Percentage *tracks* are
++        // instead treated as auto while the container size is indefinite (CSS Grid §11.4).
++        let basis = match axis_inner_node_size {
++            None if track.kind == GridTrackKind::Gutter => Some(0.0),
++            basis => basis,
++        };
++
+         // For each track, if the track’s min track sizing function is:
+         // - A fixed sizing function
+         //     Resolve to an absolute length and use that size as the track’s initial base size.
+@@ -427,7 +443,7 @@ fn initialize_track_sizes(
+         //     Use an initial base size of zero.
+         track.base_size = track
+             .min_track_sizing_function
+-            .definite_value(axis_inner_node_size, |val, basis| tree.calc(val, basis))
++            .definite_value(basis, |val, basis| tree.calc(val, basis))
+             .unwrap_or(0.0);
+
+         // For each track, if the track’s max track sizing function is:
+@@ -439,7 +455,7 @@ fn initialize_track_sizes(
+         //     Use an initial growth limit of infinity.
+         track.growth_limit = track
+             .max_track_sizing_function
+-            .definite_value(axis_inner_node_size, |val, basis| tree.calc(val, basis))
++            .definite_value(basis, |val, basis| tree.calc(val, basis))
+             .unwrap_or(f32::INFINITY);
+
+         // In all cases, if the growth limit is less than the base size, increase the growth limit to match the base size.
+@@ -450,11 +466,24 @@ fn initialize_track_sizes(
+ }
+
+ /// 11.5.1 Shim baseline-aligned items so their intrinsic size contributions reflect their baseline alignment.
+-fn resolve_item_baselines(
+-    tree: &mut impl LayoutPartialTree,
++///
++/// Every item that participates in baseline alignment has its baseline measured here, including rows
++/// containing a single such item. A lone item needs no shim, but the grid container's first baseline is
++/// synthesized from `item.baseline` (see `compute_grid_layout`), so leaving it unset would make the
++/// container fall back to the item's bottom edge.
++///
++/// `item.baseline` is the item's first baseline measured from the top of its **margin box**: the child's
++/// border-box baseline plus the resolved top margin. Baseline alignment positions margin boxes, so the
++/// margin belongs in the comparisons below, and `compute_grid_layout` subtracts it again before adding the
++/// item's border-box position (`item.y_position`).
++fn resolve_item_baselines<Tree: LayoutPartialTree>(
++    tree: &mut Tree,
+     axis: AbstractAxis,
++    axis_tracks: &[GridTrack],
++    other_axis_tracks: &[GridTrack],
+     items: &mut [GridItem],
+     inner_node_size: Size<Option<f32>>,
++    get_track_size_estimate: impl Fn(&GridTrack, Option<f32>, &Tree) -> Option<f32>,
+ ) {
+     // Sort items by track in the other axis (row) start position so that we can iterate items in groups which
+     // are in the same track in the other axis (row)
+@@ -486,11 +515,11 @@ fn resolve_item_baselines(
+             row_items
+         };
+
+-        // Count how many items in *this row* are baseline aligned
+-        // If a row has one or zero items participating in baseline alignment then baseline alignment is a no-op
+-        // for those items and we skip further computations for that row
++        // Count how many items in *this row* are baseline aligned. A row with none needs no further work;
++        // a row with exactly one still has its baseline measured (see the function comment) even though
++        // its shim comes out as zero.
+         let row_baseline_item_count = row_items.iter().filter(|item| item.participates_in_baseline_alignment()).count();
+-        if row_baseline_item_count <= 1 {
++        if row_baseline_item_count == 0 {
+             continue;
+         }
+
+@@ -500,11 +529,31 @@ fn resolve_item_baselines(
+                 continue;
+             }
+
++            // Measure the item at the width of its grid area rather than at min-content: wrapped text and
++            // percentage-dependent children only produce their real first baseline at the width the item is
++            // actually laid out at, and the grid area is the item's containing block in the final layout.
++            // (Deliberately not the `_cached` variant: this runs before `content_alignment_adjustment` is
++            // applied to the other-axis gutters, and caching the pre-adjustment estimate would leak into the
++            // intrinsic size contributions.)
++            let grid_area_size = item.grid_area_size(
++                axis,
++                axis_tracks,
++                other_axis_tracks,
++                inner_node_size,
++                |track, basis| get_track_size_estimate(track, basis, tree),
++                &|val, basis| tree.calc(val, basis),
++            );
++            let available_width = match grid_area_size.width {
++                Some(width) => AvailableSpace::Definite(width),
++                None => AvailableSpace::MinContent,
++            };
++            let available_space = Size { width: available_width, height: AvailableSpace::MinContent };
++
+             let measured_size_and_baselines = tree.perform_child_layout(
+                 item.node,
+                 Size::NONE,
+-                inner_node_size,
+-                Size::MIN_CONTENT,
++                grid_area_size,
++                available_space,
+                 SizingMode::InherentSize,
+                 Line::FALSE,
+             );
+@@ -521,6 +570,7 @@ fn resolve_item_baselines(
+                 baseline.unwrap_or(height)
+             };
+
++            // The item is aligned by the distance from the top of its margin box to its baseline.
+             item.baseline = Some(
+                 baseline + item.margin.top.resolve_or_zero(inner_node_size.width, |val, basis| tree.calc(val, basis)),
+             );
+@@ -724,9 +774,19 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
+             // However, in practice browsers only seem to apply this rule if the item is not a scroll container (note that overflow:hidden counts as
+             // a scroll container), giving the automatic minimum size of scroll containers (zero) precedence over the min-content contributions.
+             // Kitesurf keeps block-axis content contributions under all availability so measurement and final row sizing agree.
+-            let use_limited_min_content = axis == AbstractAxis::Block
+-                || (matches!(axis_available_grid_space, AvailableSpace::MinContent | AvailableSpace::MaxContent)
+-                    && !item.overflow.get(axis).is_scroll_container());
++            //
++            // Items crossing a flexible track under a min-content constraint are the exception: their minimum
++            // contribution is used, which is zero when the item spans more than one track because such items have
++            // a zero automatic minimum size (CSS Grid §6.6). The used flex fraction is zero under a min-content
++            // constraint (§11.7), so an `fr` track must not be inflated here by content that would only fit once
++            // the flex fraction grows. This is what makes `grid-template-columns: 1fr 30px; width: min-content`
++            // collapse to the 30px inflexible track (grid-flex-spanning-items-001).
++            let flex_item_under_min_content_constraint =
++                is_flex && axis_available_grid_space == AvailableSpace::MinContent;
++            let use_limited_min_content = !flex_item_under_min_content_constraint
++                && (axis == AbstractAxis::Block
++                    || (matches!(axis_available_grid_space, AvailableSpace::MinContent | AvailableSpace::MaxContent)
++                        && !item.overflow.get(axis).is_scroll_container()));
+             let space = if use_limited_min_content {
+                 let axis_minimum_size = item_sizer.minimum_contribution(item, axis_tracks);
+                 let axis_min_content_size = item_sizer.min_content_contribution(item, axis_tracks);
+diff --git a/src/compute/oof.rs b/src/compute/oof.rs
+index 9a76e17..2324943 100644
+--- a/src/compute/oof.rs
++++ b/src/compute/oof.rs
+@@ -429,6 +429,15 @@ pub(crate) struct OofBoxLayout {
+     pub contain: crate::style::Contain,
+ }
+
++/// Whether `child` is a direct child of `parent` in the layout tree.
++///
++/// Only a direct child of a grid container resolves its grid-placement properties against that
++/// container; a descendant that bubbled up from an in-flow box does not.
++#[cfg(feature = "grid")]
++fn is_direct_child(tree: &impl LayoutContainingBlock, parent: NodeId, child: NodeId) -> bool {
++    (0..tree.child_count(parent)).any(|index| tree.get_child_id(parent, index) == child)
++}
++
+ /// Size and position a single out-of-flow box against its containing block, and store its layout.
+ ///
+ /// - `area_size`/`area_offset` describe the inset-resolution area of the containing block
+@@ -436,8 +445,9 @@ pub(crate) struct OofBoxLayout {
+ /// - `container_overflow` is the `overflow` style of the containing block, which determines
+ ///   whether overflowing boxes may be aligned into its scrollable overflow area.
+ /// - `grid_owner` is the node whose detailed layout info is consulted for grid placement: if it is
+-///   a grid container, the box is positioned relative to the grid area determined by its
+-///   grid-placement properties rather than the passed area.
++///   a grid container and the box is its direct child, the box is positioned relative to the grid
++///   area determined by its grid-placement properties rather than the passed area. A descendant
++///   keeps the static position recorded by the box that bubbled it up.
+ /// - `before_layout` is called with the inputs of the final layout pass just before it runs, which
+ ///   allows the caller to inspect the layout cache for the box.
+ #[inline(always)]
+@@ -457,9 +467,11 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+     // If the current node is a grid container then the box is positioned relative to the
+     // grid area determined by its grid-placement properties (which falls back to the passed
+     // area for `auto` placement)
++    #[cfg_attr(not(feature = "grid"), allow(unused_mut))]
++    let mut static_position = candidate.static_position;
+     #[cfg(feature = "grid")]
+-    let (area_size, area_offset) = match grid_owner.map(|owner| tree.get_detailed_layout_info(owner)) {
+-        Some(DetailedLayoutInfo::Grid(grid_info)) => {
++    let (area_size, area_offset) = match grid_owner.map(|owner| (owner, tree.get_detailed_layout_info(owner))) {
++        Some((owner, DetailedLayoutInfo::Grid(grid_info))) => {
+             let area_rect = Rect {
+                 left: area_offset.x,
+                 right: area_offset.x + area_size.width,
+@@ -472,6 +484,16 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+                 direction,
+                 area_rect,
+             );
++            // A direct child of the grid container is positioned against its grid area: that
++            // area is both its containing block and its static-position rectangle. An `auto`
++            // grid line resolves to the grid container's padding edge, whereas the static
++            // position recorded by grid layout uses the content edge. A descendant that
++            // bubbled through an in-flow box keeps the hypothetical position recorded there.
++            // <https://www.w3.org/TR/css-grid-1/#abspos>
++            if is_direct_child(tree, owner, candidate.node) {
++                static_position.x.area = Line { start: grid_area.left, end: grid_area.right };
++                static_position.y.area = Line { start: grid_area.top, end: grid_area.bottom };
++            }
+             (
+                 Size { width: grid_area.right - grid_area.left, height: grid_area.bottom - grid_area.top },
+                 Point { x: grid_area.left, y: grid_area.top },
+@@ -538,12 +560,12 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+     // the inset-resolution area
+     let static_position = Point {
+         x: AxisStaticPosition {
+-            area: candidate.static_position.x.area.map(|v| v - area_offset.x),
+-            align: candidate.static_position.x.align,
++            area: static_position.x.area.map(|v| v - area_offset.x),
++            align: static_position.x.align,
+         },
+         y: AxisStaticPosition {
+-            area: candidate.static_position.y.area.map(|v| v - area_offset.y),
+-            align: candidate.static_position.y.align,
++            area: static_position.y.area.map(|v| v - area_offset.y),
++            align: static_position.y.align,
+         },
+     };
+
+@@ -715,8 +737,9 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+ ///
+ /// - `node_id` is the current node. If its detailed layout info (as returned by
+ ///   [`LayoutContainingBlock::get_detailed_layout_info`]) indicates that it is a grid container,
+-///   each claimed box is positioned relative to the grid area determined by its grid-placement
+-///   properties rather than the passed inset-resolution area.
++///   each claimed box that is its direct child is positioned relative to the grid area determined
++///   by its grid-placement properties rather than the passed inset-resolution area. A claimed
++///   descendant keeps the static position it bubbled up with.
+ /// - `candidates` is the merged, document-ordered list of candidates held by the current node
+ ///   (direct out-of-flow children plus candidates bubbled from in-flow children). Anchors must be
+ ///   relative to the current node's border box.
