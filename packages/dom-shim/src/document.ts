@@ -384,6 +384,16 @@ export function elementFromPointForRoot(root: NodeBase, x: number, y: number): E
   return retargetElementForRoot(rawElementFromPoint(x, y), root);
 }
 
+// `display: contents` generates no box, so CSSOM View omits it from the
+// elementsFromPoint list even though the flat-tree walk passes through it.
+function isDisplayContents(el: Element): boolean {
+  try {
+    return liveWindow().getComputedStyle(el).getPropertyValue("display") === "contents";
+  } catch {
+    return false;
+  }
+}
+
 export function elementsFromPointForRoot(root: NodeBase, x: number, y: number): Element[] {
   let cur = rawElementFromPoint(x, y);
   if (!cur) return [];
@@ -391,7 +401,7 @@ export function elementsFromPointForRoot(root: NodeBase, x: number, y: number): 
   const seen = new Set<Element>();
   for (let hops = 0; hops < MAX_ELEMENTS_FROM_POINT_HOPS && cur; hops++) {
     const retargeted = retargetElementForRoot(cur, root);
-    if (retargeted && !seen.has(retargeted)) {
+    if (retargeted && !seen.has(retargeted) && !isDisplayContents(retargeted)) {
       seen.add(retargeted);
       result.push(retargeted);
     }
@@ -1183,7 +1193,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // A Text node stamped with nodeType 4. Limitation: the spec throws for
   // HTML documents, but this does not.
   createCDATASection(data: string): Idl.CDATASection {
-    const t = this.createTextNode(String(data ?? ""));
+    // WebIDL DOMString conversion preserves "null" and "undefined".
+    const str = String(data);
+    if (str.includes("]]>")) {
+      throw new DOMException(
+        "createCDATASection: data must not contain ']]>'",
+        "InvalidCharacterError",
+      );
+    }
+    const t = this.createTextNode(str);
     Object.defineProperty(t, "nodeType", { value: 4, enumerable: false, configurable: true });
     Object.defineProperty(t, "nodeName", {
       value: "#cdata-section",
@@ -1917,6 +1935,23 @@ class DetachedDocument implements Idl.Document {
       }
       return false;
     }
+    // Step 6: an incoming element must not land before an existing doctype. On
+    // replace, `child` is removed first, so only the remaining children count.
+    function assertElementNotBeforeDoctype() {
+      if (child == null) return;
+      if (!isReplace && child.nodeType === DOCTYPE_NODE) {
+        throw new DOMException(
+          op + ": cannot insert an element before the doctype",
+          "HierarchyRequestError",
+        );
+      }
+      if (doctypeAfterChildPosition()) {
+        throw new DOMException(
+          op + ": cannot insert an element before an existing doctype",
+          "HierarchyRequestError",
+        );
+      }
+    }
     if (nt === DOCUMENT_FRAGMENT_NODE) {
       let elemCount = 0;
       let hasText = false;
@@ -1938,20 +1973,7 @@ class DetachedDocument implements Idl.Document {
             "HierarchyRequestError",
           );
         }
-        if (child != null && !isReplace) {
-          if (child.nodeType === DOCTYPE_NODE) {
-            throw new DOMException(
-              op + ": cannot insert an element before the doctype",
-              "HierarchyRequestError",
-            );
-          }
-          if (doctypeAfterChildPosition()) {
-            throw new DOMException(
-              op + ": cannot insert an element before an existing doctype",
-              "HierarchyRequestError",
-            );
-          }
-        }
+        assertElementNotBeforeDoctype();
       }
       return;
     }
@@ -1962,20 +1984,7 @@ class DetachedDocument implements Idl.Document {
           "HierarchyRequestError",
         );
       }
-      if (child != null && !isReplace) {
-        if (child.nodeType === DOCTYPE_NODE) {
-          throw new DOMException(
-            op + ": cannot insert an element before the doctype",
-            "HierarchyRequestError",
-          );
-        }
-        if (doctypeAfterChildPosition()) {
-          throw new DOMException(
-            op + ": cannot insert an element before an existing doctype",
-            "HierarchyRequestError",
-          );
-        }
-      }
+      assertElementNotBeforeDoctype();
       return;
     }
     if (nt === DOCTYPE_NODE) {
@@ -2156,7 +2165,11 @@ class DetachedDocument implements Idl.Document {
     const oldIdx = this._topChildren.indexOf(oldNode);
     rangeBeforeRemove(this, oldIdx, oldNode);
     this._topChildren.splice(oldIdx, 1);
-    if (oldNode.nodeType !== DOCTYPE_NODE) {
+    if (oldNode.nodeType === DOCTYPE_NODE) {
+      // A synthetic doctype's parent is bookkeeping only; drop it so the
+      // replaced node reports parentNode === null.
+      syntheticParent.delete(oldNode);
+    } else {
       try {
         this._host.removeChild(oldNode);
       } catch {}
@@ -2318,6 +2331,24 @@ class DetachedDocument implements Idl.Document {
   }
   cloneNode(deep?: boolean): DetachedDocument {
     const c = new DetachedDocument();
+    // cloneNode copies the node's interfaces, so an XMLDocument clone is an
+    // XMLDocument and its element factories keep the source's namespace.
+    if (XMLDocument.prototype.isPrototypeOf(this)) {
+      Object.setPrototypeOf(c, XMLDocument.prototype);
+    }
+    if (this._isHtml) {
+      Object.defineProperty(c, "_isHtml", {
+        value: true,
+        enumerable: false,
+      });
+    }
+    if (this._createElementNs !== undefined) {
+      Object.defineProperty(c, "_createElementNs", {
+        value: this._createElementNs,
+        writable: false,
+        enumerable: false,
+      });
+    }
     if (this._contentType) {
       Object.defineProperty(c, "_contentType", {
         value: this._contentType,
@@ -2461,7 +2492,15 @@ class DetachedDocument implements Idl.Document {
   }
   // Limitation: a CDATA section is a Text node stamped with nodeType 4.
   createCDATASection(data: string): Idl.CDATASection {
-    const t = createTextNodeInternal(String(data ?? ""));
+    // WebIDL DOMString conversion preserves "null" and "undefined".
+    const str = String(data);
+    if (str.includes("]]>")) {
+      throw new DOMException(
+        "createCDATASection: data must not contain ']]>'",
+        "InvalidCharacterError",
+      );
+    }
+    const t = createTextNodeInternal(str);
     Object.defineProperty(t, "nodeType", { value: 4, enumerable: false });
     Object.defineProperty(t, "nodeName", {
       value: "#cdata-section",

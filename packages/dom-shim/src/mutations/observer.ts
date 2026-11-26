@@ -9,7 +9,7 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
-import { drainSignalSlots } from "../events/slotchange.js";
+import { dispatchSignalSlots, takeSignalSlots } from "../events/slotchange.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
@@ -177,6 +177,9 @@ export function scheduleMoDelivery(): void {
     // Clear before callbacks so callback mutations schedule a later delivery.
     const observers = Array.from(moPendingObservers);
     moPendingObservers.clear();
+    // Snapshot before callbacks: a slot assignment made inside one signals in a
+    // later delivery instead of collapsing into this batch.
+    const signalSlots = takeSignalSlots();
     for (const obs of observers) {
       // Transient registrations survive until this batch's removal records are collected.
       const records = takeQueuedRecords(obs);
@@ -191,7 +194,7 @@ export function scheduleMoDelivery(): void {
       }
     }
     // slotchange follows every MutationObserver callback queued for this mutation.
-    drainSignalSlots();
+    dispatchSignalSlots(signalSlots);
   };
   if (typeof queueMicrotask === "function") {
     queueMicrotask(fire);

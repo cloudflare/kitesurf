@@ -368,6 +368,6 @@ test("elementFromPoint retargets document and shadow roots", async ({ page }) =>
     directDocumentList: ["direct", "body", "html"],
     nestedShadowList: ["shadowspan", "nested", "body", "html"],
     slottedDocumentList: ["light", "slotted", "body", "html"],
-    slottedShadowList: ["light", "slot", "slotted", "body", "html"],
+    slottedShadowList: ["light", "slotted", "body", "html"],
   });
 });

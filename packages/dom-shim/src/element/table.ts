@@ -79,10 +79,93 @@ function rangeError(method: string, index: number): DOMException {
   return new DOMException(method + ": index " + index + " out of range", "IndexSizeError");
 }
 
+// The table's element children, skipping the null holes an HTMLCollection can report.
+function tableChildren(table: Element): Element[] {
+  const children = table.children;
+  const kids: Element[] = [];
+  for (let i = 0; i < children.length; i++) {
+    const el = children[i];
+    if (el) kids.push(el);
+  }
+  return kids;
+}
+
+// The first child in the HTML namespace with this local name.
+function tableOwnedChild(table: Element, localName: string): Element | null {
+  for (const el of tableChildren(table)) {
+    if (el.localName === localName && el.namespaceURI === HTML_NS) return el;
+  }
+  return null;
+}
+
 class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLTableElement");
+  }
+  // The table's direct tbody children, live.
+  // https://html.spec.whatwg.org/#dom-table-tbodies
+  get tBodies(): Idl.HTMLCollection {
+    return makeHtmlCollection(() =>
+      tableChildren(this).filter((el) => el.localName === "tbody" && el.namespaceURI === HTML_NS),
+    );
+  }
+  get tHead(): Element | null {
+    return tableOwnedChild(this, "thead");
+  }
+  set tHead(value: Element | null) {
+    const current = tableOwnedChild(this, "thead");
+    if (value === null) {
+      if (current) this.removeChild(current);
+      return;
+    }
+    if (current) {
+      this.replaceChild(value, current);
+      return;
+    }
+    // A head goes before the first child that is neither a caption nor a colgroup.
+    const before = tableChildren(this).find(
+      (el) =>
+        el.namespaceURI !== HTML_NS || (el.localName !== "caption" && el.localName !== "colgroup"),
+    );
+    this.insertBefore(value, before ?? null);
+  }
+  get tFoot(): Element | null {
+    return tableOwnedChild(this, "tfoot");
+  }
+  set tFoot(value: Element | null) {
+    const current = tableOwnedChild(this, "tfoot");
+    if (value === null) {
+      if (current) this.removeChild(current);
+      return;
+    }
+    if (current) {
+      this.replaceChild(value, current);
+      return;
+    }
+    // A foot goes after the last tbody or tr child.
+    let after: Element | null = null;
+    for (const el of tableChildren(this)) {
+      if (el.namespaceURI === HTML_NS && (el.localName === "tbody" || el.localName === "tr")) {
+        after = el;
+      }
+    }
+    this.insertBefore(value, after ? after.nextSibling : null);
+  }
+  get caption(): Element | null {
+    return tableOwnedChild(this, "caption");
+  }
+  set caption(value: Element | null) {
+    const current = tableOwnedChild(this, "caption");
+    if (value === null) {
+      if (current) this.removeChild(current);
+      return;
+    }
+    if (current) {
+      this.replaceChild(value, current);
+      return;
+    }
+    this.insertBefore(value, this.firstChild);
   }
   get rows(): Idl.HTMLCollection {
     return makeHtmlCollection(() => Array.from<Element>(this.querySelectorAll("tr")));

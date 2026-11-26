@@ -627,6 +627,8 @@ function dispatchLocked(
     state.eventPhase = 0;
     state.stopPropagation = false;
     state.stopImmediatePropagation = false;
+    // DOM §2.9 step 11: dispatch leaves the event re-initializable.
+    state.dispatched = false;
     state.path = null;
     state.currentRootChain = null;
     state.inPassiveListener = false;

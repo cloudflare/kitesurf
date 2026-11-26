@@ -670,18 +670,26 @@ export class KsCustomEvent extends KsEvent implements Idl.CustomEvent {
   }
 }
 
+// pseudoTarget is not in the pinned IDL. PageScript sets it after hit-testing the
+// constructed event, so UIEvent owns it with a setter and MouseEvent inherits it.
+type UIEventShimInit = Idl.UIEventInit & {
+  sourceCapabilities?: unknown;
+  pseudoTarget?: unknown;
+};
+
 let setUIEventWhich!: (event: KsUIEvent, which: number) => void;
 export class KsUIEvent extends KsEvent implements Idl.UIEvent {
   readonly #sourceCapabilities: unknown;
   #view: Idl.Window | null;
   #detail: number;
   #which: number;
+  #pseudoTarget: unknown;
   static {
     setUIEventWhich = (event, which) => {
       event.#which = which;
     };
   }
-  constructor(type: string, init?: (Idl.UIEventInit & { sourceCapabilities?: unknown }) | null) {
+  constructor(type: string, init?: UIEventShimInit | null) {
     super(type, init);
     const i = init || {};
     if (i.view != null && typeof i.view !== "object") {
@@ -691,6 +699,13 @@ export class KsUIEvent extends KsEvent implements Idl.UIEvent {
     this.#detail = typeof i.detail === "number" ? i.detail : 0;
     this.#sourceCapabilities = i.sourceCapabilities ?? null;
     this.#which = typeof i.which === "number" ? i.which : 0;
+    this.#pseudoTarget = i.pseudoTarget == null ? null : i.pseudoTarget;
+  }
+  get pseudoTarget(): unknown {
+    return this.#pseudoTarget;
+  }
+  set pseudoTarget(value: unknown) {
+    this.#pseudoTarget = value;
   }
   get sourceCapabilities(): unknown {
     return this.#sourceCapabilities;
@@ -760,13 +775,13 @@ function modifierState(modifiers: Modifiers, name: unknown): boolean {
 // pageX, pageY, movementX and movementY are not MouseEventInit members
 // in the pinned IDL, but PageScript's synthesized events pass them.
 // movementX/movementY are Pointer Lock members.
-type MouseEventShimInit = Idl.MouseEventInit & {
-  pageX?: number;
-  pageY?: number;
-  movementX?: number;
-  movementY?: number;
-  pseudoTarget?: unknown;
-};
+type MouseEventShimInit = Idl.MouseEventInit &
+  UIEventShimInit & {
+    pageX?: number;
+    pageY?: number;
+    movementX?: number;
+    movementY?: number;
+  };
 // The subset of Element that offsetX/offsetY reads. Dispatch retargets state.target per
 // listener, so the value here is already the listener's view of the target.
 interface MouseOffsetElement {
@@ -882,9 +897,6 @@ function computeMouseOffset(
 }
 
 export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
-  // pseudoTarget is not in the pinned IDL. PageScript sets it after
-  // hit-testing the constructed event, so it keeps a setter.
-  #pseudoTarget: unknown;
   readonly #modifiers: Modifiers;
   #button: number;
   readonly #buttons: number;
@@ -911,13 +923,6 @@ export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
     this.#movementY = typeof i.movementY === "number" ? i.movementY : 0;
     this.#modifiers = readModifierInit(i);
     eventState(this).relatedTarget = i.relatedTarget == null ? null : i.relatedTarget;
-    this.#pseudoTarget = i.pseudoTarget == null ? null : i.pseudoTarget;
-  }
-  get pseudoTarget(): unknown {
-    return this.#pseudoTarget;
-  }
-  set pseudoTarget(value: unknown) {
-    this.#pseudoTarget = value;
   }
   get screenX() {
     return this.#screenX;

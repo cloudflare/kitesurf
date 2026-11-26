@@ -20,6 +20,8 @@ import {
   ELEMENT_NODE,
   TEXT_NODE,
   COMMENT_NODE,
+  CDATA_SECTION_NODE,
+  PROCESSING_INSTRUCTION_NODE,
   DOCUMENT_NODE,
   DOCUMENT_FRAGMENT_NODE,
   HTML_NS,
@@ -29,7 +31,13 @@ import {
 } from "./constants.js";
 import type * as Idl from "./idl/types.generated.js";
 import { ksSpan } from "./otel.js";
-import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
+import {
+  validateXMLName,
+  validateAndExtract,
+  validatePIArgs,
+  XML_NS,
+  XMLNS_NS,
+} from "./util/validation.js";
 import { camelToDash } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
 import { inlineStyleOf } from "./element/element.js";
@@ -55,6 +63,7 @@ type ParsedAttribute = ReturnType<typeof parsedAttrs>[number];
 type ParsedNode = NodeBase | ParsedElement | ParsedFragment;
 type ParsedOwnerDocument = (DocumentImpl | DetachedDocument | ParsedDocument) & {
   _contentType?: string;
+  _isXml?: boolean;
   _mutable?: boolean;
 };
 type ParsedOwnerDocumentValue = ParsedOwnerDocument | null;
@@ -230,11 +239,9 @@ class ParsedElement {
     }
     this.nodeType = info ? info.nodeType : ELEMENT_NODE;
     this.localName = info ? info.localName || "" : "";
-    const ownerCt: string | null =
-      ownerDoc && "_contentType" in ownerDoc && ownerDoc._contentType
-        ? String(ownerDoc._contentType)
-        : null;
-    const isHtmlDoc = ownerCt === "text/html" || ownerCt == null;
+    // `_contentType` reports the response media type and can name a non-XML type
+    // on an HTML-parsed tree, so the tree shape follows `_isXml` alone.
+    const isHtmlDoc = ownerDoc?._isXml !== true;
     if (this.nodeType !== ELEMENT_NODE) {
       this.nodeName = info ? info.nodeName : "";
       this.tagName = "";
@@ -495,15 +502,16 @@ class ParsedElement {
     if (arguments.length === 0) {
       throw new TypeError("matches: 1 argument required");
     }
+    const sel = String(selector);
     const pid = requireParsedHandle(this).parentId(this._id);
     const rootId = pid >= 0 ? pid : this._id;
     let ids;
     try {
-      ids = Array.from(requireParsedHandle(this).querySelectorAllInSubtree(rootId, selector));
+      ids = Array.from(requireParsedHandle(this).querySelectorAllInSubtree(rootId, sel));
     } catch (err) {
       throw new DOMException(
         "Failed to execute 'matches' on 'Element': '" +
-          selector +
+          sel +
           "' is not a valid selector. " +
           (err && (err as Error).message ? (err as Error).message : String(err)),
         "SyntaxError",
@@ -512,6 +520,11 @@ class ParsedElement {
     return ids.indexOf(this._id) >= 0;
   }
   webkitMatchesSelector(selector: string): boolean {
+    if (arguments.length === 0) {
+      throw new TypeError(
+        "Failed to execute 'webkitMatchesSelector' on 'Element': 1 argument required, but only 0 present.",
+      );
+    }
     return this.matches(selector);
   }
   contains(other: Idl.Node | null): boolean {
@@ -586,13 +599,27 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("removeChild on DOMParser result (read-only)");
     }
-    const childId: unknown = child ? Reflect.get(Object(child), "_id") : undefined;
-    if (typeof childId !== "number") {
-      throw notSupported("removeChild: invalid child");
+    if (!isParsedObject(child)) {
+      throw new TypeError("removeChild: argument must be a Node");
     }
-    try {
-      requireParsedHandle(this).removeNode(childId);
-    } catch {}
+    if (typeof child.nodeType !== "number") {
+      throw new TypeError("removeChild: argument must be a Node");
+    }
+    const handle = requireParsedHandle(this);
+    const childId: unknown = Reflect.get(child, "_id");
+    // A wrapper from another handle or document is a Node, just not this one's child.
+    if (typeof childId !== "number" || parsedHandle(child) !== handle) {
+      throw new DOMException(
+        "The node to be removed is not a child of this node.",
+        "NotFoundError",
+      );
+    }
+    if (handle.parentId(childId) !== this._id || !handle.removeNode(childId)) {
+      throw new DOMException(
+        "The node to be removed is not a child of this node.",
+        "NotFoundError",
+      );
+    }
     return child;
   }
   // Node wrappers stay dynamic; a non-null reference remains unsupported.
@@ -1185,9 +1212,10 @@ class ParsedDocument {
     if (!this._mutable) {
       throw notSupported("Document.createElement on DOMParser result");
     }
-    const ct = this._contentType;
-    const isHtmlDoc = ct === "text/html";
-    const ns = isHtmlDoc || ct === "application/xhtml+xml" ? HTML_NS : null;
+    // The HTML parser also builds non-XML trees for text/plain, text/css and
+    // images; only `_isXml` decides whether names keep their case.
+    const isHtmlDoc = !this._isXml;
+    const ns = isHtmlDoc || this._contentType === "application/xhtml+xml" ? HTML_NS : null;
     const tag = String(tagName);
     validateXMLName(isHtmlDoc ? tag.toLowerCase() : tag);
     let id;
@@ -1239,6 +1267,48 @@ class ParsedDocument {
     el.ownerDocument = this;
     return el;
   }
+  createComment(data: unknown): ParsedElement {
+    if (!this._mutable) {
+      throw notSupported("Document.createComment on DOMParser result");
+    }
+    let id;
+    try {
+      id = requireParsedHandle(this).createComment(String(data));
+    } catch (e) {
+      throw new Error("createComment: wasm trap: " + (e instanceof Error ? e.message : String(e)));
+    }
+    const el = parsedNodeFor(requireParsedHandle(this), id, this);
+    el.ownerDocument = this;
+    return el;
+  }
+  // Wasm has no PI node, so a Text node carries the data and the wrapper is
+  // stamped as a ProcessingInstruction.
+  createProcessingInstruction(target: unknown, data: unknown): ParsedElement {
+    if (!this._mutable) {
+      throw notSupported("Document.createProcessingInstruction on DOMParser result");
+    }
+    const targetStr = String(target);
+    const dataStr = String(data);
+    validatePIArgs(targetStr, dataStr);
+    const node = this.createTextNode(dataStr);
+    node.nodeName = targetStr;
+    Object.defineProperty(node, "nodeType", {
+      value: PROCESSING_INSTRUCTION_NODE,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(node, "target", {
+      value: targetStr,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(node, "data", {
+      value: dataStr,
+      enumerable: false,
+      configurable: true,
+    });
+    return node;
+  }
   createDocumentFragment(): ParsedFragment {
     if (!this._mutable) {
       throw notSupported("Document.createDocumentFragment on DOMParser result");
@@ -1274,10 +1344,17 @@ class ParsedDocument {
     if (!this._mutable) {
       throw notSupported("Document.createCDATASection on DOMParser result");
     }
-    const t = this.createTextNode(String(data ?? ""));
-    try {
-      Object.defineProperty(t, "nodeType", { value: 4, configurable: true });
-    } catch {}
+    // WebIDL DOMString conversion preserves "null" and "undefined".
+    const str = String(data);
+    if (str.includes("]]>")) {
+      throw new DOMException(
+        "createCDATASection: data must not contain ']]>'",
+        "InvalidCharacterError",
+      );
+    }
+    const t = this.createTextNode(str);
+    t.nodeName = "#cdata-section";
+    Object.defineProperty(t, "nodeType", { value: CDATA_SECTION_NODE, configurable: true });
     return t;
   }
   get implementation(): DOMImplementationCls {

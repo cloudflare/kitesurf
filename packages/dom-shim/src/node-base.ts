@@ -480,6 +480,21 @@ function assertNotDocumentChild(child: TreeArg | null | undefined, op: string): 
   }
 }
 
+// An Attr is a Node but only lives in an element's attributes map; inserting it
+// anywhere else is a hierarchy error, not an unsupported shape.
+function assertNotAttrChild(child: TreeArg | null | undefined, op: string): void {
+  if (!child) return;
+  let nt;
+  try {
+    nt = child.nodeType;
+  } catch {
+    return;
+  }
+  if (nt === ATTRIBUTE_NODE) {
+    throw new DOMException(op + ": cannot insert an Attr node", "HierarchyRequestError");
+  }
+}
+
 function assertOneElementChild(
   parent: TreeParent,
   newChild: TreeArg | null | undefined,
@@ -1226,6 +1241,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     assertCanHaveChildren(this, "appendChild");
     assertNotAncestor(this, child, "appendChild");
     assertNotDocumentChild(child, "appendChild");
+    assertNotAttrChild(child, "appendChild");
     assertDoctypeOnlyInDocument(this, child, "appendChild");
     assertNotTextIntoDocument(this, child, "appendChild");
     assertOneElementChild(this, child, "appendChild");
@@ -1376,6 +1392,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
     }
     assertNotDocumentChild(newChild, "insertBefore");
+    assertNotAttrChild(newChild, "insertBefore");
     assertDoctypeOnlyInDocument(this, newChild, "insertBefore");
     assertNotTextIntoDocument(this, newChild, "insertBefore");
     assertOneElementChild(this, newChild, "insertBefore");
@@ -1602,6 +1619,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
     }
     assertNotDocumentChild(newChild, "replaceChild");
+    assertNotAttrChild(newChild, "replaceChild");
     assertDoctypeOnlyInDocument(this, newChild, "replaceChild");
     assertNotTextIntoDocument(this, newChild, "replaceChild");
     if (typeof newChild._id !== "number" || newChild._id < 0) {
