@@ -145,6 +145,7 @@ import {
 import {
   SyncFunction,
   anchorHrefAttribute,
+  boaEvalFallback,
   findAnchorAncestor,
   findAnchorUnderPoint,
   findFocusableAncestor,
@@ -1406,6 +1407,79 @@ function childSandbox(sandboxAttribute: string | null): SandboxRestrictions {
   return intersectSandbox(state.sandbox, parseSandboxAttribute(sandboxAttribute));
 }
 
+const JAVASCRIPT_URL_SCHEME = "javascript:";
+
+// The source a `javascript:` URL runs, or null for any other URL. The URL parser lowercases the
+// scheme and percent-encodes the source, so compare the scheme and decode the rest.
+function javascriptUrlSource(url: string): string | null {
+  const trimmed = url.trimStart();
+  if (!trimmed.toLowerCase().startsWith(JAVASCRIPT_URL_SCHEME)) return null;
+  const source = trimmed.slice(JAVASCRIPT_URL_SCHEME.length);
+  try {
+    return decodeURIComponent(source);
+  } catch {
+    return source;
+  }
+}
+
+// Only a string result replaces the child's document; every other value navigates nowhere.
+function javascriptUrlResultText(result: EvalResultBody): string | null {
+  if (!result.ok || result.type !== "string" || typeof result.valueJson !== "string") return null;
+  try {
+    const value: unknown = JSON.parse(result.valueJson);
+    return typeof value === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// HTML's "evaluate a javascript: URL": the child runs the source in its own realm, and a string
+// result replaces its document with an HTML document parsed from that string. A script-disabled
+// child, or one with no same-origin document to run in, never evaluates the URL.
+function runJavascriptUrlNavigation(
+  iframeEl: any,
+  frameId: unknown,
+  url: string,
+  sandboxAttr: string | null,
+): void {
+  const settleWithoutNavigation = () => {
+    Promise.resolve().then(() => {
+      emitFrameLifecycle(frameId, url, sandboxAttr);
+      fireIframeLoad(iframeEl);
+    });
+  };
+  const source = javascriptUrlSource(url);
+  const DOMParserConstructor = ksGlobal.DOMParser;
+  if (source === null || !DOMParserConstructor) return settleWithoutNavigation();
+  const frameWindow = iframeEl.__ks_iframeContentWindow;
+  if (typeof frameId !== "string") return settleWithoutNavigation();
+  if (!childSandbox(sandboxAttr).scripts) return settleWithoutNavigation();
+  if (!isObjectRecord(frameWindow) || !frameWindow.document) return settleWithoutNavigation();
+  void (async () => {
+    let resultText: string | null = null;
+    try {
+      resultText = javascriptUrlResultText(
+        await boaEvalFallback(source, false, true, { frameId, window: frameWindow }),
+      );
+    } catch (err) {
+      console.warn(
+        "[kitesurf-iframe] javascript: URL evaluation failed:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    if (resultText === null) return settleWithoutNavigation();
+    await loadDynamicIframe(
+      iframeEl,
+      url,
+      ksGlobal.window ?? globalThis,
+      DOMParserConstructor,
+      resultText,
+      undefined,
+      sandboxAttr,
+    );
+  })();
+}
+
 function sandboxIsOpaque(sandbox: SandboxRestrictions): boolean {
   return !sandbox.sameOrigin;
 }
@@ -1432,6 +1506,9 @@ function currentChildAncestorOrigins(): CommittedOrigin[] {
 function facadeMustBeCrossOrigin(sandbox: SandboxRestrictions, url: string): boolean {
   if (sandboxIsOpaque(sandbox)) return true;
   if (isAboutBlankUrl(url) || url === SRCDOC_URL) return false;
+  // A javascript: URL evaluates in the child's current document and fetches nothing, so the
+  // child keeps a same-origin facade for the script to run against.
+  if (javascriptUrlSource(url) !== null) return false;
   let origin = "";
   try {
     origin = new URL(url).origin;
@@ -1588,6 +1665,11 @@ function handleDynamicIframeInsert(iframeEl: any) {
     queueSrcdocLoad(iframeEl, srcdoc, win, DOMParserConstructor, sandboxAttr);
     return;
   }
+  const javascriptSource = javascriptUrlSource(resolvedUrl);
+  if (javascriptSource !== null) {
+    runJavascriptUrlNavigation(iframeEl, frameId, resolvedUrl, sandboxAttr);
+    return;
+  }
   if (isAboutBlankUrl(resolvedUrl) || !src) {
     emitFrameLifecycle(frameId, "about:blank", sandboxAttr);
     fireIframeLoad(iframeEl);
@@ -1657,6 +1739,11 @@ function handleIframeSrcChange(iframeEl: any, urlOverride?: string, post?: Ifram
     }
   }
   const frameId = (iframeEl as any).__ks_iframeFrameId;
+  const javascriptSource = javascriptUrlSource(resolvedUrl);
+  if (javascriptSource !== null) {
+    runJavascriptUrlNavigation(iframeEl, frameId, resolvedUrl, sandboxAttr);
+    return;
+  }
   const isCrossOriginNav =
     facadeMustBeCrossOrigin(sandbox, resolvedUrl) && !isAboutBlankUrl(resolvedUrl) && !!src;
   if (isCrossOriginNav) {

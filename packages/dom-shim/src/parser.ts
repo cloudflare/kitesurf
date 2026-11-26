@@ -940,6 +940,61 @@ function leadingDoctype(source: string, html: boolean): DoctypeInfo | null {
   return { name: html ? name.toLowerCase() : name, publicId, systemId };
 }
 
+// The first start tag in an XML source, skipping the declaration, comments,
+// processing instructions and a doctype. The HTML parser re-serializes XML
+// through its HTML tree builder, so this is how the source's root is found
+// again in the parsed tree. Doctype IDs containing ">" are not handled.
+function xmlRootName(source: string): string | null {
+  let rest = source.replace(/^\uFEFF/, "").trimStart();
+  while (rest.length > 0) {
+    let end: number;
+    if (rest.startsWith("<?")) {
+      end = rest.indexOf("?>");
+      rest = (end < 0 ? "" : rest.slice(end + 2)).trimStart();
+    } else if (rest.startsWith("<!--")) {
+      end = rest.indexOf("-->");
+      rest = (end < 0 ? "" : rest.slice(end + 3)).trimStart();
+    } else if (/^<!/i.test(rest)) {
+      end = rest.indexOf(">");
+      rest = (end < 0 ? "" : rest.slice(end + 1)).trimStart();
+    } else {
+      break;
+    }
+  }
+  const m = /^<([^\s/>]+)/.exec(rest);
+  return m ? m[1] : null;
+}
+
+// The parsed element matching the XML source's root. Blitz's HTML parser wraps
+// the source in <html><head></head><body>, so the document's element child is
+// that wrapper; the source root is a descendant, or the wrapper for <html>.
+// Breadth-first order finds the source root before its own descendants.
+function findXmlRootId(handle: DomHandle, source: string): number {
+  const wanted = xmlRootName(source)?.toLowerCase() ?? null;
+  const documentId = handle.documentNodeId();
+  const queue = [documentId];
+  for (let i = 0; i < queue.length; i++) {
+    let kids: ArrayLike<number>;
+    try {
+      kids = handle.childIds(queue[i]);
+    } catch {
+      continue;
+    }
+    for (const id of Array.from(kids)) {
+      let info;
+      try {
+        info = handle.nodeInfo(id);
+      } catch {
+        continue;
+      }
+      if (!info || info.nodeType !== ELEMENT_NODE) continue;
+      if (wanted !== null && String(info.localName).toLowerCase() === wanted) return id;
+      queue.push(id);
+    }
+  }
+  return -1;
+}
+
 // XML qualified-name matcher: browser-permissive, NOT strict XML 1.0
 // 5e. Rejects digits / "-" / "." / "<" / ">" / control as NameStart,
 // rejects ">" anywhere; accepts any non-ASCII ≥ \u00C0 (broader than
@@ -956,6 +1011,12 @@ class ParsedDocument {
   declare _implementation: DOMImplementationCls | undefined;
   declare _mutable: boolean;
   declare _isXml: boolean;
+  // The source a clone re-parses, and the parsed id of an XML document's root.
+  declare _source: string | undefined;
+  declare _xmlRootId: number | undefined;
+  // A clone exposes its doctype as a child node, as the DOM requires; the
+  // source keeps it out of childNodes because Blitz drops it.
+  declare _doctypeChild: DocumentTypeNode | undefined;
   declare _id: number;
   declare nodeType: number;
   declare nodeName: string;
@@ -1087,10 +1148,12 @@ class ParsedDocument {
   }
   get documentElement(): ParsedElement | null {
     const handle = requireParsedHandle(this);
-    const rootId = handle.documentNodeId();
+    const rootId = this._xmlRootId ?? -1;
+    if (rootId >= 0) return getOrCreateParsedNode(handle, rootId, this);
+    const documentId = handle.documentNodeId();
     let kids;
     try {
-      kids = Array.from(handle.childIds(rootId));
+      kids = Array.from(handle.childIds(documentId));
     } catch {
       return null;
     }
@@ -1136,16 +1199,38 @@ class ParsedDocument {
   normalize(): void {
     normalizeParsedSubtree(this);
   }
-  get childNodes(): Array<ParsedElement | null> {
+  get childNodes(): Array<ParsedElement | DocumentTypeNode | null> {
     const handle = requireParsedHandle(this);
     const ids = Array.from<number>(handle.childIds(handle.documentNodeId()));
-    return ids.map((id) => getOrCreateParsedNode(handle, id, this));
+    const nodes: Array<ParsedElement | DocumentTypeNode | null> = ids.map((id) =>
+      getOrCreateParsedNode(handle, id, this),
+    );
+    return this._doctypeChild ? [this._doctypeChild, ...nodes] : nodes;
   }
-  get firstChild(): ParsedElement | null {
+  get firstChild(): ParsedElement | DocumentTypeNode | null {
     return this.childNodes[0] ?? null;
   }
   get firstElementChild(): ParsedElement | null {
     return this.documentElement;
+  }
+  // A parsed document clones by re-parsing its source into a fresh handle: the
+  // tree is parser-owned, so a node-by-node copy would need a second handle
+  // anyway. A shallow clone keeps only the document's own settings.
+  cloneNode(deep?: boolean): ParsedDocument {
+    if (deep !== true || this._source === undefined) {
+      const handle = DomHandleCtor("", this._baseUrl);
+      // The parser always synthesizes <html>; a shallow clone has no children.
+      for (const id of Array.from(handle.childIds(handle.documentNodeId()))) {
+        handle.removeNode(id);
+      }
+      if (this._isXml) weakSetInsert(parsedHandleXml, handle);
+      return new ParsedDocument(handle, this._baseUrl, this._contentType, this._compatMode);
+    }
+    const clone = parseDocument(this._source, this._contentType);
+    clone._baseUrl = this._baseUrl;
+    clone._compatMode = this._compatMode;
+    if (clone._doctypeInfo) clone._doctypeChild = clone.doctype ?? undefined;
+    return clone;
   }
   querySelector(selector: unknown): ParsedElement | null {
     if (arguments.length === 0) {
@@ -1238,8 +1323,8 @@ class ParsedDocument {
       throw notSupported("Document.createElementNS on DOMParser result");
     }
     const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
-    const qn = qualifiedName == null ? String(qualifiedName) : String(qualifiedName);
-    const [, prefix] = validateAndExtract(ns, qn);
+    const qn = String(qualifiedName);
+    const [, prefix, local] = validateAndExtract(ns, qn);
     let id;
     try {
       id = requireParsedHandle(this).createElementNS(ns || "", qn);
@@ -1251,6 +1336,11 @@ class ParsedDocument {
     const el = parsedNodeFor(requireParsedHandle(this), id, this);
     el.namespaceURI = ns;
     el.prefix = prefix;
+    el.localName = local;
+    // Only an HTML-namespace element in an HTML document upper-cases its name.
+    el.tagName = this._isXml || ns !== HTML_NS ? qn : qn.replace(/[a-z]/g, (c) => c.toUpperCase());
+    el.nodeName = el.tagName;
+    el.ownerDocument = this;
     return el;
   }
   createTextNode(text: unknown): ParsedElement {
@@ -1467,6 +1557,7 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     const compat = /^<!doctype\s+html\s*>/i.test(trimmed) ? "CSS1Compat" : "BackCompat";
     const doc = new ParsedDocument(handle, baseUrl, "text/html", compat);
     doc._doctypeInfo = leadingDoctype(trimmed, true);
+    doc._source = input;
     return doc;
   }
   if (XML_MIME_TYPES.has(mime)) {
@@ -1484,6 +1575,8 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
           .trim(),
         false,
       );
+      doc._source = input;
+      doc._xmlRootId = findXmlRootId(handle, input);
       return doc;
     } catch (err) {
       return makeParseErrorDocument(

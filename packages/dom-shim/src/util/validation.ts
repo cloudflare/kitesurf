@@ -12,41 +12,27 @@ export const XML_NAME_RE =
 
 export const XML_NCNAME_START_RE = /^[:A-Z_a-z\u00C0-\uD7FF\uE000-\uFFFF]/;
 
+// Valid element local name from WHATWG DOM PR #1079: an ASCII letter admits
+// everything but a null, ASCII whitespace, "/" or ">"; a leading ":", "_" or
+// non-ASCII character admits only name characters.
+export const VALID_ELEMENT_LOCAL_NAME_RE =
+  /^(?:[A-Za-z][^\0\t\n\f\r />]*|[:_\u0080-\u{10FFFF}][A-Za-z0-9\-.:_\u0080-\u{10FFFF}]*)$/u;
+
+// Attribute local names forbid "=" as well as the terminators; unlike element
+// names they allow control characters and "<".
+const INVALID_ATTRIBUTE_LOCAL_NAME_RE = /[\0\t\n\f\r />=]/;
+
+// A namespace prefix forbids ":" instead of "="; the split keeps ":" out.
+const INVALID_NAMESPACE_PREFIX_RE = /[\0\t\n\f\r />:]/;
+
 export function validateAttrName(name: string): void {
-  if (name.length === 0 || /[\u0000-\u001f\s\/<>]/.test(name)) {
+  if (name.length === 0 || INVALID_ATTRIBUTE_LOCAL_NAME_RE.test(name)) {
     throw new DOMException("'" + name + "' is not a valid attribute name", "InvalidCharacterError");
   }
 }
 
 export function isValidXmlName(s: unknown): boolean {
-  if (typeof s !== "string" || s.length === 0) return false;
-  const c0 = s.charCodeAt(0);
-  if (
-    (c0 >= 0x30 && c0 <= 0x39) ||
-    c0 === 0x2d ||
-    c0 === 0x2e ||
-    c0 === 0x3c ||
-    c0 === 0x3e ||
-    c0 === 0x7d
-  ) {
-    return false;
-  }
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (
-      c === 0x00 ||
-      c === 0x09 ||
-      c === 0x0a ||
-      c === 0x0c ||
-      c === 0x0d ||
-      c === 0x20 ||
-      c === 0x2f ||
-      c === 0x3e
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return typeof s === "string" && VALID_ELEMENT_LOCAL_NAME_RE.test(s);
 }
 
 export function validatePIArgs(target: unknown, data: unknown): void {
@@ -109,7 +95,7 @@ export function validatePIArgs(target: unknown, data: unknown): void {
 }
 
 export function validateXMLName(qualifiedName: string): void {
-  if (!XML_NAME_RE.test(qualifiedName)) {
+  if (!VALID_ELEMENT_LOCAL_NAME_RE.test(qualifiedName)) {
     throw new DOMException(
       "Invalid qualified name '" + qualifiedName + "'",
       "InvalidCharacterError",
@@ -122,25 +108,22 @@ export function validateAndExtract(
   qualifiedName: string,
 ): [string | null, string | null, string] {
   if (namespace === "") namespace = null;
-  validateXMLName(qualifiedName);
-  let prefix: string | null = null;
-  let localName = qualifiedName;
+
   const colonIdx = qualifiedName.indexOf(":");
-  if (colonIdx >= 0) {
-    prefix = qualifiedName.substring(0, colonIdx);
-    localName = qualifiedName.substring(colonIdx + 1);
-    if (prefix.length === 0 || localName.length === 0) {
-      throw new DOMException(
-        "Invalid qualified name '" + qualifiedName + "'",
-        "InvalidCharacterError",
-      );
-    }
-    if (!XML_NCNAME_START_RE.test(localName)) {
-      throw new DOMException(
-        "Invalid local name in '" + qualifiedName + "'",
-        "InvalidCharacterError",
-      );
-    }
+  const prefix = colonIdx >= 0 ? qualifiedName.substring(0, colonIdx) : null;
+  const localName = colonIdx >= 0 ? qualifiedName.substring(colonIdx + 1) : qualifiedName;
+
+  if (prefix !== null && (prefix.length === 0 || INVALID_NAMESPACE_PREFIX_RE.test(prefix))) {
+    throw new DOMException(
+      "Invalid qualified name '" + qualifiedName + "'",
+      "InvalidCharacterError",
+    );
+  }
+  if (!VALID_ELEMENT_LOCAL_NAME_RE.test(localName)) {
+    throw new DOMException(
+      "Invalid local name in '" + qualifiedName + "'",
+      "InvalidCharacterError",
+    );
   }
   if (prefix !== null && namespace === null) {
     throw new DOMException("Cannot have a prefix with a null namespace", "NamespaceError");

@@ -26,6 +26,7 @@ import {
   createElementInternal,
   createElementNSInternal,
   createTextNodeInternal,
+  createDocumentFragmentInternal,
   inScriptlessDocument,
   activeElement,
   setActiveElement,
@@ -50,6 +51,7 @@ import {
   elemNs,
   hostIdToDoc,
   nodeOwnerDoc,
+  xmlOwned,
   formPageProxy,
   type NodeOwnerDocument,
   syntheticParent,
@@ -465,6 +467,122 @@ function isNodeLike(v: unknown): v is NodeBase {
   if (typeof Reflect.get(v, "_id") === "number") return true;
   if (typeof Reflect.get(v, "nodeType") === "number") return true;
   return false;
+}
+
+// DOM §4.2.5 "convert nodes into a node": one node goes straight through, and
+// several become one fragment so a batch insertion sees the whole set at once.
+// https://dom.spec.whatwg.org/#converting-nodes-into-a-node
+function convertNodesIntoNode(nodes: Array<NodeBase | string>): NodeBase {
+  const converted = nodes.map((node) =>
+    isNodeLike(node) ? node : createTextNodeInternal(String(node)),
+  );
+  if (converted.length === 1) return converted[0];
+  const fragment = createDocumentFragmentInternal();
+  for (const node of converted) fragment.appendChild(node);
+  return fragment;
+}
+
+// DOM §4.2.4 "adopt": a moved subtree belongs to the destination document.
+// A DocumentFragment is never inserted itself, so only its children move; a
+// fragment with a host (template content) keeps its own node document.
+// https://dom.spec.whatwg.org/#concept-node-adopt
+function adoptSubtreeIntoDocument(node: NodeBase, targetDoc: NodeOwnerDocument): void {
+  if (node.nodeType === DOCUMENT_FRAGMENT_NODE) {
+    for (const child of Array.from(node.childNodes)) {
+      adoptSubtreeIntoDocument(child, targetDoc);
+    }
+    return;
+  }
+  adoptNodeAndDescendants(node, targetDoc);
+}
+
+function adoptNodeAndDescendants(node: NodeBase, targetDoc: NodeOwnerDocument): void {
+  const isLive = targetDoc === liveDocument();
+  // DetachedDocument.adoptNode reads XML as `!this._isHtml`, so a `new Document()`
+  // (whose _isHtml is unset) counts as XML too.
+  const isXml = !isLive && !(targetDoc as { _isHtml?: boolean })._isHtml;
+  const stamp = (n: NodeBase) => {
+    if (isLive) nodeOwnerDoc.delete(n);
+    else nodeOwnerDoc.set(n, targetDoc);
+    // A synthetic doctype's ownerDocument reads syntheticParent first, so an
+    // adoption has to drop that bookkeeping to expose the new node document.
+    if (n.nodeType === DOCTYPE_NODE) syntheticParent.delete(n);
+    const id = n._id;
+    const elementProps = n as NodeBase & {
+      attributes?: ArrayLike<Idl.Attr | null> | null;
+      shadowRoot?: NodeBase | null;
+    };
+    if (n.nodeType === ELEMENT_NODE && typeof id === "number" && id >= 0) {
+      if (isXml) {
+        xmlOwned.add(id);
+        fastpathMarkSpecial(id);
+      } else {
+        xmlOwned.delete(id);
+      }
+      // An attached Attr follows its owner element's document; the stamp also
+      // covers a detached Attr whose ownerDocument falls back to nodeOwnerDoc.
+      let attrs;
+      try {
+        attrs = elementProps.attributes;
+      } catch {
+        attrs = null;
+      }
+      if (attrs) {
+        for (let i = 0; i < attrs.length; i++) {
+          const attribute = attrs[i];
+          if (!attribute) continue;
+          if (isLive) nodeOwnerDoc.delete(attribute);
+          else nodeOwnerDoc.set(attribute, targetDoc);
+        }
+      }
+    }
+    // Shadow roots are not in childNodes, and a closed root is hidden from the
+    // public getter, so the wasm host lookup reaches either.
+    let shadow: NodeBase | null = elementProps.shadowRoot ?? null;
+    if (!shadow && typeof id === "number" && id >= 0) {
+      try {
+        const rootId = dom.shadowRootId(id);
+        if (rootId >= 0) shadow = nodeFor(rootId);
+      } catch {}
+    }
+    if (shadow) stamp(shadow);
+    let kids;
+    try {
+      kids = n.childNodes;
+    } catch {
+      kids = null;
+    }
+    if (kids) for (let i = 0; i < kids.length; i++) stamp(kids[i]);
+  };
+  stamp(node);
+}
+
+// Pre-insert step 5: adopt the inserted node into the parent's node document.
+// A Document answers itself through ownerDocument; a detached document's host
+// element answers through hostIdToDoc, since it carries no owner of its own.
+function parentDocumentOf(parent: NodeBase): NodeOwnerDocument | null {
+  if (typeof parent._id === "number") {
+    const hostDoc = hostIdToDoc.get(parent._id);
+    if (hostDoc) return hostDoc;
+  }
+  return parent.ownerDocument;
+}
+
+function adoptForInsertion(parent: NodeBase, child: NodeBase): void {
+  let parentDoc: NodeOwnerDocument | null;
+  try {
+    parentDoc = parentDocumentOf(parent);
+  } catch {
+    return;
+  }
+  if (!parentDoc) return;
+  if (child.nodeType === DOCUMENT_FRAGMENT_NODE) {
+    for (const grandchild of Array.from(child.childNodes)) {
+      if (grandchild.ownerDocument !== parentDoc) adoptSubtreeIntoDocument(grandchild, parentDoc);
+    }
+    return;
+  }
+  if (child.ownerDocument !== parentDoc) adoptSubtreeIntoDocument(child, parentDoc);
 }
 
 function assertNotDocumentChild(child: TreeArg | null | undefined, op: string): void {
@@ -1260,6 +1378,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         assertDoctypeOnlyInDocument(this, k, "appendChild");
         assertNotTextIntoDocument(this, k, "appendChild");
       }
+      adoptForInsertion(this, child);
       const prevSiblingForAdd = this.lastChild || null;
       for (const k of kids) {
         if (typeof k._id !== "number" || k._id < 0) continue;
@@ -1291,6 +1410,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       return child;
     }
     if (typeof child._id === "number" && child._id >= 0) {
+      adoptForInsertion(this, child);
       const prevSiblingForAdd = this.lastChild || null;
       let oldParent: NodeBase | null = null;
       let oldPrevSibling: NodeBase | null = null;
@@ -1415,6 +1535,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         assertDoctypeOnlyInDocument(this, k, "insertBefore");
         assertNotTextIntoDocument(this, k, "insertBefore");
       }
+      adoptForInsertion(this, newChild);
       const prevSiblingForAdd = refChild
         ? refChild.previousSibling || null
         : this.lastChild || null;
@@ -1463,6 +1584,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       }
       throw notSupported("insertBefore: unsupported new child");
     }
+    adoptForInsertion(this, newChild);
     if (refChild === newChild) {
       const next = newChild.nextSibling;
       if (next) refChild = next;
@@ -1628,6 +1750,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (typeof oldChild._id !== "number" || oldChild._id < 0) {
       throw notSupported("replaceChild: invalid old child");
     }
+    adoptForInsertion(this, newChild);
     const swapPrev = oldChild.previousSibling || null;
     let swapNext = oldChild.nextSibling || null;
     if (swapNext === newChild) {
@@ -1711,15 +1834,16 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     while (viablePrev && argSet.has(viablePrev)) {
       viablePrev = viablePrev.previousSibling;
     }
+    // The conversion moves the argument nodes out of `parent`, so the anchor is
+    // read from the surviving sibling afterwards.
+    const node = convertNodesIntoNode(nodes);
     let anchor = viablePrev ? viablePrev.nextSibling : parent.firstChild;
     while (anchor && argSet.has(anchor)) {
       anchor = anchor.nextSibling;
     }
-    const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    for (const node of converted) {
-      if (anchor) parent.insertBefore(node, anchor);
-      else parent.appendChild(node);
-    }
+    if (node === anchor) anchor = anchor.nextSibling;
+    if (anchor) parent.insertBefore(node, anchor);
+    else parent.appendChild(node);
   }
   after(...nodes: Array<NodeBase | string>): void {
     const parent = this.parentNode;
@@ -1729,11 +1853,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     while (viableNext && argSet.has(viableNext)) {
       viableNext = viableNext.nextSibling;
     }
-    const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    for (const node of converted) {
-      if (viableNext) parent.insertBefore(node, viableNext);
-      else parent.appendChild(node);
-    }
+    const node = convertNodesIntoNode(nodes);
+    let anchor = viableNext;
+    if (node === anchor) anchor = anchor.nextSibling;
+    if (anchor) parent.insertBefore(node, anchor);
+    else parent.appendChild(node);
   }
   replaceWith(...nodes: Array<NodeBase | string>): void {
     const parent = this.parentNode;
@@ -1744,11 +1868,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       viableNext = viableNext.nextSibling;
     }
     const selfInArgs = argSet.has(this);
-    const converted = nodes.map((n) => (isNodeLike(n) ? n : createTextNodeInternal(String(n))));
-    for (const node of converted) {
-      if (viableNext) parent.insertBefore(node, viableNext);
-      else parent.appendChild(node);
-    }
+    const node = convertNodesIntoNode(nodes);
+    if (viableNext) parent.insertBefore(node, viableNext);
+    else parent.appendChild(node);
     if (!selfInArgs) parent.removeChild(this);
   }
   remove(): void {
@@ -1756,18 +1878,13 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (parent) parent.removeChild(this);
   }
   append(...nodes: Array<NodeBase | string>): void {
-    for (const n of nodes) {
-      const node = isNodeLike(n) ? n : createTextNodeInternal(String(n));
-      this.appendChild(node);
-    }
+    this.appendChild(convertNodesIntoNode(nodes));
   }
   prepend(...nodes: Array<NodeBase | string>): void {
+    const node = convertNodesIntoNode(nodes);
     const first = this.firstChild;
-    for (const n of nodes) {
-      const node = isNodeLike(n) ? n : createTextNodeInternal(String(n));
-      if (first) this.insertBefore(node, first);
-      else this.appendChild(node);
-    }
+    if (first) this.insertBefore(node, first);
+    else this.appendChild(node);
   }
   replaceChildren(...nodes: Array<NodeBase | string>): void {
     settleTemplateContent(this);
@@ -2054,6 +2171,23 @@ function findNamespaceAttribute<T>(
   return { found: false };
 }
 
+// The prefix an attribute declares, or undefined when it declares none. Blitz's
+// HTML parser leaves a parsed `xmlns:p` with a null namespace and prefix, so
+// the raw name is the only place that declaration is visible.
+function declaredNamespacePrefix(attribute: Idl.Attr): string | null | undefined {
+  const attributePrefix = attribute.prefix === undefined ? null : attribute.prefix;
+  if ((attribute.namespaceURI || null) === XMLNS_NS && attributePrefix === "xmlns") {
+    return attribute.localName || attribute.name;
+  }
+  if (attributePrefix !== null) return undefined;
+  const name = attribute.name;
+  if (name === "xmlns") return null;
+  if (typeof name === "string" && name.startsWith("xmlns:") && name.length > 6) {
+    return name.slice(6);
+  }
+  return undefined;
+}
+
 function locateNamespace(elem: NamespaceLookupNode, prefix: string | null): string | null {
   let n: NamespaceLookupNode | null = elem;
   while (n && n.nodeType === ELEMENT_NODE) {
@@ -2062,14 +2196,7 @@ function locateNamespace(elem: NamespaceLookupNode, prefix: string | null): stri
     if (elNs && elPrefix === prefix) return elNs;
     const declaration = findNamespaceAttribute(
       n,
-      (attribute) => {
-        if ((attribute.namespaceURI || null) !== XMLNS_NS) return false;
-        const attributePrefix = attribute.prefix === undefined ? null : attribute.prefix;
-        const localName = attribute.localName || attribute.name;
-        return prefix === null
-          ? attributePrefix === null && localName === "xmlns"
-          : attributePrefix === "xmlns" && localName === prefix;
-      },
+      (attribute) => declaredNamespacePrefix(attribute) === prefix,
       (attribute) => attribute.value || null,
     );
     if (declaration.found) return declaration.value;
@@ -2114,17 +2241,22 @@ NodeBase.prototype.lookupPrefix = function (
     n = this.parentNode;
   }
   while (n && !isElementNode(n)) n = n.parentNode;
+  const context = n;
   while (isElementNode(n)) {
     const elPrefix = n.prefix === undefined ? null : n.prefix;
     const elNs = n.namespaceURI || null;
     if (elNs === namespace && elPrefix) return elPrefix;
     const declaration = findNamespaceAttribute(
       n,
-      (attribute) =>
-        (attribute.namespaceURI || null) === XMLNS_NS &&
-        attribute.prefix === "xmlns" &&
-        (attribute.value || null) === namespace,
-      (attribute) => attribute.localName || attribute.name,
+      (attribute) => {
+        const declaredPrefix = declaredNamespacePrefix(attribute);
+        if (declaredPrefix === null || declaredPrefix === undefined) return false;
+        if ((attribute.value || null) !== namespace) return false;
+        // A nearer declaration can rebind the prefix, so the candidate names
+        // this namespace only if the starting element still resolves it there.
+        return context === null || locateNamespace(context, declaredPrefix) === namespace;
+      },
+      (attribute) => declaredNamespacePrefix(attribute) ?? null,
     );
     if (declaration.found) return declaration.value;
     n = n.parentNode;

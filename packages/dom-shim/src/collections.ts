@@ -45,6 +45,8 @@ import {
   htmlCollectionGetters,
   sheetCache,
   hasLiveWrapper,
+  nodeOwnerDoc,
+  type NodeOwnerDocument,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
@@ -94,6 +96,10 @@ class AttrCls implements Idl.Attr {
   declare _nodeValue: string;
   declare _textContent: string;
   declare _ownerElement: Element | null;
+  // The document the attr was created in or last attached to, kept after
+  // removal so a detached attr still reports it. While attached, the owning
+  // element's document wins so adoption needs no re-stamp.
+  declare _ownerDocument?: NodeOwnerDocument | null;
   get value() {
     return this._value;
   }
@@ -147,6 +153,14 @@ class AttrCls implements Idl.Attr {
   get ownerElement() {
     return this._ownerElement;
   }
+  get ownerDocument(): NodeOwnerDocument | null {
+    const owner = this._ownerElement;
+    if (owner) return owner.ownerDocument;
+    // adoptNode stamps an Attr that is not on an element. Otherwise keep the
+    // document it was last attached to, or the page document for an attr that
+    // has never had one (DetachedDocument.createAttribute does not stamp).
+    return nodeOwnerDoc.get(this) ?? this._ownerDocument ?? liveDocument();
+  }
   get nodeType() {
     return 2;
   }
@@ -187,6 +201,7 @@ class AttrCls implements Idl.Attr {
     a._prefix = this._prefix;
     a._localName = this._localName;
     a._ownerElement = null;
+    a._ownerDocument = this._ownerDocument;
     return a;
   }
   lookupNamespaceURI(prefix: string | null) {
@@ -4037,14 +4052,18 @@ function makeNamedNodeMap(
   return proxy;
 }
 
-function filterByQualifiedName(candidates: Element[], qname: string): Element[] {
+// Only an HTML document ASCII-lowercases the argument, and only when matching
+// an HTML-namespace element; every other combination compares case-sensitively.
+// https://dom.spec.whatwg.org/#concept-getelementsbytagname
+function filterByQualifiedName(candidates: Element[], qname: string, isHtmlDoc = true): Element[] {
   const asciiLower = qname.replace(/[A-Z]/g, (c) => c.toLowerCase());
   const out: Element[] = [];
   for (const el of candidates) {
-    const ns = el.namespaceURI || HTML_NS;
+    // A null namespace is a real namespace: createElementNS("", "a") is not HTML.
+    const ns = el.namespaceURI;
     const elNsEntry = elemNs.get(el._id);
     const elQname = elNsEntry ? elNsEntry.qname : el.localName || "";
-    if (ns === HTML_NS) {
+    if (isHtmlDoc && ns === HTML_NS) {
       if (elQname === asciiLower) out.push(el);
     } else {
       if (elQname === qname) out.push(el);

@@ -402,7 +402,7 @@ test("iframe documents preserve the response media type as contentType", async (
   expect(result).toEqual({
     plain: { contentType: "text/plain", text: "hello", root: "HTML", inner: null },
     css: { contentType: "text/css", text: "body{color:red}", root: "HTML", inner: null },
-    xml: { contentType: "text/xml", text: "", root: "html", inner: "root" },
+    xml: { contentType: "text/xml", text: "", root: "root", inner: "root" },
     html: { contentType: "text/html", text: "hi", root: "HTML", inner: null },
   });
 });

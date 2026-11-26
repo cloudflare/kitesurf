@@ -123,7 +123,7 @@ import {
   type NodeListCls,
 } from "./collections.js";
 import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
-import { NodeIterator, TreeWalker } from "./traversal.js";
+import { NodeIterator, TreeWalker, runIteratorPreRemove } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
@@ -150,6 +150,23 @@ import { ksInternals } from "./internals.js";
 function ksState() {
   return getInternalState();
 }
+
+// HTML's ASCII case-insensitive fold. Only A-Z change, so the Kelvin sign
+// (U+212A) never folds to "k" in quirks-mode class matching.
+function asciiLowercase(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+// https://github.com/whatwg/dom/pull/1079 name productions. An element local
+// name starts with an ASCII letter, or `:`, `_`, or a non-ASCII code point.
+// A namespace prefix is non-empty and rejects only NUL, ASCII whitespace,
+// "/", ">" and ":"; other control characters and "=" are allowed.
+const VALID_ELEMENT_LOCAL_NAME =
+  /^(?:[A-Za-z][^\0\t\n\f\r />]*|[:_\u0080-\u{10FFFF}][A-Za-z0-9\-.:_\u0080-\u{10FFFF}]*)$/u;
+const VALID_NAMESPACE_PREFIX = /^[^\0\t\n\f\r />:]+$/;
+// Attribute local names forbid "=" as well as the terminators; unlike element
+// names they allow control characters and "<".
+const VALID_ATTRIBUTE_LOCAL_NAME = /^[^\0\t\n\f\r />=]+$/;
 
 function rootViewport(): { w: number; h: number } {
   try {
@@ -1018,6 +1035,24 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       .split(/[\t\n\f\r ]+/)
       .filter(Boolean);
     if (cls.length === 0) return makeHtmlCollection(() => []);
+    // Quirks mode matches class names ASCII case-insensitively. The wasm
+    // selector engine always matches case-sensitively, so filter in tree
+    // order here instead. ASCII folding leaves U+212A (Kelvin) alone.
+    if (this.compatMode === "BackCompat") {
+      const wanted = cls.map(asciiLowercase);
+      return makeHtmlCollection(() => {
+        try {
+          return Array.from<Element>(scopedQuerySelectorAll(DOCUMENT_ID, "*")).filter((el) => {
+            const classes = asciiLowercase(el.getAttribute("class") || "")
+              .split(/[\t\n\f\r ]+/)
+              .filter(Boolean);
+            return wanted.every((token) => classes.includes(token));
+          });
+        } catch {
+          return [];
+        }
+      });
+    }
     const sel = cls.map((c) => "." + cssEscape(c)).join("");
     return makeHtmlCollection(() => {
       try {
@@ -1072,32 +1107,15 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   createElementNS(namespaceURI: string | null, qualifiedName: string): Element {
     const ns = namespaceURI == null || namespaceURI === "" ? null : String(namespaceURI);
     const qn = String(qualifiedName === undefined ? "undefined" : qualifiedName);
-    // Split on the first colon; later colons stay in the local part. The
-    // local part must start with a NameStartChar, and all non-ASCII counts,
-    // as in browsers. A prefix must be non-empty but may start with a digit.
+    // Split on the first colon; later colons stay in the local part.
+    // https://github.com/whatwg/dom/pull/1079 checks the local name and prefix
+    // separately, and only NUL, ASCII whitespace, "/" and ">" are rejected.
     const colon = qn.indexOf(":");
     const prefix = colon >= 0 ? qn.slice(0, colon) : null;
     const local = colon >= 0 ? qn.slice(colon + 1) : qn;
-    function isNameStartChar(ch: string) {
-      const c = ch.charCodeAt(0);
-      if (c >= 0x80) return true;
-      return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x3a;
-    }
-    function hasBlockedChar(s: string) {
-      for (let i = 0; i < s.length; i++) {
-        const c = s.charCodeAt(i);
-        // Control chars, space and `>` fail anywhere. `<` fails only as the
-        // first local char (the NameStartChar check), so "f<oo" is valid.
-        if (c <= 0x20 || c === 0x3e) return true;
-      }
-      return false;
-    }
     if (
-      qn.length === 0 ||
-      local.length === 0 ||
-      prefix === "" ||
-      hasBlockedChar(qn) ||
-      !isNameStartChar(local[0])
+      !VALID_ELEMENT_LOCAL_NAME.test(local) ||
+      (prefix !== null && !VALID_NAMESPACE_PREFIX.test(prefix))
     ) {
       throw new DOMException(
         "createElementNS: '" + qn + "' is not a valid qualified name",
@@ -1174,6 +1192,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     attr._prefix = null;
     attr._localName = finalName;
     attr._ownerElement = null;
+    attr._ownerDocument = this;
     return attr;
   }
   createComment(data: string): CommentNode {
@@ -1635,17 +1654,14 @@ class DOMImplementationCls implements Idl.DOMImplementation {
     return doc;
   }
   createDocumentType(qname: string, publicId: string, systemId: string): DocumentTypeNode {
-    // The spec validates qname as a QName, but browsers only reject a
-    // space, ">" or a C0 control character.
+    // https://github.com/whatwg/dom/pull/1079: only NUL, ASCII whitespace and
+    // ">" are invalid in a doctype name, and "" is valid.
     const name = String(qname ?? "");
-    for (let i = 0; i < name.length; i++) {
-      const c = name.charCodeAt(i);
-      if (c <= 0x1f || c === 0x20 || c === 0x3e) {
-        throw new DOMException(
-          "createDocumentType: '" + name + "' is not a valid qualified name",
-          "InvalidCharacterError",
-        );
-      }
+    if (/[\0\t\n\f\r >]/.test(name)) {
+      throw new DOMException(
+        "createDocumentType: '" + name + "' is not a valid qualified name",
+        "InvalidCharacterError",
+      );
     }
     const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
     Object.defineProperty(synth, "_info", {
@@ -2044,6 +2060,9 @@ class DetachedDocument implements Idl.Document {
       const idx = this._topChildren.indexOf(node);
       if (idx >= 0) {
         rangeBeforeRemove(this, idx, node);
+        // Iterators read siblings from _topChildren, so reposition them
+        // before the splice detaches the node.
+        runIteratorPreRemove(node);
         this._topChildren.splice(idx, 1);
       }
     }
@@ -2107,6 +2126,9 @@ class DetachedDocument implements Idl.Document {
       const existing = this._topChildren.indexOf(node);
       if (existing >= 0) {
         rangeBeforeRemove(this, existing, node);
+        // Reposition iterators while _topChildren still holds the old
+        // neighbours (see removeChild).
+        runIteratorPreRemove(node);
         this._topChildren.splice(existing, 1);
         if (existing < idx) idx--;
       }
@@ -2137,6 +2159,9 @@ class DetachedDocument implements Idl.Document {
       throw new DOMException("removeChild: node is not a child of this document", "NotFoundError");
     }
     rangeBeforeRemove(this, idx, node);
+    // Iterators read siblings from _topChildren, so a synthetic doctype or a
+    // host node must reposition them before the splice detaches the node.
+    runIteratorPreRemove(node);
     this._topChildren.splice(idx, 1);
     // A synthetic doctype removal runs no wasm op, so bump the seq here.
     bumpMutationSeq();
@@ -2164,6 +2189,8 @@ class DetachedDocument implements Idl.Document {
     if (newNode === oldNode) return oldNode;
     const oldIdx = this._topChildren.indexOf(oldNode);
     rangeBeforeRemove(this, oldIdx, oldNode);
+    // Reposition iterators before the splice (see removeChild).
+    runIteratorPreRemove(oldNode);
     this._topChildren.splice(oldIdx, 1);
     if (oldNode.nodeType === DOCTYPE_NODE) {
       // A synthetic doctype's parent is bookkeeping only; drop it so the
@@ -2364,7 +2391,9 @@ class DetachedDocument implements Idl.Document {
     if (deep) {
       for (const child of this.childNodes) {
         if (child && typeof child.cloneNode === "function") {
-          c.append(cloneWrapper(child, true));
+          // appendChild handles a synthetic doctype (which the host cannot
+          // take) and stamps the clone's owner document.
+          c.appendChild(cloneWrapper(child, true));
         }
       }
     }
@@ -2481,6 +2510,7 @@ class DetachedDocument implements Idl.Document {
     attr._prefix = null;
     attr._localName = finalName;
     attr._ownerElement = null;
+    attr._ownerDocument = this;
     return attr;
   }
   // Traversal state is only the root, so the live document's factories work.
@@ -2899,11 +2929,21 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   createAttributeNS(namespaceURI: string | null, qualifiedName: string) {
     const ns = namespaceURI ? String(namespaceURI) : null;
     const qn = String(qualifiedName ?? "");
-    validateAttrName(qn);
-    // The NamespaceError checks setAttributeNS also makes.
+    // The prefix and local name are validated separately (DOM PR #1079): a
+    // prefix may contain "=", while a local name may not.
     const colon = qn.indexOf(":");
     const prefix = colon >= 0 ? qn.slice(0, colon) : null;
     const local = colon >= 0 ? qn.slice(colon + 1) : qn;
+    if (
+      !VALID_ATTRIBUTE_LOCAL_NAME.test(local) ||
+      (prefix !== null && !VALID_NAMESPACE_PREFIX.test(prefix))
+    ) {
+      throw new DOMException(
+        "createAttributeNS: '" + qn + "' is not a valid qualified name",
+        "InvalidCharacterError",
+      );
+    }
+    // The NamespaceError checks setAttributeNS also makes.
     if (prefix && !ns) {
       throw new DOMException("createAttributeNS: prefix without namespace", "NamespaceError");
     }

@@ -105,6 +105,7 @@ type PageNavigator = ShimNavigator & {
 const nativeEventTargetPrototype = ksGlobal.EventTarget?.prototype;
 const nativeEventTargetAdd = nativeEventTargetPrototype?.addEventListener;
 const nativeEventTargetRemove = nativeEventTargetPrototype?.removeEventListener;
+const nativeEventTargetDispatch = nativeEventTargetPrototype?.dispatchEvent;
 const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const NativeTextDecoder = ksGlobal.TextDecoder;
 
@@ -136,6 +137,7 @@ const shimEventTargetMethods = new WeakMap<
   {
     addEventListener: CallableFunction;
     removeEventListener: CallableFunction;
+    dispatchEvent: CallableFunction;
   }
 >();
 
@@ -614,6 +616,27 @@ export function installGlobals(
         (win as any).screen = screenStub;
       } catch {}
     } catch {}
+    // Window keeps its own listener store, but page code must see EventTarget.prototype's
+    // methods so a call with another receiver targets that receiver.
+    // https://dom.spec.whatwg.org/#interface-eventtarget
+    const windowEventTargetMethods = {
+      addEventListener: win.addEventListener,
+      removeEventListener: win.removeEventListener,
+      dispatchEvent: win.dispatchEvent,
+    };
+    const windowPrototype = Object.getPrototypeOf(win as object);
+    // Nullish receivers are the global per WebIDL, and window.ts's handler accessors call the
+    // raw window object, which the proxy's methods must still answer for.
+    const isWindowReceiver = (receiver: unknown): boolean => {
+      if (receiver === null || receiver === undefined) return true;
+      if (receiver === win || receiver === globalThis) return true;
+      if (typeof receiver !== "object") return false;
+      try {
+        return Object.getPrototypeOf(receiver) === windowPrototype;
+      } catch {
+        return false;
+      }
+    };
     // Publish through the shim-global view, not WorkerGlobalScope's typed event methods.
     ksGlobalByKey.addEventListener = win.addEventListener.bind(win);
     ksGlobalByKey.removeEventListener = win.removeEventListener.bind(win);
@@ -1484,41 +1507,56 @@ export function installGlobals(
       if (!shimMethods) {
         const addEventListener = shimProto.addEventListener;
         const removeEventListener = shimProto.removeEventListener;
-        if (typeof addEventListener === "function" && typeof removeEventListener === "function") {
-          shimMethods = { addEventListener, removeEventListener };
+        const dispatchEvent = shimProto.dispatchEvent;
+        if (
+          typeof addEventListener === "function" &&
+          typeof removeEventListener === "function" &&
+          typeof dispatchEvent === "function"
+        ) {
+          shimMethods = { addEventListener, removeEventListener, dispatchEvent };
           shimEventTargetMethods.set(shimProto, shimMethods);
         }
       }
-      // Native receivers keep workerd's listener store; shim receivers use the page implementation.
-      for (const name of ["addEventListener", "removeEventListener"] as const) {
+      // The window keeps its listener store, native receivers keep workerd's, and shim
+      // receivers use the page implementation.
+      for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"] as const) {
         const descriptor = Object.getOwnPropertyDescriptor(shimProto, name);
         const shimMethod = shimMethods?.[name];
+        const windowMethod = windowEventTargetMethods[name];
         const nativeMethod =
-          name === "addEventListener" ? nativeEventTargetAdd : nativeEventTargetRemove;
-        if (typeof shimMethod !== "function" || typeof nativeMethod !== "function") continue;
+          name === "addEventListener"
+            ? nativeEventTargetAdd
+            : name === "removeEventListener"
+              ? nativeEventTargetRemove
+              : nativeEventTargetDispatch;
+        if (typeof shimMethod !== "function" || typeof windowMethod !== "function") continue;
+        const callOn = (receiver: unknown, args: IArguments): unknown => {
+          if (isWindowReceiver(receiver)) return Reflect.apply(windowMethod, win, args);
+          if (
+            typeof nativeMethod === "function" &&
+            nativeEventTargetPrototype &&
+            objectIsPrototypeOf.call(nativeEventTargetPrototype, receiver as object)
+          ) {
+            return Reflect.apply(nativeMethod, receiver, args);
+          }
+          return Reflect.apply(shimMethod, receiver, args);
+        };
         const bridge =
           name === "addEventListener"
             ? function addEventListener(this: unknown, _type: unknown, _listener: unknown) {
-                return Reflect.apply(
-                  nativeEventTargetPrototype &&
-                    objectIsPrototypeOf.call(nativeEventTargetPrototype, this as object)
-                    ? nativeMethod
-                    : shimMethod,
-                  this,
-                  arguments,
-                );
+                return callOn(this, arguments);
               }
-            : function removeEventListener(this: unknown, _type: unknown, _listener: unknown) {
-                return Reflect.apply(
-                  nativeEventTargetPrototype &&
-                    objectIsPrototypeOf.call(nativeEventTargetPrototype, this as object)
-                    ? nativeMethod
-                    : shimMethod,
-                  this,
-                  arguments,
-                );
-              };
+            : name === "removeEventListener"
+              ? function removeEventListener(this: unknown, _type: unknown, _listener: unknown) {
+                  return callOn(this, arguments);
+                }
+              : function dispatchEvent(this: unknown, _event: unknown) {
+                  return callOn(this, arguments);
+                };
         Object.defineProperty(shimProto, name, { ...descriptor, value: bridge });
+        // Page code reaches the same methods through the window and the global scope.
+        Reflect.set(win, name, bridge);
+        ksGlobalByKey[name] = bridge;
       }
       ksGlobal.EventTarget = built.EventTarget;
     }
@@ -5537,6 +5575,73 @@ export function installGlobals(
       "scheduler",
       ...Object.keys(indexedDbGlobals),
     ];
+    // Interface objects are own, non-enumerable window properties backed by a global accessor,
+    // so deleting one from the window removes the global binding too instead of revealing the
+    // shim global underneath. https://webidl.spec.whatwg.org/#interface-object
+    for (const name of [
+      "Event",
+      "CustomEvent",
+      "EventTarget",
+      "AbortController",
+      "AbortSignal",
+      "Node",
+      "Document",
+      "DOMImplementation",
+      "DocumentFragment",
+      "ProcessingInstruction",
+      "DocumentType",
+      "Element",
+      "Attr",
+      "CharacterData",
+      "Text",
+      "Comment",
+      "NodeIterator",
+      "TreeWalker",
+      "NodeFilter",
+      "NodeList",
+      "HTMLCollection",
+      "DOMTokenList",
+    ] as const) {
+      let value: unknown;
+      try {
+        value = ksGlobalByKey[name];
+      } catch {
+        continue;
+      }
+      if (value === undefined) continue;
+      try {
+        Object.defineProperty(globalThis, name, {
+          configurable: true,
+          enumerable: false,
+          get() {
+            const own = Reflect.getOwnPropertyDescriptor(win, name);
+            if (own === undefined) return undefined;
+            if ("value" in own) return own.value;
+            return own.get ? Reflect.apply(own.get, win, []) : undefined;
+          },
+          set(next: unknown) {
+            try {
+              Object.defineProperty(win, name, {
+                value: next,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            } catch {}
+          },
+        });
+      } catch {
+        continue;
+      }
+      try {
+        Object.defineProperty(win, name, {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      } catch {}
+    }
     const winOwnKeys = new Set(Reflect.ownKeys(win));
     for (const k of mirrorKeys) {
       // A sandboxed opaque origin installs throwing localStorage/sessionStorage accessors.

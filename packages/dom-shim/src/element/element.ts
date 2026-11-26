@@ -573,13 +573,20 @@ class Element extends NodeBase implements Idl.Element {
   }
   get tagName() {
     const ns = elemNs.get(this._id);
-    const isXmlDoc = xmlOwned.has(this._id);
+    const ownerDoc = this.ownerDocument;
+    // Only an HTML document uppercases an HTML-namespace qualified name. An
+    // XHTML page, a DOMParser XML result and an XMLDocument all keep its case.
+    // https://dom.spec.whatwg.org/#dom-element-tagname
+    const isXmlDoc =
+      xmlOwned.has(this._id) || (ownerDoc !== null && ownerDoc.contentType !== "text/html");
     if (ns) {
       if (isXmlDoc || ns.ns !== HTML_NS) {
         return ns.qname;
       }
       return ns.qname.replace(/[a-z]/g, (c) => c.toUpperCase());
     }
+    // Parser-created elements have no elemNs entry; XML keeps the parsed name.
+    if (isXmlDoc) return this._info.localName || this._info.nodeName;
     return this._info.nodeName;
   }
   get nodeName() {
@@ -969,26 +976,23 @@ class Element extends NodeBase implements Idl.Element {
     return true;
   }
   setAttributeNS(namespace: string | null, qualifiedName: string, value: string | Idl.TrustedType) {
-    // Limitation: DOM splits at the first colon, so "a:b:c" is valid there.
-    // This rejects it.
     // https://dom.spec.whatwg.org/#validate-and-extract
-    const qn = String(qualifiedName ?? "");
-    validateAttrName(qn);
-    const colonCount = (qn.match(/:/g) || []).length;
-    if (colonCount > 0) {
-      const ci = qn.indexOf(":");
-      if (colonCount > 1 || ci === 0 || ci === qn.length - 1) {
-        throw new DOMException(
-          "'" + qn + "' is not a valid qualified attribute name",
-          "InvalidCharacterError",
-        );
-      }
+    const qn = String(qualifiedName);
+    const colon = qn.indexOf(":");
+    const prefix = colon >= 0 ? qn.slice(0, colon) : null;
+    const localName = colon >= 0 ? qn.slice(colon + 1) : qn;
+    if (
+      (prefix !== null && (prefix.length === 0 || /[\u0000\t\n\f\r />:]/.test(prefix))) ||
+      localName.length === 0 ||
+      /[\u0000\t\n\f\r /=>]/.test(localName)
+    ) {
+      throw new DOMException(
+        "'" + qn + "' is not a valid qualified attribute name",
+        "InvalidCharacterError",
+      );
     }
     qualifiedName = qn;
     const ns = namespace ? String(namespace) : null;
-    const colon = qualifiedName.indexOf(":");
-    const prefix = colon >= 0 ? qualifiedName.slice(0, colon) : null;
-    const localName = colon >= 0 ? qualifiedName.slice(colon + 1) : qualifiedName;
     const customAttributeHook =
       ksInternals.customElementObservesAttribute?.(this, localName) &&
       typeof ksInternals.notifyCustomElementAttributeChanged === "function"
@@ -1219,6 +1223,7 @@ class Element extends NodeBase implements Idl.Element {
         cache.set(wasmKey, createdAttr);
         attr = createdAttr;
       }
+      attr._ownerDocument = ownerElement.ownerDocument;
       attr._value = value;
       attr._nodeValue = value;
       attr._textContent = value;
@@ -1294,6 +1299,9 @@ class Element extends NodeBase implements Idl.Element {
       attrInstances.set(this, cache);
     }
     attr._ownerElement = this;
+    // ownerDocument follows the owning element while attached; keep the last
+    // one so a detached attr still reports the document it last belonged to.
+    attr._ownerDocument = this.ownerDocument;
     cache.set(attr.name, attr);
     return previous;
   }
@@ -1557,11 +1565,15 @@ class Element extends NodeBase implements Idl.Element {
   getElementsByTagName(name: string) {
     const id = this._id;
     const qname = String(name);
+    // The document's HTML-ness is fixed when the collection is created, so a
+    // held list keeps its rules after its root moves to another document.
+    // https://dom.spec.whatwg.org/#concept-getelementsbytagname
+    const isHtmlDoc = this.ownerDocument?.contentType === "text/html";
     return makeHtmlCollection(() => {
       try {
         const cand = Array.from<Element>(scopedQuerySelectorAll(id, "*"));
         if (qname === "*") return cand;
-        return filterByQualifiedName(cand, qname);
+        return filterByQualifiedName(cand, qname, isHtmlDoc);
       } catch {
         return [];
       }
