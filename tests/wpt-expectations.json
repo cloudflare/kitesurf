@@ -10500,8 +10500,7 @@
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/xhr_responseType_document.html": {
-    "expected": "FAIL",
-    "reason": "doom-on-kitesurf fetch-backed XHR: send() performs a real fetch so the harness completes (was TIMEOUT). Remaining failures are deeper semantics (responseType document parsing / blob-XHR detail)."
+    "expected": "PASS"
   },
   "/dom/nodes/Document-createAttribute.html": {
     "expected": "PASS",
@@ -10599,12 +10598,10 @@
     "reason": null
   },
   "/dom/nodes/DocumentType-literal-xhtml.xhtml": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/DocumentType-literal.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/DocumentType-remove.html": {
     "expected": "PASS",
@@ -10689,8 +10686,7 @@
     "reason": null
   },
   "/dom/nodes/Element-getElementsByTagName-change-document-HTMLNess.html": {
-    "expected": "FAIL",
-    "reason": "Same-origin frames that carry <script> now take the OOPIF path, so the child's JS actually runs and can answer postMessage. Previously the script-detection ran on already-stripped HTML, so hasScript was always false and these hung or failed."
+    "expected": "PASS"
   },
   "/dom/nodes/Element-getElementsByTagName.html": {
     "expected": "PASS",
@@ -10729,8 +10725,7 @@
     "reason": null
   },
   "/dom/nodes/Element-matches.html": {
-    "expected": "FAIL",
-    "reason": "666/669 subtests pass after the dom/nodes cross-doc instanceof fix (2026-06-27) \u2014 was 570/601. Remaining 3: matches(null) / matches(undefined) trip a wasm selector-engine null-deref on the coerced \"null\" / \"undefined\" type-selector (spec says return false for non-matching tag), and one :target pseudo-class case that needs URL-fragment matching."
+    "expected": "PASS"
   },
   "/dom/nodes/Element-nextElementSibling-xhtml.xhtml": {
     "expected": "PASS",
@@ -10780,8 +10775,7 @@
     "expected": "PASS"
   },
   "/dom/nodes/Element-webkitMatchesSelector.html": {
-    "expected": "FAIL",
-    "reason": "663/669 subtests pass after the dom/nodes cross-doc instanceof fix (2026-06-27) \u2014 was 570/601. Same surface as Element-matches.html (webkitMatchesSelector aliases matches)."
+    "expected": "PASS"
   },
   "/dom/nodes/MutationObserver-attributes.html": {
     "expected": "PASS",
@@ -10919,8 +10913,7 @@
     "expected": "PASS"
   },
   "/dom/nodes/Node-nodeName-xhtml.xhtml": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Node-nodeName.html": {
     "expected": "PASS",
@@ -11022,8 +11015,7 @@
     "reason": "Uses iframe srcdoc to seed multiple document fixtures. Iframes out of scope."
   },
   "/dom/nodes/ParentNode-querySelector-All.html": {
-    "expected": "FAIL",
-    "reason": "kitesurf-iframes-phase2: 946/1975 subtests pass after mutable iframe contentDocument. Remaining 1029 need deeper Selectors-API surface (NS-qualified queries, computed style filtering)."
+    "expected": "PASS"
   },
   "/dom/nodes/ParentNode-querySelector-case-insensitive.html": {
     "expected": "PASS",
@@ -11086,8 +11078,7 @@
     "reason": null
   },
   "/dom/nodes/adoption.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/append-on-Document.html": {
     "expected": "PASS",
@@ -11153,8 +11144,7 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-14.htm": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/getElementsByClassName-15.htm": {
     "expected": "PASS",
@@ -11283,8 +11273,7 @@
     "reason": null
   },
   "/dom/nodes/querySelector-mixed-case.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/remove-and-adopt-thcrash.html": {
     "expected": "FAIL",
@@ -11559,8 +11548,7 @@
     "reason": null
   },
   "/dom/traversal/NodeIterator-removal.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/traversal/NodeIterator.html": {
     "expected": "PASS",
@@ -21042,8 +21030,7 @@
     "reason": "accesskey activation is not implemented; the test never gets its click"
   },
   "/uievents/keyboard/keypress-not-fired-for-modifier-shortcuts.html": {
-    "expected": "FAIL",
-    "reason": "3/4 subtests pass. The plain-key subtest loses a race the bridge creates: each key event is its own CDP round-trip, so the page gets a JS turn between the previous test's 'v' keyup and its sticky-modifier undo keyup, and that trailing keyup settles the next subtest's promise early"
+    "expected": "PASS"
   },
   "/uievents/legacy-domevents-tests/approved/dispatchEvent.click.checkbox.html": {
     "expected": "PASS",
@@ -21054,8 +21041,7 @@
     "reason": "input into an iframe is not routed to the child isolate"
   },
   "/uievents/mouse/layer-coords-transform.html": {
-    "expected": "FAIL",
-    "reason": "layerX/layerY are not implemented"
+    "expected": "PASS"
   },
   "/uievents/mouse/layout_change_should_fire_mouseover.html": {
     "expected": "FAIL",
