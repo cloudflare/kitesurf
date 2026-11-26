@@ -9886,8 +9886,8 @@
     "reason": "Flake under load."
   },
   "/dom/events/Event-dispatch-click.html": {
-    "expected": "TIMEOUT",
-    "reason": "Test calls .click() on various elements + asserts event ordering across capture/target/bubble phases. Some subtests use form submission and link navigation. Hangs on those."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/events/Event-dispatch-detached-click.html": {
     "expected": "PASS",
@@ -10007,8 +10007,8 @@
     "reason": null
   },
   "/dom/events/Event-timestamp-high-resolution.https.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined to actual"
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/events/Event-timestamp-safe-resolution.html": {
     "expected": "PASS",
@@ -10035,15 +10035,15 @@
     "reason": null
   },
   "/dom/events/EventListener-invoke-legacy.html": {
-    "expected": "TIMEOUT",
-    "reason": "Tests window.onerror and legacy event-listener-options-coercion semantics with promise_tests that await iframe.onload. Iframes out of scope."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/events/EventListenerOptions-capture.html": {
     "expected": "PASS",
     "reason": null
   },
   "/dom/events/EventTarget-add-listener-platform-object.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/events/EventTarget-add-remove-listener.any.html": {
@@ -10103,8 +10103,8 @@
     "reason": null
   },
   "/dom/events/event-global.html": {
-    "expected": "TIMEOUT",
-    "reason": "window.event global (legacy). We don't surface it; tests assert presence + value during event dispatch. Times out at promise_test waits."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/events/event-handler-attribute-replace-preserves-passive.html": {
     "expected": "PASS",
@@ -10211,7 +10211,7 @@
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-fired-to-document.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-fired-to-element-with-overscroll-behavior.html": {
@@ -10219,7 +10219,7 @@
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-fired-to-window.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-fires-for-repeat-key-ending-after-scroll-container-end-is-reached.html": {
@@ -10243,7 +10243,7 @@
     "reason": "Element.animate lets the scroll helpers' waitForCompositorReady() finish, so the test reaches a waitForScrollendEventNoTimeout() for a scroll kitesurf fires no scrollend for (touch drag, iframe wheel), and waits until the harness times out"
   },
   "/dom/events/scrolling/scrollend-event-handler-content-attributes.html": {
-    "expected": "TIMEOUT",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-not-fired-on-no-scroll.html": {
@@ -10390,8 +10390,8 @@
     "reason": null
   },
   "/dom/nodes/Comment-constructor.html": {
-    "expected": "FAIL",
-    "reason": "TIMEOUT before; FAIL now. Phase-2 cross-realm constructor exposure on iframe.contentWindow unblocked test progression but the cross-realm Comment constructor identity assertion still fails (Phase 3 / OOPIF for real per-realm identity)."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/nodes/Comment-in-doctype.xhtml": {
     "expected": "PASS",
@@ -10511,8 +10511,8 @@
     "reason": "Rebaselined 2026-11-26: createCDATASection coerces DOMString via String(data)."
   },
   "/dom/nodes/Document-createCDATASection.html": {
-    "expected": "TIMEOUT",
-    "reason": "createCDATASection only valid on XMLDocument; our path throws NotSupportedError on the HTML document but the test then constructs an XMLDocument via implementation.createDocument(null,'foo'). The createDocument response handling hangs."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/nodes/Document-createComment.html": {
     "expected": "PASS",
@@ -10822,8 +10822,8 @@
     "reason": null
   },
   "/dom/nodes/MutationObserver-textContent.html": {
-    "expected": "TIMEOUT",
-    "reason": "Flake under load."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/nodes/Node-appendChild-cereactions-vs-script.window.html": {
     "expected": "FAIL",
@@ -11066,8 +11066,8 @@
     "reason": null
   },
   "/dom/nodes/Text-constructor.html": {
-    "expected": "FAIL",
-    "reason": "TIMEOUT before; FAIL now. Same shape as Comment-constructor.html \u2014 cross-realm Text constructor identity needs OOPIF."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/nodes/Text-splitText.html": {
     "expected": "PASS",
@@ -11243,7 +11243,7 @@
     "reason": null
   },
   "/dom/nodes/insertion-removing-steps/insertion-removing-steps-iframe.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/insertion-removing-steps/insertion-removing-steps-script.window.html": {
@@ -11276,7 +11276,7 @@
     "expected": "PASS"
   },
   "/dom/nodes/remove-and-adopt-thcrash.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/remove-next-sibling-during-replace-with.html": {
@@ -20189,8 +20189,8 @@
     "reason": "1/14 subtests. caretPositionFromPoint retargeting for shadow boundaries not implemented."
   },
   "/shadow-dom/Document-prototype-currentScript.html": {
-    "expected": "TIMEOUT",
-    "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
+    "expected": "PASS",
+    "reason": null
   },
   "/shadow-dom/DocumentOrShadowRoot-prototype-elementFromPoint.html": {
     "expected": "FAIL",
@@ -20454,8 +20454,8 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/slotchange-customelements.html": {
-    "expected": "FAIL",
-    "reason": "slotchange doesn't fire on the custom element upgrade path (customElements.upgrade interaction with slot assignment)."
+    "expected": "PASS",
+    "reason": null
   },
   "/shadow-dom/slotchange-event.html": {
     "expected": "PASS",
@@ -21052,8 +21052,8 @@
     "reason": "re-appending the hovered element elsewhere must re-fire its boundary events to correct the mouseleave chain; we only track disconnection"
   },
   "/uievents/mouse/mouse_boundary_events_after_removing_last_over_element.html": {
-    "expected": "FAIL",
-    "reason": "1/2 subtests pass. The shadow-DOM subtest needs boundary events retargeted out of the shadow tree"
+    "expected": "PASS",
+    "reason": null
   },
   "/uievents/mouse/mouse_boundary_events_modifier_no_mouse_movement.html": {
     "expected": "FAIL",
@@ -21076,8 +21076,8 @@
     "reason": "clicking a non-focusable element must move focus through body; our implicit focus management blurs to null instead"
   },
   "/uievents/order-of-events/mouse-events/click-on-html.html": {
-    "expected": "FAIL",
-    "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; 0/1 subtests). First failing subtest: Clicking on the html element itself should fire a click event targeted at the ht \u2014 assert_equals: target of click event must be the html element expected Element node Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
+    "expected": "PASS",
+    "reason": null
   },
   "/uievents/order-of-events/mouse-events/mousemove-between.html": {
     "expected": "PASS",
@@ -24048,7 +24048,7 @@
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-applies-to-016.xht": {
@@ -24152,7 +24152,7 @@
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-visibility-collapse-002.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-conflict-element-001a.xht": {
@@ -24176,7 +24176,7 @@
     "reason": null
   },
   "/css/CSS2/tables/border-spacing-095.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/border-spacing-applies-to-016.xht": {
@@ -24188,7 +24188,7 @@
     "reason": null
   },
   "/css/CSS2/tables/caption-position-001.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/caption-side-applies-to-001.xht": {
@@ -24260,7 +24260,7 @@
     "reason": null
   },
   "/css/CSS2/tables/collapsing-border-model-003.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/collapsing-border-model-004.xht": {
@@ -24268,15 +24268,15 @@
     "reason": null
   },
   "/css/CSS2/tables/collapsing-border-model-007.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/collapsing-border-model-008.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/collapsing-border-model-009.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/collapsing-border-model-010a.xht": {
@@ -24320,7 +24320,7 @@
     "reason": null
   },
   "/css/CSS2/tables/empty-cells-applies-to-011.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/empty-cells-applies-to-012.xht": {
@@ -24332,7 +24332,7 @@
     "reason": null
   },
   "/css/CSS2/tables/empty-cells-applies-to-014.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/empty-cells-applies-to-016.xht": {
@@ -24340,7 +24340,7 @@
     "reason": null
   },
   "/css/CSS2/tables/empty-cells-applies-to-017.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-002a.xht": {
@@ -24668,11 +24668,11 @@
     "reason": "Rebaselined 2026-09-19: measures PASS on its fix pipeline and locally (byte-equal) once hoisted z-indexed boxes get their real offset on the first resolve (blitz-dom patch 0140). These reftests hide a red overlay under green with `position: absolute; z-index: -1`, which painted parent-relative on the first frame."
   },
   "/css/CSS2/tables/row-visibility-001.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/row-visibility-002.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-003a.xht": {
@@ -24700,7 +24700,7 @@
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-004e.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-007.xht": {
@@ -24760,67 +24760,67 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-059.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-060.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-061.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-062.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-063.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-064.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-065.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-066.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-067.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-068.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-069.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-070.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-071.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-072.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-073.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-074.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-075.xht": {
@@ -24832,11 +24832,11 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-077.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-078.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-079.xht": {
@@ -24848,19 +24848,19 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-081.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-082.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-083.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-084.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-085.xht": {
@@ -24896,91 +24896,91 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-093.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-094.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-095.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-096.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-097.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-098.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-099.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-100.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-101.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-102.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-103.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-104.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-105.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-106.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-107.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-108.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-109.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-110.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-111.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-112.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-113.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-114.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-115.xht": {
@@ -25016,131 +25016,131 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-123.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-124.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-125.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-126.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-127.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-128.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-129.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-130.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-131.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-132.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-133.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-134.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-135.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-136.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-137.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-138.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-139.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-140.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-141.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-142.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-143.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-144.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-145.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-146.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-147.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-148.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-149.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-150.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-151.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-152.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-153.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-154.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-155.xht": {
@@ -25152,19 +25152,19 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-157.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-158.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-159.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-160.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-161.xht": {
