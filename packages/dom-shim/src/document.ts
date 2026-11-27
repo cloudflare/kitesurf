@@ -1573,16 +1573,23 @@ class DOMImplementationCls implements Idl.DOMImplementation {
       enumerable: false,
     });
     const dt = this.createDocumentType("html", "", "");
-    const html = createElementInternal("html");
-    const head = createElementInternal("head");
+    // Stamp each node's owner document before it is inserted: insertion asks
+    // for `ownerDocument`, which otherwise falls back to a live window that a
+    // detached document does not have.
+    const owned = <T extends NodeBase>(node: T): T => {
+      nodeOwnerDoc.set(node, doc);
+      return node;
+    };
+    const html = owned(createElementInternal("html"));
+    const head = owned(createElementInternal("head"));
     // Only an omitted or undefined title skips the <title>. A given title,
     // even "", gets a Text child.
     if (title !== undefined) {
-      const titleEl = createElementInternal("title");
-      titleEl.appendChild(createTextNodeInternal(String(title)));
+      const titleEl = owned(createElementInternal("title"));
+      titleEl.appendChild(owned(createTextNodeInternal(String(title))));
       head.appendChild(titleEl);
     }
-    const body = createElementInternal("body");
+    const body = owned(createElementInternal("body"));
     html.appendChild(head);
     html.appendChild(body);
     // Seed the children directly instead of through appendChild's
@@ -1649,9 +1656,12 @@ class DOMImplementationCls implements Idl.DOMImplementation {
       // namespace, so tagName keeps its case.
       xmlOwned.add(root._id);
       fastpathMarkSpecial(root._id);
+      // Set the root's owner document before inserting it: insertion asks for
+      // `ownerDocument`, which otherwise falls back to a live window that a
+      // detached document does not have.
+      nodeOwnerDoc.set(root, doc);
       doc._host.appendChild(root);
       doc._topChildren.push(root);
-      nodeOwnerDoc.set(root, doc);
     }
     return doc;
   }
@@ -2313,6 +2323,20 @@ class DetachedDocument implements Idl.Document {
     if (this._baseUrl) {
       Object.defineProperty(c, "_baseUrl", {
         value: this._baseUrl,
+        enumerable: false,
+      });
+    }
+    // The clone keeps the creator's element mode: an HTML document clones to
+    // an HTML document, and an XML document keeps createDocument's namespace.
+    if (this._isHtml) {
+      Object.defineProperty(c, "_isHtml", {
+        value: true,
+        enumerable: false,
+      });
+    }
+    if (this._createElementNs !== undefined) {
+      Object.defineProperty(c, "_createElementNs", {
+        value: this._createElementNs,
         enumerable: false,
       });
     }
