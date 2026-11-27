@@ -51,10 +51,6 @@
     "expected": "FAIL",
     "reason": "auto: expect(received).toBe(expected) // Object.is equality / Expected: {\"_frameManager\": {\"_frameTree\": {}}, \"_hasStartedLoading\": true, \"_id\": \"9afd64947a148a1db0549b609a3e2ca6\", \"_lifecycleEvents\": Set …"
   },
-  "[elementhandle.test] ElementHandle specs ElementHandle.hover should work": {
-    "expected": "FAIL",
-    "reason": "auto: TypeError: cannot read properties of null (reading 'id') (unknown at :2:67) / <main> (unknown at :2:67) / __wbg_new_358857d90afd5a2d (file:///bundle/wasm-glue.js:6379:25)"
-  },
   "[elementhandle.test] ElementHandle specs ElementHandle.isIntersectingViewport should work": {
     "expected": "FAIL",
     "reason": "auto: expect(received).toBe(expected) // Object.is equality / Expected: false / Received: true"
@@ -278,10 +274,6 @@
   "[queryhandler.test] Query handler tests P selectors should work for ARIA selectors in multiple isolated worlds": {
     "expected": "SKIP",
     "reason": "auto: FAIL after 14.3s: Waiting for selector `[[[{\"name\":\"aria\",\"value\":\"world\"}]]]` failed"
-  },
-  "[queryhandler.test] Query handler tests P selectors should work with :hover": {
-    "expected": "FAIL",
-    "reason": "auto: Could not find element"
   },
   "[waittask.test] waittask specs Frame.waitForSelector Page.waitForSelector is shortcut for main frame": {
     "expected": "SKIP",
