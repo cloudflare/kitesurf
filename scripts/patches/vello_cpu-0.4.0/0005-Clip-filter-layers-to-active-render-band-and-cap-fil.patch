@@ -6,9 +6,9 @@ Subject: [PATCH] Clip filter layers to active render band and cap filter
 
 ---
  src/coarse/bucketer.rs          |  52 ++++++++++---
- src/dispatch/single_threaded.rs | 131 ++++++++++++++++++++++++++++++--
+ src/dispatch/single_threaded.rs | 133 ++++++++++++++++++++++++++++++--
  src/filter/context.rs           |  26 +++++--
- 3 files changed, 187 insertions(+), 22 deletions(-)
+ 3 files changed, 188 insertions(+), 23 deletions(-)
 
 diff --git a/src/coarse/bucketer.rs b/src/coarse/bucketer.rs
 index 5816168..8031149 100644
@@ -93,22 +93,23 @@ index 5816168..8031149 100644
                  }
              }
 diff --git a/src/dispatch/single_threaded.rs b/src/dispatch/single_threaded.rs
-index 6ec506f..57b4ecd 100644
+index 9ad407c..a1ab719 100644
 --- a/src/dispatch/single_threaded.rs
 +++ b/src/dispatch/single_threaded.rs
-@@ -110,11 +110,35 @@ impl SingleThreadedDispatcher {
+@@ -110,11 +110,36 @@ impl SingleThreadedDispatcher {
          encoded_paints: &[EncodedPaint],
          image_resolver: &dyn ImageResolver,
      ) {
 -        let mut filters =
 -            self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
-+        let band_y = if settings.source_y > 0 || target.height() < scene_height {
++        // vello_cpu 0.4 replaced the 0.3 `source_y` setting with a destination
++        // `offset`; the band's source row is the scene origin shifted into the
++        // target, i.e. `-offset.y`.
++        let source_y = u16::try_from(-settings.offset.1).unwrap_or(0);
++        let band_y = if source_y > 0 || target.height() < scene_height {
 +            Some((
-+                settings.source_y,
-+                settings
-+                    .source_y
-+                    .saturating_add(target.height())
-+                    .min(scene_height),
++                source_y,
++                source_y.saturating_add(target.height()).min(scene_height),
 +            ))
 +        } else {
 +            None
@@ -134,7 +135,7 @@ index 6ec506f..57b4ecd 100644
              &mut filters,
              target_init,
              encoded_paints,
-@@ -230,14 +254,69 @@ impl SingleThreadedDispatcher {
+@@ -228,14 +253,69 @@ impl SingleThreadedDispatcher {
          self.recorder.push_draw(draw, strips);
      }
 
@@ -204,7 +205,7 @@ index 6ec506f..57b4ecd 100644
          // We record filter layers upon "push", so nested filter layers get added after their
          // parents. Subsequent sibling filter layers also get added after the previous layer they
          // are composited into. Therefore, iterating in reverse order is enough to ensure that all
-@@ -250,13 +329,31 @@ impl SingleThreadedDispatcher {
+@@ -248,13 +328,31 @@ impl SingleThreadedDispatcher {
              else {
                  unreachable!("filter_layers only contains filter layers");
              };
@@ -237,7 +238,7 @@ index 6ec506f..57b4ecd 100644
              // TODO: See https://github.com/linebender/vello/pull/1701#discussion_r3400709986, explore
              // using pools for more resources.
              let mut pixmap = Pixmap::new(width, height);
-@@ -291,7 +388,7 @@ impl SingleThreadedDispatcher {
+@@ -288,7 +386,7 @@ impl SingleThreadedDispatcher {
              // #[cfg(all(debug_assertions, feature = "std", feature = "png"))]
              // save_filtered_layer_debug(&pixmap, id);
 
@@ -246,7 +247,7 @@ index 6ec506f..57b4ecd 100644
          }
 
          filter_ctx
-@@ -300,11 +397,16 @@ impl SingleThreadedDispatcher {
+@@ -297,11 +395,16 @@ impl SingleThreadedDispatcher {
      fn rasterize_backdrop_filter_layers<S: Simd, F: FineKernel<S>>(
          &self,
          simd: S,
@@ -263,7 +264,7 @@ index 6ec506f..57b4ecd 100644
          for id in self.recorder.backdrop_filter_layers.iter().copied() {
              let RecordedLayerKind::BackdropFilter {
                  filter_data: filter_plan,
-@@ -314,12 +416,29 @@ impl SingleThreadedDispatcher {
+@@ -311,17 +414,33 @@ impl SingleThreadedDispatcher {
              else {
                  unreachable!("backdrop_filter_layers only contains backdrop filter layers");
              };
@@ -294,7 +295,12 @@ index 6ec506f..57b4ecd 100644
              let mut pixmap = Pixmap::new(width, height);
              let params = FineRenderParams {
                  scene_size: (width, height),
-@@ -360,7 +479,7 @@ impl SingleThreadedDispatcher {
+                 target_offset: (0, 0),
+-                source_y: 0,
+             };
+             let (root_nodes, root_init, root_blend) = match backdrop_root {
+                 Some(root_id) => (
+@@ -357,7 +476,7 @@ impl SingleThreadedDispatcher {
                  filter_plan.transform,
              );
 

@@ -4,21 +4,21 @@ Date: Tue, 24 Nov 2026 21:52:23 +0000
 Subject: [PATCH] Clamp drop-shadow dx and dy offsets
 
 ---
- src/filters.rs | 19 ++++++++++++-------
- 1 file changed, 12 insertions(+), 7 deletions(-)
+ src/filters.rs | 21 ++++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
 
 diff --git a/src/filters.rs b/src/filters.rs
-index 4b52412..8cfd869 100644
+index 1eaeb17..32c42d3 100644
 --- a/src/filters.rs
 +++ b/src/filters.rs
-@@ -27,13 +27,18 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
-             std_deviation: blur.std_deviation.clamp(0.0, 256.0),
-             edge_mode: convert_edge_mode(blur.edge_mode),
-         },
+@@ -30,13 +30,20 @@ pub(crate) fn convert_filter_effect(effect: &FilterEffect) -> Option<FilterPrimi
+         FilterEffect::DropShadow(shadow) if shadow.std_deviation_x != shadow.std_deviation_y => {
+             return None;
+         }
 -        FilterEffect::DropShadow(shadow) => FilterPrimitive::DropShadow {
 -            dx: shadow.dx,
 -            dy: shadow.dy,
--            std_deviation: shadow.std_deviation.clamp(0.0, 256.0),
+-            std_deviation: shadow.std_deviation_x.clamp(0.0, 256.0),
 -            color: shadow.color,
 -            edge_mode: convert_edge_mode(shadow.edge_mode),
 -        },
@@ -29,7 +29,9 @@ index 4b52412..8cfd869 100644
 +            FilterPrimitive::DropShadow {
 +                dx: shadow.dx.clamp(-MAX_DROP_SHADOW_OFFSET_PX, MAX_DROP_SHADOW_OFFSET_PX),
 +                dy: shadow.dy.clamp(-MAX_DROP_SHADOW_OFFSET_PX, MAX_DROP_SHADOW_OFFSET_PX),
-+                std_deviation: shadow.std_deviation.clamp(0.0, MAX_DROP_SHADOW_OFFSET_PX),
++                std_deviation: shadow
++                    .std_deviation_x
++                    .clamp(0.0, MAX_DROP_SHADOW_OFFSET_PX),
 +                color: shadow.color,
 +                edge_mode: convert_edge_mode(shadow.edge_mode),
 +            }

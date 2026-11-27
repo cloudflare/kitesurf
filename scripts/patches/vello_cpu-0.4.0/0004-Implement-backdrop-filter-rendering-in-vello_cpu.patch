@@ -89,10 +89,10 @@ index cbc78ac..d1a33ae 100644
      fn flush(&mut self);
      fn rasterize(
 diff --git a/src/dispatch/multi_threaded.rs b/src/dispatch/multi_threaded.rs
-index b5a4d6e..e677c0f 100644
+index 3b4e5a8..fbcce2b 100644
 --- a/src/dispatch/multi_threaded.rs
 +++ b/src/dispatch/multi_threaded.rs
-@@ -407,6 +407,7 @@ impl MultiThreadedDispatcher {
+@@ -406,6 +406,7 @@ impl MultiThreadedDispatcher {
              &self.strip_storage.strips,
              encoded_paints,
              &filters,
@@ -101,7 +101,7 @@ index b5a4d6e..e677c0f 100644
 
          let alpha_slots = self.alpha_storage.take();
 diff --git a/src/dispatch/single_threaded.rs b/src/dispatch/single_threaded.rs
-index e9d4d50..6ec506f 100644
+index 01d803d..9ad407c 100644
 --- a/src/dispatch/single_threaded.rs
 +++ b/src/dispatch/single_threaded.rs
 @@ -110,8 +110,16 @@ impl SingleThreadedDispatcher {
@@ -122,7 +122,7 @@ index e9d4d50..6ec506f 100644
          let params = FineRenderParams {
              scene_size: (scene_width, scene_height),
              target_offset: settings.offset,
-@@ -129,6 +137,7 @@ impl SingleThreadedDispatcher {
+@@ -128,6 +136,7 @@ impl SingleThreadedDispatcher {
              self.recorder.root_is_blend_target,
              encoded_paints,
              image_resolver,
@@ -130,7 +130,7 @@ index e9d4d50..6ec506f 100644
          );
      }
 
-@@ -144,6 +153,7 @@ impl SingleThreadedDispatcher {
+@@ -143,6 +152,7 @@ impl SingleThreadedDispatcher {
          root_is_blend_target: bool,
          encoded_paints: &[EncodedPaint],
          image_resolver: &dyn ImageResolver,
@@ -138,7 +138,7 @@ index e9d4d50..6ec506f 100644
      ) {
          let mut bucketer = self.bucketer.borrow_mut();
          bucketer.reset(viewport);
-@@ -154,6 +164,7 @@ impl SingleThreadedDispatcher {
+@@ -153,6 +163,7 @@ impl SingleThreadedDispatcher {
              &self.strip_storage.strips,
              encoded_paints,
              filter_ctx,
@@ -146,7 +146,7 @@ index e9d4d50..6ec506f 100644
          );
 
          let alpha_buffers = &[self.strip_storage.alphas.as_slice()];
-@@ -266,6 +277,7 @@ impl SingleThreadedDispatcher {
+@@ -263,6 +274,7 @@ impl SingleThreadedDispatcher {
                  false,
                  encoded_paints,
                  image_resolver,
@@ -154,7 +154,7 @@ index e9d4d50..6ec506f 100644
              );
 
              F::filter_layer(
-@@ -284,6 +296,73 @@ impl SingleThreadedDispatcher {
+@@ -281,6 +293,73 @@ impl SingleThreadedDispatcher {
 
          filter_ctx
      }
@@ -228,7 +228,7 @@ index e9d4d50..6ec506f 100644
  }
 
  impl Dispatcher for SingleThreadedDispatcher {
-@@ -418,6 +497,48 @@ impl Dispatcher for SingleThreadedDispatcher {
+@@ -415,6 +494,48 @@ impl Dispatcher for SingleThreadedDispatcher {
          }
      }
 
@@ -278,10 +278,10 @@ index e9d4d50..6ec506f 100644
          // Bucketer will be reset on demand, so no need to reset it here.
          self.recorder.reset(width, height);
 diff --git a/src/render.rs b/src/render.rs
-index a85fbbc..9887b4b 100644
+index b2a158d..99cfc73 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -645,6 +645,28 @@ impl RenderContext {
+@@ -661,6 +661,28 @@ impl RenderContext {
          self.push_layer(None, None, None, None, Some(filter));
      }
 

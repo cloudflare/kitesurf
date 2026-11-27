@@ -651,7 +651,10 @@ impl RecordingScene {
                 FilterEffect::GaussianBlur(_)
                 | FilterEffect::ColorMatrix(_)
                 | FilterEffect::DropShadow(_) => supported.push(&node.effect),
-                _ => {}
+                // Do not silently drop primitives from a multi-node filter graph
+                // (e.g. an SVG `<filter>` with feFlood/feOffset/feDisplacementMap)
+                // and run only the remaining subset.
+                _ => return,
             }
         }
         let Ok(count) = u8::try_from(supported.len()) else {
@@ -666,7 +669,7 @@ impl RecordingScene {
             match effect {
                 FilterEffect::GaussianBlur(blur) => {
                     self.w_u8(FILTER_GAUSSIAN_BLUR);
-                    self.w_f32(blur.std_deviation);
+                    self.w_f32(blur.std_deviation_x);
                     self.w_u8(encode_edge(blur.edge_mode));
                 }
                 FilterEffect::ColorMatrix(matrix) => {
@@ -679,7 +682,7 @@ impl RecordingScene {
                     self.w_u8(FILTER_DROP_SHADOW);
                     self.w_f32(shadow.dx);
                     self.w_f32(shadow.dy);
-                    self.w_f32(shadow.std_deviation);
+                    self.w_f32(shadow.std_deviation_x);
                     let [r, g, b, a] = shadow.color.components;
                     self.w_f32(r);
                     self.w_f32(g);

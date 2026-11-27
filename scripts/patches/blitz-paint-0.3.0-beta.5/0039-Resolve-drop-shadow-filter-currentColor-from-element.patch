@@ -9,21 +9,22 @@ Content-Transfer-Encoding: 8bit
 Pass the element's computed color to `convert_filters` so `filter: drop-shadow(...)`
 without an explicit color uses `currentColor` per CSS Filter Effects 1 §9.
 ---
- src/filters.rs | 19 ++++++++++++++-----
- src/render.rs  |  6 ++++--
- 2 files changed, 18 insertions(+), 7 deletions(-)
+ src/filters.rs | 20 +++++++++++++++-----
+ src/render.rs  |  7 +++++--
+ 2 files changed, 20 insertions(+), 7 deletions(-)
 
 diff --git a/src/filters.rs b/src/filters.rs
-index d7389f0..a066e13 100644
+index db9966f..6093405 100644
 --- a/src/filters.rs
 +++ b/src/filters.rs
-@@ -4,17 +4,25 @@ pub(crate) use style::computed_values::filter::single_value::T as StyloFilter;
-
+@@ -5,18 +5,27 @@ pub(crate) use style::computed_values::filter::single_value::T as StyloFilter;
  use anyrender::filters::{Filter, FilterEffect};
+ use kurbo::Rect;
 
--pub(crate) fn convert_filters(filters: &[StyloFilter]) -> Option<Filter> {
+-pub(crate) fn convert_filters(filters: &[StyloFilter], bounds: Rect) -> Option<Filter> {
 +pub(crate) fn convert_filters(
 +    filters: &[StyloFilter],
++    bounds: Rect,
 +    current_color: &AbsoluteColor,
 +) -> Option<Filter> {
      if filters.is_empty() {
@@ -35,6 +36,7 @@ index d7389f0..a066e13 100644
 +        filters
 +            .iter()
 +            .filter_map(|f| convert_single_filter(f, current_color)),
+         bounds,
      ))
  }
 
@@ -46,7 +48,7 @@ index d7389f0..a066e13 100644
      Some(match filter {
          StyloFilter::Blur(radius) => FilterEffect::blur(radius.px()),
          StyloFilter::Brightness(amount) => FilterEffect::brightness(amount.0),
-@@ -25,14 +33,15 @@ pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect
+@@ -27,14 +36,15 @@ pub(crate) fn convert_single_filter(filter: &StyloFilter) -> Option<FilterEffect
          StyloFilter::Opacity(amount) => FilterEffect::opacity(amount.0),
          StyloFilter::Saturate(amount) => FilterEffect::saturate(amount.0),
          StyloFilter::Sepia(amount) => FilterEffect::sepia(amount.0),
@@ -65,19 +67,21 @@ index d7389f0..a066e13 100644
          ),
          StyloFilter::Url(_) => return None,
 diff --git a/src/render.rs b/src/render.rs
-index 99a6a39..cd13110 100644
+index ed84ec8..7f152a7 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -622,8 +622,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
-                 // Save it so that the mask can be drawn untransformed by scroll offsets.
+@@ -819,9 +819,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                  let unscrolled_transform = cx.transform;
 
--                let filter = convert_filters(&effects.filter.0).map(Arc::new);
--                let backdrop_filter = convert_filters(&effects.backdrop_filter.0).map(Arc::new);
-+                let current_color = styles.clone_color();
-+                let filter = convert_filters(&effects.filter.0, &current_color).map(Arc::new);
-+                let backdrop_filter =
-+                    convert_filters(&effects.backdrop_filter.0, &current_color).map(Arc::new);
+                 let border_box = cx.frame.border_box_path().bounding_box();
+-                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
++                let current_color = cx.style.clone_color();
++                let filter =
++                    convert_filters(&effects.filter.0, border_box, &current_color).map(Arc::new);
+                 let backdrop_filter =
+-                    convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
++                    convert_filters(&effects.backdrop_filter.0, border_box, &current_color)
++                        .map(Arc::new);
 
                  // Adjust effect layer clip by filter expansion area
                  //

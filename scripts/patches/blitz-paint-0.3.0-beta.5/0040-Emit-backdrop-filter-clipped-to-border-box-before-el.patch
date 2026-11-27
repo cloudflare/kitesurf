@@ -9,10 +9,10 @@ Subject: [PATCH] Emit backdrop-filter clipped to border box before element
  1 file changed, 27 insertions(+), 2 deletions(-)
 
 diff --git a/src/render.rs b/src/render.rs
-index cd13110..dd415bf 100644
+index 7f152a7..d0a43e5 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -669,17 +669,42 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -866,18 +866,43 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                  effect_layer_clip.x1 += filter_expansion_area.x1;
                  effect_layer_clip.y1 += filter_expansion_area.y1;
 
@@ -21,7 +21,7 @@ index cd13110..dd415bf 100644
 +                // (including border-radius), before the element's own
 +                // background and descendants paint on top.
 +                // https://drafts.fxtf.org/filter-effects-2/#BackdropFilterProperty
-+                if !is_root_element
++                if self.context.root_element_id != Some(node_id)
 +                    && let Some(bf) = backdrop_filter
 +                {
 +                    let border_path = cx.frame.border_box_path();
@@ -48,6 +48,7 @@ index cd13110..dd415bf 100644
                      scene,
 -                    has_opacity || filter.is_some() || backdrop_filter.is_some(),
 +                    has_opacity || filter.is_some(),
+                     BlendMode::default(),
                      opacity,
                      cx.transform,
                      &effect_layer_clip,
@@ -56,4 +57,4 @@ index cd13110..dd415bf 100644
 +                    None,
                      |scene| {
                          let part_id = node_id.as_u64();
-                         // CSS Backgrounds 3 §2.11.2: once the root or body background has
+                         if paints_own_box {

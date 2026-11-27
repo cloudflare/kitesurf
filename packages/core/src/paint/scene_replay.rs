@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::panic::{self, RefUnwindSafe};
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::sync::Arc;
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -688,10 +689,12 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     aliased: bool,
     /// `on_rect_clip` marked the next clip or mask layer's clip as a rectangle.
     rect_clip: bool,
+    /// The scene carries a CSS filter; rect clips stay layers so filter outputs stay clipped.
+    has_filter: bool,
     /// CSS filter chain from `on_layer_filter` for the next `on_push_layer`.
-    pending_filter: Option<Arc<anyrender::Filter>>,
+    pending_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
     /// CSS backdrop-filter chain from `on_backdrop_filter` for the next `on_push_layer`.
-    pending_backdrop_filter: Option<Arc<anyrender::Filter>>,
+    pending_backdrop_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1018,7 +1021,10 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn rebuild_filter(effects: &[scene_decode::DecodedFilterEffect]) -> Option<anyrender::Filter> {
+fn rebuild_filter(
+    effects: &[scene_decode::DecodedFilterEffect],
+    bounds: kurbo::Rect,
+) -> Option<anyrender::Filter> {
     use anyrender::filters::{EdgeMode, FilterEffect};
     if effects.is_empty() {
         return None;
@@ -1031,8 +1037,8 @@ fn rebuild_filter(effects: &[scene_decode::DecodedFilterEffect]) -> Option<anyre
             _ => EdgeMode::Duplicate,
         }
     };
-    Some(anyrender::Filter::linear_list(effects.iter().map(
-        |effect| match *effect {
+    Some(anyrender::Filter::linear_list(
+        effects.iter().map(|effect| match *effect {
             scene_decode::DecodedFilterEffect::GaussianBlur {
                 std_deviation,
                 edge_mode,
@@ -1069,18 +1075,19 @@ fn rebuild_filter(effects: &[scene_decode::DecodedFilterEffect]) -> Option<anyre
                 }
                 e
             }
-        },
-    )))
+        }),
+        bounds,
+    ))
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     fn on_layer_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
-        self.pending_filter = rebuild_filter(effects).map(Arc::new);
+        self.pending_filter = Some(effects.to_vec());
     }
 
     fn on_backdrop_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
-        self.pending_backdrop_filter = rebuild_filter(effects).map(Arc::new);
+        self.pending_backdrop_filter = Some(effects.to_vec());
     }
 
     fn on_push_layer(
@@ -1092,15 +1099,27 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         clip_path: &[DecodedPathEl],
     ) {
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
-        let filter = self.pending_filter.take();
-        let backdrop_filter = self.pending_backdrop_filter.take();
+        let clip = bez_path(clip_path);
+        // anyrender's filter graph needs the painted content's bounds to size
+        // its filter region; the layer's clip is the content the filter sees.
+        let filter_bounds = clip.bounding_box();
+        let filter = self
+            .pending_filter
+            .take()
+            .and_then(|effects| rebuild_filter(&effects, filter_bounds))
+            .map(Arc::new);
+        let backdrop_filter = self
+            .pending_backdrop_filter
+            .take()
+            .and_then(|effects| rebuild_filter(&effects, filter_bounds))
+            .map(Arc::new);
         // The wire carries no clip fill rule (see RecordingScene::push_layer).
         self.scene.push_layer(
             Fill::NonZero,
             blend,
             alpha,
             affine(transform),
-            &bez_path(clip_path),
+            &clip,
             filter,
             backdrop_filter,
         );
@@ -1110,17 +1129,18 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
         let clip = self.next_clip;
         self.next_clip += 1;
+        // A clip the scan did not see (it stopped at a decode error) stays a layer.
+        let needs_layer = self.clip_needs_layer.get(clip).copied().unwrap_or(true);
         // A rect reaches the backend as a rect, which anyrender_vello_cpu clips without a
-        // layer, as it does when blitz-paint draws into it directly.
-        if std::mem::take(&mut self.rect_clip) {
+        // layer, as it does when blitz-paint draws into it directly. Skip that fast path
+        // for filtered scenes so composited filter outputs stay clipped.
+        if std::mem::take(&mut self.rect_clip) && !self.has_filter {
             let rect = bez_path(clip_path).bounding_box();
             self.scene
                 .push_clip_layer(Fill::NonZero, affine(transform), &rect);
             self.open_clip_paths.push(false);
             return;
         }
-        // A clip the scan did not see (it stopped at a decode error) stays a layer.
-        let needs_layer = self.clip_needs_layer.get(clip).copied().unwrap_or(true);
         let as_path = !needs_layer && is_whole_pixel_rect(transform, clip_path);
         if as_path {
             self.scene
@@ -1429,6 +1449,7 @@ pub(crate) fn replay_into<S: PaintScene>(
         glyph_text_pending: false,
         aliased: false,
         rect_clip: false,
+        has_filter: composition.has_filter,
         pending_filter: None,
         pending_backdrop_filter: None,
     };
