@@ -2,19 +2,19 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: bpereira <bpereira@cloudflare.com>
 Date: Tue, 24 Nov 2026 22:26:37 +0000
 Subject: [PATCH] Skip inherited SVG fill/stroke over own attributes and
- refresh responsive images on viewport resize
 
+ refresh responsive images on viewport resize
 ---
- src/document.rs       |   5 ++
- src/mutator.rs        | 194 +++++++++++++++++++++++++++++++++++-------
- src/node/serialize.rs | 136 ++++++++++++++++++-----------
- 3 files changed, 254 insertions(+), 81 deletions(-)
+ src/document.rs       |   5 +
+ src/mutator.rs        | 194 +++++++++++++++++++++++++++++++------
+ src/node/serialize.rs | 218 ++++++++++++++++++++++++++++++++----------
+ 3 files changed, 338 insertions(+), 79 deletions(-)
 
 diff --git a/src/document.rs b/src/document.rs
-index 3637929..9cf2c9c 100644
+index f6f2dd6..e395f93 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -594,6 +594,10 @@ pub struct BaseDocument {
+@@ -886,6 +886,10 @@ pub struct BaseDocument {
      /// requests for the same URL are queued here instead of starting new fetches.
      /// Value is a list of (node_id, image_type) pairs waiting for the image.
      pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
@@ -25,19 +25,19 @@ index 3637929..9cf2c9c 100644
 
      /// Nodes whose `background-image`/`mask-image` layers need flushing to
      /// dedicated storage on the node because their style changed (populated by
-@@ -804,6 +808,7 @@ impl BaseDocument {
-             linked_stylesheet_urls: BTreeMap::new(),
+@@ -1124,6 +1128,7 @@ impl BaseDocument {
              synced_base_epoch: 0,
+             style_text_epoch: 0,
              pending_images: HashMap::new(),
 +            responsive_image_urls: BTreeMap::new(),
              pending_style_image_nodes: Vec::new(),
              pending_critical_resources: HashSet::new(),
              controls_to_form: HashMap::new(),
 diff --git a/src/mutator.rs b/src/mutator.rs
-index fe9b584..6f2247f 100644
+index d2e801a..3213ab8 100644
 --- a/src/mutator.rs
 +++ b/src/mutator.rs
-@@ -1899,6 +1899,12 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -2203,6 +2203,12 @@ impl<'doc> DocumentMutator<'doc> {
          } else {
              1280.0
          };
@@ -50,7 +50,7 @@ index fe9b584..6f2247f 100644
 
          // Step 1: <picture><source> walk.
          if let Some(parent_id) = node.parent_id() {
-@@ -1924,15 +1930,24 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -2228,15 +2234,24 @@ impl<'doc> DocumentMutator<'doc> {
                          continue;
                      }
                      if let Some(media) = sibling.attr(local_name!("media"))
@@ -77,7 +77,7 @@ index fe9b584..6f2247f 100644
                              dpr,
                          )
                      {
-@@ -1948,6 +1963,8 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -2252,6 +2267,8 @@ impl<'doc> DocumentMutator<'doc> {
                  srcset,
                  node.attr(local_name!("sizes")),
                  viewport_width,
@@ -86,7 +86,7 @@ index fe9b584..6f2247f 100644
                  dpr,
              )
          {
-@@ -1997,7 +2014,23 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -2341,7 +2358,23 @@ impl<'doc> DocumentMutator<'doc> {
          {
              return;
          }
@@ -110,7 +110,7 @@ index fe9b584..6f2247f 100644
              if !raw_src.is_empty() {
                  // Fallible resolve. `img.src = "http://"`
                  // (or any unresolvable string) must put the element
-@@ -2704,9 +2737,18 @@ fn pick_srcset_candidate(srcset: &str) -> Option<String> {
+@@ -3060,9 +3093,18 @@ fn pick_srcset_candidate(srcset: &str) -> Option<String> {
      best.map(|(url, _)| url.to_string())
  }
 
@@ -129,7 +129,7 @@ index fe9b584..6f2247f 100644
      let trimmed = token.trim();
      if trimmed == "0" {
          return Some(0.0);
-@@ -2715,7 +2757,7 @@ fn parse_css_length_px(token: &str, viewport_width: f32) -> Option<f32> {
+@@ -3071,7 +3113,7 @@ fn parse_css_length_px(token: &str, viewport_width: f32) -> Option<f32> {
          .strip_prefix("calc(")
          .and_then(|rest| rest.strip_suffix(')'))
      {
@@ -138,7 +138,7 @@ index fe9b584..6f2247f 100644
      }
      let lower = trimmed.to_ascii_lowercase();
      if let Some(num) = lower.strip_suffix("px") {
-@@ -2738,23 +2780,31 @@ fn parse_css_length_px(token: &str, viewport_width: f32) -> Option<f32> {
+@@ -3094,23 +3136,31 @@ fn parse_css_length_px(token: &str, viewport_width: f32) -> Option<f32> {
 
  /// Evaluate a single binary `+`/`-` `calc(...)` expression in `sizes`, such as
  /// `calc(100vw - 32px)`.
@@ -178,7 +178,7 @@ index fe9b584..6f2247f 100644
      let inner = feature.trim();
      let inner = inner
          .strip_prefix('(')
-@@ -2763,6 +2813,24 @@ fn evaluate_media_feature(feature: &str, viewport_width: f32) -> bool {
+@@ -3119,6 +3169,24 @@ fn evaluate_media_feature(feature: &str, viewport_width: f32) -> bool {
          .trim();
      if let Some((name, value)) = inner.split_once(':') {
          let name = name.trim().to_ascii_lowercase();
@@ -203,7 +203,7 @@ index fe9b584..6f2247f 100644
          let Some(px) = parse_css_length_px(value, viewport_width) else {
              return true;
          };
-@@ -2770,54 +2838,64 @@ fn evaluate_media_feature(feature: &str, viewport_width: f32) -> bool {
+@@ -3126,54 +3194,64 @@ fn evaluate_media_feature(feature: &str, viewport_width: f32) -> bool {
              "min-width" => viewport_width >= px,
              "max-width" => viewport_width <= px,
              "width" => (viewport_width - px).abs() < 0.5,
@@ -285,7 +285,7 @@ index fe9b584..6f2247f 100644
                  matched = false;
                  break;
              }
-@@ -2829,7 +2907,12 @@ fn evaluate_media_condition(query: &str, viewport_width: f32) -> bool {
+@@ -3185,7 +3263,12 @@ fn evaluate_media_condition(query: &str, viewport_width: f32) -> bool {
  /// Parse an HTML `sizes` attribute into the effective source width in CSS pixels.
  /// Falls back to `viewport_width` (`100vw`) when empty or no entry parses.
  /// https://html.spec.whatwg.org/multipage/images.html#parsing-a-sizes-attribute
@@ -299,7 +299,7 @@ index fe9b584..6f2247f 100644
      for raw in sizes.split(',') {
          let entry = raw.trim();
          if entry.is_empty() {
-@@ -2854,7 +2937,9 @@ fn parse_sizes_attribute(sizes: &str, viewport_width: f32) -> f32 {
+@@ -3210,7 +3293,9 @@ fn parse_sizes_attribute(sizes: &str, viewport_width: f32) -> f32 {
          if px < 0.0 {
              continue;
          }
@@ -310,7 +310,7 @@ index fe9b584..6f2247f 100644
              return px;
          }
      }
-@@ -2894,6 +2979,8 @@ fn pick_srcset_candidate_for_viewport(
+@@ -3250,6 +3335,8 @@ fn pick_srcset_candidate_for_viewport(
      srcset: &str,
      sizes: Option<&str>,
      viewport_width: f32,
@@ -319,7 +319,7 @@ index fe9b584..6f2247f 100644
      dpr: f32,
  ) -> Option<String> {
      let mut width_candidates: Vec<(&str, f64)> = Vec::new();
-@@ -2950,7 +3037,7 @@ fn pick_srcset_candidate_for_viewport(
+@@ -3306,7 +3393,7 @@ fn pick_srcset_candidate_for_viewport(
      }
 
      let source_size = sizes
@@ -328,7 +328,7 @@ index fe9b584..6f2247f 100644
          .unwrap_or(viewport_width);
      let target_width = (source_size * dpr) as f64;
 
-@@ -2968,6 +3055,51 @@ fn pick_srcset_candidate_for_viewport(
+@@ -3324,6 +3411,51 @@ fn pick_srcset_candidate_for_viewport(
          .map(|(url, _)| (*url).to_string())
  }
 
@@ -381,10 +381,10 @@ index fe9b584..6f2247f 100644
  mod test {
      use style::media_queries::MediaType;
 diff --git a/src/node/serialize.rs b/src/node/serialize.rs
-index 93fc911..710e6b3 100644
+index 36b2364..0beb254 100644
 --- a/src/node/serialize.rs
 +++ b/src/node/serialize.rs
-@@ -344,57 +344,93 @@ impl Node {
+@@ -418,57 +418,179 @@ impl Node {
                          if blend != style::computed_values::mix_blend_mode::T::Normal {
                              style_stamp = Some(format!("mix-blend-mode:{}", blend.to_css_string()));
                          }
@@ -408,7 +408,7 @@ index 93fc911..710e6b3 100644
 -                                | "textPath"
 -                                | "use"
 -                        ) {
--                            let fill_kind = &style.clone_fill().kind;
+-                            let fill_kind = &style.get_fill().kind;
 -                            // Stylo does not feed SVG presentation attributes into computed fill,
 -                            // so only stamp when CSS produced a non-initial value (initial fill is
 -                            // opaque black). Leaving initial black unstamped preserves explicit
@@ -427,7 +427,6 @@ index 93fc911..710e6b3 100644
 -                                    crate::layout::construct::paint_attr(fill_kind, style)
 -                                {
 -                                    stamps.push(("fill", fill));
--                                }
 +                    }
 +                    // usvg only sees the serialized SVG snapshot, never the document
 +                    // stylesheet. Stamp computed fill and stroke on the snapshot root
@@ -451,12 +450,13 @@ index 93fc911..710e6b3 100644
 +                            | "textPath"
 +                            | "use"
 +                    ) {
-+                        let parent_styles = (nesting > 0)
-+                            .then(|| {
-+                                self.parent_id()
-+                                    .and_then(|pid| self.with(pid).primary_styles())
-+                            })
-+                            .flatten();
++                        // Compare against the DOM parent for the root `<svg>` too.
++                        // Its parent is the HTML ancestor it inherits from, so a
++                        // value the `<svg>` only inherited must not be stamped over
++                        // its own `fill=`/`stroke=` presentation attributes.
++                        let parent_styles = self
++                            .parent_id()
++                            .and_then(|pid| self.with(pid).primary_styles());
 +                        let same_paint_as_parent =
 +                            |kind: &style::values::generics::svg::SVGPaintKind<
 +                                style::values::computed::Color,
@@ -476,7 +476,37 @@ index 93fc911..710e6b3 100644
 +                                        )
 +                                    ) || ps.clone_color() == style.clone_color())
 +                            };
-+                        let fill_kind = &style.clone_fill().kind;
++                        let fill_kind = &style.get_fill().kind;
++                        // usvg resolves `currentColor` against a `color=`
++                        // presentation attribute on the `<svg>` or a `<g>`, which
++                        // Stylo never sees. Stamp the keyword on the snapshot root
++                        // instead of Stylo's computed color so that attribute wins;
++                        // descendants keep resolving their computed color.
++                        let paint_attr_for = |kind: &style::values::generics::svg::SVGPaintKind<
++                            style::values::computed::Color,
++                            style::values::computed::url::ComputedUrl,
++                        >| {
++                            if nesting == 0
++                                && matches!(
++                                    kind,
++                                    style::values::generics::svg::SVGPaintKind::Color(
++                                        style::values::generics::color::GenericColor::CurrentColor
++                                    )
++                                )
++                            {
++                                Some("currentColor".to_string())
++                            } else {
++                                crate::layout::construct::paint_attr(kind, style)
++                            }
++                        };
++                        let has_own_attr = |name: &str| {
++                            data.attrs()
++                                .iter()
++                                .any(|attr| *attr.namespace() == ns!() && &*attr.name.local == name)
++                        };
++                        let has_own_fill = has_own_attr("fill");
++                        let has_own_stroke = has_own_attr("stroke");
++                        let has_own_color = has_own_attr("color");
 +                        let fill_is_initial = matches!(
 +                            fill_kind,
 +                            style::values::generics::svg::SVGPaintKind::Color(
@@ -486,29 +516,33 @@ index 93fc911..710e6b3 100644
 +                                .raw_components()
 +                                == [0.0, 0.0, 0.0, 1.0]
 +                        );
-+                        let should_stamp_fill = match parent_styles.as_deref() {
-+                            Some(ps) => {
-+                                !same_paint_as_parent(fill_kind, &ps.clone_fill().kind, ps)
++                        let root_inherits_fill = nesting == 0
++                            && parent_styles.as_deref().is_some_and(|ps| {
++                                same_paint_as_parent(fill_kind, &ps.get_fill().kind, ps)
++                            });
++                        let should_stamp_fill = if nesting == 0 {
++                            // A root `<svg>` with its own `fill=` keeps it:
++                            // the value it only inherited from the HTML parent
++                            // must not be stamped over that attribute. Without
++                            // one, stamp any non-initial value (including an
++                            // inherited one) because usvg never sees the
++                            // document stylesheet.
++                            if root_inherits_fill {
++                                !has_own_fill && !fill_is_initial
++                            } else {
++                                // A rule targeting the `<svg>` itself wins over
++                                // its presentation attribute, so stamp even an
++                                // initial value when that attribute is present.
++                                !fill_is_initial || has_own_fill
 +                            }
-+                            None => !fill_is_initial,
-+                        };
-+                        if should_stamp_fill {
-+                            if let Some(fill) =
-+                                crate::layout::construct::paint_attr(fill_kind, style)
-+                            {
-+                                stamps.push(("fill", fill));
-+                            }
-+                        }
-+                        let stroke_kind = &style.clone_stroke().kind;
-+                        let stroke_is_none = matches!(
-+                            stroke_kind,
-+                            style::values::generics::svg::SVGPaintKind::None
-+                        );
-+                        let should_stamp_stroke = match parent_styles.as_deref() {
-+                            Some(ps) => {
-+                                !same_paint_as_parent(stroke_kind, &ps.clone_stroke().kind, ps)
++                        } else {
++                            match parent_styles.as_deref() {
++                                Some(ps) => {
++                                    !same_paint_as_parent(fill_kind, &ps.get_fill().kind, ps)
+                                 }
++                                None => !fill_is_initial,
                              }
--                            let stroke_kind = &style.clone_stroke().kind;
+-                            let stroke_kind = &style.get_stroke().kind;
 -                            if !matches!(
 -                                stroke_kind,
 -                                style::values::generics::svg::SVGPaintKind::None
@@ -517,14 +551,64 @@ index 93fc911..710e6b3 100644
 -                                    crate::layout::construct::paint_attr(stroke_kind, style)
 -                                {
 -                                    stamps.push(("stroke", stroke));
--                                }
-+                            None => !stroke_is_none,
++                        };
++                        if should_stamp_fill {
++                            if let Some(fill) = paint_attr_for(fill_kind) {
++                                stamps.push(("fill", fill));
++                            }
++                        }
++                        let stroke_kind = &style.get_stroke().kind;
++                        let stroke_is_none = matches!(
++                            stroke_kind,
++                            style::values::generics::svg::SVGPaintKind::None
++                        );
++                        let root_inherits_stroke = nesting == 0
++                            && parent_styles.as_deref().is_some_and(|ps| {
++                                same_paint_as_parent(stroke_kind, &ps.get_stroke().kind, ps)
++                            });
++                        let should_stamp_stroke = if nesting == 0 {
++                            // Same root rule as fill: a root `stroke=`
++                            // presentation attribute survives an inherited
++                            // value, but an inherited stroke still has to be
++                            // stamped when the root has no attribute of its own.
++                            if root_inherits_stroke {
++                                !has_own_stroke && !stroke_is_none
++                            } else {
++                                !stroke_is_none || has_own_stroke
++                            }
++                        } else {
++                            match parent_styles.as_deref() {
++                                Some(ps) => {
++                                    !same_paint_as_parent(stroke_kind, &ps.get_stroke().kind, ps)
+                                 }
++                                None => !stroke_is_none,
++                            }
 +                        };
 +                        if should_stamp_stroke {
-+                            if let Some(stroke) =
-+                                crate::layout::construct::paint_attr(stroke_kind, style)
-+                            {
++                            if let Some(stroke) = paint_attr_for(stroke_kind) {
 +                                stamps.push(("stroke", stroke));
++                            }
++                        }
++                        // usvg resolves the `currentColor` keyword against a
++                        // `color=` attribute and falls back to black without
++                        // one. Stamp the computed color (which includes any
++                        // inherited HTML `color`) beside a root keyword; an own
++                        // `<svg color>` still wins because it is left untouched.
++                        // The paint grammar serializes it to sRGB-legacy rgb(),
++                        // which usvg parses (unlike modern color syntax).
++                        if nesting == 0
++                            && !has_own_color
++                            && stamps.iter().any(|(name, value)| {
++                                matches!(*name, "fill" | "stroke") && value == "currentColor"
++                            })
++                        {
++                            if let Some(color) = crate::layout::construct::paint_attr(
++                                &style::values::generics::svg::SVGPaintKind::Color(
++                                    style::values::generics::color::GenericColor::CurrentColor,
++                                ),
++                                style,
++                            ) {
++                                stamps.push(("color", color));
                              }
                          }
                      }

@@ -2,6 +2,10 @@ From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Bernardo Pereira <bpereira@cloudflare.com>
 Date: Mon, 23 Nov 2026 10:02:46 +0000
 Subject: [PATCH] Stamp computed fill and stroke on inline SVG descendants for
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
  usvg
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -20,10 +24,10 @@ SVG2 §6.
  2 files changed, 54 insertions(+), 1 deletion(-)
 
 diff --git a/src/layout/construct.rs b/src/layout/construct.rs
-index 5b92f02..87058f6 100644
+index 47cb03f..3e83426 100644
 --- a/src/layout/construct.rs
 +++ b/src/layout/construct.rs
-@@ -168,7 +168,7 @@ fn resolve_css_attr_value(
+@@ -162,7 +162,7 @@ fn resolve_css_attr_value(
 
  /// Serialize a computed SVG paint back into an attribute usvg accepts.
  #[cfg(feature = "svg")]
@@ -33,10 +37,10 @@ index 5b92f02..87058f6 100644
          style::values::computed::Color,
          style::values::computed::url::ComputedUrl,
 diff --git a/src/node/serialize.rs b/src/node/serialize.rs
-index 65dad41..93fc911 100644
+index 596489a..36b2364 100644
 --- a/src/node/serialize.rs
 +++ b/src/node/serialize.rs
-@@ -344,6 +344,59 @@ impl Node {
+@@ -418,6 +418,59 @@ impl Node {
                          if blend != style::computed_values::mix_blend_mode::T::Normal {
                              style_stamp = Some(format!("mix-blend-mode:{}", blend.to_css_string()));
                          }
@@ -60,7 +64,7 @@ index 65dad41..93fc911 100644
 +                                | "textPath"
 +                                | "use"
 +                        ) {
-+                            let fill_kind = &style.clone_fill().kind;
++                            let fill_kind = &style.get_fill().kind;
 +                            // Stylo does not feed SVG presentation attributes into computed fill,
 +                            // so only stamp when CSS produced a non-initial value (initial fill is
 +                            // opaque black). Leaving initial black unstamped preserves explicit
@@ -81,7 +85,7 @@ index 65dad41..93fc911 100644
 +                                    stamps.push(("fill", fill));
 +                                }
 +                            }
-+                            let stroke_kind = &style.clone_stroke().kind;
++                            let stroke_kind = &style.get_stroke().kind;
 +                            if !matches!(
 +                                stroke_kind,
 +                                style::values::generics::svg::SVGPaintKind::None
