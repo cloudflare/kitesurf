@@ -87,15 +87,19 @@ then runs garbage collection after it stops a page isolate. Pages do not get
 Without the flag, the runtime stopped with a V8 out-of-memory error after about
 300 pages. With the flag, all 940 pages loaded and memory stayed below 4 GB.
 
-If you start `wrangler dev` directly, for example in a container, set the flag
+`pnpm run dev` also sets `--no-flush-liftoff-code`. Without it, each new page
+isolate compiles the engine's wasm again, and the old compiled code stays in
+memory.
+
+If you start `wrangler dev` directly, for example in a container, set the flags
 yourself. Run this from `packages/engine` and add your other options:
 
 ```bash
-MINIFLARE_WORKERD_V8_FLAGS=--expose-gc wrangler dev --env local
+MINIFLARE_WORKERD_V8_FLAGS="--expose-gc --no-flush-liftoff-code" wrangler dev --env local
 ```
 
 If you set `MINIFLARE_WORKERD_V8_FLAGS` for `pnpm run dev`, your value replaces
-the default. Include `--expose-gc` in it.
+the default. Include both flags in it.
 
 ## Run with Docker
 
