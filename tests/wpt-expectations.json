@@ -11189,7 +11189,7 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-20.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-21.htm": {
@@ -11197,7 +11197,7 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-22.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-23.htm": {
@@ -11209,7 +11209,7 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-25.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-26.htm": {
@@ -19260,6 +19260,62 @@
     "expected": "PASS",
     "reason": "Added HTMLTableCellElement.cellIndex getter: returns 0-based index in parent <tr>.cells, or -1 if no parent or parent is not an HTML-namespace <tr>."
   },
+  "/html/semantics/tabular-data/the-caption-element/caption_001.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/caption-methods.html": {
+    "expected": "FAIL",
+    "reason": "17 of 18 subtests pass. The cross-document subtest fails: an iframe document is a DOMParser document, so its caption is not an HTMLTableCaptionElement and the caption setter throws TypeError."
+  },
+  "/html/semantics/tabular-data/the-table-element/createTBody.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/delete-caption.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/remove-row.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/tBodies.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/tFoot.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/tHead.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-table-element/table-rows.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-tbody-element/deleteRow.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-tr-element/cells.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-tr-element/deleteCell.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-tr-element/rowIndex.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/tabular-data/the-tr-element/sectionRowIndex.html": {
+    "expected": "PASS",
+    "reason": null
+  },
   "/html/semantics/text-level-semantics/the-bdi-element/bdi-auto-dir-default.html": {
     "expected": "PASS",
     "reason": "bdi's dir=auto default resolves correctly. Was pinned on a 2-pixel antialiasing delta against fuzzy(maxDiff=0); now passes under the comparator's one-level floor."
@@ -19299,6 +19355,14 @@
   "/html/syntax/parsing/empty-doctype-ids.html": {
     "expected": "SKIP",
     "reason": "auto"
+  },
+  "/html/syntax/parsing/template/clearing-the-stack-back-to-a-given-context/clearing-stack-back-to-a-table-body-context.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/syntax/parsing/template/clearing-the-stack-back-to-a-given-context/clearing-stack-back-to-a-table-context.html": {
+    "expected": "PASS",
+    "reason": null
   },
   "/html/syntax/serializing-html-fragments/escaping.html": {
     "expected": "SKIP",
