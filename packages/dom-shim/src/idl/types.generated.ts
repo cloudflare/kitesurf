@@ -2125,17 +2125,17 @@ export interface HTMLTableColElement extends HTMLElement {
   width: string;
 }
 export interface HTMLTableElement extends HTMLElement {
-  // caption: HTMLTableCaptionElement | null;
-  // createCaption(): HTMLTableCaptionElement;
-  // deleteCaption(): void;
-  // tHead: HTMLTableSectionElement | null;
-  // createTHead(): HTMLTableSectionElement;
-  // deleteTHead(): void;
-  // tFoot: HTMLTableSectionElement | null;
-  // createTFoot(): HTMLTableSectionElement;
-  // deleteTFoot(): void;
-  // readonly tBodies: HTMLCollection;
-  // createTBody(): HTMLTableSectionElement;
+  caption: HTMLTableCaptionElement | null;
+  createCaption(): HTMLTableCaptionElement;
+  deleteCaption(): void;
+  tHead: HTMLTableSectionElement | null;
+  createTHead(): HTMLTableSectionElement;
+  deleteTHead(): void;
+  tFoot: HTMLTableSectionElement | null;
+  createTFoot(): HTMLTableSectionElement;
+  deleteTFoot(): void;
+  readonly tBodies: HTMLCollection;
+  createTBody(): HTMLTableSectionElement;
   readonly rows: HTMLCollection;
   insertRow(index?: number): HTMLTableRowElement;
   deleteRow(index: number): void;
@@ -2150,8 +2150,8 @@ export interface HTMLTableElement extends HTMLElement {
   cellSpacing: string;
 }
 export interface HTMLTableRowElement extends HTMLElement {
-  // readonly rowIndex: number;
-  // readonly sectionRowIndex: number;
+  readonly rowIndex: number;
+  readonly sectionRowIndex: number;
   readonly cells: HTMLCollection;
   insertCell(index?: number): HTMLTableCellElement;
   deleteCell(index: number): void;
