@@ -17,19 +17,14 @@ concurrency:
 
 # The e2e suite, the Playwright and Puppeteer lanes and the WPT gate run on bazelflare's executors.
 jobs:
-  # One job, so the Rust crates compile once: the tests and the dev build share one Bazel output
-  # tree, and the checks, the lint tests, the Rust host tests and the vitest suite one invocation.
-  ci:
+  # The vouch workflow labels PRs, but labels it adds with GITHUB_TOKEN do not trigger a labeled
+  # run, so this gate checks the author directly. The check, unit, lint and build jobs wait for it.
+  vouch:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 5
     permissions:
       contents: read
-      # Authenticates the job to bazelflare (bazel/bazelflare/credential-helper).
-      id-token: write
     steps:
-      # The vouch workflow labels PRs, but labels it adds with GITHUB_TOKEN do not trigger a
-      # labeled run, so this gate checks the author directly. A required check counts a
-      # skipped job as passing, so an unapproved PR must fail this job rather than skip it.
       - id: vouch
         name: Check author trust
         if: github.event_name == 'pull_request'
@@ -50,22 +45,36 @@ jobs:
         run: |
           echo "::error::This pull request is from an unvouched or denounced author. A maintainer must add the ci:approved label before CI runs."
           exit 1
+
+  # The check, unit, lint and build jobs run in parallel and rerun on their own. On bazelflare they
+  # share actions, so the Rust crates still compile once. A fork's pull request builds on the
+  # runner, so there each job compiles the crates it needs.
+  check:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Authenticates the job to bazelflare (bazel/bazelflare/credential-helper).
+      id-token: write
+    steps:
       - uses: actions/checkout@v4
       - id: setup
         uses: ./.github/actions/setup
         with:
           bazel-cache: "true"
           bazelflare: "true"
-      - run: pnpm install --frozen-lockfile
-      - run: bazel test --keep_going --test_output=errors //:check //:rust_lint //packages/core:host_tests //packages/engine:vitest
-      - run: pnpm run build
-      - name: Fail on generated drift
-        run: git diff --exit-code
-      - run: pnpm run format:check
-      - run: pnpm run lint:js
-      - run: bazel run //scripts:workspace_checks
+          pnpm-cache: "false"
+      - run: bazel test --keep_going --test_output=errors //:check
       - if: always()
         run: df -h /
+      # Every job restores this one entry, so fetch the other jobs' repositories into it as well.
+      - if: >-
+          !cancelled() && github.ref == 'refs/heads/main' && steps.setup.outputs.bazel-cache-key != ''
+          && steps.setup.outputs.bazel-cache-hit != 'true'
+        run: >-
+          bazel build --nobuild //:rust_lint //packages/core:host_tests //packages/engine:vitest
+          //packages/engine:dev_build //scripts:lint //scripts:workspace_checks
       # Only main saves, so PR runs cannot evict main's entry from the 10 GB repository quota. Save
       # after a failure too: the actions that did finish are still valid cache entries.
       - if: >-
@@ -76,9 +85,94 @@ jobs:
           path: ${{ steps.setup.outputs.bazel-cache-paths }}
           key: ${{ steps.setup.outputs.bazel-cache-key }}
 
+  unit:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Authenticates the job to bazelflare (bazel/bazelflare/credential-helper).
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+          pnpm-cache: "false"
+      - run: bazel test --keep_going --test_output=errors //packages/core:host_tests //packages/engine:vitest
+      - if: always()
+        run: df -h /
+
+  lint:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Authenticates the job to bazelflare (bazel/bazelflare/credential-helper).
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+      # lint:js resolves types from node_modules; without them it reports false errors.
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run format:check
+      - run: pnpm run lint:js
+      - run: bazel run //scripts:workspace_checks
+      - run: bazel test --keep_going --test_output=errors //:rust_lint
+      - if: always()
+        run: df -h /
+
+  build:
+    needs: vouch
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # Authenticates the job to bazelflare (bazel/bazelflare/credential-helper).
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: setup
+        uses: ./.github/actions/setup
+        with:
+          bazel-cache: "true"
+          bazelflare: "true"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+      - name: Fail on generated drift
+        run: git diff --exit-code
+      - if: always()
+        run: df -h /
+
+  # The main ruleset requires this check. A required check counts a skipped job as passing, so this
+  # job fails unless every job it needs succeeded, including when the vouch gate skips them.
+  ci:
+    if: ${{ !cancelled() }}
+    needs: [vouch, check, unit, lint, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::A job this check needs did not succeed: $RESULTS"
+              exit 1
+            fi
+          done
+
   # The e2e, wpt, playwright and puppeteer jobs are separate checks, rerun on their own when they
-  # flake; on bazelflare they share the ci job's actions, so the engine compiles once. They save no
-  # cache: the ci job saves the same key on main.
+  # flake; on bazelflare they share the other jobs' actions, so the engine compiles once. They save
+  # no cache: the check job saves the same key on main.
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 60
