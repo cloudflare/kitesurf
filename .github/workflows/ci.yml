@@ -18,7 +18,7 @@ concurrency:
 # The e2e suite, the Playwright and Puppeteer lanes and the WPT gate run on bazelflare's executors.
 jobs:
   # The vouch workflow labels PRs, but labels it adds with GITHUB_TOKEN do not trigger a labeled
-  # run, so this gate checks the author directly. The check, unit, lint and build jobs wait for it.
+  # run, so this gate checks the author directly. Every other job waits for it.
   vouch:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -172,8 +172,10 @@ jobs:
 
   # The e2e, wpt, playwright and puppeteer jobs are separate checks, rerun on their own when they
   # flake; on bazelflare they share the other jobs' actions, so the engine compiles once. They save
-  # no cache: the check job saves the same key on main.
+  # no cache: the check job saves the same key on main. The ruleset does not require them, so ci does
+  # not wait for them.
   e2e:
+    needs: vouch
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -200,6 +202,7 @@ jobs:
           if-no-files-found: ignore
 
   playwright:
+    needs: vouch
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -226,6 +229,7 @@ jobs:
           if-no-files-found: ignore
 
   puppeteer:
+    needs: vouch
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -252,6 +256,7 @@ jobs:
           if-no-files-found: ignore
 
   wpt:
+    needs: vouch
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
