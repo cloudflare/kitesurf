@@ -222,6 +222,31 @@ describe("Network.enable session ledger", () => {
     expect(new Set(seen.map((event) => event.sessionId))).toEqual(new Set(["sess-a"]));
   });
 
+  it("shows a request only to the sessions that got its events and the root session", () => {
+    const { tracker } = newTracker();
+    tracker.setEnabled("sess-a", true);
+    tracker.setEnabled("sess-b", true);
+    tracker.setTargetAttribution("frame-a", "loader-a", ["sess-a", "sess-a-quiet"]);
+    tracker.setTargetAttribution("frame-b", "loader-b", ["sess-b"]);
+    const id = tracker.beginRequest({
+      url: "https://example.test/private",
+      method: "GET",
+      headers: {},
+      type: "XHR",
+      initiator: { type: "other" },
+      loaderId: "loader-a",
+      frameId: "frame-a",
+    });
+    // A Network.enable after the request started does not make its id known to the session.
+    tracker.setEnabled("sess-a-quiet", true);
+
+    expect(tracker.requestVisibleTo(id, "sess-a")).toBe(true);
+    expect(tracker.requestVisibleTo(id, undefined)).toBe(true);
+    expect(tracker.requestVisibleTo(id, "sess-a-quiet")).toBe(false);
+    expect(tracker.requestVisibleTo(id, "sess-b")).toBe(false);
+    expect(tracker.requestVisibleTo("never-issued", undefined)).toBe(false);
+  });
+
   it("retains no response bodies while the domain is off", () => {
     const { tracker } = newTracker();
     const id = roundTrip(tracker);

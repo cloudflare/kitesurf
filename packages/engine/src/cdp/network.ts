@@ -126,7 +126,8 @@ export const networkDomain = defineDomain("Network", {
       const tracker = ctx.browser.networkEvents;
       // Chrome rejects an id it never issued. Kitesurf keeps fewer bodies than Chrome, so a known
       // request whose body it dropped answers empty rather than failing a read Chrome would serve.
-      if (!requestId || !tracker.knowsRequest(requestId)) {
+      // Another session's request is unknown to this one, as in Chrome.
+      if (!requestId || !tracker.requestVisibleTo(requestId, req.sessionId)) {
         throw new Error("No resource with given identifier found");
       }
       return tracker.getResponseBody(requestId) ?? { body: "", base64Encoded: false };
