@@ -4214,6 +4214,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       await scanFaces;
       bundleExec.push(`fonts-block:${Date.now() - fontsStart}ms`);
     }
+    if (
+      navigateOptions?.earlyScene &&
+      state.sandbox.scripts &&
+      (startupHasClassicRegular || startupModuleScriptCount > 0)
+    ) {
+      const earlySceneStart = nowMs();
+      await sendEarlyScene(navigateOptions.earlyScene);
+      bundleExec.push(`early-scene:${Math.round(nowMs() - earlySceneStart)}ms`);
+    }
     let scriptCount = 0;
     let legacyPlan: ReturnType<typeof planScripts> | null = null;
 
@@ -6450,6 +6459,27 @@ async function queryDomRecordScene(
   const rendered = renderQueryDomScene(preparation.context);
   if (rendered.kind === "response") return rendered.response;
   return finishQueryDomRecordScene(preparation.context, rendered);
+}
+
+// A scene stream's first frame of this document, recorded the way the stream records its own so
+// that its later records patch this one; it runs no frame callbacks, as no script has run yet.
+async function sendEarlyScene(request: { producer?: "client" }): Promise<void> {
+  try {
+    requireQueryDomDocument(state);
+    const reply = await queryDomRecordScene(state, {
+      ...(request.producer === "client" ? { producer: "client" } : {}),
+      sinceSeq: -1,
+      baseSeq: -1,
+      allowPartial: false,
+      inlineResources: true,
+    });
+    if (reply.scene && reply.scene.length > 0) {
+      sendUpstreamEvent({ event: "kitesurf.earlyScene", params: { reply } });
+      // The event leaves the isolate only when the page yields, and the scripts that follow may
+      // not yield until they have all run.
+      await nativeSleep(0);
+    }
+  } catch {}
 }
 
 function prepareQueryDomRecordScene(

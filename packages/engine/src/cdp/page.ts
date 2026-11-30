@@ -45,7 +45,7 @@ import {
 } from "../tty/nav-params.ts";
 import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
-import { wakeSceneStream } from "./scene-stream.ts";
+import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
   cancelAndRemoveTargetWheelQueues,
   findWheelQueues,
@@ -2617,6 +2617,7 @@ async function pushNavigateToPageScriptInner(
     const sessionStorageSeed = await sharedSessionStorage?.seed();
     const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
     const ps = pendingPageScript;
+    const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
     const raNavStart = ctx.analytics.now();
     const summary = await traceSpan(ctx.env.HOST_TRACER, "init.pagescript_navigate", async (s) => {
       const tracer = ctx.env.HOST_TRACER;
@@ -2678,6 +2679,7 @@ async function pushNavigateToPageScriptInner(
               viewportHeight: target.viewportHeight,
             }
           : {}),
+        ...(earlyScene ? { earlyScene } : {}),
       });
       ps.armAwaitLoad?.();
 
@@ -4678,6 +4680,10 @@ export function installUpstreamEventHandler(
           target.browserContextId,
         );
       }
+      return;
+    }
+    if (event === "kitesurf.earlyScene") {
+      deliverEarlyScene(ctx, target, generation, params.reply);
       return;
     }
     if (event === "kitesurf.paintDirty") {

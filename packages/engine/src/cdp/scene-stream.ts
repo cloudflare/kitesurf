@@ -12,11 +12,13 @@ import { z } from "zod";
 import type { DispatchCtx } from "./dispatch.ts";
 import type { BrowserState, CdpReplyBody, CdpRequest, CdpRequestOf, TargetState } from "./types.ts";
 import { stubQueryDom } from "./page-session.ts";
+import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 import {
   claimSceneAck,
   runSceneLoop,
   SCENE_HEARTBEAT_MS,
   wakeSceneFlow,
+  type RecordSceneReply,
   type SceneFlow,
 } from "../rbi.ts";
 import { getWheelQueue, stopAndRemoveWheelQueue, type WheelQueue } from "./wheel-queue.ts";
@@ -47,6 +49,7 @@ interface Stream {
   resources: DeliveredKeys;
   resourceGeneration: number;
   terminal: boolean;
+  text: boolean;
   ownerSessionId: string | undefined;
   wheelQueue: WheelQueue | null;
   warnedSceneBudget: boolean;
@@ -57,6 +60,79 @@ const streams = new WeakMap<BrowserState, Map<string, Stream>>();
 export function wakeSceneStream(browser: BrowserState, targetId: string): void {
   const stream = streams.get(browser)?.get(targetId);
   if (stream && !stream.closed) wakeSceneFlow(stream.flow);
+}
+
+// How a navigating document records the scene it sends before its scripts run, or null when no
+// stream follows the target and the document need not take one.
+export function earlySceneRequest(
+  browser: BrowserState,
+  targetId: string,
+): NonNullable<NavigateOptions["earlyScene"]> | null {
+  const stream = streams.get(browser)?.get(targetId);
+  if (!stream || stream.closed) return null;
+  return stream.text ? { producer: "client" } : {};
+}
+
+const EarlySceneReply = z.object({
+  scene: z.instanceof(Uint8Array),
+  resourceBatch: z.instanceof(Uint8Array).nullish(),
+  seq: z.number().int(),
+  scrollX: z.number().optional(),
+  scrollY: z.number().optional(),
+});
+
+// The scene a navigating document recorded before its scripts, handed to the target's stream
+// as the first record of `generation`; the stream drops it once it has recorded on its own.
+export function deliverEarlyScene(
+  ctx: DispatchCtx,
+  target: TargetState,
+  generation: number,
+  raw: unknown,
+): void {
+  const stream = streams.get(ctx.browser)?.get(target.targetId);
+  const parsed = EarlySceneReply.safeParse(raw);
+  if (!stream || stream.closed || !parsed.success) return;
+  if (target.navigateGeneration !== generation) return;
+  const reply = ownSceneReply(ctx, stream, parsed.data, ledgerFor(stream, generation));
+  stream.flow.early = { generation, reply };
+  wakeSceneFlow(stream.flow);
+}
+
+// The ledger of resources this stream has sent for one document; a new document starts empty.
+// A reply that settles after a navigation must not seed the successor's ledger.
+function ledgerFor(stream: Stream, generation: number): DeliveredKeys {
+  if (stream.resourceGeneration !== generation) {
+    stream.resourceGeneration = generation;
+    stream.resources = new DeliveredKeys();
+  }
+  return stream.resources;
+}
+
+// Both fields cross an untrusted RPC boundary: validate and copy before reading or calling
+// anything on them. No producer caps a scene or a getPaintResources batch.
+function ownSceneReply(
+  ctx: DispatchCtx,
+  stream: Stream,
+  reply: RecordSceneReply,
+  resources: DeliveredKeys,
+): RecordSceneReply {
+  const scene = engineOwnedBytes(reply.scene, MAX_CONCURRENT_READ_BYTES);
+  if (!scene) {
+    const oversized = oversizedSceneBytes(reply.scene);
+    if (oversized !== null) warnSceneBudget(stream, oversized);
+    return { ...reply, scene: new Uint8Array(0), resourceBatch: null };
+  }
+  const batch = engineOwnedBytes(reply.resourceBatch, MAX_CONCURRENT_READ_BYTES);
+  if (!batch || batch.length === 0) return { ...reply, scene, resourceBatch: null };
+  const fresh = dropAlreadySent(batch, resources);
+  if (fresh.length === 0) return { ...reply, scene, resourceBatch: null };
+  const supplied = supplyEngineResources(
+    fresh,
+    (hash) => getImageBytes(hash, ctx.connectionId),
+    (key) => getFontBytes(key, ctx.connectionId),
+  );
+  noteDelivered(supplied, resources);
+  return { ...reply, scene, resourceBatch: supplied };
 }
 
 export function stopSceneStreams(browser: BrowserState, targetId?: string): void {
@@ -331,6 +407,7 @@ export async function sceneStreamCommand(
     resourceGeneration: target.navigateGeneration,
     needInFlight: 0,
     terminal: terminal === true,
+    text,
     ownerSessionId: req.sessionId,
     wheelQueue: null,
     warnedSceneBudget: false,
@@ -359,13 +436,7 @@ export async function sceneStreamCommand(
       const generation = target.navigateGeneration;
       const ps = target.pageScript;
       if (!ps) throw new Error("page not ready");
-      // A delayed reply from the retired document must not seed the successor's ledger, and a
-      // reply that settles after navigation must not publish the old frame.
-      if (stream.resourceGeneration !== generation) {
-        stream.resourceGeneration = generation;
-        stream.resources = new DeliveredKeys();
-      }
-      const resources = stream.resources;
+      const resources = ledgerFor(stream, generation);
       const have = resources.pack();
       const recordArgs = {
         ...args,
@@ -373,6 +444,7 @@ export async function sceneStreamCommand(
         haveFonts: have.fonts,
       };
       const reply = await stubQueryDom(ps, "recordScene", recordArgs);
+      // A reply that settles after navigation must not publish the old frame.
       if (
         target.navigateGeneration !== generation ||
         target.pageScript !== ps ||
@@ -380,25 +452,7 @@ export async function sceneStreamCommand(
       ) {
         throw new Error("stale scene generation");
       }
-      // Both fields cross an untrusted RPC boundary: validate and copy before reading or
-      // calling anything on them. No producer caps a scene or a getPaintResources batch.
-      const scene = engineOwnedBytes(reply.scene, MAX_CONCURRENT_READ_BYTES);
-      if (!scene) {
-        const oversized = oversizedSceneBytes(reply.scene);
-        if (oversized !== null) warnSceneBudget(stream, oversized);
-        return { ...reply, scene: new Uint8Array(0), resourceBatch: null };
-      }
-      const batch = engineOwnedBytes(reply.resourceBatch, MAX_CONCURRENT_READ_BYTES);
-      if (!batch || batch.length === 0) return { ...reply, scene, resourceBatch: null };
-      const fresh = dropAlreadySent(batch, resources);
-      if (fresh.length === 0) return { ...reply, scene, resourceBatch: null };
-      const supplied = supplyEngineResources(
-        fresh,
-        (hash) => getImageBytes(hash, ctx.connectionId),
-        (key) => getFontBytes(key, ctx.connectionId),
-      );
-      noteDelivered(supplied, resources);
-      return { ...reply, scene, resourceBatch: supplied };
+      return ownSceneReply(ctx, stream, reply, resources);
     },
     { send },
     () => stream.closed || ctx.browser.wsClosing || !ctx.browser.targets.has(target.targetId),

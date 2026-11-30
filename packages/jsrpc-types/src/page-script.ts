@@ -91,6 +91,9 @@ export interface NavigateOptions {
   ttyCss?: string;
   ttyCellW?: number;
   ttyCellH?: number;
+  // Set while a scene stream follows the target: the page records one scene once it has parsed
+  // and its stylesheets are in, before its scripts run, and sends it as `kitesurf.earlyScene`.
+  earlyScene?: { producer?: "client" };
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -416,6 +419,9 @@ export interface UpstreamEvents {
     cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
   "kitesurf.paintDirty": Record<never, never>;
+  // The scene NavigateOptions.earlyScene asks for. The engine streams it as the document's first
+  // frame, since the navigation does not return until the document's scripts have run.
+  "kitesurf.earlyScene": { reply: QueryDomResult<"recordScene"> };
   // The wasm module trapped and is poisoned; `message` is the trap's.
   "kitesurf.wasmTerminated": { message: string };
   "kitesurf.postMessage": {

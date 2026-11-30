@@ -94,6 +94,9 @@ export interface SceneFlow {
   needFull: boolean;
   paintDirty?: boolean;
   wake?: () => void;
+  // The scene a document recorded before its scripts ran, which stands in for the first record
+  // of its generation; any other generation drops it.
+  early?: { generation: number; reply: RecordSceneReply };
 }
 
 export function wakeSceneFlow(flow: SceneFlow): void {
@@ -134,7 +137,7 @@ const MILLISECONDS_PER_SECOND = 1_000;
 // more adds latency, not frame rate.
 const MAX_SCENES_IN_FLIGHT = 2;
 
-type RecordSceneReply = QueryDomResult<"recordScene">;
+export type RecordSceneReply = QueryDomResult<"recordScene">;
 type RecordScene = (args: {
   producer?: "client";
   sinceSeq: number;
@@ -341,19 +344,24 @@ export async function runSceneLoop(
     // A wake arriving during the RPC must survive until the next record, even if
     // this reply says idle. That closes the arm/reply/sleep lost-wakeup window.
     flow.paintDirty = false;
+    const early = flow.early;
+    flow.early = undefined;
+    const takeEarly = early?.generation === generation && maxWireSeq < wireBase;
     try {
-      const p = recordScene({
-        ...(opts.text ? { producer: "client" as const } : {}),
-        sinceSeq: lastSeq,
-        allowPartial: !opts.text && opts.allowPartial !== false,
-        baseSeq: paintedSeq < 0 ? -1 : paintedSeq - wireBase,
-        inlineResources: true,
-        // Deployed isolates can defer timer wakes under CPU load, so each record also runs
-        // overdue rAF callbacks and timers; the scene stream doubles as the page's vsync.
-        pumpRaf: true,
-        frameIntervalMs: period,
-        armWake: opts.canIdle?.() !== false,
-      });
+      const p = takeEarly
+        ? Promise.resolve(early.reply)
+        : recordScene({
+            ...(opts.text ? { producer: "client" as const } : {}),
+            sinceSeq: lastSeq,
+            allowPartial: !opts.text && opts.allowPartial !== false,
+            baseSeq: paintedSeq < 0 ? -1 : paintedSeq - wireBase,
+            inlineResources: true,
+            // Deployed isolates can defer timer wakes under CPU load, so each record also runs
+            // overdue rAF callbacks and timers; the scene stream doubles as the page's vsync.
+            pumpRaf: true,
+            frameIntervalMs: period,
+            armWake: opts.canIdle?.() !== false,
+          });
       if (resetGeneration()) {
       } else if (!flushPending()) return;
       let heartbeatFailed = false;
