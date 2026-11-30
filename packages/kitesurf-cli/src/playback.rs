@@ -1170,21 +1170,23 @@ pub async fn play(
     let mut queued = VecDeque::new();
     let (manifest, bytes) =
         scene_host::artifact(&mut ws, &mut next_id, &mut queued, &mut diagnostics).await?;
-    let compile_start = Instant::now();
     diagnostics.log(format!(
         "compiling scene rasterizer ({} Wasm bytes)",
         bytes.len()
     ));
-    let mut raster = Raster::new(&bytes)?;
+    // Compiling takes as long as the engine's own start of the navigation, so it runs on a
+    // blocking thread while the page target is set up and navigated, and joins before replay.
+    let compiling = tokio::task::spawn_blocking(move || {
+        let compile_start = Instant::now();
+        let mut raster = Raster::new(&bytes).map_err(|error| error.to_string())?;
+        if mode == Mode::Ansi {
+            raster
+                .run(OP_ENABLE_ANSI, &[])
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>((raster, compile_start.elapsed()))
+    });
     let partial_scenes = mode == Mode::Kitty && manifest.retained_frames;
-    if mode == Mode::Ansi {
-        raster.run(OP_ENABLE_ANSI, &[])?;
-    }
-    diagnostics.log(format!(
-        "scene rasterizer ready ({}) in {:.1}s",
-        mode.slug(),
-        compile_start.elapsed().as_secs_f64()
-    ));
     let mut display_size = display.then(DisplaySize::new);
     let fallback_size = DisplaySize {
         cell_w: f64::from(ANSI_DEFAULT_CELL_WIDTH_PX),
@@ -1273,6 +1275,12 @@ pub async fn play(
         &mut queued,
     )
     .await?;
+    let (mut raster, compile_time) = compiling.await??;
+    diagnostics.log(format!(
+        "scene rasterizer ready ({}) in {:.1}s",
+        mode.slug(),
+        compile_time.as_secs_f64()
+    ));
     let _terminal = if display {
         Some(Terminal::enter()?)
     } else {
