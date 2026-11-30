@@ -24,6 +24,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const KEYRING_SERVICE: &str = "kitesurf-cli";
 const KEYRING_USER: &str = "cloudflare-oauth";
 const SCOPES: &str = "browser-rendering.write account-settings.read offline_access";
+const NO_SAVED_LOGIN: &str = "No usable Cloudflare login is saved. Run 'kitesurf login' first, or set KITESURF_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.";
 
 struct OAuth {
     client_id: String,
@@ -314,7 +315,7 @@ async fn refresh(
         None => None,
     };
     let Some(tokens) = tokens else {
-        eprintln!("Saved Cloudflare login could not be refreshed; signing in again.");
+        eprintln!("Saved Cloudflare login could not be refreshed.");
         *credentials = login.await?;
         return Ok(());
     };
@@ -335,6 +336,20 @@ pub async fn credentials() -> Result<(String, String)> {
     )
     .await?;
     Ok((credentials.account_id, credentials.access_token))
+}
+
+// For a caller that cannot wait on a browser, such as an MCP client holding `initialize`: the
+// saved login, refreshed when it can be, or an error that says how to sign in.
+pub async fn saved_credentials() -> Result<(String, String)> {
+    let oauth = OAuth::new()?;
+    let entry = oauth.entry()?;
+    let mut credentials = load_or_login(&entry, no_login()).await?;
+    refresh(&oauth, &entry, &mut credentials, now()?, no_login()).await?;
+    Ok((credentials.account_id, credentials.access_token))
+}
+
+async fn no_login() -> Result<Credentials> {
+    Err(NO_SAVED_LOGIN.into())
 }
 
 pub async fn login() -> Result<()> {
