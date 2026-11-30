@@ -216,6 +216,7 @@ import type { ScriptBundle } from "../eval/script-bundle.ts";
 import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
   LoadCompletion,
+  NavigateOptions,
   ReceivedUpstreamParams,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
@@ -2132,6 +2133,7 @@ async function pushNavigateToPageScriptInner(
   let scriptBundle: ScriptBundle | null = null;
   let wasmBake: WasmBake | null = null;
   let stylesheetPrefetch: PrefetchedStylesheets | null = null;
+  let prefetchedResourceTimings: NonNullable<NavigateOptions["resourceTimings"]> = [];
   try {
     stylesheetPrefetch = startStylesheetPrefetch({
       html,
@@ -2326,6 +2328,21 @@ async function pushNavigateToPageScriptInner(
           `[kitesurf-nav] speculative scripts baked ${insertedBake.length}/${speculativeUrls.length}`,
         );
       }
+      // Every external script this navigation fetched before the page parsed it has no Resource
+      // Timing entry of its own, so report one for each baked body.
+      const prefetchedUrls = new Set<string>();
+      for (const d of [...afterClassicPrefetch, ...speculativeFetched]) {
+        const src = d.resolvedSrc ?? d.src;
+        if (src && typeof d.prefetchedSource === "string" && !d.prefetchError && !d.blocked) {
+          prefetchedUrls.add(src);
+        }
+      }
+      prefetchedResourceTimings = [...prefetchedUrls].map((name) => ({
+        name,
+        initiatorType: "script",
+        startTime: 0,
+        duration: 0,
+      }));
       // Hash the bytes the page will fetch, before the walk rewrites them.
       const insertedDigests = await insertedSourceDigests(insertedBake);
       return {
@@ -2708,6 +2725,9 @@ async function pushNavigateToPageScriptInner(
         ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
         ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
         modulePreloadPins: preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
+        ...(prefetchedResourceTimings.length > 0
+          ? { resourceTimings: prefetchedResourceTimings }
+          : {}),
         // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
         scriptPolicy: {
           cspHeaders: target.docCsp ? [target.docCsp] : [],

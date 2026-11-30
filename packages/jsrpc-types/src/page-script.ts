@@ -87,6 +87,14 @@ export interface NavigateOptions {
   viewportMobile?: boolean;
   traced?: boolean;
   expectIframeInstalls?: boolean;
+  // Resource Timing entries for external scripts the engine prefetched before the page parsed
+  // them, which the page reports through `performance.getEntriesByType("resource")`.
+  resourceTimings?: Array<{
+    name: string;
+    initiatorType: string;
+    startTime: number;
+    duration: number;
+  }>;
   darkColorScheme?: boolean;
   ttyUaCss?: number;
   ttyCss?: string;
