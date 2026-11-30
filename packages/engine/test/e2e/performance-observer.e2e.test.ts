@@ -48,6 +48,26 @@ test("PerformanceObserver delivers marks and measures in a later task", async ({
   ]);
 });
 
+test("PerformanceObserver callback errors reach the page's error event", async ({ page }) => {
+  await setContent(page, "<p>observer</p>");
+  const result = await page.evaluate(async () => {
+    const messages: string[] = [];
+    window.addEventListener("error", (event) => {
+      messages.push(event.message);
+      event.preventDefault();
+    });
+    const observer = new PerformanceObserver(() => {
+      throw new Error("observer boom");
+    });
+    observer.observe({ type: "mark" });
+    performance.mark("m");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    observer.disconnect();
+    return messages;
+  });
+  expect(result).toEqual(["Uncaught Error: observer boom"]);
+});
+
 test("PerformanceObserver disconnect drops queued entries", async ({ page }) => {
   await setContent(page, "<p>observer</p>");
   const result = await page.evaluate(async () => {

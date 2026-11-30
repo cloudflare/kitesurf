@@ -57,6 +57,34 @@ test("document timelines read the animation frame's timestamp during the frame",
   }
 });
 
+// rAF timestamps and performance.now() must read the same clock; otherwise an animation loop
+// that compares them sees the whole epoch offset.
+test("requestAnimationFrame timestamps share performance.now's clock", async ({ page }) => {
+  await setContent(page, "<p>clock</p>");
+  const rows = (await page.evaluate(async () => {
+    const samples: { ts: number; now: number; timeline: number | null }[] = [];
+    for (let i = 0; i < 4; i++) {
+      samples.push(
+        await new Promise((resolve) =>
+          requestAnimationFrame((ts) =>
+            resolve({
+              ts,
+              now: performance.now(),
+              timeline: Number(document.timeline.currentTime),
+            }),
+          ),
+        ),
+      );
+    }
+    return samples;
+  })) as { ts: number; now: number; timeline: number | null }[];
+  for (const row of rows) {
+    const detail = JSON.stringify(row);
+    expect(Math.abs(row.ts - row.now), detail).toBeLessThan(1000);
+    expect(row.timeline!, detail).toBeCloseTo(row.ts, 2);
+  }
+});
+
 // Frame time comes from the clock page-script captured at load, so a page clock patch cannot
 // latch the timeline's high-water mark and freeze it.
 test("a page that replaces performance.now does not freeze document.timeline", async ({ page }) => {
