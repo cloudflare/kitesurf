@@ -10,14 +10,12 @@ css-grid-2 §12.5 step 2 sets an intrinsic track's growth limit to the
 largest min-content or max-content contribution of its span-1 items.
 The growth limit was only updated when that contribution was above zero,
 so a track that held only an empty item kept an infinite growth limit.
-Spanning items then treated it as unlimited and put their extra space
-into it instead of into the tracks that the new "distribute space to
-non-affected tracks" step should reach.
+Spanning items then treated it as unlimited and grew its growth limit
+instead of the other spanned tracks' growth limits.
 
-The final sizes rarely changed, because an infinite growth limit becomes
-the base size at the end of the algorithm, but css-grid/grid-model/
-grid-gutters-and-flex-content-001.html (WPT ed5a113c) puts a 1px and a
-51px overflow into the wrong column.
+With `repeat(2, minmax(0px, min-content))`, an empty item in the first
+column and a 40px item spanning both, the columns were 20px 20px; they
+are now 0px 40px, as in Chrome.
 
 Upstream Taffy (main) has the same `> 0.0` check.
 ---
@@ -25,7 +23,7 @@ Upstream Taffy (main) has the same `> 0.0` check.
  1 file changed, 6 insertions(+), 1 deletion(-)
 
 diff --git a/src/compute/grid/track_sizing.rs b/src/compute/grid/track_sizing.rs
-index c65bf04..94b017d 100644
+index 0bc62db..f738b66 100644
 --- a/src/compute/grid/track_sizing.rs
 +++ b/src/compute/grid/track_sizing.rs
 @@ -604,6 +604,11 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(

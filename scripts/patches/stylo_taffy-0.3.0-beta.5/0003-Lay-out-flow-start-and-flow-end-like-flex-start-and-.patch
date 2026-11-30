@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Mon, 30 Nov 2026 10:59:04 +0000
+Subject: [PATCH] Lay out flow-start and flow-end like flex-start and flex-end
+
+Stylo patch 0027 makes `flex-start` and `flex-end` compute to
+`flow-start` and `flow-end` (css-align-3, w3c/csswg-drafts#14052), its
+value aliases. Map the new keywords to Taffy's FLEX_START and FLEX_END,
+so content and item alignment lay out exactly as before. Without this,
+they fell through to `normal`.
+
+Drop this patch together with the Stylo one.
+---
+ src/convert.rs | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/src/convert.rs b/src/convert.rs
+index 7de87d2..52e6f76 100644
+--- a/src/convert.rs
++++ b/src/convert.rs
+@@ -485,9 +485,12 @@ pub fn content_alignment(
+         stylo::AlignFlags::END => taffy::AlignContent::END,
+         stylo::AlignFlags::LEFT => taffy::AlignContent::START,
+         stylo::AlignFlags::RIGHT => taffy::AlignContent::END,
+-        stylo::AlignFlags::FLEX_START => taffy::AlignContent::FLEX_START,
++        // `flow-start` and `flow-end` are what `flex-start` and `flex-end` compute to.
++        stylo::AlignFlags::FLEX_START | stylo::AlignFlags::FLOW_START => {
++            taffy::AlignContent::FLEX_START
++        }
+         stylo::AlignFlags::STRETCH => taffy::AlignContent::STRETCH,
+-        stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
++        stylo::AlignFlags::FLEX_END | stylo::AlignFlags::FLOW_END => taffy::AlignContent::FLEX_END,
+         stylo::AlignFlags::CENTER => taffy::AlignContent::CENTER,
+         stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContent::SPACE_BETWEEN,
+         stylo::AlignFlags::SPACE_AROUND => taffy::AlignContent::SPACE_AROUND,
+@@ -595,8 +598,11 @@ pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<ta
+         stylo::AlignFlags::AUTO => return None,
+         stylo::AlignFlags::NORMAL => return Some(taffy::AlignItems::NORMAL),
+         stylo::AlignFlags::STRETCH => taffy::AlignItems::STRETCH,
+-        stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
+-        stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,
++        // `flow-start` and `flow-end` are what `flex-start` and `flex-end` compute to.
++        stylo::AlignFlags::FLEX_START | stylo::AlignFlags::FLOW_START => {
++            taffy::AlignItems::FLEX_START
++        }
++        stylo::AlignFlags::FLEX_END | stylo::AlignFlags::FLOW_END => taffy::AlignItems::FLEX_END,
+         stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
+         stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
+         stylo::AlignFlags::START => taffy::AlignItems::START,
