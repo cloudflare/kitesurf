@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // handleWebSocket over a fake server socket: the order of the in-process hooks and the initial
-// page, teardown on close and error, the two deadlines, and a host hook that throws.
+// page, teardown, the two deadlines, a host hook that throws, and an extension's own commands.
 
 import { createExecutionContext } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,6 +11,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleWebSocket } from "../src/cdp/connection.ts";
 import { getTracker } from "../src/cdp/network-events-registry.ts";
 import type { DispatchCtx } from "../src/cdp/dispatch.ts";
+import { parseCdpRequest, type CdpRequest, type CdpResponse } from "../src/cdp/types.ts";
+import { isRecord } from "../src/guards.ts";
 import type { EngineHost } from "../src/host.ts";
 import { SESSION_ID_HEADER, type TelemetryEvent } from "../src/observability.ts";
 
@@ -141,5 +143,153 @@ describe("handleWebSocket", () => {
       ),
     ).rejects.toThrow("host hook failed");
     expect(server.accepted).toBe(0);
+  });
+});
+
+type Sent = { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
+
+function sent(server: FakeServer): Sent[] {
+  return server.sent.map((s) => JSON.parse(s) as Sent);
+}
+
+function clientSends(server: FakeServer, message: object): void {
+  server.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+}
+
+async function replyTo(server: FakeServer, id: number): Promise<Sent> {
+  return vi.waitFor(() => {
+    const reply = sent(server).find((m) => m.id === id);
+    if (!reply) throw new Error(`no reply to ${id} yet`);
+    return reply;
+  });
+}
+
+// Opens a tab with the commands a client would send, on the connection that asked, and answers
+// with what each command replied.
+const openTabHost: EngineHost = {
+  createCdpCommandExtension: () => async (ctx, req) => {
+    if (req.method !== "Kitesurf.openTab") return { handled: false };
+    const params = { url: "about:blank" };
+    const created = await ctx.dispatch({ id: -1, method: "Target.createTarget", params });
+    if (!("result" in created) || !isRecord(created.result)) return { handled: true, result: {} };
+    const targetId = String(created.result.targetId);
+    const attach = { targetId, flatten: true };
+    const attached = await ctx.dispatch({
+      id: -2,
+      method: "Target.attachToTarget",
+      params: attach,
+    });
+    return { handled: true, result: { created, attached } };
+  },
+};
+
+describe("a command extension's ctx.dispatch", () => {
+  it("runs commands on the extension's connection, and the client gets their events", async () => {
+    const server = fakeServer();
+    await handleWebSocket(
+      new Request("https://x/devtools/browser"),
+      {} as Env,
+      createExecutionContext(),
+      undefined,
+      { host: openTabHost },
+    );
+    clientSends(server, { id: 1, method: "Kitesurf.openTab" });
+    const { result } = await replyTo(server, 1);
+    const { created, attached } = result as Record<string, Sent>;
+    const targetId = (created?.result as { targetId: string }).targetId;
+    const sessionId = (attached?.result as { sessionId: string }).sessionId;
+    expect(created?.id).toBe(-1);
+    expect(createdTargetIds(server)).toContain(targetId);
+    expect(sent(server)).toContainEqual(
+      expect.objectContaining({
+        method: "Target.attachedToTarget",
+        params: expect.objectContaining({
+          sessionId,
+          targetInfo: expect.objectContaining({ targetId, attached: true }),
+        }),
+      }),
+    );
+    // The replies went to the extension alone, and the tab is the connection's own: its client
+    // lists it as attached.
+    expect(sent(server).filter((m) => m.id !== undefined && m.id < 0)).toEqual([]);
+    clientSends(server, { id: 2, method: "Target.getTargets" });
+    expect((await replyTo(server, 2)).result).toEqual({
+      targetInfos: expect.arrayContaining([expect.objectContaining({ targetId, attached: true })]),
+    });
+  });
+
+  it("works the same when an embedder drives the session in-process", async () => {
+    const server = fakeServer();
+    let send: ((req: CdpRequest) => Promise<CdpResponse>) | undefined;
+    await handleWebSocket(
+      new Request("https://x/devtools/browser"),
+      {} as Env,
+      createExecutionContext(),
+      undefined,
+      { host: openTabHost, onDispatch: (fn) => (send = fn) },
+    );
+    const parsed = parseCdpRequest(JSON.stringify({ id: 1, method: "Kitesurf.openTab" }));
+    if (!parsed.ok || !send) throw new Error("no in-process session");
+    const reply = await send(parsed.request);
+    const { attached } = (reply as { result: Record<string, Sent> }).result;
+    const sessionId = (attached?.result as { sessionId: string }).sessionId;
+    expect(sent(server)).toContainEqual(
+      expect.objectContaining({
+        method: "Target.attachedToTarget",
+        params: expect.objectContaining({ sessionId }),
+      }),
+    );
+  });
+
+  it.each([
+    ["the client", { id: 1, method: "Browser.close" }],
+    ["ctx.dispatch", { id: 1, method: "Kitesurf.closeBrowser" }],
+  ])("closes the socket after a Browser.close from %s", async (_, command) => {
+    const server = fakeServer();
+    const host: EngineHost = {
+      createCdpCommandExtension: () => async (ctx, req) => {
+        if (req.method !== "Kitesurf.closeBrowser") return { handled: false };
+        return { handled: true, result: await ctx.dispatch({ id: -1, method: "Browser.close" }) };
+      },
+    };
+    await handleWebSocket(
+      new Request("https://x/devtools/browser"),
+      {} as Env,
+      createExecutionContext(),
+      undefined,
+      { host },
+    );
+    clientSends(server, command);
+    await vi.waitFor(() =>
+      expect(server.closes).toEqual([{ code: 1000, reason: "Browser.close" }]),
+    );
+  });
+
+  it("leaves the idle deadline to the client's own messages", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer();
+    const host: EngineHost = {
+      createCdpCommandExtension: () => async (ctx, req) => {
+        if (req.method !== "Kitesurf.keepBusy") return { handled: false };
+        void (async () => {
+          for (let id = -1; id >= -6; id--) {
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            await ctx.dispatch({ id, method: "Target.getTargets" });
+          }
+        })();
+        return { handled: true, result: {} };
+      },
+    };
+    await handleWebSocket(
+      new Request("https://x/devtools/browser?ksIdleMs=1000"),
+      {} as Env,
+      createExecutionContext(),
+      undefined,
+      { host },
+    );
+    clientSends(server, { id: 1, method: "Kitesurf.keepBusy" });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(server.closes).toHaveLength(1);
+    expect(server.closes[0]?.reason).toMatch(/idle for 1000 ms/);
   });
 });

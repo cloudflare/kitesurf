@@ -88,6 +88,9 @@ export interface DispatchCtx {
   // The client this context acts for. Background work that captured the context keeps acting
   // for that client, even after it leaves.
   client: CdpClientState;
+  /** Runs `req` on this connection as if its client had sent it, Browser.close included; the reply
+   *  returns here and its events reach the client. Only client messages renew the idle deadline. */
+  dispatch: (req: EngineCdpCommandRequest) => Promise<CdpResponse>;
 }
 
 // These act on the browser context of a frame session's page, so they skip the OOPIF split

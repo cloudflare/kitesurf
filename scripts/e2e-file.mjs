@@ -83,6 +83,7 @@ function attempt(options, vitest, report, log) {
         ...process.env,
         KS_E2E_ENGINE_DIST: options.engineDist,
         KS_E2E_FIXTURES_DIST: options.fixturesDist,
+        KS_E2E_FILE: options.file,
         FORCE_COLOR: "0",
         NO_COLOR: "1",
         // Wrangler logs under the user's config directory by default, which a sandbox may not let
