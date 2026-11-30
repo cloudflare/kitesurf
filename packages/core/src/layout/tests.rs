@@ -10,6 +10,7 @@ mod box_decorations;
 mod display_none_release;
 mod float_cache_incremental;
 mod float_with_trailing_comment;
+mod flow_alignment;
 mod grid_minmax;
 mod hit_test_block_axis;
 mod hit_test_fixed_scroll;

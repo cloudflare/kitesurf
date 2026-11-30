@@ -4,6 +4,7 @@
 
 //! Tests for the style stage; they use crate internals.
 
+mod alignment_keywords;
 mod animation_clock;
 mod animation_fill_mode;
 mod calc_resolution;
