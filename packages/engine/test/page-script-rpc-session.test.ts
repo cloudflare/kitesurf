@@ -266,11 +266,46 @@ describe("PageScriptRpcSession", () => {
 
       await vi.advanceTimersByTimeAsync(999);
       expect(killed).toBe(false);
+      expect(fake.disposed).toBe(0);
       await vi.advanceTimersByTimeAsync(1);
       expect(killed).toBe(true);
+      expect(fake.disposed).toBe(1);
       expect(settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(settled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disposes a session that opens after retirement even if its close replies late", async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseOpen = () => {};
+      let acknowledgeClose = () => {};
+      const opening = new Promise<void>((resolve) => (releaseOpen = resolve));
+      const fake = makeFake({
+        onClose: () => new Promise<void>((resolve) => (acknowledgeClose = resolve)),
+      });
+      const s = openPageScriptRpcSession(fake.entrypoint, {
+        wrapOpen: async (open) => {
+          await opening;
+          return open();
+        },
+      });
+
+      s.close("target closed");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fake.entrypointDisposed).toBe(1);
+
+      releaseOpen();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(fake.disposed).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fake.disposed).toBe(1);
+      acknowledgeClose();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.disposed).toBe(1);
     } finally {
       vi.useRealTimers();
     }

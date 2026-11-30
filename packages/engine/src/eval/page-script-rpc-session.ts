@@ -376,10 +376,12 @@ export class PageScriptRpcSession implements PageScriptStub {
       const dispose = () => disposeStub(session);
       if (typeof session.close === "function") {
         try {
-          return Promise.resolve(session.close()).then(dispose, (err: unknown) => {
+          const closing = Promise.resolve(session.close()).catch((err: unknown) => {
             this.noteTransportDeath((err as Error)?.message ?? String(err));
-            dispose();
           });
+          // The session stub also keeps the host request open. Release it after the grace
+          // even if close never replies.
+          return settleTeardownWithin(closing).then(dispose);
         } catch {
           dispose();
           return Promise.resolve();
