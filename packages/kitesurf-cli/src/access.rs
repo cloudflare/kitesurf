@@ -29,11 +29,23 @@ pub type CdpSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl Connection {
     pub async fn resolve(backend: crate::cli::Backend) -> Result<Self> {
+        Self::resolve_with(backend, crate::oauth::credentials()).await
+    }
+
+    // For a caller that cannot wait on a browser sign-in: a missing or unusable saved login is
+    // an error, not the start of one.
+    pub async fn resolve_saved(backend: crate::cli::Backend) -> Result<Self> {
+        Self::resolve_with(backend, crate::oauth::saved_credentials()).await
+    }
+
+    async fn resolve_with(
+        backend: crate::cli::Backend,
+        saved: impl Future<Output = Result<(String, String)>>,
+    ) -> Result<Self> {
         match backend {
             crate::cli::Backend::Direct(server) => Self::direct(server, token()?),
             crate::cli::Backend::BrowserRun => {
-                Self::browser_run_from_env(|name| env::var(name).ok(), crate::oauth::credentials())
-                    .await
+                Self::browser_run_from_env(|name| env::var(name).ok(), saved).await
             }
         }
     }
@@ -98,6 +110,12 @@ impl Connection {
             crate::oauth::login_credentials(),
         ))
         .await
+    }
+
+    // `connect` without the sign-in a rejected saved login starts: the rejection is the caller's
+    // error to report.
+    pub async fn connect_saved(&self) -> Result<CdpSocket> {
+        self.connect_once().await
     }
 
     async fn connect_with_login(
@@ -327,6 +345,19 @@ mod tests {
             server.await.unwrap(),
             ["Bearer expired-token", "Bearer fresh-token"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_saved_only_connect_reports_the_rejection_without_signing_in() {
+        let (url, server) = handshake_server(vec![401]).await;
+        let mut connection = oauth_connection("expired-token").await;
+        connection.websocket = url;
+
+        let error = connection.connect_saved().await.unwrap_err();
+
+        assert!(matches!(error.downcast_ref::<tungstenite::Error>(),
+            Some(tungstenite::Error::Http(response)) if response.status().as_u16() == 401));
+        assert_eq!(server.await.unwrap(), ["Bearer expired-token"]);
     }
 
     #[tokio::test]
