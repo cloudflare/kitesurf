@@ -23,7 +23,7 @@ pub type PlaybackError = Box<dyn Error>;
 pub type PlaybackResult<T> = std::result::Result<T, PlaybackError>;
 
 pub(crate) type Result<T> = PlaybackResult<T>;
-pub(crate) use playback::{cache_directory, cdp_call, Diagnostics};
+pub(crate) use playback::{cdp_call, Diagnostics};
 pub(crate) use tokio_tungstenite::tungstenite::Message;
 
 const MIN_FPS: u8 = 1;
