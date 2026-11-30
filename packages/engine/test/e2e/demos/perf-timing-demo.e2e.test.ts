@@ -83,10 +83,10 @@ test("supports User Timing and navigation timing APIs", async ({ page }) => {
     } catch (error) {
       out.navStartMeasureErr = String(error);
     }
-    // The shim does not observe the main document's load milestones, so both readings are
-    // zero; measure() rejects a zero navigation timestamp as InvalidAccessError.
+    // Direct navigations have no redirect, so redirectStart/redirectEnd stay zero;
+    // measure() rejects a zero navigation timestamp as InvalidAccessError.
     try {
-      perf.measure("dcl-to-load", "domContentLoadedEventEnd", "loadEventEnd");
+      perf.measure("redirect-range", "redirectStart", "redirectEnd");
       out.dclToLoadErr = "no error";
     } catch (error) {
       out.dclToLoadErr = error && error.name;
@@ -178,7 +178,7 @@ test("measure with a missing mark throws SyntaxError", async ({ page }) => {
       performance.measure("bad", "nonexistent");
       return false;
     } catch (error) {
-      return error instanceof SyntaxError;
+      return error instanceof DOMException && error.name === "SyntaxError";
     }
   });
   expect(threw, "measure with a missing mark throws SyntaxError").toBe(true);

@@ -87,9 +87,22 @@ export interface FramePerformance {
 // keeps its own time origin, clock and legacy timing object.
 let createFramePerformanceImpl: (() => FramePerformance) | null = null;
 
+type DocumentTimingPhase =
+  | "domContentLoadedStart"
+  | "domContentLoadedEnd"
+  | "domComplete"
+  | "loadStart"
+  | "loadEnd";
+let markDocumentTimingImpl: ((phase: DocumentTimingPhase) => void) | null = null;
+
 /** Creates a Performance whose time origin is this frame's creation time. */
 export function createFramePerformance(): FramePerformance | null {
   return createFramePerformanceImpl === null ? null : createFramePerformanceImpl();
+}
+
+/** Records a main-document lifecycle milestone on `performance.timing`. */
+export function markDocumentPerformanceTiming(phase: DocumentTimingPhase): void {
+  markDocumentTimingImpl?.(phase);
 }
 
 type ObserverDeliveryOptions = { droppedEntriesCount?: number };
@@ -384,28 +397,29 @@ export function installPerformanceTimeline(
 
   const pageTimeline = createTimeline();
 
-  // navigationStart must be non-zero: measure() subtracts it from the other
-  // PerformanceTiming attributes and rejects a zero reading as InvalidAccessError.
+  // navigationStart and the pre-parse network milestones are non-zero once the
+  // document begins executing; redirect/unload stay 0 when unused, and DOM/load
+  // milestones stay 0 until their lifecycle events fire.
   const navigationStart = Math.floor(pageTimeOrigin);
   const timing: Record<string, number> = {
-    connectStart: 0,
-    connectEnd: 0,
+    connectStart: navigationStart,
+    connectEnd: navigationStart,
     domComplete: 0,
     domContentLoadedEventEnd: 0,
     domContentLoadedEventStart: 0,
     domInteractive: 0,
-    domLoading: 0,
-    domainLookupEnd: 0,
-    domainLookupStart: 0,
-    fetchStart: 0,
+    domLoading: navigationStart,
+    domainLookupEnd: navigationStart,
+    domainLookupStart: navigationStart,
+    fetchStart: navigationStart,
     loadEventEnd: 0,
     loadEventStart: 0,
     navigationStart,
     redirectEnd: 0,
     redirectStart: 0,
-    requestStart: 0,
-    responseEnd: 0,
-    responseStart: 0,
+    requestStart: navigationStart,
+    responseEnd: navigationStart,
+    responseStart: navigationStart,
     secureConnectionStart: 0,
     unloadEventEnd: 0,
     unloadEventStart: 0,
@@ -950,6 +964,22 @@ export function installPerformanceTimeline(
       this.#frameTiming.loadEventEnd = markedAt;
     }
   }
+
+  markDocumentTimingImpl = (phase: DocumentTimingPhase): void => {
+    const now = Math.max(navigationStart, Math.floor(Date.now()));
+    if (phase === "domContentLoadedStart") {
+      timing.domInteractive = now;
+      timing.domContentLoadedEventStart = now;
+    } else if (phase === "domContentLoadedEnd") {
+      timing.domContentLoadedEventEnd = now;
+    } else if (phase === "domComplete") {
+      timing.domComplete = now;
+    } else if (phase === "loadStart") {
+      timing.loadEventStart = Math.max(navigationStart + 1, now);
+    } else if (phase === "loadEnd") {
+      timing.loadEventEnd = Math.max(timing.loadEventStart || navigationStart + 1, now);
+    }
+  };
 
   createFramePerformanceImpl = () => {
     const frameTimeOrigin = Date.now();
