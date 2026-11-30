@@ -336,12 +336,53 @@ export function installPerformanceTimeline(
     }
   }
 
-  // The timeline itself. Marks and measures append here; observers read it for
-  // buffered delivery. `navigation` is the document's single navigation entry.
-  const entries: PerformanceEntry[] = [];
+  // Each Performance instance owns a timeline: the main document and every child frame keep
+  // separate entries. Marks and measures append here; observers read the main document's
+  // timeline for buffered delivery.
+  type PerformanceTimeline = {
+    entries: PerformanceEntry[];
+    /** Sorted view kept in sync while appends stay in time order; null when it must rebuild. */
+    sorted: PerformanceEntry[] | null;
+    /** startTime of the last entry in `sorted`, or -Infinity while `sorted` is null. */
+    sortedMaxStartTime: number;
+  };
+
+  const createTimeline = (): PerformanceTimeline => ({
+    entries: [],
+    sorted: [],
+    sortedMaxStartTime: -Infinity,
+  });
 
   const byStartTime = (a: PerformanceEntry, b: PerformanceEntry): number =>
     a.startTime - b.startTime;
+
+  const appendEntry = (timeline: PerformanceTimeline, entry: PerformanceEntry): void => {
+    timeline.entries.push(entry);
+    const sorted = timeline.sorted;
+    // Appending at or after the newest start time keeps the cached view sorted. Anything else
+    // (an explicit past startTime, a measure that ends before it starts) forces a rebuild.
+    if (sorted !== null && entry.startTime >= timeline.sortedMaxStartTime) {
+      sorted.push(entry);
+      timeline.sortedMaxStartTime = entry.startTime;
+      return;
+    }
+    timeline.sorted = null;
+    timeline.sortedMaxStartTime = -Infinity;
+  };
+
+  /** The cached sorted view. Callers must not mutate it; getEntries() copies before returning. */
+  const sortedEntries = (timeline: PerformanceTimeline): PerformanceEntry[] => {
+    let sorted = timeline.sorted;
+    if (sorted === null) {
+      sorted = timeline.entries.slice().sort(byStartTime);
+      timeline.sorted = sorted;
+      timeline.sortedMaxStartTime =
+        sorted.length > 0 ? sorted[sorted.length - 1].startTime : -Infinity;
+    }
+    return sorted;
+  };
+
+  const pageTimeline = createTimeline();
 
   // navigationStart must be non-zero: measure() subtracts it from the other
   // PerformanceTiming attributes and rejects a zero reading as InvalidAccessError.
@@ -387,11 +428,10 @@ export function installPerformanceTimeline(
     configurable: true,
   });
 
-  const sortedEntries = (): PerformanceEntry[] => entries.slice().sort(byStartTime);
-
-  const findMark = (markName: string): PerformanceEntry | null => {
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const entry = entries[index];
+  const findMark = (timeline: PerformanceTimeline, markName: string): PerformanceEntry | null => {
+    const timelineEntries = timeline.entries;
+    for (let index = timelineEntries.length - 1; index >= 0; index--) {
+      const entry = timelineEntries[index];
       if (entry.entryType === "mark" && entry.name === markName) return entry;
     }
     return null;
@@ -401,9 +441,10 @@ export function installPerformanceTimeline(
   // `start`/`end` string) to a timeline timestamp.
   const resolveMarkName = (
     markName: string,
+    timeline: PerformanceTimeline,
     receiverTiming: Readonly<Record<string, number>>,
   ): number => {
-    const mark = findMark(markName);
+    const mark = findMark(timeline, markName);
     if (mark) return mark.startTime;
     if (NAVIGATION_TIMING_MARKS.has(markName)) {
       const value = receiverTiming[markName];
@@ -426,9 +467,10 @@ export function installPerformanceTimeline(
   const resolveOptionTimestamp = (
     value: unknown,
     member: "start" | "end",
+    timeline: PerformanceTimeline,
     receiverTiming: Readonly<Record<string, number>>,
   ): number => {
-    if (typeof value === "string") return resolveMarkName(value, receiverTiming);
+    if (typeof value === "string") return resolveMarkName(value, timeline, receiverTiming);
     const timestamp = Number(value);
     if (!Number.isFinite(timestamp) || timestamp < 0) {
       throw new TypeError(
@@ -466,14 +508,20 @@ export function installPerformanceTimeline(
     return { startTime, detail: cloneDetail(options.detail) };
   }
 
-  const clearEntries = (entryType: string, name: unknown): void => {
+  const clearEntries = (timeline: PerformanceTimeline, entryType: string, name: unknown): void => {
     const wanted = name === undefined ? undefined : String(name);
-    for (let index = entries.length - 1; index >= 0; index--) {
-      const entry = entries[index];
+    let removed = false;
+    for (let index = timeline.entries.length - 1; index >= 0; index--) {
+      const entry = timeline.entries[index];
       if (entry.entryType !== entryType) continue;
       if (wanted !== undefined && entry.name !== wanted) continue;
-      entries.splice(index, 1);
+      timeline.entries.splice(index, 1);
+      removed = true;
     }
+    if (!removed) return;
+    // The cached sorted view still holds the removed entries.
+    timeline.sorted = null;
+    timeline.sortedMaxStartTime = -Infinity;
   };
 
   // --- PerformanceObserver --------------------------------------------------
@@ -604,7 +652,7 @@ export function installPerformanceTimeline(
     }
 
     _enqueueBuffered(entryType: string): void {
-      for (const entry of entries) {
+      for (const entry of pageTimeline.entries) {
         if (entry.entryType === entryType) this._pending.push(entry);
       }
       this._schedule();
@@ -661,36 +709,38 @@ export function installPerformanceTimeline(
   // Performance is an EventTarget in the page realm, so instanceof and listener registration
   // behave like a browser's; the token keeps page code from constructing one.
   const PERFORMANCE_TOKEN = Symbol("kitesurf-performance-token");
-  const performanceInstances = new WeakSet<object>();
   type PerformanceClock = {
     timeOrigin: number;
     now: () => number;
     timing: Record<string, number>;
+    timeline: PerformanceTimeline;
   };
   const performanceClocks = new WeakMap<object, PerformanceClock>();
   // WebIDL brand check: every operation and attribute throws on a foreign receiver.
-  const assertPerformance = (receiver: unknown): void => {
-    if (!performanceInstances.has(receiver as object)) throw new TypeError("Illegal invocation");
+  const performanceState = (receiver: unknown): PerformanceClock => {
+    const state = performanceClocks.get(receiver as object);
+    if (state === undefined) throw new TypeError("Illegal invocation");
+    return state;
   };
 
   class Performance extends host.EventTarget {
     constructor(token?: unknown, frameClock?: PerformanceClock) {
       super();
       if (token !== PERFORMANCE_TOKEN) throw new TypeError("Illegal constructor");
-      performanceInstances.add(this);
-      performanceClocks.set(this, frameClock ?? { timeOrigin: pageTimeOrigin, now: clock, timing });
+      performanceClocks.set(
+        this,
+        frameClock ?? { timeOrigin: pageTimeOrigin, now: clock, timing, timeline: pageTimeline },
+      );
     }
     get timeOrigin(): number {
-      assertPerformance(this);
-      return performanceClocks.get(this)?.timeOrigin ?? pageTimeOrigin;
+      return performanceState(this).timeOrigin;
     }
     now(): number {
-      assertPerformance(this);
-      return performanceClocks.get(this)?.now() ?? clock();
+      return performanceState(this).now();
     }
     // Default parameters (not `?`) keep `.length` at the WebIDL arity: `mark.length` is 1.
     mark(name: unknown, options: unknown = undefined): PerformanceMark {
-      assertPerformance(this);
+      const state = performanceState(this);
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.",
@@ -707,9 +757,9 @@ export function installPerformanceTimeline(
       }
       const entry = new PerformanceMark(markName, options, {
         token: MARK_START_TIME_TOKEN,
-        startTime: this.now(),
+        startTime: state.now(),
       });
-      entries.push(entry);
+      appendEntry(state.timeline, entry);
       notifyObservers(entry);
       return entry;
     }
@@ -718,7 +768,7 @@ export function installPerformanceTimeline(
       startOrOptions: unknown = undefined,
       endMark: unknown = undefined,
     ): PerformanceMeasure {
-      assertPerformance(this);
+      const state = performanceState(this);
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.",
@@ -726,7 +776,7 @@ export function installPerformanceTimeline(
       }
       const measureName = String(name);
       let startTime = 0;
-      let endTime = this.now();
+      let endTime = state.now();
       let detail: unknown;
       if (typeof startOrOptions === "object" && startOrOptions !== null) {
         const options = startOrOptions as Record<string, unknown>;
@@ -751,8 +801,12 @@ export function installPerformanceTimeline(
             "Failed to execute 'measure' on 'Performance': 'start', 'end' and 'duration' cannot all be specified.",
           );
         }
-        if (hasStart) startTime = resolveOptionTimestamp(options.start, "start", this.timing);
-        if (hasEnd) endTime = resolveOptionTimestamp(options.end, "end", this.timing);
+        if (hasStart) {
+          startTime = resolveOptionTimestamp(options.start, "start", state.timeline, state.timing);
+        }
+        if (hasEnd) {
+          endTime = resolveOptionTimestamp(options.end, "end", state.timeline, state.timing);
+        }
         if (hasDuration) {
           const duration = Number(options.duration);
           if (!Number.isFinite(duration)) {
@@ -765,15 +819,15 @@ export function installPerformanceTimeline(
         }
         // An options object with no recognized member still honors a positional end mark.
         if (!hasStart && !hasEnd && endMark !== undefined && endMark !== null) {
-          endTime = resolveMarkName(String(endMark), this.timing);
+          endTime = resolveMarkName(String(endMark), state.timeline, state.timing);
         }
         detail = options.detail;
       } else {
         if (startOrOptions !== undefined && startOrOptions !== null) {
-          startTime = resolveMarkName(String(startOrOptions), this.timing);
+          startTime = resolveMarkName(String(startOrOptions), state.timeline, state.timing);
         }
         if (endMark !== undefined && endMark !== null) {
-          endTime = resolveMarkName(String(endMark), this.timing);
+          endTime = resolveMarkName(String(endMark), state.timeline, state.timing);
         }
       }
       // Negative durations are legal: a start mark may follow its end mark.
@@ -784,36 +838,35 @@ export function installPerformanceTimeline(
         endTime - startTime,
         detail,
       );
-      entries.push(entry);
+      appendEntry(state.timeline, entry);
       notifyObservers(entry);
       return entry;
     }
     getEntries(): PerformanceEntry[] {
-      return sortedEntries();
+      return sortedEntries(performanceState(this).timeline).slice();
     }
     getEntriesByType(entryType?: unknown): PerformanceEntry[] {
       const wanted = String(entryType);
-      return sortedEntries().filter((entry) => entry.entryType === wanted);
+      return sortedEntries(performanceState(this).timeline).filter(
+        (entry) => entry.entryType === wanted,
+      );
     }
     getEntriesByName(name: unknown, entryType?: unknown): PerformanceEntry[] {
       const wantedName = String(name);
       const wantedType = entryType === undefined ? undefined : String(entryType);
-      return sortedEntries().filter(
+      return sortedEntries(performanceState(this).timeline).filter(
         (entry) =>
           entry.name === wantedName && (wantedType === undefined || entry.entryType === wantedType),
       );
     }
     clearMarks(name: unknown = undefined): void {
-      assertPerformance(this);
-      clearEntries("mark", name);
+      clearEntries(performanceState(this).timeline, "mark", name);
     }
     clearMeasures(name: unknown = undefined): void {
-      assertPerformance(this);
-      clearEntries("measure", name);
+      clearEntries(performanceState(this).timeline, "measure", name);
     }
     clearResourceTimings(): void {
-      assertPerformance(this);
-      clearEntries("resource", undefined);
+      clearEntries(performanceState(this).timeline, "resource", undefined);
     }
     setResourceTimingBufferSize(_size: unknown): void {
       if (arguments.length < 1) {
@@ -823,7 +876,7 @@ export function installPerformanceTimeline(
       }
     }
     get timing(): Readonly<Record<string, number>> {
-      return performanceClocks.get(this)?.timing ?? timing;
+      return performanceState(this).timing;
     }
     get navigation(): { type: number; redirectCount: number } {
       return navigation;
@@ -833,8 +886,8 @@ export function installPerformanceTimeline(
       timing: Readonly<Record<string, number>>;
       navigation: { type: number; redirectCount: number };
     } {
-      assertPerformance(this);
-      return { timeOrigin: this.timeOrigin, timing: this.timing, navigation };
+      const state = performanceState(this);
+      return { timeOrigin: state.timeOrigin, timing: state.timing, navigation };
     }
     get [Symbol.toStringTag](): string {
       return "Performance";
@@ -883,8 +936,8 @@ export function installPerformanceTimeline(
   Object.defineProperty(Performance, "length", { value: 0, configurable: true });
   Object.defineProperty(PerformanceResourceTiming, "length", { value: 0, configurable: true });
 
-  // A frame's performance keeps its own time origin and legacy timing, but shares the page
-  // realm's Performance class so instanceof and listener registration keep working.
+  // A frame's performance keeps its own time origin, legacy timing and timeline, but shares the
+  // page realm's Performance class so instanceof and listener registration keep working.
   class FrameScopedPerformance extends Performance {
     #frameTiming: Record<string, number>;
     constructor(frameClock: PerformanceClock) {
@@ -910,15 +963,21 @@ export function installPerformanceTimeline(
       loadEventStart: 0,
       loadEventEnd: 0,
     };
+    // The frame gets its own entries so its marks and measures never reach the parent timeline.
+    const frameTimeline = createTimeline();
+    try {
+      appendEntry(frameTimeline, new PerformanceNavigationTiming(host.navigationUrl));
+    } catch {}
     return new FrameScopedPerformance({
       timeOrigin: frameTimeOrigin,
       now: () => Math.max(0, hostNow() - frameClockStart),
       timing: frameTiming,
+      timeline: frameTimeline,
     });
   };
 
   try {
-    entries.push(new PerformanceNavigationTiming(host.navigationUrl));
+    appendEntry(pageTimeline, new PerformanceNavigationTiming(host.navigationUrl));
   } catch {}
   for (const resourceTiming of resourceTimings) {
     const startTime =
@@ -930,7 +989,8 @@ export function installPerformanceTimeline(
         ? resourceTiming.duration
         : 0;
     try {
-      entries.push(
+      appendEntry(
+        pageTimeline,
         new PerformanceResourceTiming(
           RESOURCE_TIMING_TOKEN,
           resourceTiming.name,

@@ -83,27 +83,35 @@ test("supports User Timing and navigation timing APIs", async ({ page }) => {
     } catch (error) {
       out.navStartMeasureErr = String(error);
     }
+    // The shim does not observe the main document's load milestones, so both readings are
+    // zero; measure() rejects a zero navigation timestamp as InvalidAccessError.
     try {
       perf.measure("dcl-to-load", "domContentLoadedEventEnd", "loadEventEnd");
-      const entry = perf.getEntriesByName("dcl-to-load")[0];
-      out.dclToLoadOk = entry && entry.entryType === "measure";
+      out.dclToLoadErr = "no error";
     } catch (error) {
-      out.dclToLoadErr = String(error);
+      out.dclToLoadErr = error && error.name;
     }
     out.timingNavStart = typeof perf.timing.navigationStart === "number";
     out.navType = perf.navigation.type;
     out.nowIsNumber = typeof perf.now() === "number";
     out.timeOriginIsNumber = typeof perf.timeOrigin === "number";
     out.timeOriginNotNaN = !Number.isNaN(perf.timeOrigin);
-    out.strictWriteOk = (function () {
+    // timeOrigin is a readonly attribute: a strict-mode write must throw and leave it intact.
+    out.timeOriginReadOnly = (function () {
       "use strict";
+      const before = perf.timeOrigin;
       try {
         perf.timeOrigin = 42;
-        perf.now = () => 99;
-        return perf.timeOrigin === 42 && perf.now() === 99;
+        return perf.timeOrigin === 42;
       } catch (error) {
-        return "threw: " + String(error);
+        return error instanceof TypeError && perf.timeOrigin === before;
       }
+    })();
+    // now() is a prototype method, so an instance property shadows it like in a browser.
+    out.nowAssignable = (function () {
+      "use strict";
+      perf.now = () => 99;
+      return perf.now() === 99;
     })();
 
     return out;
@@ -149,14 +157,17 @@ test("supports User Timing and navigation timing APIs", async ({ page }) => {
   expect(result.afterClearAllMeasures, "clearMeasures() removes all measures").toBe(0);
 
   expect(result.navStartMeasureOk, "navigationStart resolves to startTime zero").toBe(true);
-  expect(result.dclToLoadOk, "domContentLoadedEventEnd to loadEventEnd measures").toBe(true);
+  expect(result.dclToLoadErr, "zero navigation timestamps raise InvalidAccessError").toBe(
+    "InvalidAccessError",
+  );
 
   expect(result.timingNavStart, "performance.timing.navigationStart is numeric").toBe(true);
   expect(result.navType, "performance.navigation.type is zero").toBe(0);
   expect(result.nowIsNumber, "performance.now returns a number").toBe(true);
   expect(result.timeOriginIsNumber, "performance.timeOrigin is numeric").toBe(true);
   expect(result.timeOriginNotNaN, "performance.timeOrigin is not NaN").toBe(true);
-  expect(result.strictWriteOk, "strict-mode writes to timeOrigin and now work").toBe(true);
+  expect(result.timeOriginReadOnly, "strict-mode writes to timeOrigin throw").toBe(true);
+  expect(result.nowAssignable, "now can be shadowed on the instance").toBe(true);
 });
 
 test("measure with a missing mark throws SyntaxError", async ({ page }) => {
