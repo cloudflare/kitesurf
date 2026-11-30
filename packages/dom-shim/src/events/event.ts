@@ -118,7 +118,10 @@ export class KsEvent implements Idl.Event {
       bubbles: !!i.bubbles,
       cancelable: !!i.cancelable,
       composed: !!i.composed,
-      timeStamp: Date.now(),
+      timeStamp:
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now(),
       target: null,
       currentTarget: null,
       relatedTarget: null,

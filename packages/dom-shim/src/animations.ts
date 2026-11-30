@@ -353,7 +353,7 @@ export class KsDocumentTimeline extends KsAnimationTimeline implements Idl.Docum
     super(ILLEGAL);
     const originTime =
       options?.originTime === undefined ? 0 : finiteDouble(options.originTime, "originTime");
-    this.#origin = documentTimelineOrigin + originTime;
+    this.#origin = documentTimelineOriginMs() + originTime;
   }
   override get currentTime(): number | null {
     return timelineNowMs() - this.#origin;
@@ -374,11 +374,17 @@ function timelineNowMs(): number {
 }
 
 // The time origin, as performance.now() and so rAF timestamps count from it; frames publish
-// their time on the same base.
-const documentTimelineOrigin =
-  typeof performance !== "undefined" && typeof performance.timeOrigin === "number"
-    ? performance.timeOrigin
-    : clockMs();
+// their time on the same base. page-script publishes pageTimeOriginMs at install; before that
+// the native timeOrigin (when it is a real epoch base) or the load-time clock stands in.
+function documentTimelineOriginMs(): number {
+  const pageOrigin = ksInternals.pageTimeOriginMs;
+  if (pageOrigin !== undefined && pageOrigin > 0) return pageOrigin;
+  const nativeOrigin =
+    typeof performance !== "undefined" && typeof performance.timeOrigin === "number"
+      ? performance.timeOrigin
+      : 0;
+  return nativeOrigin > 0 ? nativeOrigin : clockMs();
+}
 let documentTimeline: KsDocumentTimeline | null = null;
 export function getDocumentTimeline(): KsDocumentTimeline {
   return (documentTimeline ??= new KsDocumentTimeline());
