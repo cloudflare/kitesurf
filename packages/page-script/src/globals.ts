@@ -1700,6 +1700,10 @@ export function installGlobals(
         __nativePerf && typeof __nativePerf.timeOrigin === "number"
           ? __nativePerf.timeOrigin
           : Date.now();
+      // Captured before any page script runs: a fake-timer library that replaces
+      // globalThis.setTimeout must not stop PerformanceObserver from delivering entries.
+      const scheduleTask =
+        typeof ksGlobal.setTimeout === "function" ? ksGlobal.setTimeout.bind(ksGlobal) : null;
 
       installPerformanceTimeline(
         ksGlobal,
@@ -1707,7 +1711,8 @@ export function installGlobals(
           now: __nativeNow,
           timeOrigin: __nativeTimeOrigin,
           schedule: (callback) => {
-            ksGlobal.setTimeout(callback, 0);
+            if (scheduleTask) scheduleTask(callback, 0);
+            else queueMicrotask(callback);
           },
           cloneDetail: (value) =>
             typeof ksGlobal.structuredClone === "function"

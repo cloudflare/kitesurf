@@ -3838,9 +3838,6 @@ function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
     // resolvedSrc, which can name a baked registry file or the internal data origin.
     add(descriptor.src);
   }
-  for (const moduleUrl of startupModuleScriptUrls) {
-    add(moduleUrl);
-  }
   return seeds;
 }
 
