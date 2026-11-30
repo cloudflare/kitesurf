@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Sun, 29 Nov 2026 01:50:37 +0000
+Subject: [PATCH] Rename position-visibility's anchors-visible to
+ anchor-visible
+
+css-anchor-position-1 renamed the `anchors-visible` keyword to
+`anchor-visible` and `anchors-valid` to `anchor-valid`, so the initial
+value now serializes as `anchor-visible`. The grammar stays
+`always | [ anchor-valid || anchor-visible || no-overflow ]`, serialized
+in that order.
+
+Like Chrome, `anchors-visible` still parses as a deprecated alias that
+serializes as `anchor-visible`, and `anchors-valid` no longer parses.
+Gecko (mozilla-central) has the rename too but also keeps `anchors-valid`
+as an alias. Drop this patch when upstream Stylo has the rename.
+---
+ properties/longhands.toml    |  2 +-
+ values/specified/position.rs | 14 ++++++++++----
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index cd2010c..8876b1c 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -1747,7 +1747,7 @@ affects = "layout"
+
+ [position-visibility]
+ type = "PositionVisibility"
+-initial = "computed::PositionVisibility::ANCHORS_VISIBLE"
++initial = "computed::PositionVisibility::ANCHOR_VISIBLE"
+ struct = "position"
+ servo_pref = "layout.css.anchor-positioning.enabled"
+ animation_type = "discrete"
+diff --git a/values/specified/position.rs b/values/specified/position.rs
+index f4282ec..af1f928 100644
+--- a/values/specified/position.rs
++++ b/values/specified/position.rs
+@@ -827,7 +827,11 @@ impl PositionTryOrder {
+     ToShmem,
+     ToTyped,
+ )]
+-#[css(bitflags(single = "always", mixed = "anchors-valid,anchors-visible,no-overflow"))]
++#[css(bitflags(
++    single = "always",
++    mixed = "anchor-valid,anchor-visible,anchors-visible,no-overflow",
++    overlapping_bits
++))]
+ #[repr(C)]
+ /// Specified keyword values for the position-visibility property.
+ pub struct PositionVisibility(u8);
+@@ -835,9 +839,11 @@ bitflags! {
+     impl PositionVisibility: u8 {
+         /// Element is displayed without regard for its anchors or its overflowing status.
+         const ALWAYS = 0;
+-        /// anchors-valid
+-        const ANCHORS_VALID = 1 << 0;
+-        /// anchors-visible
++        /// anchor-valid
++        const ANCHOR_VALID = 1 << 0;
++        /// anchor-visible
++        const ANCHOR_VISIBLE = 1 << 1;
++        /// legacy alias anchors-visible, which serializes as anchor-visible
+         const ANCHORS_VISIBLE = 1 << 1;
+         /// no-overflow
+         const NO_OVERFLOW = 1 << 2;
