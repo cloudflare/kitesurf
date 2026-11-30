@@ -404,7 +404,11 @@ import {
   yieldToDuePageTasks,
 } from "./page-tasks.ts";
 import { installGlobals } from "./globals.ts";
-import { createFramePerformance, type ResourceTimingSeed } from "./performance.ts";
+import {
+  createFramePerformance,
+  markDocumentPerformanceTiming,
+  type ResourceTimingSeed,
+} from "./performance.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
 
 import {
@@ -4685,10 +4689,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // Scroll to the fragment identifier; HTML browsing-the-web section.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html
     scrollToFragment(state.pageUrl);
+    markDocumentPerformanceTiming("domContentLoadedStart");
     dispatchLifecycle(state.document, "DOMContentLoaded", {
       bubbles: true,
       cancelable: false,
     });
+    markDocumentPerformanceTiming("domContentLoadedEnd");
 
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
@@ -4848,8 +4854,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       state.loadEventFired = true;
       state.setReadyState("complete");
+      markDocumentPerformanceTiming("domComplete");
       dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
+      markDocumentPerformanceTiming("loadStart");
       dispatchLifecycle(state.window, "load", { bubbles: false });
+      markDocumentPerformanceTiming("loadEnd");
       dispatchLifecycle(state.window, "pageshow", { bubbles: false });
 
       let postLoadPassCount = 0;

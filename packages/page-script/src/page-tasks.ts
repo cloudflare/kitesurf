@@ -118,8 +118,8 @@ let frameTimeClearArmed = false;
 // Web Animations' "update animations and send events" gives the document timelines the frame's
 // timestamp, so they read what rAF callbacks get. A 0 ms timer clears it once the frame's task and
 // its microtasks end; outside frames the timelines follow the live clock.
-function publishAnimationFrameTime(frameTimestamp: number): void {
-  ksInternals.animationFrameTimeMs = nativeTimeOrigin + frameTimestamp;
+function publishAnimationFrameTime(frameTimeMs: number): void {
+  ksInternals.animationFrameTimeMs = frameTimeMs;
   if (frameTimeClearArmed) return;
   frameTimeClearArmed = true;
   (engineSetTimeout ?? setTimeout)(() => {
@@ -151,7 +151,11 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   const deadline = deadlineMs ?? pumpStartedAt + RAF_PUMP_BUDGET_MS;
   // The clock captured at load: a page that replaces performance.now must not move frame time.
   const frameTimestamp = nativeTimerNow();
-  publishAnimationFrameTime(frameTimestamp);
+  // The timeline keeps the epoch timestamp; rAF callbacks get it rebased on the page clock so
+  // `ts - performance.now()` stays small instead of reading the whole epoch offset.
+  const frameTimeMs = nativeTimeOrigin + frameTimestamp;
+  publishAnimationFrameTime(frameTimeMs);
+  const pageFrameTimestamp = frameTimeMs - (ksInternals.pageTimeOriginMs ?? nativeTimeOrigin);
   let callbacksRun = 0;
   let stoppedByDeadline = false;
   for (let index = 0; index < frameCallbackIds.length; index++) {
@@ -166,7 +170,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     const queuedWhileDisabled = rafQueuedWhileDisabled.delete(id);
     if (state.scriptExecutionDisabled && !queuedWhileDisabled) continue;
     try {
-      callback(frameTimestamp);
+      callback(pageFrameTimestamp);
       callbacksRun++;
     } catch (error) {
       try {
