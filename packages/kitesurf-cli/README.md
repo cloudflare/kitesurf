@@ -183,6 +183,77 @@ KITESURF_SERVER=http://127.0.0.1:8799 kitesurf https://example.com/
 Running `kitesurf` without a URL shows command-line help. Local Kitty mode
 needs a Kitty-graphics terminal such as Ghostty; ANSI mode works without one.
 
+## Use as an MCP server
+
+`kitesurf mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io/)
+server over stdin and stdout. It knows no tools itself: it opens one
+browser-level CDP connection to the same endpoint as `kitesurf URL` (Browser
+Run by default, `--playground`, or `KITESURF_SERVER`), answers `tools/list`
+with the endpoint's `Kitesurf.listTools` and forwards each `tools/call` to
+`Kitesurf.callTool`. The results, including `isError` and `_meta`, pass through
+unchanged, and the endpoint's instructions become the server's `instructions`.
+Cloudflare's hosted Kitesurf serves the Agent.do tools through these methods.
+An endpoint without them serves no tools, and the server's instructions say so.
+
+Sign in once with `kitesurf login` first, or set `KITESURF_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID`. The server never starts a browser sign-in, because the
+client is waiting on it: without a usable login it exits with an error that says
+to run `kitesurf login`.
+
+Add it to your MCP client's configuration. Most clients accept this shape:
+
+```json
+{
+  "mcpServers": {
+    "kitesurf": {
+      "command": "kitesurf",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Use `"args": ["mcp", "--playground"]` for the public playground, or set the
+endpoint in the server's environment for a local engine:
+
+```json
+{
+  "mcpServers": {
+    "kitesurf": {
+      "command": "kitesurf",
+      "args": ["mcp"],
+      "env": { "KITESURF_SERVER": "http://127.0.0.1:8799" }
+    }
+  }
+}
+```
+
+Codex takes the server in `~/.codex/config.toml`, with two settings of its own:
+
+```toml
+[mcp_servers.kitesurf]
+command = "kitesurf"
+args = ["mcp"]
+env_vars = ["DBUS_SESSION_BUS_ADDRESS"]
+default_tools_approval_mode = "approve"
+```
+
+Codex starts MCP servers with a reduced environment, so on Linux `env_vars`
+passes on the D-Bus session address the OS keyring needs; without it the server
+cannot read the saved login. Codex asks before each of this server's tool calls,
+and `codex exec`, which cannot ask, cancels them.
+`default_tools_approval_mode = "approve"` approves every tool of this server
+without asking; leave it out to be asked.
+
+Pages that tools open live on the server's connection, so they persist from one
+call to the next and close when the client stops the server. While idle, the
+server sends `Browser.getVersion` every minute, so the engine does not close the
+connection as idle after ten minutes. The engine still ends every session after
+one hour, and its pages close with it. When the endpoint closes the connection,
+the server answers pending calls with an error and exits; restart it from your
+client to reconnect. A request the endpoint leaves unanswered gets an error
+after 30 seconds, or after 15 minutes for a tool call.
+
 ## Options
 
 | Option                     | Description                                                                                                                                                                                  |

@@ -6,6 +6,7 @@
 
 mod access;
 mod cli;
+mod mcp;
 mod oauth;
 mod tls;
 
@@ -103,18 +104,40 @@ async fn run() -> Result<()> {
         };
     }
     let server_env = std::env::var("KITESURF_SERVER").ok();
+    if args.first().is_some_and(|command| command == "mcp") {
+        return match cli::parse_mcp(args.into_iter().skip(1), server_env.as_deref()) {
+            Ok(backend) => run_mcp(backend).await,
+            Err(message) => usage_error(&message),
+        };
+    }
     let options = match cli::parse(args, server_env.as_deref()) {
         Ok(Some(options)) => options,
         Ok(None) => {
             print!("{}", cli::HELP);
             return Ok(());
         }
-        Err(message) => {
-            eprintln!("{message}\nTry 'kitesurf --help' for more information.");
-            std::process::exit(2);
-        }
+        Err(message) => usage_error(&message),
     };
     run_playback(options).await
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}\nTry 'kitesurf --help' for more information.");
+    std::process::exit(2);
+}
+
+// The MCP client waits on `initialize` while this connects, and stdout is its stream, so a
+// missing or rejected login ends the server with an error instead of opening a browser.
+async fn run_mcp(backend: cli::Backend) -> Result<()> {
+    let connection = access::Connection::resolve_saved(backend).await?;
+    if connection.has_unencrypted_access_token() {
+        eprintln!("warning: CF_ACCESS_TOKEN will be sent over an unencrypted HTTP/WS connection");
+    }
+    let mut ws = connection.connect_saved().await?;
+    let input = tokio::io::BufReader::new(tokio::io::stdin());
+    mcp::serve(&mut ws, input, tokio::io::stdout()).await?;
+    mcp::close(&mut ws).await;
+    Ok(())
 }
 
 async fn run_playback(options: cli::Options) -> Result<()> {
