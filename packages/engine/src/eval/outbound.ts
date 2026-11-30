@@ -17,8 +17,7 @@ import { siteKey } from "../public-suffix.ts";
 import { traceSpan, type Tracer } from "../tracing.ts";
 import { LocalTracer } from "../tracing-local.ts";
 import {
-  getInterception,
-  interceptionMatches,
+  selectInterception,
   registerParked,
   awaitVerdict,
   errorReasonToNet,
@@ -819,8 +818,12 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const interceptConn = sealed
       ? props.interceptConnectionId || connectionId
       : (request.headers.get("x-kitesurf-intercept-connection") ?? connectionId);
-    const interception = interceptConn ? getInterception(interceptConn) : undefined;
-    if (interception && interceptionMatches(interception, forwardRequest.url, resourceType)) {
+    // The sealed frame id names the request's target, so only that target's sessions (or the
+    // connection's root session) can pause it.
+    const interception = interceptConn
+      ? selectInterception(interceptConn, requestFrameId, forwardRequest.url, resourceType)
+      : undefined;
+    if (interception) {
       // Only the engine's own document walk carries an id header; a page's request is named by
       // the Network request the tracker just started.
       const networkId =

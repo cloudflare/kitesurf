@@ -7,7 +7,7 @@
 // once to PageScript's session outbound.
 
 import type { SessionOutboundRequest } from "@kitesurf/jsrpc-types/page-script";
-import { getInterception, interceptionMatches } from "../cdp/fetch-interception.ts";
+import { anyInterceptionMatches } from "../cdp/fetch-interception.ts";
 import {
   declaredOverCap,
   MAX_CONNECTION_READ_BYTES,
@@ -336,9 +336,9 @@ export function startStylesheetPrefetch(
   const links = scanStylesheetLinks(opts.html, opts.baseUrl);
   if (links.length === 0) return null;
 
-  const interception = opts.connectionId ? getInterception(opts.connectionId) : undefined;
-  const eligible = interception
-    ? links.filter((l) => !interceptionMatches(interception, l.url, "Stylesheet"))
+  const connectionId = opts.connectionId;
+  const eligible = connectionId
+    ? links.filter((l) => !anyInterceptionMatches(connectionId, l.url, "Stylesheet"))
     : links;
   if (eligible.length === 0) return null;
 

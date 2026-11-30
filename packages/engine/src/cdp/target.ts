@@ -18,7 +18,7 @@ import { isolateRetainedBodyBytesTotal } from "./network-events.ts";
 import { dropTargetImages, imageStoreStats } from "../eval/resource-store.ts";
 import { assetCacheRetainedBytes } from "../eval/outbound.ts";
 import { clearLearnedScripts } from "../eval/learned-scripts.ts";
-import { endSessionInterception, releaseParkedForConnection } from "./fetch-interception.ts";
+import { endSessionInterception, releaseParkedForFrames } from "./fetch-interception.ts";
 import { releaseAllDomHandles } from "./dom-release.ts";
 import { outerHtmlResponse, stubQueryDom } from "./page-session.ts";
 import {
@@ -494,7 +494,10 @@ export async function closeTargetInternal(ctx: DispatchCtx, id: string): Promise
       params: { targetId: id },
     });
   }
-  releaseParkedForConnection(ctx.connectionId);
+  // The root session may still hold the closed page's requests; a sibling's stay paused.
+  if (target) {
+    releaseParkedForFrames(ctx.connectionId, new Set([target.frameId, ...target.frames.keys()]));
+  }
   await Promise.all(retirements);
   return existed;
 }

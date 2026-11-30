@@ -23,7 +23,7 @@ import { cookieKeyFor } from "./cookie-jar-registry.ts";
 import { originOf } from "./frames.ts";
 import { effectiveExtraHeaders } from "./network.ts";
 import { privateNetworkRefusal } from "../eval/private-network.ts";
-import { getInterception, interceptionMatches } from "./fetch-interception.ts";
+import { anyInterceptionMatches } from "./fetch-interception.ts";
 import { walkRedirects } from "../eval/redirect-walk.ts";
 import {
   MAX_CONCURRENT_READ_BYTES,
@@ -467,10 +467,9 @@ const OPAQUE_SHEET_FAILURE_TTL_MS = 30_000;
 
 // With interception matching any hop, only a real request can ask the client.
 function sheetIntercepted(connectionId: string, hops: readonly string[]): boolean {
-  const interception = connectionId ? getInterception(connectionId) : undefined;
   return (
-    interception !== undefined &&
-    hops.some((hop) => interceptionMatches(interception, hop, "Stylesheet"))
+    connectionId !== "" &&
+    hops.some((hop) => anyInterceptionMatches(connectionId, hop, "Stylesheet"))
   );
 }
 

@@ -4,15 +4,14 @@
 
 // Runs speculative prefetches with a short deadline and fixed concurrency.
 
-import { getInterception, interceptionMatches } from "../cdp/fetch-interception.ts";
+import { anyInterceptionMatches } from "../cdp/fetch-interception.ts";
 import { getOutboundFilters, shouldBlock } from "../cdp/outbound-filter-registry.ts";
 
 export const SPECULATIVE_DEADLINE_MS = 1_000;
 export const SPECULATIVE_CONCURRENCY = 2;
 
 export function maySpeculate(connectionId: string, url: string): boolean {
-  const routes = getInterception(connectionId);
-  if (routes && interceptionMatches(routes, url, "Script")) return false;
+  if (anyInterceptionMatches(connectionId, url, "Script")) return false;
   const filters = getOutboundFilters(connectionId);
   return !filters || !shouldBlock(filters, url, "Script").blocked;
 }
