@@ -35,6 +35,12 @@ import type { SourceFontScan } from "@kitesurf/jsrpc-types/page-script";
 
 let pending: Promise<void> | null = null;
 
+// Navigation fetches its other faces beside the UA core, but they register into the context
+// the core's registration creates.
+async function uaFacesRegistered(): Promise<void> {
+  await pending;
+}
+
 let emojiPending: Promise<void> | null = null;
 
 const ASSET_HOST = "http://kitesurf-fonts";
@@ -161,6 +167,7 @@ function registerSymbolsIfNeeded(wantSymbols2: boolean): Promise<void> {
       const fontFetches = [fetchFaceBytes(SYMBOL_FONT_PATHS[0])];
       if (wantSymbols2) fontFetches.push(fetchFaceBytes(SYMBOL_FONT_PATHS[1]));
       const fetchedFonts = await Promise.all(fontFetches);
+      await uaFacesRegistered();
       const symbols = fetchedFonts[0];
       const symbols2 = wantSymbols2 ? fetchedFonts[1] : new Uint8Array(0);
       register_symbol_fonts(symbols, symbols2);
@@ -200,6 +207,7 @@ function registerMathIfNeeded(): Promise<void> {
   mathPending = (async () => {
     try {
       const math = await fetchFaceBytes(MATH_FONT_PATH);
+      await uaFacesRegistered();
       register_math_font(math);
       console.log(`[kitesurf-fonts] registered math face (${math.byteLength} bytes)`);
     } catch (e) {
@@ -266,6 +274,7 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
   const registrationPromise = (async () => {
     try {
       const bytes = await fetchFaceBytes(scriptFont.path);
+      await uaFacesRegistered();
       register_script_font(bytes, scriptFont.tag);
       console.log(`[kitesurf-fonts] registered ${scriptFont.tag} (${bytes.byteLength} bytes)`);
     } catch (e) {
@@ -411,6 +420,7 @@ function registerCjkIfNeeded(): Promise<void> {
       const startedAt =
         typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       const bytes = await fetchCjkFace(CJK_FONT_PATH, CJK_SHAPING_PATH);
+      await uaFacesRegistered();
       // Core declines while the UA faces, and with them the context, are still deferred.
       if (!register_cjk_font(bytes) && fontsDeferredUnregistered()) {
         cjkPending = null;
@@ -438,6 +448,7 @@ function registerCjkRegionIfNeeded(font: CjkRegionFont): Promise<void> {
   const registrationPromise = (async () => {
     try {
       const bytes = await fetchCjkFace(font.path, font.shapingPath);
+      await uaFacesRegistered();
       if (!register_cjk_region_font(bytes, font.region) && fontsDeferredUnregistered()) {
         cjkRegionPending.delete(font.region);
         return;
@@ -460,6 +471,7 @@ function registerEmojiIfNeeded(): Promise<void> {
   emojiPending = (async () => {
     try {
       const emoji = await fetchBytes(EMOJI_SHAPING_PATH).catch(() => fetchBytes(EMOJI_FONT_PATH));
+      await uaFacesRegistered();
       register_emoji_font(emoji);
       console.log(`[kitesurf-fonts] registered color emoji (${emoji.byteLength} bytes)`);
     } catch (e) {
@@ -603,6 +615,10 @@ function computeFontWants(scan?: SourceFontScan): {
   };
 }
 
+// The faces the scan wants beyond the UA core. Parsing needs none, so each registers when it lands
+// after the core, before or after the DomHandle exists; their settling reshapes the document.
+let scanFaces: Promise<void> | null = null;
+
 export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void> {
   decideFontMode(scan);
   noteScan(scan);
@@ -653,12 +669,8 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
     })();
   }
 
-  try {
-    await pending;
-  } catch {
-    return;
-  }
-
+  // Issued after the core's fetches, so they queue behind them, and sent with them when the
+  // core is awaited; workerd sends no request until the page yields.
   const tasks: Promise<void>[] = [];
   if (wantSymbols) tasks.push(registerSymbolsIfNeeded(wantSymbols2).catch(() => {}));
   if (wantMath) tasks.push(registerMathIfNeeded().catch(() => {}));
@@ -670,7 +682,16 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
   for (const scriptFont of wants.scripts) {
     tasks.push(registerScriptIfNeeded(scriptFont).catch(() => {}));
   }
-  if (tasks.length) await Promise.all(tasks);
+  scanFaces = tasks.length ? NativePromise.all(tasks).then(() => onUpgraded?.()) : null;
+  try {
+    await pending;
+  } catch {}
+}
+
+// Navigation holds its first script and its first layout on these, so both still see every
+// face the scan asked for, as they did when parsing waited for them.
+export function scanFacesPending(): Promise<void> | null {
+  return scanFaces;
 }
 
 let deferStarted = false;

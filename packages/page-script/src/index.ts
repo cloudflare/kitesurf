@@ -221,6 +221,7 @@ import {
   cjkPendingPromise,
   demandFacesForScriptText,
   noteNavigateText,
+  scanFacesPending,
   scriptPendingPromises,
   symbolPendingPromises,
   fontDeferActive,
@@ -4206,6 +4207,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       if (cssWaits > 0) {
         bundleExec.push(`css-block:${Date.now() - cssStart}ms`);
       }
+    }
+    const scanFaces = scanFacesPending();
+    if (scanFaces) {
+      const fontsStart = Date.now();
+      await scanFaces;
+      bundleExec.push(`fonts-block:${Date.now() - fontsStart}ms`);
     }
     let scriptCount = 0;
     let legacyPlan: ReturnType<typeof planScripts> | null = null;
