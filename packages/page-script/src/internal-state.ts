@@ -234,6 +234,9 @@ export interface KitesurfInternals {
   // Epoch ms that performance.now() counts from, set when the performance timeline installs.
   // rAF callbacks and document timelines subtract it so all three share one clock.
   pageTimeOriginMs?: number;
+  // Called after a node's child list is replaced. dom-shim rebuilds the document's adopted
+  // stylesheet mirrors when the replaced node was <body> or the root element.
+  documentChildrenReplaced?: (node: unknown) => void;
   jsSpanEnter?: (op: string, bytes: number, detail: string) => number;
   jsSpanExit?: (slot: number) => void;
   // In lazy font mode, upgrades to the full fonts so text shaped outside layout (canvas, SVG)

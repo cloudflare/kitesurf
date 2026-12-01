@@ -1235,6 +1235,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (observed && (existing.length > 0 || added.length > 0)) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    ksInternals.documentChildrenReplaced?.(this);
   }
   get childNodes(): NodeListCls<NodeBase> {
     return ownChildNodes(this);
@@ -1956,6 +1957,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (added.length > 0 || existing.length > 0) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    ksInternals.documentChildrenReplaced?.(this);
   }
 
   insertAdjacentElement(position: string, element: Element): Idl.Element | null {

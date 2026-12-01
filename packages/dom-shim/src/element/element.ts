@@ -1863,6 +1863,7 @@ class Element extends NodeBase implements Idl.Element {
       }
       if (!isTemplateElement(this._id)) recordParsedChildren(this);
     });
+    ksInternals.documentChildrenReplaced?.(this);
   }
   __setInnerHTML(htmlText: string, scriptingOff = inScriptlessDocument(this)): void {
     maybeScheduleSlotchange(this._id);

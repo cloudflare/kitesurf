@@ -627,8 +627,10 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
       fetchPhaseStats.errors++;
       return { ok: false };
     }
+    // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
+    // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
-      responseHeaderGet(response, "x-kitesurf-cors") === "clean"
+      url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
     const bytes = new NativeUint8Array(await responseArrayBuffer(response));
