@@ -8921,20 +8921,17 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-backdrop-filter.html": {
-    "expected": "FAIL",
-    "reason": "nested backdrop-filter Backdrop Root isolation is not yet implemented"
+    "expected": "PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-clip-path.html": {
-    "expected": "FAIL",
-    "reason": "clip-path Backdrop Root isolation is not yet implemented"
+    "expected": "PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-filter.html": {
     "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-mix-blend-mode.html": {
-    "expected": "FAIL",
-    "reason": "mix-blend-mode/will-change Backdrop Root isolation is not yet implemented"
+    "expected": "PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-opacity.html": {
     "expected": "PASS",
@@ -8977,8 +8974,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-edge-clipping.html": {
-    "expected": "FAIL",
-    "reason": "backdrop-filter blur edge clamping at the element border box is not yet implemented"
+    "expected": "PASS"
   },
   "/css/filter-effects/backdrop-filter-edge-mirror.html": {
     "expected": "PASS",
@@ -19245,8 +19241,7 @@
     "reason": "Reftest, quirks-mode table color inheritance. Not implemented in blitz \u2014 tables use standards color inheritance unconditionally."
   },
   "/quirks/text-decoration-doesnt-propagate-into-tables/quirks.html": {
-    "expected": "FAIL",
-    "reason": "Reftest, quirks-mode text-decoration behaviour on table descendants. Same NoQuirks hardcode."
+    "expected": "PASS"
   },
   "/quirks/text-decoration-doesnt-propagate-into-tables/standards.html": {
     "expected": "FAIL",
@@ -23396,8 +23391,7 @@
     "reason": "Rebaselined 2026-09-16: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/css/css-lists/list-and-grid-001.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-lists/list-item-definition.html": {
     "expected": "FAIL",
@@ -23448,8 +23442,7 @@
     "reason": null
   },
   "/css/css-lists/list-style-type-string-003.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-lists/list-style-type-string-005a.html": {
     "expected": "FAIL",
@@ -23464,8 +23457,7 @@
     "reason": null
   },
   "/css/css-lists/list-style-type-string-007.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-lists/list-type-none-style-image.html": {
     "expected": "FAIL",
@@ -23663,15 +23655,13 @@
     "reason": null
   },
   "/css/CSS2/tables/border-collapse-visibility-collapse-001.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/border-collapse-visibility-collapse-002.tentative.html": {
     "expected": "PASS"
   },
   "/css/CSS2/tables/border-conflict-element-001a.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/border-conflict-element-001b.xht": {
     "expected": "PASS"
@@ -23719,44 +23709,34 @@
     "reason": null
   },
   "/css/CSS2/tables/caption-side-applies-to-006.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-007.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-008.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-009.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-010.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-011.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-012.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-013.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-014.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-015.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/caption-side-applies-to-016.xht": {
     "expected": "PASS",
@@ -23766,15 +23746,13 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-001.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-003.xht": {
     "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-004.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-007.xht": {
     "expected": "PASS"
@@ -23786,12 +23764,10 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-010a.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-010b.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/collapsing-border-model-011.html": {
     "expected": "PASS"
@@ -24147,20 +24123,16 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-009.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-010.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-011.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-012.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-015.xht": {
     "expected": "FAIL",
@@ -24265,12 +24237,10 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-079.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-080.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-081.xht": {
     "expected": "PASS",
@@ -24289,12 +24259,10 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-085.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-086.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-087.xht": {
     "expected": "PASS"
@@ -24563,12 +24531,10 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-155.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-156.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-157.xht": {
     "expected": "PASS",
@@ -24605,20 +24571,16 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-167.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-168.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-169.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-170.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-171.xht": {
     "expected": "PASS",
@@ -24645,44 +24607,34 @@
     "reason": "Rebaselined 2026-09-19: measures PASS on its fix pipeline and locally (byte-equal) once hoisted z-indexed boxes get their real offset on the first resolve (blitz-dom patch 0140). These reftests hide a red overlay under green with `position: absolute; z-index: -1`, which painted parent-relative on the first frame."
   },
   "/css/CSS2/tables/table-anonymous-objects-177.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-178.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-179.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-180.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-181.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-182.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-183.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-184.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-185.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-186.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-187.xht": {
     "expected": "FAIL",
@@ -24693,28 +24645,22 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-189.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-190.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-191.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-192.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-193.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-194.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-195.xht": {
     "expected": "FAIL",
@@ -24749,12 +24695,10 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-205.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-206.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-objects-211.xht": {
     "expected": "FAIL",
@@ -24765,8 +24709,7 @@
     "reason": null
   },
   "/css/CSS2/tables/table-anonymous-objects-213.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-anonymous-text-indent.xht": {
     "expected": "PASS",
@@ -24792,28 +24735,22 @@
     "reason": null
   },
   "/css/CSS2/tables/table-backgrounds-bs-cell-001.xht": {
-    "expected": "PASS",
-    "reason": "Rebaselined: the table background pass now paints column-group, column, row-group, row and cell backgrounds per CSS 2.1 17.5.1, so the table and cell boxes match the reference. The group/row variants still differ."
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-backgrounds-bs-colgroup-001.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-backgrounds-bs-column-001.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-backgrounds-bs-row-001.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-backgrounds-bs-rowgroup-001.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-backgrounds-bs-table-001.xht": {
-    "expected": "PASS",
-    "reason": "Rebaselined: the table background pass now paints column-group, column, row-group, row and cell backgrounds per CSS 2.1 17.5.1, so the table and cell boxes match the reference. The group/row variants still differ."
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-cell-001.xht": {
     "expected": "PASS",
