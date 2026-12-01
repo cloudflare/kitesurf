@@ -26,6 +26,15 @@ import { effectiveExtraHeaders } from "./network.ts";
 const WORKER_TARGET_ID_LABEL_CHARS = 8;
 const MAX_WORKER_URL_PREVIEW_CHARS = 80;
 export const MAX_PENDING_WORKER_MESSAGES = 256;
+// One worker that already holds an isolate slot may buffer past the per-worker
+// cap because it drains on the next turn, so the connection-wide cap has to sit
+// above a single worker's allowance and only bound the case of many queued
+// workers buffering at once.
+export const MAX_TOTAL_PENDING_WORKER_MESSAGES = MAX_PENDING_WORKER_MESSAGES * 4;
+// A worker that holds an isolate slot drains on its next turn, so it keeps a larger allowance
+// than a queued worker. The spawn window is still bounded: a page can flush its whole message
+// queue before the worker reports started.
+export const MAX_LEASED_PENDING_WORKER_MESSAGES = MAX_TOTAL_PENDING_WORKER_MESSAGES * 4;
 
 export interface WorkerOwner {
   target: TargetState;
@@ -50,6 +59,8 @@ interface WorkerEntry {
   handle: DedicatedWorkerHandle | null;
   started: boolean;
   pending: unknown[];
+  // How many of `pending` the connection-wide cap counted; only unleased messages do.
+  countedPending: number;
   dead: boolean;
   wallTimer: ReturnType<typeof setTimeout> | null;
 }
@@ -107,6 +118,8 @@ export class DedicatedWorkers {
   private workers = new Map<string, WorkerEntry>();
   private targetEpochs = new Map<string, number>();
   private frameEpochs = new Map<string, number>();
+  // Buffered messages across every unstarted worker on this connection.
+  private totalPendingMessages = 0;
 
   constructor(
     private readonly budget: DynamicWorkerBudget,
@@ -160,7 +173,19 @@ export class DedicatedWorkers {
     }
     if (event === "kitesurf.workerPostMessage") {
       if (!entry.started) {
-        if (entry.lease === null && entry.pending.length >= MAX_PENDING_WORKER_MESSAGES) {
+        // Only a worker still waiting for a slot counts against the caps. One that holds a lease
+        // drains on its next turn, so it keeps its unbounded allowance until it starts.
+        if (entry.lease === null) {
+          if (
+            entry.pending.length >= MAX_PENDING_WORKER_MESSAGES ||
+            this.totalPendingMessages >= MAX_TOTAL_PENDING_WORKER_MESSAGES
+          ) {
+            this.kill(entry, "", "Worker message queue limit exceeded before startup");
+            return;
+          }
+          this.totalPendingMessages += 1;
+          entry.countedPending += 1;
+        } else if (entry.pending.length >= MAX_LEASED_PENDING_WORKER_MESSAGES) {
           this.kill(entry, "", "Worker message queue limit exceeded before startup");
           return;
         }
@@ -248,6 +273,7 @@ export class DedicatedWorkers {
       handle: null,
       started: false,
       pending: [],
+      countedPending: 0,
       dead: false,
       wallTimer: null,
     };
@@ -365,6 +391,8 @@ export class DedicatedWorkers {
         }
         const pending = entry.pending;
         entry.pending = [];
+        this.totalPendingMessages -= entry.countedPending;
+        entry.countedPending = 0;
         for (const data of pending) this.deliver(entry, data);
       } catch (err) {
         if (entry.dead) return;
@@ -449,6 +477,8 @@ export class DedicatedWorkers {
   private retire(entry: WorkerEntry, reason: string, gone = false): void {
     if (entry.dead) return;
     entry.dead = true;
+    this.totalPendingMessages -= entry.countedPending;
+    entry.countedPending = 0;
     entry.pending = [];
     entry.cancelWait?.();
     entry.cancelWait = null;
