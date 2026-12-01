@@ -765,6 +765,7 @@ impl DomHandle {
         viewport_h: u32,
         parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
     ) -> DomHandle {
+        crate::style::cssom::init_style_prefs();
         use blitz_traits::shell::Viewport;
         let _ks_span =
             tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();

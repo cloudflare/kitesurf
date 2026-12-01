@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:00:37 +0000
+Subject: [PATCH] Add a ::first-line pseudo-element
+
+0.24 registers ::first-line with its own property restriction and an eager
+cascade, but parses it and generates its style only behind
+layout.css.first-line.enabled, which blitz-dom leaves off. 0.22's servo
+build resolved it unconditionally, so drop both gates.
+---
+ dom.rs                   | 6 +++++-
+ servo/selector_parser.rs | 2 +-
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/dom.rs b/dom.rs
+index bf28e55..0dd9fdc 100644
+--- a/dom.rs
++++ b/dom.rs
+@@ -591,7 +591,11 @@ pub trait TElement:
+             pseudo.is_eager(),
+             "Someone called may_generate_pseudo with a non-eager pseudo."
+         );
+-        !pseudo.is_first_line() || crate::pref!("layout.css.first-line.enabled", gecko = true)
++        // Stylo 0.22's servo build resolved ::first-line without a pref; 0.24
++        // gates it behind one that blitz-dom leaves off.
++        !pseudo.is_first_line()
++            || cfg!(feature = "servo")
++            || crate::pref!("layout.css.first-line.enabled", gecko = true)
+     }
+
+     /// Returns true if this element may have a descendant needing style processing.
+diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
+index 8c5e264..c2c6cf7 100644
+--- a/servo/selector_parser.rs
++++ b/servo/selector_parser.rs
+@@ -728,7 +728,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+             "selection" => Selection,
+             "file-selector-button" => FileSelectorButton,
+             "first-letter" => FirstLetter,
+-            "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
++            "first-line" => FirstLine,
+             "marker" => Marker,
+             "details-content" => DetailsContent,
+             "color-swatch" => ColorSwatch,
