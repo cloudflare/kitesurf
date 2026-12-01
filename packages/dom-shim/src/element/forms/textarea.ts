@@ -19,6 +19,7 @@ import {
 } from "./selection.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
+import { editedSinceFocus } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import type { HTMLFormElement } from "./form.js";
 
@@ -155,6 +156,11 @@ class HTMLTextAreaElement extends HTMLElement implements Idl.HTMLTextAreaElement
   setSelectionRange(_start: number, _end: number, _dir?: string) {}
   ksMarkUserEdited(): void {
     inputStateOf(this).userEdited = true;
+    editedSinceFocus.add(this);
+  }
+  // PageScript calls this alias so user edits are visible to focus-loss change detection.
+  __ksMarkUserEdited(): void {
+    this.ksMarkUserEdited();
   }
 }
 installValidityMixin(HTMLTextAreaElement);
