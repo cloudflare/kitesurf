@@ -87,6 +87,9 @@ export interface KitesurfInternalState {
   // Starts a <track> load when the element joins the document; installed by dom-shim.
   afterTrackInsert: ((trackEl: unknown) => void) | null;
 
+  // Schedules a <style> load event when a stylesheet joins or updates; installed by page-script.
+  afterStyleChange: ((styleEl: unknown) => void) | null;
+
   // Fetches a <track> resource's text; installed by page-script.
   fetchTextTrack: ((url: string) => Promise<string | null>) | null;
 
@@ -168,6 +171,7 @@ export function createInternalState(): KitesurfInternalState {
     afterScriptInsert: null,
     afterIframeSrcChange: null,
     afterTrackInsert: null,
+    afterStyleChange: null,
     fetchTextTrack: null,
     navigateIframe: null,
     markNative: null,
@@ -238,6 +242,9 @@ export interface KitesurfInternals {
   // stylesheet mirrors when the replaced node was <body> or the root element.
   documentChildrenReplaced?: (node: unknown) => void;
   documentRootChildrenChanged?: (node: unknown, removed?: unknown) => void;
+  // Set by dom-shim's dispatcher: whether a listener (function or handleEvent object) ran at a
+  // given target. The legacy transition/animation alias retype is decided per target.
+  listenerInvokedAt?: (event: unknown, target: unknown) => boolean;
   jsSpanEnter?: (op: string, bytes: number, detail: string) => number;
   jsSpanExit?: (slot: number) => void;
   // In lazy font mode, upgrades to the full fonts so text shaped outside layout (canvas, SVG)

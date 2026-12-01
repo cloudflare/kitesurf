@@ -10,6 +10,7 @@ import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
 import { isEventListenerAllowed } from "../events/dispatch.js";
+import { dispatchSignalSlots, takeSignalSlots } from "../events/slotchange.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
@@ -77,6 +78,45 @@ function notifyTrackInserts(insertedNode: LinkishNode, nested: LinkishNode[]): v
   };
   try {
     if (String(insertedNode.tagName ?? "").toUpperCase() === "TRACK") fire(insertedNode);
+    for (const el of nested) fire(el);
+  } catch {}
+}
+
+// Notifies page-script when a <style> joins the document or its text changes,
+// avoiding a document-wide MutationObserver that would retain every replaced node.
+export function notifyStyleChange(el: LinkishNode | null | undefined): void {
+  const hook = getInternalState().afterStyleChange;
+  if (typeof hook !== "function" || !el || el.nodeType !== 1) return;
+  try {
+    if (el.localName === "style") hook(el);
+  } catch {}
+}
+
+export function notifyStyleDescendants(root: LinkishNode): void {
+  const hook = getInternalState().afterStyleChange;
+  if (typeof hook !== "function") return;
+  if (root.nodeType !== 1 || typeof root._id !== "number" || root._id < 0) return;
+  const resources = dom.insertedResourceDescendants(root._id);
+  for (let i = 0; i < resources.length; i += 2) {
+    if (resources[i + 1] !== 4) continue;
+    const el = nodeFor(resources[i]);
+    if (!el) continue;
+    try {
+      hook(el);
+    } catch {}
+  }
+}
+
+function notifyStyleInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
+  const hook = getInternalState().afterStyleChange;
+  if (typeof hook !== "function") return;
+  const fire = (el: LinkishNode): void => {
+    try {
+      hook(el);
+    } catch {}
+  };
+  try {
+    if (insertedNode.nodeType === 1 && insertedNode.localName === "style") fire(insertedNode);
     for (const el of nested) fire(el);
   } catch {}
 }
@@ -191,7 +231,7 @@ function makeRecord(
 
 let moDeliveryScheduled = false;
 
-function scheduleMoDelivery() {
+export function scheduleMoDelivery(): void {
   if (moDeliveryScheduled) return;
   moDeliveryScheduled = true;
   const fire = () => {
@@ -212,6 +252,9 @@ function scheduleMoDelivery() {
         } catch {}
       }
     }
+    // Slot assignment rides this batch: one flush for every mutation it covers, and the
+    // snapshot is taken after the records for those mutations were delivered.
+    dispatchSignalSlots(takeSignalSlots());
   };
   if (queueObserverMicrotask) {
     queueObserverMicrotask(fire);
@@ -665,6 +708,7 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   const scripts: LinkishNode[] = [];
   const links: LinkishNode[] = [];
   const tracks: LinkishNode[] = [];
+  const styles: LinkishNode[] = [];
   if (
     insertedNode.nodeType === 1 &&
     typeof insertedNode._id === "number" &&
@@ -679,15 +723,22 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
       else if (kind === 1) scripts.push(el);
       else if (kind === 2) links.push(el);
       else if (kind === 3) tracks.push(el);
+      else if (kind === 4) styles.push(el);
     }
   }
   notifyIframeInserts(insertedNode, iframes);
   notifyScriptInserts(insertedNode, scripts);
   notifyLinkInserts(insertedNode, links);
   notifyTrackInserts(insertedNode, tracks);
+  notifyStyleInserts(insertedNode, styles);
 }
 
 export function recordCharacterDataMutation(node: NodeBase, oldValue: string): void {
+  if (node) {
+    try {
+      notifyStyleChange(node.parentNode as LinkishNode | null);
+    } catch {}
+  }
   if (mutationObservers.length === 0) return;
   if (!node) return;
   queueMutationRecord("characterData", node, { oldValue });

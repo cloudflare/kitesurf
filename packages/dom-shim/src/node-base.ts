@@ -106,13 +106,15 @@ import {
   suppressChildListMutations,
   notifyIframeRemoves,
   notifySubtreeInserts,
+  notifyStyleChange,
+  notifyStyleDescendants,
   hasChildListObserver,
   hasSubtreeObserver,
   registerTransientObservers,
 } from "./mutations/observer.js";
 import { addListener, removeListener } from "./events/dispatch.js";
 import { dispatchOnKey } from "./events/dispatch.js";
-import { maybeScheduleSlotchange } from "./events/slotchange.js";
+import { maybeScheduleSlotchange, noteRemovedSlot } from "./events/slotchange.js";
 import { ksInternals } from "./internals.js";
 import {
   captureNamedGlobals,
@@ -1280,6 +1282,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (observed && (existing.length > 0 || added.length > 0)) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    notifyStyleChange(this);
     ksInternals.documentChildrenReplaced?.(this);
   }
   get childNodes(): NodeListCls<NodeBase> {
@@ -1485,6 +1488,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      notifyStyleChange(this);
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
@@ -1544,7 +1548,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       else installConnectedNamedGlobals(child._id);
       notifySubtreeInserts(child);
       notifyConnectedCallbacks(child);
-      if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
+      notifyStyleChange(this);
+      if (oldParent && !intraParent) {
+        notifyStyleChange(oldParent);
+        ksInternals.documentRootChildrenChanged?.(oldParent, child);
+      }
       ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
@@ -1650,6 +1658,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      notifyStyleChange(this);
       ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
@@ -1735,7 +1744,9 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     else installConnectedNamedGlobals(newChild._id);
     notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
+    notifyStyleChange(this);
     if (oldParent && oldParent !== this) {
+      notifyStyleChange(oldParent);
       ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
     }
     ksInternals.documentRootChildrenChanged?.(this);
@@ -1778,6 +1789,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     const removedIndex = nodeIndexOf(child);
     if (removedIndex >= 0) rangeBeforeRemove(this, removedIndex, child);
     notifyIframeRemoves(child);
+    noteRemovedSlot(child);
     dom.removeNode(child._id);
     bumpMutationSeq(undefined, true);
     recordCdpMutation({
@@ -1787,6 +1799,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
+    notifyStyleChange(this);
     ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
@@ -1907,7 +1920,11 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
+    notifyStyleChange(newChild);
+    notifyStyleDescendants(newChild);
+    notifyStyleChange(this);
     if (movedFromParent && !replaceIntraParent) {
+      notifyStyleChange(movedFromParent);
       ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
     }
     ksInternals.documentRootChildrenChanged?.(this, isSelfReplace ? undefined : oldChild);

@@ -221,7 +221,11 @@ it("assigns an own property in strict and sloppy code", () => {
 // The iframe's name is read from wasm, so a page-replaced getAttribute cannot answer for it.
 it("returns an iframe contentWindow for an iframe id with a matching name", () => {
   const contentWindow = {};
-  connect(NODE, NAME, { localName: "iframe", contentWindow });
+  connect(NODE, NAME, {
+    localName: "iframe",
+    contentWindow,
+    __ks_iframeContentWindow: contentWindow,
+  });
   state.attributes.set(NODE, ["id", NAME, "name", NAME]);
   installNamedPropertiesObject();
   installConnectedNamedGlobals(NODE);

@@ -401,10 +401,12 @@ import {
   resumePausedIntervals,
   runAfterPendingReply,
   runPageTaskOrQueue,
+  setLayoutHoverRecheck,
   timerWheelStats,
   timersScheduledCount,
   yieldToDuePageTasks,
 } from "./page-tasks.ts";
+import { flushStyleLoadEvents, installStyleLoadEvents } from "./load-events.ts";
 import { installGlobals } from "./globals.ts";
 import {
   createFramePerformance,
@@ -555,6 +557,23 @@ function caretX(clientX: number, clientY: number, eventType: string): number {
 let __ksOverTarget: any = null;
 let lastMousePosition: { x: number; y: number } | null = null;
 let __ksOverChain: any[] = [];
+
+// A layout change can put a new element under a stationary pointer; the animation frame then
+// re-resolves :hover from the last pointer position, as a browser does.
+function recheckLayoutHover(): void {
+  if (!lastMousePosition) return;
+  try {
+    const hoverChanged = (
+      state.dom as { setHoverAt?: (x: number, y: number) => boolean } | null
+    )?.setHoverAt?.(lastMousePosition.x + state.scrollX, lastMousePosition.y + state.scrollY);
+    if (hoverChanged) {
+      const internalState = getInternalState();
+      internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
+      internalState.lastMutationAt = Date.now();
+    }
+  } catch {}
+}
+setLayoutHoverRecheck(recheckLayoutHover);
 
 let __ksSpaceArmedTarget: any = null;
 let __ksSuppressChar = false;
@@ -5183,6 +5202,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       state.setReadyState("complete");
       markDocumentPerformanceTiming("domComplete");
       dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
+      // Initial <style> load events fire before window load, so a load listener observes them.
+      // The tree exists now, so the observer can watch it for later text changes.
+      installStyleLoadEvents();
+      flushStyleLoadEvents();
       markDocumentPerformanceTiming("loadStart");
       dispatchLifecycle(state.window, "load", { bubbles: false });
       markDocumentPerformanceTiming("loadEnd");

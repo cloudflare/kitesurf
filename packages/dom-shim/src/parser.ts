@@ -1477,6 +1477,32 @@ function xmlDocumentFromHandle(
 
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
+// Re-exported for callers that already import the parser: the map lives in its own module so
+// element.ts can record parsed XML attribute namespaces without a parser import cycle.
+export { parsedAttrNamespaces, type ParsedAttributeNamespace } from "./attr-namespaces.js";
+
+// HTML void elements, which an XML serialization of an HTML element closes inline.
+export const XML_VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "basefont",
+  "bgsound",
+  "br",
+  "col",
+  "embed",
+  "frame",
+  "hr",
+  "img",
+  "input",
+  "keygen",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
 export {
   DOMParser,
   xmlDocumentFromHandle,

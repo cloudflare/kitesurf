@@ -12,12 +12,16 @@ const TRANSITION_EVENT_TYPES = new Set([
   "transitionstart",
   "transitionend",
   "transitioncancel",
+  "webkitTransitionEnd",
 ]);
 const ANIMATION_EVENT_TYPES = new Set([
   "animationstart",
   "animationiteration",
   "animationend",
   "animationcancel",
+  "webkitAnimationStart",
+  "webkitAnimationIteration",
+  "webkitAnimationEnd",
 ]);
 
 let transitionListenerCount = 0;

@@ -553,3 +553,67 @@ test("CSS events use captured constructors and the animation clock", async ({ pa
   expect(events[1]?.elapsed).toBeCloseTo(0.1, 5);
   expect(transitionIsNative).toBe(true);
 }, 120_000);
+
+// DOM §2.9 retypes a trusted transitionend to webkitTransitionEnd only when no modern-type
+// listener ran. A handleEvent object is a listener even though it never reads currentTarget.
+test("a handleEvent transitionend listener suppresses the legacy alias", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+    #target { opacity: 1; transition: opacity 10ms linear }
+    #alias { opacity: 1; transition: opacity 10ms linear }
+  </style><div id="target"></div><div id="alias"></div>`,
+  );
+
+  const counts = await page.evaluate(async () => {
+    const target = document.getElementById("target")!;
+    const alias = document.getElementById("alias")!;
+    const seen = { modern: 0, legacy: 0, aliasLegacy: 0 };
+    target.addEventListener("transitionend", {
+      handleEvent() {
+        seen.modern++;
+      },
+    });
+    target.addEventListener("webkitTransitionEnd", () => seen.legacy++);
+    alias.addEventListener("webkitTransitionEnd", () => seen.aliasLegacy++);
+    getComputedStyle(target).opacity;
+    getComputedStyle(alias).opacity;
+    target.style.opacity = "0.5";
+    alias.style.opacity = "0.5";
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return seen;
+  });
+
+  expect(counts).toEqual({ modern: 1, legacy: 0, aliasLegacy: 1 });
+});
+
+// The retype is per invocation target: a modern listener on an ancestor must not suppress the
+// legacy alias at a target that has no modern listener of its own.
+test("an ancestor's modern listener does not suppress the target's legacy alias", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+    #target { opacity: 1; transition: opacity 10ms linear }
+  </style><div id="wrap"><div id="target"></div></div>`,
+  );
+
+  const seen = await page.evaluate(async () => {
+    const wrap = document.getElementById("wrap")!;
+    const target = document.getElementById("target")!;
+    const counts = { ancestorModern: 0, targetLegacy: 0 };
+    wrap.addEventListener("transitionend", {
+      handleEvent() {
+        counts.ancestorModern++;
+      },
+    });
+    target.addEventListener("webkitTransitionEnd", () => counts.targetLegacy++);
+    getComputedStyle(target).opacity;
+    target.style.opacity = "0.5";
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return counts;
+  });
+
+  expect(seen).toEqual({ ancestorModern: 1, targetLegacy: 1 });
+});
