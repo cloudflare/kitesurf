@@ -2,16 +2,20 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  WHEEL_TRANSACTION_IDLE_MS,
   WheelQueue,
+  WheelTransaction,
   cancelAndRemoveTargetWheelQueues,
+  fenceWheelQueues,
   findWheelQueues,
   flushWheelQueues,
   getWheelQueue,
   moveWheelQueue,
   setWheelHandoffDrain,
   waitForWheelHandoffDrain,
+  wheelTransactionFor,
   type WheelBatch,
 } from "../src/cdp/wheel-queue.ts";
 import type { MouseEventInit } from "@kitesurf/jsrpc-types/page-script";
@@ -442,5 +446,40 @@ describe("WheelQueue", () => {
     expect(findWheelQueues(browser, targetId, "session-c")).toEqual([]);
     expect(findWheelQueues(browser, targetId, "session-d")).toEqual([]);
     expect(dispatched).toEqual([10, 30, 50]);
+  });
+});
+
+describe("WheelTransaction", () => {
+  it("continues a burst and starts a new transaction after the idle timeout", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000);
+      const transaction = new WheelTransaction();
+      expect(transaction.next(10, 10), "the first event starts the transaction").toBe(false);
+      vi.setSystemTime(1_000 + WHEEL_TRANSACTION_IDLE_MS);
+      expect(transaction.next(10, 10), "a prompt follow-up continues it").toBe(true);
+      expect(transaction.next(11, 10), "a moved pointer starts a new transaction").toBe(false);
+      expect(transaction.next(11, 10), "the moved pointer continues its own").toBe(true);
+      vi.advanceTimersByTime(WHEEL_TRANSACTION_IDLE_MS);
+      expect(transaction.next(11, 10), "the idle timeout ends it").toBe(false);
+      transaction.end();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends when another input fences the queue", async () => {
+    const browser = {} as BrowserState;
+    const queue = getWheelQueue(browser, "target", "session");
+    const transaction = wheelTransactionFor(queue);
+    expect(wheelTransactionFor(queue), "one transaction per queue").toBe(transaction);
+    expect(transaction.next(10, 10)).toBe(false);
+
+    const releases = await fenceWheelQueues(browser, "target", "session");
+    expect(releases).not.toBeNull();
+    for (const release of releases!) release();
+
+    expect(transaction.next(10, 10), "the next gesture re-hit-tests").toBe(false);
+    transaction.end();
   });
 });
