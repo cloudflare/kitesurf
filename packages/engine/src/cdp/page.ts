@@ -217,6 +217,7 @@ import { emitScriptParsed, hasDebuggerListeners, makeCompiledScriptMeta } from "
 import type { ScriptBundle } from "../eval/script-bundle.ts";
 import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
+  IframeDoctype,
   LoadCompletion,
   NavigateOptions,
   ReceivedUpstreamParams,
@@ -940,6 +941,8 @@ export const pageDomain = defineDomain("Page", {
       target.docCsp = null;
       target.docCspReportOnly = null;
       target.docCharset = null;
+      target.docContentType = null;
+      target.crossOriginIsolated = false;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
       // through the script gate and into the bundle.
       target.docScan = scanDocument(html);
@@ -1565,6 +1568,8 @@ async function navigatePage(
   target.docReferrerPolicy = null;
   target.docReferrer = null;
   target.docCharset = null;
+  target.docContentType = null;
+  target.crossOriginIsolated = false;
   teardownOopifStubs(target, "parent navigate", ctx);
   ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "parent navigate");
   target.frames = new Map();
@@ -1590,11 +1595,13 @@ async function navigatePage(
       target.dom = null;
       return navigateReply(target.frameId, loaderId, `navigate: wasm trap during parse: ${msg}`);
     }
+    // Page script treats an empty source as the unparsed blank document, which keeps
+    // about:blank in CSS1Compat; the synthetic HTML above is only the fallback/layout tree.
     const {
       console: capturedConsole,
       cdpMutations,
       exceptions,
-    } = await pushNavigateToPageScript(ctx, target, html, blitzUrl);
+    } = await pushNavigateToPageScript(ctx, target, "", blitzUrl);
     recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     emitNavigationLifecycle(ctx, target, req.sessionId);
     emitExecutionContextCreated(ctx, target, req.sessionId);
@@ -1824,6 +1831,7 @@ async function navigatePage(
     target.docReferrerPolicy = resp.headers.get("referrer-policy");
     target.docCsp = resp.headers.get("content-security-policy");
     target.docCspReportOnly = resp.headers.get("content-security-policy-report-only");
+    target.crossOriginIsolated = crossOriginIsolatedFromHeaders(resp.headers);
     recordNavigationHistory(target, finalUrl, req.params?.transitionType ?? "typed");
 
     const setCookies = readSetCookieHeaders(resp);
@@ -1848,8 +1856,9 @@ async function navigatePage(
       const decoded = decodeHtmlBytes(buf, ct);
       let html = decoded.html;
       target.docCharset = decoded.charset;
+      target.docContentType = ct;
       const sniffHead = html.replace(/^\uFEFF?\s*/, "");
-      if (ct.includes("application/xhtml") && sniffHead.startsWith("<html")) {
+      if (ct.includes("application/xhtml") && needsXhtmlXmlProlog(sniffHead)) {
         html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
       }
       target.html = html;
@@ -1927,6 +1936,7 @@ async function navigatePage(
       target.frames,
       childFrames,
       targetSessions(target, req.sessionId),
+      target.crossOriginIsolated === true,
     );
     resetPrespawnBudget(target);
     for (const f of target.frames.values()) {
@@ -1989,6 +1999,17 @@ function rendererFailure(failed: string, width: number, height: number): Error {
 
 function bytesToBase64(bytes: Uint8Array): string {
   return bytes.toBase64();
+}
+
+// blitz-html already routes XHTML PUBLIC/SYSTEM doctypes to its XML parser. A bare
+// `<html xmlns=...>` or a plain `<!DOCTYPE html>` before it still needs the prolog. A
+// PUBLIC/SYSTEM doctype or internal subset must keep its position: the prolog becomes a
+// synthetic empty comment before it, and the HTML doctype scan only matches `^<!doctype`.
+function needsXhtmlXmlProlog(sniffHead: string): boolean {
+  // Only an XML declaration counts as a prolog: `<?xml-stylesheet ...?>` and `<?xml-model ...?>`
+  // are processing instructions, and XHTML served without a declaration still needs one.
+  if (sniffHead.length === 0 || /^<\?xml(?:\s|\?>)/.test(sniffHead)) return false;
+  return !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead);
 }
 
 function sanitizeBaseUrl(url: string): string {
@@ -2728,6 +2749,7 @@ async function pushNavigateToPageScriptInner(
         ...(traced ? { traced: true } : {}),
         expectIframeInstalls: owesIframeInstalls,
         ...(target.docCharset ? { charset: target.docCharset } : {}),
+        ...(target.docContentType ? { contentType: target.docContentType } : {}),
         ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
           ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
           : {}),
@@ -2757,6 +2779,7 @@ async function pushNavigateToPageScriptInner(
         ...(prefetchedResourceTimings.length > 0
           ? { resourceTimings: prefetchedResourceTimings }
           : {}),
+        crossOriginIsolated: target.crossOriginIsolated,
         // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
         scriptPolicy: {
           cspHeaders: target.docCsp ? [target.docCsp] : [],
@@ -3203,7 +3226,7 @@ function emitFrameNavigated(
     emitContextsCleared(ctx, target, sessionId);
   }
   const params: Protocol.Page.FrameNavigatedEvent = {
-    frame: makeFrameInfo(frame, target.frames),
+    frame: makeFrameInfo(frame, target.frames, target.crossOriginIsolated === true),
     type: "Navigation",
   };
   for (const s of targetSessions(target, sessionId)) {
@@ -3378,6 +3401,7 @@ function scheduleLoadCompleteEmit(
                     mimeType: f.mimeType,
                     crossOrigin,
                     sandbox: f.sandbox,
+                    doctype: childFrameDoctypes.get(f) ?? null,
                   });
                 } catch (err) {
                   console.warn(
@@ -3722,7 +3746,13 @@ function emitNavigationLifecycle(
   const childFrames = [...target.frames.values()].filter(
     (frame) => frame.parentFrameId !== null && frame.lifecycle === "init",
   );
-  emitChildFrameAttachAndStart(ctx, target.frames, childFrames, targetSessions(target, sessionId));
+  emitChildFrameAttachAndStart(
+    ctx,
+    target.frames,
+    childFrames,
+    targetSessions(target, sessionId),
+    target.crossOriginIsolated === true,
+  );
   for (const f of target.frames.values()) {
     if (f.parentFrameId === null) continue;
     f.readyState = "complete";
@@ -3766,6 +3796,16 @@ function readSetCookieHeaders(resp: Response): string[] {
   }
   const single = resp.headers.get("set-cookie");
   return single ? [single] : [];
+}
+
+// A document is cross-origin isolated only with COOP: same-origin and COEP: require-corp or
+// credentialless. Any other combination, including a missing header, leaves it not isolated.
+function crossOriginIsolatedFromHeaders(headers: Headers): boolean {
+  const token = (name: string): string =>
+    ((headers.get(name) ?? "").split(";")[0] ?? "").trim().toLowerCase();
+  const coop = token("cross-origin-opener-policy");
+  const coep = token("cross-origin-embedder-policy");
+  return coop === "same-origin" && (coep === "require-corp" || coep === "credentialless");
 }
 
 const STYLE_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -5646,6 +5686,7 @@ async function loadChildFrame(
     }
   }
   const docBaseUrl = srcdoc !== null ? (frame.baseUrl ?? target.url) : frame.url;
+  childFrameDoctypes.set(frame, leadingDoctypeOf(html));
   const strip = stripIframeScripts(html, frame.url);
   html = strip.html;
   if (frame.mimeType) {
@@ -5657,6 +5698,12 @@ async function loadChildFrame(
       m === "image/svg+xml"
     ) {
       html = html.replace(/\s+$/, "");
+      if (m === "application/xhtml+xml") {
+        const sniffHead = html.replace(/^\uFEFF?\s*/, "");
+        if (needsXhtmlXmlProlog(sniffHead)) {
+          html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
+        }
+      }
     }
   }
   if (frame.detached || target.frames.get(frame.frameId) !== frame) {
@@ -5715,6 +5762,7 @@ async function loadChildFrame(
         target.frames,
         attachableGrandchildren,
         targetSessions(target, sessionId),
+        target.crossOriginIsolated === true,
       );
       const waits: Promise<void>[] = [];
       for (const gc of grandchildren) {
@@ -5749,6 +5797,113 @@ async function loadChildFrame(
   }
 
   frame.readyState = "complete";
+}
+
+// The raw child document's doctype, kept per frame: installIframeContent receives the child's DOM
+// snapshot, which drops it, and a document type's identifiers cannot be recovered from the tree.
+// A frame reused for a new document overwrites the entry, so a stale doctype never leaks.
+const childFrameDoctypes = new WeakMap<FrameState, IframeDoctype | null>();
+
+const DOCTYPE_OPEN = "<!doctype";
+
+function isHtmlSpace(char: string | undefined): boolean {
+  return char === " " || char === "\t" || char === "\n" || char === "\r" || char === "\f";
+}
+
+function skipHtmlSpace(html: string, at: number): number {
+  let i = at;
+  while (i < html.length && isHtmlSpace(html[i])) i++;
+  return i;
+}
+
+// The leading trivia is whitespace, comments and XML declarations or processing instructions. A
+// lazy regex can backtrack across many empty comments, so this scans forward once.
+function skipLeadingDoctypeTrivia(html: string): number {
+  let i = 0;
+  for (;;) {
+    i = skipHtmlSpace(html, i);
+    if (html.startsWith("<!--", i)) {
+      const end = html.indexOf("-->", i + 4);
+      if (end < 0) return html.length;
+      i = end + 3;
+    } else if (html.startsWith("<?", i)) {
+      const end = html.indexOf("?>", i + 2);
+      if (end < 0) return html.length;
+      i = end + 2;
+    } else {
+      return i;
+    }
+  }
+}
+
+function readDoctypeId(html: string, at: number): { value: string; end: number } | null {
+  const quote = html[at];
+  if (quote !== '"' && quote !== "'") return null;
+  const close = html.indexOf(quote, at + 1);
+  return close < 0 ? null : { value: html.slice(at + 1, close), end: close + 1 };
+}
+
+// Past an internal subset: `[` through its closing `]`, skipping quoted declarations. An XML
+// internal subset does not nest.
+function skipDoctypeSubset(html: string, at: number): number {
+  let quote: string | null = null;
+  for (let i = at + 1; i < html.length; i++) {
+    const char = html[i];
+    if (quote !== null) {
+      if (char === quote) quote = null;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "]") {
+      return i + 1;
+    }
+  }
+  return html.length;
+}
+
+/** The leading doctype's identifiers, or null when the document opens with none. */
+function leadingDoctypeOf(html: string): IframeDoctype | null {
+  let i = skipLeadingDoctypeTrivia(html);
+  if (html.slice(i, i + DOCTYPE_OPEN.length).toLowerCase() !== DOCTYPE_OPEN) return null;
+  i += DOCTYPE_OPEN.length;
+  if (!isHtmlSpace(html[i])) return null;
+  i = skipHtmlSpace(html, i);
+
+  let nameEnd = i;
+  while (
+    nameEnd < html.length &&
+    !isHtmlSpace(html[nameEnd]) &&
+    html[nameEnd] !== ">" &&
+    html[nameEnd] !== "["
+  ) {
+    nameEnd++;
+  }
+  const name = html.slice(i, nameEnd);
+  if (!name) return null;
+  i = skipHtmlSpace(html, nameEnd);
+
+  let publicId = "";
+  let systemId = "";
+  const keyword = html.slice(i, i + 6).toLowerCase();
+  if (keyword === "public" || keyword === "system") {
+    if (!isHtmlSpace(html[i + 6])) return null;
+    i = skipHtmlSpace(html, i + 6);
+    const first = readDoctypeId(html, i);
+    if (!first) return null;
+    i = skipHtmlSpace(html, first.end);
+    if (keyword === "system") {
+      systemId = first.value;
+    } else {
+      publicId = first.value;
+      const second = readDoctypeId(html, i);
+      if (second) {
+        systemId = second.value;
+        i = skipHtmlSpace(html, second.end);
+      }
+    }
+  }
+  if (html[i] === "[") i = skipDoctypeSubset(html, i);
+  i = skipHtmlSpace(html, i);
+  return html[i] === ">" ? { name, publicId, systemId } : null;
 }
 
 function stripIframeScripts(html: string, url: string): { html: string; count: number } {
