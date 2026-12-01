@@ -7,8 +7,10 @@
 // so nothing wakes an idle page with a live animation until someone reads layout or paints.
 
 import { retryWhenIoAllowed } from "./defer-shim.ts";
+import { ksInternals } from "./internals.ts";
 import { nativeClearTimeout, nativeSetTimeout } from "./native-scheduling.ts";
 import { ksEventCtors, state } from "./state.ts";
+import type { ShimElement } from "./types.ts";
 
 const TICK_MS = 16;
 
@@ -206,6 +208,41 @@ function drainTick(): void {
   }
 }
 
+const LEGACY_EVENT_TYPES: Readonly<Record<string, string>> = {
+  animationend: "webkitAnimationEnd",
+  animationiteration: "webkitAnimationIteration",
+  animationstart: "webkitAnimationStart",
+  transitionend: "webkitTransitionEnd",
+};
+
+type CreateEvent = (type: string) => object | null;
+
+// DOM §2.9 retypes a trusted transition or animation event to its legacy alias
+// only when no modern-type listener ran. The dispatcher records that for both
+// function and handleEvent listeners. https://dom.spec.whatwg.org/#concept-event-listener-invoke
+function dispatchWithLegacyAlias(
+  element: ShimElement,
+  type: string,
+  createEvent: CreateEvent,
+): void {
+  const event = createEvent(type);
+  if (event === null) return;
+  try {
+    state.dispatchTrustedEvent(element, event);
+  } catch {}
+  const legacyType = LEGACY_EVENT_TYPES[type];
+  if (legacyType === undefined) return;
+  // The retype is per invocation target: an ancestor's modern listener must not suppress the
+  // alias at this element. Without the dispatcher hook keep the modern-only behavior.
+  const listenerInvokedAt = ksInternals.listenerInvokedAt;
+  if (typeof listenerInvokedAt !== "function" || listenerInvokedAt(event, element) === true) return;
+  const legacyEvent = createEvent(legacyType);
+  if (legacyEvent === null) return;
+  try {
+    state.dispatchTrustedEvent(element, legacyEvent);
+  } catch {}
+}
+
 function dispatchTransitionEvents(events: TransitionEventData[]): void {
   const TransitionEventConstructor = ksEventCtors.TransitionEvent;
   const resolveNode = state.resolveNodeId;
@@ -213,21 +250,19 @@ function dispatchTransitionEvents(events: TransitionEventData[]): void {
   for (const eventData of events) {
     const element = resolveNode(eventData.nodeId);
     if (!element) continue;
-    let event: unknown;
-    try {
-      event = new TransitionEventConstructor(eventData.type, {
-        bubbles: true,
-        cancelable: false,
-        propertyName: eventData.propertyName,
-        elapsedTime: eventData.elapsedTime,
-        pseudoElement: "",
-      });
-    } catch {
-      continue;
-    }
-    try {
-      state.dispatchTrustedEvent(element, event);
-    } catch {}
+    dispatchWithLegacyAlias(element, eventData.type, (type) => {
+      try {
+        return new TransitionEventConstructor(type, {
+          bubbles: true,
+          cancelable: false,
+          propertyName: eventData.propertyName,
+          elapsedTime: eventData.elapsedTime,
+          pseudoElement: "",
+        });
+      } catch {
+        return null;
+      }
+    });
   }
 }
 
@@ -238,20 +273,18 @@ function dispatchAnimationEvents(events: AnimationEventData[]): void {
   for (const eventData of events) {
     const element = resolveNode(eventData.nodeId);
     if (!element) continue;
-    let event: unknown;
-    try {
-      event = new AnimationEventConstructor(eventData.type, {
-        bubbles: true,
-        cancelable: false,
-        animationName: eventData.animationName,
-        elapsedTime: eventData.elapsedTime,
-        pseudoElement: "",
-      });
-    } catch {
-      continue;
-    }
-    try {
-      state.dispatchTrustedEvent(element, event);
-    } catch {}
+    dispatchWithLegacyAlias(element, eventData.type, (type) => {
+      try {
+        return new AnimationEventConstructor(type, {
+          bubbles: true,
+          cancelable: false,
+          animationName: eventData.animationName,
+          elapsedTime: eventData.elapsedTime,
+          pseudoElement: "",
+        });
+      } catch {
+        return null;
+      }
+    });
   }
 }

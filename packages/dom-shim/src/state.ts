@@ -319,6 +319,9 @@ export function setDocumentId(id: number): void {
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
 
+// attachShadow({ slotAssignment }) for each root id; named is the default.
+export const shadowRootSlotAssignments: Map<number, "named" | "manual"> = new Map();
+
 // The `is` option a custom element was created with (document.createElement(tag, { is })).
 // attachShadow() reads it to look up a customized built-in's disabledFeatures.
 export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
@@ -673,6 +676,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   cookieString = typeof cookies === "string" ? cookies : "";
   listenerRegistry.clear();
   shadowRootModes.clear();
+  shadowRootSlotAssignments.clear();
   declarativeShadowRoots.clear();
 
   documentImpl = null;

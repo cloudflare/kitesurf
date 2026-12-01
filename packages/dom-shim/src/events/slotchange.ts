@@ -2,77 +2,54 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Coalesces slot-assignment checks and dispatches trusted events when assigned nodes change.
+// Collects the wasm slot-change signal queue and dispatches trusted `slotchange` events.
 
 import { dom, nodeFor } from "../state.js";
+import { scheduleMoDelivery } from "../mutations/observer.js";
 import { KsEvent } from "./event.js";
 import { dispatchTrustedOnKey } from "./dispatch.js";
 
-const snapshots: Map<number, string> = new Map();
-const pendingRoots: Set<number> = new Set();
-let scheduled = false;
+// Delivery rides the MutationObserver microtask, so slotchange always follows
+// the records for the mutation that changed the assignment.
+export function scheduleSlotchangeDelivery(): void {
+  scheduleMoDelivery();
+}
 
-function affectedRoot(nodeId: number): number {
+/**
+ * Queues the coalesced delivery; nothing flushes per mutation, so N mutations
+ * recompute assignments once.
+ */
+export function maybeScheduleSlotchange(_nodeId?: number): void {
+  scheduleSlotchangeDelivery();
+}
+
+// Flushes pending slot assignments and takes the slots whose assignees changed.
+// MutationObserver delivery takes this after its callbacks, so an assignment made
+// inside one signals in a later delivery.
+export function takeSignalSlots(): number[] {
   try {
-    if (dom.shadowHostId(nodeId) >= 0) return nodeId;
-    const asHost = dom.shadowRootId(nodeId);
-    if (asHost >= 0) return asHost;
-    return dom.containingShadowRootId(nodeId);
+    return Array.from(dom.drainSignalSlots());
   } catch {
-    return -1;
+    return [];
   }
 }
 
 /**
- * Queues a microtask scan for the affected root.
- * `slotchange` fires only when assigned-node IDs change.
+ * Dispatches a trusted `slotchange` at each slot in `slotIds`, skipping slots whose
+ * wrapper is gone. A listener that assigns slots again queues its own delivery.
  */
-export function maybeScheduleSlotchange(nodeId: number): void {
-  if (nodeId == null || nodeId < 0) return;
-  const rootId = affectedRoot(nodeId);
-  if (rootId < 0) return;
-  pendingRoots.add(rootId);
-  if (scheduled) return;
-  scheduled = true;
-  queueMicrotask(scanPendingRoots);
-}
-
-function scanPendingRoots(): void {
-  scheduled = false;
-  const roots = Array.from(pendingRoots);
-  pendingRoots.clear();
-  for (const rootId of roots) {
-    let slotIds: number[];
+export function dispatchSignalSlots(slotIds: number[]): void {
+  for (const slotId of slotIds) {
+    const slot = nodeFor(slotId);
+    if (!slot || typeof slot.dispatchEvent !== "function") continue;
     try {
-      slotIds = Array.from(dom.querySelectorAllInSubtree(rootId, "slot"));
-    } catch {
-      continue;
-    }
-    for (const slotId of slotIds) {
-      let assigned: number[];
-      try {
-        assigned = Array.from(dom.assignedNodesOf(slotId));
-      } catch {
-        continue;
-      }
-      const key = assigned.join(",");
-      const prev = snapshots.get(slotId) ?? "";
-      if (key === prev) continue;
-      snapshots.set(slotId, key);
-      const slot = nodeFor(slotId);
-      if (!slot || typeof slot.dispatchEvent !== "function") {
-        snapshots.delete(slotId);
-        continue;
-      }
-      try {
-        dispatchTrustedOnKey(
-          slotId,
-          new KsEvent("slotchange", {
-            bubbles: true,
-            cancelable: false,
-          }),
-        );
-      } catch {}
-    }
+      dispatchTrustedOnKey(
+        slotId,
+        new KsEvent("slotchange", {
+          bubbles: true,
+          cancelable: false,
+        }),
+      );
+    } catch {}
   }
 }

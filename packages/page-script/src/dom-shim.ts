@@ -18,6 +18,7 @@ export {
   setWrapperSweepScheduler,
   setAnimationTaskScheduler,
   setInlineHandlerGate,
+  installPutForwards,
   detachedWrapperStats,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,

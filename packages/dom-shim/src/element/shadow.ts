@@ -15,6 +15,7 @@ import {
   nodeFor,
   shadowRootFor,
   shadowRootModes,
+  shadowRootSlotAssignments,
 } from "../state.js";
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
@@ -70,7 +71,6 @@ function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number
   return result;
 }
 
-// Slots take their assigned nodes from the wasm DOM; there is no assign().
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
@@ -85,6 +85,35 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   }
   assignedElements(options?: Idl.AssignedNodesOptions): Idl.Element[] {
     return this.assignedNodes(options).filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
+  }
+  // https://html.spec.whatwg.org/multipage/scripting.html#dom-slot-assign
+  assign(...nodes: Array<Idl.Element | Idl.Text>): void {
+    const root = this.getRootNode();
+    if (Reflect.get(root, "slotAssignment") !== "manual") {
+      throw new DOMException(
+        "Failed to execute 'assign' on 'HTMLSlotElement': The slot's root is not in manual slot assignment mode",
+        "NotAllowedError",
+      );
+    }
+    const ids: number[] = [];
+    for (const node of nodes) {
+      // The IDL is (Element or Text)...; anything else is a TypeError. The parent check is not
+      // part of assign(): a node may be assigned before it is appended to the host.
+      const nodeType: unknown = Reflect.get(node, "nodeType");
+      if (nodeType !== ELEMENT_NODE && nodeType !== TEXT_NODE) {
+        throw new TypeError(
+          "Failed to execute 'assign' on 'HTMLSlotElement': The provided value is not of type 'Element or Text'.",
+        );
+      }
+      const id: unknown = Reflect.get(node, "_id");
+      if (typeof id !== "number" || id < 0) {
+        throw new TypeError(
+          "Failed to execute 'assign' on 'HTMLSlotElement': The provided value is not a Node.",
+        );
+      }
+      ids.push(id);
+    }
+    dom.assignSlot(this._id, Uint32Array.from(ids));
   }
 }
 
@@ -166,6 +195,8 @@ Object.defineProperty(Element.prototype, "attachShadow", {
         "Failed to execute 'attachShadow' on 'Element': mode must be 'open' or 'closed'",
       );
     }
+    const requestedAssignment = opts && (opts as { slotAssignment?: unknown }).slotAssignment;
+    const slotAssignment = requestedAssignment === "manual" ? "manual" : "named";
     if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
       throw new DOMException(
         "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
@@ -211,11 +242,12 @@ Object.defineProperty(Element.prototype, "attachShadow", {
         );
       }
     }
-    const rootId = dom.attachShadow(this._id, mode);
+    const rootId = dom.attachShadow(this._id, mode, slotAssignment === "manual");
     if (rootId < 0) {
       throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
     }
     shadowRootModes.set(rootId, mode);
+    shadowRootSlotAssignments.set(rootId, slotAssignment);
     try {
       // Depth 0 keeps the event small whatever the root holds; clients request its children.
       const root = dom.nodeSubtree(rootId, 0, false);
@@ -271,6 +303,10 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
       const host = hostNode as HTMLElement;
       const mode = (tpl.getAttribute("shadowrootmode") || "").toLowerCase();
       if (mode !== "open" && mode !== "closed") continue;
+      const slotAssignment =
+        (tpl.getAttribute("shadowrootslotassignment") || "").toLowerCase() === "manual"
+          ? "manual"
+          : "named";
       // A host keeps its first declared root; a later template stays an ordinary template.
       if (dom.shadowRootId(host._id) >= 0) continue;
       let shadow: Idl.ShadowRoot;
@@ -278,7 +314,7 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
         shadow = host.attachShadow({
           mode,
           delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
-          slotAssignment: "named",
+          slotAssignment,
           clonable: tpl.hasAttribute("shadowrootclonable"),
           serializable: tpl.hasAttribute("shadowrootserializable"),
         });

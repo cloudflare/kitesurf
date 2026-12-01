@@ -32,8 +32,7 @@
     "reason": null
   },
   "/FileAPI/file/File-constructor.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/FileAPI/file/send-file-formdata-controls.any.html": {
     "expected": "PASS",
@@ -108,8 +107,7 @@
     "reason": "12/12: per-instance EventTarget listeners fixed the loadstart subtests; load firing a task after progress fixed the progress ones (result still null when a progress reaction runs)."
   },
   "/FileAPI/unicode.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/FileAPI/url/url-format.any.html": {
     "expected": "PASS",
@@ -582,8 +580,7 @@
     "reason": "test_driver-bidi-only: subscribes to log.entry_added via WebDriver BiDi. Kitesurf speaks CDP only and the vendored testdriver-vendor.js does not implement bidi.* \u2014 the await on subscribe() hangs the harness."
   },
   "/console/console-is-a-namespace.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/console/console-label-conversion.any.html": {
     "expected": "PASS",
@@ -600,8 +597,7 @@
     "reason": null
   },
   "/console/console-namespace-object-class-string.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/console/console-number-format-specifiers-symbol.html": {
     "expected": "SKIP",
@@ -624,8 +620,7 @@
     "reason": "test_driver-bidi-only: subscribes to log.entry_added via WebDriver BiDi. Kitesurf speaks CDP only and the vendored testdriver-vendor.js does not implement bidi.* \u2014 the await on subscribe() hangs the harness."
   },
   "/console/idlharness.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/cors/304.htm": {
     "expected": "TIMEOUT",
@@ -8826,8 +8821,7 @@
     "reason": null
   },
   "/css/cssom/HTMLLinkElement-disabled-006.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/HTMLLinkElement-disabled-007.html": {
     "expected": "PASS",
@@ -10332,8 +10326,7 @@
     "reason": "HTML meta replacement and x-user-defined labels report their canonical encodings through Document's encoding getters."
   },
   "/dom/nodes/Document-constructor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_bmp.html": {
     "expected": "FAIL",
@@ -18988,8 +18981,7 @@
     "reason": "Cross-realm iframe IntersectionObserver execution is outside the supported iframe model."
   },
   "/intersection-observer/animating.html": {
-    "expected": "FAIL",
-    "reason": "Animation-driven intersection updates are not wired into the observer update cycle."
+    "expected": "PASS"
   },
   "/intersection-observer/containing-block.html": {
     "expected": "PASS",

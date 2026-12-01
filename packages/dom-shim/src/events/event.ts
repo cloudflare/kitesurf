@@ -48,6 +48,9 @@ export interface EventState {
   stopPropagation: boolean;
   stopImmediatePropagation: boolean;
   canceled: boolean;
+  // Invocation targets whose listener list ran a listener, function or handleEvent object.
+  // The legacy transition/animation alias retypes per target, not per event.
+  listenerInvokedTargets: Set<object>;
   inPassiveListener: boolean;
   initialized: boolean;
   dispatched: boolean;
@@ -75,6 +78,17 @@ export function isEventDefaultPrevented(event: object): boolean {
 
 export function isEventInPassiveListener(event: object): boolean {
   return maybeEventState(event)?.inPassiveListener === true;
+}
+
+/** Whether the current dispatch invoked a listener at `target` for this event. */
+export function listenerWasInvokedAt(event: object, target: unknown): boolean {
+  const state = maybeEventState(event);
+  return (
+    state !== undefined &&
+    typeof target === "object" &&
+    target !== null &&
+    state.listenerInvokedTargets.has(target)
+  );
 }
 
 export function setEventInPassiveListener(event: object, passive: boolean): void {
@@ -129,6 +143,7 @@ export class KsEvent implements Idl.Event {
       stopPropagation: false,
       stopImmediatePropagation: false,
       canceled: false,
+      listenerInvokedTargets: new Set(),
       inPassiveListener: false,
       initialized: true,
       dispatched: false,
