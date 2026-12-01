@@ -1753,8 +1753,114 @@ export function installGlobals(
           }
         }
         makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
+        Object.defineProperty(BroadcastChannel.prototype, Symbol.toStringTag, {
+          configurable: true,
+          value: "BroadcastChannel",
+        });
+        makePrototypeMembersEnumerable(BroadcastChannel);
         try {
           ksGlobal.BroadcastChannel = BroadcastChannel;
+        } catch {}
+        try {
+          Object.defineProperty(globalThis, "BroadcastChannel", {
+            value: BroadcastChannel,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
+        } catch {}
+      }
+    }
+
+    {
+      const EventTargetConstructor = built.EventTarget ?? ksGlobal.EventTarget;
+      if (typeof EventTargetConstructor === "function") {
+        // The instance methods follow the spec. Esc, back gestures and the per-window close
+        // watcher stack are not wired: the engine has no user-activation gate for them.
+        class CloseWatcher extends EventTargetConstructor {
+          private _closed = false;
+          private _runningCancel = false;
+          private _abortSignal: any = null;
+          private _onAbort: (() => void) | null = null;
+          // A default parameter keeps the constructor's length at 0, as the IDL says.
+          constructor(options: { signal?: any } = {}) {
+            super();
+            const signal = options?.signal;
+            if (!signal || typeof signal !== "object") return;
+            if (signal.aborted) {
+              this._closed = true;
+              return;
+            }
+            this._abortSignal = signal;
+            this._onAbort = () => this.destroy();
+            try {
+              signal.addEventListener("abort", this._onAbort);
+            } catch {}
+          }
+          requestClose(): void {
+            // Re-entrant calls from a cancel handler return instead of recursing.
+            if (this._closed || this._runningCancel) return;
+            let event: any;
+            try {
+              event = new (shimEventCtor("Event"))("cancel", { cancelable: true });
+            } catch {
+              event = { type: "cancel", cancelable: true, defaultPrevented: false };
+            }
+            this._runningCancel = true;
+            try {
+              this.dispatchEvent(event);
+            } finally {
+              this._runningCancel = false;
+            }
+            if (!event.defaultPrevented) this.close();
+          }
+          close(): void {
+            if (this._closed) return;
+            // Deactivate first: a close handler that calls close() or requestClose() must not
+            // re-enter, and the watcher is closed before the close action runs.
+            this._deactivate();
+            this._fire("close");
+          }
+          destroy(): void {
+            this._deactivate();
+          }
+          private _fire(type: string): void {
+            let event: any;
+            try {
+              event = new (shimEventCtor("Event"))(type);
+            } catch {
+              event = { type };
+            }
+            try {
+              this.dispatchEvent(event);
+            } catch {}
+          }
+          private _deactivate(): void {
+            this._closed = true;
+            const signal = this._abortSignal;
+            const onAbort = this._onAbort;
+            this._abortSignal = null;
+            this._onAbort = null;
+            if (signal && onAbort) {
+              try {
+                signal.removeEventListener("abort", onAbort);
+              } catch {}
+            }
+          }
+        }
+        defineEventHandlerAttributes(CloseWatcher, ["cancel", "close"]);
+        Object.defineProperty(CloseWatcher.prototype, Symbol.toStringTag, {
+          configurable: true,
+          value: "CloseWatcher",
+        });
+        makePrototypeMembersEnumerable(CloseWatcher);
+        try {
+          Object.defineProperty(globalThis, "CloseWatcher", {
+            value: CloseWatcher,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
         } catch {}
       }
     }
@@ -1937,6 +2043,19 @@ export function installGlobals(
     if (built.HTMLElement) globalThis.HTMLElement = built.HTMLElement;
     if (built.Node) globalThis.Node = built.Node;
     if (built.Window) globalThis.Window = built.Window;
+    if (built.History) globalThis.History = built.History;
+    for (const name of ["Navigator", "ElementInternals", "CustomStateSet"] as const) {
+      const constructor = built[name];
+      if (typeof constructor !== "function") continue;
+      try {
+        Object.defineProperty(globalThis, name, {
+          value: constructor,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      } catch {}
+    }
     if (built.ModelContext) globalThis.ModelContext = built.ModelContext;
     if (built.Tool) Reflect.set(globalThis, "Tool", built.Tool);
     if (built.ToolActivatedEvent)
@@ -2077,6 +2196,7 @@ export function installGlobals(
     if (built.CharacterData) globalThis.CharacterData = built.CharacterData;
     if (built.ProcessingInstruction) globalThis.ProcessingInstruction = built.ProcessingInstruction;
     if (built.CDATASection) globalThis.CDATASection = built.CDATASection;
+    if (built.DOMStringList) globalThis.DOMStringList = built.DOMStringList;
     if (built.DOMParser) globalThis.DOMParser = built.DOMParser;
     if (built.XMLSerializer) globalThis.XMLSerializer = built.XMLSerializer;
     if (built.CSSStyleSheet) globalThis.CSSStyleSheet = built.CSSStyleSheet;
@@ -3535,7 +3655,15 @@ export function installGlobals(
           }
         } catch {}
       };
-      globalThis.customElements = {
+      // Scoped registries are not implemented: initialize() and the constructor reject. The
+      // global registry is the only one, and it owns the state closed over here.
+      const InternalRegistryToken = Symbol("kitesurfCustomElementRegistry");
+      const PageRegistryToken = Symbol("kitesurfCustomElementRegistryPage");
+      class CustomElementRegistry {
+        // A default parameter keeps the constructor's length at 0, as the IDL says.
+        constructor(token: symbol = PageRegistryToken) {
+          if (token !== InternalRegistryToken) throw new TypeError("Illegal constructor");
+        }
         define(tagName, customElementConstructor) {
           if (registry.has(tagName)) return;
           const observedAttributeNames = new Set<string>();
@@ -3565,10 +3693,13 @@ export function installGlobals(
             resolvers.forEach((resolve) => resolve(customElementConstructor));
             whenDefinedResolvers.delete(tagName);
           }
-        },
+        }
         get(tagName) {
           return registry.get(tagName);
-        },
+        }
+        getName(customElementConstructor) {
+          return ctorTagNames.get(customElementConstructor) ?? null;
+        }
         whenDefined(tagName) {
           if (registry.has(tagName)) return Promise.resolve(registry.get(tagName));
           return new Promise((resolve) => {
@@ -3576,7 +3707,7 @@ export function installGlobals(
             resolvers.push(resolve);
             whenDefinedResolvers.set(tagName, resolvers);
           });
-        },
+        }
         upgrade(root) {
           if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
             throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
@@ -3584,9 +3715,28 @@ export function installGlobals(
           for (const element of customElementCandidates(root, true, "")) {
             upgradeIfDefined(element);
           }
-        },
-        polyfillWrapFlushCallback() {},
-      };
+        }
+        initialize(_root) {
+          throw new DOMException(
+            "Scoped custom element registries are not supported.",
+            "NotSupportedError",
+          );
+        }
+        // The @webcomponents polyfill probes this; there is no flush callback to wrap.
+        polyfillWrapFlushCallback() {}
+      }
+      Object.defineProperty(CustomElementRegistry.prototype, Symbol.toStringTag, {
+        configurable: true,
+        value: "CustomElementRegistry",
+      });
+      makePrototypeMembersEnumerable(CustomElementRegistry);
+      globalThis.customElements = new CustomElementRegistry(InternalRegistryToken);
+      Object.defineProperty(globalThis, "CustomElementRegistry", {
+        value: CustomElementRegistry,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
     }
     installIdleCallbackGlobals();
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {
@@ -4539,14 +4689,17 @@ export function installGlobals(
         if (FORBIDDEN_REQ_HEADERS.has(normalizedName)) return true;
         return normalizedName.startsWith("proxy-") || normalizedName.startsWith("sec-");
       };
-      class XMLHttpRequestCls extends EventTargetConstructor {
-        declare readyState: number;
-        declare status: number;
-        declare statusText: string;
-        declare responseURL: string;
-        declare timeout: number;
-        declare withCredentials: boolean;
-        declare upload: unknown;
+      // The event-target base carries the seven progress handlers; XHR adds readystatechange.
+      class XMLHttpRequestEventTargetCls extends EventTargetConstructor {}
+      class XMLHttpRequestUploadCls extends XMLHttpRequestEventTargetCls {}
+      class XMLHttpRequestCls extends XMLHttpRequestEventTargetCls {
+        declare _readyState: number;
+        declare _status: number;
+        declare _statusText: string;
+        declare _responseURL: string;
+        declare _timeout: number;
+        declare _withCredentials: boolean;
+        declare _upload: XMLHttpRequestUploadCls;
         declare _responseType: string;
         declare _text: string;
         declare _buf: ArrayBuffer | null;
@@ -4565,18 +4718,57 @@ export function installGlobals(
         declare _blobCache: unknown;
         constructor() {
           super();
-          this.readyState = 0;
-          this.status = 0;
-          this.statusText = "";
-          this.responseURL = "";
-          this.timeout = 0;
-          this.withCredentials = false;
-          this.upload = new EventTargetConstructor();
+          this._readyState = 0;
+          this._status = 0;
+          this._statusText = "";
+          this._responseURL = "";
+          this._timeout = 0;
+          this._withCredentials = false;
+          this._upload = new XMLHttpRequestUploadCls();
           this._responseType = "";
           this._text = "";
           this._buf = null;
           this._resHeaders = null;
           this._sent = false;
+        }
+        get readyState() {
+          return this._readyState;
+        }
+        get status() {
+          return this._status;
+        }
+        get statusText() {
+          return this._statusText;
+        }
+        get responseURL() {
+          return this._responseURL;
+        }
+        get timeout() {
+          return this._timeout;
+        }
+        set timeout(value) {
+          this._timeout = Number(value) >>> 0;
+        }
+        get withCredentials() {
+          return this._withCredentials;
+        }
+        set withCredentials(value) {
+          if (this._readyState !== 0 && this._readyState !== 1) {
+            throw new ksGlobal.DOMException(
+              "XMLHttpRequest.withCredentials: state is not UNSENT or OPENED",
+              "InvalidStateError",
+            );
+          }
+          if (this._sent) {
+            throw new ksGlobal.DOMException(
+              "XMLHttpRequest.withCredentials: send() has been called",
+              "InvalidStateError",
+            );
+          }
+          this._withCredentials = Boolean(value);
+        }
+        get upload() {
+          return this._upload;
         }
         _fire(name, init?) {
           let event: InstanceType<ShimEventCtors["Event"]> | null = null;
@@ -4592,7 +4784,7 @@ export function installGlobals(
           }
         }
         _rsc(state) {
-          this.readyState = state;
+          this._readyState = state;
           this._fire("readystatechange");
         }
         get responseType() {
@@ -4657,7 +4849,8 @@ export function installGlobals(
             return "";
           }
         }
-        open(method, url, async_) {
+        // A default parameter keeps the operation's length at 2, as the IDL says.
+        open(method, url, async_ = true) {
           const requestMethod = String(method == null ? "" : method).toUpperCase();
           if (
             requestMethod === "CONNECT" ||
@@ -4694,8 +4887,8 @@ export function installGlobals(
           this._sent = false;
           this._abortedFlag = false;
           this._timedOut = false;
-          this.status = 0;
-          this.statusText = "";
+          this._status = 0;
+          this._statusText = "";
           this._text = "";
           this._buf = null;
           this._resHeaders = null;
@@ -4715,7 +4908,8 @@ export function installGlobals(
             this._reqHeaders.push([String(name), String(value)]);
           }
         }
-        send(body) {
+        // A default parameter keeps the operation's length at 0, as the IDL says.
+        send(body = undefined) {
           if (this.readyState !== 1 || this._sent) {
             throw new ksGlobal.DOMException(
               "XMLHttpRequest.send: state is not OPENED",
@@ -4739,7 +4933,7 @@ export function installGlobals(
           this._fire("loadstart");
           const finishError = (kind) => {
             if (!live()) return;
-            this.status = 0;
+            this._status = 0;
             this._rsc(4);
             this._fire(kind);
             this._fire("loadend");
@@ -4755,9 +4949,9 @@ export function installGlobals(
                 const buf = await blob.arrayBuffer();
                 const txt = this._wantsText() ? await blob.text() : "";
                 if (!live()) return;
-                this.status = 200;
-                this.statusText = "OK";
-                this.responseURL = url;
+                this._status = 200;
+                this._statusText = "OK";
+                this._responseURL = url;
                 this._resHeaders = newHeaders({
                   "content-type": blob.type || "",
                   "content-length": String(blob.size ?? 0),
@@ -4831,9 +5025,9 @@ export function installGlobals(
                   );
               if (timeoutTimer) clearTimeout(timeoutTimer);
               if (!live()) return;
-              this.status = response.status;
-              this.statusText = response.statusText || "";
-              this.responseURL = response.url || url;
+              this._status = response.status;
+              this._statusText = response.statusText || "";
+              this._responseURL = response.url || url;
               this._resHeaders = response.headers;
               this._rsc(2);
               this._rsc(3);
@@ -4866,14 +5060,14 @@ export function installGlobals(
             this._ctrl?.abort();
           } catch {}
           if (this._sent && this.readyState !== 4) {
-            this.readyState = 4;
+            this._readyState = 4;
             this._fire("readystatechange");
             this._fire("abort");
             this._fire("loadend");
           }
-          this.readyState = 0;
+          this._readyState = 0;
           this._sent = false;
-          this.status = 0;
+          this._status = 0;
         }
         overrideMimeType(mime) {
           if (this.readyState === 3 || this.readyState === 4) {
@@ -4909,11 +5103,16 @@ export function installGlobals(
       }
       const XHR_CONSTS = { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 };
       for (const [name, value] of Object.entries(XHR_CONSTS)) {
-        (XMLHttpRequestCls as any)[name] = value;
-        (XMLHttpRequestCls.prototype as any)[name] = value;
+        for (const target of [XMLHttpRequestCls, XMLHttpRequestCls.prototype]) {
+          Object.defineProperty(target, name, {
+            value,
+            writable: false,
+            enumerable: true,
+            configurable: false,
+          });
+        }
       }
-      defineEventHandlerAttributes(XMLHttpRequestCls, [
-        "readystatechange",
+      defineEventHandlerAttributes(XMLHttpRequestEventTargetCls, [
         "loadstart",
         "progress",
         "abort",
@@ -4922,16 +5121,39 @@ export function installGlobals(
         "timeout",
         "loadend",
       ]);
-      try {
-        Object.defineProperty(XMLHttpRequestCls, "name", { value: "XMLHttpRequest" });
-      } catch {}
+      defineEventHandlerAttributes(XMLHttpRequestCls, ["readystatechange"]);
+      // IDL operations and attributes are enumerable own prototype members.
+      const makeXhrPrototypeEnumerable = (cls: { prototype: object }): void => {
+        for (const name of Object.getOwnPropertyNames(cls.prototype)) {
+          if (name === "constructor") continue;
+          const descriptor = Object.getOwnPropertyDescriptor(cls.prototype, name);
+          if (!descriptor || !descriptor.configurable || descriptor.enumerable) continue;
+          Object.defineProperty(cls.prototype, name, { ...descriptor, enumerable: true });
+        }
+      };
+      for (const cls of [
+        XMLHttpRequestEventTargetCls,
+        XMLHttpRequestUploadCls,
+        XMLHttpRequestCls,
+      ]) {
+        makeXhrPrototypeEnumerable(cls);
+      }
+      for (const [cls, name] of [
+        [XMLHttpRequestEventTargetCls, "XMLHttpRequestEventTarget"],
+        [XMLHttpRequestUploadCls, "XMLHttpRequestUpload"],
+        [XMLHttpRequestCls, "XMLHttpRequest"],
+      ] as const) {
+        try {
+          Object.defineProperty(cls, "name", { value: name, configurable: true });
+          Object.defineProperty(cls.prototype, Symbol.toStringTag, {
+            value: name,
+            configurable: true,
+          });
+        } catch {}
+      }
       globalThis.XMLHttpRequest = XMLHttpRequestCls;
-      if (typeof globalThis.XMLHttpRequestEventTarget !== "function") {
-        globalThis.XMLHttpRequestEventTarget = EventTargetConstructor;
-      }
-      if (typeof ksGlobal.XMLHttpRequestUpload !== "function") {
-        ksGlobal.XMLHttpRequestUpload = EventTargetConstructor;
-      }
+      globalThis.XMLHttpRequestEventTarget = XMLHttpRequestEventTargetCls;
+      globalThis.XMLHttpRequestUpload = XMLHttpRequestUploadCls;
     }
     if (typeof globalThis.FileReader !== "function") {
       const EventTargetConstructor: typeof EventTarget =
@@ -6085,6 +6307,17 @@ export function installGlobals(
   }
 }
 
+// WebIDL operations and attributes are enumerable own prototype members; class syntax makes
+// them non-enumerable.
+function makePrototypeMembersEnumerable(brand: { prototype: object }): void {
+  for (const name of Object.getOwnPropertyNames(brand.prototype)) {
+    if (name === "constructor") continue;
+    const descriptor = Object.getOwnPropertyDescriptor(brand.prototype, name);
+    if (!descriptor || !descriptor.configurable || descriptor.enumerable) continue;
+    Object.defineProperty(brand.prototype, name, { ...descriptor, enumerable: true });
+  }
+}
+
 type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => unknown };
 const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
 
@@ -6092,26 +6325,34 @@ const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
 // it in registration order with target and currentTarget set. [LegacyTreatNonObjectAsNull] keeps
 // a non-callable object in the slot, which then does nothing when the event fires.
 // https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes
-function defineEventHandlerAttributes(
-  brand: abstract new (...args: never[]) => EventTarget,
-  types: readonly string[],
-): void {
+type EventHandlerTarget = {
+  addEventListener(type: string, listener: (event: Event) => unknown): void;
+  removeEventListener(type: string, listener: (event: Event) => unknown): void;
+};
+
+function defineEventHandlerAttributes(brand: Function, types: readonly string[]): void {
   for (const type of types) {
     Object.defineProperty(brand.prototype, "on" + type, {
       configurable: true,
       enumerable: true,
       get(this: unknown) {
-        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
+        // `instanceof` accepts a prototype in the chain; a real brand check does not.
+        if (!(this instanceof brand) || Object.prototype.hasOwnProperty.call(this, "constructor")) {
+          throw new TypeError("Illegal invocation");
+        }
         return eventHandlerSlots.get(this)?.get(type)?.fn ?? null;
       },
       set(this: unknown, value: unknown) {
-        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
+        if (!(this instanceof brand) || Object.prototype.hasOwnProperty.call(this, "constructor")) {
+          throw new TypeError("Illegal invocation");
+        }
+        const target = this as EventHandlerTarget;
         let slots = eventHandlerSlots.get(this);
         const slot = slots?.get(type);
         if (value === null || (typeof value !== "object" && typeof value !== "function")) {
           if (slot) {
             slots!.delete(type);
-            this.removeEventListener(type, slot.wrapper);
+            target.removeEventListener(type, slot.wrapper);
           }
           return;
         }
@@ -6129,7 +6370,7 @@ function defineEventHandlerAttributes(
           if (fn.call(this, event) === false) event.preventDefault();
         };
         slots.set(type, { fn: value, wrapper });
-        this.addEventListener(type, wrapper);
+        target.addEventListener(type, wrapper);
       },
     });
   }

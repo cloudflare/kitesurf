@@ -265,6 +265,9 @@ const ariaSpecs: Array<[AriaAttribute, AriaSpec]> = [
     },
   ],
 ];
+// ElementInternals reflects the same names onto its element.
+const ARIA_REFLECTION_NAMES: readonly AriaAttribute[] = ariaSpecs.map(([idl]) => idl);
+
 function reflectAriaEnum(this: Element, spec: AriaSpec): string | null {
   if (!spec.keywords) {
     return this.hasAttribute(spec.attr) ? this.getAttribute(spec.attr) : null;
@@ -283,6 +286,8 @@ function reflectAriaEnum(this: Element, spec: AriaSpec): string | null {
   }
   return spec.invalidVal ?? null;
 }
+export { ARIA_REFLECTION_NAMES };
+
 for (const [idl, spec] of ariaSpecs) {
   defineAttribute(Element.prototype, idl, {
     get() {

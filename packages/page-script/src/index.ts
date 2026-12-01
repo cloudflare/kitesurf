@@ -4311,6 +4311,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         pageUrl: safeUrl,
         initialCookieString: state.sandbox.sameOrigin ? initialCookies : "",
         opaqueOrigin: !state.sandbox.sameOrigin,
+        ancestorOrigins: state.ancestorOrigins.map((ancestor) =>
+          ancestor.kind === "tuple" ? ancestor.origin : "null",
+        ),
         formsAllowed: state.sandbox.forms,
         topNavigationAllowed: state.sandbox.topNavigation,
         doctypeMarker: marker,

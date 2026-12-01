@@ -18,6 +18,7 @@ import {
   asciiLowercaseFast,
 } from "./reflect.js";
 import { Element, elementAttributes, renderedTextFragmentNodes } from "./element.js";
+import { makeElementInternals } from "./element-internals.js";
 import type { NodeBase } from "../node-base.js";
 
 type InstalledHTMLElementMembers = Pick<
@@ -330,23 +331,7 @@ function mergeWithNextTextNode(node: NodeBase | null) {
 }
 
 HTMLElement.prototype.attachInternals = function () {
-  return {
-    shadowRoot: null,
-    form: null,
-    states: new Set(),
-    willValidate: false,
-    validity: { valid: true },
-    validationMessage: "",
-    labels: [],
-    setFormValue() {},
-    setValidity() {},
-    checkValidity() {
-      return true;
-    },
-    reportValidity() {
-      return true;
-    },
-  };
+  return makeElementInternals(this);
 };
 HTMLElement.prototype.showPopover = function () {};
 HTMLElement.prototype.hidePopover = function () {};
