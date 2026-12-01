@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Sat, 28 Nov 2026 15:10:00 +0000
+Subject: [PATCH] Accept styleWithCSS and useCSS without an active range
+
+myQueryCommandEnabled treats styleWithCSS and useCSS as always enabled, so
+myExecCommand ran their action even when there was no active range. The WPT
+editing tests call execCommand("styleWithCSS", false, "true") while the page
+loads, before any selection or editing host exists, and every /editing/run
+file then failed its first assertion because the CSS styling flag had flipped
+to true. Chrome accepts that call: it returns true and leaves the flag alone.
+
+Return true before the action runs when the command is styleWithCSS or useCSS
+and getActiveRange() is null, so the flag is not flipped. queryCommandEnabled
+and queryCommandState still report these commands as enabled and the flag as
+it is, and calls with a selection still set the flag.
+---
+ editing/include/implementation.js | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/editing/include/implementation.js b/editing/include/implementation.js
+index 708ea13..79afe1c 100644
+--- a/editing/include/implementation.js
++++ b/editing/include/implementation.js
+@@ -549,6 +549,15 @@
+             return false;
+         }
+ 
++        // Chrome accepts styleWithCSS and useCSS without an active range: the
++        // call returns true but leaves the CSS styling flag alone. Pages call
++        // execCommand("styleWithCSS", false, "true") at load time, before any
++        // selection exists, and expect the flag to stay false.
++        if ((command == "stylewithcss" || command == "usecss")
++        && getActiveRange() === null) {
++            return true;
++        }
++
+         // "Take the action for command, passing value to the instructions as an
+         // argument."
+         var ret = commands[command].action(value);
