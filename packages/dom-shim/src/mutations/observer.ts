@@ -64,6 +64,22 @@ type LinkishNode = {
   querySelectorAll?: (sel: string) => ArrayLike<LinkishNode>;
 };
 
+// A <track> resource starts loading when the element joins the document; the media
+// module owns the fetch and cue state, so this only forwards the element.
+function notifyTrackInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
+  const hook = getInternalState().afterTrackInsert;
+  if (typeof hook !== "function") return;
+  const fire = (el: LinkishNode): void => {
+    try {
+      hook(el);
+    } catch {}
+  };
+  try {
+    if (String(insertedNode.tagName ?? "").toUpperCase() === "TRACK") fire(insertedNode);
+    for (const el of nested) fire(el);
+  } catch {}
+}
+
 function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
   const fire = (el: LinkishNode): void => {
     try {
@@ -647,19 +663,22 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   const iframes: LinkishNode[] = [];
   const scripts: LinkishNode[] = [];
   const links: LinkishNode[] = [];
+  const tracks: LinkishNode[] = [];
   try {
     if (typeof insertedNode.querySelectorAll === "function") {
-      for (const el of Array.from(insertedNode.querySelectorAll("iframe,script,link"))) {
+      for (const el of Array.from(insertedNode.querySelectorAll("iframe,script,link,track"))) {
         const tag = String(el.localName ?? "").toLowerCase();
         if (tag === "iframe") iframes.push(el);
         else if (tag === "script") scripts.push(el);
         else if (tag === "link") links.push(el);
+        else if (tag === "track") tracks.push(el);
       }
     }
   } catch {}
   notifyIframeInserts(insertedNode, iframes);
   notifyScriptInserts(insertedNode, scripts);
   notifyLinkInserts(insertedNode, links);
+  notifyTrackInserts(insertedNode, tracks);
 }
 
 export function recordCharacterDataMutation(node: NodeBase, oldValue: string): void {
