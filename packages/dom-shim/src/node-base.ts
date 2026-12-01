@@ -1280,6 +1280,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (observed && (existing.length > 0 || added.length > 0)) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    ksInternals.documentChildrenReplaced?.(this);
   }
   get childNodes(): NodeListCls<NodeBase> {
     return ownChildNodes(this);
@@ -1484,6 +1485,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
     if (typeof child._id === "number" && child._id >= 0) {
@@ -1542,6 +1544,8 @@ class NodeBase extends KsEventTarget implements Idl.Node {
       else installConnectedNamedGlobals(child._id);
       notifySubtreeInserts(child);
       notifyConnectedCallbacks(child);
+      if (oldParent && !intraParent) ksInternals.documentRootChildrenChanged?.(oldParent, child);
+      ksInternals.documentRootChildrenChanged?.(this);
       return child;
     }
     if (typeof child._serializeForAppend === "function") {
@@ -1646,6 +1650,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
         notifySubtreeInserts(k);
         notifyConnectedCallbacks(k);
       }
+      ksInternals.documentRootChildrenChanged?.(this);
       return newChild;
     }
     const newId = newChild._id;
@@ -1730,6 +1735,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     else installConnectedNamedGlobals(newChild._id);
     notifySubtreeInserts(newChild);
     notifyConnectedCallbacks(newChild);
+    if (oldParent && oldParent !== this) {
+      ksInternals.documentRootChildrenChanged?.(oldParent, newChild);
+    }
+    ksInternals.documentRootChildrenChanged?.(this);
     return newChild;
   }
   removeChild<T extends NodeBase>(child: T): T {
@@ -1778,6 +1787,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     });
     recordChildListMutation(this, [], [child], removedPrev, removedNext);
     syncNamedGlobals(removedNodeId);
+    ksInternals.documentRootChildrenChanged?.(this, child);
     return child;
   }
   replaceChild<T extends NodeBase>(newChild: NodeBase, oldChild: T): T {
@@ -1897,6 +1907,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     // which sync sees as still connected.
     syncNamedGlobals(newChild._id);
     syncNamedGlobals(oldChild._id);
+    if (movedFromParent && !replaceIntraParent) {
+      ksInternals.documentRootChildrenChanged?.(movedFromParent, newChild);
+    }
+    ksInternals.documentRootChildrenChanged?.(this, isSelfReplace ? undefined : oldChild);
     return oldChild;
   }
   before(...nodes: Array<NodeBase | string>): void {
@@ -2001,6 +2015,7 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     if (added.length > 0 || existing.length > 0) {
       recordChildListMutation(this, added, existing, null, null);
     }
+    ksInternals.documentChildrenReplaced?.(this);
   }
 
   insertAdjacentElement(position: string, element: Element): Idl.Element | null {
