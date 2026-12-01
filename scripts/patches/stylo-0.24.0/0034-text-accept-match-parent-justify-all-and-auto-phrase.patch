@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:03:22 +0000
+Subject: [PATCH] text: accept match-parent, justify-all and auto-phrase
+
+---
+ values/specified/text.rs | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/values/specified/text.rs b/values/specified/text.rs
+index 5a38b38..d2c080f 100644
+--- a/values/specified/text.rs
++++ b/values/specified/text.rs
+@@ -471,6 +471,10 @@ pub enum TextAlignLast {
+     Right,
+     Center,
+     Justify,
++    /// `match-parent`, which computes like `text-align` against the parent.
++    ///
++    /// <https://drafts.csswg.org/css-text-3/#valdef-text-align-match-parent>
++    MatchParent,
+ }
+
+ /// Specified and computed value of text-align-all.
+@@ -592,6 +596,11 @@ pub enum TextAlign {
+     /// `match-parent` value of text-align property. It has a different handling
+     /// unlike other keywords.
+     MatchParent,
++    /// `justify-all` value of text-align property. Justifies the last line too,
++    /// which the computed keyword cannot express on its own.
++    ///
++    /// <https://drafts.csswg.org/css-text-3/#valdef-text-align-justify-all>
++    JustifyAll,
+     /// This is how we implement the following HTML behavior from
+     /// https://html.spec.whatwg.org/#tables-2:
+     ///
+@@ -615,6 +624,7 @@ impl ToComputedValue for TextAlign {
+     fn to_computed_value(&self, _context: &Context) -> Self::ComputedValue {
+         match *self {
+             TextAlign::Keyword(key) => key,
++            TextAlign::JustifyAll => TextAlignKeyword::Justify,
+             TextAlign::MatchParent => {
+                 // on the root <html> element we should still respect the dir
+                 // but the parent dir of that element is LTR even if it's <html dir=rtl>
+@@ -915,6 +925,10 @@ pub enum WordBreak {
+     Normal,
+     BreakAll,
+     KeepAll,
++    /// Automatic phrase-based line breaking.
++    ///
++    /// <https://drafts.csswg.org/css-text-4/#valdef-word-break-auto-phrase>
++    AutoPhrase,
+     /// The break-word value, needed for compat.
+     ///
+     /// Specifying `word-break: break-word` makes `overflow-wrap` behave as

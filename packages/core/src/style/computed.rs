@@ -435,6 +435,7 @@ impl DomHandle {
                 "after" => P::After,
                 "selection" => P::Selection,
                 "first-letter" => P::FirstLetter,
+                "first-line" => P::FirstLine,
                 "marker" => P::Marker,
                 _ => return Vec::new(),
             };
