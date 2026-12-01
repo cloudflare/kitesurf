@@ -267,15 +267,44 @@ impl DomHandle {
         }
     }
 
+    #[wasm_bindgen(js_name = "canvasIsPointInStroke")]
+    pub fn canvas_is_point_in_stroke(&self, node_id: u32, x: f64, y: f64) -> bool {
+        match self.canvas2d.try_borrow_mut() {
+            Ok(mut reg) => reg.is_point_in_stroke(node_id, x, y),
+            Err(_) => false,
+        }
+    }
+
     #[wasm_bindgen(js_name = "canvasSerializeColor")]
     pub fn canvas_serialize_color(&self, css: &str) -> String {
         crate::paint::canvas2d::serialize_css_color(css).unwrap_or_default()
     }
 
     #[wasm_bindgen(js_name = "canvasMeasureText")]
-    pub fn canvas_measure_text(&self, text: &str, font: &str) -> String {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the text metrics options as flat arguments."
+    )]
+    pub fn canvas_measure_text(
+        &self,
+        text: &str,
+        font: &str,
+        letter_spacing: Option<String>,
+        word_spacing: Option<String>,
+        align: Option<String>,
+        lang: Option<String>,
+        kerning: Option<String>,
+    ) -> String {
         panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            crate::paint::canvas2d::measure_text(text, font)
+            crate::paint::canvas2d::measure_text_styled(
+                text,
+                font,
+                letter_spacing,
+                word_spacing,
+                align,
+                lang,
+                kerning,
+            )
         }))
         .unwrap_or_else(|_| "{\"width\":0}".to_string())
     }
