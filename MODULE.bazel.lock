@@ -1109,14 +1109,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 146b344438f083eea88ad5043149903a1218b163d9b423c0e681c86223d41f40",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml efd49b8bab272704c6cc39e029f65cfc8c304b8f1592882af127b1276948d562",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json bbac9c60fed50d62aaaedd16207777d75ee24725385fd29fedeb2d5d23e5c0a0",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml be92be8712f82fdcbcdd3cf9ad818b929069022a54d97326b272b627a1cdfeb1",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 431a93eea3f2e479dcb59bc0f6b8dc50b3443f759405f8046450a57faec4abdc",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 3016afd70c71d7d8f46e1c436a048c7d6542a196d257c9e1dfa3e8997793e949",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 331c3377635d0b080b6f1d6219c96c0c22a662cfed8a6717e423b6c2cdac42a1",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json bbac9c60fed50d62aaaedd16207777d75ee24725385fd29fedeb2d5d23e5c0a0",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 896d6e33051350fbe27c6fffa99413c1a60b155ffa36a9bed547c383fd428a48",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 431a93eea3f2e479dcb59bc0f6b8dc50b3443f759405f8046450a57faec4abdc",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock c307938dacbf708918bc3a7e6274a1632e7c1901413e6db8734f96a6605ffe11",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml d67e2238f327d9bdd9e09692da3218066861199460438673c0d3381284bc4341",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json bbac9c60fed50d62aaaedd16207777d75ee24725385fd29fedeb2d5d23e5c0a0",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 02cacef49b0b89efc5d9fd3de34ac42875ccb54628670e455dcf9b35e7a66a6b",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 431a93eea3f2e479dcb59bc0f6b8dc50b3443f759405f8046450a57faec4abdc",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1357,7 +1357,8 @@
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0004-Blur-box-shadows-with-CSS-s-Gaussian-and-each-corner.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0005-Forward-backdrop_filter-to-vello_cpu-RenderContext-p.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0006-Clamp-drop-shadow-dx-and-dy-offsets.patch",
-                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch"
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch",
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0008-Fix-backdrop_filter-deref-and-ColorMatrix-conversion.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
@@ -1771,8 +1772,18 @@
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0041-Scroll-propagated-canvas-background-and-keep-in-flow.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0042-Read-content_box_subpixel_offset-and-scrollable_over.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0043-Paint-per-edge-collapsed-table-borders-hidden-empty-.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0044-Wave-8-collapsed-table-corners-raster-bg-clip-separa.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0045-Wave-9-RTL-baseline-outside-markers-and-text-decorat.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0046-Paint-a-positioned-table-part-s-background-from-its-.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0047-Paint-the-new-object-fit-and-outline-color-values.patch",
-                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0050-Interpolate-gradients-in-Oklab-when-a-stop-is-not-le.patch"
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0048-Rotate-inline-text-into-a-vertical-writing-mode-s-ax.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0049-Paint-boxes-at-their-sub-pixel-layout-location.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0050-Interpolate-gradients-in-Oklab-when-a-stop-is-not-le.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0051-Move-a-relatively-positioned-inline-box-s-text-with-.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0052-Wave-10-establish-backdrop-filter-root-isolation-lay.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0053-Adapt-the-ported-blitz-paint-patches-to-beta.5-and-s.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0054-Fix-paint-edge-cases-for-clipped-text-nested-margins.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0055-Apply-backdrop-filter-opacity-regardless-of-a-siblin.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "fdcf757ca9b72ebcec2ef488c42a40b1cf54bebd66e440789cc799f9c7dfc7cf",
@@ -6243,7 +6254,9 @@
                 "@@//scripts:patches/vello_common-0.4.0/0001-Share-one-gradient-LUT-across-consecutive-equal-grad.patch",
                 "@@//scripts:patches/vello_common-0.4.0/0002-Prepare-ColorMatrix-filter-primitives-in-PreparedFil.patch",
                 "@@//scripts:patches/vello_common-0.4.0/0003-Add-BackdropFilter-recorded-layer-kind-and-unshifted.patch",
-                "@@//scripts:patches/vello_common-0.4.0/0004-Add-vertical-band-clipping-to-FilterLayerPlacement.patch"
+                "@@//scripts:patches/vello_common-0.4.0/0004-Add-vertical-band-clipping-to-FilterLayerPlacement.patch",
+                "@@//scripts:patches/vello_common-0.4.0/0005-Wave-10-backdrop-root-clip-filter-isolation-and-unpa.patch",
+                "@@//scripts:patches/vello_common-0.4.0/0006-Carry-the-element-s-clip-box-on-FilterData.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166",
@@ -6266,7 +6279,10 @@
                 "@@//scripts:patches/vello_cpu-0.4.0/0002-Rasterize-recorded-scenes-in-bounded-row-bands.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0003-Execute-ColorMatrix-filter-primitives-on-pixmaps.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0004-Implement-backdrop-filter-rendering-in-vello_cpu.patch",
-                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch"
+                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0006-Rasterize-layer-clip_path-in-parent-viewport-before-.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0007-Rasterize-backdrop-filters-before-their-enclosing-fi.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0008-Clamp-a-backdrop-filter-pixmap-to-the-element-s-bord.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",
@@ -6927,7 +6943,8 @@
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0004-Blur-box-shadows-with-CSS-s-Gaussian-and-each-corner.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0005-Forward-backdrop_filter-to-vello_cpu-RenderContext-p.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0006-Clamp-drop-shadow-dx-and-dy-offsets.patch",
-                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch"
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch",
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0008-Fix-backdrop_filter-deref-and-ColorMatrix-conversion.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
@@ -8502,7 +8519,9 @@
                 "@@//scripts:patches/vello_common-0.4.0/0001-Share-one-gradient-LUT-across-consecutive-equal-grad.patch",
                 "@@//scripts:patches/vello_common-0.4.0/0002-Prepare-ColorMatrix-filter-primitives-in-PreparedFil.patch",
                 "@@//scripts:patches/vello_common-0.4.0/0003-Add-BackdropFilter-recorded-layer-kind-and-unshifted.patch",
-                "@@//scripts:patches/vello_common-0.4.0/0004-Add-vertical-band-clipping-to-FilterLayerPlacement.patch"
+                "@@//scripts:patches/vello_common-0.4.0/0004-Add-vertical-band-clipping-to-FilterLayerPlacement.patch",
+                "@@//scripts:patches/vello_common-0.4.0/0005-Wave-10-backdrop-root-clip-filter-isolation-and-unpa.patch",
+                "@@//scripts:patches/vello_common-0.4.0/0006-Carry-the-element-s-clip-box-on-FilterData.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166",
@@ -8525,7 +8544,10 @@
                 "@@//scripts:patches/vello_cpu-0.4.0/0002-Rasterize-recorded-scenes-in-bounded-row-bands.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0003-Execute-ColorMatrix-filter-primitives-on-pixmaps.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0004-Implement-backdrop-filter-rendering-in-vello_cpu.patch",
-                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch"
+                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0006-Rasterize-layer-clip_path-in-parent-viewport-before-.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0007-Rasterize-backdrop-filters-before-their-enclosing-fi.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0008-Clamp-a-backdrop-filter-pixmap-to-the-element-s-bord.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",
@@ -8942,7 +8964,8 @@
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0004-Blur-box-shadows-with-CSS-s-Gaussian-and-each-corner.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0005-Forward-backdrop_filter-to-vello_cpu-RenderContext-p.patch",
                 "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0006-Clamp-drop-shadow-dx-and-dy-offsets.patch",
-                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch"
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0007-Convert-ColorMatrix-filters-and-skip-unshifted-filte.patch",
+                "@@//scripts:patches/anyrender_vello_cpu-0.19.0/0008-Fix-backdrop_filter-deref-and-ColorMatrix-conversion.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7d67fb8c73caa477541d7a52914bc534feca89d8c20f8a09c9ebe5d32646f8f7",
@@ -9789,7 +9812,9 @@
                 "@@//scripts:patches/vello_common-0.4.0/0001-Share-one-gradient-LUT-across-consecutive-equal-grad.patch",
                 "@@//scripts:patches/vello_common-0.4.0/0002-Prepare-ColorMatrix-filter-primitives-in-PreparedFil.patch",
                 "@@//scripts:patches/vello_common-0.4.0/0003-Add-BackdropFilter-recorded-layer-kind-and-unshifted.patch",
-                "@@//scripts:patches/vello_common-0.4.0/0004-Add-vertical-band-clipping-to-FilterLayerPlacement.patch"
+                "@@//scripts:patches/vello_common-0.4.0/0004-Add-vertical-band-clipping-to-FilterLayerPlacement.patch",
+                "@@//scripts:patches/vello_common-0.4.0/0005-Wave-10-backdrop-root-clip-filter-isolation-and-unpa.patch",
+                "@@//scripts:patches/vello_common-0.4.0/0006-Carry-the-element-s-clip-box-on-FilterData.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "6d9447018538224861c1bd825471dcc67ffa973c97de666bf6296b72dbb2f166",
@@ -9812,7 +9837,10 @@
                 "@@//scripts:patches/vello_cpu-0.4.0/0002-Rasterize-recorded-scenes-in-bounded-row-bands.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0003-Execute-ColorMatrix-filter-primitives-on-pixmaps.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0004-Implement-backdrop-filter-rendering-in-vello_cpu.patch",
-                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch"
+                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0006-Rasterize-layer-clip_path-in-parent-viewport-before-.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0007-Rasterize-backdrop-filters-before-their-enclosing-fi.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0008-Clamp-a-backdrop-filter-pixmap-to-the-element-s-bord.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",

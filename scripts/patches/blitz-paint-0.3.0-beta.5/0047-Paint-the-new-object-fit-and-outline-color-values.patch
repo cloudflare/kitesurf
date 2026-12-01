@@ -3,11 +3,6 @@ From: Bernardo Pereira <bpereira@cloudflare.com>
 Date: Mon, 30 Nov 2026 12:05:49 +0000
 Subject: [PATCH] Paint the new object-fit and outline-color values
 
-Stylo 0.24's servo build parses `object-fit: cover scale-down` and
-`outline-color: auto`, so the painter has to handle both: a covered
-scale-down with no natural SVG size contains like `scale-down`, and an
-`auto` outline colour (kept only for `outline-style: auto`) paints with the
-current colour.
 ---
  src/render.rs        |  2 +-
  src/render/border.rs | 13 ++++++++-----
@@ -15,10 +10,10 @@ current colour.
  3 files changed, 16 insertions(+), 6 deletions(-)
 
 diff --git a/src/render.rs b/src/render.rs
-index 0d9f400..aef872a 100644
+index 59952de..f2570a9 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -1674,7 +1674,7 @@ impl ElementCx<'_, '_> {
+@@ -2162,7 +2162,7 @@ impl ElementCx<'_, '_> {
          // An SVG with an aspect ratio but no natural size is sized by the default sizing
          // algorithm, which for `none` and `scale-down` contains it within the content box.
          let object_fit = match self.style.clone_object_fit() {
@@ -28,7 +23,7 @@ index 0d9f400..aef872a 100644
                      && svg.intrinsic_height().is_none()
                      && svg.viewbox_aspect_ratio().is_some() =>
 diff --git a/src/render/border.rs b/src/render/border.rs
-index b51ce17..2b83e59 100644
+index a55971b..2b7769b 100644
 --- a/src/render/border.rs
 +++ b/src/render/border.rs
 @@ -6,7 +6,7 @@ use peniko::{BlendMode, Color, Fill};
@@ -39,10 +34,10 @@ index b51ce17..2b83e59 100644
 +    values::computed::{BorderStyle, ColorOrAuto, OutlineStyle},
      values::specified::box_::DisplayInside,
  };
- 
-@@ -851,10 +851,13 @@ impl ElementCx<'_, '_> {
+
+@@ -852,10 +852,13 @@ impl ElementCx<'_, '_> {
          };
- 
+
          let current_color = self.style.clone_color();
 -        let color = outline
 -            .outline_color
@@ -62,7 +57,7 @@ diff --git a/src/sizing.rs b/src/sizing.rs
 index 45360ab..e761584 100644
 --- a/src/sizing.rs
 +++ b/src/sizing.rs
-@@ -17,6 +17,13 @@ pub(crate) fn compute_object_fit(
+@@ -17,5 +17,12 @@ pub(crate) fn compute_object_fit(
                  _ => contain_size,
              }
          }
@@ -75,4 +70,3 @@ index 45360ab..e761584 100644
 +        }
      }
  }
- 
