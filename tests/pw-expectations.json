@@ -36,8 +36,8 @@
     "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "elementhandle-click.spec.ts::should work for Shadow DOM v1": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-click.spec.ts::should work for TextNodes": {
     "expected": "SKIP",

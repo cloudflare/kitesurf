@@ -194,3 +194,62 @@ test("a top-level function with callbacks inside parens keeps nested and later d
     after: "green",
   });
 }, 60_000);
+
+// An inline handler compiles outside the bundle's run() function, so a top-level
+// let/const/class is a binding it reads and assigns, as in a browser.
+// https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
+const handlerSharesLexicals = `<script>
+  let clicks = 0;
+  const state = { seen: "none" };
+</script>
+<div id="btn" onclick="clicks = clicks + 1; state.seen = 'clicked';"></div>
+<script>
+  document.getElementById("btn").click();
+  globalThis.__handlerLexical = JSON.stringify({ clicks: clicks, seen: state.seen });
+</script>`;
+
+test("an inline handler assigns a top-level let, and later scripts see it", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(page, handlerSharesLexicals, { waitUntil: "domcontentloaded" });
+  expect(await readJsonReport(cdpSession, "globalThis.__handlerLexical")).toEqual({
+    clicks: 1,
+    seen: "clicked",
+  });
+  // A bare global read reaches the same binding the handler assigned.
+  expect(await readJsonReport(cdpSession, "JSON.stringify({ clicks: clicks })")).toEqual({
+    clicks: 1,
+  });
+}, 60_000);
+
+// A module script's top-level let is module-scoped, so no classic script or inline
+// handler sees it. This pins that classic-script lexicals stay in the classic global
+// lexical environment. https://html.spec.whatwg.org/multipage/webappapis.html#module-script
+const moduleScopeStaysLocal = `<script type="module">
+  let moduleOnly = 7;
+  window.__moduleRan = true;
+</script>
+<div id="mbtn" onclick="window.__handlerSaw = typeof moduleOnly"></div>
+<script>
+  document.getElementById("mbtn").click();
+  onload = () => {
+    globalThis.__moduleScope = JSON.stringify({
+      ran: globalThis.__moduleRan === true,
+      handler: globalThis.__handlerSaw,
+      classic: typeof moduleOnly,
+    });
+  };
+</script>`;
+
+test("a module script's top-level let stays invisible to handlers and classic scripts", async ({
+  page,
+  cdpSession,
+}) => {
+  await setContent(page, moduleScopeStaysLocal, { waitUntil: "load" });
+  expect(await readJsonReport(cdpSession, "globalThis.__moduleScope")).toEqual({
+    ran: true,
+    handler: "undefined",
+    classic: "undefined",
+  });
+}, 60_000);

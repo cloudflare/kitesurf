@@ -10,6 +10,7 @@ import {
   KITESURF_NOSNIFF_HEADER,
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
+import { encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
   CLASS_IMAGE_VIEWPORT,
@@ -35,6 +36,7 @@ import {
 } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
+import { extractMimeType } from "./mime-type.ts";
 import {
   fontDeferActive,
   fontDemandFired,
@@ -656,6 +658,13 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
   } finally {
     release();
   }
+}
+
+// A classic script element decodes with its response MIME type's charset parameter, defaulting to
+// UTF-8. Module and worker sources stay on UTF-8, so they keep fetchInsertedScript's decode.
+export function decodeClassicScriptSource(bytes: Uint8Array, contentType: string | null): string {
+  const encoding = encodingFromContentType(extractMimeType(contentType)) ?? "utf-8";
+  return new TextDecoder(encoding).decode(bytes);
 }
 
 export async function fetchInsertedScript(

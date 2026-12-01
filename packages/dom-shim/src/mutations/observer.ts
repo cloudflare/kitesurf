@@ -51,6 +51,7 @@ interface ObserverRegistration {
 
 type LinkishNode = {
   _id?: unknown;
+  nodeType?: unknown;
   tagName?: unknown;
   localName?: unknown;
   href?: unknown;
@@ -664,17 +665,22 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   const scripts: LinkishNode[] = [];
   const links: LinkishNode[] = [];
   const tracks: LinkishNode[] = [];
-  try {
-    if (typeof insertedNode.querySelectorAll === "function") {
-      for (const el of Array.from(insertedNode.querySelectorAll("iframe,script,link,track"))) {
-        const tag = String(el.localName ?? "").toLowerCase();
-        if (tag === "iframe") iframes.push(el);
-        else if (tag === "script") scripts.push(el);
-        else if (tag === "link") links.push(el);
-        else if (tag === "track") tracks.push(el);
-      }
+  if (
+    insertedNode.nodeType === 1 &&
+    typeof insertedNode._id === "number" &&
+    insertedNode._id >= 0
+  ) {
+    const resources = dom.insertedResourceDescendants(insertedNode._id);
+    for (let i = 0; i < resources.length; i += 2) {
+      const el = nodeFor(resources[i]);
+      if (!el) continue;
+      const kind = resources[i + 1];
+      if (kind === 0) iframes.push(el);
+      else if (kind === 1) scripts.push(el);
+      else if (kind === 2) links.push(el);
+      else if (kind === 3) tracks.push(el);
     }
-  } catch {}
+  }
   notifyIframeInserts(insertedNode, iframes);
   notifyScriptInserts(insertedNode, scripts);
   notifyLinkInserts(insertedNode, links);

@@ -128,6 +128,7 @@ import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.t
 import {
   drainWrittenScripts,
   evalInsertedOnBoa,
+  isInShadowTree,
   queueWrittenScript,
   runInsertedExternalScript,
   setModulePreloadPins,
@@ -4592,7 +4593,26 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (!source) return;
       const runInline = () => {
+        const cs = getInternalState();
+        const previous = {
+          src: cs.currentScriptSrc,
+          domIndex: cs.currentScriptDomIndex,
+          bodyKey: cs.currentScriptBodyKey,
+          rawSrc: cs.currentScriptRawSrc,
+          nodeId: cs.currentScriptNodeId,
+        };
         try {
+          if (rec.type === "module" || (typeof rec.id === "number" && isInShadowTree(rec.id))) {
+            cs.setCurrentScript?.(null);
+          } else {
+            cs.setCurrentScript?.(
+              "",
+              undefined,
+              undefined,
+              undefined,
+              typeof rec.id === "number" ? rec.id : undefined,
+            );
+          }
           evalInsertedOnBoa(source);
         } catch (err) {
           try {
@@ -4601,6 +4621,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               err instanceof Error ? err.message : String(err),
             );
           } catch {}
+        } finally {
+          cs.setCurrentScript?.(
+            previous.src,
+            previous.domIndex,
+            previous.bodyKey,
+            previous.rawSrc,
+            previous.nodeId,
+          );
         }
       };
       const inlineMeta = { url: null, nonce, body: source };
@@ -4754,6 +4782,21 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 url: moduleUrl || "/__ks_user_module_" + moduleIndex + ".js",
                 text: "Uncaught",
               });
+              try {
+                if (state.window) {
+                  const ErrorEventCtor =
+                    (state.window as any).ErrorEvent ?? (globalThis as any).ErrorEvent;
+                  if (typeof ErrorEventCtor === "function") {
+                    const ev = new ErrorEventCtor("error", {
+                      message: errorMessageOrValue(error),
+                      filename: moduleUrl || "",
+                      error,
+                      cancelable: true,
+                    });
+                    __ks_dispatchTrusted(state.window, ev);
+                  }
+                }
+              } catch {}
               console.error(
                 "[kitesurf] user module " + moduleIndex + " (" + moduleUrl + ") threw:",
                 error,

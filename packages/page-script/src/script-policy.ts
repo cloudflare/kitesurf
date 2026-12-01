@@ -15,6 +15,7 @@ import {
   inlineHashAlgorithms,
   type ScriptGateContext,
   type ScriptGateDecision,
+  type ModuleType,
 } from "@kitesurf/script-gate";
 import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 import { startupCsp, startupMetaCsp } from "./startup-probe.ts";
@@ -52,7 +53,7 @@ export interface InsertedScriptMetadata {
   nonce?: string | null;
   body?: string;
   module?: boolean;
-  expectedModuleType?: "json";
+  expectedModuleType?: ModuleType;
 }
 
 async function scriptAllowed(
@@ -317,21 +318,30 @@ export function reportOnly(decision: ScriptGateDecision): void {
   } catch {}
 }
 
-// Module URLs whose gated fetch failed or was blocked. A rejected import whose graph hit one
-// names it in its reason (gated_module_source in core's boa_eval.rs: "module refused for <url>");
-// a module that threw while evaluating names none, whatever its message says. So the lifecycle
-// event follows this set, never the text alone.
+// Module URLs whose gated fetch failed or was blocked, keyed by the requested module type.
+// The rejection text names only the URL, so a match ignores the type: a failed typed import and
+// a later plain `import(u)` share one URL and both fire error. The lifecycle event follows this
+// set, not the rejection text: a module that threw while evaluating names no URL.
 const failedModuleUrls = new Set<string>();
 const MODULE_REFUSED_PREFIX = "module refused for ";
 
-export function markModuleFetchFailed(url: string): void {
-  failedModuleUrls.add(url);
+function moduleFailureKey(moduleType: ModuleType, url: string): string {
+  return `${moduleType}\0${url}`;
+}
+
+export function markModuleFetchFailed(url: string, moduleType: ModuleType = "javascript"): void {
+  failedModuleUrls.add(moduleFailureKey(moduleType, url));
 }
 
 export function importHitFailedFetch(reason: string): boolean {
   if (!reason.includes(MODULE_REFUSED_PREFIX)) return false;
-  for (const failed of failedModuleUrls) {
-    if (reason.includes(MODULE_REFUSED_PREFIX + failed)) return true;
+  // A failed fetch is recorded under the module type it was requested as. The rejection text
+  // carries only the URL, so any recorded type can match it: `import(u)` after a failed
+  // `import(u, { with: { type: "json" } })` must still fire error, and the reverse.
+  for (const key of failedModuleUrls) {
+    const separator = key.indexOf("\0");
+    if (separator < 0) continue;
+    if (reason.includes(MODULE_REFUSED_PREFIX + key.slice(separator + 1))) return true;
   }
   return false;
 }

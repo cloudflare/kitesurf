@@ -186,7 +186,7 @@ pub(crate) fn has_layout_data(node: &Node) -> bool {
 /// (unlike primary_styles).
 pub(crate) fn generates_box(doc: &BaseDocument, node: &Node) -> bool {
     let no_box = |d: ::style::values::specified::box_::Display| {
-        use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+        use style::values::specified::box_::{DisplayInside, DisplayOutside};
         d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None
     };
     if no_box(node.display_constructed_as()) {
@@ -1885,6 +1885,82 @@ impl DomHandle {
             }
             stack.extend(node.children().into_iter().rev());
             stack.extend(node.attached_shadow_root_id());
+        }
+        drop(handles);
+        drop(doc);
+        out
+    }
+
+    /// Pairs of resource node ID and kind, in shadow-including tree order.
+    #[wasm_bindgen(js_name = "insertedResourceDescendants")]
+    pub fn inserted_resource_descendants(&self, root_id: u32) -> Vec<u32> {
+        const MAX_DEPTH: usize = 100_000;
+        let Some(root) = self.resolve_node_id(root_id) else {
+            return Vec::new();
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(doc) => doc,
+            Err(_) => return Vec::new(),
+        };
+        let mut ancestor = root;
+        let mut connected = false;
+        for _ in 0..MAX_DEPTH {
+            if ancestor == doc.root_node().id() {
+                connected = true;
+                break;
+            }
+            let Some(node) = doc.get_node(ancestor) else {
+                break;
+            };
+            match node
+                .parent_id()
+                .or_else(|| node.shadow_root_data().map(|data| data.host))
+            {
+                Some(parent) if parent != ancestor => ancestor = parent,
+                _ => break,
+            }
+        }
+        if !connected {
+            return Vec::new();
+        }
+        let mut handles = self.node_handles.borrow_mut();
+        let mut out = Vec::new();
+        let mut stack = vec![(root, 0)];
+        while let Some((id, depth)) = stack.pop() {
+            let Some(node) = doc.get_node(id) else {
+                continue;
+            };
+            if let Some(data) = node
+                .element_data()
+                .filter(|data| *data.namespace() == ns!(html))
+            {
+                let local = &*data.name.local;
+                let kind = match local {
+                    "iframe" => 0,
+                    "script" => 1,
+                    "link" => 2,
+                    "track" => 3,
+                    _ => 4,
+                };
+                if id != root && kind != 4 {
+                    out.extend([handles.external_for(id), kind]);
+                }
+                if local == "template" {
+                    continue;
+                }
+            }
+            if depth < MAX_DEPTH {
+                stack.extend(
+                    node.children()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, depth + 1)),
+                );
+                stack.extend(
+                    node.attached_shadow_root_id()
+                        .map(|child| (child, depth + 1)),
+                );
+            }
         }
         drop(handles);
         drop(doc);
