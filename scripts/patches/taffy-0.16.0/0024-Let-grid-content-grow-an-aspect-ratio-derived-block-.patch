@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:08:29 +0000
+Subject: [PATCH] Let grid content grow an aspect-ratio-derived block size
+
+---
+ src/compute/grid/mod.rs | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
+index f8abee3..61d6233 100644
+--- a/src/compute/grid/mod.rs
++++ b/src/compute/grid/mod.rs
+@@ -482,9 +482,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+     // content can grow it. `max_size` transfers the ratio from `max-width` to `max-height`,
+     // which must not cap that content-derived height, so resolve the raw `max-height` too.
+     let aspect_ratio = style.aspect_ratio();
+-    // Only an `auto` block size that the parent has not imposed (e.g. by stretching) is
+-    // derived from the inline size through the aspect ratio.
+-    let block_size_is_auto = style.size().height.is_auto() && known_dimensions.height.is_none();
++    let style_height_is_auto = style.size().height.is_auto();
+     let block_max_size = style
+         .max_size()
+         .height
+@@ -601,6 +599,20 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+         .maybe_clamp(min_size.width, max_size.width)
+         .max(padding_border_size.width);
+
++    // A parent lays a block-level grid container out with the height its aspect ratio implies
++    // already resolved into `known_dimensions` (block layout applies the ratio before passing
++    // the child's size down). That is not an independent constraint: the grid still derives the
++    // same height from its inline size and content can grow it (css-sizing-4 §5.2). Treat such
++    // a known height as auto so the content contribution below is honoured. A height the parent
++    // imposed for another reason (stretching, an explicit style) does not equal the derived
++    // value and stays definite.
++    let block_size_is_auto = style_height_is_auto
++        && match (known_dimensions.height, aspect_ratio) {
++            (None, _) => true,
++            (Some(known), Some(ratio)) => (known - container_outer_width / ratio).abs() <= 0.5,
++            (Some(_), None) => false,
++        };
++
+     // Resolve the container's border-box height. When `height` is `auto` and the container
+     // has an aspect ratio, derive it from the resolved (min/max-clamped) inline size and let
+     // content grow it (css-sizing-4 §5.2); otherwise use the style size, falling back to the

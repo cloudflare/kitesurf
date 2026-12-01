@@ -354,6 +354,37 @@ fn width_changes_lay_out_evicted_roots_without_reshaping() {
     );
 }
 
+/// Quirks mode drops the root strut and defers collapsed whitespace, neither of which the break
+/// summary keeps, so a quirks root has no summary and must keep laying out from its shaped text.
+#[test]
+fn quirks_width_changes_match_a_document_that_never_evicts() {
+    let html = page(120)
+        .replace("<!DOCTYPE html>", "")
+        .replace("width: 600px;", "");
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        !is_evicted(&evict, "p62"),
+        "a quirks paragraph has no break summary, so it stays shaped"
+    );
+
+    for width in [530, 140, 700] {
+        evict.set_viewport(width, 600);
+        evict.resolve_layout();
+        keep.set_viewport(width, 600);
+        keep.resolve_layout();
+        assert_eq!(
+            boxes(keep.doc.borrow().as_ref()),
+            boxes(evict.doc.borrow().as_ref()),
+            "quirks boxes differ at {width}px"
+        );
+    }
+    assert_eq!(
+        geometry(keep.doc.borrow().as_ref()),
+        geometry(evict.doc.borrow().as_ref()),
+        "quirks roots keep the lines of the last width"
+    );
+}
+
 /// A restyle that changes how text breaks must rebuild an evicted root rather than lay it out from
 /// the summary it took under the old style. Wrapping, and an inline span's padding and border, are
 /// baked into the parley layout when it is built.

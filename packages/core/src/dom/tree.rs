@@ -1022,6 +1022,24 @@ impl DomHandle {
         self.base_url.clone()
     }
 
+    /// Update the document URL; its fragment decides which element `:target` matches. Returns
+    /// `false` for an unparseable URL, leaving the document unchanged.
+    #[wasm_bindgen(js_name = "setUrl")]
+    pub fn set_url(&mut self, url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(url) else {
+            return false;
+        };
+        let document_url = parsed.to_string();
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return false;
+        };
+        doc.set_url(parsed);
+        drop(doc);
+        self.base_url = document_url;
+        self.layout_dirty.set(true);
+        true
+    }
+
     /// The document base URL that the engine's own fetches resolve element URLs against: the
     /// first `<base href>`, else `baseURL()`. A borrowed document reports `baseURL()`.
     #[wasm_bindgen(js_name = "documentBaseURL")]

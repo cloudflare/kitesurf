@@ -1109,14 +1109,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 146b344438f083eea88ad5043149903a1218b163d9b423c0e681c86223d41f40",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 1e26f6bf20fffc71bf6a24a8f64ad78ad09274a805de59e7911cdf3d6e1e141d",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 0005b6cd22412738152ff56ebc4c8d2c30cdd096a01520739abf003987b3f1c2",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml a5990edde23eb35ba1e743600b7e1ab91b8fbc776cc7783d5b600e74933defa0",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json c633955f359e20052e03c3e9f3450b6c1c7e7e52847a71be9c53e8166628b656",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 3016afd70c71d7d8f46e1c436a048c7d6542a196d257c9e1dfa3e8997793e949",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 81026eb663a5759c481f78039e7273f8a4810c9103a94a8bd0938247b7ab8fa0",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 0005b6cd22412738152ff56ebc4c8d2c30cdd096a01520739abf003987b3f1c2",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 0e5880a4a4093ddea541b3a12455bab1ff184422cfe468d09de48f5ddde209af",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json c633955f359e20052e03c3e9f3450b6c1c7e7e52847a71be9c53e8166628b656",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock c307938dacbf708918bc3a7e6274a1632e7c1901413e6db8734f96a6605ffe11",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 4dbf76ad8da5f048ab8fb670385747fb038300c46e24171079fb873d410e7fd6",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 0005b6cd22412738152ff56ebc4c8d2c30cdd096a01520739abf003987b3f1c2",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 096573131003bf24b4db3aeb8c7b64d833a121de243af350e7a240992756446b",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json c633955f359e20052e03c3e9f3450b6c1c7e7e52847a71be9c53e8166628b656",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1647,7 +1647,39 @@
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0126-Select-srcset-candidates-using-sizes-and-picture-sou.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0127-Stamp-computed-fill-and-stroke-on-inline-SVG-descend.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0128-Skip-inherited-SVG-fill-stroke-over-own-attributes-a.patch",
-                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0129-Map-table-valign-hints-and-honour-percentage-column-.patch"
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0129-Map-table-valign-hints-and-honour-percentage-column-.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0130-Restrict-lang-matching-to-HTML-SVG-MathML-lang-and-x.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0131-Count-origin-implicit-list-item-increment-in-reverse.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0132-Give-textarea-display-inline-block-per-the-HTML-rend.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0133-Dirty-slot-assignments-before-the-detached-early-ret.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0134-Add-manual-slot-assignment-and-slotchange-signals.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0135-Match-target-and-keep-foreign-attribute-case.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0136-Move-checkbox-radio-range-sizing-to-intrinsic-measur.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0137-Implement-CSS-2.1-table-hints-anonymous-inline-table.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0138-Wave-8-CSS-2.1-tables-baseline-rows-hit-test-display.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0139-Wave-9-lists-counters-quirks-mode-font-relative-rest.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0140-Wave-10-tree-order-stylesheets-quirks-fill-hint-body.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0141-Set-parley-s-quirks-mode-when-building-inline-layout.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0142-Fix-HTML-directionality-for-slots-SVG-and-form-contr.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0143-Keep-perspective-transforms-that-project-to-an-affin.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0144-Narrow-dir-auto-restyling-and-keep-unknown-input-typ.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0145-Implement-part-element-hooks.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0146-Add-font-element-size-color-and-face-presentational-.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0147-Size-a-zero-axis-SVG-from-its-declared-dimension-and.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0148-Apply-a-table-row-s-relative-inset-to-its-cells-and-.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0149-Paint-a-positioned-table-row-or-row-group-in-the-pos.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0150-Record-a-grid-s-resolved-tracks-for-its-subgridded-c.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0151-Size-and-paint-shrink-to-fit-inline-content-at-its-s.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0152-Revert-Record-a-grid-s-resolved-tracks-for-its-subgr.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0153-Drop-table-padding-in-the-collapsed-borders-model.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0154-Only-read-the-XML-namespaced-xml-lang-attribute.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0155-Adapt-the-ported-blitz-dom-patches-to-stylo-0.24-API.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0156-Fix-beta.5-port-regressions-quirks-bits-fill-hint-in.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0157-Keep-the-first-cell-border-for-the-unpatched-blitz-p.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0158-Resolve-outer-table-part-border-candidates.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0159-Limit-group-borders-to-group-boundaries.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0160-Keep-flex-grid-and-OOF-layout-out-of-the-recursive-b.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0161-Use-inline-root-writing-mode-and-direction-for-inlin.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
@@ -1656,7 +1688,7 @@
                 "https://static.crates.io/crates/blitz-dom/0.3.0-beta.5/download"
               ],
               "strip_prefix": "blitz-dom-0.3.0-beta.5",
-              "build_file_content": "###############################################################################\n# @generated\n# DO NOT MODIFY: This file is auto-generated by a crate_universe tool. To \n# regenerate this file, run the following:\n#\n#     bazel mod show_repo 'kitesurf'\n###############################################################################\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_toml_env_vars\")\n\nload(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\n# buildifier: disable=bzl-visibility\nload(\"@rules_rust//crate_universe/private:selects.bzl\", \"selects\")\n\npackage(default_visibility = [\"//visibility:public\"])\n\ncargo_toml_env_vars(\n    name = \"cargo_toml_env_vars\",\n    src = \"Cargo.toml\",\n)\n\nrust_library(\n    name = \"blitz_dom\",\n    deps = [\n        \"@crates__app_units-0.7.8//:app_units\",\n        \"@crates__atomic_refcell-0.1.14//:atomic_refcell\",\n        \"@crates__bitflags-2.13.2//:bitflags\",\n        \"@crates__blitz-traits-0.3.0-beta.5//:blitz_traits\",\n        \"@crates__color-0.3.3//:color\",\n        \"@crates__compact_str-0.8.2//:compact_str\",\n        \"@crates__cssparser-0.38.0//:cssparser\",\n        \"@crates__cursor-icon-1.2.0//:cursor_icon\",\n        \"@crates__debug_timer-0.1.3//:debug_timer\",\n        \"@crates__encoding_rs-0.8.35//:encoding_rs\",\n        \"@crates__euclid-0.22.14//:euclid\",\n        \"@crates__html-escape-0.2.13//:html_escape\",\n        \"@crates__icu_locale_core-2.3.0//:icu_locale_core\",\n        \"@crates__icu_properties-2.3.0//:icu_properties\",\n        \"@crates__icu_segmenter-2.3.0//:icu_segmenter\",\n        \"@crates__image-0.25.6//:image\",\n        \"@crates__keyboard-types-0.8.3//:keyboard_types\",\n        \"@crates__kurbo-0.13.1//:kurbo\",\n        \"@crates__linebender_resource_handle-0.1.1//:linebender_resource_handle\",\n        \"@crates__markup5ever-0.40.0//:markup5ever\",\n        \"@crates__parley-0.13.0//:parley\",\n        \"@crates__percent-encoding-2.3.2//:percent_encoding\",\n        \"@crates__png-0.18.1//:png\",\n        \"@crates__rayon-1.12.0//:rayon\",\n        \"@crates__selectors-0.43.0//:selectors\",\n        \"@crates__skrifa-0.49.0//:skrifa\",\n        \"@crates__smallvec-1.16.3//:smallvec\",\n        \"@crates__stylo-0.24.0//:style\",\n        \"@crates__stylo_dom-0.24.0//:stylo_dom\",\n        \"@crates__stylo_static_prefs-0.24.0//:stylo_static_prefs\",\n        \"@crates__stylo_taffy-0.3.0-beta.5//:stylo_taffy\",\n        \"@crates__stylo_traits-0.24.0//:style_traits\",\n        \"@crates__svgtypes-0.16.2//:svgtypes\",\n        \"@crates__taffy-0.16.0//:taffy\",\n        \"@crates__thin-vec-0.2.21//:thin_vec\",\n        \"@crates__thread_local-1.1.9//:thread_local\",\n        \"@crates__url-2.5.8//:url\",\n        \"@crates__usvg-0.50.0//:usvg\",\n        \"@crates__web-time-1.1.0//:web_time\",\n        \"@crates__wuff-0.2.9//:wuff\",\n    ] + select({\n        \"@rules_rust//rust/platform:aarch64-apple-darwin\": [\n            \"@crates__objc2-0.6.4//:objc2\",  # cfg(any(target_vendor = \"apple\"))\n        ],\n        \"//conditions:default\": [],\n    }),\n    aliases = {\n        \"@crates__stylo_dom-0.24.0//:stylo_dom\": \"style_dom\",\n        \"@crates__stylo_static_prefs-0.24.0//:stylo_static_prefs\": \"style_config\",\n    },\n    compile_data = glob(\n        allow_empty = True,\n        include = [\"**\"],\n        exclude = [\n            \"**/* *\",\n            \".tmp_git_root/**/*\",\n            \"BUILD\",\n            \"BUILD.bazel\",\n            \"WORKSPACE\",\n            \"WORKSPACE.bazel\",\n        ],\n    ),\n    crate_features = [\n        \"floats\",\n        \"svg\",\n        \"woff\",\n    ],\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    rustc_env_files = [\n        \":cargo_toml_env_vars\",\n    ],\n    rustc_flags = [\n        \"--cap-lints=allow\",\n    ],\n    srcs = glob(\n        allow_empty = True,\n        include = [\"**/*.rs\"],\n    ),\n    tags = [\n        \"cargo-bazel\",\n        \"crate-name=blitz-dom\",\n        \"manual\",\n        \"noclippy\",\n        \"norustfmt\",\n    ],\n    target_compatible_with = select({\n        \"@rules_rust//rust/platform:aarch64-apple-darwin\": [],\n        \"@rules_rust//rust/platform:aarch64-unknown-linux-gnu\": [],\n        \"@rules_rust//rust/platform:wasm32-unknown-unknown\": [],\n        \"@rules_rust//rust/platform:x86_64-unknown-linux-gnu\": [],\n        \"//conditions:default\": [\"@platforms//:incompatible\"],\n    }),\n    version = \"0.3.0-beta.5\",\n)\n"
+              "build_file_content": "###############################################################################\n# @generated\n# DO NOT MODIFY: This file is auto-generated by a crate_universe tool. To \n# regenerate this file, run the following:\n#\n#     bazel mod show_repo 'kitesurf'\n###############################################################################\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_toml_env_vars\")\n\nload(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\n# buildifier: disable=bzl-visibility\nload(\"@rules_rust//crate_universe/private:selects.bzl\", \"selects\")\n\npackage(default_visibility = [\"//visibility:public\"])\n\ncargo_toml_env_vars(\n    name = \"cargo_toml_env_vars\",\n    src = \"Cargo.toml\",\n)\n\nrust_library(\n    name = \"blitz_dom\",\n    deps = [\n        \"@crates__app_units-0.7.8//:app_units\",\n        \"@crates__atomic_refcell-0.1.14//:atomic_refcell\",\n        \"@crates__bitflags-2.13.2//:bitflags\",\n        \"@crates__blitz-traits-0.3.0-beta.5//:blitz_traits\",\n        \"@crates__color-0.3.3//:color\",\n        \"@crates__compact_str-0.8.2//:compact_str\",\n        \"@crates__cssparser-0.38.0//:cssparser\",\n        \"@crates__cursor-icon-1.2.0//:cursor_icon\",\n        \"@crates__debug_timer-0.1.3//:debug_timer\",\n        \"@crates__encoding_rs-0.8.35//:encoding_rs\",\n        \"@crates__euclid-0.22.14//:euclid\",\n        \"@crates__html-escape-0.2.13//:html_escape\",\n        \"@crates__icu_locale_core-2.3.0//:icu_locale_core\",\n        \"@crates__icu_properties-2.3.0//:icu_properties\",\n        \"@crates__icu_segmenter-2.3.0//:icu_segmenter\",\n        \"@crates__image-0.25.6//:image\",\n        \"@crates__keyboard-types-0.8.3//:keyboard_types\",\n        \"@crates__kurbo-0.13.1//:kurbo\",\n        \"@crates__linebender_resource_handle-0.1.1//:linebender_resource_handle\",\n        \"@crates__markup5ever-0.40.0//:markup5ever\",\n        \"@crates__parley-0.13.0//:parley\",\n        \"@crates__percent-encoding-2.3.2//:percent_encoding\",\n        \"@crates__png-0.18.1//:png\",\n        \"@crates__rayon-1.12.0//:rayon\",\n        \"@crates__selectors-0.43.0//:selectors\",\n        \"@crates__skrifa-0.49.0//:skrifa\",\n        \"@crates__smallvec-1.16.3//:smallvec\",\n        \"@crates__stylo-0.24.0//:style\",\n        \"@crates__stylo_dom-0.24.0//:stylo_dom\",\n        \"@crates__stylo_static_prefs-0.24.0//:stylo_static_prefs\",\n        \"@crates__stylo_taffy-0.3.0-beta.5//:stylo_taffy\",\n        \"@crates__stylo_traits-0.24.0//:style_traits\",\n        \"@crates__svgtypes-0.16.2//:svgtypes\",\n        \"@crates__taffy-0.16.0//:taffy\",\n        \"@crates__thin-vec-0.2.21//:thin_vec\",\n        \"@crates__thread_local-1.1.9//:thread_local\",\n        \"@crates__url-2.5.8//:url\",\n        \"@crates__usvg-0.50.0//:usvg\",\n        \"@crates__web-time-1.1.0//:web_time\",\n        \"@crates__wuff-0.2.9//:wuff\",\n    ] + select({\n        \"@rules_rust//rust/platform:aarch64-apple-darwin\": [\n            \"@crates__objc2-0.6.4//:objc2\",  # cfg(any(target_vendor = \"apple\"))\n        ],\n        \"//conditions:default\": [],\n    }),\n    aliases = {\n        \"@crates__stylo_dom-0.24.0//:stylo_dom\": \"style_dom\",\n        \"@crates__stylo_static_prefs-0.24.0//:stylo_static_prefs\": \"style_config\",\n    },\n    compile_data = glob(\n        allow_empty = True,\n        include = [\"**\"],\n        exclude = [\n            \"**/* *\",\n            \".tmp_git_root/**/*\",\n            \"BUILD\",\n            \"BUILD.bazel\",\n            \"WORKSPACE\",\n            \"WORKSPACE.bazel\",\n        ],\n    ),\n    crate_features = [\n        \"floats\",\n        \"svg\",\n        \"woff\",\n        \"writing-mode\",\n    ],\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    rustc_env_files = [\n        \":cargo_toml_env_vars\",\n    ],\n    rustc_flags = [\n        \"--cap-lints=allow\",\n    ],\n    srcs = glob(\n        allow_empty = True,\n        include = [\"**/*.rs\"],\n    ),\n    tags = [\n        \"cargo-bazel\",\n        \"crate-name=blitz-dom\",\n        \"manual\",\n        \"noclippy\",\n        \"norustfmt\",\n    ],\n    target_compatible_with = select({\n        \"@rules_rust//rust/platform:aarch64-apple-darwin\": [],\n        \"@rules_rust//rust/platform:aarch64-unknown-linux-gnu\": [],\n        \"@rules_rust//rust/platform:wasm32-unknown-unknown\": [],\n        \"@rules_rust//rust/platform:x86_64-unknown-linux-gnu\": [],\n        \"//conditions:default\": [\"@platforms//:incompatible\"],\n    }),\n    version = \"0.3.0-beta.5\",\n)\n"
             }
           },
           "crates__blitz-html-0.3.0-beta.5": {
@@ -1672,7 +1704,8 @@
                 "@@//scripts:patches/blitz-html-0.3.0-beta.5/0004-Build-nodes-and-attribute-values-for-the-packed-node.patch",
                 "@@//scripts:patches/blitz-html-0.3.0-beta.5/0005-Collect-parsed-attributes-straight-into-the-element-.patch",
                 "@@//scripts:patches/blitz-html-0.3.0-beta.5/0006-Let-a-streaming-reader-sniff-XHTML-from-a-document-p.patch",
-                "@@//scripts:patches/blitz-html-0.3.0-beta.5/0007-Parse-with-the-scripting-flag-the-embedder-chooses.patch"
+                "@@//scripts:patches/blitz-html-0.3.0-beta.5/0007-Parse-with-the-scripting-flag-the-embedder-chooses.patch",
+                "@@//scripts:patches/blitz-html-0.3.0-beta.5/0008-Propagate-HTML5-quirks-mode-to-BaseDocument.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "7dd644c32a7a8ca1086178d4f71c62f22e8dd18c44f20f02fc6b0fc3986401a4",
@@ -1731,7 +1764,8 @@
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0038-Skip-re-painting-the-propagated-canvas-background-on.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0039-Resolve-drop-shadow-filter-currentColor-from-element.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0040-Emit-backdrop-filter-clipped-to-border-box-before-el.patch",
-                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0041-Scroll-propagated-canvas-background-and-keep-in-flow.patch"
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0041-Scroll-propagated-canvas-background-and-keep-in-flow.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0042-Paint-per-edge-collapsed-table-borders-hidden-empty-.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "fdcf757ca9b72ebcec2ef488c42a40b1cf54bebd66e440789cc799f9c7dfc7cf",
@@ -4079,7 +4113,11 @@
                 "@@//scripts:patches/parley-0.13.0/0008-Compact-retained-Parley-layouts.patch",
                 "@@//scripts:patches/parley-0.13.0/0009-Break-lines-from-a-summary-of-a-layout-s-break-segme.patch",
                 "@@//scripts:patches/parley-0.13.0/0010-Reuse-the-tree-builder-s-text-buffer-and-reserve-lay.patch",
-                "@@//scripts:patches/parley-0.13.0/0011-Map-a-glyph-run-s-glyphs-to-the-source-text-they-sho.patch"
+                "@@//scripts:patches/parley-0.13.0/0011-Map-a-glyph-run-s-glyphs-to-the-source-text-they-sho.patch",
+                "@@//scripts:patches/parley-0.13.0/0012-Skip-the-root-strut-in-quirks-mode.patch",
+                "@@//scripts:patches/parley-0.13.0/0013-Give-a-fit-decision-a-sub-pixel-of-slack.patch",
+                "@@//scripts:patches/parley-0.13.0/0014-Do-not-let-quirks-mode-inline-object-placeholders-re.patch",
+                "@@//scripts:patches/parley-0.13.0/0015-Refuse-to-summarize-quirks-mode-layouts.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -5386,7 +5424,14 @@
               ],
               "patches": [
                 "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0001-Handle-unresolved-anchor-values-without-panicking.patch",
-                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0002-Stop-size-containers-from-claiming-out-of-flow-boxes.patch"
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0002-Stop-size-containers-from-claiming-out-of-flow-boxes.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0003-Propagate-body-viewport-overflow-to-visible-used-ove.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0004-Support-border-override-for-collapsed-table-cells.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0005-Wave-8-block-axis-left-right-alignment-GridItemStyle.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0006-Expose-block-text-align-text-indent-and-inline-level.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0007-Report-a-subgridded-grid-axis-to-Taffy.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0008-Revert-Report-a-subgridded-grid-axis-to-Taffy.patch",
+                "@@//scripts:patches/stylo_taffy-0.3.0-beta.5/0009-Report-a-subgridded-grid-axis-to-Taffy.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5ad348de489201b4faeb6dd8c865103e70ba8684fee81658bd95eb093db34fb0",
@@ -5395,7 +5440,7 @@
                 "https://static.crates.io/crates/stylo_taffy/0.3.0-beta.5/download"
               ],
               "strip_prefix": "stylo_taffy-0.3.0-beta.5",
-              "build_file_content": "###############################################################################\n# @generated\n# DO NOT MODIFY: This file is auto-generated by a crate_universe tool. To \n# regenerate this file, run the following:\n#\n#     bazel mod show_repo 'kitesurf'\n###############################################################################\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_toml_env_vars\")\n\nload(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\n# buildifier: disable=bzl-visibility\nload(\"@rules_rust//crate_universe/private:selects.bzl\", \"selects\")\n\npackage(default_visibility = [\"//visibility:public\"])\n\ncargo_toml_env_vars(\n    name = \"cargo_toml_env_vars\",\n    src = \"Cargo.toml\",\n)\n\nrust_library(\n    name = \"stylo_taffy\",\n    deps = [\n        \"@crates__bitflags-2.13.2//:bitflags\",\n        \"@crates__stylo-0.24.0//:style\",\n        \"@crates__stylo_atoms-0.24.0//:stylo_atoms\",\n        \"@crates__taffy-0.16.0//:taffy\",\n    ],\n    aliases = {\n        \"@crates__stylo_atoms-0.24.0//:stylo_atoms\": \"style_atoms\",\n    },\n    compile_data = glob(\n        allow_empty = True,\n        include = [\"**\"],\n        exclude = [\n            \"**/* *\",\n            \".tmp_git_root/**/*\",\n            \"BUILD\",\n            \"BUILD.bazel\",\n            \"WORKSPACE\",\n            \"WORKSPACE.bazel\",\n        ],\n    ),\n    crate_features = [\n        \"block\",\n        \"default\",\n        \"flexbox\",\n        \"floats\",\n        \"grid\",\n        \"std\",\n    ],\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    rustc_env_files = [\n        \":cargo_toml_env_vars\",\n    ],\n    rustc_flags = [\n        \"--cap-lints=allow\",\n    ],\n    srcs = glob(\n        allow_empty = True,\n        include = [\"**/*.rs\"],\n    ),\n    tags = [\n        \"cargo-bazel\",\n        \"crate-name=stylo_taffy\",\n        \"manual\",\n        \"noclippy\",\n        \"norustfmt\",\n    ],\n    target_compatible_with = select({\n        \"@rules_rust//rust/platform:aarch64-apple-darwin\": [],\n        \"@rules_rust//rust/platform:aarch64-unknown-linux-gnu\": [],\n        \"@rules_rust//rust/platform:wasm32-unknown-unknown\": [],\n        \"@rules_rust//rust/platform:x86_64-unknown-linux-gnu\": [],\n        \"//conditions:default\": [\"@platforms//:incompatible\"],\n    }),\n    version = \"0.3.0-beta.5\",\n)\n"
+              "build_file_content": "###############################################################################\n# @generated\n# DO NOT MODIFY: This file is auto-generated by a crate_universe tool. To \n# regenerate this file, run the following:\n#\n#     bazel mod show_repo 'kitesurf'\n###############################################################################\n\nload(\"@rules_rust//cargo:defs.bzl\", \"cargo_toml_env_vars\")\n\nload(\"@rules_rust//rust:defs.bzl\", \"rust_library\")\n\n# buildifier: disable=bzl-visibility\nload(\"@rules_rust//crate_universe/private:selects.bzl\", \"selects\")\n\npackage(default_visibility = [\"//visibility:public\"])\n\ncargo_toml_env_vars(\n    name = \"cargo_toml_env_vars\",\n    src = \"Cargo.toml\",\n)\n\nrust_library(\n    name = \"stylo_taffy\",\n    deps = [\n        \"@crates__bitflags-2.13.2//:bitflags\",\n        \"@crates__stylo-0.24.0//:style\",\n        \"@crates__stylo_atoms-0.24.0//:stylo_atoms\",\n        \"@crates__taffy-0.16.0//:taffy\",\n    ],\n    aliases = {\n        \"@crates__stylo_atoms-0.24.0//:stylo_atoms\": \"style_atoms\",\n    },\n    compile_data = glob(\n        allow_empty = True,\n        include = [\"**\"],\n        exclude = [\n            \"**/* *\",\n            \".tmp_git_root/**/*\",\n            \"BUILD\",\n            \"BUILD.bazel\",\n            \"WORKSPACE\",\n            \"WORKSPACE.bazel\",\n        ],\n    ),\n    crate_features = [\n        \"block\",\n        \"default\",\n        \"flexbox\",\n        \"floats\",\n        \"grid\",\n        \"std\",\n        \"writing-mode\",\n    ],\n    crate_root = \"src/lib.rs\",\n    edition = \"2024\",\n    rustc_env_files = [\n        \":cargo_toml_env_vars\",\n    ],\n    rustc_flags = [\n        \"--cap-lints=allow\",\n    ],\n    srcs = glob(\n        allow_empty = True,\n        include = [\"**/*.rs\"],\n    ),\n    tags = [\n        \"cargo-bazel\",\n        \"crate-name=stylo_taffy\",\n        \"manual\",\n        \"noclippy\",\n        \"norustfmt\",\n    ],\n    target_compatible_with = select({\n        \"@rules_rust//rust/platform:aarch64-apple-darwin\": [],\n        \"@rules_rust//rust/platform:aarch64-unknown-linux-gnu\": [],\n        \"@rules_rust//rust/platform:wasm32-unknown-unknown\": [],\n        \"@rules_rust//rust/platform:x86_64-unknown-linux-gnu\": [],\n        \"//conditions:default\": [\"@platforms//:incompatible\"],\n    }),\n    version = \"0.3.0-beta.5\",\n)\n"
             }
           },
           "crates__stylo_traits-0.24.0": {
@@ -5512,7 +5557,14 @@
                 "@@//scripts:patches/taffy-0.16.0/0014-Size-a-content-sized-flex-line-to-fit-content-in-def.patch",
                 "@@//scripts:patches/taffy-0.16.0/0015-Distribute-spanning-items-leftover-space-to-non-affe.patch",
                 "@@//scripts:patches/taffy-0.16.0/0016-Set-a-growth-limit-from-a-zero-non-spanning-contribu.patch",
-                "@@//scripts:patches/taffy-0.16.0/0017-Limit-safe-abspos-overflow-by-the-original-containin.patch"
+                "@@//scripts:patches/taffy-0.16.0/0017-Limit-safe-abspos-overflow-by-the-original-containin.patch",
+                "@@//scripts:patches/taffy-0.16.0/0018-Fix-CSS-Grid-baseline-track-sizing-aspect-ratio-and-.patch",
+                "@@//scripts:patches/taffy-0.16.0/0019-Wave-8-grid-baseline-sharing-groups-inline-axis-colu.patch",
+                "@@//scripts:patches/taffy-0.16.0/0020-Support-pre-claimed-inline-CB-OOF-layout-and-inline-.patch",
+                "@@//scripts:patches/taffy-0.16.0/0021-Wave-10-quirks-mode-html-body-viewport-fill-and-perc.patch",
+                "@@//scripts:patches/taffy-0.16.0/0022-Document-why-an-orthogonal-grid-item-synthesizes-its.patch",
+                "@@//scripts:patches/taffy-0.16.0/0023-Adopt-the-parent-grid-s-resolved-tracks-and-gutters-.patch",
+                "@@//scripts:patches/taffy-0.16.0/0024-Let-grid-content-grow-an-aspect-ratio-derived-block-.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",

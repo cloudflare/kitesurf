@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:01:24 +0000
+Subject: [PATCH] Document why an orthogonal grid item synthesizes its row
+ baseline from its border box end edge
+
+---
+ src/compute/grid/track_sizing.rs | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/compute/grid/track_sizing.rs b/src/compute/grid/track_sizing.rs
+index 1cafa34..dbed4c5 100644
+--- a/src/compute/grid/track_sizing.rs
++++ b/src/compute/grid/track_sizing.rs
+@@ -637,8 +637,11 @@ fn resolve_block_baselines<Tree: LayoutPartialTree>(
+         let baseline = measured_size_and_baselines.baselines.first;
+         let height = measured_size_and_baselines.size.height;
+
+-        // An orthogonal item has no baseline parallel to the block axis, so synthesize one from
+-        // its border box end edge (the same fallback used for a box with no natural baseline).
++        // An orthogonal item has no baseline parallel to the block axis. It synthesizes one from
++        // the end edge of its border box: that is the CSS2.1 inline-block rule this engine's
++        // inline layout already applies to the same boxes (see the reference documents of the
++        // `grid-self-baseline-*-003` reftests, whose items are inline-blocks), and it keeps the
++        // two paths in agreement.
+         // Scroll containers' baselines are determined from their content as if scrolled to the
+         // initial position, but are additionally clamped to their border box.
+         // See https://github.com/w3c/csswg-drafts/issues/7660

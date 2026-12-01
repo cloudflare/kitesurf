@@ -157,7 +157,7 @@ test("a percentage height under min-height grows to content", async ({ page }) =
   await page.setViewport({ width: 800, height: 600 });
   await setContent(
     page,
-    `<style>
+    `<!doctype html><style>
        body { margin: 0; min-height: 100vh; font: 16px monospace; }
        #wrap { height: 100%; display: flex; flex-direction: column; }
        #head { position: sticky; top: 0; height: 50px; background: #ccf; }
