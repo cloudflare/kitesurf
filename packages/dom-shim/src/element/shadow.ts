@@ -43,7 +43,8 @@ function isSlotInShadowTree(slotId: number): boolean {
 // Only Element and Text are slottable. A ProcessingInstruction is backed by a text node, so
 // Rust assigns it to a slot like one.
 function directAssignedNodes(slotId: number): NodeBase[] {
-  return Array.from(dom.assignedNodesOf(slotId))
+  const ids = Array.from(dom.assignedNodesOf(slotId));
+  return ids
     .map((id) => nodeFor(id))
     .filter(
       (n): n is NodeBase => n !== null && (n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE),
@@ -201,6 +202,15 @@ Object.defineProperty(Element.prototype, "attachShadow", {
       );
     }
     const requestedAssignment = opts && (opts as { slotAssignment?: unknown }).slotAssignment;
+    if (
+      requestedAssignment !== undefined &&
+      requestedAssignment !== "named" &&
+      requestedAssignment !== "manual"
+    ) {
+      throw new TypeError(
+        "Failed to execute 'attachShadow' on 'Element': slotAssignment must be 'named' or 'manual'",
+      );
+    }
     const slotAssignment = requestedAssignment === "manual" ? "manual" : "named";
     if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
       throw new DOMException(

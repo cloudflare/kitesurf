@@ -1198,6 +1198,14 @@ class HTMLVideoElement extends HTMLElement implements Idl.HTMLVideoElement {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLVideoElement");
   }
+  // Limitation: the engine has no media decoder, so the intrinsic size stays unknown.
+  // https://html.spec.whatwg.org/#dom-video-videowidth
+  get videoWidth(): number {
+    return 0;
+  }
+  get videoHeight(): number {
+    return 0;
+  }
 }
 
 // Media loading follows the eager/lazy reflection used by images and iframes.

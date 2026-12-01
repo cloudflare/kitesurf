@@ -4,13 +4,20 @@
 
 // Defines HTML element interfaces whose members are installed by other element modules.
 
+import type * as Idl from "../idl/types.generated.js";
 import { defineHTMLClass } from "./html-element.js";
 
 // LegacyExtras are members the shim reflects although the pinned IDL has
 // none: area's charset and rev.
 type LegacyExtras<K extends string> = Record<K, string>;
-const HTMLDataListElement = defineHTMLClass("HTMLDataListElement");
-const HTMLAnchorElement = defineHTMLClass("HTMLAnchorElement");
+// options and areas are HTMLCollections the pinned IDL omits; text aliases textContent.
+const HTMLDataListElement = defineHTMLClass<
+  "HTMLDataListElement",
+  { readonly options: Idl.HTMLCollection }
+>("HTMLDataListElement");
+const HTMLAnchorElement = defineHTMLClass<"HTMLAnchorElement", { text: string }>(
+  "HTMLAnchorElement",
+);
 const HTMLUnknownElement = defineHTMLClass("HTMLUnknownElement");
 const HTMLAreaElement = defineHTMLClass<"HTMLAreaElement", LegacyExtras<"charset" | "rev">>(
   "HTMLAreaElement",
@@ -47,7 +54,9 @@ const HTMLDetailsElement = defineHTMLClass("HTMLDetailsElement");
 const HTMLDialogElement = defineHTMLClass("HTMLDialogElement");
 const HTMLModElement = defineHTMLClass("HTMLModElement"); // <ins>, <del>
 const HTMLDataElement = defineHTMLClass("HTMLDataElement");
-const HTMLMapElement = defineHTMLClass("HTMLMapElement");
+const HTMLMapElement = defineHTMLClass<"HTMLMapElement", { readonly areas: Idl.HTMLCollection }>(
+  "HTMLMapElement",
+);
 const HTMLTrackElement = defineHTMLClass("HTMLTrackElement");
 const HTMLParamElement = defineHTMLClass("HTMLParamElement");
 const HTMLDirectoryElement = defineHTMLClass("HTMLDirectoryElement");
