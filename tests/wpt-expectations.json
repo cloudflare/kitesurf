@@ -4269,16 +4269,13 @@
     "reason": "T18 enrollment (css-masking): measured PASS"
   },
   "/css/css-masking/hit-test/clip-path-element-objectboundingbox-001.html": {
-    "expected": "FAIL",
-    "reason": "T18 enrollment (css-masking): 0/1 subtests pass"
+    "expected": "PASS"
   },
   "/css/css-masking/hit-test/clip-path-element-objectboundingbox-002.html": {
-    "expected": "FAIL",
-    "reason": "T18 enrollment (css-masking): 0/1 subtests pass"
+    "expected": "PASS"
   },
   "/css/css-masking/hit-test/clip-path-element-userspaceonuse-001.html": {
-    "expected": "FAIL",
-    "reason": "T18 enrollment (css-masking): 0/1 subtests pass"
+    "expected": "PASS"
   },
   "/css/css-masking/hit-test/clip-path-shape-polygon-and-box-shadow.html": {
     "expected": "PASS",
@@ -8672,8 +8669,7 @@
     "reason": null
   },
   "/css/cssom-view/client-props-input.html": {
-    "expected": "FAIL",
-    "reason": "client* on appearance:none <input>/<textarea>: the form-control box model is not built, so clientWidth and clientLeft do not clip to the content box in the inline axis for <input>."
+    "expected": "PASS"
   },
   "/css/cssom-view/client-props-zoom.html": {
     "expected": "FAIL",
@@ -18348,8 +18344,7 @@
     "reason": null
   },
   "/html/semantics/forms/textfieldselection/selection.html": {
-    "expected": "FAIL",
-    "reason": "1/18 subtests fail: scrollLeft preservation around selection in <input>. We don't track scroll position in single-line inputs. Defer."
+    "expected": "PASS"
   },
   "/html/semantics/forms/textfieldselection/setSelectionRange.html": {
     "expected": "PASS",
@@ -20796,8 +20791,7 @@
     "reason": "clicking a non-focusable element must move focus through body; our implicit focus management blurs to null instead"
   },
   "/uievents/order-of-events/mouse-events/click-on-html.html": {
-    "expected": "FAIL",
-    "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; 0/1 subtests). First failing subtest: Clicking on the html element itself should fire a click event targeted at the ht \u2014 assert_equals: target of click event must be the html element expected Element node Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
+    "expected": "PASS"
   },
   "/uievents/order-of-events/mouse-events/mousemove-between.html": {
     "expected": "PASS",
@@ -22866,8 +22860,7 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-overflow-padding.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-position/sticky/position-sticky-padding-001.html": {
     "expected": "PASS",

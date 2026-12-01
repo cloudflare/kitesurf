@@ -136,16 +136,19 @@ index ff6994d..c6021b8 100644
              rehomed_hosts: Vec::new(),
              any_construct_damage: false,
              layout_changed: true,
-@@ -4008,7 +4051,7 @@ impl BaseDocument {
+@@ -4008,7 +4051,8 @@ impl BaseDocument {
          let el = inline_root.element_data()?;
          let il = el.inline_layout_data()?;
-         let (node_id, range) = il
+-        let (node_id, range) = il
 -            .node_ranges
-+            .node_ranges(&self.nodes)
++        let ranges = il.node_ranges(&self.nodes);
++        let (node_id, range) = ranges
              .iter()
-             .find(|(_, r)| byte_offset >= r.start && byte_offset <= r.end)
+-            .find(|(_, r)| byte_offset >= r.start && byte_offset <= r.end)
++            .find(|(_, r)| byte_offset >= r.start && byte_offset < r.end)
++            .or_else(|| ranges.iter().rev().find(|(_, r)| byte_offset >= r.end))
              .map(|(nid, r)| (*nid, r.clone()))?;
-@@ -4017,9 +4060,10 @@ impl BaseDocument {
+@@ -4017,9 +4061,10 @@ impl BaseDocument {
              NodeData::Text(t) => &t.content,
              _ => return None,
          };
@@ -159,7 +162,7 @@ index ff6994d..c6021b8 100644
          let node_u16_len = content.encode_utf16().count();
          let u16 = slice.encode_utf16().count().min(node_u16_len);
          Some((node_id, u16))
-@@ -4197,7 +4241,7 @@ impl BaseDocument {
+@@ -4197,7 +4242,7 @@ impl BaseDocument {
                  let el = n.element_data()?;
                  let il = el.inline_layout_data()?;
                  let range = il
@@ -168,7 +171,7 @@ index ff6994d..c6021b8 100644
                      .iter()
                      .find(|(nid, _)| *nid == text_id)?
                      .1
-@@ -4290,17 +4334,19 @@ impl BaseDocument {
+@@ -4290,17 +4335,19 @@ impl BaseDocument {
              let element_data = node.element_data()?;
              let inline_layout = element_data.inline_layout_data()?;
 
@@ -192,7 +195,7 @@ index ff6994d..c6021b8 100644
                      .map(|(_, c)| c),
              );
          }
-@@ -4398,7 +4444,7 @@ impl BaseDocument {
+@@ -4398,7 +4445,7 @@ impl BaseDocument {
                  continue;
              };
 

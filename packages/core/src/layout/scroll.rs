@@ -36,9 +36,9 @@ pub(crate) fn is_scroll_container(node: &Node) -> bool {
 }
 
 fn is_fixed_position(node: &Node) -> bool {
-    use ::style::computed_values::position::T as Position;
+    use ::style::properties::generated::longhands::position::computed_value::T as Position;
     node.primary_styles()
-        .is_some_and(|styles| styles.clone_position() == Position::Fixed)
+        .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
 }
 
 fn collect_overflow_children(node: &Node, out: &mut Vec<NodeId>) {
@@ -242,6 +242,51 @@ fn node_scroll_excess(doc: &BaseDocument, node: &Node, scale: f64) -> (f32, f32)
     )
 }
 
+/// Root viewport scrolling overflow past its client box. The body and
+/// root-hoisted abspos children contribute; fixed boxes do not.
+fn root_scroll_excess(doc: &BaseDocument, scale: f64) -> (f32, f32) {
+    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    let root = doc.root_element();
+    let layout = root.final_layout();
+    let client_width = (layout.size.width - layout.border.left - layout.border.right).max(0.0);
+    let client_height = (layout.size.height - layout.border.top - layout.border.bottom).max(0.0);
+    let mut scroll_width = 0.0;
+    let mut scroll_height = 0.0;
+    let body_node = root.children().iter().find_map(|child_id| {
+        let child = doc.get_node(child_id)?;
+        (child
+            .element_data()
+            .is_some_and(|element| element.name.local == local_name!("body"))
+            && child
+                .primary_styles()
+                .is_none_or(|styles| *styles.get_box().get_position() != Position::Fixed))
+        .then_some(child)
+    });
+    if let Some(body) = body_node {
+        let (body_right, body_bottom) = transformed_child_overflow_end(doc, root, body, scale);
+        scroll_width = (body_right - client_width).max(0.0);
+        scroll_height = (body_bottom - client_height).max(0.0);
+    }
+    let layout_children = root.layout_children();
+    let hoisted_children = root.hoisted_children();
+    let root_children = layout_children
+        .iter()
+        .chain(hoisted_children.iter())
+        .flat_map(|children| children.iter());
+    for child in root_children.filter_map(|id| doc.get_node(*id)) {
+        if child
+            .primary_styles()
+            .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
+        {
+            continue;
+        }
+        let (child_right, child_bottom) = transformed_child_overflow_end(doc, root, child, scale);
+        scroll_width = scroll_width.max(child_right - client_width);
+        scroll_height = scroll_height.max(child_bottom - client_height);
+    }
+    (scroll_width, scroll_height)
+}
+
 // The TypeScript shapes of ScrollInfo and ScrollOffset.
 #[wasm_bindgen(typescript_custom_section)]
 const TS_SCROLL: &str = r#"
@@ -277,10 +322,10 @@ pub(crate) struct ScrollInfo {
     scroll_left: f64,
     pub(crate) scroll_width: f64,
     pub(crate) scroll_height: f64,
-    client_width: f64,
-    client_height: f64,
-    client_top: f64,
-    client_left: f64,
+    pub(crate) client_width: f64,
+    pub(crate) client_height: f64,
+    pub(crate) client_top: f64,
+    pub(crate) client_left: f64,
     content_width: f64,
     content_height: f64,
     has_box: bool,
@@ -391,19 +436,19 @@ impl DomHandle {
     }
 
     pub(crate) fn read_scroll_info(&self, node_id: u32) -> Option<ScrollInfo> {
-        use ::style::properties::generated::longhands::position::computed_value::T as Position;
         use ::style::values::computed::{Overflow, OverscrollBehavior};
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
         let doc = self.doc.try_borrow().ok()?;
         let info_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let node = internal_id.and_then(|id| doc.get_node(id))?;
-            if !has_layout_data(node) {
+            let table_box = crate::layout::geometry::table_part_box_rect(doc.as_ref(), node);
+            if !has_layout_data(node) && table_box.is_none() {
                 return None;
             }
             let layout = node.final_layout();
             let (
-                overflows_x,
+                mut overflows_x,
                 overflows_y,
                 user_scrollable_x,
                 user_scrollable_y,
@@ -434,62 +479,106 @@ impl DomHandle {
                 .unwrap_or((false, false, false, false, false, false));
             let has_box = generates_box(&doc, node);
             let scale = doc.viewport().scale_f64();
-            let (mut scroll_width, mut scroll_height) = node_scroll_excess(&doc, node, scale);
-            if node.id() == doc.root_element().id() {
-                scroll_width = 0.0;
-                scroll_height = 0.0;
-                let root_client_width =
-                    (layout.size.width - layout.border.left - layout.border.right).max(0.0);
-                let root_client_height =
-                    (layout.size.height - layout.border.top - layout.border.bottom).max(0.0);
-                let body_node = doc.root_element().children().iter().find_map(|child_id| {
-                    let child = doc.get_node(child_id)?;
-                    (child
-                        .element_data()
-                        .is_some_and(|element| element.name.local == local_name!("body"))
-                        && child.primary_styles().is_none_or(|styles| {
-                            *styles.get_box().get_position() != Position::Fixed
-                        }))
-                    .then_some(child)
-                });
-                if let Some(body) = body_node {
-                    let (body_right, body_bottom) =
-                        transformed_child_overflow_end(&doc, node, body, scale);
-                    scroll_width = (body_right - root_client_width).max(0.0);
-                    scroll_height = (body_bottom - root_client_height).max(0.0);
-                }
-                // Root and root-hoisted abspos children contribute to document
-                // scroll; fixed boxes do not.
-                let layout_children = doc.root_element().layout_children();
-                let hoisted_children = doc.root_element().hoisted_children();
-                let root_children = layout_children
-                    .iter()
-                    .chain(hoisted_children.iter())
-                    .flat_map(|children| children.iter());
-                for child in root_children.filter_map(|id| doc.get_node(*id)) {
-                    if child
+            let root = doc.root_element();
+            let (mut scroll_width, mut scroll_height) = if node.id() == root.id() {
+                root_scroll_excess(&doc, scale)
+            } else {
+                node_scroll_excess(&doc, node, scale)
+            };
+            let single_line_input = node
+                .element_data()
+                .and_then(|element| element.text_input_data())
+                .is_some_and(|input| !input.is_multiline);
+            let (client_width, client_height, client_top, client_left) = match table_box {
+                Some(rect) => {
+                    use ::style::values::specified::box_::DisplayInside;
+                    let is_table = node
                         .primary_styles()
-                        .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
-                    {
-                        continue;
+                        .is_some_and(|s| s.clone_display().inside() == DisplayInside::Table);
+                    // A table root's client box is its wrapper box: the grid's border box
+                    // plus the captions and outer border-spacing CSS places outside it. CSSOM
+                    // View includes the table's own border there and reports clientLeft and
+                    // clientTop as zero, collapsed or separated.
+                    let (width, height, left, top) = if is_table {
+                        (rect.width, rect.height, 0.0, 0.0)
+                    } else {
+                        (
+                            (rect.width - layout.border.left - layout.border.right).max(0.0),
+                            (rect.height - layout.border.top - layout.border.bottom).max(0.0),
+                            layout.border.left,
+                            layout.border.top,
+                        )
+                    };
+                    if is_table {
+                        // `scroll_width`/`scroll_height` are the excess over the client box,
+                        // which `Element.scrollWidth` adds to `clientWidth`. The wrapper already
+                        // contains the grid's border box and captions, so only overflow past the
+                        // grid box can exceed it.
+
+                        // Blitz's grid box also carries outer `border-spacing` and caption rows
+                        // that CSS puts outside the wrapper; that is spacing, not scrollable
+                        // overflow, so a table that fits its wrapper has no excess.
+                        // https://drafts.csswg.org/cssom-view/#dom-element-scrollwidth
+                        let grid_width = layout.size.width;
+                        let grid_height = layout.size.height;
+                        scroll_width = (grid_width + scroll_width - width.max(grid_width)).max(0.0);
+                        scroll_height =
+                            (grid_height + scroll_height - height.max(grid_height)).max(0.0);
+                    } else {
+                        // `scroll_width`/`scroll_height` are excess over the client box,
+                        // so a row, cell, or caption that fits reports no overflow.
+                        scroll_width = scroll_width.max(0.0);
+                        scroll_height = scroll_height.max(0.0);
                     }
-                    let (child_right, child_bottom) =
-                        transformed_child_overflow_end(&doc, node, child, scale);
-                    scroll_width = scroll_width.max(child_right - root_client_width);
-                    scroll_height = scroll_height.max(child_bottom - root_client_height);
+                    (width, height, top, left)
                 }
+                None => {
+                    // A single-line text input clips its inline content at the
+                    // content box, so clientWidth and clientLeft include padding.
+                    if single_line_input {
+                        (
+                            layout.content_box_width().max(0.0),
+                            (layout.size.height - layout.border.top - layout.border.bottom)
+                                .max(0.0),
+                            layout.border.top,
+                            layout.border.left + layout.padding.left,
+                        )
+                    } else {
+                        (
+                            (layout.size.width - layout.border.left - layout.border.right).max(0.0),
+                            (layout.size.height - layout.border.top - layout.border.bottom)
+                                .max(0.0),
+                            layout.border.top,
+                            layout.border.left,
+                        )
+                    }
+                }
+            };
+            // A text input scrolls its own text independently of any block scroller:
+            // `scrollLeft` reads the editor's offset, and the text's overflow past the
+            // content box is what `scrollLeft` clamps against.
+            let mut scroll_left = node.scroll_offset().x;
+            if let Some(input) = node
+                .element_data()
+                .and_then(|element| element.text_input_data())
+                .filter(|input| !input.is_multiline)
+            {
+                let max_x = input
+                    .max_scroll_offset(layout.content_box_width(), layout.content_box_height());
+                scroll_left = f64::from(input.scroll_offset);
+                scroll_width = max_x;
+                // Only real overflow may fire a `scroll` event for a `scrollLeft` write.
+                overflows_x = max_x > 0.0;
             }
             Some(ScrollInfo {
                 scroll_top: node.scroll_offset().y,
-                scroll_left: node.scroll_offset().x,
+                scroll_left,
                 scroll_width: scroll_width as f64,
                 scroll_height: scroll_height as f64,
-                client_width: (layout.size.width - layout.border.left - layout.border.right)
-                    .max(0.0) as f64,
-                client_height: (layout.size.height - layout.border.top - layout.border.bottom)
-                    .max(0.0) as f64,
-                client_top: layout.border.top as f64,
-                client_left: layout.border.left as f64,
+                client_width: client_width as f64,
+                client_height: client_height as f64,
+                client_top: client_top as f64,
+                client_left: client_left as f64,
                 content_width: (layout.size.width
                     - layout.border.left
                     - layout.border.right
@@ -536,9 +625,40 @@ impl DomHandle {
             let layout = node.final_layout();
             let scroll_width = layout.scroll_width() as f64;
             let scroll_height = layout.scroll_height() as f64;
-            let clamped_x = x.clamp(0.0, scroll_width.max(0.0));
             let clamped_y = y.clamp(0.0, scroll_height.max(0.0));
+            // A text input's `scrollLeft` is the offset of its own text, clamped to the
+            // text's overflow past the content box, not to the element's block scroll range.
+            let text_max_x =
+                node.element_data()
+                    .and_then(|element| element.text_input_data())
+                    .filter(|input| !input.is_multiline)
+                    .map(|input| {
+                        f64::from(input.max_scroll_offset(
+                            layout.content_box_width(),
+                            layout.content_box_height(),
+                        ))
+                    });
+            let clamped_x = match text_max_x {
+                Some(max_x) => {
+                    if x.is_finite() {
+                        x.clamp(0.0, max_x)
+                    } else {
+                        0.0
+                    }
+                }
+                None => x.clamp(0.0, scroll_width.max(0.0)),
+            };
             let previous_y = node.scroll_offset().y;
+            if let Some(input) = node
+                .element_data_mut()
+                .and_then(|element| element.text_input_data_mut())
+            {
+                // Only a single-line input's horizontal offset lives in the editor;
+                // a `<textarea>`'s `scrollLeft` must not overwrite its vertical scroll.
+                if !input.is_multiline {
+                    input.scroll_offset = clamped_x as f32;
+                }
+            }
             node.scroll_offset_mut().x = clamped_x;
             node.scroll_offset_mut().y = clamped_y;
             doc.note_boxes_moved(&[node_id]);
@@ -575,5 +695,49 @@ impl DomHandle {
             self.apply_sticky(false);
         }
         scrolled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::query_selector_id;
+
+    fn document(html: &str) -> DomHandle {
+        let dom = DomHandle::new(html, "https://test.example/");
+        dom.set_viewport(800, 600);
+        dom.resolve_layout();
+        dom
+    }
+
+    fn scroll_info(dom: &DomHandle, selector: &str) -> ScrollInfo {
+        dom.read_scroll_info(query_selector_id(dom, selector))
+            .unwrap_or_else(|| panic!("{selector} has scroll info"))
+    }
+
+    #[test]
+    fn a_single_line_input_reports_its_content_box_as_the_client_box() {
+        let dom = document(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <input id="i" style="appearance:none;height:200px;width:300px;
+                   border-width:10px 20px;border-style:solid;padding:2px;
+                   box-sizing:content-box"></body>"#,
+        );
+        let info = scroll_info(&dom, "#i");
+        assert_eq!((info.client_width, info.client_height), (300.0, 204.0));
+        assert_eq!((info.client_left, info.client_top), (22.0, 10.0));
+    }
+
+    #[test]
+    fn a_textarea_keeps_its_padding_box_as_the_client_box() {
+        let dom = document(
+            r#"<!DOCTYPE html><body style="margin:0">
+            <textarea id="t" style="appearance:none;height:200px;width:300px;
+                   border-width:10px 20px;border-style:solid;padding:2px;
+                   box-sizing:content-box"></textarea></body>"#,
+        );
+        let info = scroll_info(&dom, "#t");
+        assert_eq!((info.client_width, info.client_height), (304.0, 204.0));
+        assert_eq!((info.client_left, info.client_top), (20.0, 10.0));
     }
 }

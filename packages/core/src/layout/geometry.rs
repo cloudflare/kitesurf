@@ -568,7 +568,7 @@ pub(crate) fn take_table_part_rects() -> usize {
 
 /// Blitz lays a table out as a grid of its cells, so rows and row groups get no box of their
 /// own; theirs is the union of `cell_rect` over their cells, when they hold any.
-fn table_part_rect(
+pub(crate) fn table_part_rect(
     doc: &BaseDocument,
     node: &Node,
     cell_rect: impl Fn(&Node) -> Option<Rect>,
@@ -647,7 +647,7 @@ fn table_part_rect(
     Some(Rect::resolved(left, top, right - left, bottom - top))
 }
 
-fn layout_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
+pub(crate) fn layout_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
     let pos = doc_position(doc, node);
     let size = node.final_layout().size;
     Rect::resolved(
@@ -656,6 +656,99 @@ fn layout_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
         size.width,
         size.height,
     )
+}
+
+/// A caption's margin box: CSS 2.1 gives the table wrapper the caption's margins, and the
+/// table's client and scroll boxes include it.
+fn margin_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
+    let rect = layout_box_rect(doc, node);
+    let margin = node.final_layout().margin;
+    Rect::resolved(
+        rect.x - margin.left,
+        rect.y - margin.top,
+        rect.width + margin.left + margin.right,
+        rect.height + margin.top + margin.bottom,
+    )
+}
+
+/// The border box CSSOM View's table `client*` and `scroll*` read: the table wrapper's box for
+/// a table (grid plus captions), the cells' union for a row or row group, and the node's own
+/// box for a cell or caption. `None` for everything else.
+pub(crate) fn table_part_box_rect(doc: &BaseDocument, node: &Node) -> Option<Rect> {
+    use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+    let display = node.primary_styles()?.clone_display();
+    let inside = display.inside();
+    if inside == DisplayInside::Table {
+        // A boxless table (inside `display: none`) has no client box.
+        if !has_layout_data(node) {
+            return None;
+        }
+        let mut rect = layout_box_rect(doc, node);
+        // Blitz lays captions as grid rows inside the table's box; CSS puts them outside the
+        // grid, in the table wrapper. Rebuild the wrapper from the grid box and the captions.
+        // A table with no children never becomes a table root and has no captions.
+        let Some(element) = node.element_data() else {
+            return Some(rect);
+        };
+        let SpecialElementData::TableRoot(table) = element.special_data() else {
+            return Some(rect);
+        };
+        let mut captions = Vec::new();
+        for child_id in node.children().iter() {
+            let Some(child) = doc.get_node(child_id) else {
+                continue;
+            };
+            let is_caption = child
+                .primary_styles()
+                .is_some_and(|s| s.clone_display().outside() == DisplayOutside::TableCaption);
+            if is_caption {
+                captions.push(margin_box_rect(doc, child));
+            }
+        }
+        if captions.is_empty() {
+            return Some(rect);
+        }
+        // `border-spacing` is the grid's row and column gap, and zero in the collapsed model.
+        let spacing_x = table.style.gap.width.resolve_or_zero(None, |_, _| 0.0);
+        let spacing_y = table.style.gap.height.resolve_or_zero(None, |_, _| 0.0);
+        // `compensate_caption_margin` insets a caption's inline margins by one border-spacing,
+        // so its margin box is that much narrower than the author's outer box.
+        let caption_width = captions
+            .iter()
+            .map(|caption| caption.width + 2.0 * spacing_x)
+            .fold(0.0, f32::max);
+        let caption_height: f32 = captions.iter().map(|caption| caption.height).sum();
+        rect.width = rect.width.max(caption_width);
+        rect.height = if table.style.size.height.is_auto() {
+            // An auto height already contains the captions. The wrapper drops the outer spacing
+            // around them and the gaps that separate them from the content rows, which CSS
+            // places outside the grid.
+            let content_rows = table.rows.len().saturating_sub(captions.len());
+            let extra_gaps = if content_rows > 0 {
+                captions.len()
+            } else {
+                captions.len() + 1
+            };
+            (rect.height - spacing_y * extra_gaps as f32).max(caption_height)
+        } else {
+            // A definite height is the grid's border box, so the captions sit outside it.
+            rect.height + caption_height
+        };
+        return Some(rect);
+    }
+    if matches!(
+        inside,
+        DisplayInside::TableRow
+            | DisplayInside::TableRowGroup
+            | DisplayInside::TableHeaderGroup
+            | DisplayInside::TableFooterGroup
+    ) {
+        return table_part_rect(doc, node, |cell| Some(layout_box_rect(doc, cell)));
+    }
+    if inside == DisplayInside::TableCell || display.outside() == DisplayOutside::TableCaption {
+        return Some(layout_box_rect(doc, node));
+    }
+    None
 }
 
 /// The node's border box in document space, unclipped: CSSOM View's
@@ -1886,11 +1979,16 @@ impl DomHandle {
                     height,
                 });
             }
-            // `op_x`/`op_y` are the offsetParent's border-box origin. CSSOM View measures
-            // from its padding edge, one border inside, so the border is subtracted once.
-            let border = op.final_layout().border;
-            let padding_x = op_x + border.left;
-            let padding_y = op_y + border.top;
+            // `op_x`/`op_y` are the offsetParent's border-box origin; CSSOM View measures
+            // from its padding edge (one border inside). Exception: a <table> offsetParent's
+            // own border is outside its table-box origin (clientLeft/Top are 0), so
+            // descendants are measured from its border-box origin without subtracting border.
+            let (padding_x, padding_y) = if is_table_root(op) {
+                (op_x, op_y)
+            } else {
+                let border = op.final_layout().border;
+                (op_x + border.left, op_y + border.top)
+            };
             Some(OffsetMetrics {
                 parent: f64::from(self.external_node_id(op_id)),
                 top: (node_y - padding_y + scroll_y) as f64,
