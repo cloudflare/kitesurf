@@ -12,7 +12,7 @@ import {
 import type { FrameState, TargetState } from "../src/cdp/types.ts";
 import type { PageScriptStub } from "../src/eval/page-script.ts";
 
-type Delivered = { origin?: string; dataJson?: string };
+type Delivered = { origin?: string; dataJson?: string; targetFrameId?: string };
 
 function recordingStub(log: Delivered[]): PageScriptStub {
   // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- only deliverMessage is stubbed.
@@ -23,7 +23,7 @@ function recordingStub(log: Delivered[]): PageScriptStub {
   } as unknown as PageScriptStub;
 }
 
-function setup(mainUrl: string, childUrl: string) {
+function setup(mainUrl: string, childUrl: string, childCrossOrigin = true) {
   const toMain: Delivered[] = [];
   const toChild: Delivered[] = [];
   const main = makeMainFrameState({ frameId: "M", loaderId: "L", url: mainUrl });
@@ -35,7 +35,7 @@ function setup(mainUrl: string, childUrl: string) {
     name: "",
     ownerElementId: "",
     ownerBackendNodeId: 5,
-    isCrossOrigin: true,
+    isCrossOrigin: childCrossOrigin,
     delaysLoadEvent: false,
   });
   child.pageScript = recordingStub(toChild);
@@ -98,6 +98,42 @@ describe("postMessage source origins", () => {
     h.child.pageScript = null;
     routePostMessageToChild(h.target, h.main, forged({ toFrameOwnerId: 5 }));
     expect(h.child.pendingPostMessages?.map((m) => m.sourceOrigin)).toEqual(["https://main.test"]);
+  });
+
+  it("delivers to the parent-hosted facade of a child that will never get an isolate", async () => {
+    const h = setup("https://main.test/page", "about:blank", false);
+    h.child.pageScript = null;
+    h.child.execContextId = 2;
+    routePostMessageToChild(h.target, h.main, forged({ toFrameOwnerId: 5 }));
+    await Promise.resolve();
+    expect(h.child.pendingPostMessages).toBeUndefined();
+    expect(h.toMain).toHaveLength(1);
+    expect(h.toMain[0]?.targetFrameId).toBe("C");
+    expect(h.toMain[0]?.origin).toBe("https://main.test");
+  });
+
+  it("delivers to an about:blank facade addressed by the embedder's origin", async () => {
+    const h = setup("https://main.test/page", "about:blank", false);
+    h.child.pageScript = null;
+    h.child.execContextId = 2;
+    routePostMessageToChild(
+      h.target,
+      h.main,
+      forged({ toFrameOwnerId: 5, targetOrigin: "https://main.test" }),
+    );
+    await Promise.resolve();
+    expect(h.child.pendingPostMessages).toBeUndefined();
+    expect(h.toMain).toHaveLength(1);
+    expect(h.toMain[0]?.targetFrameId).toBe("C");
+    expect(h.toMain[0]?.origin).toBe("https://main.test");
+  });
+
+  it("queues for a facade that has not been installed yet", () => {
+    const h = setup("https://main.test/page", "about:blank", false);
+    h.child.pageScript = null;
+    routePostMessageToChild(h.target, h.main, forged({ toFrameOwnerId: 5 }));
+    expect(h.child.pendingPostMessages).toHaveLength(1);
+    expect(h.toMain).toEqual([]);
   });
 });
 

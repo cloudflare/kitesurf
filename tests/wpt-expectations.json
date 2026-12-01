@@ -22189,8 +22189,7 @@
     "acceptedRegression": true
   },
   "/webmessaging/broadcastchannel/basics.any.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/webmessaging/broadcastchannel/blobs.html": {
     "expected": "TIMEOUT",
@@ -22205,8 +22204,7 @@
     "reason": null
   },
   "/webmessaging/broadcastchannel/detached-iframe.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/webmessaging/broadcastchannel/interface.any.html": {
     "expected": "PASS",
@@ -22269,8 +22267,7 @@
     "reason": null
   },
   "/webmessaging/message-channels/detached-iframe.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/webmessaging/message-channels/dictionary-transferrable.any.html": {
     "expected": "PASS",
@@ -22498,8 +22495,7 @@
     "reason": null
   },
   "/webmessaging/with-ports/019.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/webmessaging/with-ports/020.html": {
     "expected": "TIMEOUT",
@@ -22602,8 +22598,7 @@
     "reason": null
   },
   "/webmessaging/without-ports/019.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/webmessaging/without-ports/020-1.html": {
     "expected": "TIMEOUT",

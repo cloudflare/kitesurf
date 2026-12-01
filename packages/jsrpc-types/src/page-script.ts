@@ -218,6 +218,9 @@ export interface DeliverMessageParams {
   origin: string;
   sourceFrameOwnerId?: number;
   fromParent?: boolean;
+  // A child that never gets an isolate has its facade in the parent's realm, so the parent's page
+  // script dispatches the message on that frame window instead of the top window.
+  targetFrameId?: string;
 }
 
 export interface ModifierKeys {
