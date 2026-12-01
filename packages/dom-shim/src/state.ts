@@ -150,6 +150,7 @@ export interface BuildDocumentOpts {
   getOffsetMetricsByAuthId?: (id: number) => AuthOffsetMetricsSnapshot | null;
   getStickyShiftByAuthId?: (id: number) => Float32Array | null;
   hitTestViaPaint?: (x: number, y: number) => number;
+  hitTestElementsViaPaint?: (x: number, y: number) => number[] | null;
   getComputedStyleForAuthId?: (
     id: number,
     pseudo?: string,
@@ -213,6 +214,7 @@ export let getOffsetMetricsByAuthId: ((id: number) => AuthOffsetMetricsSnapshot 
   null;
 export let getStickyShiftByAuthId: ((id: number) => Float32Array | null) | null = null;
 export let hitTestViaPaint: ((x: number, y: number) => number) | null = null;
+export let hitTestElementsViaPaint: ((x: number, y: number) => number[] | null) | null = null;
 export let getComputedStyleValueForAuthId: ((id: number, name: string) => string | null) | null =
   null;
 export let getComputedStyleForAuthId:
@@ -645,6 +647,8 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   getStickyShiftByAuthId =
     o && typeof o.getStickyShiftByAuthId === "function" ? o.getStickyShiftByAuthId : null;
   hitTestViaPaint = o && typeof o.hitTestViaPaint === "function" ? o.hitTestViaPaint : null;
+  hitTestElementsViaPaint =
+    o && typeof o.hitTestElementsViaPaint === "function" ? o.hitTestElementsViaPaint : null;
   getComputedStyleForAuthId =
     o && typeof o.getComputedStyleForAuthId === "function" ? o.getComputedStyleForAuthId : null;
   getComputedStyleValueForAuthId =

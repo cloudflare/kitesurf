@@ -8676,8 +8676,7 @@
     "reason": null
   },
   "/css/cssom-view/client-props-input.html": {
-    "expected": "FAIL",
-    "reason": "client* on appearance:none <input>/<textarea>: the form-control box model is not built, so clientWidth and clientLeft do not clip to the content box in the inline axis for <input>."
+    "expected": "PASS"
   },
   "/css/cssom-view/client-props-zoom.html": {
     "expected": "FAIL",
@@ -22916,8 +22915,7 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-overflow-padding.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-position/sticky/position-sticky-padding-001.html": {
     "expected": "PASS",
