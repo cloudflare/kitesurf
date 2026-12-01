@@ -10,7 +10,6 @@ import {
   liveWindow,
   windowProxy as window,
   getCurrentUrl,
-  hitTestViaPaint,
   nodeFor,
   elementFor,
   isElementNode,
@@ -37,7 +36,6 @@ import {
   opts,
   customElementIsValue,
 } from "./state.js";
-import { scrollOffset } from "./layout/scroll.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
   elemNs,
@@ -121,12 +119,14 @@ import {
   type DocumentFragmentImpl,
   type HtmlCollectionCls,
   type NodeListCls,
+  rawElementFromPoint,
+  retargetToRoot,
+  elementsFromPointForRoot,
 } from "./collections.js";
 import { RangeImpl, getSelection, rangeAfterInsert, rangeBeforeRemove } from "./range.js";
 import { NodeIterator, TreeWalker } from "./traversal.js";
 import { createExpression, evaluateXPath } from "./xpath.js";
 import { documentCharacterSet } from "./text-encoding.js";
-import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { applyLocalCookieWrite } from "./window.js";
 import { getOrMakeSyntheticScript } from "./current-script.js";
 import { animationsFor, getDocumentTimeline } from "./animations.js";
@@ -1619,43 +1619,11 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   elementFromPoint(x: number, y: number): Element | null {
-    const px = Number(x) || 0;
-    const py = Number(y) || 0;
-    if (hitTestViaPaint) {
-      try {
-        const id = hitTestViaPaint(px, py);
-        if (id >= 0) return elementFor(id);
-      } catch {}
-    }
-    const scroll = scrollOffset();
-    const dx = px + scroll.x;
-    const dy = py + scroll.y;
-    if (layoutMode() === "off") {
-      const id = cheapHit(dx, dy);
-      if (id < 0) return null;
-      return elementFor(id);
-    }
-    // A wasm panic unwinds and the DOM survives, so fall back to the cheap walker.
-    // Returning null would route the click to body and the input would
-    // never focus.
-    try {
-      const id = dom.elementFromPoint(dx, dy);
-      if (id >= 0) return elementFor(id);
-      // A clean miss: the cheap walker would just guess body.
-      return null;
-    } catch {
-      // wasm panic.
-    }
-    try {
-      const id = cheapHit(dx, dy);
-      if (id >= 0) return elementFor(id);
-    } catch {}
-    return null;
+    const raw = rawElementFromPoint(x, y);
+    return raw ? retargetToRoot(raw, this) : null;
   }
   elementsFromPoint(x: number, y: number): Element[] {
-    // The current hit test returns only the topmost match.
-    const top = this.elementFromPoint(x, y);
-    return top ? [top] : [];
+    return elementsFromPointForRoot(x, y, this);
   }
 }
 

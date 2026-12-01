@@ -3024,7 +3024,7 @@ function mouseTargetAtPoint(
     } catch {}
     let paintHitId: unknown;
     try {
-      paintHitId = paint.elementFromPoint(hitX, hitY);
+      paintHitId = paint.elementAtDocumentPoint(hitX, hitY);
     } catch {
       invalidatePaintDom();
       paintHitId = -1;
@@ -4565,6 +4565,16 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           } catch {
             invalidatePaintDom();
             return -1;
+          }
+        },
+        hitTestElementsViaPaint: (x: number, y: number) => {
+          const paint = ensurePaintDom();
+          if (!paint || paint.layoutMode?.() === "off") return null;
+          try {
+            return Array.from(paint.elementsFromPoint(x + state.scrollX, y + state.scrollY));
+          } catch {
+            invalidatePaintDom();
+            return null;
           }
         },
         getComputedStyleForAuthId: (authId: number, pseudo?: string) =>

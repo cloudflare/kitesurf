@@ -32,3 +32,30 @@ test("geometry reads after Page.printToPDF use the screen viewport", async ({
   );
   expect(widthAfter).toBe(1280);
 }, 60_000);
+
+const tallHtml = `<!doctype html>
+<style>html, body { margin: 0 } #top { width: 100px; height: 20px } #tall { height: 4100px }</style>
+<div id="top"></div><div id="tall"></div>`;
+
+test("hit testing after Page.printToPDF uses the restored viewport scroll", async ({
+  page,
+  cdpSession,
+}) => {
+  await page.setViewport({ width: 800, height: 600 });
+  await setContent(page, tallHtml, { waitUntil: "domcontentloaded" });
+
+  const before = await page.evaluate(() => document.elementFromPoint(10, 10)?.id);
+  expect(before).toBe("top");
+
+  const pdf = await cdpSession.send("Page.printToPDF", {});
+  expect(pdf.error).toBeUndefined();
+
+  // Each PDF band moved viewport_scroll to its own offset; the last one must not
+  // leak into the hit test, or the viewport bound rejects the top of the page.
+  const after = await page.evaluate(() => document.elementFromPoint(10, 10)?.id);
+  const stack = await page.evaluate(() =>
+    document.elementsFromPoint(10, 10).map((element) => element.id),
+  );
+  expect(after).toBe("top");
+  expect(stack[0]).toBe("top");
+}, 60_000);
