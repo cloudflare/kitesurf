@@ -1492,40 +1492,34 @@
     "reason": "Recovered when inline-style removal started expanding shorthands and legacy aliases to the canonical longhands (style.length returns to its pre-write count)."
   },
   "/css/css-borders/tentative/parsing/border-block-end-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-block-end-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-block-end-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-block-start-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-block-start-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-block-start-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-bottom-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-bottom-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-bottom-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-clip-computed.html": {
     "expected": "FAIL",
@@ -1540,52 +1534,44 @@
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-inline-end-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-inline-end-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-inline-end-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-inline-start-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-inline-start-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-inline-start-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-left-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-left-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-left-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-right-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-right-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-right-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-shape-computed.html": {
     "expected": "FAIL",
@@ -1600,20 +1586,17 @@
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-top-radius-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/border-top-radius-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/border-top-radius-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/box-shadow-blur-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/box-shadow-blur-invalid.html": {
     "expected": "PASS",
@@ -1624,8 +1607,7 @@
     "reason": null
   },
   "/css/css-borders/tentative/parsing/box-shadow-color-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/box-shadow-color-invalid.html": {
     "expected": "PASS",
@@ -1648,20 +1630,17 @@
     "reason": null
   },
   "/css/css-borders/tentative/parsing/box-shadow-position-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/box-shadow-position-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-borders/tentative/parsing/box-shadow-position-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/box-shadow-spread-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-borders/tentative/parsing/box-shadow-spread-invalid.html": {
     "expected": "PASS",
@@ -2474,8 +2453,7 @@
     "reason": null
   },
   "/css/css-counter-styles/counter-style-at-rule/speak-as-syntax.html": {
-    "expected": "FAIL",
-    "reason": "11/12 subtests pass. `speak-as: spell-out` is rejected by pristine Stylo 0.20.0 (`\"spell-out\" => Err`, Gecko bug 1024178). Needs a stylo vendor patch."
+    "expected": "PASS"
   },
   "/css/css-counter-styles/counter-style-at-rule/symbols-syntax.html": {
     "expected": "FAIL",
@@ -2975,16 +2953,14 @@
     "reason": null
   },
   "/css/css-fonts/parsing/font-style-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-fonts/parsing/font-style-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-fonts/parsing/font-style-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-fonts/parsing/font-synthesis-computed.html": {
     "expected": "PASS",
@@ -3535,16 +3511,14 @@
     "reason": null
   },
   "/css/css-images/parsing/object-fit-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-images/parsing/object-fit-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-images/parsing/object-fit-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-images/parsing/object-position-computed.html": {
     "expected": "PASS",
@@ -5700,8 +5674,7 @@
     "reason": null
   },
   "/css/css-text/parsing/text-align-all-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-align-computed.html": {
     "expected": "PASS",
@@ -5712,32 +5685,27 @@
     "reason": null
   },
   "/css/css-text/parsing/text-align-last-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-align-last-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-text/parsing/text-align-last-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-align-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-autospace-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-autospace-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-text/parsing/text-autospace-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-fit-computed.html": {
     "expected": "FAIL",
@@ -5756,8 +5724,7 @@
     "reason": null
   },
   "/css/css-text/parsing/text-group-align-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-indent-computed.html": {
     "expected": "PASS",
@@ -5844,8 +5811,7 @@
     "reason": null
   },
   "/css/css-text/parsing/text-wrap-pretty.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/text-wrap-style-computed.html": {
     "expected": "PASS",
@@ -5896,16 +5862,14 @@
     "reason": null
   },
   "/css/css-text/parsing/word-break-computed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/word-break-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-text/parsing/word-break-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-text/parsing/word-space-transform-computed.html": {
     "expected": "FAIL",
@@ -6140,24 +6104,21 @@
     "reason": null
   },
   "/css/css-ui/parsing/outline-color-valid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-ui/parsing/outline-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-ui/parsing/outline-offset-computed.html": {
-    "expected": "FAIL",
-    "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
+    "expected": "PASS"
   },
   "/css/css-ui/parsing/outline-offset-invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/css/css-ui/parsing/outline-offset-valid.html": {
-    "expected": "FAIL",
-    "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
+    "expected": "PASS"
   },
   "/css/css-ui/parsing/outline-shorthand.html": {
     "expected": "PASS",
