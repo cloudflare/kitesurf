@@ -17,6 +17,8 @@ import {
   pageUrl,
   liveDocument,
   windowObj,
+  hitTestViaPaint,
+  hitTestElementsViaPaint,
   elementFor,
   elementDocument,
   setCollectionsClasses,
@@ -56,6 +58,8 @@ import {
 } from "./util/strings.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
+import { scrollOffset } from "./layout/scroll.js";
+import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
 import type {
   HTMLOptGroupElement,
@@ -443,6 +447,123 @@ Object.defineProperty(DocumentFragmentImpl.prototype, "attachShadow", {
   configurable: true,
 });
 
+export function rawElementFromPoint(x: number, y: number): Element | null {
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+  if (hitTestViaPaint) {
+    try {
+      const id = hitTestViaPaint(px, py);
+      if (id >= 0) return elementFor(id);
+    } catch {}
+  }
+  const scroll = scrollOffset();
+  const dx = px + scroll.x;
+  const dy = py + scroll.y;
+  if (layoutMode() === "off") {
+    const id = cheapHit(dx, dy);
+    if (id < 0) return null;
+    return elementFor(id);
+  }
+  // A wasm panic unwinds and the DOM survives, so fall back to the cheap walker.
+  // Returning null would route the click to body and the input would never focus.
+  try {
+    const id = dom.elementFromPoint(dx, dy);
+    if (id >= 0) return elementFor(id);
+    // A clean miss: the cheap walker would just guess body.
+    return null;
+  } catch {
+    // wasm panic.
+  }
+  try {
+    const id = cheapHit(dx, dy);
+    if (id >= 0) return elementFor(id);
+  } catch {}
+  return null;
+}
+
+function isShadowIncludingInclusiveAncestor(ancestor: NodeBase, node: NodeBase): boolean {
+  let cur: NodeBase | null = node;
+  while (cur) {
+    if (cur === ancestor) return true;
+    const parent: NodeBase["parentNode"] = cur.parentNode;
+    if (parent && "_id" in parent) {
+      cur = parent;
+    } else if (cur instanceof ShadowRootImpl) {
+      cur = cur.host;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+export function retargetToRoot(el: Element, contextRoot: NodeBase): Element {
+  let cur: Element = el;
+  while (true) {
+    const root = cur.getRootNode();
+    if (root === contextRoot || !(root instanceof ShadowRootImpl)) return cur;
+    if (isShadowIncludingInclusiveAncestor(root, contextRoot)) return cur;
+    const host = root.host;
+    if (!host) return cur;
+    cur = host;
+  }
+}
+
+export function elementsFromPointForRoot(x: number, y: number, contextRoot: NodeBase): Element[] {
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return [];
+  const scroll = scrollOffset();
+  const dx = px + scroll.x;
+  const dy = py + scroll.y;
+  const out: Element[] = [];
+  const seen = new Set<Element>();
+  const pushRetargeted = (el: Element | null) => {
+    if (!el) return;
+    const retargeted = retargetToRoot(el, contextRoot);
+    if (!seen.has(retargeted)) {
+      seen.add(retargeted);
+      out.push(retargeted);
+    }
+  };
+  if (layoutMode() !== "off" && hitTestElementsViaPaint) {
+    try {
+      const ids = hitTestElementsViaPaint(px, py);
+      if (ids !== null) {
+        for (let i = 0; i < ids.length; i++) {
+          pushRetargeted(elementFor(ids[i]));
+        }
+        return out;
+      }
+    } catch {}
+  }
+  if (layoutMode() !== "off") {
+    try {
+      const ids = dom.elementsFromPoint(dx, dy);
+      for (let i = 0; i < ids.length; i++) {
+        const el = elementFor(ids[i]);
+        if (el) pushRetargeted(el);
+      }
+      return out;
+    } catch {}
+  }
+  const raw = rawElementFromPoint(x, y);
+  if (!raw) return out;
+  let cur: Element | null = raw;
+  while (cur) {
+    pushRetargeted(cur);
+    const parent: Element | null = cur.parentElement;
+    if (parent) {
+      cur = parent;
+    } else {
+      const root = cur.getRootNode();
+      cur = root instanceof ShadowRootImpl ? root.host : null;
+    }
+  }
+  return out;
+}
+
 // A shadow root backed by the wasm ShadowRoot node (attachShadow). It
 // extends the fragment class so nodeType, nodeName and the queries fit.
 // ShadowRoot has no constructor, so `new ShadowRoot()` throws; internal
@@ -500,6 +621,15 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   // Focus inside shadow trees is not modelled.
   get activeElement() {
     return null;
+  }
+  elementFromPoint(x: number, y: number): Element | null {
+    if (this.getRootNode({ composed: true }) !== liveDocument()) return null;
+    const raw = rawElementFromPoint(x, y);
+    return raw ? retargetToRoot(raw, this) : null;
+  }
+  elementsFromPoint(x: number, y: number): Element[] {
+    if (this.getRootNode({ composed: true }) !== liveDocument()) return [];
+    return elementsFromPointForRoot(x, y, this);
   }
   // Per-shadow-root sheets are not enumerated, so the list is always empty.
   get styleSheets(): EmptyStyleSheetList {

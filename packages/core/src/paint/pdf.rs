@@ -87,6 +87,9 @@ pub(crate) fn record_doc_pdf_page(
     seen_images: &mut Vec<u64>,
 ) -> Vec<u8> {
     let stripe_h = (y_bot - y_top).ceil().max(1.0) as u32;
+    // A page band moves the viewport and the keep extent. Restore both before returning, or the
+    // last band's scroll leaks into hit testing and geometry after the PDF stream ends.
+    let entry_scroll = doc.viewport_scroll();
     doc.set_inline_keep_extent(Some((y_top, y_bot)));
     doc.set_viewport_scroll(blitz_dom::Point { x: 0.0, y: y_top });
     let mut scene = crate::paint::scene_record::RecordingScene::for_pdf();
@@ -97,6 +100,8 @@ pub(crate) fn record_doc_pdf_page(
     crate::paint::render::cache_recorded_resources(&mut scene, fonts_ref, images_ref);
     let framed = scene.finish_framed();
     evict_recorded_page_layouts(doc);
+    doc.set_inline_keep_extent(None);
+    doc.set_viewport_scroll(entry_scroll);
     framed
 }
 
