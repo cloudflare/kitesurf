@@ -19174,8 +19174,7 @@
     "reason": "Inline fragment geometry and scroller updates do not yet match the WPT contract."
   },
   "/intersection-observer/root-is-table-with-overflow-scroll.html": {
-    "expected": "FAIL",
-    "reason": "Overflow table roots use incomplete root and intersection geometry."
+    "expected": "PASS"
   },
   "/intersection-observer/root-margin-root-element.html": {
     "expected": "PASS",
@@ -19190,8 +19189,7 @@
     "reason": "Vertical writing-mode coordinate mapping is incomplete."
   },
   "/intersection-observer/scroll-and-root-margin.html": {
-    "expected": "FAIL",
-    "reason": "Scroll-container margin interaction is not implemented."
+    "expected": "PASS"
   },
   "/intersection-observer/timestamp.html": {
     "expected": "ERROR",
@@ -23114,8 +23112,7 @@
     "reason": null
   },
   "/css/cssom-view/offsetParent-fixed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom-view/offsetParent-block-in-inline.html": {
     "expected": "PASS",
@@ -28950,8 +28947,7 @@
     "reason": "IntersectionObserver behavior for this test is not implemented."
   },
   "/intersection-observer/clip-path-animation.html": {
-    "expected": "FAIL",
-    "reason": "Animated clip-path intersection updates are not wired into the observer update cycle."
+    "expected": "PASS"
   },
   "/intersection-observer/clip-path.html": {
     "expected": "PASS",
@@ -29026,8 +29022,7 @@
     "reason": "Cross-document or cross-origin iframe behavior is outside the supported iframe model."
   },
   "/intersection-observer/img-lazy-loading-not-blocked-by-img-outside-viewport.html": {
-    "expected": "TIMEOUT",
-    "reason": "Lazy image loading integration is outside this IntersectionObserver implementation."
+    "expected": "PASS"
   },
   "/intersection-observer/initial-observation-with-threshold.html": {
     "expected": "PASS",
@@ -29218,8 +29213,7 @@
     "reason": null
   },
   "/intersection-observer/svg-clipped-rect-target.html": {
-    "expected": "FAIL",
-    "reason": "SVG target bounds and SVG mutation updates are incomplete."
+    "expected": "PASS"
   },
   "/intersection-observer/svg-container-element.html": {
     "expected": "FAIL",
