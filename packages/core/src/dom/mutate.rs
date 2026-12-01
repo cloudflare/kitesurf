@@ -340,22 +340,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createElementVerbatim")]
     pub fn create_element_verbatim(&self, local_name: &str, namespace_uri: &str) -> u32 {
-        let ns_atom: Namespace = if namespace_uri.is_empty() {
-            ns!()
-        } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
-            ns!(html)
-        } else if namespace_uri == "http://www.w3.org/2000/svg" {
-            ns!(svg)
-        } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
-            ns!(mathml)
-        } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
-            ns!(xml)
-        } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
-            ns!(xmlns)
-        } else {
-            Namespace::from(namespace_uri)
-        };
-        let qname = QualName::new(None, ns_atom, LocalName::from(local_name));
+        let qname = QualName::new(
+            None,
+            namespace_atom(namespace_uri),
+            LocalName::from(local_name),
+        );
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return 0,
