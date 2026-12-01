@@ -155,6 +155,9 @@ class FakeDom {
   querySelectorAllInSubtree(): number[] {
     return [];
   }
+  insertedResourceDescendants(): number[] {
+    return [];
+  }
   querySelectorAll(): number[] {
     return [];
   }
