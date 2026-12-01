@@ -959,38 +959,67 @@ export function installGlobals(
     }
     globalThis.frameElement = null;
     globalThis.opener = null;
+    const SCREEN_TOKEN = Symbol("kitesurfScreen");
+    const screenOrientation = {
+      type: "landscape-primary",
+      angle: 0,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    class Screen {
+      constructor(token?: symbol) {
+        if (token !== SCREEN_TOKEN) throw new TypeError("Illegal constructor");
+      }
+      get width() {
+        return Number((win as any).innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX;
+      }
+      get height() {
+        return Number((win as any).innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX;
+      }
+      get availWidth() {
+        return this.width;
+      }
+      get availHeight() {
+        return this.height;
+      }
+      get colorDepth() {
+        return 24;
+      }
+      get pixelDepth() {
+        return 24;
+      }
+      get orientation() {
+        return screenOrientation;
+      }
+    }
+    Object.defineProperty(Screen, "length", { value: 0 });
+    Object.defineProperty(Screen.prototype, Symbol.toStringTag, {
+      value: "Screen",
+      configurable: true,
+    });
+    for (const name of [
+      "width",
+      "height",
+      "availWidth",
+      "availHeight",
+      "colorDepth",
+      "pixelDepth",
+      "orientation",
+    ]) {
+      const descriptor = Object.getOwnPropertyDescriptor(Screen.prototype, name);
+      if (descriptor)
+        Object.defineProperty(Screen.prototype, name, { ...descriptor, enumerable: true });
+    }
+    const screenInstance = new Screen(SCREEN_TOKEN);
+    ksGlobalByKey.Screen = Screen;
     try {
-      const screenStub = {
-        get width() {
-          return Number((win as any).innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX;
-        },
-        get height() {
-          return Number((win as any).innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX;
-        },
-        get availWidth() {
-          return this.width;
-        },
-        get availHeight() {
-          return this.height;
-        },
-        colorDepth: 24,
-        pixelDepth: 24,
-        orientation: {
-          type: "landscape-primary",
-          angle: 0,
-          addEventListener() {},
-          removeEventListener() {},
-        },
-      };
       Object.defineProperty(globalThis, "screen", {
         configurable: true,
+        enumerable: true,
         get() {
-          return screenStub;
+          return screenInstance;
         },
       });
-      try {
-        (win as any).screen = screenStub;
-      } catch {}
     } catch {}
     // Publish through the shim-global view, not WorkerGlobalScope's typed event methods.
     ksGlobalByKey.addEventListener = win.addEventListener.bind(win);
@@ -1891,6 +1920,10 @@ export function installGlobals(
     if (built.HashChangeEvent) globalThis.HashChangeEvent = built.HashChangeEvent;
     if (built.PopStateEvent) globalThis.PopStateEvent = built.PopStateEvent;
     if (built.PageTransitionEvent) globalThis.PageTransitionEvent = built.PageTransitionEvent;
+    if (built.ProgressEvent) globalThis.ProgressEvent = built.ProgressEvent;
+    if (built.ToggleEvent) globalThis.ToggleEvent = built.ToggleEvent;
+    if (built.CommandEvent) globalThis.CommandEvent = built.CommandEvent;
+    if (built.FormDataEvent) globalThis.FormDataEvent = built.FormDataEvent;
     if (built.TransitionEvent) globalThis.TransitionEvent = built.TransitionEvent;
     if (built.AnimationEvent) globalThis.AnimationEvent = built.AnimationEvent;
     if (built.Animation) ksGlobal.Animation = built.Animation;
@@ -2131,6 +2164,13 @@ export function installGlobals(
       "DOMRectReadOnly",
       "DOMRect",
       "DOMRectList",
+      "DOMPointReadOnly",
+      "DOMPoint",
+      "DOMQuad",
+      "SVGMatrix",
+      "WebKitCSSMatrix",
+      "SVGPoint",
+      "SVGRect",
     ] as const satisfies readonly (keyof BuildDocumentResult)[]) {
       if (built[constructorName]) ksGlobalByKey[constructorName] = built[constructorName];
     }
@@ -3027,27 +3067,74 @@ export function installGlobals(
         return false;
       };
 
-      class MediaQueryList {
-        media: string;
-        onchange: any = null;
+      const mediaQueryLists = new Set<MediaQueryList>();
+      const EventTargetBase =
+        (ksGlobal.EventTarget as typeof EventTarget | null | undefined) ??
+        class {
+          addEventListener() {}
+          removeEventListener() {}
+          dispatchEvent() {
+            return true;
+          }
+        };
+      class MediaQueryList extends EventTargetBase {
+        #media: string;
+        #matches: boolean;
         constructor(media: string) {
-          this.media = media;
+          super();
+          this.#media = String(media);
+          this.#matches = evalQueryList(this.#media);
+          mediaQueryLists.add(this);
+        }
+        get media() {
+          return this.#media;
         }
         get matches() {
-          return evalQueryList(this.media);
+          return evalQueryList(this.#media);
         }
-        addEventListener() {}
-        removeEventListener() {}
-        addListener() {}
-        removeListener() {}
-        dispatchEvent() {
-          return false;
+        addListener(callback: EventListener | null) {
+          if (typeof callback === "function") this.addEventListener("change", callback);
+        }
+        removeListener(callback: EventListener | null) {
+          if (typeof callback === "function") this.removeEventListener("change", callback);
+        }
+        notify() {
+          const next = this.matches;
+          if (next === this.#matches) return;
+          this.#matches = next;
+          try {
+            const ChangeEvent = (ksGlobal.MediaQueryListEvent ?? ksGlobal.Event) as new (
+              type: string,
+              init?: any,
+            ) => Event;
+            this.dispatchEvent(
+              new ChangeEvent("change", { media: this.#media, matches: next } as any),
+            );
+          } catch {}
         }
         get [Symbol.toStringTag]() {
           return "MediaQueryList";
         }
       }
+      defineEventHandlerAttributes(MediaQueryList, ["change"]);
+      Object.defineProperty(MediaQueryList, "length", { value: 0 });
+      for (const name of ["media", "matches", "addListener", "removeListener"]) {
+        const descriptor = Object.getOwnPropertyDescriptor(MediaQueryList.prototype, name);
+        if (descriptor) {
+          Object.defineProperty(MediaQueryList.prototype, name, {
+            ...descriptor,
+            enumerable: true,
+          });
+        }
+      }
       ksGlobal.MediaQueryList = MediaQueryList;
+      ksInternals.notifyMediaQueryLists = () => {
+        for (const mediaQueryList of mediaQueryLists) {
+          try {
+            mediaQueryList.notify();
+          } catch {}
+        }
+      };
       globalThis.matchMedia = (query: any) => {
         return new MediaQueryList(String(query || ""));
       };
@@ -3064,6 +3151,143 @@ export function installGlobals(
         }
       }
       ksGlobal.MediaQueryListEvent = MediaQueryListEvent;
+    }
+    {
+      const USER_ACTIVATION_TOKEN = Symbol("kitesurfUserActivation");
+      const activation = { hasBeenActive: false, isActive: false };
+      let activationReset: any = null;
+      class UserActivation {
+        constructor(token?: symbol) {
+          if (token !== USER_ACTIVATION_TOKEN) throw new TypeError("Illegal constructor");
+        }
+        get hasBeenActive() {
+          return activation.hasBeenActive;
+        }
+        get isActive() {
+          return activation.isActive;
+        }
+      }
+      Object.defineProperty(UserActivation, "length", { value: 0 });
+      Object.defineProperty(UserActivation.prototype, Symbol.toStringTag, {
+        value: "UserActivation",
+        configurable: true,
+      });
+      for (const name of ["hasBeenActive", "isActive"]) {
+        const descriptor = Object.getOwnPropertyDescriptor(UserActivation.prototype, name);
+        if (descriptor) {
+          Object.defineProperty(UserActivation.prototype, name, {
+            ...descriptor,
+            enumerable: true,
+          });
+        }
+      }
+      const userActivation = new UserActivation(USER_ACTIVATION_TOKEN);
+      ksGlobalByKey.UserActivation = UserActivation;
+      ksInternals.noteUserActivation = () => {
+        activation.hasBeenActive = true;
+        activation.isActive = true;
+        try {
+          if (activationReset !== null) ksGlobal.clearTimeout(activationReset);
+        } catch {}
+        try {
+          activationReset = ksGlobal.setTimeout(() => {
+            activation.isActive = false;
+            activationReset = null;
+          }, 5000);
+        } catch {}
+      };
+      try {
+        Object.defineProperty(ksGlobal.navigator, "userActivation", {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return userActivation;
+          },
+        });
+      } catch {}
+    }
+    {
+      const VISUAL_VIEWPORT_TOKEN = Symbol("kitesurfVisualViewport");
+      const EventTargetBase =
+        (ksGlobal.EventTarget as typeof EventTarget | null | undefined) ??
+        class {
+          addEventListener() {}
+          removeEventListener() {}
+          dispatchEvent() {
+            return true;
+          }
+        };
+      class VisualViewport extends EventTargetBase {
+        constructor(token?: symbol) {
+          if (token !== VISUAL_VIEWPORT_TOKEN) throw new TypeError("Illegal constructor");
+          super();
+        }
+        get offsetLeft() {
+          return 0;
+        }
+        get offsetTop() {
+          return 0;
+        }
+        get pageLeft() {
+          return Number((win as any).scrollX) || 0;
+        }
+        get pageTop() {
+          return Number((win as any).scrollY) || 0;
+        }
+        get width() {
+          return Number((win as any).innerWidth) || DEFAULT_VIEWPORT_WIDTH_PX;
+        }
+        get height() {
+          return Number((win as any).innerHeight) || DEFAULT_VIEWPORT_HEIGHT_PX;
+        }
+        get scale() {
+          return 1;
+        }
+      }
+      Object.defineProperty(VisualViewport, "length", { value: 0 });
+      Object.defineProperty(VisualViewport.prototype, Symbol.toStringTag, {
+        value: "VisualViewport",
+        configurable: true,
+      });
+      for (const name of [
+        "offsetLeft",
+        "offsetTop",
+        "pageLeft",
+        "pageTop",
+        "width",
+        "height",
+        "scale",
+      ]) {
+        const descriptor = Object.getOwnPropertyDescriptor(VisualViewport.prototype, name);
+        if (descriptor) {
+          Object.defineProperty(VisualViewport.prototype, name, {
+            ...descriptor,
+            enumerable: true,
+          });
+        }
+      }
+      defineEventHandlerAttributes(VisualViewport, ["resize", "scroll", "scrollend"]);
+      const visualViewport = new VisualViewport(VISUAL_VIEWPORT_TOKEN);
+      const dispatchVisualViewportEvent = (type: string): void => {
+        try {
+          Reflect.apply(visualViewport.dispatchEvent, visualViewport, [
+            new (shimEventCtor("Event"))(type),
+          ]);
+        } catch {}
+      };
+      ksInternals.notifyVisualViewport = () => dispatchVisualViewportEvent("resize");
+      ksInternals.notifyVisualViewportScroll = () => dispatchVisualViewportEvent("scroll");
+      ksInternals.notifyVisualViewportScrollEnd = () => dispatchVisualViewportEvent("scrollend");
+      ksGlobalByKey.VisualViewport = VisualViewport;
+      try {
+        Object.defineProperty(globalThis, "visualViewport", {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return visualViewport;
+          },
+        });
+      } catch {}
     }
     if (typeof globalThis.HTMLElement === "function") {
       const Base = globalThis.HTMLElement;
@@ -4370,10 +4594,12 @@ export function installGlobals(
           this._resHeaders = null;
           this._sent = false;
         }
-        _fire(name) {
+        _fire(name, init?) {
           let event: InstanceType<ShimEventCtors["Event"]> | null = null;
           try {
-            event = new (shimEventCtor("Event"))(name);
+            const EventClass =
+              name === "progress" ? shimEventCtor("ProgressEvent") : shimEventCtor("Event");
+            event = new EventClass(name, init);
           } catch {}
           if (event) {
             try {
@@ -4650,6 +4876,11 @@ export function installGlobals(
                   );
                 }
                 this._rsc(4);
+                this._fire("progress", {
+                  lengthComputable: true,
+                  loaded: buf.byteLength,
+                  total: buf.byteLength,
+                });
                 this._fire("load");
                 this._fire("loadend");
               } catch {
@@ -4722,6 +4953,11 @@ export function installGlobals(
                 );
               }
               this._rsc(4);
+              this._fire("progress", {
+                lengthComputable: true,
+                loaded: responseBuffer.byteLength,
+                total: responseBuffer.byteLength,
+              });
               this._fire("load");
               this._fire("loadend");
             } catch {
@@ -4844,8 +5080,10 @@ export function installGlobals(
         _fire(type: string, detail?: any) {
           let event: any;
           try {
-            event = new (shimEventCtor("Event"))(type, { bubbles: false, cancelable: false });
-            if (detail) Object.assign(event, detail);
+            const EventClass =
+              type === "progress" ? shimEventCtor("ProgressEvent") : shimEventCtor("Event");
+            event = new EventClass(type, detail ?? { bubbles: false, cancelable: false });
+            if (detail && type !== "progress") Object.assign(event, detail);
           } catch {
             event = { type, ...detail };
           }
@@ -5563,7 +5801,6 @@ export function installGlobals(
       "CanvasPattern",
       "CanvasRenderingContext2D",
       "CloseWatcher",
-      "CommandEvent",
       "CustomElementRegistry",
       "CustomStateSet",
       "DataTransfer",
@@ -5574,7 +5811,6 @@ export function installGlobals(
       "ElementInternals",
       "EventSource",
       "External",
-      "FormDataEvent",
       "History",
       "HTMLAllCollection",
       "HTMLFormControlsCollection",
@@ -5619,7 +5855,6 @@ export function installGlobals(
       "TextTrackCueList",
       "TextTrackList",
       "TimeRanges",
-      "ToggleEvent",
       "TrackEvent",
       "UserActivation",
       "ValidityState",
@@ -5693,6 +5928,10 @@ export function installGlobals(
       "HashChangeEvent",
       "PopStateEvent",
       "PageTransitionEvent",
+      "ProgressEvent",
+      "ToggleEvent",
+      "CommandEvent",
+      "FormDataEvent",
       "TransitionEvent",
       "AnimationEvent",
       "BeforeUnloadEvent",
@@ -5713,6 +5952,10 @@ export function installGlobals(
       "Node",
       "Window",
       "EventTarget",
+      "Screen",
+      "VisualViewport",
+      "UserActivation",
+      "visualViewport",
       "Text",
       "Comment",
       "CharacterData",
@@ -5868,6 +6111,10 @@ export function installGlobals(
       "DOMPoint",
       "DOMPointReadOnly",
       "DOMQuad",
+      "SVGMatrix",
+      "WebKitCSSMatrix",
+      "SVGPoint",
+      "SVGRect",
       "DOMMatrix",
       "DOMMatrixReadOnly",
       "CSSStyleSheet",
