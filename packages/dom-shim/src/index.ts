@@ -203,6 +203,12 @@ import {
   registerFormProxy,
 } from "./registries.js";
 import { installDetachedWrapperHooks } from "./detached-wrappers.js";
+import {
+  Observable,
+  Subscriber,
+  finalizeObservableInterfaces,
+  installEventTargetWhen,
+} from "./observable.js";
 
 function ksState() {
   return getInternalState();
@@ -667,7 +673,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   }
 
   const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true };
+  installEventTargetWhen(KsEventTarget.prototype);
+  installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
+  finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
   finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
   finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
@@ -861,6 +870,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
+    Observable,
+    Subscriber,
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,

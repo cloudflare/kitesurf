@@ -11342,76 +11342,59 @@
     "reason": null
   },
   "/dom/observable/tentative/observable-drop.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-event-target.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-every.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-filter.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-finally.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-find.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-first.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-flatMap.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-forEach.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-from.any.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/dom/observable/tentative/observable-inspect.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-last.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-map.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-reduce.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-some.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-switchMap.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-take.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-takeUntil.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/observable/tentative/observable-toArray.any.html": {
     "expected": "FAIL",
