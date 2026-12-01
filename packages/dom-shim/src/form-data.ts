@@ -100,16 +100,26 @@ class FormData implements Idl.FormData {
     for (let i = 0; i < els.length; i++) {
       const el = els[i];
       const name = el.getAttribute && el.getAttribute("name");
-      if (!name) continue;
       if (isDisabledInFormContext(el)) continue;
       if (el instanceof HTMLFieldSetElement) continue;
       if (el instanceof HTMLObjectElement) continue;
+      // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
+      // and y with no name, and comes before the empty-name skip; HTML "Constructing the entry
+      // list". No click coordinate reaches this code, so both entries carry the initial 0.
+      if (el instanceof HTMLInputElement && inputTypeOf(el) === "image") {
+        if (el !== submitterEl) continue;
+        const prefix = name ? name + "." : "";
+        this.#entries.push({ name: prefix + "x", value: "0" });
+        this.#entries.push({ name: prefix + "y", value: "0" });
+        continue;
+      }
+      if (!name) continue;
       if (el instanceof HTMLInputElement) {
         const t = inputTypeOf(el);
         if (t === "checkbox" || t === "radio") {
           if (!el.checked) continue;
           this.#entries.push({ name, value: el.value });
-        } else if (t === "submit" || t === "image" || t === "reset" || t === "button") {
+        } else if (t === "submit" || t === "reset" || t === "button") {
           if (el !== submitterEl) continue;
           this.#entries.push({ name, value: el.value });
         } else if (t === "hidden" && name.toLowerCase() === "_charset_") {
