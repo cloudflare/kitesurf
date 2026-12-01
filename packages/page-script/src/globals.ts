@@ -50,6 +50,121 @@ import { installPerformanceTimeline, type ResourceTimingSeed } from "./performan
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
 
+// BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
+// ever-new names would grow the registry forever; past this many buckets the constructor
+// prunes the dead ones before adding another.
+const MAX_BROADCAST_CHANNEL_BUCKETS = 64;
+
+// Shared EventTarget-style listener bookkeeping for a global PageScript implements itself
+// (BroadcastChannel) instead of delegating to a native EventTarget that would reject the shim's
+// events.
+type ShimEventListener = ((event: any) => void) | { handleEvent(event: any): void };
+
+interface ShimListenerEntry {
+  type: string;
+  listener: ShimEventListener;
+  capture: boolean;
+  once: boolean;
+}
+
+// WebIDL converts the listener to a callback interface: any non-null object is accepted, and a
+// missing handleEvent only fails when the event is dispatched (callShimListener).
+function isShimEventListener(value: unknown): value is ShimEventListener {
+  return typeof value === "function" || (typeof value === "object" && value !== null);
+}
+
+function listenerCapture(options: unknown): boolean {
+  if (typeof options === "boolean") return options;
+  if (typeof options === "object" && options !== null) {
+    return (options as { capture?: unknown }).capture === true;
+  }
+  return false;
+}
+
+function listenerOnce(options: unknown): boolean {
+  if (typeof options === "object" && options !== null) {
+    return (options as { once?: unknown }).once === true;
+  }
+  return false;
+}
+
+function addShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  if (
+    entries.some(
+      (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+    )
+  )
+    return;
+  entries.push({ type, listener, capture, once: listenerOnce(options) });
+}
+
+function removeShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  const index = entries.findIndex(
+    (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+  );
+  if (index !== -1) entries.splice(index, 1);
+}
+
+function setShimHandler(
+  entries: ShimListenerEntry[],
+  type: string,
+  previous: unknown,
+  next: unknown,
+): void {
+  if (previous) removeShimListener(entries, type, previous, false);
+  if (typeof next === "function") addShimListener(entries, type, next, false);
+}
+
+function callShimListener(entry: ShimListenerEntry, target: object, event: unknown): void {
+  const listener = entry.listener;
+  if (typeof listener === "function") {
+    Reflect.apply(listener, target, [event]);
+    return;
+  }
+  const handler = listener.handleEvent;
+  if (typeof handler !== "function") throw new TypeError("handleEvent is not callable");
+  Reflect.apply(handler, listener, [event]);
+}
+
+function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: any): boolean {
+  try {
+    Object.defineProperty(event, "target", { value: target, configurable: true });
+    Object.defineProperty(event, "currentTarget", { value: target, configurable: true });
+    Object.defineProperty(event, "srcElement", { value: target, configurable: true });
+  } catch {}
+  const type = event && typeof event.type === "string" ? event.type : "";
+  const captureListeners = entries.filter((entry) => entry.type === type && entry.capture);
+  const bubbleListeners = entries.filter((entry) => entry.type === type && !entry.capture);
+  for (const entry of [...captureListeners, ...bubbleListeners]) {
+    if (entry.once) {
+      const index = entries.indexOf(entry);
+      if (index !== -1) entries.splice(index, 1);
+    }
+    try {
+      callShimListener(entry, target, event);
+    } catch (error) {
+      try {
+        console.error(error);
+      } catch {}
+    }
+  }
+  return !(event && event.defaultPrevented);
+}
+
 // The module URLs this navigate baked as JSON records. Module-private: page code can read the
 // set only through the closures below, so it cannot widen the trusted types.
 const jsonModuleUrls = new Set(startupJsonModuleUrls);
@@ -208,6 +323,15 @@ export function defineEnumerableProto(proto: object, methods: Record<string, Fun
       configurable: true,
       enumerable: true,
     });
+  }
+}
+
+// WebIDL makes event handler attributes enumerable own accessors of the interface
+// prototype; the host defines them non-enumerable.
+function makeEventHandlersEnumerable(proto: object, names: readonly string[]): void {
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (descriptor) Object.defineProperty(proto, name, { ...descriptor, enumerable: true });
   }
 }
 
@@ -1287,13 +1411,44 @@ export function installGlobals(
       typeof globalThis.BroadcastChannel !== "function" ||
       !(globalThis.BroadcastChannel.prototype as any)?.postMessage
     ) {
-      const EventTargetConstructor = ksGlobal.EventTarget;
+      const EventTargetConstructor =
+        (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget;
       if (typeof EventTargetConstructor === "function") {
+        // Every channel in this realm that shares an origin and name receives a posted message.
+        // Opaque origins are keyed by their per-document id so sandboxed documents never hear
+        // each other. Peers are held weakly and pruned on register/post so a channel the page
+        // drops without closing does not keep its realm graph alive.
+        const peersByOriginAndName = new Map<string, Set<WeakRef<BroadcastChannel>>>();
+        const livePeers = (registryKey: string): Set<WeakRef<BroadcastChannel>> | undefined => {
+          const peers = peersByOriginAndName.get(registryKey);
+          if (!peers) return undefined;
+          for (const peerRef of peers) {
+            if (peerRef.deref() === undefined) peers.delete(peerRef);
+          }
+          if (peers.size === 0) {
+            peersByOriginAndName.delete(registryKey);
+            return undefined;
+          }
+          return peers;
+        };
+        const cloneForBroadcast = (value: unknown): unknown => {
+          const clone =
+            typeof ksGlobal.structuredClone === "function"
+              ? ksGlobal.structuredClone
+              : typeof globalThis.structuredClone === "function"
+                ? globalThis.structuredClone
+                : null;
+          return clone ? clone(value) : value;
+        };
         class BroadcastChannel extends EventTargetConstructor {
           private _name: string;
+          private _origin: string;
+          private _registryKey: string;
           private _closed = false;
-          onmessage: ((event: any) => void) | null = null;
-          onmessageerror: ((event: any) => void) | null = null;
+          private _listeners: ShimListenerEntry[] = [];
+          private _onmessage: ((event: any) => void) | null = null;
+          private _onmessageerror: ((event: any) => void) | null = null;
+          __ksOwnerIframe?: { isConnected?: boolean };
           constructor(name: string) {
             super();
             if (arguments.length === 0) {
@@ -1302,9 +1457,85 @@ export function installGlobals(
               );
             }
             this._name = String(name);
+            this._origin = state.documentOrigin === "" ? "null" : state.documentOrigin;
+            // Same origin and same name share a bucket. An opaque document also needs its
+            // per-document id so two sandboxed documents never hear each other.
+            const originKey =
+              this._origin === "null" ? `null:${state.opaqueOriginId}` : this._origin;
+            this._registryKey = `${originKey}\u0000${this._name}`;
+            const registered = livePeers(this._registryKey);
+            const peers = registered ?? new Set<WeakRef<BroadcastChannel>>();
+            if (!registered) {
+              // A page that keeps opening channels under fresh names would otherwise leave one
+              // bucket per abandoned (origin, name) forever. Past the cap, prune every bucket
+              // before adding another so the map stays bounded by live peers, not by history.
+              if (peersByOriginAndName.size > MAX_BROADCAST_CHANNEL_BUCKETS) {
+                for (const key of [...peersByOriginAndName.keys()]) livePeers(key);
+              }
+              peersByOriginAndName.set(this._registryKey, peers);
+            }
+            peers.add(new WeakRef(this));
           }
           get name(): string {
             return this._name;
+          }
+          get onmessage(): ((event: any) => void) | null {
+            return this._onmessage;
+          }
+          set onmessage(handler: any) {
+            const next = typeof handler === "function" ? handler : null;
+            setShimHandler(this._listeners, "message", this._onmessage, next);
+            this._onmessage = next;
+          }
+          get onmessageerror(): ((event: any) => void) | null {
+            return this._onmessageerror;
+          }
+          set onmessageerror(handler: any) {
+            const next = typeof handler === "function" ? handler : null;
+            setShimHandler(this._listeners, "messageerror", this._onmessageerror, next);
+            this._onmessageerror = next;
+          }
+          addEventListener(type: string, listener: any, options?: any): void {
+            addShimListener(this._listeners, type, listener, options);
+          }
+          removeEventListener(type: string, listener: any, options?: any): void {
+            removeShimListener(this._listeners, type, listener, options);
+          }
+          dispatchEvent(event: any): boolean {
+            return dispatchShimEvent(this, this._listeners, event);
+          }
+          _receive(origin: string, data: unknown): void {
+            const ownerIframe = this.__ksOwnerIframe;
+            if (ownerIframe && ownerIframe.isConnected === false) return;
+            if (this._closed) return;
+            const MessageEventConstructor: any = ksEventCtors.MessageEvent;
+            if (typeof MessageEventConstructor !== "function") return;
+            let event: any;
+            try {
+              const createTrusted = MessageEventConstructor.__ksCreateTrusted;
+              event =
+                typeof createTrusted === "function"
+                  ? createTrusted("message", {
+                      data: cloneForBroadcast(data),
+                      origin,
+                      ports: [],
+                    })
+                  : new MessageEventConstructor("message", {
+                      data: cloneForBroadcast(data),
+                      origin,
+                      ports: [],
+                    });
+            } catch {
+              return;
+            }
+            try {
+              Object.defineProperty(event, "ports", {
+                value: Object.freeze([]),
+                configurable: true,
+                enumerable: true,
+              });
+            } catch {}
+            this.dispatchEvent(event);
           }
           postMessage(message?: unknown): void {
             if (arguments.length === 0) {
@@ -1312,17 +1543,37 @@ export function installGlobals(
                 "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
               );
             }
+            const ownerIframe = this.__ksOwnerIframe;
             if (this._closed) {
               throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
             }
-            if (typeof ksGlobal.structuredClone === "function") {
-              ksGlobal.structuredClone(message);
+            // Serialize once at post time so an uncloneable value throws DataCloneError
+            // synchronously, then deserialize per receiver inside the queued task.
+            const cloned = cloneForBroadcast(message);
+            if (ownerIframe && ownerIframe.isConnected === false) return;
+            const peers = livePeers(this._registryKey);
+            if (!peers) return;
+            for (const peerRef of [...peers]) {
+              const peer = peerRef.deref();
+              if (!peer || peer === this) continue;
+              queuePortTask(() => {
+                if (peer._closed) return;
+                peer._receive(this._origin, cloned);
+              });
             }
           }
           close(): void {
+            if (this._closed) return;
             this._closed = true;
+            const peers = peersByOriginAndName.get(this._registryKey);
+            if (!peers) return;
+            for (const peerRef of peers) {
+              if (peerRef.deref() === this) peers.delete(peerRef);
+            }
+            if (peers.size === 0) peersByOriginAndName.delete(this._registryKey);
           }
         }
+        makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
         try {
           ksGlobal.BroadcastChannel = BroadcastChannel;
         } catch {}
@@ -1453,7 +1704,7 @@ export function installGlobals(
       } catch {}
     }
 
-    installMessageChannel(ksGlobal, () => ksEventCtors.MessageEvent, queuePortTask);
+    installMessageChannel(ksGlobal, () => ksEventCtors.MessageEvent, queuePortTask, ks_is_bridged);
 
     for (const eventName of Object.keys(built)) {
       if (eventName === "Event" || eventName.endsWith("Event")) {
