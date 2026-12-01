@@ -360,6 +360,11 @@ export function streamGetReader<T>(stream: ReadableStream<T>): ReadableStreamDef
   return nativeApply(method, stream, []) as ReadableStreamDefaultReader<T>;
 }
 
+export function streamCancel<T>(stream: ReadableStream<T>, reason?: unknown): Promise<void> {
+  if (!nativeStreamCancel) return Promise.resolve();
+  return nativeApply(nativeStreamCancel, stream, [reason]) as Promise<void>;
+}
+
 export function readerRead<T>(
   reader: ReadableStreamDefaultReader<T>,
 ): Promise<ReadableStreamReadResult<T>> {
