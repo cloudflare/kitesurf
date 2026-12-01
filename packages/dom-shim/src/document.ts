@@ -33,6 +33,7 @@ import {
   createCommentInternal,
   createDocumentFragmentInternal,
   inScriptlessDocument,
+  fullscreenElements,
   opts,
   customElementIsValue,
 } from "./state.js";
@@ -90,7 +91,13 @@ import {
   markRuntimeCreatedScript,
   markWrittenScript,
 } from "./mutations/observer.js";
-import { addListener, removeListener, dispatchOnKey, reportException } from "./events/dispatch.js";
+import {
+  addListener,
+  removeListener,
+  dispatchOnKey,
+  dispatchTrustedEvent,
+  reportException,
+} from "./events/dispatch.js";
 import {
   KsEvent,
   KsCustomEvent,
@@ -1874,6 +1881,7 @@ interface DetachedDocument
       | "nodeName"
       | "location"
       | "modelContext"
+      | "moveBefore"
       | Extract<keyof Idl.Document, `on${string}`>
       | SharedDocumentMember
     >,
@@ -2995,6 +3003,7 @@ type SharedDocumentMember =
 // The shared members idl/type-gaps.json leaves out of Idl.Document.
 interface SharedDocumentTypeGaps {
   createEvent(interfaceName: string): KsEvent | KsBeforeUnloadEvent;
+  readonly fullscreen: boolean;
 }
 function bodyColor(body: Element | null, attribute: string): string {
   return body ? body.getAttribute(attribute) || "" : "";
@@ -3070,14 +3079,30 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
     }
   },
   set domain(_v: string) {},
-  // Nothing is ever fullscreen.
+  // Fullscreen is document state held by Element.requestFullscreen; there is no top layer to
+  // resize, so this only tracks the element and fires the change events.
   get fullscreenEnabled() {
-    return false;
+    return true;
   },
   get fullscreenElement() {
-    return null;
+    return (fullscreenElements.get(this) as Idl.Element | undefined) ?? null;
+  },
+  get fullscreen() {
+    return fullscreenElements.has(this);
   },
   exitFullscreen() {
+    const previous = fullscreenElements.get(this);
+    if (previous === undefined) return Promise.resolve();
+    fullscreenElements.delete(this);
+    const connected =
+      previous !== null &&
+      typeof previous === "object" &&
+      (previous as { isConnected?: boolean }).isConnected === true;
+    const target = connected ? (previous as object) : (this as object);
+    dispatchTrustedEvent(
+      target,
+      new KsEvent("fullscreenchange", { bubbles: true, composed: true }),
+    );
     return Promise.resolve();
   },
   // There are no background tabs in a session, so the document is visible.
@@ -3261,6 +3286,13 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
 };
 for (const proto of [DocumentImpl.prototype, DetachedDocument.prototype]) {
   Object.defineProperties(proto, Object.getOwnPropertyDescriptors(sharedDocumentMembers));
+  // The fullscreen IDL members carry [LegacyLenientSetter]: a write is ignored, not an error.
+  for (const name of ["fullscreen", "fullscreenElement", "fullscreenEnabled"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (descriptor?.get && !descriptor.set) {
+      Object.defineProperty(proto, name, { ...descriptor, set() {} });
+    }
+  }
 }
 
 // Keep XMLDocument's interface identity separate from other Document nodes.

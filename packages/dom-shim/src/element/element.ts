@@ -39,6 +39,7 @@ import {
   pageUrl,
   activeElement,
   setActiveElement,
+  fullscreenElements,
 } from "../state.js";
 import { parseUrlForNode } from "../text-encoding.js";
 import { recordOp, recordCdpMutation } from "../record.js";
@@ -2287,6 +2288,31 @@ class Element extends NodeBase implements Idl.Element {
   // never become Animation objects, so they are not listed here.
   getAnimations(options?: Idl.GetAnimationsOptions): KsAnimation[] {
     return animationsFor(this, !!options?.subtree);
+  }
+  // Fullscreen is document state: the request promotes this element and dispatches one bubbling,
+  // composed change event at it, so shadow-root listeners fire and the document/window see it
+  // after the element. A disconnected request reports the error at the document instead.
+  // https://fullscreen.spec.whatwg.org/#dom-element-requestfullscreen
+  requestFullscreen(_options?: unknown): Promise<void> {
+    const doc = this.ownerDocument;
+    if (!doc || !this.isConnected) {
+      if (doc) {
+        dispatchTrustedEvent(
+          doc,
+          new KsEvent("fullscreenerror", { bubbles: true, composed: true }),
+        );
+      }
+      return Promise.reject(
+        new TypeError(
+          "Failed to execute 'requestFullscreen' on 'Element': The element is not connected.",
+        ),
+      );
+    }
+    const previous = fullscreenElements.get(doc);
+    if (previous === this) return Promise.resolve();
+    fullscreenElements.set(doc, this);
+    dispatchTrustedEvent(this, new KsEvent("fullscreenchange", { bubbles: true, composed: true }));
+    return Promise.resolve();
   }
   // Approximation: the spec parses a pseudo-element selector, so "before" returns
   // null there; this accepts it.

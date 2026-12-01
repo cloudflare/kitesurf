@@ -183,6 +183,9 @@ export interface PageScriptGlobals extends DomShimGlobals {
   PerformanceMark?: Function;
   PerformanceMeasure?: Function;
   PerformanceNavigationTiming?: Function;
+  PerformanceResourceTiming?: Function;
+  PerformanceLongTaskTiming?: Function;
+  TaskAttributionTiming?: Function;
   PerformanceObserver?: Function;
   PerformanceObserverEntryList?: Function;
   OffscreenCanvas?: Function;

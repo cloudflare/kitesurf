@@ -19,6 +19,7 @@ import {
 } from "@kitesurf/script-gate";
 import type { NavigateOptions } from "@kitesurf/jsrpc-types/page-script";
 import { startupCsp, startupMetaCsp } from "./startup-probe.ts";
+import { reportCspViolation } from "./reporting.ts";
 import { state } from "./state.ts";
 
 let cached: ScriptGateContext | null = null;
@@ -304,11 +305,27 @@ export function inlineHandlerAllowed(attributeName: string): boolean {
   return false;
 }
 
+// The gate keeps the violated directive inside its human-readable message, not a typed field.
+function directiveFromMessage(message: string | undefined): string {
+  const match = message === undefined ? null : /"([a-z][a-z-]*)/i.exec(message);
+  return match?.[1] ?? "";
+}
+
 export function reportBlocked(decision: ScriptGateDecision): void {
   if (decision.reason === "disabled") return;
   try {
     console.error(decision.message ?? "Script blocked by policy.");
   } catch {}
+  if (decision.reason === "csp") {
+    reportCspViolation({
+      blockedURL: "",
+      disposition: "enforce",
+      documentURL: state.documentUrl,
+      effectiveDirective: directiveFromMessage(decision.message),
+      originalPolicy: "",
+      sample: decision.message ?? "",
+    });
+  }
 }
 
 export function reportOnly(decision: ScriptGateDecision): void {
@@ -316,6 +333,14 @@ export function reportOnly(decision: ScriptGateDecision): void {
   try {
     console.warn(decision.reportOnly);
   } catch {}
+  reportCspViolation({
+    blockedURL: "",
+    disposition: "report",
+    documentURL: state.documentUrl,
+    effectiveDirective: directiveFromMessage(decision.reportOnly),
+    originalPolicy: "",
+    sample: decision.reportOnly,
+  });
 }
 
 // Module URLs whose gated fetch failed or was blocked, keyed by the requested module type.
