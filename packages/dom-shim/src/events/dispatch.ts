@@ -21,6 +21,7 @@ import type { ListenerEntry } from "../state.js";
 import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";
+import { ksInternals } from "../internals.js";
 import { ksSpan, safeEventType } from "../otel.js";
 import {
   KsErrorEvent,
@@ -647,6 +648,8 @@ function dispatchLocked(
     }
     targetKey = resolveTargetKey();
     const metadata = snapshotDispatchMetadata(state);
+    // Count the dispatch for performance.eventCounts. One optional call, no allocation.
+    ksInternals.recordEventCount?.(metadata.type);
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
     relatedCaptured = true;

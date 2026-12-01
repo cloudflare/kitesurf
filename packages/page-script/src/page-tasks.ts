@@ -26,6 +26,7 @@ import {
   yieldToPageTasks,
 } from "./native-scheduling.ts";
 import { ksInternals } from "./internals.ts";
+import { pushException } from "./exception-buffer.ts";
 import { ksGlobal } from "./state.ts";
 import type { ShimWindow } from "./types.ts";
 
@@ -155,6 +156,35 @@ function publishAnimationFrameTime(frameTimestamp: number): void {
   }, 0);
 }
 
+// A timer or frame callback may throw anything: a Proxy, a bare object, a string. Report it to the
+// exception buffer, which the page reports as a pageerror, and log a string. Handing the raw value
+// to console.error lets the CDP client's serializer throw and drop the connection.
+function reportThrown(context: string, thrown: unknown): void {
+  try {
+    pushException(thrown, {
+      scriptId: "page-tasks",
+      url: typeof ksGlobal.location?.href === "string" ? ksGlobal.location.href : "",
+      text: context,
+    });
+  } catch {}
+  let safe = "unprintable thrown value";
+  try {
+    if (typeof thrown === "string") {
+      safe = thrown;
+    } else if (thrown && typeof thrown === "object") {
+      const value = thrown as { name?: unknown; message?: unknown };
+      const name = typeof value.name === "string" && value.name ? value.name : "Error";
+      const message = typeof value.message === "string" ? value.message : "";
+      safe = message ? `${name}: ${message}` : name;
+    } else {
+      safe = String(thrown);
+    }
+  } catch {}
+  try {
+    console.error(`[kitesurf] ${context}: ${safe}`);
+  } catch {}
+}
+
 export function pumpAnimationFrames(deadlineMs?: number): number {
   if (pageTasksPaused()) return 0;
   if (rafQueue.size === 0) {
@@ -200,9 +230,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
       callback(frameTimestamp);
       callbacksRun++;
     } catch (error) {
-      try {
-        console.error("[kitesurf] rAF callback threw:", error);
-      } catch {}
+      reportThrown("rAF callback threw", error);
     }
   }
   if (!stoppedByDeadline) {
@@ -467,9 +495,7 @@ function coerceWheelCallback(callback: unknown): unknown {
     try {
       ksGlobal.eval(source);
     } catch (error) {
-      try {
-        console.error("[kitesurf] setTimeout/setInterval string-task threw:", error);
-      } catch {}
+      reportThrown("setTimeout/setInterval string-task threw", error);
     }
   };
 }
@@ -574,9 +600,7 @@ export function pumpDueTimers(
   try {
     timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
   } catch (error) {
-    try {
-      console.error("[kitesurf] pumped timer threw:", error);
-    } catch {}
+    reportThrown("pumped timer threw", error);
   } finally {
     activeTimerDeadline = previousTimerDeadline;
   }
@@ -632,9 +656,7 @@ function armPortTaskWake(): void {
     };
     void pump.then(settle, (error: unknown) => {
       settle();
-      try {
-        console.error("[kitesurf] port task pump failed:", error);
-      } catch {}
+      reportThrown("port task pump failed", error);
     });
   }, 0);
 }
@@ -645,9 +667,7 @@ function runPortTask(): boolean {
     try {
       task();
     } catch (error) {
-      try {
-        console.error(error);
-      } catch {}
+      reportThrown("port task threw", error);
     }
   }
   armPortTaskWake();

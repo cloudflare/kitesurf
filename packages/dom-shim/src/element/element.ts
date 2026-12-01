@@ -1027,6 +1027,8 @@ class Element extends NodeBase implements Idl.Element {
       return true;
     return false;
   }
+  // Installed on the prototype by element/shadow.ts after the class is defined.
+  declare setHTMLUnsafe: Idl.Element["setHTMLUnsafe"];
   declare _attrFlatCache: string[] | null;
   declare _attrFlatCacheSeq: number;
   declare _typeCheckSeq: number;

@@ -950,7 +950,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     __ks_commitTextChange: (target: unknown) => {
       if (target instanceof Element) fireChangeOnFocusLoss(target);
     },
-    applyDeclarativeShadowRoots: () => applyDeclarativeShadowRoots(document),
+    applyDeclarativeShadowRoots: (root?: Parameters<typeof applyDeclarativeShadowRoots>[0]) =>
+      applyDeclarativeShadowRoots(root ?? document),
   };
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);
