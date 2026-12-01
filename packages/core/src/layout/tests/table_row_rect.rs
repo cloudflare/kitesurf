@@ -210,3 +210,105 @@ fn a_row_below_the_viewport_does_not_intersect_it() {
     let (_, y, _, h) = rect(&dom, "#row");
     assert!(y >= 2000.0 && h > 0.0, "row at {y} height {h}");
 }
+
+// A row and a row group have no box, so their `position: relative` offset is applied to the
+// cells that stand in for them: paint and `getBoundingClientRect` must agree.
+#[test]
+fn a_relative_row_offsets_its_cells() {
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 } td > div { width: 50px; height: 50px }</style>
+<table style="border-collapse:collapse"><tbody>
+<tr id="r1" style="position:relative;left:100px"><td id="c1"><div></div></td></tr>
+<tr id="r2"><td><div></div></td></tr>
+</tbody></table>"#,
+    );
+    assert_eq!(rect(&dom, "#r1"), (100.0, 0.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#c1"), (100.0, 0.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#r2"), (0.0, 50.0, 50.0, 50.0));
+}
+
+#[test]
+fn a_relative_row_group_offsets_its_rows() {
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 } td > div { width: 50px; height: 50px }</style>
+<table style="border-collapse:collapse">
+<tbody id="g" style="position:relative;top:30px"><tr id="r1"><td id="c1"><div></div></td></tr></tbody>
+<tbody><tr id="r2"><td><div></div></td></tr></tbody>
+</table>"#,
+    );
+    assert_eq!(rect(&dom, "#g"), (0.0, 30.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#r1"), (0.0, 30.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#c1"), (0.0, 30.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#r2"), (0.0, 50.0, 50.0, 50.0));
+}
+
+// A positioned row is a containing block for the out-of-flow boxes below it, and its relative
+// offset moves them with its cells.
+#[test]
+fn a_relative_row_contains_its_absolute_descendants() {
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 }</style>
+<div id="group" style="position:relative;width:150px;height:200px">
+<table id="t" style="border-collapse:collapse"><tbody>
+<tr id="r1" style="position:relative;left:50px"><td id="c1">
+<div id="abs" style="position:absolute;left:50px;width:50px;height:50px"></div>
+</td></tr></tbody></table></div>"#,
+    );
+    // The row, not the outer relative div, is the containing block; the row's own 50px offset
+    // adds to the box's `left`. The table owns the geometry because the row has no layout node.
+    assert_eq!(
+        dom.test_containing_block(query_selector_id(&dom, "#abs")),
+        Some(query_selector_id(&dom, "#t"))
+    );
+    assert_eq!(rect(&dom, "#abs"), (100.0, 0.0, 50.0, 50.0));
+}
+
+// A row that is not positioned is not a containing block: the box keeps the outer relative
+// div's containing block and its own `left`.
+#[test]
+fn a_static_row_does_not_contain_its_absolute_descendants() {
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 }</style>
+<div id="group" style="position:relative;width:150px;height:200px">
+<table style="border-collapse:collapse"><tbody>
+<tr id="r1"><td><div id="abs" style="position:absolute;left:50px;width:50px;height:50px"></div></td></tr>
+</tbody></table></div>"#,
+    );
+    assert_eq!(
+        dom.test_containing_block(query_selector_id(&dom, "#abs")),
+        Some(query_selector_id(&dom, "#group"))
+    );
+    assert_eq!(rect(&dom, "#abs"), (50.0, 0.0, 50.0, 50.0));
+}
+
+// A row's percentage `top` resolves against its row group's specified height, and a row
+// group's against the table's (CSS 2.1 §17.5); an indefinite height resolves to no offset.
+#[test]
+fn a_relative_part_resolves_percentages_against_the_specified_height() {
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 } td > div { width: 50px; height: 50px }</style>
+<table style="border-spacing:0"><tbody style="height:10px">
+<tr id="r1" style="position:relative;top:100%"><td id="c1"><div></div></td></tr>
+</tbody></table>"#,
+    );
+    assert_eq!(rect(&dom, "#r1"), (0.0, 10.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#c1"), (0.0, 10.0, 50.0, 50.0));
+
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 } td > div { width: 50px; height: 50px }</style>
+<table style="border-spacing:0;height:10px"><tbody id="g" style="position:relative;top:100%">
+<tr id="r1"><td id="c1"><div></div></td></tr>
+</tbody></table>"#,
+    );
+    assert_eq!(rect(&dom, "#g"), (0.0, 10.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#r1"), (0.0, 10.0, 50.0, 50.0));
+
+    let dom = laid_out(
+        r#"<!DOCTYPE html><body style="margin:0"><style>td { padding: 0 } td > div { width: 50px; height: 50px }</style>
+<table style="border-spacing:0"><tbody>
+<tr id="r1" style="position:relative;top:100%"><td id="c1"><div></div></td></tr>
+</tbody></table>"#,
+    );
+    assert_eq!(rect(&dom, "#r1"), (0.0, 0.0, 50.0, 50.0));
+    assert_eq!(rect(&dom, "#c1"), (0.0, 0.0, 50.0, 50.0));
+}

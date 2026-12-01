@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kitesurf-vendor <vendor@kitesurf.invalid>
+Date: Sat, 1 Jan 2000 00:00:00 +0000
+Subject: [PATCH] Count origin implicit list-item increment in reversed
+ counters and drop overflowing increments
+
+---
+ src/layout/counters.rs | 19 ++++++++++++++-----
+ 1 file changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/layout/counters.rs b/src/layout/counters.rs
+index b8c54a9..ba4c1ce 100644
+--- a/src/layout/counters.rs
++++ b/src/layout/counters.rs
+@@ -90,7 +90,14 @@ impl CounterState {
+
+     fn increment(&mut self, name: &Atom, by: i32, _depth: usize) {
+         match self.stacks.get_mut(name).and_then(|s| s.last_mut()) {
+-            Some(top) => top.value = top.value.saturating_add(by),
++            // An increment that overflows i32 leaves the counter unchanged
++            // (css-lists counter-reset-increment-overflow WPT); saturating
++            // arithmetic would clamp it to i32::MAX / i32::MIN instead.
++            Some(top) => {
++                if let Some(next) = top.value.checked_add(by) {
++                    top.value = next;
++                }
++            }
+             None => self.create(name, by, 0, false),
+         }
+     }
+@@ -282,10 +289,12 @@ impl BaseDocument {
+         budget: &mut PrescanBudget,
+     ) -> i32 {
+         let mut scan = ReversedScan::default();
+-        // The origin's own increments/sets apply to the new scope (its
+-        // reset instantiated it), but its implicit list-item increment
+-        // does not (an <ol> is not a list item).
+-        self.scan_element_decls(origin, name, is_list_item, &mut scan, false);
++        // The origin's own declarations apply to the new scope: its reset
++        // instantiated it. Its implicit list-item increment counts too when
++        // the origin is itself a list item (css-lists §4.4.2); the
++        // `display: list-item` guard inside scan_element_decls keeps <ol>,
++        // <ul> and <menu> unchanged.
++        self.scan_element_decls(origin, name, is_list_item, &mut scan, true);
+         self.scan_children(self.nodes[origin].flat_children().to_vec(), name, is_list_item, &mut scan, budget);
+         // A CSS reversed() scope extends to the origin's following
+         // siblings; the HTML-implied list scope is subtree-only.

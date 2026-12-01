@@ -23305,7 +23305,7 @@
     "reason": null
   },
   "/css/css-lists/counters-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/counters-005.html": {
