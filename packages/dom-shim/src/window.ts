@@ -371,13 +371,16 @@ function buildWindow(document: DocumentImpl) {
     state: unknown;
     scrollX: number;
     scrollY: number;
-    scrollRestoration: "auto" | "manual";
   };
 
   const historyStack: HistoryEntry[] = [
-    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0, scrollRestoration: "auto" },
+    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0 },
   ];
   let historyIndex = 0;
+  // scrollRestoration belongs to the History object, not to an entry, so traversing between
+  // same-document entries must not change it.
+  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
+  let scrollRestoration: "auto" | "manual" = "auto";
 
   const resolveHistoryUrl = (
     rawUrl: string | null | undefined,
@@ -436,14 +439,13 @@ function buildWindow(document: DocumentImpl) {
       return historyStack.length;
     },
     get scrollRestoration(): "auto" | "manual" {
-      return historyStack[historyIndex]?.scrollRestoration ?? "auto";
+      return scrollRestoration;
     },
     set scrollRestoration(value: unknown) {
       // Enum setter: ignore values outside "auto" | "manual".
       // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
       if (value !== "auto" && value !== "manual") return;
-      const entry = historyStack[historyIndex];
-      if (entry) entry.scrollRestoration = value;
+      scrollRestoration = value;
     },
     pushState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "pushState");
@@ -458,7 +460,6 @@ function buildWindow(document: DocumentImpl) {
         state: state ?? null,
         scrollX: 0,
         scrollY: 0,
-        scrollRestoration: current?.scrollRestoration ?? "auto",
       });
       historyIndex = historyStack.length - 1;
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
@@ -471,7 +472,6 @@ function buildWindow(document: DocumentImpl) {
         state: state ?? null,
         scrollX: current?.scrollX ?? 0,
         scrollY: current?.scrollY ?? 0,
-        scrollRestoration: current?.scrollRestoration ?? "auto",
       };
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
     },
@@ -493,7 +493,7 @@ function buildWindow(document: DocumentImpl) {
       if (setCurrentUrl) {
         setCurrentUrl(nextUrl, sameDoc ? "hash" : "historyApi");
       }
-      if (nextEntry && nextEntry.scrollRestoration !== "manual") {
+      if (nextEntry && scrollRestoration !== "manual") {
         windowObj.scrollTo(nextEntry.scrollX, nextEntry.scrollY);
       }
       const stateForPopstate = nextEntry?.state ?? null;

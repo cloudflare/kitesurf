@@ -768,7 +768,7 @@ async function maybeFollowAnchor(
     ctx.emit({
       method: "Page.frameNavigated",
       params: {
-        frame: makeFrameInfo(frame, target.frames),
+        frame: makeFrameInfo(frame, target.frames, target.crossOriginIsolated === true),
         type: "Navigation",
       },
       sessionId,
