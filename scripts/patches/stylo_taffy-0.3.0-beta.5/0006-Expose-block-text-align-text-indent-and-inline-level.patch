@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:52:14 +0000
+Subject: [PATCH] Expose-block-text-align-text-indent-and-inline-level
+
+---
+ src/wrapper.rs | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index 0810359..5d63291 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -415,6 +415,33 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
+         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
+             .unwrap_or(taffy::AlignItems::NORMAL)
+     }
++
++    #[inline]
++    fn text_align_items(&self) -> Option<taffy::AlignItems> {
++        let rtl = self.layout_wm().direction_of(self.style.writing_mode) == taffy::Direction::Rtl;
++        Some(match self.style.clone_text_align() {
++            // `AlignItems::START`/`END` are physical left/right here: `text-align` is an
++            // inline-axis property, and block layout places the hypothetical inline box in
++            // physical coordinates.
++            stylo::TextAlign::Start | stylo::TextAlign::Justify => {
++                if rtl { taffy::AlignItems::END } else { taffy::AlignItems::START }
++            }
++            stylo::TextAlign::End => {
++                if rtl { taffy::AlignItems::START } else { taffy::AlignItems::END }
++            }
++            stylo::TextAlign::Center | stylo::TextAlign::MozCenter => taffy::AlignItems::CENTER,
++            stylo::TextAlign::Left | stylo::TextAlign::MozLeft => taffy::AlignItems::START,
++            stylo::TextAlign::Right | stylo::TextAlign::MozRight => taffy::AlignItems::END,
++        })
++    }
++
++    #[inline]
++    fn text_indent(&self) -> taffy::LengthPercentage {
++        // Borrow from `self.style` rather than a cloned `TextIndent`: for a `calc` value
++        // `convert::length_percentage` stores a raw pointer into the source value, so a
++        // temporary clone would be freed before Taffy dereferences it.
++        convert::length_percentage(&self.style.get_inherited_text().text_indent.length)
++    }
+ }
+
+ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+@@ -518,6 +545,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
+         convert::is_table(self.effective_display())
+     }
+
++    #[inline]
++    fn is_inline_level(&self) -> bool {
++        self.style.get_box().original_display.outside() == stylo::DisplayOutside::Inline
++    }
++
+     #[inline]
+     fn align_self(&self) -> Option<taffy::AlignSelf> {
+         self.oof_self_alignment(

@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 27 Nov 2026 15:57:12 +0000
+Subject: [PATCH] Keep perspective transforms that project to an affine plane
+
+---
+ src/stylo_to_kurbo.rs | 54 +++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 50 insertions(+), 4 deletions(-)
+
+diff --git a/src/stylo_to_kurbo.rs b/src/stylo_to_kurbo.rs
+index 9ea1e12..8c14c14 100644
+--- a/src/stylo_to_kurbo.rs
++++ b/src/stylo_to_kurbo.rs
+@@ -1,4 +1,4 @@
+-use euclid::default::Rect;
++use euclid::default::{Rect, Transform3D};
+ use kurbo::{Affine, Vec2};
+ use style::{
+     properties::generated::style_structs::Box as BoxStyleStruct,
+@@ -8,6 +8,54 @@ use style::{
+     },
+ };
+
++/// Project the reference box through a perspective transform. A parallelogram
++/// quad means the projective map is affine on the box's z = 0 plane, so its
++/// edges give the coefficients; otherwise there is no affine map.
++fn project_perspective(
++    transform: &Transform3D<f32>,
++    reference_box: Rect<CSSPixelLength>,
++) -> Option<Affine> {
++    let width = reference_box.width().px() as f64;
++    let height = reference_box.height().px() as f64;
++    if width <= 0.0 || height <= 0.0 {
++        return None;
++    }
++
++    let origin_x = reference_box.origin.x.px() as f64;
++    let origin_y = reference_box.origin.y.px() as f64;
++    let project = |x: f64, y: f64| -> Option<(f64, f64)> {
++        let m = |v: f32| v as f64;
++        let w = m(transform.m14) * x + m(transform.m24) * y + m(transform.m44);
++        if !w.is_finite() || w <= 1e-6 {
++            return None;
++        }
++        let px = (m(transform.m11) * x + m(transform.m21) * y + m(transform.m41)) / w;
++        let py = (m(transform.m12) * x + m(transform.m22) * y + m(transform.m42)) / w;
++        (px.is_finite() && py.is_finite()).then_some((px, py))
++    };
++
++    let p00 = project(origin_x, origin_y)?;
++    let p10 = project(origin_x + width, origin_y)?;
++    let p11 = project(origin_x + width, origin_y + height)?;
++    let p01 = project(origin_x, origin_y + height)?;
++
++    let tolerance = 1e-3;
++    let is_parallelogram = ((p10.0 - p00.0) - (p11.0 - p01.0)).abs() <= tolerance
++        && ((p10.1 - p00.1) - (p11.1 - p01.1)).abs() <= tolerance;
++    if !is_parallelogram {
++        return None;
++    }
++
++    Some(Affine::new([
++        (p10.0 - p00.0) / width,
++        (p10.1 - p00.1) / width,
++        (p01.0 - p00.0) / height,
++        (p01.1 - p00.1) / height,
++        p00.0,
++        p00.1,
++    ]))
++}
++
+ // 6. Current Transformation Matrix
+ //
+ // The transformation matrix is computed from the transform, transform-origin, translate, rotate, scale, and offset properties as follows:
+@@ -79,9 +127,7 @@ pub fn resolve_2d_transform(
+                         [t.m11, t.m12, t.m21, t.m22, t.m41, t.m42].map(|v| v as f64),
+                     ))
+                 } else {
+-                    // TODO: support perspective, where the projected plane needs a
+-                    // projective map rather than an affine one.
+-                    None
++                    project_perspective(&t, reference_box)
+                 }
+             })
+     };

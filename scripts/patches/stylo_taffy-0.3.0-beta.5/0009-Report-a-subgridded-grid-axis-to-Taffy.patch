@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:52:14 +0000
+Subject: [PATCH] Report-a-subgridded-grid-axis-to-Taffy
+
+---
+ src/wrapper.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index 5d63291..cd99912 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -893,6 +893,25 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
+         self.auto_columns_source().0.iter().map(convert::track_size)
+     }
+
++    /// `grid-template-columns: subgrid` has no track list of its own: Taffy adopts the parent
++    /// grid's resolved tracks for the range this item spans.
++    #[inline]
++    fn is_subgrid_columns(&self) -> bool {
++        matches!(
++            self.template_columns_source(),
++            stylo::GenericGridTemplateComponent::Subgrid(_)
++        )
++    }
++
++    /// `grid-template-rows: subgrid`, see [`Self::is_subgrid_columns`].
++    #[inline]
++    fn is_subgrid_rows(&self) -> bool {
++        matches!(
++            self.template_rows_source(),
++            stylo::GenericGridTemplateComponent::Subgrid(_)
++        )
++    }
++
+     fn grid_template_areas(&self) -> Option<Self::GridTemplateAreas<'_>> {
+         match &self.style.get_position().grid_template_areas {
+             GridTemplateAreas::Areas(areas) => {

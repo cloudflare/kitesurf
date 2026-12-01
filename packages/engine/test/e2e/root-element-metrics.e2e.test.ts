@@ -132,7 +132,7 @@ test("includes root-hoisted absolute content in document scroll metrics", async 
 
 test("includes direct non-fixed children in document scroll metrics", async ({ page }) => {
   await page.setViewport({ width: 800, height: 600 });
-  await setContent(page, `<style>html, body { margin: 0 }</style>`, {
+  await setContent(page, `<!doctype html><style>html, body { margin: 0 }</style>`, {
     waitUntil: "domcontentloaded",
   });
 

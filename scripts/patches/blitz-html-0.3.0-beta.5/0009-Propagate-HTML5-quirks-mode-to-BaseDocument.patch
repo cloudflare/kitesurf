@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:54:02 +0000
+Subject: [PATCH] Propagate HTML5 quirks mode to BaseDocument
+
+---
+ src/html_sink.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/html_sink.rs b/src/html_sink.rs
+index 3ee29d7..12a37fd 100644
+--- a/src/html_sink.rs
++++ b/src/html_sink.rs
+@@ -606,6 +606,15 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
+
+     fn set_quirks_mode(&self, mode: QuirksMode) {
+         self.quirks_mode.set(mode);
++        // The parser classifies the doctype; hand the answer to the document so
++        // selector matching, `querySelector`, and the quirks-specific cascade
++        // agree with it.
++        let mode = match mode {
++            QuirksMode::Quirks => blitz_dom::node::QuirksMode::Quirks,
++            QuirksMode::LimitedQuirks => blitz_dom::node::QuirksMode::LimitedQuirks,
++            QuirksMode::NoQuirks => blitz_dom::node::QuirksMode::NoQuirks,
++        };
++        self.mutr().doc.set_quirks_mode(mode);
+     }
+
+     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {
