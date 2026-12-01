@@ -13132,8 +13132,7 @@
     "reason": null
   },
   "/fetch/content-type/script.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/cross-origin-resource-policy/fetch.any.html": {
     "expected": "PASS",
@@ -18951,32 +18950,26 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/invalid-import-errors-order.html": {
-    "expected": "FAIL",
-    "reason": "Was TIMEOUT: the pre-registry loader did not reject `import ... with { unknown: ... }`. workerd's URL-based module registry (compat 2026-09-11) rejects the entry's import() instead, so the page reaches load. Still FAIL because a module-script failure never becomes a window `error` ErrorEvent: page-script's settle() reject branch only pushes a CDP exception + console.error, so the test's log stays empty (expects 3 SyntaxErrors)."
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/invalid-type-attribute-error.html": {
-    "expected": "FAIL",
-    "reason": "Was TIMEOUT: the pre-registry loader did not reject an unknown `type` attribute value. workerd's URL-based module registry (compat 2026-09-11) rejects the entry's import() with a TypeError instead, so the page reaches load. Still FAIL because a module-script failure never becomes a window `error` ErrorEvent: page-script's settle() reject branch only pushes a CDP exception + console.error, so the test's log stays empty (expects 4 TypeErrors)."
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/unsupported-attribute.html": {
-    "expected": "FAIL",
-    "reason": "Was TIMEOUT: the pre-registry loader did not reject `import ... with { unsupportedAttributeKey: ... }`. workerd's URL-based module registry (compat 2026-09-11) rejects the entry's import() instead, so the page reaches load. Still FAIL because a module-script failure never becomes a window `error` ErrorEvent: page-script's settle() reject branch only pushes a CDP exception + console.error, so the test's log stays empty (expects 1 SyntaxError)."
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/json-module/charset-bom.any.html": {
-    "expected": "FAIL",
-    "reason": "Was TIMEOUT under the pre-registry loader. 1/3 with the URL-based module registry: the UTF-8 BOM is stripped by the walker's TextDecoder and the { json } record imports. The UTF-16BE/LE bodies expect a SyntaxError rejection; the walker decodes them as UTF-8, JSON.parse fails, the record is never baked, and the literal import() then rejects with workerd's `Error: Module not found` rather than a SyntaxError."
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/json-module/invalid-content-type.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/json-module/non-object.any.html": {
     "expected": "PASS",
     "reason": "Recovered (5/5) when the walker started baking JSON-MIME bodies as workerd { json } records: a non-object JSON body (null, a string, an array) is a valid record, where the old fetch+interpret path refused it. Repays the 2026-09-16 carried regression."
   },
   "/html/semantics/scripting-1/the-script-element/json-module/repeated-imports.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/microtasks/checkpoint-importScripts.any.html": {
     "expected": "TIMEOUT",
@@ -19007,8 +19000,7 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/blob-url.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/basic.any.html": {
     "expected": "FAIL",
@@ -19143,20 +19135,17 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/text-module/charset-bom.any.html": {
-    "expected": "FAIL",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/text-module/ignore-content-type.any.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/text-module/ignore-extension.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/text-module/repeated-imports.any.html": {
-    "expected": "FAIL",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-template-element/innerhtml-on-templates/innerhtml.html": {
     "expected": "FAIL",

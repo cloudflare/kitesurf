@@ -34,7 +34,13 @@ import {
   type ShimEventCtors,
 } from "./state.ts";
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
-import { fetchGatedJsonModule, fetchGatedModuleSource } from "./inserted-scripts.ts";
+import {
+  fetchGatedJsonModule,
+  fetchGatedModuleSource,
+  fetchGatedTextModule,
+  releaseBlobModule,
+  retainBlobModule,
+} from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
 import { newHeaders } from "./native-http.ts";
@@ -170,8 +176,8 @@ function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: 
 // set only through the closures below, so it cannot widen the trusted types.
 const jsonModuleUrls = new Set(startupJsonModuleUrls);
 
-// The requested module type of a dynamic import's options (`{ with: { type } }`). JSON is the
-// only type this runtime supports, and the options are read exactly once.
+// The requested module type of a dynamic import's options (`{ with: { type } }`). JSON and text
+// are the types this runtime supports, and the options are read exactly once.
 function importModuleType(options: unknown): string | undefined {
   if (options === undefined) return undefined;
   if (options === null || (typeof options !== "object" && typeof options !== "function")) {
@@ -182,10 +188,14 @@ function importModuleType(options: unknown): string | undefined {
   if (attributes === null || (typeof attributes !== "object" && typeof attributes !== "function")) {
     throw new TypeError("the 'with' option must be an object");
   }
+  for (const key of Object.keys(attributes)) {
+    if (key !== "type") throw new TypeError(`Unsupported import attribute: "${key}"`);
+  }
   const type = (attributes as { type?: unknown }).type;
   if (type === undefined) return undefined;
   if (typeof type !== "string") throw new TypeError("import attribute value must be a string");
-  if (type !== "json") throw new TypeError(`Unsupported import attribute type: "${type}"`);
+  if (type !== "json" && type !== "text")
+    throw new TypeError(`Unsupported import attribute type: "${type}"`);
   return type;
 }
 
@@ -705,7 +715,31 @@ export function installGlobals(
         // import() rejects on bad options; it never throws out of the call.
         return Promise.reject(err);
       }
-      return ks_import(String(spec), referrerUrl || ksGlobal.location?.href || "about:blank", type);
+      const specifier = String(spec);
+      // The page may revoke a blob URL before the loader runs; capture its bytes now.
+      const isBlob = specifier.startsWith("blob:");
+      if (isBlob) retainBlobModule(specifier);
+      const pending = ks_import(
+        specifier,
+        referrerUrl || ksGlobal.location?.href || "about:blank",
+        type,
+      );
+      return (
+        Promise.resolve(pending)
+          .catch((err: unknown) => {
+            if (err instanceof Error) throw err;
+            const message = String(err);
+            // A loader refusal is a TypeError in a browser; the wasm boundary flattens it to a
+            // string. A module that threw while evaluating keeps its own rejection.
+            if (message.includes("module refused for")) throw new TypeError(message);
+            throw err;
+          })
+          // A URL already in boa's module map resolves without reaching the loader, so the
+          // retained Blob is released when the import settles rather than when it is fetched.
+          .finally(() => {
+            if (isBlob) releaseBlobModule(specifier);
+          })
+      );
     };
   }
   if (!ksInternals.nativeImport) {
@@ -718,6 +752,8 @@ export function installGlobals(
         const name = bakedJsonModuleName(url, jsonModuleUrls, resolveModuleRegistryUrl);
         return name === undefined ? Promise.resolve(undefined) : import(name);
       }
+      // A text module has no baked V8 namespace; the gate builds its default export.
+      if (type === "text") return Promise.resolve(undefined);
       return import(resolveModuleRegistryUrl(url));
     };
   }
@@ -726,8 +762,10 @@ export function installGlobals(
       const moduleUrl = String(url);
       const from = typeof referrer === "string" ? referrer : undefined;
       // A JSON module is parsed in the page realm and reaches boa as a namespace, so boa never
-      // holds its data as an object graph; every other module reaches it as source text.
+      // holds its data as an object graph; a text module is its decoded body as the namespace's
+      // default export. Every other module reaches it as source text.
       if (type === "json") return fetchGatedJsonModule(moduleUrl, from);
+      if (type === "text") return fetchGatedTextModule(moduleUrl, from);
       return fetchGatedModuleSource(moduleUrl, from);
     };
   }

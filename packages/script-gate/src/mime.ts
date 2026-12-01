@@ -121,9 +121,11 @@ export function isJsonMime(contentType: string | null | undefined): boolean {
   return essence === "application/json" || essence === "text/json" || essence.endsWith("+json");
 }
 
-export type ModuleType = "javascript" | "json";
+export type ModuleType = "javascript" | "json" | "text";
 
+/** A text module ignores its response's Content-Type and its URL's extension. */
 export function isModuleMime(type: ModuleType, contentType: string | null | undefined): boolean {
+  if (type === "text") return true;
   return type === "json" ? isJsonMime(contentType) : isJavaScriptMime(contentType);
 }
 
