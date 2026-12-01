@@ -22,6 +22,7 @@ import {
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
+import { maybeScheduleSlotchange } from "../events/slotchange.js";
 import { recordCdpMutation } from "../record.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
@@ -83,6 +84,14 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
     checkInternalConstruct(token, "HTMLSlotElement");
   }
   assignedNodes(options?: Idl.AssignedNodesOptions): Idl.Node[] {
+    const root = this.getRootNode();
+    if (root instanceof ShadowRootImpl && root.slotAssignment === "manual") {
+      if (!options?.flatten) {
+        const manual = manualSlotAssignments.get(this._id);
+        if (!manual) return [];
+        return manual.map((id) => nodeFor(id)).filter((n): n is NodeBase => n !== null);
+      }
+    }
     try {
       return options?.flatten ? findFlattenedSlottables(this) : directAssignedNodes(this._id);
     } catch {
@@ -121,6 +130,14 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
       ids.push(id);
     }
     manualSlotAssignments.set(this._id, ids);
+    // A node belongs to one slot: drop it from any other slot's manual list
+    // before publishing this one, then let the slotchange scan observe it.
+    for (const [slotId, list] of manualSlotAssignments) {
+      if (slotId === this._id) continue;
+      const next = list.filter((id) => !seen.has(id));
+      if (next.length !== list.length) manualSlotAssignments.set(slotId, next);
+    }
+    maybeScheduleSlotchange(this._id);
   }
 }
 

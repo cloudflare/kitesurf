@@ -3,8 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // HTMLTableElement exposes its caption, head, foot and body sections with the
-// HTML insertion rules: caption first, thead before any non-caption child,
-// tfoot and tbody appended, and live tBodies.
+// HTML insertion rules: caption first, thead before any non-caption,
+// non-colgroup child, tfoot and tbody appended, and live tBodies.
 // https://html.spec.whatwg.org/#the-table-element
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
@@ -83,6 +83,13 @@ const html = `<script>
     var bodyInserted =
       orderTable.children[1].localName === "tbody" && orderTable.children[2] === afterBody;
 
+    var colTable = document.createElement("table");
+    colTable.appendChild(document.createElement("caption"));
+    colTable.appendChild(document.createElement("colgroup"));
+    colTable.appendChild(document.createElement("tbody"));
+    colTable.createTHead();
+    var colgroupOrder = Array.from(colTable.children).map(function (c) { return c.localName; });
+
     globalThis.__tableReport = JSON.stringify({
       created: created,
       replaced: replaced,
@@ -96,6 +103,7 @@ const html = `<script>
       headTypeError: headTypeError,
       headHierarchy: headHierarchy,
       bodyInserted: bodyInserted,
+      colgroupOrder: colgroupOrder,
     });
   })();
 </script>`;
@@ -125,5 +133,6 @@ test("HTMLTableElement exposes live sections with the HTML insertion rules", asy
     headTypeError: true,
     headHierarchy: true,
     bodyInserted: true,
+    colgroupOrder: ["caption", "colgroup", "thead", "tbody"],
   });
 }, 60_000);

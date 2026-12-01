@@ -20,8 +20,6 @@ import {
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 import { HTMLTableCaptionElement, HTMLTableColElement } from "./html-classes.js";
 
-type TableCaptionElement = InstanceType<typeof HTMLTableCaptionElement>;
-
 // The reflections below the classes install these. align is installed by
 // tag-attributes.ts.
 interface HTMLTableElement extends Pick<
@@ -324,118 +322,6 @@ class HTMLTableElement extends HTMLElement implements Idl.HTMLTableElement {
   deleteRow(index: number): void {
     deleteAt("deleteRow", tableRows(this), toLong(index, 0));
   }
-  get caption(): TableCaptionElement | null {
-    const el = tableChild(this, "caption");
-    return el ? created(HTMLTableCaptionElement, el, "caption") : null;
-  }
-  set caption(value: TableCaptionElement | null) {
-    const existing = tableChild(this, "caption");
-    if (value === null) {
-      if (existing) this.removeChild(existing);
-      return;
-    }
-    // WebIDL rejects anything that is not an HTMLTableCaptionElement with a
-    // TypeError, including a foreign-namespace caption.
-    if (!isTableElement(value, "caption")) {
-      throw new TypeError("caption: value is not a caption element");
-    }
-    // The setter removes the old caption and inserts the new one as the first
-    // node, so leading whitespace never stays in front of it.
-    if (existing) this.removeChild(existing);
-    this.insertBefore(value, this.firstChild);
-  }
-  createCaption(): TableCaptionElement {
-    const existing = tableChild(this, "caption");
-    if (existing) return created(HTMLTableCaptionElement, existing, "caption");
-    const caption = created(
-      HTMLTableCaptionElement,
-      elementDocument(this).createElement("caption"),
-      "caption",
-    );
-    this.insertBefore(caption, this.firstChild);
-    return caption;
-  }
-  deleteCaption(): void {
-    const existing = tableChild(this, "caption");
-    if (existing) this.removeChild(existing);
-  }
-  get tHead(): HTMLTableSectionElement | null {
-    const el = tableChild(this, "thead");
-    return el ? created(HTMLTableSectionElement, el, "thead") : null;
-  }
-  set tHead(value: HTMLTableSectionElement | null) {
-    const existing = tableChild(this, "thead");
-    if (value === null) {
-      if (existing) this.removeChild(existing);
-      return;
-    }
-    assertTableSection(value, "thead", "tHead");
-    if (existing) this.removeChild(existing);
-    insertTableHead(this, value);
-  }
-  createTHead(): HTMLTableSectionElement {
-    const existing = tableChild(this, "thead");
-    if (existing) return created(HTMLTableSectionElement, existing, "thead");
-    const head = created(
-      HTMLTableSectionElement,
-      elementDocument(this).createElement("thead"),
-      "thead",
-    );
-    insertTableHead(this, head);
-    return head;
-  }
-  deleteTHead(): void {
-    const existing = tableChild(this, "thead");
-    if (existing) this.removeChild(existing);
-  }
-  get tFoot(): HTMLTableSectionElement | null {
-    const el = tableChild(this, "tfoot");
-    return el ? created(HTMLTableSectionElement, el, "tfoot") : null;
-  }
-  set tFoot(value: HTMLTableSectionElement | null) {
-    const existing = tableChild(this, "tfoot");
-    if (value === null) {
-      if (existing) this.removeChild(existing);
-      return;
-    }
-    assertTableSection(value, "tfoot", "tFoot");
-    if (existing) this.removeChild(existing);
-    this.appendChild(value);
-  }
-  createTFoot(): HTMLTableSectionElement {
-    const existing = tableChild(this, "tfoot");
-    if (existing) return created(HTMLTableSectionElement, existing, "tfoot");
-    const foot = created(
-      HTMLTableSectionElement,
-      elementDocument(this).createElement("tfoot"),
-      "tfoot",
-    );
-    this.appendChild(foot);
-    return foot;
-  }
-  deleteTFoot(): void {
-    const existing = tableChild(this, "tfoot");
-    if (existing) this.removeChild(existing);
-  }
-  get tBodies(): Idl.HTMLCollection {
-    return makeHtmlCollection(() => {
-      const out: Element[] = [];
-      const kids = this.children;
-      for (let i = 0; i < kids.length; i++) {
-        if (isTableElement(kids[i], "tbody")) out.push(kids[i]);
-      }
-      return out;
-    });
-  }
-  createTBody(): HTMLTableSectionElement {
-    const body = created(
-      HTMLTableSectionElement,
-      elementDocument(this).createElement("tbody"),
-      "tbody",
-    );
-    insertTableBody(this, body);
-    return body;
-  }
 }
 
 class HTMLTableSectionElement extends HTMLElement implements Idl.HTMLTableSectionElement {
@@ -496,30 +382,6 @@ class HTMLTableRowElement extends HTMLElement implements Idl.HTMLTableRowElement
   }
   deleteCell(index: number): void {
     deleteAt("deleteCell", htmlChildren(this, CELLS), toLong(index, 0));
-  }
-  get rowIndex(): number {
-    // Only a row directly under a table or section has a table row index.
-    // https://html.spec.whatwg.org/#dom-tr-rowindex
-    const parent = this.parentElement;
-    if (!parent || parent.namespaceURI !== HTML_NS) return -1;
-    const tag = parent.localName;
-    if (tag !== "table" && tag !== "thead" && tag !== "tbody" && tag !== "tfoot") return -1;
-    const table = tag === "table" ? parent : parent.closest("table");
-    if (!table) return -1;
-    const rows = (table as HTMLTableElement).rows;
-    for (let i = 0; i < rows.length; i++) if (rows[i] === this) return i;
-    return -1;
-  }
-  get sectionRowIndex(): number {
-    // sectionRowIndex counts rows in the parent section, and is -1 otherwise.
-    // https://html.spec.whatwg.org/#dom-tr-sectionrowindex
-    const parent = this.parentElement;
-    if (!parent || parent.namespaceURI !== HTML_NS) return -1;
-    const tag = parent.localName;
-    if (tag !== "thead" && tag !== "tbody" && tag !== "tfoot") return -1;
-    const rows = (parent as HTMLTableSectionElement).rows;
-    for (let i = 0; i < rows.length; i++) if (rows[i] === this) return i;
-    return -1;
   }
 }
 

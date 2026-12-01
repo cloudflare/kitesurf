@@ -24,8 +24,24 @@ const html = `<script>
       threw = e.name === "HierarchyRequestError";
     }
 
-    doc.body = null;
-    var nullNoop = doc.body === next;
+    var nullThrew = false;
+    try { doc.body = null; } catch (e) { nullThrew = e.name === "HierarchyRequestError"; }
+
+    var stringThrew = false;
+    try { doc.body = "text"; } catch (e) { stringThrew = e instanceof TypeError; }
+
+    var framesetDoc = document.implementation.createHTMLDocument("f");
+    var frameset = framesetDoc.createElement("frameset");
+    framesetDoc.body = frameset;
+    var framesetAccepted = framesetDoc.body === frameset;
+
+    var nestedDoc = document.implementation.createHTMLDocument("n");
+    var nestedHtml = nestedDoc.documentElement;
+    while (nestedHtml.firstChild) nestedHtml.removeChild(nestedHtml.firstChild);
+    var nestedX = nestedDoc.createElement("x");
+    nestedX.appendChild(nestedDoc.createElement("body"));
+    nestedHtml.appendChild(nestedX);
+    var nestedBodyIgnored = nestedDoc.body === null;
 
     var noBody = document.implementation.createHTMLDocument("u");
     var removed = noBody.body;
@@ -38,7 +54,10 @@ const html = `<script>
     globalThis.__bodyReport = JSON.stringify({
       replaced: replaced,
       threw: threw,
-      nullNoop: nullNoop,
+      nullThrew: nullThrew,
+      stringThrew: stringThrew,
+      framesetAccepted: framesetAccepted,
+      nestedBodyIgnored: nestedBodyIgnored,
       inserted: inserted,
       hasSetter: !!descriptor && typeof descriptor.set === "function",
     });
@@ -50,7 +69,10 @@ test("Document.body setter replaces or inserts a body element", async ({ page, c
   expect(await readJsonReport(cdpSession, "globalThis.__bodyReport")).toEqual({
     replaced: true,
     threw: true,
-    nullNoop: true,
+    nullThrew: true,
+    stringThrew: true,
+    framesetAccepted: true,
+    nestedBodyIgnored: true,
     inserted: true,
     hasSetter: true,
   });
