@@ -13419,52 +13419,40 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.canvas.clear.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.copy.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.destination-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.destination-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.destination-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.destination-over.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.lighter.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.source-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.source-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.source-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.source-over.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.canvas.xor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.clip.clear.html": {
     "expected": "PASS",
@@ -13535,12 +13523,10 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.globalAlpha.image.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.globalAlpha.imagepattern.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.globalAlpha.invalid.html": {
     "expected": "PASS",
@@ -13551,60 +13537,47 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.image.clear.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.copy.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.destination-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.destination-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.destination-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.destination-over.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.lighter.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.source-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.source-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.source-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.source-over.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.image.xor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.operation.casesensitive.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.operation.clear.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.operation.darker.html": {
     "expected": "PASS",
@@ -13635,8 +13608,7 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.solid.clear.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.solid.copy.html": {
     "expected": "PASS",
@@ -13683,8 +13655,7 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.transparent.clear.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.transparent.copy.html": {
     "expected": "PASS",
@@ -13746,24 +13717,19 @@
     "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.image.copy.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.image.destination-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.image.destination-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.image.source-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.image.source-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.nocontext.copy.html": {
     "expected": "PASS"
@@ -13781,24 +13747,19 @@
     "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.pattern.copy.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.pattern.destination-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.pattern.destination-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.pattern.source-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.pattern.source-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.clearRect.basic.html": {
     "expected": "PASS",
@@ -13859,8 +13820,7 @@
     "reason": null
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.fillRect.shadow.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.fillRect.transform.html": {
     "expected": "PASS",
@@ -13898,8 +13858,7 @@
     "reason": null
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.strokeRect.shadow.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.strokeRect.transform.html": {
     "expected": "PASS",
@@ -13926,24 +13885,19 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.CSSHSL.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.CSSRGB.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.colorObject.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.colorObject.transparency.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.colormix.currentcolor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.colormix.html": {
     "expected": "PASS"
@@ -14097,12 +14051,10 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.current.basic.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.current.changed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.current.removed.html": {
     "expected": "PASS"
@@ -14457,22 +14409,19 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.relativecolor.currentcolor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.relativecolor.html": {
     "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.toStringFunctionCallback.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.colormix.html": {
     "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.conic.invalid.inputs.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.conic.negative.rotation.html": {
     "expected": "PASS",
@@ -14538,8 +14487,7 @@
     "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.linear.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.linear.transform.1.html": {
     "expected": "PASS",
@@ -14569,8 +14517,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.object.invalidoffset.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.object.return.html": {
     "expected": "PASS",
@@ -14581,8 +14528,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.object.update.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.radial.cone.behind.html": {
     "expected": "PASS",
@@ -14636,8 +14582,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.radial.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.radial.outside1.html": {
     "expected": "PASS",
@@ -14698,8 +14643,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.basic.zerocanvas.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.crosscanvas.html": {
     "expected": "PASS",
@@ -14710,24 +14654,21 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.incomplete.emptysrc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.incomplete.immediate.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.incomplete.nosrc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.incomplete.reload.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.incomplete.removedsrc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.nonexistent-but-loading.html": {
     "expected": "PASS",
@@ -14738,28 +14679,22 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.nosrc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.null.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.string.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.undefined.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.zeroheight.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.image.zerowidth.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.modify.canvas1.html": {
     "expected": "PASS",
@@ -14770,12 +14705,10 @@
     "reason": "doom-on-kitesurf: createPattern(canvas) now flushes the source ctx so it snapshots the source at creation time (spec) \u2014 later source mutations no longer leak into the pattern."
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.modify.image1.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.modify.image2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.norepeat.basic.html": {
     "expected": "PASS",
@@ -14864,8 +14797,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.repeat.undefined.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.repeat.unrecognised.html": {
     "expected": "PASS",
@@ -14894,16 +14826,13 @@
     "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.transform.invalid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.strokeStyle.colorObject.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.strokeStyle.colorObject.transparency.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.strokeStyle.colormix.html": {
     "expected": "PASS"
@@ -15091,8 +15020,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.arc.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.arc.scale.1.html": {
     "expected": "PASS",
@@ -15203,8 +15131,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.scale.html": {
     "expected": "PASS"
@@ -15426,8 +15353,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.isPointInpath.invalid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.isPointInpath.multi.path.html": {
     "expected": "PASS"
@@ -15689,8 +15615,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.badinput.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.closed.html": {
     "expected": "PASS",
@@ -15720,8 +15645,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.radius.intersecting.1.html": {
     "expected": "PASS",
@@ -15863,16 +15787,14 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create1.zero.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.basic.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.double.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.initial.html": {
     "expected": "PASS",
@@ -15883,12 +15805,10 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.negative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.round.html": {
     "expected": "PASS",
@@ -15903,20 +15823,17 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.create2.zero.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.createImageBitmap.p3.rgba.unorm8.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.createImageBitmap.srgb.rgba.float16.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.createImageBitmap.srgb.rgba.unorm8.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.basic.html": {
     "expected": "PASS",
@@ -15927,24 +15844,21 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.double.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.invalid.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.large.crash.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.length.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.nonpremul.html": {
     "expected": "PASS",
@@ -15975,8 +15889,7 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.source.negative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.get.source.outside.html": {
     "expected": "PASS",
@@ -16079,36 +15992,29 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.dirty.negative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.dirty.outside.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.dirty.rect1.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.dirty.rect2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.dirty.zero.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.modified.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.null.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.path.html": {
     "expected": "PASS",
@@ -16123,8 +16029,7 @@
     "reason": null
   },
   "/html/canvas/element/pixel-manipulation/2d.imageData.put.wrongtype.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.align.default.html": {
     "expected": "PASS",
@@ -16171,8 +16076,7 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.draw.align.end.rtl.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.draw.align.left.html": {
     "expected": "PASS",
@@ -16187,8 +16091,7 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.draw.align.start.rtl.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.draw.baseline.alphabetic.html": {
     "expected": "PASS",
@@ -16217,8 +16120,7 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.draw.fill.maxWidth.NaN.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.draw.fill.maxWidth.bound.html": {
     "expected": "PASS",
@@ -16301,16 +16203,13 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.drawing.style.absolute.spacing.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.font-relative.spacing.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.fontKerning.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.fontKerning.with.uppercase.html": {
     "expected": "PASS",
@@ -16329,24 +16228,20 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.drawing.style.letterSpacing.change.font.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.letterSpacing.measure.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.measure.direction.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.measure.rtl.text.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/text/2d.text.drawing.style.measure.textAlign.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.nonfinite.spacing.html": {
     "expected": "PASS",
@@ -16365,67 +16260,54 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.drawing.style.wordSpacing.change.font.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.drawing.style.wordSpacing.measure.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.default.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/text/2d.text.font.parse.basic.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.complex.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.complex2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.family.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.invalid.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.size.percentage.default.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.size.percentage.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.system.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.parse.tiny.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/text/2d.text.font.relative_size.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.font.weight.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.fontVariantCaps2.html": {
     "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.lang.default.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.lang.valid.html": {
     "expected": "PASS",
@@ -16454,12 +16336,10 @@
     "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.fillTextCluster-options.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.fillTextCluster-range.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.fontBoundingBox-reduced-ascent.html": {
     "expected": "PASS",
@@ -16478,68 +16358,54 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.measure.getActualBoundingBox-exceptions.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.getActualBoundingBox-full-text.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.getActualBoundingBox.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.index-from-offset-edge-cases.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.index-from-offset-edges.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.index-from-offset.tentative.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/html/canvas/element/text/2d.text.measure.lang.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.lang.inherit.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.selection-rects-baselines.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.selection-rects-exceptions.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.selection-rects.tentative.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/html/canvas/element/text/2d.text.measure.strokeTextCluster-options.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.strokeTextCluster-range.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.text-clusters-exceptions.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.text-clusters-position.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.text-clusters-split.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.width.basic.html": {
     "expected": "PASS",
@@ -16565,8 +16431,7 @@
     "reason": null
   },
   "/html/canvas/element/text/parent-style-relative-units.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/the-canvas-state/2d.state.saverestore.bitmap.html": {
     "expected": "PASS",
@@ -16617,20 +16482,16 @@
     "reason": null
   },
   "/html/canvas/element/the-canvas-state/2d.state.saverestore.shadowBlur.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/the-canvas-state/2d.state.saverestore.shadowColor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/the-canvas-state/2d.state.saverestore.shadowOffsetX.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/the-canvas-state/2d.state.saverestore.shadowOffsetY.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/the-canvas-state/2d.state.saverestore.stack.html": {
     "expected": "PASS",
