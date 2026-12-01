@@ -5,7 +5,7 @@
 // Stores input dirty-state and runs form-control clone and attribute-change steps.
 
 import { dom, elementDocument } from "../../state.js";
-import { inputState, type InputControlState } from "../../registries.js";
+import { inputState, selectionState, type InputControlState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import { computeStep, sanitizeValue } from "../../input-types.js";
 import { markRuntimeCreatedScript, copyScriptStartedFlag } from "../../mutations/observer.js";
@@ -108,6 +108,9 @@ const INPUT_TYPES = new Set([
   "reset",
   "button",
 ]);
+// Input types whose text entry supports a selection range. Email is not one:
+// it supports select() but not selectionStart/End/setSelectionRange.
+const SELECTION_TYPES = new Set(["text", "search", "url", "tel", "password"]);
 function inputTypeOf(input: Pick<Element, "getAttribute">): string {
   const raw = asciiLowercaseFast(input.getAttribute("type") || "");
   return INPUT_TYPES.has(raw) ? raw : "text";
@@ -153,11 +156,25 @@ function ksResanitizeInputValue(el: Element): void {
   // The range-input path is string-valued; Element.value also covers meter values.
   if (inputTypeOf(el) === "range") ksPushInputText(el, el.value as string);
 }
+function ksCollapseSelectionStart(el: Element): void {
+  const s = selectionState.get(el._id);
+  if (!s) return;
+  s.start = 0;
+  s.end = 0;
+  s.direction = "none";
+  try {
+    if (dom.setInputSelection(el._id, 0, 0)) {
+      markDamageNode(el._id);
+      bumpMutationSeq();
+    }
+  } catch {}
+}
+
 function ksHandleInputTypeChange(el: Element, oldType: string): void {
+  const s = inputStateOf(el);
   const oldMode = inputValueMode(oldType);
   const newMode = inputValueMode(inputTypeOf(el));
   if (oldMode !== newMode) {
-    const s = inputStateOf(el);
     if (oldMode === "value" && (newMode === "default" || newMode === "default/on")) {
       if (s.valueDirty && s.value !== "") el.setAttribute("value", s.value);
     } else if ((oldMode === "default" || oldMode === "default/on") && newMode === "value") {
@@ -169,6 +186,15 @@ function ksHandleInputTypeChange(el: Element, oldType: string): void {
     }
   }
   ksResanitizeInputValue(el);
+  // Keep the wasm editor text in sync with the resanitized value when a dirty control changes type.
+  if (s.valueDirty && newMode === "value") {
+    ksPushInputText(el, s.value);
+  }
+  // A control that becomes selectable starts with its cursor at the beginning.
+  // https://html.spec.whatwg.org/#the-input-element:attr-input-type-15
+  if (!SELECTION_TYPES.has(oldType) && SELECTION_TYPES.has(inputTypeOf(el))) {
+    ksCollapseSelectionStart(el);
+  }
 }
 function ksSanitizeInputValue(
   input: Pick<Element, "getAttribute" | "hasAttribute">,
@@ -230,6 +256,7 @@ function uncheckSiblingRadios(input: Element, name: string): void {
 }
 
 export {
+  SELECTION_TYPES,
   inputStateOf,
   inputTypeOf,
   inputValueMode,

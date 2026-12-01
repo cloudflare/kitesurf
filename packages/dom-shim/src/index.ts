@@ -111,7 +111,7 @@ import {
   DOMRectReadOnly,
   DOMRectList,
 } from "./element/index.js";
-import { activateLabel } from "./element/element.js";
+import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import {
   AbstractRangeImpl,
   RangeImpl,
@@ -947,6 +947,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
     __ks_dispatchTrustedEvent: dispatchTrustedEvent,
     __ks_activateLabel: activateLabel,
+    __ks_commitTextChange: (target: unknown) => {
+      if (target instanceof Element) fireChangeOnFocusLoss(target);
+    },
     applyDeclarativeShadowRoots: () => applyDeclarativeShadowRoots(document),
   };
 

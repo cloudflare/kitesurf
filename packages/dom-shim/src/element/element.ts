@@ -135,6 +135,7 @@ import type { HTMLFormElement } from "./forms/form.js";
 import { StylePropertyMap, makeComputedStyleMap } from "../css-typed-om.js";
 import { makeDomRect, makeDomRectList } from "./rect.js";
 import { idlEventHandlerNameSet, installAttrEventHandler } from "./event-handlers.js";
+import { clearExplicitElement } from "./explicit-elements.js";
 import {
   inputTypeOf,
   ksAttrNeedsResanitize,
@@ -547,6 +548,64 @@ export function activateLabel(target: unknown, original: KsMouseEvent | null = n
   focusForwardedTextControl(control);
 }
 
+// Text-like controls fire `change` on focus loss when a user edit changed the
+// value since the element gained focus.
+const CHANGE_EVENT_INPUT_TYPES = new Set([
+  "text",
+  "search",
+  "tel",
+  "url",
+  "email",
+  "password",
+  "number",
+]);
+const focusValueSnapshot = new WeakMap<Element, string>();
+// A user edit since the last focus move. `userEdited` stays true for the element's lifetime, so a
+// programmatic value change after focus would otherwise fire `change` on focus loss.
+export const editedSinceFocus = new WeakSet<object>();
+
+function isChangeEventTextControl(el: Element): boolean {
+  if (el.localName === "textarea") return true;
+  if (el.localName !== "input") return false;
+  return CHANGE_EVENT_INPUT_TYPES.has(inputTypeOf(el));
+}
+
+function textControlValue(el: Element): string {
+  const value: unknown = Reflect.get(el, "value");
+  return typeof value === "string" ? value : String(value ?? "");
+}
+
+// ARIA element reflection and popovertarget keep an explicitly set reference beside an empty
+// content attribute. A page write to that attribute replaces the reference.
+function clearsExplicitElementRef(name: string): boolean {
+  return name === "popovertarget" || name.startsWith("aria-");
+}
+
+function rememberFocusValue(el: Element): void {
+  if (!isChangeEventTextControl(el)) return;
+  focusValueSnapshot.set(el, textControlValue(el));
+  editedSinceFocus.delete(el);
+}
+
+export function fireChangeOnFocusLoss(el: Element | null): void {
+  if (!el || !isChangeEventTextControl(el)) return;
+  const snapshot = focusValueSnapshot.get(el);
+  if (snapshot === undefined) return;
+  if (!editedSinceFocus.has(el)) return;
+  const current = textControlValue(el);
+  if (current === snapshot) return;
+  // Clear before dispatching: a listener that refocuses must not see the stale
+  // edit and fire a second change.
+  editedSinceFocus.delete(el);
+  focusValueSnapshot.set(el, current);
+  try {
+    dispatchTrustedEvent(
+      el,
+      new KsEvent("change", { bubbles: true, cancelable: false, composed: false }),
+    );
+  } catch {}
+}
+
 class Element extends NodeBase implements Idl.Element {
   static [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
@@ -801,6 +860,7 @@ class Element extends NodeBase implements Idl.Element {
       });
     }
     recordAttributeMutation(this._id, finalName, null, oldValue);
+    if (clearsExplicitElementRef(finalName)) clearExplicitElement(this, finalName);
     if (customAttributeHook) {
       customAttributeHook(this, finalName, oldValue, strValue, null);
     }
@@ -915,6 +975,7 @@ class Element extends NodeBase implements Idl.Element {
     const exposedName = removingNs ? removingNs.qname : lookup;
     const exposedNs = removingNs ? removingNs.ns : null;
     recordAttributeMutation(this._id, exposedName, exposedNs, oldValue);
+    if (clearsExplicitElementRef(lookup)) clearExplicitElement(this, lookup);
     if (customAttributeHook) {
       customAttributeHook(
         this,
@@ -1075,6 +1136,7 @@ class Element extends NodeBase implements Idl.Element {
       value: strValue,
     });
     recordAttributeMutation(this._id, localName, ns, oldValue);
+    if (clearsExplicitElementRef(localName)) clearExplicitElement(this, localName);
     if (customAttributeHook) {
       customAttributeHook(this, localName, oldValue, strValue, ns);
     }
@@ -1147,6 +1209,7 @@ class Element extends NodeBase implements Idl.Element {
         });
         nsMap.delete(wasmKey);
         recordAttributeMutation(this._id, localName, ns, oldValue);
+        if (clearsExplicitElementRef(localName)) clearExplicitElement(this, localName);
         if (customAttributeHook) {
           customAttributeHook(this, localName, oldValue, null, ns);
         }
@@ -1171,6 +1234,7 @@ class Element extends NodeBase implements Idl.Element {
           name: localName,
         });
         recordAttributeMutation(this._id, localName, null, oldValue);
+        if (clearsExplicitElementRef(localName)) clearExplicitElement(this, localName);
         if (customAttributeHook) {
           customAttributeHook(this, localName, oldValue, null, null);
         }
@@ -2605,7 +2669,9 @@ class Element extends NodeBase implements Idl.Element {
   focus(): void {
     const old = activeElement;
     if (old === this) return;
+    if (old) fireChangeOnFocusLoss(old);
     setActiveElement(this);
+    rememberFocusValue(this);
     try {
       if (typeof this._id === "number" && this._id >= 0) {
         dom.setFocus(this._id);
@@ -2659,6 +2725,7 @@ class Element extends NodeBase implements Idl.Element {
   }
   blur(): void {
     if (activeElement !== this) return;
+    fireChangeOnFocusLoss(this);
     setActiveElement(null);
     try {
       dom.clearFocus();
