@@ -162,6 +162,12 @@ export function nextResourceSettle(): Promise<void> {
   });
 }
 
+function settleResourceWaiters(): void {
+  const settledWaiters = resourceSettleWaiters;
+  resourceSettleWaiters = [];
+  for (const resolveWaiter of settledWaiters) resolveWaiter();
+}
+
 export const resourceInflight = new InflightSet();
 const inflightRefcount = new Map<string, number>();
 
@@ -970,11 +976,27 @@ export async function fetchResource(
     if (kind === "Font") removeFontInflight(url);
     if (kind === "Image") removeImageInflight(url);
     fetchSlots.poke();
-    const settledWaiters = resourceSettleWaiters;
-    resourceSettleWaiters = [];
-    for (const resolveWaiter of settledWaiters) resolveWaiter();
+    settleResourceWaiters();
   }
   return fetched;
+}
+
+/**
+ * Fetches a text subresource through the same trusted path as images and stylesheets.
+ * Returns null when the fetch fails or the response is not readable.
+ */
+export async function fetchTextResource(url: string, kind: string): Promise<string | null> {
+  addInflight(url);
+  try {
+    const result = await doRealFetch(url, kind);
+    return result.ok ? new TextDecoder("utf-8").decode(result.bytes) : null;
+  } catch {
+    return null;
+  } finally {
+    removeInflight(url);
+    fetchSlots.poke();
+    settleResourceWaiters();
+  }
 }
 
 export function installResourceFetchBridge(): void {

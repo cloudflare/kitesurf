@@ -17745,16 +17745,14 @@
     "reason": "109/130 subtests pass. The gecko-derived UA sheet applies unicode-bidi: isolate too broadly \u2014 html, body, fieldset, ruby and rt compute isolate where the spec wants normal, and input[type=hidden] with dir=auto computes plaintext instead of isolate. UA-sheet fidelity, not :dir() matching."
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLMediaElement/addTextTrack.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLMediaElement/crossOrigin.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLMediaElement/textTracks.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLTrackElement/default.html": {
     "expected": "PASS",
@@ -17769,8 +17767,7 @@
     "reason": null
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLTrackElement/readyState.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLTrackElement/src.html": {
     "expected": "PASS",
@@ -17781,128 +17778,100 @@
     "reason": null
   },
   "/html/semantics/embedded-content/media-elements/interfaces/HTMLElement/HTMLTrackElement/track.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/activeCues.html": {
     "expected": "TIMEOUT",
     "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/addCue.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/constants.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/cues.html": {
-    "expected": "FAIL",
-    "reason": "play()/pause() now fire their events, so the async tests that waited on onplay complete instead of hanging. Baseline was TIMEOUT, so FAIL is a rank improvement. What still fails is real: no playback, and <track> resources are never fetched or parsed."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/kind.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/label.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/language.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/mode.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/oncuechange.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrack/removeCue.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/constructor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/endTime.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/id.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/onenter.html": {
-    "expected": "ERROR",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/onexit.html": {
-    "expected": "ERROR",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/pauseOnExit.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/startTime.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCue/track.html": {
-    "expected": "TIMEOUT",
-    "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCueList/getCueById.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCueList/getter.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackCueList/length.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackList/getTrackById.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackList/getter.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackList/length.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackList/onaddtrack.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TextTrackList/onremovetrack.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TrackEvent/constructor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/interfaces/TrackEvent/createEvent.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/semantics/embedded-content/media-elements/loading-the-media-resource/resource-selection-invoke-audio-constructor-no-src.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/media-elements/loading-the-media-resource/resource-selection-invoke-audio-constructor.html": {
-    "expected": "FAIL",
-    "reason": "play()/pause() now fire their events, so the async tests that waited on onplay complete instead of hanging. Baseline was TIMEOUT, so FAIL is a rank improvement. What still fails is real: no playback, and <track> resources are never fetched or parsed."
+    "expected": "PASS"
   },
   "/html/semantics/embedded-content/the-audio-element/audio_constructor.html": {
     "expected": "PASS",
