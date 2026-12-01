@@ -36,7 +36,7 @@
     "reason": null
   },
   "/FileAPI/file/send-file-formdata-controls.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/file/send-file-formdata-punctuation.any.html": {
@@ -116,7 +116,7 @@
     "reason": null
   },
   "/FileAPI/url/url-with-fetch.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/url/url-with-xhr.any.html": {
@@ -12590,8 +12590,7 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/fetch/api/basic/historical.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/basic/http-response-code.any.html": {
     "expected": "PASS",
@@ -12643,8 +12642,8 @@
     "reason": null
   },
   "/fetch/api/basic/request-upload.any.html": {
-    "expected": "FAIL",
-    "reason": "12-13/19 pass, FLAKY: the 'ReadableStream containing Blob' subtest races workerd's streaming upload (should reject TypeError; sometimes the request completes instead). A lone PASS reset the compare baseline and the return to FAIL shows as carried debt \u2014 no kitesurf commit involved. Siblings fail with workerd's 'Network connection lost' (streaming-upload quirk class, see AGENTS.md workerd quirks)."
+    "expected": "PASS",
+    "reason": null
   },
   "/fetch/api/basic/request-upload.h2.any.html": {
     "expected": "TIMEOUT",
@@ -12663,12 +12662,10 @@
     "reason": null
   },
   "/fetch/api/basic/scheme-blob.sub.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/basic/scheme-data.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/basic/scheme-others.sub.any.html": {
     "expected": "PASS",
@@ -12749,8 +12746,7 @@
     "reason": null
   },
   "/fetch/api/cors/cors-preflight-referrer.any.html": {
-    "expected": "FAIL",
-    "reason": "6/12. The preflight now carries the same Referer as the real request, but the fetch shim ignores per-request `referrer` / `referrerPolicy` init \u2014 only the document-level policy is honoured."
+    "expected": "PASS"
   },
   "/fetch/api/cors/cors-preflight-response-validation.any.html": {
     "expected": "PASS",
@@ -12793,8 +12789,7 @@
     "reason": "7/7 once the gateway honours the Fetch credentials mode: omit/same-origin no longer leak cookies to a cross-origin subrequest, and Set-Cookie is only stored for credentialed responses."
   },
   "/fetch/api/headers/header-setcookie.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/headers/header-values-normalize.any.html": {
     "expected": "FAIL",
@@ -12805,8 +12800,7 @@
     "reason": "doom-on-kitesurf fetch-backed XHR: the XHR echo leg completes so the harness finishes (was TIMEOUT). Remaining failures are header-value normalization details."
   },
   "/fetch/api/headers/headers-basic.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/headers/headers-casing.any.html": {
     "expected": "PASS",
@@ -12817,24 +12811,21 @@
     "reason": null
   },
   "/fetch/api/headers/headers-errors.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/headers/headers-forbidden-override.any.html": {
     "expected": "PASS",
     "reason": null
   },
   "/fetch/api/headers/headers-no-cors.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/headers/headers-normalize.any.html": {
     "expected": "PASS",
     "reason": null
   },
   "/fetch/api/headers/headers-record.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/headers/headers-structure.any.html": {
     "expected": "PASS",
@@ -12870,16 +12861,14 @@
     "reason": null
   },
   "/fetch/api/redirect/redirect-location.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/redirect/redirect-method.any.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/fetch/api/redirect/redirect-mode.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/redirect/redirect-origin.any.html": {
     "expected": "FAIL",
@@ -12892,8 +12881,7 @@
     "timeout": 15000
   },
   "/fetch/api/redirect/redirect-referrer.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/redirect/redirect-schemes.any.html": {
     "expected": "PASS",
@@ -12950,8 +12938,7 @@
     "reason": null
   },
   "/fetch/api/request/request-consume-empty.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/request/request-consume.any.html": {
     "expected": "PASS",
@@ -12962,12 +12949,10 @@
     "reason": null
   },
   "/fetch/api/request/request-error.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/request/request-headers.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/request/request-init-002.any.html": {
     "expected": "PASS",
@@ -12978,20 +12963,16 @@
     "reason": null
   },
   "/fetch/api/request/request-init-priority.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/request/request-init-stream.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/request/request-keepalive.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/request/request-structure.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/json.any.html": {
     "expected": "PASS",
@@ -13006,24 +12987,20 @@
     "reason": null
   },
   "/fetch/api/response/response-clone.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/response-consume-empty.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/response-consume-stream.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/response-error-from-stream.any.html": {
     "expected": "PASS",
     "reason": null
   },
   "/fetch/api/response/response-error.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/response-from-stream.any.html": {
     "expected": "PASS",
@@ -13046,12 +13023,10 @@
     "reason": null
   },
   "/fetch/api/response/response-static-error.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/response-static-json.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/api/response/response-static-redirect.any.html": {
     "expected": "PASS",
@@ -13090,8 +13065,7 @@
     "reason": null
   },
   "/fetch/api/response/response-stream-with-broken-then.any.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/content-encoding/br/bad-br-body.https.any.html": {
     "expected": "PASS",
@@ -13178,8 +13152,7 @@
     "reason": null
   },
   "/fetch/data-urls/base64.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/fetch/data-urls/processing.any.html": {
     "expected": "PASS",
@@ -13259,7 +13232,7 @@
     "reason": null
   },
   "/fetch/nosniff/parsing-nosniff.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/orb/tentative/content-range.sub.any.html": {
@@ -13287,15 +13260,15 @@
     "reason": null
   },
   "/fetch/range/blob.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/range/data.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/range/general.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/range/general.window.html": {
@@ -21230,7 +21203,7 @@
     "reason": null
   },
   "/url/urlencoded-parser.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/url/urlsearchparams-append.any.html": {
