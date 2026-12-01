@@ -32,10 +32,17 @@ const html = `<script>
 
     var orphan = document.createElement("tr");
 
+    var mixed = document.createElement("table");
+    var footRow = mixed.appendChild(document.createElement("tfoot")).appendChild(document.createElement("tr"));
+    var bodyRow = mixed.appendChild(document.createElement("tbody")).appendChild(document.createElement("tr"));
+    var tableRow = mixed.appendChild(document.createElement("tr"));
+
     globalThis.__rowReport = JSON.stringify({
       indexes: [head1.rowIndex, head2.rowIndex, body1.rowIndex, body2.rowIndex],
       sections: [head1.sectionRowIndex, head2.sectionRowIndex, body1.sectionRowIndex, body2.sectionRowIndex],
       direct: [directRow.rowIndex, directRow.sectionRowIndex],
+      mixedIndexes: [footRow.rowIndex, bodyRow.rowIndex, tableRow.rowIndex],
+      mixedSections: [footRow.sectionRowIndex, bodyRow.sectionRowIndex, tableRow.sectionRowIndex],
       orphan: [orphan.rowIndex, orphan.sectionRowIndex],
     });
   })();
@@ -49,7 +56,9 @@ test("rowIndex and sectionRowIndex count the table and section rows", async ({
   expect(await readJsonReport(cdpSession, "globalThis.__rowReport")).toEqual({
     indexes: [0, 1, 2, 3],
     sections: [0, 1, 0, 1],
-    direct: [0, -1],
+    direct: [0, 0],
+    mixedIndexes: [2, 0, 1],
+    mixedSections: [0, 0, 1],
     orphan: [-1, -1],
   });
 }, 60_000);
