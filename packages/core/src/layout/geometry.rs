@@ -240,8 +240,8 @@ fn padding_edges(node: &Node, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
 /// the matching `will-change` value.
 /// <https://www.w3.org/TR/css-position-3/#fixed-cb>
 fn establishes_fixed_containing_block(style: &::style::properties::ComputedValues) -> bool {
-    use ::style::values::computed::{Perspective, Rotate, Scale, Translate};
-    use ::style::values::specified::box_::{Contain, WillChangeBits};
+    use style::values::computed::{Perspective, Rotate, Scale, Translate};
+    use style::values::specified::box_::{Contain, WillChangeBits};
 
     let box_style = style.get_box();
     let transformed = !box_style.transform.0.is_empty()
@@ -283,8 +283,8 @@ fn flat_tree_parent(doc: &BaseDocument, node: &Node) -> Option<NodeId> {
 }
 
 fn containing_block_of(doc: &HtmlDocument, node: &Node) -> Option<NodeId> {
-    use ::style::properties::generated::longhands::position::computed_value::T as Position;
-    use ::style::values::specified::box_::DisplayOutside;
+    use style::properties::generated::longhands::position::computed_value::T as Position;
+    use style::values::specified::box_::DisplayOutside;
     let position = node
         .primary_styles()
         .map_or(Position::Static, |s| *s.get_box().get_position());
@@ -406,12 +406,12 @@ fn clip_to_containing_blocks(
 /// Whether the node's own display generates a box. `display: contents` and
 /// `display: none` have no box to intersect.
 fn generates_own_box(node: &Node) -> bool {
-    use ::style::values::specified::box_::DisplayOutside;
+    use style::values::specified::box_::DisplayOutside;
     node.display_constructed_as().outside() != DisplayOutside::None
 }
 
 fn has_clip_path(node: &Node) -> bool {
-    use ::style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::basic_shape::ClipPath;
     node.primary_styles()
         .is_some_and(|styles| !matches!(styles.get_clip_path().clone(), ClipPath::None))
 }
@@ -424,9 +424,9 @@ fn is_svg_canvas_descendant(node: &Node) -> bool {
 }
 
 fn clip_path_edges(node: &Node, [l, t, r, b]: [f32; 4]) -> Option<[f32; 4]> {
-    use ::style::values::computed::basic_shape::ClipPath;
-    use ::style::values::computed::CSSPixelLength;
-    use ::style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
+    use style::values::computed::basic_shape::ClipPath;
+    use style::values::computed::CSSPixelLength;
+    use style::values::generics::basic_shape::{GenericBasicShape, ShapeBox, ShapeGeometryBox};
     let clip_path = node.primary_styles()?.get_clip_path().clone();
     let layout = node.final_layout();
     let reference = |geometry: &ShapeGeometryBox| match geometry {
@@ -522,7 +522,7 @@ fn is_table_root(node: &Node) -> bool {
 /// The table whose grid places a row's cells: the nearest table ancestor, or the anonymous
 /// table blitz wraps around misparented rows and row groups, which keep their DOM parent.
 fn table_root_of<'a>(doc: &'a BaseDocument, node: &Node) -> Option<&'a Node> {
-    use ::style::values::specified::box_::DisplayInside;
+    use style::values::specified::box_::DisplayInside;
     let mut child = node.id();
     let mut parent = doc.get_node(node.parent_id()?)?;
     loop {
@@ -573,7 +573,7 @@ pub(crate) fn table_part_rect(
     node: &Node,
     cell_rect: impl Fn(&Node) -> Option<Rect>,
 ) -> Option<Rect> {
-    use ::style::values::specified::box_::DisplayInside;
+    use style::values::specified::box_::DisplayInside;
     let inside = node.primary_styles()?.clone_display().inside();
     if !matches!(
         inside,
@@ -675,7 +675,7 @@ fn margin_box_rect(doc: &BaseDocument, node: &Node) -> Rect {
 /// a table (grid plus captions), the cells' union for a row or row group, and the node's own
 /// box for a cell or caption. `None` for everything else.
 pub(crate) fn table_part_box_rect(doc: &BaseDocument, node: &Node) -> Option<Rect> {
-    use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+    use style::values::specified::box_::{DisplayInside, DisplayOutside};
     let display = node.primary_styles()?.clone_display();
     let inside = display.inside();
     if inside == DisplayInside::Table {
@@ -758,7 +758,7 @@ pub(crate) fn bounding_rect_for_node(doc: &HtmlDocument, node: &Node) -> Rect {
     let mut ancestor = Some(node);
     while let Some(n) = ancestor {
         if let Some(styles) = n.primary_styles() {
-            use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+            use style::values::specified::box_::{DisplayInside, DisplayOutside};
             let display = styles.clone_display();
             let is_none = display.outside() == DisplayOutside::None
                 && display.inside() == DisplayInside::None;
@@ -888,28 +888,108 @@ struct InlineOrigin {
     /// The root's own scroll offset.
     scroll_x: f32,
     scroll_y: f32,
+    /// Vertical writing-mode rotation matching `blitz-paint`'s `VerticalText`.
+    vertical: Option<VerticalInline>,
     /// The composed ancestor transform, with the viewport scale it was composed at.
     composed: Option<(kurbo::Affine, f64)>,
+}
+
+/// Vertical writing-mode line mapping matching `blitz-paint`'s `VerticalText::line_transform`.
+/// Parley lays inline content out horizontally; vertical writing modes rotate each line 90°
+/// clockwise around the content-box origin and translate it along the physical block axis.
+#[derive(Clone, Copy)]
+struct VerticalInline {
+    block_extent: f32,
+    block_offset: f32,
+    rl: bool,
+}
+
+impl VerticalInline {
+    fn for_root(inline_root: &Node, block_offset: f32) -> Option<Self> {
+        let writing_mode = inline_root.primary_styles()?.writing_mode;
+        if !writing_mode.is_vertical() {
+            return None;
+        }
+        let layout = inline_root.final_layout();
+        let block_extent = (layout.size.width
+            - layout.padding.left
+            - layout.padding.right
+            - layout.border.left
+            - layout.border.right)
+            .max(0.0);
+        Some(Self {
+            block_extent,
+            block_offset,
+            rl: writing_mode.is_vertical_rl(),
+        })
+    }
+
+    fn map_line_rect(
+        self,
+        lx0: f32,
+        ly0: f32,
+        lx1: f32,
+        ly1: f32,
+        block_min: f32,
+        block_max: f32,
+    ) -> (f32, f32, f32, f32) {
+        let block_start = if self.rl {
+            self.block_extent - self.block_offset
+        } else {
+            self.block_offset + block_min + block_max
+        };
+        (block_start - ly1, lx0, block_start - ly0, lx1)
+    }
 }
 
 impl InlineOrigin {
     /// `transformed` false leaves the ancestors' transforms out, for sizes CSSOM View gives
     /// before any transform applies.
-    fn new(doc: &HtmlDocument, inline_root: &Node, transformed: bool) -> Self {
+    fn new(doc: &HtmlDocument, inline_root: &Node, block_offset: f32, transformed: bool) -> Self {
         let root_abs = doc_position(doc, inline_root);
         let root_layout = inline_root.final_layout();
         let scroll = inline_root.scroll_offset();
+        let vertical = VerticalInline::for_root(inline_root, block_offset);
         InlineOrigin {
             x: root_abs.x,
             y: root_abs.y,
             content_x: root_layout.padding.left + root_layout.border.left,
-            content_y: root_layout.padding.top + root_layout.border.top,
+            content_y: root_layout.padding.top
+                + root_layout.border.top
+                + if vertical.is_some() {
+                    0.0
+                } else {
+                    block_offset
+                },
             scroll_x: scroll.x as f32,
             scroll_y: scroll.y as f32,
+            vertical,
             composed: transformed
                 .then(|| composed_transform_for_node(doc.as_ref(), inline_root.id()))
                 .flatten(),
         }
+    }
+
+    /// Viewport bounds of a parley-space rect on a line spanning `block_min..block_max`.
+    fn line_bounds(
+        &self,
+        lx0: f32,
+        ly0: f32,
+        lx1: f32,
+        ly1: f32,
+        block_min: f32,
+        block_max: f32,
+    ) -> (f32, f32, f32, f32) {
+        let (rx0, ry0, rx1, ry1) = match self.vertical {
+            Some(v) => v.map_line_rect(lx0, ly0, lx1, ly1, block_min, block_max),
+            None => (lx0, ly0, lx1, ly1),
+        };
+        self.bounds(
+            self.x + self.content_x + rx0,
+            self.y + self.content_y + ry0,
+            self.x + self.content_x + rx1,
+            self.y + self.content_y + ry1,
+        )
     }
 
     /// Viewport bounds of layout coordinates inside the inline root.
@@ -938,7 +1018,7 @@ const MAX_INLINE_ANCESTOR_STEPS: usize = 32;
 
 /// Whether `styled_id` is positioned out of flow (`position: absolute | fixed`).
 fn is_out_of_flow(base: &BaseDocument, styled_id: NodeId) -> bool {
-    use ::style::properties::generated::longhands::position::computed_value::T as Position;
+    use style::properties::generated::longhands::position::computed_value::T as Position;
     base.get_node(styled_id)
         .and_then(|n| n.primary_styles())
         .is_some_and(|s| {
@@ -1019,7 +1099,7 @@ fn inline_line_rects_for_node(
     let layout = inline.layout(node.tree());
     let lines: Vec<parley::layout::Line<'_, TextBrush>> = layout.lines().collect();
 
-    let origin = InlineOrigin::new(doc, inline_root, transformed);
+    let origin = InlineOrigin::new(doc, inline_root, inline.block_offset, transformed);
     let accepted = |styled_id: NodeId| {
         contributes_to_inline_bounds(base, inline_root.id(), node_id, styled_id)
     };
@@ -1065,11 +1145,17 @@ fn collect_fragment_bounds(
         };
 
         let x_origin = metrics.inline_min_coord + metrics.offset;
-        let x0 = origin.x + origin.content_x + x_origin + fragment.x_start;
-        let x1 = origin.x + origin.content_x + x_origin + fragment.x_end;
-        let y0 = origin.y + origin.content_y + metrics.block_min_coord;
-        let y1 = origin.y + origin.content_y + metrics.block_max_coord;
-        entries.push((fragment.line_index as usize, origin.bounds(x0, y0, x1, y1)));
+        entries.push((
+            fragment.line_index as usize,
+            origin.line_bounds(
+                x_origin + fragment.x_start,
+                metrics.block_min_coord,
+                x_origin + fragment.x_end,
+                metrics.block_max_coord,
+                metrics.block_min_coord,
+                metrics.block_max_coord,
+            ),
+        ));
     }
 }
 
@@ -1081,8 +1167,15 @@ fn collect_item_bounds(
     accepted: &impl Fn(NodeId) -> bool,
 ) {
     for (line_index, line) in lines.iter().enumerate() {
+        let line_metrics = line.metrics();
         for item in line.items() {
-            let Some(bounds) = item_bounds(item, origin, accepted) else {
+            let Some(bounds) = item_bounds(
+                item,
+                origin,
+                line_metrics.block_min_coord,
+                line_metrics.block_max_coord,
+                accepted,
+            ) else {
                 continue;
             };
             entries.push((line_index, bounds));
@@ -1093,6 +1186,8 @@ fn collect_item_bounds(
 fn item_bounds(
     item: parley::layout::PositionedLayoutItem<'_, TextBrush>,
     origin: &InlineOrigin,
+    block_min: f32,
+    block_max: f32,
     accepted: &impl Fn(NodeId) -> bool,
 ) -> Option<(f32, f32, f32, f32)> {
     match item {
@@ -1100,20 +1195,25 @@ fn item_bounds(
             // Glyph-run coordinates include the line's alignment offset.
             let metrics = run.run().font_metrics();
             let baseline = run.baseline();
-            let x0 = origin.x + origin.content_x + run.offset();
-            let x1 = x0 + run.advance();
-            let y0 = origin.y + origin.content_y + baseline - metrics.ascent;
-            let y1 = origin.y + origin.content_y + baseline + metrics.descent;
-            Some(origin.bounds(x0, y0, x1, y1))
+            let lx0 = run.offset();
+            let lx1 = lx0 + run.advance();
+            let ly0 = baseline - metrics.ascent;
+            let ly1 = baseline + metrics.descent;
+            Some(origin.line_bounds(lx0, ly0, lx1, ly1, block_min, block_max))
         }
         parley::layout::PositionedLayoutItem::InlineBox(ibox)
             if ibox.kind == parley::InlineBoxKind::InFlow
                 && !TextLayout::is_margin_spacer(ibox.id)
                 && accepted(NodeId::from_u64(ibox.id)) =>
         {
-            let x0 = origin.x + origin.content_x + ibox.x;
-            let y0 = origin.y + origin.content_y + ibox.y;
-            Some(origin.bounds(x0, y0, x0 + ibox.width, y0 + ibox.height))
+            Some(origin.line_bounds(
+                ibox.x,
+                ibox.y,
+                ibox.x + ibox.width,
+                ibox.y + ibox.height,
+                block_min,
+                block_max,
+            ))
         }
         _ => None,
     }
@@ -1196,28 +1296,55 @@ fn text_node_rect(doc: &BaseDocument, node: &Node) -> Option<Rect> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
+    let scale_f64 = scale as f64;
+    let vertical = VerticalInline::for_root(inline_root, inline.block_offset);
     let anchor = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, range.end, Affinity::Downstream);
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    parley::Selection::new(anchor, focus).geometry_with(layout, |r, _line| {
-        x0 = x0.min(r.x0);
-        y0 = y0.min(r.y0);
-        x1 = x1.max(r.x1);
-        y1 = y1.max(r.y1);
+    parley::Selection::new(anchor, focus).geometry_with(layout, |r, line_index| {
+        let (rx0, ry0, rx1, ry1) = if let Some(v) = vertical {
+            let (bmin, bmax) = layout
+                .get(line_index)
+                .map(|line| {
+                    let m = line.metrics();
+                    (m.block_min_coord / scale, m.block_max_coord / scale)
+                })
+                .unwrap_or((r.y0 as f32 / scale, r.y1 as f32 / scale));
+            let (mx0, my0, mx1, my1) = v.map_line_rect(
+                (r.x0 / scale_f64) as f32,
+                (r.y0 / scale_f64) as f32,
+                (r.x1 / scale_f64) as f32,
+                (r.y1 / scale_f64) as f32,
+                bmin,
+                bmax,
+            );
+            (mx0 as f64, my0 as f64, mx1 as f64, my1 as f64)
+        } else {
+            (
+                r.x0 / scale_f64,
+                r.y0 / scale_f64,
+                r.x1 / scale_f64,
+                r.y1 / scale_f64,
+            )
+        };
+        x0 = x0.min(rx0);
+        y0 = y0.min(ry0);
+        x1 = x1.max(rx1);
+        y1 = y1.max(ry1);
     });
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let scale = scale as f64;
     let root_layout = inline_root.final_layout();
     let origin_x = (root_layout.padding.left + root_layout.border.left) as f64;
-    let origin_y = (root_layout.padding.top + root_layout.border.top + inline.block_offset) as f64;
-    let local = kurbo::Rect::new(
-        origin_x + x0 / scale,
-        origin_y + y0 / scale,
-        origin_x + x1 / scale,
-        origin_y + y1 / scale,
-    );
+    let origin_y = (root_layout.padding.top
+        + root_layout.border.top
+        + if vertical.is_some() {
+            0.0
+        } else {
+            inline.block_offset
+        }) as f64;
+    let local = kurbo::Rect::new(origin_x + x0, origin_y + y0, origin_x + x1, origin_y + y1);
     // Text scrolls with its inline root's content. absolute_position
     // already subtracts the root's own scroll offset; the composed
     // transform maps the unscrolled box, so that branch subtracts it.
@@ -1419,7 +1546,7 @@ fn svg_descendant_rect_for_node(
         let paint_w = svg_w * scale;
         let paint_h = svg_h * scale;
         let position = host.primary_styles()?.get_object_position().clone();
-        use ::style::values::computed::CSSPixelLength;
+        use style::values::computed::CSSPixelLength;
         let off_x = position
             .horizontal
             .resolve(CSSPixelLength::new(content_w - paint_w))
@@ -1759,7 +1886,7 @@ impl DomHandle {
     /// [`offset_metrics`](Self::offset_metrics) without the JS serialization, which host tests
     /// cannot build.
     pub(crate) fn offset_metrics_for(&self, node_id: u32) -> Option<OffsetMetrics> {
-        use ::style::properties::generated::longhands::position::computed_value::T as Position;
+        use style::properties::generated::longhands::position::computed_value::T as Position;
         if self.layout_mode.get() == LayoutMode::Off {
             return None;
         }
@@ -1773,7 +1900,7 @@ impl DomHandle {
             let local_name =
                 |n: &Node| -> Option<String> { n.element_data().map(|e| e.name.local.to_string()) };
             let no_box = |d: ::style::values::specified::box_::Display| {
-                use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
+                use style::values::specified::box_::{DisplayInside, DisplayOutside};
                 d.outside() == DisplayOutside::None && d.inside() == DisplayInside::None
             };
             let has_layout_box = |id: NodeId| -> bool {
@@ -1800,7 +1927,7 @@ impl DomHandle {
             let own_name = local_name(node).unwrap_or_default();
 
             let display_none = node.primary_styles().map(|s| {
-                use ::style::values::specified::box_::DisplayOutside;
+                use style::values::specified::box_::DisplayOutside;
                 s.clone_display().outside() == DisplayOutside::None
             });
             let self_boxless = display_none.unwrap_or(true);
@@ -1829,7 +1956,7 @@ impl DomHandle {
             }
 
             let generates_box = |p: &Node| -> bool {
-                use ::style::values::specified::box_::DisplayOutside;
+                use style::values::specified::box_::DisplayOutside;
                 p.primary_styles()
                     .map(|s| s.clone_display().outside() != DisplayOutside::None)
                     .unwrap_or(false)
