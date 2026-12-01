@@ -42524,8 +42524,7 @@
     "reason": null
   },
   "/shadow-dom/declarative/declarative-shadow-dom-repeats.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/shadow-dom/declarative/declarative-shadow-dom-slot-assignment-serialization.html": {
     "expected": "FAIL",

@@ -12861,5 +12861,9 @@
   "/xhr/xmlhttprequest-sync-block-scripts.html",
   "/xhr/xmlhttprequest-sync-not-hang-scriptloader.html",
   "/xhr/xmlhttprequest-timeout-reused.html",
-  "/xhr/xmlhttprequest-unsent.htm"
+  "/xhr/xmlhttprequest-unsent.htm",
+  "/html/semantics/interactive-elements/the-dialog-element/dialog-closedby-crash.html",
+  "/storage/storagemanager-estimate.https.any.html",
+  "/clipboard-apis/text-write-read/async-writeText-readText.https.html",
+  "/event-timing/event-counts-zero.html"
 ]
