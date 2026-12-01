@@ -60,6 +60,7 @@ import { recordAttributeMutation } from "./mutations/observer.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { cheapHit, layoutMode } from "./layout/cheap.js";
 import { Element, HTMLInputElement } from "./element/index.js";
+import { installShadowRootPrototypeMethods } from "./element/shadow.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -688,6 +689,8 @@ function mintShadowRoot(nodeId: number, info: WrapperInfo): ShadowRootImpl {
   __shadowRootAllowConstruct = true;
   return new ShadowRootImpl(nodeId, info);
 }
+
+installShadowRootPrototypeMethods(ShadowRootImpl.prototype);
 
 // ----- scoped query helpers ---------------------------------------------
 
