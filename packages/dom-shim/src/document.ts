@@ -37,6 +37,7 @@ import {
   opts,
 } from "./state.js";
 import { scrollOffset } from "./layout/scroll.js";
+import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
   elemNs,
   xmlOwned,
@@ -277,6 +278,38 @@ type ForeignDocumentMethod =
   | "querySelectorAll"
   | "getElementById"
   | "getElementsByTagName";
+const DOCTYPE_KEYWORD_RE = /^\s*(public|system)/i;
+const QUOTED_ID_RE = /^\s*("([^"]*)"|'([^']*)')/;
+
+// The public and system identifiers of a `<!doctype ...>` tail, in either the
+// `PUBLIC "p" "s"` or `SYSTEM "s"` form.
+function parseDoctypeIdentifiers(rest: string): { publicId: string; systemId: string } {
+  const keyword = DOCTYPE_KEYWORD_RE.exec(rest);
+  if (!keyword) return { publicId: "", systemId: "" };
+  let after = rest.slice(keyword[0].length);
+  const first = QUOTED_ID_RE.exec(after);
+  if (!first) return { publicId: "", systemId: "" };
+  const value = first[2] ?? first[3] ?? "";
+  after = after.slice(first[0].length);
+  if ((keyword[1] ?? "").toLowerCase() !== "public") return { publicId: "", systemId: value };
+  const second = QUOTED_ID_RE.exec(after);
+  return { publicId: value, systemId: second?.[2] ?? second?.[3] ?? "" };
+}
+
+// HTML §13.2.6.4.1: a non-`html` name is quirks mode, as is the HTML 4.01
+// Transitional public identifier when no system identifier follows it.
+function doctypeCompatMode(
+  name: string,
+  publicId: string,
+  systemId: string,
+): "CSS1Compat" | "BackCompat" {
+  if (name !== "html") return "BackCompat";
+  if (publicId === "" || systemId !== "") return "CSS1Compat";
+  return /^-\/\/w3c\/\/dtd html 4\.01 transitional\/\//i.test(publicId)
+    ? "BackCompat"
+    : "CSS1Compat";
+}
+
 // DOMPurify calls document.getElementsByTagName on a parsed document, which
 // must not answer from the live DOM. Such a receiver (a registered parsed
 // document) answers with its own method. It isn't a DocumentImpl, whatever the
@@ -410,6 +443,7 @@ function parseFontLoadRequest(
 class DocumentImpl extends NodeBase implements Idl.Document {
   // Storage behind the childNodes, doctype and implementation accessors.
   declare _doctype: DocumentTypeNode | undefined;
+  declare _writtenDoctype: { name: string; publicId: string; systemId: string } | null | undefined;
   declare _docChildNodes: NodeListCls<NodeBase> | undefined;
   declare _doctypeMarker: string | null;
   declare _implementation: DOMImplementationCls | undefined;
@@ -513,7 +547,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return documentCharacterSet();
   }
   get contentType() {
-    return "text/html";
+    return opts?.contentType || "text/html";
   }
   // A Document's ownerDocument is null. NodeBase's default would return
   // the live document itself.
@@ -549,13 +583,18 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     cookieWrites.push(raw);
   }
   // Blitz drops doctypes during parse, so keep a synthetic node for this document.
-  get doctype(): DocumentTypeNode {
+  get doctype(): DocumentTypeNode | null {
+    const info = this._writtenDoctype !== undefined ? this._writtenDoctype : opts?.doctypeInfo;
+    // A null hint says the source has no doctype; undefined keeps the
+    // marker-based fallback for callers that do not pass the hint.
+    if (info === null && !this._doctypeMarker) return null;
     if (!this._doctype) {
+      const { name, publicId, systemId } = info ?? { name: "html", publicId: "", systemId: "" };
       const synth: DocumentTypeNode = Object.create(DocumentTypeNode.prototype);
       Object.defineProperty(synth, "_info", {
         value: {
           nodeType: DOCTYPE_NODE,
-          nodeName: "html",
+          nodeName: name,
           localName: "",
           nodeValue: "",
         },
@@ -566,20 +605,21 @@ class DocumentImpl extends NodeBase implements Idl.Document {
         enumerable: false,
       });
       Object.defineProperty(synth, "name", {
-        value: "html",
+        value: name,
         enumerable: false,
       });
       Object.defineProperty(synth, "publicId", {
-        value: "",
+        value: publicId,
         enumerable: false,
       });
       Object.defineProperty(synth, "systemId", {
-        value: "",
+        value: systemId,
         enumerable: false,
       });
       Object.defineProperty(this, "_doctype", {
         value: synth,
-        writable: false,
+        writable: true,
+        configurable: true,
         enumerable: false,
       });
       syntheticParent.set(synth, this);
@@ -609,7 +649,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           if (doctypeIdx < 0) doctypeIdx = wasmKids.length;
         }
         const doctype = self.doctype;
-        if (syntheticParent.get(doctype) !== self) return wasmKids;
+        if (!doctype || syntheticParent.get(doctype) !== self) return wasmKids;
         return [...wasmKids.slice(0, doctypeIdx), doctype, ...wasmKids.slice(doctypeIdx)];
       });
       Object.defineProperty(this, "_docChildNodes", {
@@ -1226,6 +1266,23 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const host = body || this.documentElement;
     return host ? { host, before: null } : null;
   }
+  // document.write() after document.open() may begin with the document's doctype. The
+  // first non-empty write decides the compat mode; a write without a doctype is quirks.
+  _applyWrittenDoctype(markup: string): void {
+    const trimmed = markup.replace(/^(?:\s|<!--[\s\S]*?-->)+/, "");
+    if (trimmed.length === 0) return;
+    this._awaitingDoctype = false;
+    const match = /^<!doctype(?:\s+([^\s>]+)|([^\s>]+))?([^>]*)>/i.exec(trimmed);
+    if (!match) {
+      this._writtenCompatMode = "BackCompat";
+      return;
+    }
+    const name = (match[1] ?? match[2] ?? "").toLowerCase();
+    const { publicId, systemId } = parseDoctypeIdentifiers(match[3] ?? "");
+    this._writtenDoctype = { name, publicId, systemId };
+    this._writtenCompatMode = doctypeCompatMode(name, publicId, systemId);
+    this._doctype = undefined;
+  }
   // Limitation: write() runs after parse rather than feeding a live HTML parser
   // stream, so it parses complete fragments and inserts them at the script's
   // parent (or body). It must not throw: a throw stops the rest of the
@@ -1234,6 +1291,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     try {
       const markup = args.join("");
       if (!markup) return;
+      if (this._awaitingDoctype) this._applyWrittenDoctype(markup);
       const target = this._resolveWriteInsertionPoint();
       if (!target) return;
       withCustomElementReactions(() => {
@@ -1247,8 +1305,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           const id = scripts[i]?._id;
           if (typeof id === "number") markWrittenScript(id);
         }
+        const inserted: NodeBase[] = [];
         while (tmp.firstChild) {
-          target.host.insertBefore(tmp.firstChild, target.before);
+          const child = tmp.firstChild;
+          inserted.push(child);
+          target.host.insertBefore(child, target.before);
+        }
+        // HTML document.write() parses with declarative shadow roots enabled.
+        // Run after insertion so a top-level `<template shadowrootmode>` attaches
+        // to `target.host` rather than the throwaway `tmp` wrapper.
+        let hasTopLevelDsd = false;
+        for (const child of inserted) {
+          if (child.nodeType !== ELEMENT_NODE) continue;
+          const el = child as Element;
+          if (el.localName === "template" && el.hasAttribute("shadowrootmode")) {
+            hasTopLevelDsd = true;
+          } else {
+            applyDeclarativeShadowRoots(el);
+          }
+        }
+        if (hasTopLevelDsd && target.host.nodeType === ELEMENT_NODE) {
+          applyDeclarativeShadowRoots(target.host as Element);
         }
       });
     } catch {}
@@ -1258,16 +1335,37 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
   open() {
     this._reopened = true;
+    this._awaitingDoctype = true;
+    this._writtenDoctype = null;
+    this._writtenCompatMode = "CSS1Compat";
+    if (this._doctype) syntheticParent.delete(this._doctype);
+    this._doctype = undefined;
+    if (this._doctypeMarker) {
+      const marker = this._doctypeMarker;
+      try {
+        for (const cid of dom.childIds(this._id)) {
+          const n = nodeFor(cid);
+          if (n && n.nodeType === COMMENT_NODE && n.nodeValue === marker) {
+            dom.removeNode(cid);
+            break;
+          }
+        }
+      } catch {}
+    }
+    this._doctypeMarker = null;
     this._writeAnchors.clear();
     return this;
   }
   close() {
     if (!this._reopened) return;
     this._reopened = false;
+    this._awaitingDoctype = false;
     getInternalState().documentReopened = true;
   }
   // Armed by open(), consumed by close().
   _reopened = false;
+  _awaitingDoctype = false;
+  _writtenCompatMode: "CSS1Compat" | "BackCompat" | undefined = undefined;
   // Tracks the fixed `nextSibling` anchor for each active `<script>` calling
   // `document.write()` so sequential writes stay in document order.
   _writeAnchors = new Map<number, NodeBase | null>();
@@ -2795,6 +2893,13 @@ const sharedDocumentMembers: Pick<Idl.Document, SharedDocumentMember> &
   SharedDocumentTypeGaps &
   ThisType<DocumentImpl | DetachedDocument> = {
   get compatMode() {
+    // Only the live document knows the parser's mode; created documents are
+    // always no-quirks.
+    if (this === liveDocument()) {
+      const live = this as DocumentImpl;
+      if (live._writtenCompatMode !== undefined) return live._writtenCompatMode;
+      if (opts?.compatMode === "BackCompat") return "BackCompat";
+    }
     return "CSS1Compat";
   },
   // The response's Last-Modified header isn't kept, so this is the current

@@ -82,6 +82,7 @@ export interface NavigateOptions {
   };
   bindingNames?: string[];
   charset?: string;
+  contentType?: string;
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;
@@ -95,6 +96,8 @@ export interface NavigateOptions {
     startTime: number;
     duration: number;
   }>;
+  // Whether the document's COOP/COEP headers made it cross-origin isolated.
+  crossOriginIsolated?: boolean;
   darkColorScheme?: boolean;
   ttyUaCss?: number;
   ttyCss?: string;
@@ -188,6 +191,16 @@ export interface IframeContentParams {
   // The child document's active restrictions. A facade without allow-scripts keeps no inline
   // handlers, because it is parsed in the embedder's realm.
   sandbox: SandboxRestrictions;
+  // The doctype of the child's own parse input. The HTML snapshot in `html` drops it, so the
+  // identifiers a document type needs arrive here; null when the document declares none.
+  doctype?: IframeDoctype | null;
+}
+
+/** A leading doctype's identifiers, as a DocumentType reports them: absent ids are "". */
+export interface IframeDoctype {
+  name: string;
+  publicId: string;
+  systemId: string;
 }
 
 export interface FrameBitmapParams {

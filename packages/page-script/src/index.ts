@@ -2201,6 +2201,71 @@ function pickDomParserMime(contentType: string | null | undefined) {
   return "text/html";
 }
 
+// The media type of a Content-Type header without parameters, lowercased, or
+// null when the header is absent or empty. `document.contentType` reports this
+// form, not the DOMParser type the tree was built with.
+function mediaTypeEssence(contentType: string | null | undefined): string | null {
+  if (typeof contentType !== "string" || contentType.trim().length === 0) return null;
+  return contentType.split(";")[0].trim().toLowerCase() || null;
+}
+
+interface DocumentDoctypeInfo {
+  name: string;
+  publicId: string;
+  systemId: string;
+}
+
+// The doctype is at the start of the source, so a bounded prefix finds it without
+// decoding the whole document before the source is released.
+const DOCTYPE_SCAN_BYTES = 4096;
+// Skips the BOM (which `\s` matches), an XML declaration, comments and whitespace,
+// then reads `<!DOCTYPE name [PUBLIC "p" ["s"] | SYSTEM "s"]>`. The comment body is
+// tempered so repeated empty comments cannot backtrack quadratically.
+const LEADING_DOCTYPE =
+  /^(?:\s|<\?xml[^>]*\?>|<!--(?:(?!-->)[\s\S])*-->)*<!doctype(?:\s+([^\s>]+))?([^>]*)>/i;
+
+// The source's leading doctype, parsed like parser.ts's leadingDoctype. HTML
+// lowercases the name; XML/XHTML keeps it, because the tokenizer is case-sensitive.
+function leadingDoctypeInfo(
+  source: NavigateSource,
+  docContentType: string,
+): DocumentDoctypeInfo | null {
+  let prefix: string;
+  try {
+    prefix = new TextDecoder().decode(source.utf8.subarray(0, DOCTYPE_SCAN_BYTES));
+  } catch {
+    return null;
+  }
+  const match = LEADING_DOCTYPE.exec(prefix);
+  if (!match) return null;
+  const rest = match[2] ?? "";
+  const quoted = (text: string) => /^\s*("([^"]*)"|'([^']*)')/.exec(text);
+  let publicId = "";
+  let systemId = "";
+  const keyword = /^\s*(public|system)/i.exec(rest);
+  if (keyword) {
+    let after = rest.slice(keyword[0].length);
+    const first = quoted(after);
+    if (first) {
+      const value = first[2] ?? first[3] ?? "";
+      after = after.slice(first[0].length);
+      if ((keyword[1] ?? "").toLowerCase() === "public") {
+        publicId = value;
+        const second = quoted(after);
+        if (second) systemId = second[2] ?? second[3] ?? "";
+      } else {
+        systemId = value;
+      }
+    }
+  }
+  const name = match[1] ?? "";
+  return {
+    name: docContentType === "text/html" ? name.toLowerCase() : name,
+    publicId,
+    systemId,
+  };
+}
+
 // Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old
 // position is cleared. A node with no recorded rect forces one full frame.
 const inkRects = new Map<number, number[]>();
@@ -3918,7 +3983,11 @@ const EMPTY_DOCUMENT = "<html><head></head><body></body></html>";
 
 /** The navigate source: the engine's, or one built from `html` when the caller sent a string. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
-  if (typeof html === "object" && html !== null) return html;
+  if (typeof html === "object" && html !== null) {
+    // An empty source is the unparsed blank document; parse the canonical empty tree so it
+    // still has html, head and body.
+    return html.utf8.byteLength > 0 ? html : navigateSourceOf(EMPTY_DOCUMENT);
+  }
   return navigateSourceOf(typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT);
 }
 
@@ -3983,6 +4052,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.navigateStarted = true;
     startCycleCollector();
     const safeUrl = typeof url === "string" ? url : "about:blank";
+    // An unparsed blank document, such as the initial about:blank or an empty response body, is
+    // no-quirks even though it has no doctype.
+    const blankDocument =
+      (typeof html === "string" ? html.length === 0 : !html || html.utf8.byteLength === 0) ||
+      safeUrl === "about:blank" ||
+      safeUrl === "";
     let source: NavigateSource | null = navigateSourceFor(html);
     if (startupCdpDebug) logNavigateInput(source, safeUrl);
     const initialCookies =
@@ -4153,6 +4228,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "parse");
 
     const sourceDoctype = source.doctype;
+    const docContentType = mediaTypeEssence(navigateOptions?.contentType) || "text/html";
+    const doctypeInfo = leadingDoctypeInfo(source, docContentType);
+    // XML/XHTML is always no-quirks. So is an unparsed blank document, which has no doctype to
+    // inspect; a parsed HTML document without one is quirks.
+    const compatMode: "CSS1Compat" | "BackCompat" =
+      blankDocument || docContentType !== "text/html" || doctypeInfo !== null
+        ? "CSS1Compat"
+        : "BackCompat";
     const marker = sourceDoctype
       ? `__kitesurf_doctype_${Math.random().toString(36).slice(2)}__`
       : null;
@@ -4227,6 +4310,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         formsAllowed: state.sandbox.forms,
         topNavigationAllowed: state.sandbox.topNavigation,
         doctypeMarker: marker,
+        contentType: docContentType,
+        compatMode,
+        doctypeInfo,
         userAgent: startupUserAgent,
         referrer: startupReferrer,
         canonicalizeInlineStyle: (css: string) => {
@@ -4467,7 +4553,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       for (const seed of navigateOptions?.resourceTimings ?? []) addResourceTiming(seed);
       for (const seed of startupResourceTimings(safeUrl)) addResourceTiming(seed);
     }
-    installGlobals(state.document, state.window, built, { resourceTimings });
+    installGlobals(state.document, state.window, built, {
+      resourceTimings,
+      crossOriginIsolated: navigateOptions?.crossOriginIsolated === true,
+    });
     startParserStylePreloads();
     preinstallStaticIframes();
     ksSpan("dom.mark_engine_functions", null, () =>
@@ -5351,6 +5440,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       mimeType,
       crossOrigin,
       sandbox,
+      doctype,
     } = params ?? {};
     const iframeElement = state.resolveNodeId?.(ownerBackendNodeId);
     if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
@@ -5393,6 +5483,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const parserMime = pickDomParserMime(mimeType);
         contentDoc = parser.parseFromString(sourceHtml, parserMime);
         if (contentDoc) (contentDoc as any)._mutable = true;
+        // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
+        // arrives separately for isEqualNode to compare.
+        if (contentDoc && doctype) {
+          (contentDoc as { __ksSetDoctype?: (doctype: unknown) => void }).__ksSetDoctype?.(doctype);
+        }
         // A facade parsed here must not keep an inline handler from a script-disabled child.
         if (contentDoc && sandbox && !sandbox.scripts) stripInlineHandlers(contentDoc);
         // An initial about:blank child inherits its creator's referrer.
