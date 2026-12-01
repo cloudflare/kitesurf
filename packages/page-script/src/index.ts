@@ -3212,12 +3212,16 @@ function toggleDetailsFromSummary(targetEl: MouseTarget): void {
     }
   }
   if (firstSummary !== summary) return;
-  if (details.hasAttribute("open")) details.removeAttribute("open");
+  const wasOpen = details.hasAttribute("open");
+  if (wasOpen) details.removeAttribute("open");
   else details.setAttribute("open", "");
   try {
     __ks_dispatchTrusted(
       details,
-      new (shimEventCtor("Event"))("toggle", { bubbles: false, cancelable: false }),
+      new (shimEventCtor("ToggleEvent"))("toggle", {
+        oldState: wasOpen ? "open" : "closed",
+        newState: wasOpen ? "closed" : "open",
+      }),
     );
   } catch {}
 }
@@ -7942,6 +7946,14 @@ function queryDomSetViewport(
   try {
     pageState.dom.setViewport(viewportWidth, viewportHeight);
     setScrollOffset(state.scrollX, state.scrollY);
+    if (dimsChanged) {
+      try {
+        ksInternals.notifyMediaQueryLists?.();
+      } catch {}
+      try {
+        ksInternals.notifyVisualViewport?.();
+      } catch {}
+    }
     return {
       ok: true,
       width: viewportWidth,
