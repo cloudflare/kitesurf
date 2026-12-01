@@ -8,6 +8,7 @@
 use crate::DomHandle;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -274,6 +275,43 @@ fn writes_the_xml_namespace_with_its_reserved_prefix_and_never_declares_it() {
     assert_eq!(
         dom.serialize_xml(svg, &scripted(svg, "abc:foo", "abc", "foo", XML_NS)),
         r#"<svg xmlns="http://www.w3.org/2000/svg" xml:foo="test"/>"#
+    );
+}
+
+#[test]
+fn writes_the_elements_own_prefix_and_declares_it_where_it_is_new() {
+    let dom = fixture();
+
+    // A prefixed element keeps its prefix even when the default namespace would name it, and
+    // the declaration goes right after the name.
+    let br = dom.create_element_ns(XHTML_NS, "html:br");
+    assert_eq!(
+        dom.serialize_xml(br, ""),
+        r#"<html:br xmlns:html="http://www.w3.org/1999/xhtml" />"#
+    );
+
+    // A prefix an ancestor bound to another namespace is redeclared on the element that needs it.
+    let root = dom.create_element_ns("", "root");
+    let child = dom.create_element_ns("uri1", "p:child");
+    assert!(dom.append_child_node(root, child));
+    assert!(dom.set_attribute(root, "xmlns:p", "uri2"));
+    assert_eq!(
+        dom.serialize_xml(root, &scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS)),
+        r#"<root xmlns:p="uri2"><p:child xmlns:p="uri1"/></root>"#
+    );
+}
+
+#[test]
+fn generates_a_prefix_when_the_element_declares_its_own_for_another_namespace() {
+    let dom = fixture();
+
+    // The element's own xmlns:p names another namespace, so p cannot be reused and would clash
+    // with that declaration; a generated prefix takes its place.
+    let root = dom.create_element_ns("uri1", "p:root");
+    assert!(dom.set_attribute(root, "xmlns:p", "uri2"));
+    assert_eq!(
+        dom.serialize_xml(root, &scripted(root, "xmlns:p", "xmlns", "p", XMLNS_NS)),
+        r#"<ns1:root xmlns:ns1="uri1" xmlns:p="uri2"/>"#
     );
 }
 

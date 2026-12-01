@@ -7185,8 +7185,7 @@
     "reason": "The Ahem web font from @import does not load, so font metrics come from the fallback font since blitz 0.3.0-beta.5. Beta.4 measured zero for the missing family, which passed by accident."
   },
   "/css/css-values/rch-invalidation.html": {
-    "expected": "FAIL",
-    "reason": "The Ahem web font from @import does not load, so font metrics come from the fallback font since blitz 0.3.0-beta.5. Beta.4 measured zero for the missing family, which passed by accident."
+    "expected": "PASS"
   },
   "/css/css-values/rem-root-font-size-restyle-1.html": {
     "expected": "PASS",
@@ -11666,8 +11665,7 @@
     "expected": "PASS"
   },
   "/domparsing/innerhtml-03.xhtml": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/domparsing/innerhtml-04.html": {
     "expected": "PASS",
@@ -17086,8 +17084,7 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/lang-xmllang-01.html": {
-    "expected": "FAIL",
-    "reason": "xml:lang attribute not exposed to :lang() pseudo-class resolution. Test sets xml:lang via setAttributeNS(XML, ...) and expects :lang(en) selectors to match. Our blitz-dom only checks lang attribute. Per HTML spec, xml:lang is informational unless the document is XML \u2014 but :lang() in real browsers reads either. Pixel diff 45022 spans 7 affected paragraphs."
+    "expected": "PASS"
   },
   "/html/dom/elements/global-attributes/lang-xyzzy.html": {
     "expected": "PASS",
@@ -18738,8 +18735,7 @@
     "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/basic.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/css-import-in-worker.any.html": {
     "expected": "TIMEOUT",
@@ -21068,8 +21064,7 @@
     "expected": "PASS"
   },
   "/user-timing/measure_exception.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure_exceptions_navigation_timing.html": {
     "expected": "PASS"
@@ -24034,132 +24029,100 @@
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a01.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003a02.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003a03.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003a04.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003a05.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003a06.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b01.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b02.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b03.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b04.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b05.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b06.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b07.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b08.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b09.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b10.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b11.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003b12.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c01.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c02.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c03.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c04.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c05.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c06.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c07.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003c08.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003d01.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003d02.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003d03.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003d04.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003d05.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003d06.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-003e01.xht": {
     "expected": "FAIL",
@@ -24242,32 +24205,25 @@
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-017.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-018.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-019.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-020.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-021.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-022.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-023.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/fixed-table-layout-025.xht": {
     "expected": "FAIL",
@@ -24374,8 +24330,7 @@
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-004b.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/separated-border-model-004c.xht": {
     "expected": "FAIL",

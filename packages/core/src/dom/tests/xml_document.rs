@@ -213,7 +213,7 @@ fn the_document_keeps_names_namespaces_and_prefixes() {
             "<!-- lead -->".to_string(),
             concat!(
                 r#"<r xmlns="urn:d" xmlns:p="urn:p" a="1" p:b="2" xml:lang="en">"#,
-                r#"<x xmlns="urn:p"><y xmlns="">t&amp;&lt;c&gt;</y></x><!-- in --></r>"#,
+                r#"<p:x><y xmlns="">t&amp;&lt;c&gt;</y></p:x><!-- in --></r>"#,
             )
             .to_string(),
         ]
@@ -224,10 +224,7 @@ fn the_document_keeps_names_namespaces_and_prefixes() {
 #[test]
 fn entity_replacement_text_builds_elements() {
     let dom = parse(r#"<!DOCTYPE r [<!ENTITY e "<p:i xmlns:p='urn:p'>v</p:i>">]><r>&e;</r>"#);
-    assert_eq!(
-        serialized(&dom),
-        [r#"<r><i xmlns="urn:p" xmlns:p="urn:p">v</i></r>"#]
-    );
+    assert_eq!(serialized(&dom), [r#"<r><p:i xmlns:p="urn:p">v</p:i></r>"#]);
     assert_eq!(element_names(&dom), ["{}r", "p:{urn:p}i"]);
 }
 
@@ -307,7 +304,7 @@ fn import_subtree_keeps_names_and_lists_the_copied_elements() {
     );
     assert_eq!(
         dest.serialize_xml(copied[0], ""),
-        r#"<x xmlns="urn:p" xml:id="a">t<y xmlns=""/></x>"#
+        r#"<p:x xmlns:p="urn:p" xml:id="a">t<y/></p:x>"#
     );
     assert!(dest.import_subtree(&dest, copied[0]).is_empty());
 }
