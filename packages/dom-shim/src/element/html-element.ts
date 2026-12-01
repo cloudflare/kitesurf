@@ -151,7 +151,6 @@ class HTMLElement extends Element implements Idl.HTMLElement {
 const HTMLElementProto = HTMLElement.prototype;
 defineReflectedString(HTMLElementProto, "title", "title");
 defineReflectedString(HTMLElementProto, "lang", "lang");
-defineReflectedString(HTMLElementProto, "slot", "slot");
 defineReflectedString(HTMLElementProto, "autocapitalize", "autocapitalize");
 defineReflectedEnum(HTMLElementProto, "dir", "dir", ["ltr", "rtl", "auto"]);
 defineReflectedEnum(HTMLElementProto, "inputMode", "inputmode", [
