@@ -26,6 +26,11 @@ import { effectiveExtraHeaders } from "./network.ts";
 const WORKER_TARGET_ID_LABEL_CHARS = 8;
 const MAX_WORKER_URL_PREVIEW_CHARS = 80;
 export const MAX_PENDING_WORKER_MESSAGES = 256;
+// One worker that already holds an isolate slot may buffer past the per-worker
+// cap because it drains on the next turn, so the connection-wide cap has to sit
+// above a single worker's allowance and only bound the case of many queued
+// workers buffering at once.
+export const MAX_TOTAL_PENDING_WORKER_MESSAGES = MAX_PENDING_WORKER_MESSAGES * 4;
 
 export interface WorkerOwner {
   target: TargetState;
@@ -107,6 +112,8 @@ export class DedicatedWorkers {
   private workers = new Map<string, WorkerEntry>();
   private targetEpochs = new Map<string, number>();
   private frameEpochs = new Map<string, number>();
+  // Buffered messages across every unstarted worker on this connection.
+  private totalPendingMessages = 0;
 
   constructor(
     private readonly budget: DynamicWorkerBudget,
@@ -160,10 +167,14 @@ export class DedicatedWorkers {
     }
     if (event === "kitesurf.workerPostMessage") {
       if (!entry.started) {
-        if (entry.lease === null && entry.pending.length >= MAX_PENDING_WORKER_MESSAGES) {
+        if (
+          (entry.lease === null && entry.pending.length >= MAX_PENDING_WORKER_MESSAGES) ||
+          this.totalPendingMessages >= MAX_TOTAL_PENDING_WORKER_MESSAGES
+        ) {
           this.kill(entry, "", "Worker message queue limit exceeded before startup");
           return;
         }
+        this.totalPendingMessages += 1;
         entry.pending.push(params.data);
         return;
       }
@@ -365,6 +376,7 @@ export class DedicatedWorkers {
         }
         const pending = entry.pending;
         entry.pending = [];
+        this.totalPendingMessages -= pending.length;
         for (const data of pending) this.deliver(entry, data);
       } catch (err) {
         if (entry.dead) return;
@@ -449,6 +461,7 @@ export class DedicatedWorkers {
   private retire(entry: WorkerEntry, reason: string, gone = false): void {
     if (entry.dead) return;
     entry.dead = true;
+    this.totalPendingMessages -= entry.pending.length;
     entry.pending = [];
     entry.cancelWait?.();
     entry.cancelWait = null;

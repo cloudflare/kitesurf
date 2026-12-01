@@ -28,7 +28,11 @@ vi.mock("../src/eval/dedicated-worker.ts", () => ({
   },
 }));
 
-import { DedicatedWorkers, MAX_PENDING_WORKER_MESSAGES } from "../src/cdp/dedicated-workers.ts";
+import {
+  DedicatedWorkers,
+  MAX_PENDING_WORKER_MESSAGES,
+  MAX_TOTAL_PENDING_WORKER_MESSAGES,
+} from "../src/cdp/dedicated-workers.ts";
 import {
   DynamicWorkerBudget,
   MAX_DYNAMIC_WORKERS,
@@ -224,6 +228,55 @@ describe("DedicatedWorkers", () => {
     expect(spawned[0]!.deliverMessage).toHaveBeenCalledTimes(total);
     expect(spawned[0]!.deliverMessage).toHaveBeenNthCalledWith(1, 0);
     expect(spawned[0]!.deliverMessage).toHaveBeenNthCalledWith(total, total - 1);
+  });
+
+  it("bounds buffered messages across every queued worker on the connection", async () => {
+    vi.useFakeTimers();
+    const { workers, create, ctx, owner, delivered } = setup();
+    const cap = MAX_DYNAMIC_WORKERS - 3;
+    for (let id = 1; id <= cap; id++) create(id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Several queued workers share one connection-wide buffer, each staying under
+    // the per-worker cap so only the connection-wide cap can reject.
+    const queued = MAX_TOTAL_PENDING_WORKER_MESSAGES / MAX_PENDING_WORKER_MESSAGES;
+    for (let i = 1; i <= queued; i++) create(cap + i);
+    for (let i = 0; i < MAX_TOTAL_PENDING_WORKER_MESSAGES; i++) {
+      const workerId = cap + (i % queued) + 1;
+      workers.handle(ctx, owner, "kitesurf.workerPostMessage", { workerId, data: i });
+    }
+    expect(delivered).toEqual([]);
+
+    // One more buffered message for any worker would exceed the shared cap.
+    workers.handle(ctx, owner, "kitesurf.workerPostMessage", { workerId: cap + 1, data: "over" });
+    expect(delivered).toContainEqual(
+      expect.objectContaining({
+        workerId: cap + 1,
+        type: "error",
+        message: "Worker message queue limit exceeded before startup",
+      }),
+    );
+    expect(delivered).toContainEqual({ workerId: cap + 1, type: "closed" });
+  });
+
+  it("keeps one queued worker at 255 buffered messages alive", async () => {
+    vi.useFakeTimers();
+    const { workers, create, ctx, owner, delivered } = setup();
+    const cap = MAX_DYNAMIC_WORKERS - 3;
+    for (let id = 1; id <= cap; id++) create(id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    create(cap + 1);
+    for (let i = 0; i < MAX_PENDING_WORKER_MESSAGES - 1; i++) {
+      workers.handle(ctx, owner, "kitesurf.workerPostMessage", { workerId: cap + 1, data: i });
+    }
+    expect(delivered).toEqual([]);
+
+    // Freeing a slot starts the worker and drains every buffered message.
+    workers.handle(ctx, owner, "kitesurf.workerTerminate", { workerId: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawned).toHaveLength(cap + 1);
+    expect(spawned[cap]!.deliverMessage).toHaveBeenCalledTimes(MAX_PENDING_WORKER_MESSAGES - 1);
   });
 
   it("keeps workers of different documents apart even with equal ids", async () => {
