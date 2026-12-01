@@ -57,7 +57,10 @@ for (const [wrapperDisplay, childHeight, expectedHeight] of [
   test(`percentage heights cross inline shadow hosts: ${wrapperDisplay}, ${childHeight}`, async ({
     page,
   }) => {
-    await setContent(page, `<div style="height: 120px; width: 600px"><x-host></x-host></div>`);
+    await setContent(
+      page,
+      `<!doctype html><div style="height: 120px; width: 600px"><x-host></x-host></div>`,
+    );
     const height = await page.evaluate(
       (display, height) => {
         const root = document.querySelector("x-host")!.attachShadow({ mode: "open" });

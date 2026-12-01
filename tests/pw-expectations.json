@@ -2133,8 +2133,7 @@
     "reason": "takes about 29s of its 30s timeout"
   },
   "selectors-css.spec.ts::should work with wrong-case id": {
-    "expected": "FAIL",
-    "reason": "Error: page.$eval: Failed to find element matching selector \"#hello\""
+    "expected": "PASS"
   },
   "selectors-frame.spec.ts::click should survive frame reattach": {
     "expected": "SKIP",

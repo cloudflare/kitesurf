@@ -10,7 +10,7 @@ test("inline SVG fills its box and paints text", async ({ page }) => {
   await page.setViewport({ width: 420, height: 500 });
   await setContent(
     page,
-    `<style>body { margin: 0; background: #fff }</style>
+    `<!doctype html><style>body { margin: 0; background: #fff }</style>
      <div style="width:400px"><svg id="css-sized" viewBox="0 0 100 50" style="width:400px"><rect width="100" height="50" fill="#00aa00"/></svg></div>
      <div style="width:400px"><svg id="ratio-only" viewBox="0 0 100 50"><rect width="100" height="50" fill="#0000cc"/></svg></div>
      <div style="width:400px"><svg id="with-text" viewBox="0 0 200 40" style="width:400px"><text x="0" y="30" font-size="30" fill="#cc0000">TEXT</text></svg></div>`,
