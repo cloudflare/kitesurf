@@ -1236,8 +1236,7 @@
     "reason": null
   },
   "/css/css-backgrounds/parsing/background-image-computed.sub.html": {
-    "expected": "FAIL",
-    "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
+    "expected": "PASS"
   },
   "/css/css-backgrounds/parsing/background-image-invalid.html": {
     "expected": "PASS",
@@ -4927,12 +4926,10 @@
     "reason": null
   },
   "/css/css-page/cssom/page-001.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-page/cssom/page-002.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-page/inheritance.html": {
     "expected": "PASS",
@@ -8840,8 +8837,7 @@
     "reason": null
   },
   "/css/cssom/CSSStyleSheet-constructable-baseURL.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/CSSStyleSheet-constructable-concat.html": {
     "expected": "PASS",
@@ -8860,8 +8856,7 @@
     "reason": null
   },
   "/css/cssom/CSSStyleSheet-constructable-duplicate.html": {
-    "expected": "FAIL",
-    "reason": "2/4 subtests pass (cascade-position for duplicate sheets in the Document). Remaining 2 need attachShadow for the ShadowRoot variants \u2014 Shadow DOM is out of scope per AGENTS.md."
+    "expected": "PASS"
   },
   "/css/cssom/CSSStyleSheet-constructable-insertRule-base-uri.html": {
     "expected": "PASS",
@@ -8876,8 +8871,7 @@
     "reason": "new CSSStyleSheet() + replace/replaceSync + adoptedStyleSheets actually applies via the hidden-<style> mirror so getComputedStyle reflects the adopted CSS. Phase 3."
   },
   "/css/cssom/CSSStyleSheet-constructable-replace-on-regular-sheet.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/CSSStyleSheet-constructable-replace-thenable.html": {
     "expected": "PASS",
@@ -8985,12 +8979,10 @@
     "reason": "insertRule throws DOMException('SyntaxError') on multi-rule, trailing-garbage, or unbalanced input. Added __parseSingleRuleOrThrow."
   },
   "/css/cssom/medialist-interfaces-001.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/medialist-interfaces-002.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/medialist-interfaces-004.html": {
     "expected": "PASS",
@@ -11837,9 +11829,7 @@
     "timeout": 60000
   },
   "/editing/run/fontname.html?1-1000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/fontname.html?1001-2000": {
     "expected": "FAIL",
@@ -11852,9 +11842,7 @@
     "timeout": 15000
   },
   "/editing/run/fontsize.html?1-1000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/fontsize.html?1001-2000": {
     "expected": "FAIL",
@@ -11912,9 +11900,7 @@
     "timeout": 15000
   },
   "/editing/run/forwarddelete.html?1-1000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/forwarddelete.html?1001-2000": {
     "expected": "FAIL",
@@ -11967,9 +11953,7 @@
     "timeout": 15000
   },
   "/editing/run/inserthorizontalrule.html": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/inserthtml.html": {
     "expected": "FAIL",
@@ -12007,9 +11991,7 @@
     "timeout": 15000
   },
   "/editing/run/insertparagraph.html?1001-2000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/insertparagraph.html?2001-3000": {
     "expected": "FAIL",
@@ -12087,9 +12069,7 @@
     "timeout": 15000
   },
   "/editing/run/justifycenter.html?1-1000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/justifycenter.html?1001-2000": {
     "expected": "PASS",
@@ -12122,9 +12102,7 @@
     "timeout": 15000
   },
   "/editing/run/justifyfull.html?1-1000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/justifyfull.html?1001-2000": {
     "expected": "PASS",
@@ -12162,9 +12140,7 @@
     "timeout": 15000
   },
   "/editing/run/justifyright.html?1-1000": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/justifyright.html?1001-2000": {
     "expected": "PASS",
@@ -12187,9 +12163,7 @@
     "timeout": 15000
   },
   "/editing/run/misc.html": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/multitest.html?1-1000": {
     "expected": "FAIL",
@@ -12257,9 +12231,7 @@
     "timeout": 15000
   },
   "/editing/run/removeformat.html": {
-    "expected": "FAIL",
-    "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
-    "timeout": 15000
+    "expected": "PASS"
   },
   "/editing/run/strikethrough.html?1-1000": {
     "expected": "FAIL",
@@ -21665,8 +21637,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/observable-array-no-leak-of-internals.window.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/webidl/ecmascript-binding/observable-array-ownkeys.window.html": {
     "expected": "PASS",
@@ -35473,8 +35444,7 @@
     "reason": null
   },
   "/css/css-content/element-replacement-dynamic-002.html": {
-    "expected": "FAIL",
-    "reason": "Regressed on main with the getComputedStyle used-value resolver: height resolves to the stale 22px layout box after the ancestor gains `content: linear-gradient(...)`, where the spec wants `auto` because a replaced element lays out no descendants. Pinned FAIL so the gate reads main honestly; the fix is to not consult the layout box under a replaced ancestor."
+    "expected": "PASS"
   },
   "/encoding/api-invalid-label.any.html?1-1000": {
     "expected": "PASS",
@@ -38841,8 +38811,7 @@
     "reason": null
   },
   "/css/css-cascade/layer-stylesheet-multi-adoption.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-cascade/scope-shadow.html": {
     "expected": "FAIL",
@@ -38913,16 +38882,13 @@
     "reason": null
   },
   "/css/cssom/StyleSheetList-constructable-with-style-recalc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/StyleSheetList-constructable.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/adoptedstylesheets-cascade-order.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/adoptedstylesheets-observablearray.html": {
     "expected": "FAIL",

@@ -95,7 +95,7 @@ function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): vo
       if (
         String(rel).toLowerCase().split(/\s+/).includes("stylesheet") &&
         !(typeof el.getAttribute === "function" && el.getAttribute("media")) &&
-        /^https?:/i.test(href)
+        /^(?:https?:|data:)/i.test(href)
       )
         return;
       if (Number.isFinite(id)) linkLoadFired.set(id, href);

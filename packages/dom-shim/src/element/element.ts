@@ -1866,6 +1866,7 @@ class Element extends NodeBase implements Idl.Element {
       }
       if (!isTemplateElement(this._id)) recordParsedChildren(this);
     });
+    ksInternals.documentChildrenReplaced?.(this);
   }
   __setInnerHTML(htmlText: string, scriptingOff = inScriptlessDocument(this)): void {
     maybeScheduleSlotchange(this._id);
@@ -2003,6 +2004,7 @@ class Element extends NodeBase implements Idl.Element {
       nodeId: removedSelfId,
     });
     recordChildListMutation(parent, moved, [this], prevSibling, nextSibling);
+    ksInternals.documentRootChildrenChanged?.(parent, this);
     // XML fragments resolve each replacement's namespace from the parent's in-scope
     // declarations, as innerHTML does. The scratch element parsed the markup in the
     // live HTML document, so the moved nodes still carry its names.
