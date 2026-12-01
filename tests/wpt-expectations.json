@@ -38742,8 +38742,7 @@
     "reason": null
   },
   "/pointerevents/pointerevent_fractional_coordinates_untrusted.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/css-mixins/functions/at-function-parsing.html": {
     "expected": "FAIL",
