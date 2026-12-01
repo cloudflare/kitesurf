@@ -11,6 +11,7 @@ import { HTMLDialogElement } from "./html-classes.js";
 interface DialogLike {
   open: boolean;
   returnValue: string;
+  getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
   dispatchEvent(event: KsEvent): boolean;
@@ -154,6 +155,22 @@ const dialogRequestClose = function (this: DialogLike, returnValue?: string): vo
 };
 
 Object.defineProperties(HTMLDialogElement.prototype, {
+  // closedBy returns the computed closed-by state, not the raw attribute: a modal dialog with a
+  // missing or invalid closedby is closable by a close request.
+  // https://html.spec.whatwg.org/multipage/interactive-elements.html#dom-dialog-closedby
+  closedBy: {
+    configurable: true,
+    enumerable: true,
+    get(this: DialogLike): string {
+      const value = this.getAttribute("closedby");
+      const keyword = value === null ? "" : value.toLowerCase();
+      if (keyword === "any" || keyword === "closerequest" || keyword === "none") return keyword;
+      return modalDialogs.get(this) === true ? "closerequest" : "none";
+    },
+    set(this: DialogLike, value: unknown): void {
+      this.setAttribute("closedby", String(value));
+    },
+  },
   returnValue: {
     configurable: true,
     enumerable: true,

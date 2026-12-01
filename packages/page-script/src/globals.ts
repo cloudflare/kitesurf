@@ -54,6 +54,9 @@ import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } fro
 import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
+import { installEventCounts } from "./event-counts.ts";
+import { installClipboard } from "./clipboard.ts";
+import { installUint8Base64Hex, UINT8_CODEC_SOURCE } from "./uint8-codec.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
 
@@ -170,6 +173,68 @@ function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: 
     }
   }
   return !(event && event.defaultPrevented);
+}
+
+// isSecureContext follows the committed document origin and ancestry, not the engine's own
+// transport: a constant false makes https pages take their insecure fallbacks.
+// https://w3c.github.io/webappsec-secure-contexts/#is-origin-trustworthy
+
+// 127.0.0.0/8 is trustworthy, but a domain such as 127.example.test is not. The URL parser
+// normalizes short IPv4 forms, so a four-octet numeric host is the only accepted shape.
+function isLoopbackIpv4(host: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match || match[1] !== "127") return false;
+  for (let index = 1; index <= 4; index++) {
+    const octet = match[index];
+    if (octet === undefined || Number(octet) > 255) return false;
+  }
+  return true;
+}
+
+function isPotentiallyTrustworthyOrigin(origin: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:" || url.protocol === "wss:" || url.protocol === "file:") {
+    return true;
+  }
+  if (url.protocol !== "http:") return false;
+  const host = url.hostname;
+  return (
+    host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || isLoopbackIpv4(host)
+  );
+}
+
+function computeIsSecureContext(): boolean {
+  try {
+    if (!state.documentOrigin) {
+      // Opaque committed origin. file: stays trustworthy; data: and sandboxed
+      // opaque origins do not.
+      return (state.documentUrl || state.pageUrl).startsWith("file:");
+    }
+    if (!isPotentiallyTrustworthyOrigin(state.documentOrigin)) return false;
+    for (const ancestor of state.ancestorOrigins) {
+      if (ancestor.kind !== "tuple" || !isPotentiallyTrustworthyOrigin(ancestor.origin)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function installSecureContext(target: object): void {
+  try {
+    Object.defineProperty(target, "isSecureContext", {
+      get: computeIsSecureContext,
+      configurable: true,
+      enumerable: true,
+    });
+  } catch {}
 }
 
 // The module URLs this navigate baked as JSON records. Module-private: page code can read the
@@ -325,6 +390,10 @@ function installNativeEventTargetWhen(
 }
 
 declare const document: any;
+
+// web-storage.ts installs the page's Storage area as the localStorage global (absent from the
+// workerd lib types this module compiles against).
+declare const localStorage: InstanceType<typeof StorageInterface>;
 
 export function defineEnumerableProto(proto: object, methods: Record<string, Function>): void {
   for (const name of Object.keys(methods)) {
@@ -1098,6 +1167,18 @@ export function installGlobals(
         pageGlobal.structuredClone = wrapped;
       }
     }
+
+    // Chrome has six Uint8Array base64/hex methods and boa has none of them. Install the same
+    // source on the V8 constructor (bridged typed arrays resolve methods through it) and on boa's
+    // own Uint8Array; both installs are no-ops once a native method exists.
+    {
+      if (typeof Reflect.get(Uint8Array.prototype, "toBase64") !== "function") {
+        installUint8Base64Hex(Uint8Array);
+      }
+    }
+    try {
+      ks_eval_page(`(${UINT8_CODEC_SOURCE})(Uint8Array)`);
+    } catch {}
 
     // jsg's decode rejects a boa typed array, which reaches V8 as our proxy;
     // decode a copy of the bytes it views instead (protobuf runtimes on boa).
@@ -2109,6 +2190,7 @@ export function installGlobals(
         },
         options.resourceTimings ?? [],
       );
+      if (ksGlobal.performance) installEventCounts(ksGlobal.performance, ksInternals);
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
     if (typeof globalThis.MutationObserver !== "function") {
@@ -3337,6 +3419,10 @@ export function installGlobals(
       }
     }
 
+    if (ksGlobal.navigator) {
+      installClipboard(ksGlobal.navigator, ksGlobal);
+    }
+
     if (typeof globalThis.RTCPeerConnection !== "function") {
       class RTCPeerConnectionStub {
         declare _config: any;
@@ -3849,6 +3935,54 @@ export function installGlobals(
     } catch {}
 
     try {
+      const nav: PageNavigator | null | undefined = ksGlobal.navigator;
+      if (nav) {
+        class StorageManager {
+          constructor() {
+            throw new TypeError("Illegal constructor");
+          }
+          async estimate(): Promise<{ quota: number; usage: number }> {
+            let usage = 0;
+            try {
+              // Snapshot the keys once: localStorage.key(index) rebuilds the key array per call,
+              // so an index loop is quadratic in the number of stored entries.
+              for (const key of Object.keys(localStorage)) {
+                const value = localStorage.getItem(key) ?? "";
+                usage += (key.length + value.length) * 2;
+              }
+            } catch {}
+            return { quota: 10 * 1024 * 1024 * 1024, usage };
+          }
+          async persisted(): Promise<boolean> {
+            return false;
+          }
+          async persist(): Promise<boolean> {
+            return false;
+          }
+        }
+        Object.defineProperty(StorageManager.prototype, Symbol.toStringTag, {
+          configurable: true,
+          value: "StorageManager",
+        });
+        const storage = Object.create(StorageManager.prototype) as StorageManager;
+        defineOrAssignFallback(nav, "storage", {
+          value: storage,
+          writable: false,
+          configurable: true,
+          enumerable: true,
+        });
+        if (typeof ksGlobalByKey.StorageManager === "undefined") {
+          defineOrAssignFallback(ksGlobal, "StorageManager", {
+            value: StorageManager,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
+        }
+      }
+    } catch {}
+
+    try {
       const navigator: PageNavigator | null | undefined = ksGlobal.navigator;
       // User-Agent Client Hints only exist in Chromium, and must agree with the UA string.
       const ua = typeof navigator?.userAgent === "string" ? navigator.userAgent : "";
@@ -4070,6 +4204,30 @@ export function installGlobals(
       globalThis.Document = built.Document;
     } else if (typeof globalThis.Document !== "function") {
       globalThis.Document = class {};
+    }
+    if (built && typeof built.Document === "function") {
+      const DocumentCtor = built.Document as typeof built.Document & {
+        parseHTMLUnsafe?: (html: unknown) => unknown;
+      };
+      if (typeof DocumentCtor.parseHTMLUnsafe !== "function") {
+        Object.defineProperty(DocumentCtor, "parseHTMLUnsafe", {
+          value: function parseHTMLUnsafe(html: unknown): unknown {
+            const pageDocument = ksGlobal.document;
+            if (!pageDocument) throw new TypeError("No document is available");
+            const parsed = pageDocument.implementation.createHTMLDocument("");
+            const body = Reflect.get(parsed, "body") as { innerHTML: string } | undefined;
+            if (!body) throw new TypeError("The parsed document has no body");
+            body.innerHTML = String(html);
+            if (typeof built.applyDeclarativeShadowRoots === "function") {
+              built.applyDeclarativeShadowRoots(parsed);
+            }
+            return parsed;
+          },
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      }
     }
     if (typeof ksGlobal.HTMLDocument !== "function") {
       ksGlobal.HTMLDocument = globalThis.Document;
@@ -5004,6 +5162,9 @@ export function installGlobals(
         });
       } catch {}
     }
+
+    installSecureContext(globalThis);
+    if (win && (win as object) !== globalThis) installSecureContext(win as object);
 
     try {
       Object.defineProperty(globalThis, "scheduler", {

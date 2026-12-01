@@ -224,6 +224,9 @@ export interface KitesurfInternals {
   // Installed by page-script for dom-shim. True while a CDP client has the DOM domain enabled;
   // record.ts and element.ts then queue DOM.* mutation events.
   cdpDomActive?: boolean;
+  // Installed by page-script for dom-shim. Increments performance.eventCounts for each dispatched
+  // event. Null until the page-script performance shim installs it.
+  recordEventCount: ((type: string) => void) | null;
   // Terminal cell size in CSS px, set for TTY targets so wheel scrolls move by whole cells.
   ttyCellWidth?: number;
   ttyCellHeight?: number;
@@ -324,6 +327,8 @@ export interface KitesurfInternals {
 // wasm and the e2e tests have no import, so it is also on globalThis under a registered symbol:
 // non-enumerable and non-writable. Its fields stay writable for the tests that stub a hook.
 const ksInternals: KitesurfInternals = Object.create(null);
+// Present as null rather than missing: the type requires it, and dom-shim reads it per dispatch.
+ksInternals.recordEventCount = null;
 Object.defineProperty(globalThis, Symbol.for("kitesurf.internals"), { value: ksInternals });
 
 export function getInternals(): KitesurfInternals {

@@ -1443,7 +1443,7 @@ export interface HTMLDetailsElement extends HTMLElement {
 export interface HTMLDialogElement extends HTMLElement {
   open: boolean;
   returnValue: string;
-  // closedBy: string;
+  closedBy: string;
   show(): void;
   showModal(): void;
   close(returnValue?: string): void;
@@ -2173,12 +2173,12 @@ export interface HTMLTableSectionElement extends HTMLElement {
 export interface HTMLTemplateElement extends HTMLElement {
   readonly content: DocumentFragment;
   htmlFor: string;
-  // shadowRootMode: string;
-  // shadowRootDelegatesFocus: boolean;
-  // shadowRootSerializable: boolean;
-  // shadowRootSlotAssignment: string;
-  // shadowRootClonable: boolean;
-  // shadowRootCustomElementRegistry: string;
+  shadowRootMode: string;
+  shadowRootDelegatesFocus: boolean;
+  shadowRootSerializable: boolean;
+  shadowRootSlotAssignment: string;
+  shadowRootClonable: boolean;
+  shadowRootCustomElementRegistry: string;
 }
 export interface HTMLTextAreaElement extends HTMLElement {
   autocomplete: string;

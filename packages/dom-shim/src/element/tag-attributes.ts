@@ -64,6 +64,7 @@ import {
   HTMLFrameElement,
   HTMLFrameSetElement,
   HTMLDataElement,
+  HTMLTemplateElement,
   HTMLTitleElement,
 } from "./html-classes.js";
 import { HTMLSlotElement } from "./shadow.js";
@@ -380,6 +381,42 @@ defineReflectedString(HTMLFrameSetElement.prototype, "rows", "rows");
 defineReflectedString(HTMLDataElement.prototype, "value", "value");
 
 defineReflectedString(HTMLSlotElement.prototype, "name", "name");
+
+// A template's declarative shadow attributes reflect their content attributes. The registry is a
+// DOMString name, not a CustomElementRegistry object.
+// https://html.spec.whatwg.org/#htmltemplateelement
+defineReflectedEnumWithDefaults(
+  HTMLTemplateElement.prototype,
+  "shadowRootMode",
+  "shadowrootmode",
+  ["open", "closed"],
+  "",
+  "",
+);
+defineReflectedBoolean(
+  HTMLTemplateElement.prototype,
+  "shadowRootDelegatesFocus",
+  "shadowrootdelegatesfocus",
+);
+defineReflectedBoolean(HTMLTemplateElement.prototype, "shadowRootClonable", "shadowrootclonable");
+defineReflectedBoolean(
+  HTMLTemplateElement.prototype,
+  "shadowRootSerializable",
+  "shadowrootserializable",
+);
+defineReflectedEnumWithDefaults(
+  HTMLTemplateElement.prototype,
+  "shadowRootSlotAssignment",
+  "shadowrootslotassignment",
+  ["named", "manual"],
+  "named",
+  "named",
+);
+defineReflectedString(
+  HTMLTemplateElement.prototype,
+  "shadowRootCustomElementRegistry",
+  "shadowrootcustomelementregistry",
+);
 
 defineAttribute(HTMLTitleElement.prototype, "text", {
   get() {
