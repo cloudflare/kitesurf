@@ -942,6 +942,17 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
         transfer.push(transferable);
       }
     }
+    const parsedTarget = framePostMessageTarget(targetOrigin);
+    // A targetOrigin that names a different window is dropped before the message is
+    // serialized, so an uncloneable value still does not throw.
+    const targetWindowOrigin = frameFacadeOrigin(iframeElement);
+    if (
+      parsedTarget.comparison !== "*" &&
+      targetWindowOrigin !== "" &&
+      parsedTarget.comparison !== targetWindowOrigin
+    ) {
+      return;
+    }
     let dataJson: string;
     try {
       dataJson = JSON.stringify(message === undefined ? null : message) ?? "null";
@@ -950,18 +961,6 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       throw DOMExceptionConstructor
         ? new DOMExceptionConstructor("The object could not be cloned.", "DataCloneError")
         : new Error("DataCloneError: the object could not be cloned.");
-    }
-    const targetOriginValue = targetOrigin === undefined ? "/" : String(targetOrigin);
-    if (targetOriginValue !== "*" && targetOriginValue !== "/") {
-      try {
-        new URL(targetOriginValue);
-      } catch {
-        const DOMExceptionConstructor: any = ksGlobal.DOMException;
-        const message = `Failed to execute 'postMessage' on 'Window': Invalid target origin '${targetOriginValue}'.`;
-        throw DOMExceptionConstructor
-          ? new DOMExceptionConstructor(message, "SyntaxError")
-          : new Error(message);
-      }
     }
     const MessagePortConstructor: any = ksGlobal.MessagePort;
     const dataCloneError = (message: string) => {
@@ -1006,10 +1005,82 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       params: {
         toFrameOwnerId: typeof iframeElement?._id === "number" ? iframeElement._id : -1,
         dataJson,
-        targetOrigin: targetOriginValue,
+        targetOrigin: parsedTarget.wire,
       },
     });
   };
+}
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage-options
+function framePostMessageSyntaxError(text: string): Error {
+  const message = `Failed to execute 'postMessage' on 'Window': Invalid target origin '${text}'.`;
+  const DOMExceptionConstructor: unknown = ksGlobal.DOMException;
+  if (typeof DOMExceptionConstructor === "function") {
+    try {
+      return new (DOMExceptionConstructor as new (text: string, name: string) => Error)(
+        message,
+        "SyntaxError",
+      );
+    } catch {}
+  }
+  const error = new Error(message);
+  error.name = "SyntaxError";
+  return error;
+}
+
+// "/" is this realm's own origin. An opaque document serializes it as "null".
+function framePostMessageCallerOrigin(): string {
+  return state.documentOrigin || "null";
+}
+
+type FramePostMessageTarget = { wire: string; comparison: string };
+
+// Validates the targetOrigin argument. `wire` is what the upstream route sees; `comparison`
+// is the serialized origin to compare against the target window, with "/" already resolved.
+function framePostMessageTarget(value: unknown): FramePostMessageTarget {
+  if (value === undefined) return { wire: "/", comparison: framePostMessageCallerOrigin() };
+  const text = String(value);
+  if (text === "*") return { wire: "*", comparison: "*" };
+  if (text === "/") return { wire: "/", comparison: framePostMessageCallerOrigin() };
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw framePostMessageSyntaxError(text);
+  }
+  // A URL with an opaque origin (javascript:, data:, about:) cannot name a window, so HTML
+  // rejects it instead of delivering nowhere.
+  if (parsed.origin === "" || parsed.origin === "null") {
+    throw framePostMessageSyntaxError(text);
+  }
+  return { wire: parsed.origin, comparison: parsed.origin };
+}
+
+function iframeFacadeUrl(iframeEl: any): string {
+  try {
+    const location = iframeEl?.__ks_iframeContentWindow?.location;
+    return location ? String(location) : "";
+  } catch {
+    return "";
+  }
+}
+
+// The committed origin of the child this facade posts to, or "" when it is opaque or not
+// yet navigated. Only a tuple origin can prove a mismatch worth dropping.
+function frameFacadeOrigin(iframeEl: unknown): string {
+  const url = iframeFacadeUrl(iframeEl);
+  if (!url) return "";
+  try {
+    const origin = new URL(url).origin;
+    if (origin !== "null") return origin;
+  } catch {
+    return "";
+  }
+  // about:blank, about:srcdoc and javascript: documents inherit the embedder's origin.
+  if (/^about:(blank|srcdoc)([?#]|$)/i.test(url) || /^javascript:/i.test(url)) {
+    return framePostMessageCallerOrigin();
+  }
+  return "";
 }
 
 const FACADE_LOCATION_PARTS = [
@@ -1252,6 +1323,9 @@ function __decorateContentWindow(contentWindow: any) {
     "MessageEvent",
     "CustomEvent",
     "DOMException",
+    "MessageChannel",
+    "MessagePort",
+    "BroadcastChannel",
     "NodeList",
     "HTMLCollection",
     "DOMParser",
@@ -1313,6 +1387,68 @@ function __decorateContentWindow(contentWindow: any) {
       });
     }
   } catch {}
+  __installFrameBroadcastChannel(contentWindow as Record<string, unknown>);
+}
+
+// A same-origin child shares this realm's BroadcastChannel registry, which the shim
+// keys by document origin and name, so same-name channels hear each other. An opaque
+// child never reaches this decorator: its facade is cross-origin and exposes no
+// constructor, which keeps its channels isolated from the embedder's.
+function __installFrameBroadcastChannel(contentWindow: Record<string, unknown>): void {
+  const ownerIframe: unknown = Reflect.get(contentWindow, "frameElement");
+  const stampOwner = (channel: unknown): void => {
+    if (!isObjectRecord(channel)) return;
+    try {
+      Object.defineProperty(channel, "__ksOwnerIframe", {
+        value: ownerIframe,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+  };
+  const BroadcastChannelConstructor: unknown = Reflect.get(ksGlobal, "BroadcastChannel");
+  if (typeof BroadcastChannelConstructor === "function") {
+    const Base = BroadcastChannelConstructor as new (...args: unknown[]) => object;
+    const FrameBroadcastChannel = class extends Base {
+      constructor(...args: unknown[]) {
+        super(...args);
+        stampOwner(this);
+      }
+    };
+    try {
+      Object.defineProperty(FrameBroadcastChannel, "name", {
+        value: "BroadcastChannel",
+        configurable: true,
+      });
+      Object.defineProperty(FrameBroadcastChannel, "length", {
+        value: 1,
+        configurable: true,
+      });
+    } catch {}
+    contentWindow.BroadcastChannel = FrameBroadcastChannel;
+  }
+  const MessageChannelConstructor: unknown = Reflect.get(ksGlobal, "MessageChannel");
+  if (typeof MessageChannelConstructor === "function") {
+    const Base = MessageChannelConstructor as new (...args: unknown[]) => object;
+    const FrameMessageChannel = class extends Base {
+      constructor(...args: unknown[]) {
+        super(...args);
+        stampOwner(Reflect.get(this, "port1"));
+        stampOwner(Reflect.get(this, "port2"));
+      }
+    };
+    try {
+      Object.defineProperty(FrameMessageChannel, "name", {
+        value: "MessageChannel",
+        configurable: true,
+      });
+      Object.defineProperty(FrameMessageChannel, "length", {
+        value: 0,
+        configurable: true,
+      });
+    } catch {}
+    contentWindow.MessageChannel = FrameMessageChannel;
+  }
 }
 
 const iframeElementsByFrameId = new Map<string, unknown>();
@@ -5126,16 +5262,22 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   }
 
   async deliverMessage(params: DeliverMessageParams): Promise<{ ok: boolean; error?: string }> {
-    const { dataJson, origin, sourceFrameOwnerId, fromParent } = params ?? {};
+    const { dataJson, origin, sourceFrameOwnerId, fromParent, targetFrameId } = params ?? {};
     let data: unknown = null;
     try {
       data = JSON.parse(String(dataJson ?? "null"));
     } catch {}
     const pageGlobal: any = globalThis;
     const win = pageGlobal.window ?? pageGlobal;
+    let target: any = win;
+    if (typeof targetFrameId === "string" && targetFrameId.length > 0) {
+      const frameWindow = lookupFrameWindow(targetFrameId);
+      if (!frameWindow) return { ok: false, error: "Execution context was destroyed." };
+      target = frameWindow;
+    }
     let source: unknown = null;
     if (fromParent) {
-      source = win.parent ?? null;
+      source = target.parent ?? null;
     } else if (typeof sourceFrameOwnerId === "number" && sourceFrameOwnerId > 0) {
       try {
         const iframes = pageGlobal.document?.querySelectorAll?.("iframe") ?? [];
@@ -5154,6 +5296,23 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         origin: String(origin ?? ""),
         source,
       });
+      if (target !== win) {
+        // A parent-hosted facade has no EventTarget machinery, so its onmessage property is the
+        // handler the page set on the frame window.
+        runPageTaskOrQueue(() => {
+          let handler: unknown;
+          try {
+            handler = Reflect.get(target, "onmessage");
+          } catch {
+            return;
+          }
+          if (typeof handler !== "function") return;
+          try {
+            Reflect.apply(handler, target, [event]);
+          } catch {}
+        });
+        return { ok: true };
+      }
       runPageTaskOrQueue(() => win.dispatchEvent(event));
       return { ok: true };
     } catch (e) {
