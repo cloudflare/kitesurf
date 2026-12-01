@@ -8,6 +8,14 @@
 import type { Page } from "@cloudflare/puppeteer";
 import { expect, test } from "./harness";
 
+declare const PerformanceLongTaskTiming: unknown;
+declare const TaskAttributionTiming: unknown;
+
+type ResourceEntry = PerformanceEntry & {
+  initiatorType: string;
+  responseEnd: number;
+};
+
 const FIXTURE_URL = "http://127.0.0.1:8787/__fixtures/accessibility.html";
 
 async function openFixture(page: Page): Promise<void> {
@@ -36,7 +44,7 @@ test("a page fetch records a resource timing entry (boa)", async ({ page }) => {
     const before = performance.getEntriesByType("resource").length;
     await fetch(url, { cache: "no-store" });
     const entries = performance.getEntriesByType("resource");
-    const last = entries[entries.length - 1];
+    const last = entries[entries.length - 1] as ResourceEntry | undefined;
     return {
       before,
       after: entries.length,

@@ -7,6 +7,12 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
+declare global {
+  interface Element {
+    moveBefore(node: Node, child: Node | null): void;
+  }
+}
+
 const MARKUP = '<!doctype html><div id="a"><span id="n">x</span></div><div id="b"></div>';
 
 test("moveBefore reparents the same node and keeps its state", async ({ page }) => {

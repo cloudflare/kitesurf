@@ -404,6 +404,11 @@ export function installShadowRootPrototypeMethods(proto: object): void {
         applyDeclarativeShadowRoots(this);
       },
     },
+    getHTML: {
+      configurable: true,
+      writable: true,
+      value: getHTML,
+    },
   });
 }
 
@@ -499,14 +504,6 @@ function getHTML(this: Element | ShadowRootImpl, options?: Idl.GetHTMLOptions): 
 }
 
 Object.defineProperties(Element.prototype, {
-  getHTML: {
-    configurable: true,
-    writable: true,
-    value: getHTML,
-  },
-});
-
-Object.defineProperties(ShadowRootImpl.prototype, {
   getHTML: {
     configurable: true,
     writable: true,
