@@ -8,7 +8,7 @@
 // boa. Classic and inline parser scripts pass the gate as parser inserts, not runtime inserts.
 
 import { globalizeForBoa } from "./boa-classic.ts";
-import { fetchInsertedScript } from "./resource-fetch.ts";
+import { decodeClassicScriptSource, fetchInsertedScript } from "./resource-fetch.ts";
 import {
   importHitFailedFetch,
   parserRedirectGate,
@@ -181,7 +181,7 @@ async function fetchScriptSource(script: ScriptDescriptor, url: string): Promise
     reportBlocked(post);
     throw new Error(post.message ?? "script response blocked by policy");
   }
-  return response.source;
+  return decodeClassicScriptSource(response.bytes, response.contentType);
 }
 
 // The loaded worker refuses native code generation after startup, so the body runs on boa,

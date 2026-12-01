@@ -1447,6 +1447,38 @@ class DOMParser implements Idl.DOMParser {
 
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
+// Minimal hook for xml-serializer.ts: the parser slice owns populating these.
+// The namespace an attribute was set with through setAttributeNS, keyed by the
+// element wrapper and then by the stored qualified name.
+export interface ParsedAttributeNamespace {
+  ns: string | null;
+  prefix: string | null;
+  localName: string;
+}
+export const parsedAttrNamespaces = new WeakMap<object, Map<string, ParsedAttributeNamespace>>();
+
+// HTML void elements, which an XML serialization of an HTML element closes inline.
+export const XML_VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "basefont",
+  "bgsound",
+  "br",
+  "col",
+  "embed",
+  "frame",
+  "hr",
+  "img",
+  "input",
+  "keygen",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
 export {
   DOMParser,
   ParsedElement,

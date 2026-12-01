@@ -51,6 +51,13 @@ interface HTMLElement extends InstalledHTMLElementMembers {
 
 const nonceSlots = new WeakMap<object, string>();
 
+// resolve.ts owns element-class selection, but importing it here would cycle
+// through the interface modules, so it registers the resolver for the
+// parsed-element check. Minimal hook: the parser slice installs the consumer.
+type HtmlElementClassResolver = (localName: string, namespaceURI: string | null) => Function;
+
+export function setHtmlElementClassResolver(_resolver: HtmlElementClassResolver): void {}
+
 class HTMLElement extends Element implements Idl.HTMLElement {
   declare attachInternals: () => object;
   static [Symbol.hasInstance](v: unknown): boolean {

@@ -5,7 +5,9 @@
 // Selects an element wrapper class from its HTML tag and namespace.
 
 import type { WrapperInfo } from "../node-base.js";
-import { HTMLElement } from "./html-element.js";
+import { HTML_NS, SVG_NS } from "../constants.js";
+import { Element } from "./element.js";
+import { HTMLElement, setHtmlElementClassResolver } from "./html-element.js";
 import { htmlInterfaceTag } from "./html-tag.js";
 import { HTMLInputElement } from "./forms/input.js";
 import { HTMLTextAreaElement } from "./forms/textarea.js";
@@ -78,7 +80,7 @@ type ElementClass = new (
   nodeId: number,
   info: WrapperInfo,
   token: typeof import("./html-element.js").InternalElementCtorToken,
-) => HTMLElement;
+) => Element;
 
 const TAG_TO_CLASS: Record<string, ElementClass> = Object.create(null);
 TAG_TO_CLASS["input"] = HTMLInputElement;
@@ -217,15 +219,30 @@ const KNOWN_PLAIN_TAGS = new Set([
   "search",
 ]);
 const VALID_CUSTOM_NAME_RE = /^[a-z][a-z0-9._-]*-[a-z0-9._-]*$/;
+
+// HTML and SVG elements share the HTMLElement wrapper. MathML and every other namespace,
+// including the null namespace an XML document's createElement gives, are plain Element.
+// https://dom.spec.whatwg.org/#concept-element-interface
+function usesHtmlWrapper(namespaceURI: string | null): boolean {
+  return namespaceURI === HTML_NS || namespaceURI === SVG_NS;
+}
+
 function resolveElementClass(localName: string, namespaceURI: string | null): ElementClass {
+  if (!usesHtmlWrapper(namespaceURI)) return Element;
   const tag = htmlInterfaceTag(localName, namespaceURI);
   if (tag === null) return HTMLElement;
   const raw = String(localName || "");
-  const mapped = TAG_TO_CLASS[tag];
+  // Only HTML reaches the table: htmlInterfaceTag is null for SVG. Its keys are lowercase,
+  // so a non-lowercase local name in the HTML namespace must not fold to one.
+  // https://dom.spec.whatwg.org/#concept-element-interface
+  const tableMatches = raw === tag;
+  const mapped = tableMatches ? TAG_TO_CLASS[tag] : undefined;
   if (mapped) return mapped;
-  if (KNOWN_PLAIN_TAGS.has(tag)) return HTMLElement;
+  if (tableMatches && KNOWN_PLAIN_TAGS.has(tag)) return HTMLElement;
   if (VALID_CUSTOM_NAME_RE.test(raw)) return HTMLElement;
   return HTMLUnknownElement;
 }
+
+setHtmlElementClassResolver(resolveElementClass);
 
 export { resolveElementClass };
