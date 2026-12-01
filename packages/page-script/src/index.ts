@@ -2895,12 +2895,35 @@ function isTextControl(node: ShimElement | null): node is TextControl {
 type MouseInputEvent = NonNullable<Parameters<BuildDocumentResult["__ks_activateLabel"]>[1]> &
   Partial<InstanceType<BuildDocumentResult["WheelEvent"]>>;
 
+// A wheel gesture keeps the document point its first event hit-tested. Scrolling can move a
+// different element under the pointer, but every event in the gesture still targets the element
+// the gesture started on. The engine marks continuations; any other input starts a new gesture.
+let wheelTransactionPoint: { x: number; y: number } | null = null;
+
+function wheelPointFor(
+  clientX: number,
+  clientY: number,
+  continuing: boolean,
+): { x: number; y: number } {
+  if (!continuing || !wheelTransactionPoint) {
+    wheelTransactionPoint = { x: clientX + state.scrollX, y: clientY + state.scrollY };
+  }
+  return wheelTransactionPoint;
+}
+
+function endWheelTransaction(): void {
+  wheelTransactionPoint = null;
+}
+
 function mouseTargetAtPoint(
   eventType: string,
   clientX: number,
   clientY: number,
   event: MouseInputEvent,
+  docPoint?: { x: number; y: number } | null,
 ): MouseTarget | null {
+  const hitX = docPoint ? docPoint.x : clientX + state.scrollX;
+  const hitY = docPoint ? docPoint.y : clientY + state.scrollY;
   let targetEl: MouseTarget | null = null;
   try {
     const paint = ensurePaintDom();
@@ -2910,7 +2933,7 @@ function mouseTargetAtPoint(
     } catch {}
     let paintHitId: unknown;
     try {
-      paintHitId = paint.elementFromPoint(clientX + state.scrollX, clientY + state.scrollY);
+      paintHitId = paint.elementFromPoint(hitX, hitY);
     } catch {
       invalidatePaintDom();
       paintHitId = -1;
@@ -2926,7 +2949,7 @@ function mouseTargetAtPoint(
       typeof targetEl.pseudo === "function"
     ) {
       try {
-        const kind = paint.pseudoKindAtPoint(clientX + state.scrollX, clientY + state.scrollY);
+        const kind = paint.pseudoKindAtPoint(hitX, hitY);
         if (kind === 1 || kind === 2) {
           event.pseudoTarget = targetEl.pseudo(kind === 1 ? "::before" : "::after");
         }
@@ -5815,7 +5838,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         event = new (shimEventCtor("MouseEvent"))(eventType, eventInit);
       }
 
-      let targetEl = mouseTargetAtPoint(eventType, clientX, clientY, event);
+      let wheelPoint: { x: number; y: number } | null = null;
+      if (eventType === "wheel") {
+        wheelPoint = wheelPointFor(clientX, clientY, init._kitesurfWheelTransaction === true);
+      } else {
+        endWheelTransaction();
+      }
+      let targetEl = mouseTargetAtPoint(eventType, clientX, clientY, event, wheelPoint);
       if (!targetEl) {
         targetEl = state.document.body || state.document.documentElement || state.document;
       }
