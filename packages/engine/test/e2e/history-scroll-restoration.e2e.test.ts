@@ -46,6 +46,20 @@ test("same-document history.back honours history.scrollRestoration", async ({ pa
   });
 });
 
+test("history.scrollRestoration survives same-document traversal", async ({ page }) => {
+  await page.goto(PAGE_A, { waitUntil: "load" });
+  const result = await page.evaluate(() => {
+    const initial = history.scrollRestoration;
+    history.pushState({ step: 2 }, "", "#step2");
+    history.back();
+    history.scrollRestoration = "manual";
+    history.forward();
+    return { initial, afterForward: history.scrollRestoration };
+  });
+
+  expect(result).toEqual({ initial: "auto", afterForward: "manual" });
+});
+
 test("cross-document goBack restores the prior entry's scroll position", async ({ page }) => {
   await page.goto(PAGE_TALL, { waitUntil: "load" });
   await page.evaluate(() => window.scrollTo(0, 300));

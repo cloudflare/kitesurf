@@ -10606,12 +10606,10 @@
     "reason": null
   },
   "/dom/nodes/DocumentType-literal-xhtml.xhtml": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/DocumentType-literal.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/DocumentType-remove.html": {
     "expected": "PASS",
@@ -13291,16 +13289,14 @@
     "reason": null
   },
   "/hr-time/clamped-time-origin-isolated.https.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/hr-time/clamped-time-origin.html": {
     "expected": "TIMEOUT",
     "reason": "Dedicated workers run now, but the first worker is never terminated and holds the one free child-isolate slot. The second Worker gets an error event and the test has no error handler, so its promise never settles. Same cause as /hr-time/timeOrigin.html. It was missed in the dedicated-workers rebaseline: main already measures FAIL -> TIMEOUT, so this is not caused by the blitz bump."
   },
   "/hr-time/cross-origin-isolated-timing-attack.https.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/hr-time/idlharness.any.html": {
     "expected": "FAIL",
@@ -25448,8 +25444,7 @@
     "reason": null
   },
   "/css/CSS2/tables/table-vertical-align-baseline-008.xht": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/CSS2/tables/table-vertical-align-baseline-009.xht": {
     "expected": "FAIL",

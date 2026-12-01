@@ -1912,8 +1912,7 @@
     "reason": "Error: page.selectOption: Error: TypeError: not a constructor"
   },
   "page-set-content.spec.ts::content() should throw nice error during navigation": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
+    "expected": "PASS"
   },
   "page-set-content.spec.ts::should handle timeout properly": {
     "expected": "FAIL",
@@ -1924,20 +1923,19 @@
     "reason": "times out"
   },
   "page-set-content.spec.ts::should work @smoke": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with commit": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with domcontentloaded": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with HTML 4 doctype": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS"
   },
   "page-set-input-files.spec.ts::should detect mime type": {
     "expected": "FAIL",
