@@ -706,6 +706,9 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
 }
 
 // globalThis with the keys this package and page-script add to it (see global-scope.ts).
+// The element each document has made fullscreen; an absent entry means nothing is fullscreen.
+export const fullscreenElements = new WeakMap<object, unknown>();
+
 export const ksGlobal = globalThis as ShimGlobal;
 
 // The same object for computed keys: window.ts's Proxy traps, named-element globals and on*

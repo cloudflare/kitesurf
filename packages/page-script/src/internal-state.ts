@@ -238,6 +238,18 @@ export interface KitesurfInternals {
   notifyVisualViewport?: (() => void) | null;
   notifyVisualViewportScroll?: (() => void) | null;
   notifyVisualViewportScrollEnd?: (() => void) | null;
+  // Installed by page-script for the fetch shim. Adds one resource-timing entry for a page fetch.
+  // Null until the page-script performance shim installs it.
+  recordResourceTiming?:
+    | ((init: {
+        name: string;
+        initiatorType: string;
+        startTime: number;
+        duration: number;
+        fetchStart: number;
+        responseEnd: number;
+      }) => void)
+    | null;
   // Terminal cell size in CSS px, set for TTY targets so wheel scrolls move by whole cells.
   ttyCellWidth?: number;
   ttyCellHeight?: number;

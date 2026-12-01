@@ -25,6 +25,21 @@ wsEcho.all("/ws-echo", (c) => {
   return new Response(null, { status: 101, webSocket: client });
 });
 
+wsEcho.all("/ws-protocol", (c) => {
+  if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+    return c.text("expected websocket upgrade", 426);
+  }
+  const requested = (c.req.header("sec-websocket-protocol") ?? "").split(",")[0]?.trim() ?? "";
+  const { 0: client, 1: server } = new WebSocketPair();
+  server.accept();
+  server.send(requested);
+  return new Response(null, {
+    status: 101,
+    webSocket: client,
+    ...(requested ? { headers: { "sec-websocket-protocol": requested } } : {}),
+  });
+});
+
 wsEcho.all("/ws-handshake", (c) => {
   if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
     return c.text("expected websocket upgrade", 426);

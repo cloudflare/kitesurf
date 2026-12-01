@@ -537,6 +537,19 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   installIdlHandlersOn(DocumentImpl.prototype);
 
+  // The atomic-move proposal adds moveBefore to Element, Document and DocumentFragment. NodeBase
+  // holds the implementation; expose it as each interface's own member.
+  for (const proto of [
+    Element.prototype,
+    DocumentFragmentImpl.prototype,
+    DocumentImpl.prototype,
+    DetachedDocument.prototype,
+  ]) {
+    if (Object.prototype.hasOwnProperty.call(proto, "moveBefore")) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(NodeBase.prototype, "moveBefore");
+    if (descriptor) Object.defineProperty(proto, "moveBefore", descriptor);
+  }
+
   // An interface class: what these helpers read off it.
   type InterfaceClass = { readonly prototype: object };
   function installAsOwn(
