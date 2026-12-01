@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { describe, it, expect } from "vitest";
+import { extractTopLevelDecls } from "@kitesurf/script-gate";
 import {
   analyzeClassicSource,
   buildScriptBundle,
@@ -259,6 +260,66 @@ describe("buildScriptBundle.moduleScriptUrls + additionalModules", () => {
     expect(body).toContain("module prefetch failed");
     expect(body).toContain("/broken.js");
   });
+
+  // The stubs are ES modules; dropping the `export {}` marker runs their dispatch unchanged.
+  function runErrorStub(source: string, elements: FakeScriptElement[]): void {
+    const body = source.replace(/^export \{\};\n?$/m, "");
+    const EventStub = class {
+      type: string;
+      constructor(type: string) {
+        this.type = type;
+      }
+    };
+    const document = { querySelectorAll: () => elements };
+    new Function("globalThis", "Event", body)({ document }, EventStub);
+  }
+
+  interface FakeScriptElement {
+    errors: number;
+    getAttribute(name: string): string | null;
+    dispatchEvent(event: { type: string }): boolean;
+  }
+
+  function scriptElements(count: number, src: string): FakeScriptElement[] {
+    return Array.from({ length: count }, () => ({
+      errors: 0,
+      getAttribute: (name: string) => (name === "src" ? src : null),
+      dispatchEvent(event: { type: string }): boolean {
+        if (event.type === "error") this.errors++;
+        return true;
+      },
+    }));
+  }
+
+  it("targets each failed module's own element when descriptors share a src", () => {
+    const src = "https://cdn.test/shared-fail.js";
+    const bundle = buildScriptBundle([
+      module_("", { src, prefetchError: "HTTP 500", scriptDomIndex: 0 }),
+      module_("", { src, prefetchError: "HTTP 500", scriptDomIndex: 3 }),
+    ]);
+    expect(bundle.moduleScriptUrls).toHaveLength(2);
+    const stubs = bundle.moduleScriptUrls.map((url) => {
+      const stub = bundle.additionalModules[url];
+      if (typeof stub !== "string") throw new Error("expected a source stub");
+      return stub;
+    });
+    const elements = scriptElements(4, src);
+    // A src scan would fire on element 0 for both descriptors.
+    expect(stubs[0]).not.toContain('getAttribute("src")');
+    expect(stubs[1]).not.toContain('getAttribute("src")');
+    for (const stub of stubs) runErrorStub(stub, elements);
+    expect(elements.map((element) => element.errors)).toEqual([1, 0, 0, 1]);
+  });
+
+  it("falls back to the src scan for a failed module without a DOM index", () => {
+    const src = "https://cdn.test/shared-fail.js";
+    const bundle = buildScriptBundle([module_("", { src, prefetchError: "HTTP 500" })]);
+    const stub = bundle.additionalModules[bundle.moduleScriptUrls[0]!];
+    if (typeof stub !== "string") throw new Error("expected a source stub");
+    const elements = scriptElements(3, src);
+    runErrorStub(stub, elements);
+    expect(elements.map((element) => element.errors)).toEqual([1, 0, 0]);
+  });
 });
 
 describe("script URLs in generated comments", () => {
@@ -307,6 +368,32 @@ describe("buildScriptBundle inserted bakes", () => {
     expect(module).toContain('"use strict";');
     expect(module).toContain("var Widget;");
     expect(module).toContain("Widget = class Widget");
+  });
+});
+
+describe("buildScriptBundle classic lexical accessors", () => {
+  it("exposes a top-level let through an accessor that writes the run() binding", () => {
+    const bundle = buildScriptBundle([classic("let clicks = 0;\nconst state = { n: 0 };")]);
+    const src = bundle.classicRegularSource!;
+    expect(src).toContain('__ks_define_property(globalThis, "clicks", {');
+    expect(src).toContain('__ks_define_property(globalThis, "state", {');
+    expect(src).toContain("get: function () { return clicks; }");
+    expect(src).toContain("set: function (__ks_lexical_value) { clicks = __ks_lexical_value; }");
+  });
+
+  it("leaves a var on the data-property path", () => {
+    const bundle = buildScriptBundle([classic("var count = 0;")]);
+    const src = bundle.classicRegularSource!;
+    expect(src).not.toContain('__ks_define_property(globalThis, "count"');
+  });
+
+  it("skips a desynced scan, whose nested declaration is not the run() binding", () => {
+    const body = "!function () { var c = `${`}`}`; let inner = 1; }();";
+    // The scan desyncs and misreads the nested let as top level; exposing that name
+    // globally would shadow a real global with the unused run() variable.
+    expect(extractTopLevelDecls(body).unreliable).toBe(true);
+    const bundle = buildScriptBundle([classic(body)]);
+    expect(bundle.classicRegularSource).not.toContain('__ks_define_property(globalThis, "inner"');
   });
 });
 

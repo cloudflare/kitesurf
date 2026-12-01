@@ -15,6 +15,27 @@ import { type BakedModule, FALLBACK_MODULE_RESOLVER_SOURCE } from "./walk-module
 
 const INLINE_SCRIPT_BODY_KEY_PREFIX_CHARS = 120;
 
+// Names the bundle's own module wrapper owns; a page script cannot bind them.
+const BLOCKED_BINDING_NAMES = new Set(["module", "exports", "require"]);
+
+// An inline handler compiles outside the bundle's run() function, so it reaches a top-level
+// let/const/class only through the global object. A getter/setter pair on globalThis that
+// reads and writes the run() binding keeps one binding for handlers, later scripts and globals.
+// https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
+function lexicalGlobalAccessorSource(names: Iterable<string>): string {
+  const lines: string[] = [];
+  for (const name of new Set(names)) {
+    if (BLOCKED_BINDING_NAMES.has(name)) continue;
+    const key = JSON.stringify(name);
+    lines.push(
+      `try { __ks_define_property(globalThis, ${key}, { configurable: true, enumerable: true, ` +
+        `get: function () { return ${name}; }, ` +
+        `set: function (__ks_lexical_value) { ${name} = __ks_lexical_value; } }); } catch (e) {}`,
+    );
+  }
+  return lines.length > 0 ? `${lines.join("\n")}\n` : "";
+}
+
 const VLQ_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 function encodeVLQ(value: number): string {
@@ -74,6 +95,12 @@ interface ClassicSegment {
 // A page-provided script with many newlines would otherwise allocate and encode a source map
 // line for each one before the page runs; above this many generated lines the map is omitted.
 const MAX_CLASSIC_SOURCE_MAP_LINES = 50_000;
+
+// Each classic <script> runs as its own task in a browser, so microtasks queued by one script
+// (promise callbacks, MutationObserver, slotchange) run before the next script starts.
+// `await undefined` takes that checkpoint without reading `Promise`, which page code can replace.
+// https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+const CLASSIC_MICROTASK_CHECKPOINT = "await undefined;\n";
 
 function buildClassicSourceMap(segments: ClassicSegment[], totalLines: number): string {
   if (segments.length === 0) return "";
@@ -156,6 +183,7 @@ function buildClassicSegment(
   sourceLineOffset: number;
   lineCount: number;
   lexicalNames: string[];
+  accessorNames: string[];
 } {
   const label = commentSafe(d.src ? d.src : `inline#${index}`);
   const currentScriptUrl = d.resolvedSrc ?? d.src ?? "";
@@ -170,11 +198,23 @@ function buildClassicSegment(
       : `if (__ks_state_local.parserScriptLifecycle) { await __ks_state_local.parserScriptLifecycle(${domIdx}, ${JSON.stringify(rawSrc)}, ${JSON.stringify(currentScriptUrl)}, ${ok}); }\n`;
   if (d.blocked) {
     const source = `console.error(${JSON.stringify(d.blocked.message)});\n${lifecycle(false)}`;
-    return { source, sourceLineOffset: 0, lineCount: countLines(source), lexicalNames: [] };
+    return {
+      source,
+      sourceLineOffset: 0,
+      lineCount: countLines(source),
+      lexicalNames: [],
+      accessorNames: [],
+    };
   }
   if (d.prefetchError) {
     const source = `console.error(${JSON.stringify(`[${label}] prefetch failed: ${d.prefetchError}`)});\n${lifecycle(false)}`;
-    return { source, sourceLineOffset: 0, lineCount: countLines(source), lexicalNames: [] };
+    return {
+      source,
+      sourceLineOffset: 0,
+      lineCount: countLines(source),
+      lexicalNames: [],
+      accessorNames: [],
+    };
   }
   const source = d.src ? (d.prefetchedSource ?? "") : (d.body ?? "");
   if (!source.trim()) {
@@ -184,6 +224,7 @@ function buildClassicSegment(
       sourceLineOffset: 0,
       lineCount: countLines(sourceText),
       lexicalNames: [],
+      accessorNames: [],
     };
   }
 
@@ -262,8 +303,8 @@ function buildClassicSegment(
       ? ""
       : `// === ${label} (live-globalize top-level vars) ===\n${predeclareVarsHead(liveVarNames, "globalThis", true)}\n`;
   const liveVarSet = new Set(liveVarNames);
-  // Lexical names are hoisted for classic scripts and also copied to globalThis
-  // so module scripts can see them; the spec keeps them off the global object.
+  // Fallback copy to globalThis when lexicalGlobalAccessorSource could not be
+  // installed (e.g. frozen global property) and for module script reads.
   // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
   const topDecls = scan.names.filter((n) => !liveVarSet.has(n));
   let promoteTail = "";
@@ -299,12 +340,17 @@ ${promoteTail}} catch (__ks_segment_error) {
 } finally {
 ${clearCurrent}${lifecycleDynamic}}\n`;
   const generated = `${prefix}${segmentBody}`;
+  // Function names join the hoisted bindings, since the block's first line assigns them.
+  const lexicalNames = [...scan.lexicalNames, ...hoistedFunctions.keys()];
   return {
     source: generated,
     sourceLineOffset: countLines(prefix) + 1,
     lineCount: countLines(generated),
-    // Function names join the hoisted bindings, since the block's first line assigns them.
-    lexicalNames: [...scan.lexicalNames, ...hoistedFunctions.keys()],
+    lexicalNames,
+    // A desynced scan can list a declaration that is really inside a nested function, whose
+    // rewritten `var` stays local to it. Exposing that name globally would shadow a real global
+    // with undefined, so only a scan that parsed cleanly gets a global accessor.
+    accessorNames: scan.unreliable ? [] : lexicalNames,
   };
 }
 
@@ -315,6 +361,38 @@ export interface BuildScriptBundleOptions {
   insertedBake?: ParentScriptDescriptor[];
   insertedDigests?: ReadonlyMap<string, string>;
   analysisCache?: ClassicAnalysisCache;
+}
+
+// A parser module that failed to fetch or was blocked must fire `error` on its element, not
+// resolve to an empty module. The module reaches the page through V8's native import, so it
+// dispatches the event at the element its descriptor names, and falls back to the first element
+// whose src matches when the descriptor has no DOM index.
+function moduleLoadErrorSource(d: ParentScriptDescriptor, domIndex: number | undefined): string {
+  const message = d.blocked
+    ? d.blocked.message
+    : `[${d.src || "inline-module"}] module prefetch failed: ${d.prefetchError}`;
+  const rawSrc = d.src ?? "";
+  const findElement =
+    domIndex === undefined
+      ? `  const nodes = doc && doc.querySelectorAll ? doc.querySelectorAll("script") : [];
+  let el = null;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node.getAttribute && node.getAttribute("src") === ${JSON.stringify(rawSrc)}) {
+      el = node;
+      break;
+    }
+  }`
+      : `  const nodes = doc && doc.querySelectorAll ? doc.querySelectorAll("script") : [];
+  const el = nodes[${domIndex}];`;
+  const dispatch = d.src
+    ? `try {
+  const doc = globalThis.document;
+${findElement}
+  if (el && el.dispatchEvent) el.dispatchEvent(new Event("error"));
+} catch {}\n`
+    : "";
+  return `${dispatch}console.error(${JSON.stringify(message)});\nexport {};\n`;
 }
 
 export function buildScriptBundle(
@@ -349,6 +427,9 @@ export function buildScriptBundle(
   const asyncAcc = { parts: [] as string[], lines: 0 };
   const regularLexical = new Set<string>();
   const asyncLexical = new Set<string>();
+  // Names whose run() binding gets a global accessor, from scans that parsed cleanly.
+  const regularAccessor = new Set<string>();
+  const asyncAccessor = new Set<string>();
   const moduleScriptUrls: string[] = [];
   const additionalModules: Record<string, BakedModule> = {
     ...(options.additionalModules ?? {}),
@@ -385,6 +466,16 @@ export function buildScriptBundle(
     acc.parts.push(segment.source);
     acc.lines += segment.lineCount;
   };
+  // Only between two segments that actually emit source: a single segment gets no checkpoint,
+  // and a skipped empty segment neither needs one nor leaves a trailing await.
+  const appendClassicMicrotaskCheckpoint = (
+    acc: { parts: string[]; lines: number },
+    nextSource: string,
+  ): void => {
+    if (!nextSource || acc.parts.length === 0) return;
+    acc.parts.push(CLASSIC_MICROTASK_CHECKPOINT);
+    acc.lines += countLines(CLASSIC_MICROTASK_CHECKPOINT);
+  };
   const segLabel = (d: ParentScriptDescriptor, idx: number): string =>
     d.src ? d.src : `inline#${idx}`;
   const segSourceBody = (d: ParentScriptDescriptor): string =>
@@ -392,6 +483,8 @@ export function buildScriptBundle(
   for (const d of regularInline) {
     const segment = buildClassicSegment(d, regularIdx, {}, options.analysisCache);
     for (const name of segment.lexicalNames) regularLexical.add(name);
+    for (const name of segment.accessorNames) regularAccessor.add(name);
+    appendClassicMicrotaskCheckpoint(regularAcc, segment.source);
     pushSegment(regularAcc, segment, segLabel(d, regularIdx), segSourceBody(d), regularSegMeta);
     if (cdpDebug) {
       console.log(
@@ -404,6 +497,8 @@ export function buildScriptBundle(
   for (const d of regularDeferred) {
     const segment = buildClassicSegment(d, regularIdx, {}, options.analysisCache);
     for (const name of segment.lexicalNames) regularLexical.add(name);
+    for (const name of segment.accessorNames) regularAccessor.add(name);
+    appendClassicMicrotaskCheckpoint(regularAcc, segment.source);
     pushSegment(regularAcc, segment, segLabel(d, regularIdx), segSourceBody(d), regularSegMeta);
     if (cdpDebug) {
       console.log(
@@ -417,26 +512,31 @@ export function buildScriptBundle(
   for (const d of asyncBucket) {
     const segment = buildClassicSegment(d, asyncIdx, {}, options.analysisCache);
     for (const name of segment.lexicalNames) asyncLexical.add(name);
+    for (const name of segment.accessorNames) asyncAccessor.add(name);
     pushSegment(asyncAcc, segment, segLabel(d, asyncIdx), segSourceBody(d), asyncSegMeta);
     asyncIdx++;
   }
   // CDP addScriptToEvaluateOnNewDocument source is compiled into its own module so page
   // classic code cannot read it through its enclosing function's source text.
   let preNavBody = "";
-  for (const [i, d] of preNav.entries()) preNavBody += buildClassicSegment(d, i).source;
+  const preNavLexical = new Set<string>();
+  const preNavAccessor = new Set<string>();
+  for (const [i, d] of preNav.entries()) {
+    const segment = buildClassicSegment(d, i);
+    for (const name of segment.lexicalNames) preNavLexical.add(name);
+    for (const name of segment.accessorNames) preNavAccessor.add(name);
+    preNavBody += segment.source;
+  }
   for (const [mi, d] of moduleBucket.entries()) {
     if (d.blocked) {
       const errorUrl = `https://kitesurf-error.invalid/module-${mi}.js`;
-      additionalModules[errorUrl] =
-        `console.error(${JSON.stringify(d.blocked.message)});\nexport {};\n`;
+      additionalModules[errorUrl] = moduleLoadErrorSource(d, d.scriptDomIndex);
       moduleScriptUrls.push(errorUrl);
       continue;
     }
     if (d.prefetchError) {
       const errorUrl = `https://kitesurf-error.invalid/module-${mi}.js`;
-      additionalModules[errorUrl] = `console.error(${JSON.stringify(
-        `[${d.src || "inline-module"}] module prefetch failed: ${d.prefetchError}`,
-      )});\nexport {};\n`;
+      additionalModules[errorUrl] = moduleLoadErrorSource(d, d.scriptDomIndex);
       moduleScriptUrls.push(errorUrl);
       continue;
     }
@@ -457,8 +557,10 @@ export function buildScriptBundle(
   const regularLexicalDecl =
     regularLexical.size > 0 ? `var ${[...regularLexical].join(", ")};\n` : "";
   const asyncLexicalDecl = asyncLexical.size > 0 ? `var ${[...asyncLexical].join(", ")};\n` : "";
-  const regularBody = regularLexicalDecl + regularAcc.parts.join("");
-  const asyncBody = asyncLexicalDecl + asyncAcc.parts.join("");
+  const regularAccessors = lexicalGlobalAccessorSource(regularAccessor);
+  const asyncAccessors = lexicalGlobalAccessorSource(asyncAccessor);
+  const regularBody = regularLexicalDecl + regularAccessors + regularAcc.parts.join("");
+  const asyncBody = asyncLexicalDecl + asyncAccessors + asyncAcc.parts.join("");
   // Runs the pre-navigation module before any page classic source in the same realm.
   const preNavPrelude =
     preNavBody.length > 0
@@ -561,7 +663,13 @@ __ks_diag.exited = true;
 
   let preNavSource: string | null = null;
   if (preNavBody.length > 0) {
-    preNavSource = finalize(preNavBody, "/__ks_user_pre_nav.js", []).source;
+    const preNavLexicalDecl =
+      preNavLexical.size > 0 ? `var ${[...preNavLexical].join(", ")};\n` : "";
+    preNavSource = finalize(
+      preNavLexicalDecl + lexicalGlobalAccessorSource(preNavAccessor) + preNavBody,
+      "/__ks_user_pre_nav.js",
+      [],
+    ).source;
   }
   let classicRegularSource: string | null = null;
   let classicRegularSourceMapURL = "";
@@ -570,7 +678,7 @@ __ks_diag.exited = true;
       preNavPrelude + regularBody,
       "/__ks_user_classic_regular.js",
       regularSegMeta,
-      countLines(preNavPrelude) + countLines(regularLexicalDecl),
+      countLines(preNavPrelude) + countLines(regularLexicalDecl) + countLines(regularAccessors),
     );
     classicRegularSource = r.source;
     classicRegularSourceMapURL = r.sourceMapURL;
@@ -582,7 +690,7 @@ __ks_diag.exited = true;
       asyncBody,
       "/__ks_user_classic_async.js",
       asyncSegMeta,
-      countLines(asyncLexicalDecl),
+      countLines(asyncLexicalDecl) + countLines(asyncAccessors),
     );
     classicAsyncSource = r.source;
     classicAsyncSourceMapURL = r.sourceMapURL;
@@ -597,13 +705,14 @@ __ks_diag.exited = true;
     if (typeof source !== "string" || !source.trim() || !url || !digest) continue;
     const module = `__ks_inserted_${i}.js`;
     const segment = buildClassicSegment(d, i, { currentScript: false }, options.analysisCache);
-    const lexicalDecl =
-      segment.lexicalNames.length > 0
-        ? `var ${[...new Set(segment.lexicalNames)].join(", ")};\n`
-        : "";
+    const lexicalNames = [...new Set(segment.lexicalNames)];
+    const accessorNames = [...new Set(segment.accessorNames)];
+    const lexicalDecl = lexicalNames.length > 0 ? `var ${lexicalNames.join(", ")};\n` : "";
     insertedModules[module] =
-      prodWrap(lexicalDecl + segment.source, hasUseStrictDirective(source)) +
-      `\n//# sourceURL=${commentSafe(url)}\n`;
+      prodWrap(
+        lexicalDecl + lexicalGlobalAccessorSource(accessorNames) + segment.source,
+        hasUseStrictDirective(source),
+      ) + `\n//# sourceURL=${commentSafe(url)}\n`;
     insertedManifest.push({ url, module, digest });
   }
 
