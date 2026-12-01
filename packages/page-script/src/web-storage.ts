@@ -93,38 +93,44 @@ export function storageObject(area: StorageArea): object {
   const target: object = Object.create(StorageInterface.prototype);
   const visible = (p: string | symbol): p is string =>
     typeof p === "string" && !(p in target) && area.get(p) !== null;
-  const storage: object = new Proxy(target, {
-    get: (t, p, receiver) => (visible(p) ? area.get(p) : Reflect.get(t, p, receiver)),
-    // The named setter runs for any string, even one the prototype has, as in browsers.
-    set: (t, p, value, receiver) => {
-      if (typeof p !== "string" || receiver !== storage) return Reflect.set(t, p, value, receiver);
-      area.set(p, String(value));
-      return true;
-    },
-    has: (t, p) => visible(p) || Reflect.has(t, p),
-    deleteProperty: (t, p) => {
-      if (!visible(p)) return Reflect.deleteProperty(t, p);
-      area.remove(p);
-      return true;
-    },
-    ownKeys: (t) => [...area.keys().filter((k) => !(k in t)), ...Reflect.ownKeys(t)],
-    getOwnPropertyDescriptor: (t, p) =>
-      visible(p)
-        ? { value: area.get(p), writable: true, enumerable: true, configurable: true }
-        : Reflect.getOwnPropertyDescriptor(t, p),
-    defineProperty: (t, p, desc) => {
-      if (typeof p !== "string" || Object.prototype.hasOwnProperty.call(t, p)) {
-        return Reflect.defineProperty(t, p, desc);
-      }
-      if (!("value" in desc) && !("writable" in desc)) return false;
-      // A Proxy may not report a non-configurable property its target lacks, so the call throws
-      // whatever this returns: refuse before storing, not after.
-      if (desc.configurable === false) return false;
-      area.set(p, String(desc.value));
-      return true;
-    },
-    preventExtensions: () => false,
-  });
+  const storage: object = new Proxy(
+    target,
+    // A null prototype keeps a poisoned Object.prototype trap getter from answering for the
+    // handler and leaking the target.
+    Object.assign(Object.create(null), {
+      get: (t, p, receiver) => (visible(p) ? area.get(p) : Reflect.get(t, p, receiver)),
+      // The named setter runs for any string, even one the prototype has, as in browsers.
+      set: (t, p, value, receiver) => {
+        if (typeof p !== "string" || receiver !== storage)
+          return Reflect.set(t, p, value, receiver);
+        area.set(p, String(value));
+        return true;
+      },
+      has: (t, p) => visible(p) || Reflect.has(t, p),
+      deleteProperty: (t, p) => {
+        if (!visible(p)) return Reflect.deleteProperty(t, p);
+        area.remove(p);
+        return true;
+      },
+      ownKeys: (t) => [...area.keys().filter((k) => !(k in t)), ...Reflect.ownKeys(t)],
+      getOwnPropertyDescriptor: (t, p) =>
+        visible(p)
+          ? { value: area.get(p), writable: true, enumerable: true, configurable: true }
+          : Reflect.getOwnPropertyDescriptor(t, p),
+      defineProperty: (t, p, desc) => {
+        if (typeof p !== "string" || Object.prototype.hasOwnProperty.call(t, p)) {
+          return Reflect.defineProperty(t, p, desc);
+        }
+        if (!("value" in desc) && !("writable" in desc)) return false;
+        // A Proxy may not report a non-configurable property its target lacks, so the call throws
+        // whatever this returns: refuse before storing, not after.
+        if (desc.configurable === false) return false;
+        area.set(p, String(desc.value));
+        return true;
+      },
+      preventExtensions: () => false,
+    } satisfies ProxyHandler<object>),
+  );
   areas.set(storage, area);
   return storage;
 }

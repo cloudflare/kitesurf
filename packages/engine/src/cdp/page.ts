@@ -4321,6 +4321,7 @@ function announceParentHostedFrameContext(
   ctx.browser.execContextSeq = nextId + 1;
   frame.execContextId = nextId;
   emitOopifExecutionContext(ctx, frame, target.url);
+  drainPendingPostMessagesToFacade(target, frame);
 }
 
 async function spawnOopifPipeline(
@@ -4891,6 +4892,29 @@ function frameMessageOrigin(
   }
 }
 
+// A facade frame keeps its document in the parent realm (about:blank, javascript:, or a
+// script-disabled same-origin document), so its own url may carry no tuple origin. Resolve the
+// recipient origin from the nearest ancestor document that has one, as frameMessageOrigin does
+// for a sender.
+function facadeFrameOrigin(target: TargetState, frame: FrameState): string {
+  const inherits = (url: string): boolean =>
+    resolvesToEmbedderOrigin(url) || url.startsWith("javascript:");
+  if (!inherits(frame.url)) return committedFrameOrigin(frame);
+  if (!(frame.pageScriptSandbox ?? frame.sandbox).sameOrigin) return "";
+  let f: FrameState | undefined = frame;
+  while (f && f.parentFrameId !== null && inherits(f.url)) {
+    f = target.frames.get(f.parentFrameId);
+  }
+  if (!f) return "";
+  const url = f.parentFrameId === null ? (target.pageScriptUrl ?? f.url) : f.url;
+  try {
+    const origin = new URL(url).origin;
+    return origin === "null" ? "" : origin;
+  } catch {
+    return "";
+  }
+}
+
 // A child frame's message goes to its parent only when it says so, or else to its own child.
 export function routeChildFramePostMessage(
   target: TargetState,
@@ -4924,6 +4948,13 @@ export function routePostMessageToChild(
     };
     if (!f.pageScript) {
       if (!f.detached) {
+        if (
+          !frameNeedsIsolate(f) &&
+          f.execContextId > 0 &&
+          deliverPostMessageToFacade(target, f, message)
+        ) {
+          return;
+        }
         const q = (f.pendingPostMessages ??= []);
         if (q.length < MAX_PENDING_CHILD_POST_MESSAGES) q.push(message);
       }
@@ -4932,6 +4963,58 @@ export function routePostMessageToChild(
     deliverPostMessageToChild(f, message);
     return;
   }
+}
+
+// A child that never gets an isolate (about:blank, javascript:, a script-disabled same-origin
+// document) keeps a facade in its parent's realm, so its message must be dispatched there: no
+// spawn will ever drain pendingPostMessages. Returns false when no parent realm owns the facade,
+// leaving the caller to queue as before.
+function deliverPostMessageToFacade(
+  target: TargetState,
+  f: FrameState,
+  message: ReceivedUpstreamParams,
+): boolean {
+  const recipient =
+    !f.parentFrameId || f.parentFrameId === target.frameId
+      ? target.pageScript
+      : (target.frames.get(f.parentFrameId)?.pageScript ?? null);
+  if (!recipient) return false;
+  const senderOrigin = String(message.sourceOrigin ?? "");
+  if (
+    !postMessageOriginAllowed(
+      String(message.targetOrigin ?? "*"),
+      senderOrigin,
+      facadeFrameOrigin(target, f),
+    )
+  ) {
+    return true;
+  }
+  void recipient
+    .deliverMessage({
+      dataJson: String(message.dataJson ?? "null"),
+      origin: senderOrigin,
+      fromParent: true,
+      targetFrameId: f.frameId,
+    })
+    .catch(() => {});
+  return true;
+}
+
+// Messages posted before the facade existed were queued; deliver them now that the frame's
+// parent-realm window is registered. A message that still cannot be routed stays queued.
+function drainPendingPostMessagesToFacade(target: TargetState, frame: FrameState): void {
+  const queued = frame.pendingPostMessages;
+  if (!queued || queued.length === 0) return;
+  let index = 0;
+  while (index < queued.length) {
+    if (!deliverPostMessageToFacade(target, frame, queued[index]!)) break;
+    index += 1;
+  }
+  if (index >= queued.length) {
+    frame.pendingPostMessages = undefined;
+    return;
+  }
+  frame.pendingPostMessages = queued.slice(index);
 }
 
 function deliverPostMessageToChild(f: FrameState, message: ReceivedUpstreamParams): void {
