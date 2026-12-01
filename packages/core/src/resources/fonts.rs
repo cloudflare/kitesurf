@@ -66,6 +66,10 @@ thread_local! {
         RefCell::new(HashSet::new());
 }
 
+/// Upper bound on distinct author `FontFace` registrations per isolate. A page that keeps
+/// registering new faces must not grow `AUTHOR_FACE_KEYS` or the collection without limit.
+const MAX_AUTHOR_FACES: usize = 256;
+
 const SFNT_HEADER_BYTES: usize = 12;
 const SFNT_TABLE_RECORD_BYTES: usize = 16;
 
@@ -430,7 +434,16 @@ pub fn upgrade_author_font_face(url: String, full_bytes: Vec<u8>) -> bool {
 /// name, so layout shapes with it on the next pass.
 /// https://drafts.csswg.org/css-font-loading/#fontface-interface
 pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes: Vec<u8>) -> bool {
+    // Page-supplied bytes and their inflated form share one cap, so neither a raw font nor a
+    // compressed container that expands past it reaches the collection.
+    let cap = MAX_DECOMPRESSED_FONT_BYTES as usize;
+    if bytes.len() > cap {
+        return false;
+    }
     let processed = strip_woff_container(bytes);
+    if processed.len() > cap {
+        return false;
+    }
     if processed.is_empty() || !has_outline_tables(&processed) {
         return false;
     }
@@ -447,6 +460,9 @@ pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes
     );
     if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().contains(&dedupe_key)) {
         return true;
+    }
+    if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().len() >= MAX_AUTHOR_FACES) {
+        return false;
     }
     let ok = SHARED_FONT_CONTEXT.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -1273,8 +1289,10 @@ impl UaFontProfile {
 
 const MONO_PATH: &str = "/fonts/NotoSansMono.ttf";
 
-/// `noto`, the default: Noto Sans behind every sans generic, Noto Serif for pages that name a
-/// serif family, and no platform family names.
+/// `noto`, the default: Noto Sans behind every sans generic, Noto Serif behind every serif
+/// generic, and no platform family names. Serif registers eagerly because the CSS initial
+/// `font-family` is `serif`: deferring it would flip default-styled text between sans and serif
+/// depending on whether another page in the isolate happened to name a serif family.
 const NOTO_PROFILE: UaFontProfile = UaFontProfile {
     name: "noto",
     sans: ["/fonts/NotoSans.ttf", "/fonts/NotoSans-Italic.ttf"],
@@ -1285,7 +1303,7 @@ const NOTO_PROFILE: UaFontProfile = UaFontProfile {
     system_aliases: &[],
     serif_aliases: &[],
     georgia_aliases: &[],
-    serif_on_demand: true,
+    serif_on_demand: false,
     latin_fallback: false,
 };
 
@@ -2530,6 +2548,41 @@ mod tests {
     }
 
     #[test]
+    fn noto_profile_always_registers_noto_serif() {
+        // The CSS initial `font-family` is `serif`, so deferring the serif faces would make
+        // default-styled text render in Noto Sans or Noto Serif depending on whether an earlier
+        // page in the isolate named a serif family.
+        const { assert!(!NOTO_PROFILE.serif_on_demand) };
+        let json: serde_json::Value =
+            serde_json::from_str(&ua_font_profile_json("noto")).expect("json");
+        assert_eq!(json["serifOnDemand"], serde_json::json!(false));
+
+        let mut ctx = make_empty_font_context();
+        populate_ua_fonts(&mut ctx, &NOTO_PROFILE, profile_bytes(&NOTO_PROFILE));
+        let serif = ctx
+            .collection
+            .family_by_name("Noto Serif")
+            .expect("noto serif")
+            .id();
+        let sans = ctx
+            .collection
+            .family_by_name("Noto Sans")
+            .expect("noto sans")
+            .id();
+        let serif_ids: Vec<_> = ctx
+            .collection
+            .generic_families(GenericFamily::Serif)
+            .collect();
+        assert_eq!(serif_ids, vec![serif], "serif resolves to Noto Serif");
+        // Negative control: sans-serif must keep resolving to Noto Sans.
+        let sans_ids: Vec<_> = ctx
+            .collection
+            .generic_families(GenericFamily::SansSerif)
+            .collect();
+        assert_eq!(sans_ids, vec![sans], "sans-serif stays Noto Sans");
+    }
+
+    #[test]
     fn lazy_upgrade_swaps_every_alias_of_a_path() {
         set_font_mode(FontMode::Lazy);
         let sans_full = read_asset("Arimo.ttf");
@@ -2625,6 +2678,29 @@ mod tests {
         let author = Blob::from(NOTO_SANS_TEST_BYTES.to_vec());
         assert!(register_author_face(&mut ctx.collection, "Georgia", author));
         assert_eq!(gelasio(&mut ctx), 1);
+    }
+
+    #[test]
+    fn oversized_author_face_is_refused_without_registering() {
+        let family = "Oversized Author Face";
+        let oversized = vec![0u8; MAX_DECOMPRESSED_FONT_BYTES as usize + 1];
+        assert!(!super::register_author_face(
+            family, 400.0, "normal", oversized
+        ));
+        let key = family.to_ascii_lowercase();
+        assert!(
+            AUTHOR_FACE_KEYS.with(|keys| keys.borrow().iter().all(|record| record.0 != key)),
+            "the refused face must not be recorded"
+        );
+        let _ = get_or_init_font_context();
+        SHARED_FONT_CONTEXT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let ctx = borrow.as_mut().expect("shared context");
+            assert!(
+                ctx.collection.family_by_name(family).is_none(),
+                "the refused face must not reach the collection"
+            );
+        });
     }
 
     #[test]
