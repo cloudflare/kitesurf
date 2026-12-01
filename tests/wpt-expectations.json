@@ -13731,24 +13731,19 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.fill.copy.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.fill.destination-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.fill.destination-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.fill.source-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.fill.source-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.image.copy.html": {
     "expected": "FAIL",
@@ -13771,24 +13766,19 @@
     "reason": null
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.nocontext.copy.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.nocontext.destination-atop.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.nocontext.destination-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.nocontext.source-in.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.nocontext.source-out.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/compositing/2d.composite.uncovered.pattern.copy.html": {
     "expected": "FAIL",
@@ -13831,8 +13821,7 @@
     "reason": null
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.clearRect.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.clearRect.path.html": {
     "expected": "PASS",
@@ -13863,8 +13852,7 @@
     "reason": null
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.fillRect.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.fillRect.path.html": {
     "expected": "PASS",
@@ -13903,8 +13891,7 @@
     "reason": null
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.strokeRect.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/drawing-rectangles-to-the-canvas/2d.strokeRect.path.html": {
     "expected": "PASS",
@@ -13959,8 +13946,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.colormix.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.default.html": {
     "expected": "PASS",
@@ -14119,8 +14105,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.current.removed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.hex3.html": {
     "expected": "PASS",
@@ -14143,8 +14128,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.hsl-2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.hsl-3.html": {
     "expected": "PASS",
@@ -14171,8 +14155,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.hsla-2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.hsla-clamp-alpha-1.html": {
     "expected": "PASS",
@@ -14311,12 +14294,10 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.hsl-3.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.hsl-4.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.hsl-5.html": {
     "expected": "PASS",
@@ -14331,8 +14312,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.hsla-2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.hsla-3.html": {
     "expected": "PASS",
@@ -14363,16 +14343,14 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.rgb-2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.rgb-3.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.rgba-1.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.invalid.rgba-2.html": {
     "expected": "PASS",
@@ -14411,8 +14389,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.rgb-eof.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.rgb-num.html": {
     "expected": "PASS",
@@ -14431,8 +14408,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.rgba-eof.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.rgba-num-1.html": {
     "expected": "PASS",
@@ -14467,12 +14443,10 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.svg-2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.system.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.parse.transparent-1.html": {
     "expected": "PASS",
@@ -14487,16 +14461,14 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.relativecolor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.fillStyle.toStringFunctionCallback.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.colormix.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.conic.invalid.inputs.html": {
     "expected": "FAIL",
@@ -14507,8 +14479,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.conic.positive.rotation.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.empty.html": {
     "expected": "PASS",
@@ -14523,8 +14494,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.coloralpha.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.multiple.html": {
     "expected": "PASS",
@@ -14535,8 +14505,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.overlap.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.overlap2.html": {
     "expected": "PASS",
@@ -14551,28 +14520,22 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.zerosize.fill.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.zerosize.fillRect.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.zerosize.fillText.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.zerosize.stroke.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.zerosize.strokeRect.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.interpolate.zerosize.strokeText.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.linear.nonfinite.html": {
     "expected": "FAIL",
@@ -14599,8 +14562,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.object.current.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.object.invalidcolor.html": {
     "expected": "PASS",
@@ -14655,8 +14617,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.radial.equal.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.radial.inside1.html": {
     "expected": "PASS",
@@ -14715,8 +14676,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.gradient.relativecolor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.animated.gif.html": {
     "expected": "PASS",
@@ -14731,8 +14691,7 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.basic.nocontext.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.basic.type.html": {
     "expected": "PASS",
@@ -14831,16 +14790,14 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.norepeat.coord3.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.norepeat.outside.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.norepeat.outside_arc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.orientation.canvas.html": {
     "expected": "PASS",
@@ -14875,24 +14832,20 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.repeatx.coord1.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.repeatx.outside.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.repeaty.basic.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.repeaty.coord1.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.paint.repeaty.outside.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.repeat.case.html": {
     "expected": "PASS",
@@ -14935,12 +14888,10 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.transform.identity.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.transform.infinity.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.pattern.transform.invalid.html": {
     "expected": "FAIL",
@@ -14955,16 +14906,14 @@
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.strokeStyle.colormix.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.strokeStyle.default.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/fill-and-stroke-styles/2d.strokeStyle.relativecolor.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/line-styles/2d.line.cap.butt.html": {
     "expected": "PASS",
@@ -15035,8 +14984,7 @@
     "reason": null
   },
   "/html/canvas/element/line-styles/2d.line.join.round.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/line-styles/2d.line.join.valid.html": {
     "expected": "PASS",
@@ -15259,16 +15207,14 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.scale.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.shape.curve1.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.shape.curve2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.shape.end.html": {
     "expected": "PASS",
@@ -15279,8 +15225,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.transformation.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.arcTo.zero.1.html": {
     "expected": "PASS",
@@ -15307,8 +15252,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.bezierCurveTo.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.bezierCurveTo.scaled.html": {
     "expected": "PASS",
@@ -15427,8 +15371,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.basic.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.bezier.html": {
     "expected": "PASS",
@@ -15439,16 +15382,14 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.edge.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.empty.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.outside.html": {
     "expected": "PASS",
@@ -15475,12 +15416,10 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.unclosed.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.isPointInPath.winding.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.isPointInStroke.scaleddashes.html": {
     "expected": "FAIL",
@@ -15491,8 +15430,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.isPointInpath.multi.path.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.lineTo.basic.html": {
     "expected": "PASS",
@@ -15515,8 +15453,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.lineTo.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.moveTo.basic.html": {
     "expected": "PASS",
@@ -15531,8 +15468,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.moveTo.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.open.arc.html": {
     "expected": "PASS",
@@ -15551,8 +15487,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.quadraticCurveTo.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.quadraticCurveTo.scaled.html": {
     "expected": "PASS",
@@ -15587,8 +15522,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.rect.nonfinite.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.rect.selfintersect.html": {
     "expected": "PASS",
@@ -15779,8 +15713,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.negative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.newsubpath.html": {
     "expected": "PASS",
@@ -15819,8 +15752,7 @@
     "reason": null
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.winding.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/path-objects/2d.path.roundrect.zero.1.html": {
     "expected": "PASS",
@@ -16267,12 +16199,10 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.draw.baseline.hanging.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.draw.baseline.ideographic.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.draw.baseline.middle.html": {
     "expected": "PASS",
@@ -16491,8 +16421,7 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.fontVariantCaps2.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.lang.default.html": {
     "expected": "FAIL",
@@ -16503,32 +16432,26 @@
     "reason": null
   },
   "/html/canvas/element/text/2d.text.measure.actualBoundingBox.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.actualBoundingBox.small-font.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/canvas/element/text/2d.text.measure.actualBoundingBox.whitespace.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.baselines.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.emHeights-low-ascent.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.emHeights-zero-descent.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.emHeights.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.measure.fillTextCluster-options.tentative.html": {
     "expected": "FAIL",
@@ -16631,8 +16554,7 @@
     "reason": "The canvas shaper drops U+0000, so measureText gives it no advance even with the web font loaded."
   },
   "/html/canvas/element/text/2d.text.measure.width.space.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/canvas/element/text/2d.text.setFont.mathFont.html": {
     "expected": "PASS",
