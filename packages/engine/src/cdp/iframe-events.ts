@@ -17,6 +17,7 @@ export function emitChildFrameAttachAndStart(
   allFrames: ReadonlyMap<string, FrameState>,
   frames: Iterable<FrameState>,
   sessions: readonly (string | undefined)[],
+  crossOriginIsolated = false,
 ): void {
   const timestamp = Date.now() / MILLISECONDS_PER_SECOND;
   for (const frame of frames) {
@@ -42,7 +43,7 @@ export function emitChildFrameAttachAndStart(
     }
 
     const navigated: Protocol.Page.FrameNavigatedEvent = {
-      frame: makeFrameInfo(frame, allFrames),
+      frame: makeFrameInfo(frame, allFrames, crossOriginIsolated),
       type: "Navigation",
     };
     for (const sessionId of sessions) {

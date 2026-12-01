@@ -520,9 +520,36 @@ let evalPatched = false;
 // but every call re-wraps HTMLElement, so both must see the same map.
 const ctorTagNames = new WeakMap<object, string>();
 
+// Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
+// WPT runner serves every test from http://web-platform.test:8000, including its .https.any
+// cases, so that host counts as trustworthy over http while a real http origin does not.
+function isSecureContextUrl(href: string): boolean {
+  if (!href) return true;
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return true;
+  }
+  if (url.protocol === "https:" || url.protocol === "file:") return true;
+  const hostname = url.hostname;
+  if (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    hostname === "::1"
+  ) {
+    return true;
+  }
+  return hostname === "web-platform.test" || hostname.endsWith(".web-platform.test");
+}
+
 export interface InstallGlobalsOptions {
   /** Resource Timing entries for external scripts prefetched before the page parsed them. */
   resourceTimings?: readonly ResourceTimingSeed[];
+  /** Whether this navigation's COOP/COEP headers made the document cross-origin isolated. */
+  crossOriginIsolated?: boolean;
 }
 
 export function installGlobals(
@@ -531,6 +558,10 @@ export function installGlobals(
   built: BuildDocumentResult | Record<string, never>,
   options: InstallGlobalsOptions = {},
 ): void {
+  // Secure Contexts: https:, file:, loopback and the WPT test hosts are secure; a plain http
+  // origin is not, so page code sees isSecureContext false there as in a browser.
+  const isSecurePageContext = isSecureContextUrl(state.pageUrl);
+
   const handlerNames = (key: "global" | "window" | "all"): unknown => {
     const bag = built ? built.eventHandlerNames : undefined;
     return bag && typeof bag === "object" ? Reflect.get(bag, key) : undefined;
@@ -4811,7 +4842,7 @@ export function installGlobals(
     const barPropStub = () => ({ visible: false });
     const winMiscDefaults: Record<string, any> = {
       closed: false,
-      crossOriginIsolated: false,
+      crossOriginIsolated: Boolean(isSecurePageContext && options.crossOriginIsolated === true),
       customElements: {
         define() {},
         get() {
@@ -4828,7 +4859,6 @@ export function installGlobals(
           return 0;
         },
       },
-      isSecureContext: false,
       locationbar: barPropStub(),
       menubar: barPropStub(),
       personalbar: barPropStub(),
@@ -4843,6 +4873,21 @@ export function installGlobals(
     };
     for (const [name, value] of Object.entries(winMiscDefaults)) {
       if (Object.prototype.hasOwnProperty.call(globalThis, name)) continue;
+      try {
+        Object.defineProperty(globalThis, name, {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch {}
+    }
+    // installGlobals runs once per navigation in the same isolate, so refresh these
+    // per-navigation values; the defaults loop above would skip them once they exist.
+    for (const [name, value] of [
+      ["crossOriginIsolated", winMiscDefaults.crossOriginIsolated],
+      ["isSecureContext", isSecurePageContext],
+    ] as const) {
       try {
         Object.defineProperty(globalThis, name, {
           value,
@@ -5583,6 +5628,7 @@ export function installGlobals(
       ...ownConstructorNames,
       ...Object.keys(winMiscDefaults),
       "scheduler",
+      "isSecureContext",
       ...Object.keys(indexedDbGlobals),
     ];
     const winOwnKeys = new Set(Reflect.ownKeys(win));

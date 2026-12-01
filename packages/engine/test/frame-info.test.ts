@@ -202,6 +202,25 @@ describe("Page.getFrameTree frame metadata", () => {
     ]);
   });
 
+  it("reports Isolated only for a secure cross-origin-isolated document", () => {
+    const secure = target("https://a.example/");
+    secure.crossOriginIsolated = true;
+    expect(buildFrameTree(secure).frame.crossOriginIsolatedContextType).toBe("Isolated");
+
+    // An insecure document is not isolated even when its headers ask for it.
+    const insecure = target("http://a.example/");
+    insecure.crossOriginIsolated = true;
+    expect(buildFrameTree(insecure).frame.crossOriginIsolatedContextType).toBe("NotIsolated");
+  });
+
+  it("does not project the top document's cross-origin isolation onto child frames", () => {
+    const state = target("https://a.example/", [{ url: "https://a.example/child" }]);
+    state.crossOriginIsolated = true;
+    const tree = buildFrameTree(state);
+    expect(tree.frame.crossOriginIsolatedContextType).toBe("Isolated");
+    expect(tree.childFrames?.[0]?.frame.crossOriginIsolatedContextType).toBe("NotIsolated");
+  });
+
   it("roots a child frame's own tree at that frame, as Chrome does for an out-of-process frame", () => {
     const state = target("http://localhost:8787/host", [
       { url: "http://127.0.0.1:8787/child#frag", id: "child" },
