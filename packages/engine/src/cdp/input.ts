@@ -25,6 +25,7 @@ import {
   fenceWheelQueues,
   flushWheelQueues,
   waitForWheelHandoffDrain,
+  wheelTransactionFor,
   type WheelBatch,
   type WheelQueue,
 } from "./wheel-queue.ts";
@@ -67,12 +68,14 @@ function configureWheelDispatch(
   queue: WheelQueue,
 ): void {
   const generation = target.navigateGeneration;
+  const transaction = wheelTransactionFor(queue);
   queue.configure(async (batch: WheelBatch, currentQueue) => {
     const pageScript = target.pageScript;
     const init = {
       ...batch.init,
       deltaX: batch.deltaX,
       deltaY: batch.deltaY,
+      _kitesurfWheelTransaction: transaction.next(batch.init.clientX, batch.init.clientY),
     };
     try {
       if (pageScript && currentWheelState(ctx, target, currentQueue, generation, pageScript)) {
