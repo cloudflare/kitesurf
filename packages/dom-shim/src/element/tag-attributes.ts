@@ -21,6 +21,7 @@ import {
 } from "./reflect.js";
 import { clearScriptForceAsync, scriptForceAsync } from "../mutations/observer.js";
 import { linkLoadFired } from "../registries.js";
+import { makeHtmlCollection } from "../state.js";
 import { attributeChangeSteps, Element, elementAttributes } from "./element.js";
 import { installIdlHandlersOn } from "./event-handlers.js";
 import { applyLinkStylesheetState, setLinkExplicitlyEnabled } from "./load-events.js";
@@ -66,6 +67,7 @@ import {
   HTMLDataElement,
   HTMLTemplateElement,
   HTMLTitleElement,
+  HTMLDataListElement,
 } from "./html-classes.js";
 import { HTMLSlotElement } from "./shadow.js";
 import { HTMLIFrameElement, HTMLEmbedElement, HTMLObjectElement } from "./embedded.js";
@@ -424,6 +426,31 @@ defineAttribute(HTMLTitleElement.prototype, "text", {
   },
   set(v) {
     this.textContent = String(v);
+  },
+});
+
+// text aliases textContent; the setter takes a DOMString, so null stores "null".
+// https://html.spec.whatwg.org/#dom-anchor-text
+defineAttribute(HTMLAnchorElement.prototype, "text", {
+  get() {
+    return this.textContent ?? "";
+  },
+  set(v) {
+    this.textContent = String(v);
+  },
+});
+
+// options and areas are live collections of the element's descendant tags.
+// https://html.spec.whatwg.org/#dom-datalist-options
+// https://html.spec.whatwg.org/#dom-map-areas
+defineAttribute(HTMLDataListElement.prototype, "options", {
+  get() {
+    return makeHtmlCollection(() => Array.from<Element>(this.querySelectorAll("option")));
+  },
+});
+defineAttribute(HTMLMapElement.prototype, "areas", {
+  get() {
+    return makeHtmlCollection(() => Array.from<Element>(this.querySelectorAll("area")));
   },
 });
 

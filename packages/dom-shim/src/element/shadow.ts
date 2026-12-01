@@ -6,16 +6,18 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import type { ShadowRootImpl } from "../collections.js";
+import { ShadowRootImpl } from "../collections.js";
 import {
   customElementIsValue,
   declarativeShadowRoots,
   dom,
   ksGlobalByKey,
   liveDocument,
+  manualSlotAssignments,
   nodeFor,
   shadowRootFor,
   shadowRootModes,
+  shadowRootSlotAssignments,
 } from "../state.js";
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
@@ -39,7 +41,9 @@ function isSlotInShadowTree(slotId: number): boolean {
 // Only Element and Text are slottable. A ProcessingInstruction is backed by a text node, so
 // Rust assigns it to a slot like one.
 function directAssignedNodes(slotId: number): NodeBase[] {
-  return Array.from(dom.assignedNodesOf(slotId))
+  const manual = manualSlotAssignments.get(slotId);
+  const ids = manual ?? Array.from(dom.assignedNodesOf(slotId));
+  return ids
     .map((id) => nodeFor(id))
     .filter(
       (n): n is NodeBase => n !== null && (n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE),
@@ -71,7 +75,8 @@ function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number
   return result;
 }
 
-// Slots take their assigned nodes from the wasm DOM; there is no assign().
+// Slots take their assigned nodes from the wasm DOM unless assign() replaced
+// them on a manual-assignment root; that list lives in state.ts so init clears it.
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
@@ -86,6 +91,36 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   }
   assignedElements(options?: Idl.AssignedNodesOptions): Idl.Element[] {
     return this.assignedNodes(options).filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
+  }
+  // Only a slot in a manual-assignment shadow root accepts an assignment; the
+  // wasm DOM keeps named assignment, so the list is used by assignedNodes above.
+  // https://html.spec.whatwg.org/#dom-slot-assign
+  assign(...nodes: Array<Idl.Element | Idl.Text>): void {
+    const root = this.getRootNode();
+    if (!(root instanceof ShadowRootImpl) || root.slotAssignment !== "manual") {
+      throw new DOMException(
+        "assign: the slot is not in a manual-assignment shadow root",
+        "NotAllowedError",
+      );
+    }
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (const node of nodes) {
+      const n = node as { nodeType?: unknown; _id?: unknown };
+      if (
+        !n ||
+        typeof n !== "object" ||
+        (n.nodeType !== ELEMENT_NODE && n.nodeType !== TEXT_NODE)
+      ) {
+        throw new TypeError("assign: argument is not an Element or Text node");
+      }
+      const id = n._id;
+      if (typeof id !== "number") throw new TypeError("assign: argument has no node id");
+      if (seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    manualSlotAssignments.set(this._id, ids);
   }
 }
 
@@ -167,6 +202,12 @@ Object.defineProperty(Element.prototype, "attachShadow", {
         "Failed to execute 'attachShadow' on 'Element': mode must be 'open' or 'closed'",
       );
     }
+    const slotAssignment = opts && opts.slotAssignment;
+    if (slotAssignment !== undefined && slotAssignment !== "named" && slotAssignment !== "manual") {
+      throw new TypeError(
+        "Failed to execute 'attachShadow' on 'Element': slotAssignment must be 'named' or 'manual'",
+      );
+    }
     if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
       throw new DOMException(
         "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
@@ -217,6 +258,7 @@ Object.defineProperty(Element.prototype, "attachShadow", {
       throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
     }
     shadowRootModes.set(rootId, mode);
+    shadowRootSlotAssignments.set(rootId, slotAssignment === "manual" ? "manual" : "named");
     try {
       // Depth 0 keeps the event small whatever the root holds; clients request its children.
       const root = dom.nodeSubtree(rootId, 0, false);
@@ -274,12 +316,15 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
       if (mode !== "open" && mode !== "closed") continue;
       // A host keeps its first declared root; a later template stays an ordinary template.
       if (dom.shadowRootId(host._id) >= 0) continue;
+      const declaredSlotAssignment = (
+        tpl.getAttribute("shadowrootslotassignment") || ""
+      ).toLowerCase();
       let shadow: Idl.ShadowRoot;
       try {
         shadow = host.attachShadow({
           mode,
           delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
-          slotAssignment: "named",
+          slotAssignment: declaredSlotAssignment === "manual" ? "manual" : "named",
           clonable: tpl.hasAttribute("shadowrootclonable"),
           serializable: tpl.hasAttribute("shadowrootserializable"),
         });

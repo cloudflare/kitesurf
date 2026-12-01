@@ -2764,11 +2764,14 @@ class CommentNode extends CharacterDataNode implements Idl.Comment {
 }
 
 class DocumentTypeNode extends NodeBase implements Idl.DocumentType {
-  // Backed by _info (populated from wasm or constructor params).
-  // `declare` keeps them type-only — the runtime values live on
-  // `_info` and are read via the getters defined below.
-  declare publicId: string;
-  declare systemId: string;
+  // publicId and systemId live on _info when a wrapper is minted from a node;
+  // synthetic doctypes also keep own data properties, which shadow these getters.
+  get publicId(): string {
+    return (this._info as WrapperInfo & { publicId?: string }).publicId ?? "";
+  }
+  get systemId(): string {
+    return (this._info as WrapperInfo & { systemId?: string }).systemId ?? "";
+  }
   get name() {
     return this._info.nodeName;
   }

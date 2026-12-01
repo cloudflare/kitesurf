@@ -434,7 +434,9 @@ type EventHandlerAttributes = {
 interface InstalledElementMembers
   extends
     Pick<Idl.Element, AriaReflection | "shadowRoot" | "webkitMatchesSelector" | "assignedSlot">,
-    EventHandlerAttributes {}
+    EventHandlerAttributes {
+  slot: string;
+}
 interface Element extends InstalledElementMembers {
   attachShadow(init: Idl.ShadowRootInit): Idl.ShadowRoot;
 }
@@ -3315,6 +3317,20 @@ const elementAttributes = {
 function inlineStyleOf(target: object): ReturnType<typeof makeStyleDeclaration> {
   return Reflect.get(Element.prototype, "style", target) as ReturnType<typeof makeStyleDeclaration>;
 }
+
+// slot is an Element reflection, though the shim's HTMLElement type also lists it.
+// https://dom.spec.whatwg.org/#dom-element-slot
+Object.defineProperty(Element.prototype, "slot", {
+  configurable: true,
+  enumerable: true,
+  get(this: Element) {
+    const v = elementAttributes.get.call(this, "slot");
+    return v == null ? "" : v;
+  },
+  set(this: Element, value: string) {
+    elementAttributes.set.call(this, "slot", String(value));
+  },
+});
 
 export {
   Element,

@@ -323,6 +323,14 @@ export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
 // attachShadow() reads it to look up a customized built-in's disabledFeatures.
 export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
 
+// The slot-assignment mode each shadow root was created with. The wasm DOM only
+// implements named assignment, so manual roots keep their assigned nodes in JS.
+export const shadowRootSlotAssignments: Map<number, "named" | "manual"> = new Map();
+
+// The nodes assigned with HTMLSlotElement.assign(), by slot id. This is page
+// state and must be cleared with the rest of the wrapper maps on init.
+export const manualSlotAssignments: Map<number, number[]> = new Map();
+
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();
@@ -674,6 +682,8 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   listenerRegistry.clear();
   shadowRootModes.clear();
   declarativeShadowRoots.clear();
+  shadowRootSlotAssignments.clear();
+  manualSlotAssignments.clear();
 
   documentImpl = null;
   windowObj = null;
