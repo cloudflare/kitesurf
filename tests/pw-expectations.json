@@ -2108,8 +2108,8 @@
     "reason": "Error: locator.isEditable: Error: Error: strict mode violation: locator('div') resolved to 2 elements:"
   },
   "retarget.spec.ts::should check the box outside shadow dom label": {
-    "expected": "FAIL",
-    "reason": "Error: page.check: Error: Error: Not a checkbox or radio button (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "retarget.spec.ts::should not retarget anchor into parent label": {
     "expected": "FAIL",

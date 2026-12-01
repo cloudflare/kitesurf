@@ -605,6 +605,14 @@ export function setCollectionsClasses(
   if (ownerSym) OPTIONS_OWNER_SYM = ownerSym;
 }
 
+// Module state that describes the current document but lives in a module that imports this one
+// registers its reset here. Importing those modules from this file would close the cycle they
+// already depend on, so the reset is pushed instead of called through a direct import.
+const documentResetHooks: Array<() => void> = [];
+export function registerDocumentResetHook(reset: () => void): void {
+  documentResetHooks.push(reset);
+}
+
 export function initState(d: DomHandle, url: string, cookies: string, o?: BuildDocumentOpts): void {
   dom = d;
   pageUrl = url;
@@ -658,6 +666,13 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   windowProxy = null;
 
   resetRegistries();
+  // A new document reuses node ids, so state kept beside the old tree (an iframe already given a
+  // browsing context, for example) must not answer for the new one.
+  for (const reset of documentResetHooks) {
+    try {
+      reset();
+    } catch {}
+  }
 }
 
 // globalThis with the keys this package and page-script add to it (see global-scope.ts).
