@@ -8840,8 +8840,7 @@
     "reason": null
   },
   "/css/cssom/CSSStyleSheet-constructable-baseURL.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/CSSStyleSheet-constructable-concat.html": {
     "expected": "PASS",
@@ -8860,8 +8859,7 @@
     "reason": null
   },
   "/css/cssom/CSSStyleSheet-constructable-duplicate.html": {
-    "expected": "FAIL",
-    "reason": "2/4 subtests pass (cascade-position for duplicate sheets in the Document). Remaining 2 need attachShadow for the ShadowRoot variants \u2014 Shadow DOM is out of scope per AGENTS.md."
+    "expected": "PASS"
   },
   "/css/cssom/CSSStyleSheet-constructable-insertRule-base-uri.html": {
     "expected": "PASS",
@@ -8876,8 +8874,7 @@
     "reason": "new CSSStyleSheet() + replace/replaceSync + adoptedStyleSheets actually applies via the hidden-<style> mirror so getComputedStyle reflects the adopted CSS. Phase 3."
   },
   "/css/cssom/CSSStyleSheet-constructable-replace-on-regular-sheet.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/CSSStyleSheet-constructable-replace-thenable.html": {
     "expected": "PASS",
@@ -8985,12 +8982,10 @@
     "reason": "insertRule throws DOMException('SyntaxError') on multi-rule, trailing-garbage, or unbalanced input. Added __parseSingleRuleOrThrow."
   },
   "/css/cssom/medialist-interfaces-001.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/medialist-interfaces-002.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/medialist-interfaces-004.html": {
     "expected": "PASS",
@@ -40159,16 +40154,13 @@
     "reason": null
   },
   "/css/cssom/StyleSheetList-constructable-with-style-recalc.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/StyleSheetList-constructable.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/adoptedstylesheets-cascade-order.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/adoptedstylesheets-observablearray.html": {
     "expected": "FAIL",

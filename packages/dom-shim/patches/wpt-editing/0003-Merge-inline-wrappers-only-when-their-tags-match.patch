@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Sat, 28 Nov 2026 14:45:00 +0000
+Subject: [PATCH] Merge inline wrappers only when their tags match
+
+forceValue wrapped a node into any adjacent simple modifiable element with
+an equivalent value, whatever its tag, so bold merged into a <strong>,
+italic into an <em>, and styleWithCSS merged into a <b>. Chrome only merges
+same-tag wrappers and applies the value to the inner text otherwise.
+
+The spec's reorderModifiableDescendants also hoists an adjacent wrapper's
+children out and moves the wrapper around the node, stripping the value from
+the content before it. Chrome descends into the wrapper and merges the node
+into it instead, so the reorder step becomes that merge.
+
+The sibling criteria now compares the tag to the element forceValue would
+create for the command and value.
+---
+ editing/include/implementation.js | 74 +++++++++++++++++++++++++++++------
+ 1 file changed, 61 insertions(+), 13 deletions(-)
+
+diff --git a/editing/include/implementation.js b/editing/include/implementation.js
+index 516047a..708ea13 100644
+--- a/editing/include/implementation.js
++++ b/editing/include/implementation.js
+@@ -2350,7 +2350,56 @@ function getSpecifiedCommandValue(element, command) {
+     return null;
+ }
+ 
+-function reorderModifiableDescendants(node, command, newValue) {
++// The tag of the inline element forceValue creates for command and new value.
++// Chrome only merges into an adjacent simple modifiable element with this same
++// tag: a <strong> is not a <b> and an <em> is not an <i>. When the tags
++// differ, the existing wrapper is left alone and the value is applied to the
++// inner text with a new wrapper instead.
++function commandWrapperTag(command, newValue) {
++    if (command == "createlink" || command == "unlink") {
++        return "A";
++    }
++    if ((command == "subscript" || command == "superscript") && newValue == "subscript") {
++        return "SUB";
++    }
++    if ((command == "subscript" || command == "superscript") && newValue == "superscript") {
++        return "SUP";
++    }
++    if (command == "fontsize"
++    && ["x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large"].indexOf(newValue) != -1
++    && (!cssStylingFlag || newValue == "xxx-large")) {
++        return "FONT";
++    }
++    if (cssStylingFlag) {
++        return "SPAN";
++    }
++    if (command == "bold" && (newValue == "bold" || newValue == "700")) {
++        return "B";
++    }
++    if (command == "italic" && newValue == "italic") {
++        return "I";
++    }
++    if (command == "strikethrough" && newValue == "line-through") {
++        return "S";
++    }
++    if (command == "underline" && newValue == "underline") {
++        return "U";
++    }
++    if (command == "forecolor" && parseSimpleColor(newValue)) {
++        return "FONT";
++    }
++    if (command == "fontname") {
++        return "FONT";
++    }
++    return "SPAN";
++}
++
++// Chrome descends into an adjacent b/i/em/strong/u/s wrapper and applies the
++// value to the inner text. The spec's reorder step instead hoists the
++// wrapper's children out and moves the wrapper around node, which strips the
++// value from the content before it, so the node is merged into the matching
++// wrapper instead.
++function mergeIntoModifiableSibling(node, command, newValue) {
+     // "Let candidate equal node."
+     var candidate = node;
+ 
+@@ -2372,22 +2421,16 @@ function reorderModifiableDescendants(node, command, newValue) {
+     // steps."
+     if (candidate == node
+     || !isSimpleModifiableElement(candidate)
++    || candidate.tagName != commandWrapperTag(command, newValue)
+     || !areEquivalentValues(command, getSpecifiedCommandValue(candidate, command), newValue)
+     || !areLooselyEquivalentValues(command, getEffectiveCommandValue(candidate, command), newValue)) {
+         return;
+     }
+ 
+-    // "While candidate has children, insert the first child of candidate into
+-    // candidate's parent immediately before candidate, preserving ranges."
+-    while (candidate.hasChildNodes()) {
+-        movePreservingRanges(candidate.firstChild, candidate.parentNode, getNodeIndex(candidate));
+-    }
+-
+-    // "Insert candidate into node's parent immediately after node."
+-    node.parentNode.insertBefore(candidate, node.nextSibling);
+-
+     // "Append the node as the last child of candidate, preserving ranges."
+-    movePreservingRanges(node, candidate, -1);
++    // When candidate follows node, insert node first instead so the two keep
++    // their tree order.
++    movePreservingRanges(node, candidate, isBefore(candidate, node) ? -1 : 0);
+ }
+ 
+ function recordValues(nodeList) {
+@@ -2715,19 +2758,24 @@ function forceValue(node, command, newValue) {
+     // "If node is an allowed child of "span":"
+     if (isAllowedChild(node, "span")) {
+         // "Reorder modifiable descendants of node's previousSibling."
+-        reorderModifiableDescendants(node.previousSibling, command, newValue);
++        mergeIntoModifiableSibling(node.previousSibling, command, newValue);
+ 
+         // "Reorder modifiable descendants of node's nextSibling."
+-        reorderModifiableDescendants(node.nextSibling, command, newValue);
++        mergeIntoModifiableSibling(node.nextSibling, command, newValue);
+ 
+         // "Wrap the one-node list consisting of node, with sibling criteria
+         // returning true for a simple modifiable element whose specified
+         // command value is equivalent to new value and whose effective command
+         // value is loosely equivalent to new value and false otherwise, and
+         // with new parent instructions returning null."
++        //
++        // The sibling must also have the tag forceValue would create: Chrome
++        // does not merge a <b> into a <strong> (or a span into a <b>).
++        var wrapperTag = commandWrapperTag(command, newValue);
+         wrap([node],
+             function(node) {
+                 return isSimpleModifiableElement(node)
++                    && node.tagName == wrapperTag
+                     && areEquivalentValues(command, getSpecifiedCommandValue(node, command), newValue)
+                     && areLooselyEquivalentValues(command, getEffectiveCommandValue(node, command), newValue);
+             },
