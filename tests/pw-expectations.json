@@ -2108,8 +2108,8 @@
     "reason": "Error: locator.isEditable: Error: Error: strict mode violation: locator('div') resolved to 2 elements:"
   },
   "retarget.spec.ts::should check the box outside shadow dom label": {
-    "expected": "FAIL",
-    "reason": "Error: page.check: Error: Error: Not a checkbox or radio button (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "retarget.spec.ts::should not retarget anchor into parent label": {
     "expected": "FAIL",
@@ -2212,12 +2212,12 @@
     "reason": "fails slowly (30s): Error: expect(locator).toHaveAttribute(expected) failed"
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and for": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and multiple controls": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByText should work": {
     "expected": "FAIL",

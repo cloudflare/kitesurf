@@ -5,7 +5,7 @@
 // Implements HTMLInputElement values, checkedness, type-specific state, files, and selection.
 
 import type * as Idl from "../../idl/types.generated.js";
-import { dom, elementDocument } from "../../state.js";
+import { dom } from "../../state.js";
 import { inputState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import {
@@ -53,7 +53,8 @@ import {
 } from "./selection.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
-import { activationBehavior, attributeChangeSteps } from "../element.js";
+import { elementWithIdInTree } from "../html-tag.js";
+import { activationBehavior, attributeChangeSteps, editedSinceFocus } from "../element.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLDataListElement } from "../html-classes.js";
 import type { HTMLFormElement } from "./form.js";
@@ -173,6 +174,11 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   }
   ksMarkUserEdited(): void {
     inputStateOf(this).userEdited = true;
+    editedSinceFocus.add(this);
+  }
+  // PageScript calls this alias so user edits are visible to focus-loss change detection.
+  __ksMarkUserEdited(): void {
+    this.ksMarkUserEdited();
   }
   get checked() {
     const s = inputStateOf(this);
@@ -366,11 +372,13 @@ class HTMLInputElement extends HTMLElement implements Idl.HTMLInputElement {
   get list() {
     const ref = this.getAttribute("list");
     if (!ref) return null;
-    const doc = elementDocument(this);
-    const el = doc.getElementById(ref);
+    const el = elementWithIdInTree(this, ref);
+    // The first element with that ID decides: a non-datalist there never falls through
+    // to a later datalist with the same ID.
     return el instanceof HTMLDataListElement ? el : null;
   }
   get labels() {
+    // HTML 4.10.4: non-labelable controls (input type=hidden) return null.
     if (inputTypeOf(this) === "hidden") return null;
     return labelsForControl(this);
   }

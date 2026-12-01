@@ -6,6 +6,29 @@
 
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
+import { elementWithIdInTree } from "./html-tag.js";
+import {
+  clearExplicitElement,
+  getExplicitElement,
+  getExplicitElementList,
+  setExplicitElement,
+  setExplicitElementList,
+} from "./explicit-elements.js";
+
+// The generated Element IDL leaves element-reflection attributes commented out,
+// so declare the properties this module installs.
+declare module "./element.js" {
+  interface Element {
+    ariaActiveDescendantElement: Element | null;
+    ariaControlsElements: ReadonlyArray<Element> | null;
+    ariaDescribedByElements: ReadonlyArray<Element> | null;
+    ariaDetailsElements: ReadonlyArray<Element> | null;
+    ariaErrorMessageElements: ReadonlyArray<Element> | null;
+    ariaFlowToElements: ReadonlyArray<Element> | null;
+    ariaLabelledByElements: ReadonlyArray<Element> | null;
+    ariaOwnsElements: ReadonlyArray<Element> | null;
+  }
+}
 
 // The ARIA reflections Element declares.
 type AriaAttribute = Extract<keyof Element, `aria${string}` | "role">;
@@ -246,7 +269,10 @@ function reflectAriaEnum(this: Element, spec: AriaSpec): string | null {
   if (!spec.keywords) {
     return this.hasAttribute(spec.attr) ? this.getAttribute(spec.attr) : null;
   }
-  if (!this.hasAttribute(spec.attr)) return spec.defaultVal ?? null;
+  // ARIA 1.3 reflects every aria-* IDL attribute as nullable: a missing
+  // content attribute is null, not the enumerated keyword's default.
+  // https://www.w3.org/TR/wai-aria-1.3/#x6-3-2-idl-reflection-of-aria-attributes
+  if (!this.hasAttribute(spec.attr)) return null;
   const raw = String(this.getAttribute(spec.attr) ?? "");
   if (spec.nonCanon && Object.prototype.hasOwnProperty.call(spec.nonCanon, raw)) {
     return spec.nonCanon[raw];
@@ -268,6 +294,193 @@ for (const [idl, spec] of ariaSpecs) {
       } else {
         this.setAttribute(spec.attr, String(value));
       }
+    },
+  });
+}
+
+function treeRootOf(element: Element): object {
+  return element.getRootNode();
+}
+
+// A reference may point into the same tree or a shadow-including ancestor tree
+// (a "lighter" scope); a descendant shadow tree is out of scope.
+// https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-ancestor
+function isInValidScope(referrer: Element, referenced: Element): boolean {
+  const referencedRoot = treeRootOf(referenced);
+  let root: object = treeRootOf(referrer);
+  for (let hops = 0; hops < 64; hops++) {
+    if (root === referencedRoot) return true;
+    const host = Reflect.get(root, "host");
+    if (!(host instanceof Element)) return false;
+    root = treeRootOf(host);
+  }
+  return false;
+}
+
+interface ListCacheEntry {
+  source: ReadonlyArray<Element> | null;
+  attribute: string | null;
+  signature: string;
+  value: ReadonlyArray<Element>;
+}
+// The explicit list cache is keyed by attribute: one element holds several element-list
+// reflections, and each keeps its own resolved array.
+const listCache = new WeakMap<Element, Map<string, ListCacheEntry>>();
+
+function reflectElement(this: Element, attribute: string): Element | null {
+  const explicit = getExplicitElement(this, attribute);
+  if (explicit) {
+    // Element's attribute steps clear the reference, so a non-empty attribute here came
+    // through a path they do not cover, such as an Attr node write.
+    if (this.getAttribute(attribute) === "") {
+      return isInValidScope(this, explicit) ? explicit : null;
+    }
+    clearExplicitElement(this, attribute);
+  }
+  const id = this.getAttribute(attribute);
+  if (id === null) return null;
+  const first = id.split(/[\t\n\f\r ]+/).find(Boolean);
+  return first ? elementWithIdInTree(this, first) : null;
+}
+
+function setElement(this: Element, attribute: string, value: Element | null): void {
+  const candidate: unknown = value;
+  if (candidate == null) {
+    clearExplicitElement(this, attribute);
+    this.removeAttribute(attribute);
+    return;
+  }
+  if (!(candidate instanceof Element)) {
+    throw new TypeError(
+      "Failed to set the '" + attribute + "' property: value must be an Element or null",
+    );
+  }
+  // Element reflection always clears the content attribute, even when the
+  // referenced element has an ID that would resolve back to it. Write it first:
+  // Element's attribute steps clear the explicit reference for that attribute.
+  this.setAttribute(attribute, "");
+  setExplicitElement(this, attribute, candidate);
+}
+
+function isObjectLike(value: unknown): value is object {
+  return value !== null && typeof value === "object";
+}
+
+function toElementSequence(value: ReadonlyArray<Element>): Element[] {
+  if (!isObjectLike(value)) {
+    throw new TypeError("Failed to set the element list property: value must be a sequence");
+  }
+  const iterator = Reflect.get(value, Symbol.iterator);
+  if (typeof iterator !== "function") {
+    throw new TypeError("Failed to set the element list property: value must be a sequence");
+  }
+  const items = Array.from(value);
+  const elements: Element[] = [];
+  for (const item of items) {
+    if (!(item instanceof Element)) {
+      throw new TypeError("Failed to set the element list property: items must be Elements");
+    }
+    elements.push(item);
+  }
+  return elements;
+}
+
+function listSignature(elements: ReadonlyArray<Element>): string {
+  let signature = "";
+  for (const element of elements) signature += element._id + ",";
+  return signature;
+}
+
+function reflectElementList(this: Element, attribute: string): ReadonlyArray<Element> | null {
+  let explicit = getExplicitElementList(this, attribute) ?? null;
+  const attributeValue = this.getAttribute(attribute);
+  if (explicit !== null && attributeValue !== "") {
+    // Element's attribute steps clear the reference, so a non-empty attribute here came
+    // through a path they do not cover, such as an Attr node write.
+    clearExplicitElement(this, attribute);
+    explicit = null;
+  }
+  let resolved: ReadonlyArray<Element>;
+  if (explicit !== null) {
+    resolved = explicit.filter((element) => isInValidScope(this, element));
+  } else if (attributeValue !== null) {
+    const out: Element[] = [];
+    for (const id of attributeValue.split(/[\t\n\f\r ]+/)) {
+      if (!id) continue;
+      const element = elementWithIdInTree(this, id);
+      if (element) out.push(element);
+    }
+    resolved = out;
+  } else {
+    return null;
+  }
+
+  const signature = listSignature(resolved);
+  const cached = listCache.get(this)?.get(attribute);
+  if (
+    cached &&
+    cached.source === explicit &&
+    cached.attribute === attributeValue &&
+    cached.signature === signature
+  ) {
+    return cached.value;
+  }
+  const value = Object.freeze(resolved);
+  let byAttribute = listCache.get(this);
+  if (!byAttribute) {
+    byAttribute = new Map();
+    listCache.set(this, byAttribute);
+  }
+  byAttribute.set(attribute, { source: explicit, attribute: attributeValue, signature, value });
+  return value;
+}
+
+function setElementList(
+  this: Element,
+  attribute: string,
+  value: ReadonlyArray<Element> | null,
+): void {
+  if (value === null) {
+    clearExplicitElement(this, attribute);
+    this.removeAttribute(attribute);
+    return;
+  }
+  const elements = toElementSequence(value);
+  // Element-list reflection always clears the content attribute. Write it first:
+  // Element's attribute steps clear the explicit reference for that attribute.
+  this.setAttribute(attribute, "");
+  if (elements.length === 0) return;
+  setExplicitElementList(this, attribute, elements);
+}
+
+for (const [property, attribute] of [
+  ["ariaActiveDescendantElement", "aria-activedescendant"],
+] as const) {
+  defineAttribute(Element.prototype, property, {
+    get(this: Element) {
+      return reflectElement.call(this, attribute);
+    },
+    set(this: Element, value) {
+      setElement.call(this, attribute, value);
+    },
+  });
+}
+
+for (const [property, attribute] of [
+  ["ariaControlsElements", "aria-controls"],
+  ["ariaDescribedByElements", "aria-describedby"],
+  ["ariaDetailsElements", "aria-details"],
+  ["ariaErrorMessageElements", "aria-errormessage"],
+  ["ariaFlowToElements", "aria-flowto"],
+  ["ariaLabelledByElements", "aria-labelledby"],
+  ["ariaOwnsElements", "aria-owns"],
+] as const) {
+  defineAttribute(Element.prototype, property, {
+    get(this: Element) {
+      return reflectElementList.call(this, attribute);
+    },
+    set(this: Element, value) {
+      setElementList.call(this, attribute, value);
     },
   });
 }

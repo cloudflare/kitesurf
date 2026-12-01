@@ -13,10 +13,13 @@ import {
   STEP_ALIGNMENT_EPSILON,
 } from "../../constants.js";
 import { customValidity } from "../../registries.js";
+import { getInternalState } from "../../internal-state.js";
+import { registerDocumentResetHook } from "../../state.js";
 import { parseByType } from "../../input-types.js";
 import { KsEvent } from "../../events/event.js";
 import { inputTypeOf, inputStateOf } from "./input-state.js";
 import type { HTMLInputElement } from "./input.js";
+import { resolveFormOwner } from "./listed.js";
 import { isHtmlTag } from "../html-tag.js";
 import { HTMLDataListElement } from "../html-classes.js";
 import type { Element } from "../element.js";
@@ -140,6 +143,119 @@ function applyNumericValidity(control: Element, flags: ValidityFlags, type: stri
   if (Math.abs(diff - Math.round(diff)) > STEP_ALIGNMENT_EPSILON) flags.stepMismatch = true;
 }
 
+interface QueryableRoot {
+  querySelectorAll(selectors: string): Iterable<unknown>;
+}
+
+function isQueryableRoot(root: unknown): root is QueryableRoot {
+  return (
+    root !== null &&
+    (typeof root === "object" || typeof root === "function") &&
+    typeof Reflect.get(root, "querySelectorAll") === "function"
+  );
+}
+
+// Radios group by non-empty name, form owner, and (for unowned radios) tree
+// root. The control is always a member, including when it is its own root.
+// https://html.spec.whatwg.org/multipage/input.html#radio-button-group
+function radioButtonGroup(control: HTMLInputElement, name: string): HTMLInputElement[] {
+  const owner = resolveFormOwner(control);
+  const controlRoot = control.getRootNode();
+  const group: HTMLInputElement[] = [control];
+
+  let scope: QueryableRoot | null = null;
+  try {
+    const root = control.getRootNode();
+    if (isQueryableRoot(root)) scope = root;
+  } catch {}
+  if (!scope) return group;
+
+  let candidates: Iterable<unknown>;
+  try {
+    candidates = scope.querySelectorAll("input[type=radio]");
+  } catch {
+    return group;
+  }
+
+  for (const candidate of candidates) {
+    if (candidate === control) continue;
+    if (!isHtmlTag(candidate, "input")) continue;
+    if (inputTypeOf(candidate) !== "radio") continue;
+    if (candidate.getAttribute("name") !== name) continue;
+    if (candidate.getRootNode() !== controlRoot) continue;
+    if (resolveFormOwner(candidate) !== owner) continue;
+    group.push(candidate);
+  }
+  return group;
+}
+
+interface RadioGroupSummary {
+  anyRequired: boolean;
+  anyChecked: boolean;
+}
+
+// Reading one radio's validity needs the whole group, and querySelectorAll over the group is the
+// expensive part: a form of n radios would run n scans. The summary is built once per mutation
+// sequence, which any required, name, checkedness or tree change advances.
+let radioSummarySeq = -1;
+let radioSummaries = new Map<string, RadioGroupSummary>();
+
+// A new document reuses node ids and restarts the mutation counter, so a summary
+// keyed on the old document's ids must not answer for the new one. state.ts owns
+// the reset and imports the element layer, so the clear is registered instead of
+// called (see registerDocumentResetHook).
+registerDocumentResetHook(() => {
+  radioSummarySeq = -1;
+  radioSummaries = new Map();
+});
+
+// The group a radio belongs to: its form owner (or tree root) plus its name. A node id is unique
+// within a document, and the cache is dropped when the mutation sequence moves on.
+function radioGroupKey(control: HTMLInputElement, name: string): string {
+  let ownerKey = -1;
+  let rootKey = -1;
+  try {
+    const root: unknown = control.getRootNode();
+    if (root !== null && typeof root === "object") {
+      const rootId: unknown = Reflect.get(root, "_id");
+      if (typeof rootId === "number") rootKey = rootId;
+    }
+    const owner = resolveFormOwner(control);
+    ownerKey = owner ? owner._id : rootKey;
+  } catch {}
+  return ownerKey + "\u0000" + rootKey + "\u0000" + name;
+}
+
+function radioGroupSummary(control: HTMLInputElement, name: string): RadioGroupSummary {
+  const seq = getInternalState().mutationSeq | 0;
+  if (seq !== radioSummarySeq) {
+    radioSummarySeq = seq;
+    radioSummaries = new Map();
+  }
+  const key = radioGroupKey(control, name);
+  const cached = radioSummaries.get(key);
+  if (cached) return cached;
+  const summary: RadioGroupSummary = { anyRequired: false, anyChecked: false };
+  for (const radio of radioButtonGroup(control, name)) {
+    if (radio.required) summary.anyRequired = true;
+    if (radio.checked) summary.anyChecked = true;
+    if (summary.anyRequired && summary.anyChecked) break;
+  }
+  radioSummaries.set(key, summary);
+  return summary;
+}
+
+// A required radio makes its whole group missing until one member is checked.
+// https://html.spec.whatwg.org/#radio-button-group
+function radioGroupValueMissing(control: HTMLInputElement): boolean {
+  const name = control.getAttribute("name");
+  if (!name) return control.required && !control.checked;
+  // A checked radio satisfies its whole group, so the common case needs no group lookup at all.
+  if (control.checked) return false;
+  const summary = radioGroupSummary(control, name);
+  return summary.anyRequired && !summary.anyChecked;
+}
+
 function computeValidity(control: Element): ValidityFlags {
   const flags: ValidityFlags = {
     valueMissing: false,
@@ -161,16 +277,12 @@ function computeValidity(control: Element): ValidityFlags {
     const type = inputTypeOf(control);
     const value = control.value;
     const required = control.required;
-    if (
-      required &&
-      type !== "submit" &&
-      type !== "reset" &&
-      type !== "button" &&
-      type !== "image"
-    ) {
-      if (type === "checkbox" || type === "radio") {
-        if (!control.checked) flags.valueMissing = true;
-      } else if (!value) {
+    if (type !== "submit" && type !== "reset" && type !== "button" && type !== "image") {
+      if (type === "checkbox") {
+        if (required && !control.checked) flags.valueMissing = true;
+      } else if (type === "radio") {
+        if (radioGroupValueMissing(control)) flags.valueMissing = true;
+      } else if (required && !value) {
         flags.valueMissing = true;
       }
     }

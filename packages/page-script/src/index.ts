@@ -531,6 +531,7 @@ function scrollToFragment(url: string): void {
 
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
+let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -3602,11 +3603,7 @@ function submitFormOnEnter(focused: ShimElement): string | null {
 
 function dispatchEnterChange(focused: ShimElement): void {
   try {
-    const changeEvent = new (shimEventCtor("Event"))("change", {
-      bubbles: true,
-      cancelable: false,
-    });
-    __ks_dispatchTrusted(focused, changeEvent);
+    __ks_commitTextChange?.(focused);
   } catch {}
 }
 
@@ -4467,6 +4464,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.drainCdpMutationsRaw = built.drainCdpMutations || (() => []);
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
     __ks_activateLabel = built.__ks_activateLabel;
+    __ks_commitTextChange = built.__ks_commitTextChange;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
     const resourceTimings: ResourceTimingSeed[] = [];
     {

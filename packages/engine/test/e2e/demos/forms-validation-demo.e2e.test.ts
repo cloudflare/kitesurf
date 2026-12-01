@@ -171,10 +171,9 @@ test.fails("a user-typed value over maxlength is capped at maxlength", async ({ 
   expect(value, "maxlength stops typing at 3 characters").toBe("abc");
 });
 
-test.fails("a user-typed value longer than maxlength is tooLong once maxlength drops", async ({
+test("a user-typed value longer than maxlength is tooLong once maxlength drops", async ({
   page,
 }) => {
-  // Gap: the engine does not flag a user-edited value as tooLong after maxlength drops.
   await setContent(page, `<!doctype html><html><body><input id="ml" maxlength="3"></body></html>`);
 
   await page.type("#ml", "abc");
@@ -183,8 +182,7 @@ test.fails("a user-typed value longer than maxlength is tooLong once maxlength d
   expect(tooLong, "a user-edited value longer than maxlength is tooLong").toBe(true);
 });
 
-test.fails("a user-typed value under minlength is tooShort", async ({ page }) => {
-  // Gap: the engine does not flag a user-typed value as tooShort.
+test("a user-typed value under minlength is tooShort", async ({ page }) => {
   await setContent(page, `<!doctype html><html><body><input id="mn" minlength="3"></body></html>`);
 
   await page.type("#mn", "ab");
