@@ -55,6 +55,7 @@ mod scroll_table_client_box;
 mod sticky_reset;
 mod sticky_table;
 mod stylo_extraction;
+mod stylo_properties;
 mod svg_descendant_rect;
 mod svg_natural_size;
 mod svg_serialize;

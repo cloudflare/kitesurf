@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:02:32 +0000
+Subject: [PATCH] Keep explicit oblique angles
+
+font-style: oblique 14deg has the same angle as the bare oblique keyword,
+and the fixed-point computed value collapsed them, so an authored angle was
+dropped when serializing. Mark the explicit form with an unused fixed-point
+value and keep it through the specified value, so oblique 14deg round-trips
+while oblique still serializes as the keyword.
+
+The justify-items: legacy half of the 0.22 patch is already in 0.24: the
+set_computed_justify_items setter, the unconditional adjust_for_justify_items
+call and the reset-change recascade all match.
+---
+ values/computed/font.rs  | 30 +++++++++++++++++++++++++
+ values/specified/font.rs | 48 +++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/values/computed/font.rs b/values/computed/font.rs
+index 2a4d145..0e18a06 100644
+--- a/values/computed/font.rs
++++ b/values/computed/font.rs
+@@ -1273,6 +1273,17 @@ impl FontStyle {
+         value: Self::DEFAULT_OBLIQUE_DEGREES << FONT_STYLE_FRACTION_BITS,
+     });
+
++    /// `oblique <angle>` with an angle that happens to equal the default.
++    ///
++    /// The computed value of `font-style` is as specified, so `oblique 14deg`
++    /// must keep serializing its angle even though `oblique` alone means the
++    /// same 14 degrees. An out-of-range fixed-point value (angles are clamped
++    /// to [-90, 90] and `italic` uses 100) marks the explicit form.
++    pub const OBLIQUE_EXPLICIT_DEFAULT: FontStyle = FontStyle(FontStyleFixedPoint {
++        // 101 degrees, just past `italic`'s 100-degree sentinel.
++        value: 101 << FONT_STYLE_FRACTION_BITS,
++    });
++
+     /// The `normal` value.
+     #[inline]
+     pub fn normal() -> Self {
+@@ -1288,9 +1299,28 @@ impl FontStyle {
+         ))
+     }
+
++    /// Returns the oblique angle for this style, keeping an explicitly
++    /// specified default angle distinguishable from the bare keyword.
++    pub fn oblique_explicit(degrees: f32) -> Self {
++        let style = Self::oblique(degrees);
++        if style == Self::OBLIQUE {
++            Self::OBLIQUE_EXPLICIT_DEFAULT
++        } else {
++            style
++        }
++    }
++
++    /// Whether this is `oblique <angle>` written with the default angle.
++    pub fn is_explicit_default_oblique(&self) -> bool {
++        *self == Self::OBLIQUE_EXPLICIT_DEFAULT
++    }
++
+     /// Returns the oblique angle for this style.
+     pub fn oblique_degrees(&self) -> f32 {
+         debug_assert_ne!(*self, Self::ITALIC);
++        if self.is_explicit_default_oblique() {
++            return Self::DEFAULT_OBLIQUE_DEGREES as f32;
++        }
+         self.0.to_float()
+     }
+ }
+diff --git a/values/specified/font.rs b/values/specified/font.rs
+index 1b00256..7dd23e6 100644
+--- a/values/specified/font.rs
++++ b/values/specified/font.rs
+@@ -367,16 +367,56 @@ impl SpecifiedFontStyle {
+
+ /// The specified value of the `font-style` property.
+ #[derive(
+-    Clone, Debug, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped,
++    Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToShmem, ToTyped,
+ )]
+ #[allow(missing_docs)]
+ #[typed(todo_derive_fields)]
+ pub enum FontStyle {
+     Specified(SpecifiedFontStyle),
++    /// `oblique <angle>` where the angle was written out. The generic
++    /// specified value cannot distinguish this from the bare `oblique`
++    /// keyword when the angle is the default, but `font-style`'s computed
++    /// value is as specified, so the two must serialize differently.
++    ObliqueAngle(Angle),
+     #[css(skip)]
+     System(SystemFont),
+ }
+
++impl ToCss for FontStyle {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        match *self {
++            Self::Specified(ref specified) => specified.to_css(dest),
++            Self::ObliqueAngle(ref angle) => {
++                dest.write_str("oblique ")?;
++                angle.to_css(dest)
++            },
++            Self::System(..) => Ok(()),
++        }
++    }
++}
++
++impl Parse for FontStyle {
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        let ident = input.expect_ident()?;
++        match_ignore_ascii_case! { &ident,
++            "normal" => Ok(Self::Specified(generics::FontStyle::normal())),
++            "italic" => Ok(Self::Specified(generics::FontStyle::Italic)),
++            "oblique" => {
++                Ok(match input.try_parse(|input| SpecifiedFontStyle::parse_angle(context, input)) {
++                    Ok(angle) => Self::ObliqueAngle(angle),
++                    Err(..) => Self::Specified(generics::FontStyle::Oblique(
++                        SpecifiedFontStyle::default_angle(),
++                    )),
++                })
++            },
++            _ => Err(ParseError::unexpected_token()),
++        }
++    }
++}
++
+ impl FontStyle {
+     /// Return the `normal` value.
+     #[inline]
+@@ -393,11 +433,17 @@ impl ToComputedValue for FontStyle {
+     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+         match *self {
+             FontStyle::Specified(ref specified) => specified.to_computed_value(context),
++            FontStyle::ObliqueAngle(ref angle) => computed::FontStyle::oblique_explicit(
++                angle.to_computed_value(context).degrees(),
++            ),
+             FontStyle::System(..) => self.compute_system(context),
+         }
+     }
+
+     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
++        if computed.is_explicit_default_oblique() {
++            return FontStyle::ObliqueAngle(SpecifiedFontStyle::default_angle());
++        }
+         FontStyle::Specified(SpecifiedFontStyle::from_computed_value(computed))
+     }
+ }

@@ -745,6 +745,7 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
+        crate::style::cssom::init_style_prefs();
         use blitz_traits::shell::Viewport;
         let _ks_span =
             tracing::info_span!("wasm.parse_document", html_bytes = html.len()).entered();
