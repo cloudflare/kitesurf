@@ -516,9 +516,13 @@ const ENVELOPE_BUILDER: &str = r#"(function(){
   if (t === "symbol") return JSON.stringify({k:"sym",d:(""+v)});
   if (t === "bigint") return JSON.stringify({k:"big",v:(""+v)});
   if (t === "undefined") return '{"k":"undef"}';
-  var vj; try { vj = JSON.stringify(v); } catch(e){ return JSON.stringify({k:"obj",d:(""+v).slice(0,300)}); }
+  var vj, vt; try {
+    vj = JSON.stringify(v);
+    if (typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object String]") vt = "stringobject";
+    else if (t === "string") vt = "string";
+  } catch(e){ return JSON.stringify({k:"obj",d:(""+v).slice(0,300)}); }
   if (vj === undefined) return '{"k":"undef"}';
-  return JSON.stringify({k:"val",j:vj});
+  return JSON.stringify({k:"val",j:vj,t:vt});
 })()"#;
 
 fn throw_env(message: &str, name: &str) -> String {
@@ -762,7 +766,9 @@ fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, JsValue> {
             maybe_truncate_interner(ctx);
             Ok(out)
         }
-        Err(e) => Err(JsValue::from_str(&format!("{e}"))),
+        // Hand back a real JS error, not its formatted string: a bridged V8 throw keeps its
+        // class and stack, and a native Boa error becomes an Error object the page can inspect.
+        Err(e) => Err(cdp_throw(&e, ctx)),
     })
     .unwrap_or_else(|| Err(JsValue::from_str("kitesurf boa: context unavailable")))
 }
@@ -1080,26 +1086,58 @@ async fn bg_drain_once() -> bool {
     did
 }
 
-fn describe_rejection(v: &BoaValue, ctx: &mut Context) -> String {
-    let Some(obj) = v.as_object() else {
-        return v.display().to_string();
-    };
+// The V8 error class for a Boa error name, so a bridged throw keeps its `instanceof`
+// identity (`import("<invalid>")` must reject with a TypeError). Unknown names return
+// None and stay on the caller's fallback.
+fn new_v8_error(name: &str, message: &str) -> Option<JsValue> {
+    Some(match name {
+        "TypeError" => js_sys::TypeError::new(message).into(),
+        "SyntaxError" => js_sys::SyntaxError::new(message).into(),
+        "RangeError" => js_sys::RangeError::new(message).into(),
+        "ReferenceError" => js_sys::ReferenceError::new(message).into(),
+        "URIError" => js_sys::UriError::new(message).into(),
+        "EvalError" => js_sys::EvalError::new(message).into(),
+        "Error" => js_sys::Error::new(message).into(),
+        _ => return None,
+    })
+}
+
+// Give the constructed V8 error the Boa frames, which lead with the error's own
+// "Name: message" line. Without them V8 would show the bridge call site instead.
+fn set_v8_error_stack(error: &JsValue, stack: Option<&str>) {
+    if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
+        let _ = Reflect::set(
+            error,
+            &JsValue::from_str("stack"),
+            &JsValue::from_str(stack),
+        );
+    }
+}
+
+// Read an error object's class, message and stack and build the matching V8 error.
+// Returns None when the object's `name` is not a built-in error class.
+fn object_error_to_v8(obj: JsObject, ctx: &mut Context) -> Option<JsValue> {
     let get = |key: &str, ctx: &mut Context| -> Option<String> {
         obj.get(JsString::from(key), ctx)
             .ok()
-            .filter(|p| !p.is_undefined() && !p.is_null())
-            .and_then(|p| p.as_string().map(|s| s.to_std_string_escaped()))
-            .filter(|s| !s.is_empty())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
     };
-    if let Some(stack) = get("stack", ctx) {
-        return stack;
-    }
-    match (get("name", ctx), get("message", ctx)) {
-        (Some(name), Some(msg)) => format!("{name}: {msg}"),
-        (Some(name), None) => name,
-        (None, Some(msg)) => msg,
-        (None, None) => v.display().to_string(),
-    }
+    let name = get("name", ctx)?;
+    let message = get("message", ctx).unwrap_or_default();
+    let error = new_v8_error(&name, &message)?;
+    let stack = get("stack", ctx);
+    set_v8_error_stack(&error, stack.as_deref());
+    Some(error)
+}
+
+// Hand V8 an error of the same class as the Boa rejection, so page code can
+// match it with `instanceof`. Values that are not Error-like Boa objects pass
+// through the bridge unchanged.
+fn rejection_to_v8(thrown: &BoaValue, ctx: &mut Context) -> JsValue {
+    thrown
+        .as_object()
+        .and_then(|obj| object_error_to_v8(obj, ctx))
+        .unwrap_or_else(|| crate::js::boa_bridge::boa_to_v8(thrown, ctx))
 }
 
 #[wasm_bindgen]
@@ -1146,12 +1184,7 @@ pub fn ks_import(specifier: String, referrer_url: String, module_type: Option<St
         let ctx: &mut Context = unsafe { &mut *ptr };
         match promise.state() {
             PromiseState::Fulfilled(ns) => Ok(crate::js::boa_bridge::boa_to_v8(&ns, ctx)),
-            PromiseState::Rejected(e) => {
-                let detail = describe_rejection(&e, ctx);
-                Err(JsValue::from_str(&format!(
-                    "import({specifier}) rejected: {detail}"
-                )))
-            }
+            PromiseState::Rejected(e) => Err(rejection_to_v8(&e, ctx)),
             PromiseState::Pending => Err(JsValue::from_str(&format!(
                 "import({specifier}) still pending"
             ))),
@@ -1305,9 +1338,32 @@ fn bridged_v8_throw(thrown: &BoaValue, ctx: &mut Context) -> Option<JsValue> {
 }
 
 fn cdp_throw(e: &boa_engine::JsError, ctx: &mut Context) -> JsValue {
-    e.as_opaque()
-        .and_then(|thrown| bridged_v8_throw(thrown, ctx))
-        .unwrap_or_else(|| js_sys::Error::new(&format!("{e}")).into())
+    if let Some(thrown) = e.as_opaque() {
+        if let Some(original) = bridged_v8_throw(thrown, ctx) {
+            return original;
+        }
+        // A page-thrown object carries its class, message and stack as properties; an
+        // unrecognised class still becomes a generic Error for the CDP exception.
+        let mapped = thrown
+            .as_object()
+            .and_then(|obj| object_error_to_v8(obj, ctx));
+        return mapped.unwrap_or_else(|| js_sys::Error::new(&format!("{e}")).into());
+    }
+    let Some(native) = e.as_native() else {
+        return js_sys::Error::new(&format!("{e}")).into();
+    };
+    let name = native.kind().to_string();
+    let message = native.message();
+    // A native error has no `stack` property of its own; its opaque form holds the
+    // backtrace Boa recorded for it, when there is one.
+    let stack = e.clone().into_opaque(ctx).ok().and_then(|value| {
+        let obj = value.as_object()?;
+        let stack = obj.get(js_string!("stack"), ctx).ok()?;
+        stack.as_string().map(|s| s.to_std_string_escaped())
+    });
+    let error = new_v8_error(&name, message).unwrap_or_else(|| js_sys::Error::new(message).into());
+    set_v8_error_stack(&error, stack.as_deref());
+    error
 }
 
 fn build_envelope(value: BoaValue, ctx: &mut Context) -> String {
