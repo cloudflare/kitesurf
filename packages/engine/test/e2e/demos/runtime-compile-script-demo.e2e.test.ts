@@ -92,8 +92,7 @@ test("compiles, runs, and replays persisted scripts", async ({ page }) => {
   }
 });
 
-test.fails("a compile syntax error reports className SyntaxError", async ({ page }) => {
-  // Gap: the engine reports className "Error" for a compile syntax error; Chrome says SyntaxError.
+test("a compile syntax error reports className SyntaxError", async ({ page }) => {
   await page.goto("about:blank", { waitUntil: "load" });
   const client = await page.createCDPSession();
   try {
