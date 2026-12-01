@@ -9,7 +9,9 @@ import { expect, test } from "../harness";
 
 const FIXTURE = "https://ks.invalid/__fixtures/image-heavy.html?n=8&side=512";
 // The unbanded renderer's bytes, pinned so a streaming change shows up as a diff.
-const EXPECTED_PDF_SHA256 = "bb45569f9fbe56ed0b0557d4492497e0fe092bfd765753d7377fe66341d768b7";
+// Updated when Noto Serif became eagerly registered (serif_on_demand = false), so the fixture's
+// unstyled <h1> renders in Noto Serif per CSS initial font-family instead of falling back to Sans.
+const EXPECTED_PDF_SHA256 = "d6f1feff9f5dfe1016720c767bb5d4a109a910374ba1c69a8c6e6e6db52c97f5";
 
 async function pdfFor(
   page: Page,

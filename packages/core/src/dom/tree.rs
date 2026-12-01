@@ -1050,6 +1050,46 @@ impl DomHandle {
         url
     }
 
+    /// Whether the stylesheet owned by `node_id` is disabled through the CSSOM or its
+    /// `<link disabled>` / `<style disabled>` state. `false` when the node owns no sheet.
+    #[wasm_bindgen(js_name = "styleSheetDisabled")]
+    pub fn style_sheet_disabled(&self, node_id: u32) -> bool {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let Ok(doc) = self.doc.try_borrow() else {
+            return false;
+        };
+        doc.as_ref().stylesheet_disabled(internal_id)
+    }
+
+    /// Set the disabled flag of the stylesheet owned by `node_id`. A disabled sheet stays
+    /// associated with its owner but leaves the cascade. Returns `false` when the node owns
+    /// no stylesheet, as before the linked sheet has loaded.
+    #[wasm_bindgen(js_name = "setStyleSheetDisabled")]
+    pub fn set_style_sheet_disabled(&self, node_id: u32, disabled: bool) -> bool {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let changed = {
+            let Ok(mut doc) = self.doc.try_borrow_mut() else {
+                return false;
+            };
+            let changed = doc.as_ref().stylesheet_disabled(internal_id) != disabled;
+            if !doc.as_mut().set_stylesheet_disabled(internal_id, disabled) {
+                return false;
+            }
+            changed
+        };
+        self.layout_dirty.set(true);
+        // The stylist is dirty, but a cached computed style only recomputes for a node with a
+        // restyle hint: a sheet that leaves the cascade has to damage the tree explicitly.
+        if changed {
+            self.force_full_restyle();
+        }
+        true
+    }
+
     /// Moves whenever the first connected `<base href>` can change, so callers re-resolve
     /// `baseURI` only then. Any connected move counts; -1 means the document is borrowed.
     #[wasm_bindgen(js_name = "baseEpoch")]

@@ -149,6 +149,41 @@ fn attr_qname(name: &str) -> QualName {
     QualName::new(None, Namespace::from(""), LocalName::from(name))
 }
 
+/// Map a namespace URI to the atom the DOM uses. Kept in one place so element
+/// creation and namespaced attribute writes agree on HTML, SVG, MathML, XML,
+/// and XMLNS.
+fn namespace_atom(namespace_uri: &str) -> Namespace {
+    if namespace_uri.is_empty() {
+        ns!()
+    } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
+        ns!(html)
+    } else if namespace_uri == "http://www.w3.org/2000/svg" {
+        ns!(svg)
+    } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
+        ns!(mathml)
+    } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
+        ns!(xml)
+    } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
+        ns!(xmlns)
+    } else {
+        Namespace::from(namespace_uri)
+    }
+}
+
+/// Split a qualified name into its prefix and local name, keeping the
+/// namespace the caller supplied.
+fn qual_name_for(namespace_uri: &str, qualified_name: &str) -> QualName {
+    let (prefix, local) = match qualified_name.split_once(':') {
+        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
+        _ => (None, qualified_name),
+    };
+    QualName::new(
+        prefix,
+        namespace_atom(namespace_uri),
+        LocalName::from(local),
+    )
+}
+
 /// Match shim keys against stored qualified names (`prefix:local` or `local`).
 /// `crate::js::dom_fastpath::attr_lookup` uses the same prefix rule after HTML lowercasing.
 fn attr_matches_key(attr: &Attribute, key: &str) -> bool {
@@ -227,6 +262,36 @@ impl DomHandle {
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
+        let mut mutr = doc.mutate();
+        mutr.set_attribute(node_id, qname, value);
+        drop(mutr);
+        self.layout_dirty.set(true);
+        true
+    }
+
+    /// Write an attribute with its real namespace. The shim calls this for
+    /// `setAttributeNS`, which otherwise reaches the tree as a literal qualified
+    /// name: `setAttributeNS(XML, "xml:lang", ...)` would be indistinguishable
+    /// from an HTML `xml:lang` attribute that `:lang()` must ignore.
+    #[wasm_bindgen(js_name = "setAttributeNS")]
+    pub fn set_attribute_ns(
+        &self,
+        node_id: u32,
+        namespace_uri: &str,
+        qualified_name: &str,
+        value: &str,
+    ) -> bool {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        if doc.get_node(node_id).is_none() {
+            return false;
+        }
+        let qname = qual_name_for(namespace_uri, qualified_name);
         let mut mutr = doc.mutate();
         mutr.set_attribute(node_id, qname, value);
         drop(mutr);
@@ -319,27 +384,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createElementNS")]
     pub fn create_element_ns(&self, namespace_uri: &str, qualified_name: &str) -> u32 {
-        let ns_atom: Namespace = if namespace_uri.is_empty() {
-            ns!()
-        } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
-            ns!(html)
-        } else if namespace_uri == "http://www.w3.org/2000/svg" {
-            ns!(svg)
-        } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
-            ns!(mathml)
-        } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
-            ns!(xml)
-        } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
-            ns!(xmlns)
-        } else {
-            Namespace::from(namespace_uri)
-        };
-
-        let (prefix, local) = match qualified_name.split_once(':') {
-            Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
-            _ => (None, qualified_name),
-        };
-        let qname = QualName::new(prefix, ns_atom, LocalName::from(local));
+        let qname = qual_name_for(namespace_uri, qualified_name);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return 0,
