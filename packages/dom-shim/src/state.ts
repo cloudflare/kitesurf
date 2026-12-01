@@ -328,6 +328,9 @@ export interface ShadowRootOptions {
 }
 export const shadowRootOptions: Map<number, ShadowRootOptions> = new Map();
 
+// attachShadow({ slotAssignment }) for each root id; named is the default.
+export const shadowRootSlotAssignments: Map<number, "named" | "manual"> = new Map();
+
 // The `is` option a custom element was created with (document.createElement(tag, { is })).
 // attachShadow() reads it to look up a customized built-in's disabledFeatures.
 export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
@@ -683,6 +686,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   listenerRegistry.clear();
   shadowRootModes.clear();
   shadowRootOptions.clear();
+  shadowRootSlotAssignments.clear();
   declarativeShadowRoots.clear();
 
   documentImpl = null;

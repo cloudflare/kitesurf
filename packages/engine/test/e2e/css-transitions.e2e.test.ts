@@ -553,3 +553,151 @@ test("CSS events use captured constructors and the animation clock", async ({ pa
   expect(events[1]?.elapsed).toBeCloseTo(0.1, 5);
   expect(transitionIsNative).toBe(true);
 }, 120_000);
+
+// DOM §2.9 retypes a trusted transitionend to webkitTransitionEnd only when no modern-type
+// listener ran. A handleEvent object is a listener even though it never reads currentTarget.
+test("a handleEvent transitionend listener suppresses the legacy alias", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+    #target { opacity: 1; transition: opacity 10ms linear }
+    #alias { opacity: 1; transition: opacity 10ms linear }
+  </style><div id="target"></div><div id="alias"></div>`,
+  );
+
+  const counts = await page.evaluate(async () => {
+    const target = document.getElementById("target")!;
+    const alias = document.getElementById("alias")!;
+    const seen = { modern: 0, legacy: 0, aliasLegacy: 0 };
+    target.addEventListener("transitionend", {
+      handleEvent() {
+        seen.modern++;
+      },
+    });
+    target.addEventListener("webkitTransitionEnd", () => seen.legacy++);
+    alias.addEventListener("webkitTransitionEnd", () => seen.aliasLegacy++);
+    getComputedStyle(target).opacity;
+    getComputedStyle(alias).opacity;
+    target.style.opacity = "0.5";
+    alias.style.opacity = "0.5";
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return seen;
+  });
+
+  expect(counts).toEqual({ modern: 1, legacy: 0, aliasLegacy: 1 });
+});
+
+// The retype is per invocation target: a modern listener on an ancestor must not suppress the
+// legacy alias at a target that has no modern listener of its own.
+test("an ancestor's modern listener does not suppress the target's legacy alias", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+    #target { opacity: 1; transition: opacity 10ms linear }
+  </style><div id="wrap"><div id="target"></div></div>`,
+  );
+
+  const seen = await page.evaluate(async () => {
+    const wrap = document.getElementById("wrap")!;
+    const target = document.getElementById("target")!;
+    const counts = { ancestorModern: 0, targetLegacy: 0 };
+    wrap.addEventListener("transitionend", {
+      handleEvent() {
+        counts.ancestorModern++;
+      },
+    });
+    target.addEventListener("webkitTransitionEnd", () => counts.targetLegacy++);
+    getComputedStyle(target).opacity;
+    target.style.opacity = "0.5";
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return counts;
+  });
+
+  expect(seen).toEqual({ ancestorModern: 1, targetLegacy: 1 });
+});
+
+// DOM §2.9 decides the legacy alias per node: a delegated handler on an ancestor that listens
+// for both names fires once (modern only), while an ancestor listening only for the legacy name
+// still receives it even when the target listened for the modern name.
+test("legacy transitionend and animationend aliases resolve per node along the path", async ({
+  page,
+}) => {
+  await setContent(
+    page,
+    `<!doctype html><style>
+    @keyframes fade { from { opacity: 1 } to { opacity: 0.5 } }
+    #delegated-target { opacity: 1; transition: opacity 10ms linear }
+    #mixed-target { opacity: 1; transition: opacity 10ms linear }
+    #stopped-target { opacity: 1; transition: opacity 10ms linear }
+    #anim-target { opacity: 1 }
+    #anim-target.go { animation: fade 10ms linear }
+  </style>
+  <div id="delegated-wrap"><div id="delegated-target"></div></div>
+  <div id="mixed-wrap"><div id="mixed-target"></div></div>
+  <div id="stopped-wrap"><div id="stopped-target"></div></div>
+  <div id="anim-wrap"><div id="anim-target"></div></div>`,
+  );
+
+  const result = await page.evaluate(async () => {
+    const delegatedWrap = document.getElementById("delegated-wrap")!;
+    const delegatedTarget = document.getElementById("delegated-target")!;
+    const mixedWrap = document.getElementById("mixed-wrap")!;
+    const mixedTarget = document.getElementById("mixed-target")!;
+    const stoppedWrap = document.getElementById("stopped-wrap")!;
+    const stoppedTarget = document.getElementById("stopped-target")!;
+    const animWrap = document.getElementById("anim-wrap")!;
+    const animTarget = document.getElementById("anim-target")!;
+
+    const delegatedTypes: string[] = [];
+    const mixedLog: string[] = [];
+    const stoppedLog: string[] = [];
+    const animLog: string[] = [];
+
+    // 1. Delegated ancestor with both standard + legacy listeners, silent target: fires once.
+    delegatedWrap.addEventListener("transitionend", (e) => delegatedTypes.push(e.type));
+    delegatedWrap.addEventListener("webkitTransitionEnd", (e) => delegatedTypes.push(e.type));
+
+    // 2. Target listens for modern, ancestor listens only for legacy: both fire with their types.
+    mixedTarget.addEventListener("transitionend", (e) => mixedLog.push(`target:${e.type}`));
+    mixedWrap.addEventListener("webkitTransitionEnd", (e) => mixedLog.push(`wrap:${e.type}`));
+
+    // 3. stopPropagation at target suppresses ancestor's legacy listener (single dispatch).
+    stoppedTarget.addEventListener("transitionend", (e) => {
+      stoppedLog.push(`target:${e.type}`);
+      e.stopPropagation();
+    });
+    stoppedWrap.addEventListener("webkitTransitionEnd", (e) => stoppedLog.push(`wrap:${e.type}`));
+
+    // 4. Same per-node rule for webkitAnimationEnd: modern on target, legacy-only on ancestor.
+    animTarget.addEventListener("animationend", (e) => animLog.push(`target:${e.type}`));
+    animWrap.addEventListener("webkitAnimationEnd", (e) => animLog.push(`wrap:${e.type}`));
+
+    // 5. Negative control: untrusted transitionend never falls back to legacy alias.
+    let untrustedLegacy = 0;
+    const untrustedWrap = document.createElement("div");
+    const untrustedTarget = document.createElement("div");
+    untrustedWrap.appendChild(untrustedTarget);
+    untrustedWrap.addEventListener("webkitTransitionEnd", () => untrustedLegacy++);
+    untrustedTarget.dispatchEvent(new TransitionEvent("transitionend", { bubbles: true }));
+
+    getComputedStyle(delegatedTarget).opacity;
+    getComputedStyle(mixedTarget).opacity;
+    getComputedStyle(stoppedTarget).opacity;
+    delegatedTarget.style.opacity = "0.5";
+    mixedTarget.style.opacity = "0.5";
+    stoppedTarget.style.opacity = "0.5";
+    animTarget.classList.add("go");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return { delegatedTypes, mixedLog, stoppedLog, animLog, untrustedLegacy };
+  });
+
+  expect(result).toEqual({
+    delegatedTypes: ["transitionend"],
+    mixedLog: ["target:transitionend", "wrap:webkitTransitionEnd"],
+    stoppedLog: ["target:transitionend"],
+    animLog: ["target:animationend", "wrap:webkitAnimationEnd"],
+    untrustedLegacy: 0,
+  });
+});

@@ -24,6 +24,7 @@ import {
   setCollectionsClasses,
   shadowRootModes,
   shadowRootOptions,
+  shadowRootSlotAssignments,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
@@ -604,7 +605,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     return shadowRootOptions.get(this._id)?.delegatesFocus ?? false;
   }
   get slotAssignment(): Idl.SlotAssignmentMode {
-    return "named";
+    return shadowRootSlotAssignments.get(this._id) || "named";
   }
   get clonable() {
     return shadowRootOptions.get(this._id)?.clonable ?? false;

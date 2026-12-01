@@ -939,3 +939,283 @@ fn shadow_roots_in_follows_materialized_template_contents() {
 
     assert_eq!(dom.shadow_roots_in(host), vec![root]);
 }
+
+#[test]
+fn detached_shadow_host_recomputes_slots_on_slot_and_name_attr_writes() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = dom.create_element("div");
+    let root = dom.attach_shadow(host, "open") as u32;
+    let slot = dom.create_element("slot");
+    let child = dom.create_element("p");
+    assert!(dom.append_child_node(root, slot));
+    assert!(dom.append_child_node(host, child));
+
+    assert_eq!(dom.assigned_nodes_of(slot), vec![child]);
+    assert_eq!(dom.assigned_slot_of(child), slot as i32);
+
+    // Giving the child a non-matching slot name must unassign it even while host is detached.
+    assert!(dom.set_attribute(child, "slot", "foo"));
+    assert_eq!(dom.assigned_nodes_of(slot), Vec::<u32>::new());
+    assert_eq!(dom.assigned_slot_of(child), -1);
+
+    // Renaming the slot to match must reassign it while host is still detached.
+    assert!(dom.set_attribute(slot, "name", "foo"));
+    assert_eq!(dom.assigned_nodes_of(slot), vec![child]);
+    assert_eq!(dom.assigned_slot_of(child), slot as i32);
+
+    // Renaming the slot away must unassign it again.
+    assert!(dom.set_attribute(slot, "name", "bar"));
+    assert_eq!(dom.assigned_nodes_of(slot), Vec::<u32>::new());
+    assert_eq!(dom.assigned_slot_of(child), -1);
+}
+
+// --- Manual slot assignment (`slotAssignment: "manual"` / `slot.assign()`) ---
+
+fn build_manual_slot_tree(dom: &DomHandle, host: u32, shadow_html: &str) -> u32 {
+    let root = dom.attach_shadow_with_manual(host, "open", Some(true)) as u32;
+    assert!(root != u32::MAX, "manual shadow root attached");
+    let ops = format!(
+        r#"[{{"kind":"setInnerHtml","node":{root},"html":"{}"}}]"#,
+        shadow_html.replace('"', "\\\""),
+    );
+    dom.apply_ops(&ops).expect("ops applied");
+    root
+}
+
+fn manual_assigned(dom: &DomHandle, slot: u32) -> Vec<u32> {
+    let doc = dom.doc.borrow();
+    doc.get_node(internal_id(dom, slot))
+        .and_then(|node| node.manual_assigned())
+        .map(|nodes| {
+            nodes
+                .iter()
+                .copied()
+                .map(|id| dom.external_node_id(id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn manual_assignment_preserves_order_and_keeps_the_first_duplicate() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = build_manual_slot_tree(&dom, host, r#"<slot></slot>"#);
+    let slot = find_in_subtree(&dom, root, "slot");
+
+    let a = dom.create_element("p");
+    let b = dom.create_element("p");
+    let c = dom.create_element("p");
+    for id in [a, b, c] {
+        assert!(dom.append_child_node(host, id));
+    }
+
+    dom.assign_slot(slot, vec![c, a, b, a]);
+
+    assert_eq!(
+        dom.assigned_nodes_of(slot),
+        vec![c, a, b],
+        "assign() keeps author order and drops later duplicates"
+    );
+    assert_eq!(manual_assigned(&dom, slot), vec![c, a, b]);
+    for id in [a, b, c] {
+        assert_eq!(
+            dom.assigned_slot_of(id),
+            slot as i32,
+            "flat-tree back-pointer"
+        );
+    }
+}
+
+#[test]
+fn reassigning_between_slots_clears_the_previous_slot() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = build_manual_slot_tree(&dom, host, r#"<slot></slot><slot></slot>"#);
+    let slots = dom.query_selector_all_in_subtree(root, "slot").unwrap();
+    let (first, second) = (slots[0] as u32, slots[1] as u32);
+
+    let child = dom.create_element("p");
+    assert!(dom.append_child_node(host, child));
+
+    dom.assign_slot(first, vec![child]);
+    assert_eq!(dom.assigned_nodes_of(first), vec![child]);
+
+    dom.assign_slot(second, vec![child]);
+    assert_eq!(
+        dom.assigned_nodes_of(first),
+        Vec::<u32>::new(),
+        "the old slot loses the moved node"
+    );
+    assert_eq!(dom.assigned_nodes_of(second), vec![child]);
+    assert_eq!(dom.assigned_slot_of(child), second as i32);
+    assert_eq!(manual_assigned(&dom, first), Vec::<u32>::new());
+}
+
+#[test]
+fn cross_shadow_root_assignment_moves_the_manual_link_and_signals() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host_a = host_id(&dom);
+    let host_b = dom.create_element("div");
+    assert!(dom.append_child_node(host_b, dom.create_text_node("b")));
+
+    let root_a = build_manual_slot_tree(&dom, host_a, r#"<slot></slot>"#);
+    let slot_a = find_in_subtree(&dom, root_a, "slot");
+    let root_b = build_manual_slot_tree(&dom, host_b, r#"<slot></slot>"#);
+    let slot_b = find_in_subtree(&dom, root_b, "slot");
+
+    let child = dom.create_element("p");
+    assert!(dom.append_child_node(host_a, child));
+    dom.assign_slot(slot_a, vec![child]);
+    assert_eq!(dom.assigned_nodes_of(slot_a), vec![child]);
+
+    dom.drain_signal_slots();
+    dom.assign_slot(slot_b, vec![child]);
+    {
+        let doc = dom.doc.borrow();
+        let node = doc.get_node(internal_id(&dom, child)).unwrap();
+        assert_eq!(
+            node.manual_slot(),
+            Some(internal_id(&dom, slot_b)),
+            "the manual back-pointer follows the newest assign()"
+        );
+    }
+    assert_eq!(manual_assigned(&dom, slot_a), Vec::<u32>::new());
+    assert_eq!(manual_assigned(&dom, slot_b), vec![child]);
+    assert_eq!(
+        dom.assigned_nodes_of(slot_b),
+        Vec::<u32>::new(),
+        "the node is not a light child of host B, so it does not render there"
+    );
+    let mut signaled = dom.drain_signal_slots();
+    signaled.sort_unstable();
+    let mut expected = vec![slot_a, slot_b];
+    expected.sort_unstable();
+    assert_eq!(
+        signaled, expected,
+        "both slots' assignees changed: A lost the node and B's manual list changed"
+    );
+}
+
+#[test]
+fn assigning_a_non_child_then_appending_it_to_the_host_assigns_it() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = build_manual_slot_tree(&dom, host, r#"<slot name="manual-only"></slot>"#);
+    let slot = find_in_subtree(&dom, root, "slot");
+
+    let child = dom.create_element("p");
+    dom.assign_slot(slot, vec![child]);
+    assert_eq!(
+        dom.assigned_nodes_of(slot),
+        Vec::<u32>::new(),
+        "a node outside the host cannot be projected"
+    );
+
+    assert!(dom.append_child_node(host, child));
+    assert_eq!(
+        dom.assigned_nodes_of(slot),
+        vec![child],
+        "appending the assigned node to the host completes the projection"
+    );
+    assert_eq!(dom.assigned_slot_of(child), slot as i32);
+}
+
+#[test]
+fn detaching_and_reinserting_a_slot_keeps_manual_assignment() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = build_manual_slot_tree(
+        &dom,
+        host,
+        r#"<div id="wrap"><slot name="manual-only"></slot></div>"#,
+    );
+    let wrap = find_in_subtree(&dom, root, "#wrap");
+    let slot = find_in_subtree(&dom, root, "slot");
+
+    let child = dom.create_element("p");
+    assert!(dom.append_child_node(host, child));
+    dom.assign_slot(slot, vec![child]);
+    dom.drain_signal_slots();
+
+    assert!(dom.remove_node(slot));
+    assert_eq!(
+        dom.assigned_nodes_of(slot),
+        Vec::<u32>::new(),
+        "a detached slot has no assignees"
+    );
+    assert_eq!(
+        manual_assigned(&dom, slot),
+        vec![child],
+        "detaching keeps the manual assign() list"
+    );
+    assert_eq!(
+        dom.drain_signal_slots(),
+        vec![slot],
+        "detaching a slot that had assignees fires slotchange"
+    );
+
+    assert!(dom.append_child_node(wrap, slot));
+    assert_eq!(
+        dom.assigned_nodes_of(slot),
+        vec![child],
+        "re-inserting the slot re-projects its manual assignment"
+    );
+    assert_eq!(dom.assigned_slot_of(child), slot as i32);
+}
+
+#[test]
+fn fallback_mutations_signal_only_when_nothing_is_assigned() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = build_slotted_tree(&dom, host, r#"<slot><p>fallback</p></slot>"#);
+    let slot = find_in_subtree(&dom, root, "slot");
+
+    let child = dom.create_element("p");
+    assert!(dom.append_child_node(host, child));
+    dom.resolve_layout();
+    assert_eq!(dom.assigned_nodes_of(slot), vec![child]);
+    dom.drain_signal_slots();
+
+    // Negative control: fallback content cannot render while a node is assigned.
+    let extra = dom.create_element("span");
+    assert!(dom.append_child_node(slot, extra));
+    assert_eq!(
+        dom.drain_signal_slots(),
+        Vec::<u32>::new(),
+        "fallback mutations on an assigned slot do not fire slotchange"
+    );
+
+    assert!(dom.remove_node(child));
+    assert_eq!(
+        dom.assigned_nodes_of(slot),
+        Vec::<u32>::new(),
+        "removing the light child empties the slot"
+    );
+    dom.drain_signal_slots();
+
+    let fallback = dom.create_element("span");
+    assert!(dom.append_child_node(slot, fallback));
+    assert_eq!(
+        dom.drain_signal_slots(),
+        vec![slot],
+        "fallback mutations on an empty slot fire slotchange"
+    );
+}
+
+#[test]
+fn named_roots_still_assign_by_slot_and_name_attributes() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = build_slotted_tree(&dom, host, r#"<slot name="a"></slot><slot></slot>"#);
+    let named = find_in_subtree(&dom, root, "slot[name=a]");
+    let default = find_in_subtree(&dom, root, "slot:not([name])");
+
+    let child = dom.create_element("p");
+    assert!(dom.set_attribute(child, "slot", "a"));
+    assert!(dom.append_child_node(host, child));
+
+    assert_eq!(dom.assigned_nodes_of(named), vec![child]);
+    assert_eq!(dom.assigned_nodes_of(default), Vec::<u32>::new());
+    assert_eq!(dom.assigned_slot_of(child), named as i32);
+}

@@ -20,6 +20,7 @@ export {
   setAnimationTaskScheduler,
   resetInlineHandlerHydration,
   setInlineHandlerGate,
+  installPutForwards,
   detachedWrapperStats,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,

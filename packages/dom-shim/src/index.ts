@@ -1013,6 +1013,7 @@ export {
 } from "./detached-wrappers.js";
 export { setAnimationTaskScheduler } from "./animations.js";
 export { resetInlineHandlerHydration, setInlineHandlerGate } from "./element/event-handlers.js";
+export { installPutForwards } from "./webidl.js";
 export {
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,

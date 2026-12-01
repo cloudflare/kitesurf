@@ -7,7 +7,6 @@
 import { dom, pageUrl, elementFor, liveDocument } from "../state.js";
 import { linkLoadFired } from "../registries.js";
 import { KsEvent } from "../events/event.js";
-import { installAttrEventHandler } from "./event-handlers.js";
 import type { Element } from "./element.js";
 import type { HTMLImageElement } from "./image.js";
 import { isElementWrapper } from "./html-tag.js";
@@ -15,6 +14,44 @@ import type * as Idl from "../idl/types.generated.js";
 
 // PageScript reports fetched image results here. Cache hits bypass that path,
 // so this module also queues events for loads that finish during a flush.
+
+// A link's explicitly enabled state. Removing its disabled attribute (or setting
+// HTMLLinkElement.disabled to false while it is present) enables an alternate sheet;
+// a clone starts without it.
+// https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
+const linkExplicitlyEnabled = new WeakSet<object>();
+
+export function setLinkExplicitlyEnabled(el: object, enabled: boolean): void {
+  if (enabled) linkExplicitlyEnabled.add(el);
+  else linkExplicitlyEnabled.delete(el);
+}
+
+// Keep the wasm cascade in step with the link's disabled/alternate state. The sheet is
+// registered by the time its bytes are delivered, so this runs before the load event.
+// Returns false while the link's own sheet is still in flight: another link with the same
+// href must not report a load for it.
+export function applyLinkStylesheetState(el: Element): boolean {
+  const id = Number(el._id);
+  if (!Number.isFinite(id) || id < 0) return false;
+  let disabled = false;
+  try {
+    const rel = String(el.getAttribute("rel") || "").toLowerCase();
+    const tokens = rel.split(/\s+/);
+    // A rel that no longer names a stylesheet leaves the cascade even if the node still owns
+    // the sheet Rust registered for it.
+    disabled =
+      !tokens.includes("stylesheet") ||
+      el.hasAttribute("disabled") ||
+      (tokens.includes("alternate") && !linkExplicitlyEnabled.has(el));
+  } catch {
+    return false;
+  }
+  try {
+    return dom.setStyleSheetDisabled(id, disabled);
+  } catch {
+    return false;
+  }
+}
 
 // Terminal image state, keyed by wasm node ID.
 const imageLoadResults = new Map<number, boolean>();
@@ -166,15 +203,6 @@ export function notifyImageResults(
     imageLoadResults.set(id, applied);
     if (!el) continue;
     const type = applied ? "load" : "error";
-    const attrName = applied ? "onload" : "onerror";
-    try {
-      if (typeof el[attrName] !== "function") {
-        const source = el.getAttribute?.(attrName);
-        if (typeof source === "string" && source.length > 0) {
-          installAttrEventHandler(el, attrName, source);
-        }
-      }
-    } catch {}
     try {
       el.dispatchEvent(new KsEvent(type, { bubbles: false, cancelable: false }));
     } catch {}
@@ -190,6 +218,7 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
     return;
   }
   if (!links) return;
+  const matched: Element[] = [];
   for (const node of Array.from(links)) {
     if (!isElementWrapper(node)) continue;
     const el = node;
@@ -198,25 +227,32 @@ export function notifyStylesheetResults(url: unknown, ok: boolean): void {
       rel = String(el.getAttribute("rel") || "");
     } catch {}
     if (!rel.split(/\s+/).includes("stylesheet")) continue;
+    // A sheet that settles after its link was removed does not fire: the link is re-fetched
+    // and fires from its own delivery when it is inserted again.
+    if (Reflect.get(el, "isConnected") === false) continue;
     let href = "";
     try {
       href = String(el.href || "");
     } catch {}
     if (href !== String(url)) continue;
+    matched.push(el);
+  }
+  // Two links can share one href. Apply every matching sheet before any load fires, or the
+  // first load observes a sibling's sheet that has not left the cascade yet.
+  const ready: Array<{ el: Element; id: number; href: string }> = [];
+  for (const el of matched) {
+    // The sheet is applied by now; a disabled or not-yet-enabled alternate leaves the cascade.
+    // A link whose own sheet is still in flight is skipped until its delivery arrives.
+    if (!applyLinkStylesheetState(el)) continue;
     const id = Number(el._id);
     if (!Number.isFinite(id)) continue;
+    const href = String(el.href || "");
     if (linkLoadFired.get(id) === href) continue;
+    ready.push({ el, id, href });
+  }
+  const type = ok ? "load" : "error";
+  for (const { el, id, href } of ready) {
     linkLoadFired.set(id, href);
-    const type = ok ? "load" : "error";
-    const attrName = ok ? "onload" : "onerror";
-    try {
-      if (typeof el[attrName] !== "function") {
-        const source = el.getAttribute?.(attrName);
-        if (typeof source === "string" && source.length > 0) {
-          installAttrEventHandler(el, attrName, source);
-        }
-      }
-    } catch {}
     try {
       el.dispatchEvent(new KsEvent(type, { bubbles: false, cancelable: false }));
     } catch {}

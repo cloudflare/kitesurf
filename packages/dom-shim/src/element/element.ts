@@ -116,6 +116,8 @@ import {
   hasSubtreeObserver,
   registerTransientObservers,
   recordChildListMutation,
+  notifyStyleChange,
+  notifyStyleDescendants,
 } from "../mutations/observer.js";
 import {
   KsPointerEvent,
@@ -1043,7 +1045,11 @@ class Element extends NodeBase implements Idl.Element {
   // Runs after setAttribute or removeAttribute changes an attribute of an HTML element; value is
   // null for a removal. Limitation: the other attribute mutation paths do not run it.
   // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-  [attributeChangeSteps](_localName: string, _value: string | null): void {}
+  [attributeChangeSteps](
+    _localName: string,
+    _value: string | null,
+    _oldValue?: string | null,
+  ): void {}
   // Runs after a click() dispatch nobody canceled. Limitation: click() itself still runs the
   // checkbox, anchor, summary and label steps.
   // https://dom.spec.whatwg.org/#eventtarget-activation-behavior
@@ -1256,8 +1262,12 @@ class Element extends NodeBase implements Idl.Element {
       typeof ksInternals.notifyCustomElementAttributeChanged === "function"
         ? ksInternals.notifyCustomElementAttributeChanged
         : null;
+    const hasChangeSteps =
+      isHtmlElement && this[attributeChangeSteps] !== Element.prototype[attributeChangeSteps];
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook ? null : this.getAttribute(finalName);
+      mutationObserverCount() === 0 && !customAttributeHook && !hasChangeSteps
+        ? null
+        : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
     this._attrFlatCache = null;
@@ -1316,7 +1326,7 @@ class Element extends NodeBase implements Idl.Element {
         } catch {}
       }
     }
-    if (isHtmlElement) this[attributeChangeSteps](finalName, strValue);
+    if (isHtmlElement) this[attributeChangeSteps](finalName, strValue, oldValue);
     if (
       finalName.length > 2 &&
       finalName.charCodeAt(0) === 111 &&
@@ -1924,6 +1934,8 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     syncCheckedFromAttrs(this);
+    notifyStyleChange(this);
+    if (/<style\b/i.test(htmlText)) notifyStyleDescendants(this);
   }
   get content(): DocumentFragmentImpl | undefined {
     if (!isTemplateElement(this._id)) return undefined;
@@ -2004,6 +2016,13 @@ class Element extends NodeBase implements Idl.Element {
       nodeId: removedSelfId,
     });
     recordChildListMutation(parent, moved, [this], prevSibling, nextSibling);
+    notifyStyleChange(parent);
+    if (/<style\b/i.test(htmlText)) {
+      for (const k of moved) {
+        notifyStyleChange(k);
+        notifyStyleDescendants(k);
+      }
+    }
     ksInternals.documentRootChildrenChanged?.(parent, this);
     // XML fragments resolve each replacement's namespace from the parent's in-scope
     // declarations, as innerHTML does. The scratch element parsed the markup in the
