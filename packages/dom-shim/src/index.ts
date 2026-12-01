@@ -158,6 +158,10 @@ import {
   KsHashChangeEvent,
   KsPopStateEvent,
   KsPageTransitionEvent,
+  KsProgressEvent,
+  KsToggleEvent,
+  KsCommandEvent,
+  KsFormDataEvent,
   KsTransitionEvent,
   KsAnimationEvent,
   KsBeforeUnloadEvent,
@@ -183,7 +187,14 @@ import {
   KsInputEvent,
   KsKeyboardEvent,
 } from "./events/event.js";
-import { CSS_TYPED_OM_GLOBALS } from "./css-typed-om.js";
+import {
+  CSS_TYPED_OM_GLOBALS,
+  DOMMatrix,
+  DOMMatrixReadOnly,
+  DOMPoint,
+  DOMPointReadOnly,
+  DOMQuad,
+} from "./css-typed-om.js";
 import {
   CanvasGradientShim,
   CanvasPatternShim,
@@ -784,6 +795,31 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     DOMRectList,
     idlInterfaceMeta("DOMRectList", { brandOps: true, brandAttrs: true }),
   );
+  finalizeInterface(
+    DOMPointReadOnly,
+    idlInterfaceMeta("DOMPointReadOnly", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
+    DOMPoint,
+    idlInterfaceMeta("DOMPoint", {
+      parent: DOMPointReadOnly,
+      brandOps: true,
+      brandAttrs: true,
+    }),
+  );
+  finalizeInterface(DOMQuad, idlInterfaceMeta("DOMQuad", { brandOps: true, brandAttrs: true }));
+  finalizeInterface(
+    DOMMatrixReadOnly,
+    idlInterfaceMeta("DOMMatrixReadOnly", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
+    DOMMatrix,
+    idlInterfaceMeta("DOMMatrix", {
+      parent: DOMMatrixReadOnly,
+      brandOps: true,
+      brandAttrs: true,
+    }),
+  );
   // The CSSOM interfaces in the pinned IDL. Their members already throw on a
   // foreign receiver; this pins arity, enumerability and accessor names.
   for (const name of [
@@ -842,6 +878,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     HashChangeEvent: KsHashChangeEvent,
     PopStateEvent: KsPopStateEvent,
     PageTransitionEvent: KsPageTransitionEvent,
+    ProgressEvent: KsProgressEvent,
+    ToggleEvent: KsToggleEvent,
+    CommandEvent: KsCommandEvent,
+    FormDataEvent: KsFormDataEvent,
     TransitionEvent: KsTransitionEvent,
     AnimationEvent: KsAnimationEvent,
     Animation: KsAnimation,
@@ -900,6 +940,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CSSRule: CSSRuleInterface,
     ...(CSSOM_GLOBALS as Omit<typeof CSSOM_GLOBALS, "CSSStyleSheet" | "CSSRule">),
     ...CSS_TYPED_OM_GLOBALS,
+    SVGMatrix: DOMMatrix,
+    WebKitCSSMatrix: DOMMatrix,
+    SVGPoint: DOMPoint,
+    SVGRect: DOMRect,
     Path2D,
     CanvasRenderingContext2D: CanvasRenderingContext2DImpl,
     CanvasGradient: CanvasGradientShim,

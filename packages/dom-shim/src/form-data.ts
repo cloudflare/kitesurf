@@ -4,7 +4,7 @@
 
 // Implements FormData storage and builds entries from a form's successful controls.
 
-import { KsEvent } from "./events/event.js";
+import { KsFormDataEvent } from "./events/event.js";
 import { fileInputFiles } from "./file-input.js";
 import {
   HTMLFormElement,
@@ -198,11 +198,11 @@ class FormData implements Idl.FormData {
       );
     }
     try {
-      // FormDataEvent's pinned IDL omits the shim's formData property.
-      const fdEv = new KsEvent("formdata", { bubbles: true, cancelable: false }) as KsEvent & {
-        formData: FormData;
-      };
-      fdEv.formData = this;
+      const fdEv = new KsFormDataEvent("formdata", {
+        bubbles: true,
+        cancelable: false,
+        formData: this,
+      });
       formBehindProxy(form).dispatchEvent.call(form, fdEv);
     } catch {
     } finally {

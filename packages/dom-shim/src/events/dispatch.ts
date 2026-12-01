@@ -47,6 +47,39 @@ let eventListenerGate: (() => boolean) | null = null;
 const eventsInFlight = new WeakSet<object>();
 const MAX_EVENT_PATH_HOPS = 1024;
 
+// Trusted input events that grant transient user activation.
+// https://html.spec.whatwg.org/#activation-triggering-input-event
+const ACTIVATION_TRIGGERING_EVENTS: ReadonlySet<string> = new Set([
+  "mousedown",
+  "pointerdown",
+  "keydown",
+  "touchend",
+]);
+
+// Keys that do not count as an activation-triggering keydown.
+const NON_ACTIVATION_KEYS: ReadonlySet<string> = new Set([
+  "Escape",
+  "Esc",
+  "Shift",
+  "Control",
+  "Alt",
+  "Meta",
+  "CapsLock",
+  "AltGraph",
+]);
+
+function grantsActivation(event: unknown, type: string): boolean {
+  try {
+    if (type === "keydown") {
+      return !NON_ACTIVATION_KEYS.has(String(Reflect.get(event as object, "key") ?? ""));
+    }
+    if (type === "pointerdown") {
+      return Reflect.get(event as object, "pointerType") === "mouse";
+    }
+  } catch {}
+  return true;
+}
+
 let inErrorReportingMode = false;
 
 // PageScript's frame Function proxy tags every function it creates with the frame's window.
@@ -677,6 +710,13 @@ function dispatchLocked(
     const metadata = snapshotDispatchMetadata(state);
     // Count the dispatch for performance.eventCounts. One optional call, no allocation.
     ksInternals.recordEventCount?.(metadata.type);
+    if (
+      trusted &&
+      ACTIVATION_TRIGGERING_EVENTS.has(metadata.type) &&
+      grantsActivation(event, metadata.type)
+    ) {
+      ksInternals.noteUserActivation?.();
+    }
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
     relatedCaptured = true;

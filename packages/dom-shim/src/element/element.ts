@@ -126,6 +126,7 @@ import {
   KsEvent,
   KsFocusEvent,
   KsMouseEvent,
+  KsToggleEvent,
 } from "../events/event.js";
 import {
   NodeBase,
@@ -609,12 +610,16 @@ function runClickSteps(el: Element, forwarded: ForwardedClick | null): void {
         }
       }
       if (firstSummary === summaryEl) {
-        if (detailsElement.hasAttribute("open")) detailsElement.removeAttribute("open");
+        const wasOpen = detailsElement.hasAttribute("open");
+        if (wasOpen) detailsElement.removeAttribute("open");
         else detailsElement.setAttribute("open", "");
         try {
           dispatchTrustedEvent(
             detailsElement,
-            new KsEvent("toggle", { bubbles: false, cancelable: false }),
+            new KsToggleEvent("toggle", {
+              oldState: wasOpen ? "open" : "closed",
+              newState: wasOpen ? "closed" : "open",
+            }),
           );
         } catch {}
       }
