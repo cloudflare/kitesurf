@@ -18,6 +18,8 @@ import {
 import { type Element, elementAttributes } from "./element.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 import { HTMLParamElement } from "./html-classes.js";
+import { installValidityMixin } from "./forms/validity.js";
+import type { HTMLFormElement } from "./forms/form.js";
 
 // Cross-origin frames already expose null through contentDocument.
 // https://html.spec.whatwg.org/#dom-media-getsvgdocument
@@ -116,7 +118,15 @@ interface HTMLObjectElement extends Pick<
   | "hspace"
   | "vspace"
   | "align"
-> {}
+> {
+  // The pinned IDL comments these out; installValidityMixin installs them below.
+  readonly willValidate: boolean;
+  readonly validity: Idl.ValidityState;
+  readonly validationMessage: string;
+  checkValidity(): boolean;
+  reportValidity(): boolean;
+  setCustomValidity(error: string): void;
+}
 
 // There is no nested document, so getSVGDocument() always returns null.
 class HTMLObjectElement extends HTMLElement implements Idl.HTMLObjectElement {
@@ -127,7 +137,24 @@ class HTMLObjectElement extends HTMLElement implements Idl.HTMLObjectElement {
   getSVGDocument(): Idl.Document | null {
     return svgDocumentOf(this);
   }
+  get form(): HTMLFormElement | null {
+    // A present form attribute is authoritative: it never falls back to an ancestor form.
+    // https://html.spec.whatwg.org/#reset-the-form-owner
+    if (this.hasAttribute("form")) {
+      const id = this.getAttribute("form");
+      if (!id) return null;
+      const owner = this.ownerDocument?.getElementById(id);
+      if (owner && String(owner.localName || "").toLowerCase() === "form") {
+        return owner as HTMLFormElement;
+      }
+      return null;
+    }
+    return this.closest("form") as HTMLFormElement | null;
+  }
 }
+// An object element is barred from constraint validation, so willValidate is false and
+// checkValidity() is always true; the members still exist for feature detection.
+installValidityMixin(HTMLObjectElement);
 
 defineReflectedString(HTMLIFrameElement.prototype, "name", "name");
 defineReflectedString(HTMLIFrameElement.prototype, "allow", "allow");
