@@ -1507,6 +1507,23 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     }
     throw notSupported("appendChild: unsupported child node");
   }
+  // moveBefore reparents the same wrapper, so node state survives; a remove plus insert would
+  // rebuild it. Both ends must be connected, per the atomic-move proposal.
+  // https://github.com/WICG/atomic-move
+  moveBefore(newParent: NodeBase, refChild: NodeBase | null): void {
+    if (arguments.length < 2) {
+      throw new TypeError(
+        "moveBefore: 2 arguments required, but only " + arguments.length + " present",
+      );
+    }
+    if (!newParent || typeof newParent !== "object" || typeof newParent._id !== "number") {
+      throw new TypeError("moveBefore: first argument is not a Node");
+    }
+    if (!this.isConnected || !newParent.isConnected) {
+      throw new DOMException("moveBefore: both nodes must be connected", "HierarchyRequestError");
+    }
+    newParent.insertBefore(this, refChild);
+  }
   insertBefore(newChild: NodeBase, refChild: NodeBase | null) {
     maybeScheduleSlotchange(this._id);
     settleTemplateContent(this);

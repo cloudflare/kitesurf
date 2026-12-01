@@ -944,6 +944,18 @@ pub(crate) fn boa_buffer_bytes(v: &JsValue) -> Option<js_sys::Uint8Array> {
     })?
 }
 
+// Detach a boa ArrayBuffer that reached V8 as a proxy, after the native clone transferred its
+// copy. Returns false for a non-buffer or a buffer with a detach key.
+pub(crate) fn buffer_detach(v: &JsValue) -> bool {
+    let Some(obj) = our_v8_lookup(v).and_then(get_boa) else {
+        return false;
+    };
+    let Ok(buffer) = boa_engine::object::builtins::JsArrayBuffer::from_object(obj) else {
+        return false;
+    };
+    buffer.detach(&boa_engine::JsValue::undefined()).is_ok()
+}
+
 fn drain_v8_releases() {
     if !V8_RELEASE_PENDING.with(Cell::get) {
         return;

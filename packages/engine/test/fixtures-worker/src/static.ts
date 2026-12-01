@@ -246,6 +246,7 @@ import workerAtLoadHtml from "../assets/worker-at-load.html";
 import workerEchoJs from "../assets/worker-echo.js";
 import workerHostHtml from "../assets/worker-host.html";
 import wsBootHtml from "../assets/ws-boot.html";
+import wsStreamHtml from "../assets/ws-stream.html";
 import xhrBootHtml from "../assets/xhr-boot.html";
 import xhrBootJs from "../assets/xhr-boot.js";
 import xhrDataTxt from "../assets/xhr-data.txt";
@@ -453,6 +454,7 @@ export const STATIC_FIXTURES: Record<string, string | ArrayBuffer> = {
   "bench-static.html": benchStaticHtml,
   "bench-canvas.html": benchCanvasHtml,
   "ws-boot.html": wsBootHtml,
+  "ws-stream.html": wsStreamHtml,
   "xhr-boot.html": xhrBootHtml,
   "hostile-timers.js": hostileTimersJs,
   "hostile-timers.html": hostileTimersHtml,

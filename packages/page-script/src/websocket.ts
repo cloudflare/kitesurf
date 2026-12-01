@@ -274,4 +274,117 @@ export function installWebSocketFacade(): void {
   // Through the untyped view: the page's WebSocket has no workerd-only READY_STATE_* statics, so
   // it isn't `typeof WebSocket`.
   ksGlobalByKey.WebSocket = KsWebSocket;
+
+  type WebSocketStreamOpened = {
+    protocol: string;
+    extensions: string;
+    readable: ReadableStream<string | Uint8Array>;
+    writable: WritableStream<string | Uint8Array | ArrayBuffer>;
+  };
+  type WebSocketStreamClosed = { code: number; reason: string };
+  // WebSocketStream wraps the same facade with promise-gated streams. It is same-document only
+  // in the sense that everything else here is: one socket, one page isolate.
+  class WebSocketStream {
+    readonly url: string;
+    readonly opened: Promise<WebSocketStreamOpened>;
+    readonly closed: Promise<WebSocketStreamClosed>;
+    private _socket: KsWebSocket;
+    private _readable: ReadableStreamDefaultController<string | Uint8Array> | null = null;
+    private _resolveOpened!: (value: WebSocketStreamOpened) => void;
+    private _rejectOpened!: (reason: unknown) => void;
+    private _resolveClosed!: (value: WebSocketStreamClosed) => void;
+    private _opened = false;
+
+    constructor(url: unknown, protocolsOrOptions?: unknown) {
+      // The second argument is either a protocol sequence or { protocols, signal }.
+      let protocols: unknown = protocolsOrOptions;
+      let signal: AbortSignal | null = null;
+      if (
+        protocolsOrOptions !== null &&
+        typeof protocolsOrOptions === "object" &&
+        !Array.isArray(protocolsOrOptions)
+      ) {
+        const options = protocolsOrOptions as { protocols?: unknown; signal?: unknown };
+        protocols = options.protocols;
+        signal = (options.signal ?? null) as AbortSignal | null;
+      }
+      this._socket = new KsWebSocket(url, protocols);
+      this.url = this._socket.url;
+      this._socket.binaryType = "arraybuffer";
+      let abortListener: (() => void) | null = null;
+      if (signal) {
+        abortListener = () => {
+          this._socket.close();
+        };
+        if (signal.aborted) abortListener();
+        else signal.addEventListener("abort", abortListener);
+      }
+      const readable = new ReadableStream<string | Uint8Array>({
+        start: (controller) => {
+          this._readable = controller;
+        },
+        cancel: () => {
+          this._socket.close();
+        },
+      });
+      const writable = new WritableStream<string | Uint8Array | ArrayBuffer>({
+        write: (chunk) => {
+          this._socket.send(chunk);
+        },
+        close: () => {
+          this._socket.close();
+        },
+        abort: () => {
+          this._socket.close();
+        },
+      });
+      this.opened = new Promise<WebSocketStreamOpened>((resolve, reject) => {
+        this._resolveOpened = resolve;
+        this._rejectOpened = reject;
+      });
+      this.closed = new Promise<WebSocketStreamClosed>((resolve) => {
+        this._resolveClosed = resolve;
+      });
+      // A caller that never reads `opened` must not crash the isolate on a failed connect.
+      this.opened.catch(() => {});
+      this._socket.addEventListener("open", () => {
+        this._opened = true;
+        this._resolveOpened({
+          protocol: this._socket.protocol,
+          extensions: this._socket.extensions,
+          readable,
+          writable,
+        });
+      });
+      this._socket.addEventListener("message", (event: unknown) => {
+        const controller = this._readable;
+        if (!controller) return;
+        const data = (event as { data?: unknown } | null)?.data;
+        if (typeof data === "string") controller.enqueue(data);
+        else if (data instanceof ArrayBuffer) controller.enqueue(new Uint8Array(data));
+        else if (ArrayBuffer.isView(data)) {
+          controller.enqueue(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+        }
+      });
+      this._socket.addEventListener("close", (event: unknown) => {
+        if (signal && abortListener) signal.removeEventListener("abort", abortListener);
+        try {
+          this._readable?.close();
+        } catch {}
+        if (!this._opened) {
+          this._opened = true;
+          this._rejectOpened(new Error("WebSocket closed before it opened"));
+        }
+        const closeEvent = event as { code?: unknown; reason?: unknown } | null;
+        this._resolveClosed({
+          code:
+            typeof closeEvent?.code === "number"
+              ? closeEvent.code
+              : WEBSOCKET_NO_STATUS_RECEIVED_CODE,
+          reason: String(closeEvent?.reason ?? ""),
+        });
+      });
+    }
+  }
+  ksGlobalByKey.WebSocketStream = WebSocketStream;
 }

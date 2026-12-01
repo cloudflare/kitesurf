@@ -15,14 +15,16 @@ import {
   liveDocument,
   manualSlotAssignments,
   nodeFor,
+  serializableShadowRoots,
   shadowRootFor,
   shadowRootModes,
   shadowRootSlotAssignments,
 } from "../state.js";
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
-import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
+import { COMMENT_NODE, ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { queueManualSignalSlot } from "../events/slotchange.js";
+import { escapeHtmlText } from "../util/strings.js";
 import { recordCdpMutation } from "../record.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
@@ -251,6 +253,7 @@ Object.defineProperty(Element.prototype, "attachShadow", {
         const existing = shadowRootFor(existingId);
         if (existing) {
           declarativeShadowRoots.delete(existingId);
+          if (opts.serializable === true) serializableShadowRoots.add(existingId);
           // replaceChildren puts the adopted-stylesheet mirrors back after emptying the root.
           existing.replaceChildren();
           return existing;
@@ -287,6 +290,7 @@ Object.defineProperty(Element.prototype, "attachShadow", {
     }
     shadowRootModes.set(rootId, mode);
     shadowRootSlotAssignments.set(rootId, slotAssignment === "manual" ? "manual" : "named");
+    if (opts.serializable === true) serializableShadowRoots.add(rootId);
     try {
       // Depth 0 keeps the event small whatever the root holds; clients request its children.
       const root = dom.nodeSubtree(rootId, 0, false);
@@ -402,5 +406,112 @@ export function installShadowRootPrototypeMethods(proto: object): void {
     },
   });
 }
+
+// getHTML serializes an element's children and, when asked, the shadow roots hosted inside.
+// The wasm serializer writes each element's light children; a host's start tag is recovered by
+// removing the light children and end tag from its outerHTML.
+type GetHTMLContext = { serializable: boolean; listed: readonly unknown[] };
+
+function isShadowRoot(value: unknown): value is Idl.ShadowRoot {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    typeof (value as { host?: unknown }).host === "object" &&
+    typeof (value as { mode?: unknown }).mode === "string"
+  );
+}
+
+function shouldSerializeShadowRoot(root: ShadowRootImpl, context: GetHTMLContext): boolean {
+  if (context.listed.includes(root)) return true;
+  return context.serializable && root.serializable === true;
+}
+
+function serializeNode(node: Idl.Node, context: GetHTMLContext): string {
+  switch (node.nodeType) {
+    case ELEMENT_NODE:
+      return serializeElement(node as Element, context);
+    case TEXT_NODE:
+      return escapeHtmlText((node as { data?: unknown }).data);
+    case COMMENT_NODE:
+      return "<!--" + String((node as { data?: unknown }).data ?? "") + "-->";
+    default:
+      return "";
+  }
+}
+
+function serializeChildren(node: Pick<Idl.Node, "childNodes">, context: GetHTMLContext): string {
+  let out = "";
+  const children = node.childNodes;
+  for (let index = 0; index < children.length; index++) {
+    out += serializeNode(children[index] as Idl.Node, context);
+  }
+  return out;
+}
+
+function serializeElement(element: Element, context: GetHTMLContext): string {
+  const outer = element.outerHTML;
+  let rootId = -1;
+  try {
+    rootId = dom.shadowRootId(element._id);
+  } catch {
+    rootId = -1;
+  }
+  if (rootId < 0) return outer;
+  const root = shadowRootFor(rootId);
+  if (!root || !shouldSerializeShadowRoot(root, context)) return outer;
+  const inner = element.innerHTML;
+  const endTag = "</" + element.localName + ">";
+  const startLength = outer.length - inner.length - endTag.length;
+  if (startLength < 0) return outer;
+  const startTag = outer.slice(0, startLength);
+  const serializable = serializableShadowRoots.has(rootId) ? " shadowrootserializable" : "";
+  const template =
+    '<template shadowrootmode="' +
+    root.mode +
+    '"' +
+    serializable +
+    ">" +
+    serializeChildren(root, context) +
+    "</template>";
+  return startTag + template + serializeChildren(element, context) + endTag;
+}
+
+function getHTML(this: Element | ShadowRootImpl, options?: Idl.GetHTMLOptions): string {
+  const init = (options ?? {}) as { serializableShadowRoots?: unknown; shadowRoots?: unknown };
+  const listed: unknown[] = [];
+  if (init.shadowRoots !== undefined) {
+    const raw = init.shadowRoots;
+    if (
+      raw === null ||
+      typeof raw !== "object" ||
+      typeof (raw as Iterable<unknown>)[Symbol.iterator] !== "function"
+    ) {
+      throw new TypeError("getHTML: shadowRoots is not a sequence");
+    }
+    for (const value of raw as Iterable<unknown>) {
+      if (!isShadowRoot(value)) {
+        throw new TypeError("getHTML: shadowRoots contains a value that is not a ShadowRoot");
+      }
+      listed.push(value);
+    }
+  }
+  return serializeChildren(this, { serializable: init.serializableShadowRoots === true, listed });
+}
+
+Object.defineProperties(Element.prototype, {
+  getHTML: {
+    configurable: true,
+    writable: true,
+    value: getHTML,
+  },
+});
+
+Object.defineProperties(ShadowRootImpl.prototype, {
+  getHTML: {
+    configurable: true,
+    writable: true,
+    value: getHTML,
+  },
+});
 
 export { HTMLSlotElement };

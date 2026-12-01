@@ -24,6 +24,8 @@ import {
   setCollectionsClasses,
   shadowRootModes,
   shadowRootSlotAssignments,
+  serializableShadowRoots,
+  fullscreenElements,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
@@ -576,6 +578,7 @@ const shadowAdoptedStyleSheets = new WeakMap<ShadowRootImpl, AdoptedStyleSheets>
 class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   // Installed on the prototype by element/shadow.ts after the class is defined.
   declare setHTMLUnsafe: Idl.ShadowRoot["setHTMLUnsafe"];
+  declare getHTML: Idl.ShadowRoot["getHTML"];
   constructor(nodeId: number, info: WrapperInfo) {
     if (!__shadowRootAllowConstruct) {
       throw new TypeError("Illegal constructor");
@@ -613,7 +616,7 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
     return false;
   }
   get serializable() {
-    return false;
+    return serializableShadowRoots.has(this._id);
   }
   // Focus inside shadow trees is not modelled.
   get activeElement() {
@@ -627,6 +630,30 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   elementsFromPoint(x: number, y: number): Element[] {
     if (this.getRootNode({ composed: true }) !== liveDocument()) return [];
     return elementsFromPointForRoot(x, y, this);
+  }
+  // The document's fullscreen element when it lives in this shadow tree, else null.
+  // [LegacyLenientSetter]: a write is ignored rather than throwing.
+  set fullscreenElement(_value: Idl.Element | null) {}
+  get fullscreenElement(): Idl.Element | null {
+    const doc = this.ownerDocument;
+    const element = doc ? fullscreenElements.get(doc) : undefined;
+    if (!element || typeof element !== "object") return null;
+    let root: unknown = element;
+    try {
+      root = (element as { getRootNode?: () => unknown }).getRootNode?.();
+    } catch {
+      return null;
+    }
+    while (root && root !== this) {
+      const host = (root as { host?: unknown }).host;
+      if (!host || typeof host !== "object") return null;
+      try {
+        root = (host as { getRootNode?: () => unknown }).getRootNode?.();
+      } catch {
+        return null;
+      }
+    }
+    return root === this ? (element as Idl.Element) : null;
   }
   // Per-shadow-root sheets are not enumerated, so the list is always empty.
   get styleSheets(): EmptyStyleSheetList {

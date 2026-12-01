@@ -13,6 +13,7 @@ const SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
   "measure",
   "navigation",
   "resource",
+  "longtask",
 ]);
 
 // Names reserved by the legacy PerformanceTiming interface: a mark may not use
@@ -123,7 +124,7 @@ export function installPerformanceTimeline(
   pageGlobal: object,
   host: PerformanceTimelineHost,
   resourceTimings: readonly ResourceTimingSeed[] = [],
-): void {
+): { recordResourceTiming: (init: ResourceTimingSeed) => void } {
   const { now: hostNow, timeOrigin: hostTimeOrigin, schedule, domException } = host;
   // workerd reports timeOrigin 0 and an epoch-based now(); anchor one page clock at install so
   // now() is elapsed time and timeOrigin is a non-zero epoch timestamp.
@@ -297,6 +298,7 @@ export function installPerformanceTimeline(
     readonly decodedBodySize: number = 0;
     readonly responseStatus: number = 0;
     readonly renderBlockingStatus: string = "non-blocking";
+    readonly deliveryType: string = "";
     constructor(
       token: unknown,
       name: string,
@@ -1046,13 +1048,56 @@ export function installPerformanceTimeline(
     } catch {}
   };
 
+  class TaskAttributionTiming extends PerformanceEntry {
+    readonly containerType: string = "unknown";
+    readonly containerSrc: string = "";
+    readonly containerId: string = "";
+    readonly containerName: string = "";
+    constructor() {
+      super("unknown", "taskattribution", 0, 0);
+    }
+    get [Symbol.toStringTag](): string {
+      return "TaskAttributionTiming";
+    }
+  }
+  class PerformanceLongTaskTiming extends PerformanceEntry {
+    readonly attribution: TaskAttributionTiming[] = [];
+    constructor(name: string, startTime: number, duration: number) {
+      super(name, "longtask", startTime, duration);
+    }
+    get [Symbol.toStringTag](): string {
+      return "PerformanceLongTaskTiming";
+    }
+  }
+
   publish("PerformanceEntry", PerformanceEntry);
   publish("PerformanceMark", PerformanceMark);
   publish("PerformanceMeasure", PerformanceMeasure);
   publish("PerformanceNavigationTiming", PerformanceNavigationTiming);
   publish("PerformanceResourceTiming", PerformanceResourceTiming);
+  publish("PerformanceLongTaskTiming", PerformanceLongTaskTiming);
+  publish("TaskAttributionTiming", TaskAttributionTiming);
   publish("PerformanceObserver", PerformanceObserver);
   publish("PerformanceObserverEntryList", PerformanceObserverEntryList);
   publish("Performance", Performance);
   publish("performance", performance);
+  return {
+    recordResourceTiming(init: ResourceTimingSeed) {
+      const startTime =
+        typeof init.startTime === "number" && Number.isFinite(init.startTime) ? init.startTime : 0;
+      const duration =
+        typeof init.duration === "number" && Number.isFinite(init.duration) ? init.duration : 0;
+      try {
+        const entry = new PerformanceResourceTiming(
+          RESOURCE_TIMING_TOKEN,
+          init.name,
+          startTime,
+          duration,
+          init.initiatorType || "fetch",
+        );
+        appendEntry(pageTimeline, entry);
+        notifyObservers(entry);
+      } catch {}
+    },
+  };
 }

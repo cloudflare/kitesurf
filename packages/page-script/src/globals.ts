@@ -10,6 +10,7 @@ import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
 import {
   ks_bridge_buffer_bytes,
+  ks_bridge_buffer_detach,
   ks_bridge_ever_minted,
   ks_eval_page,
   ks_import,
@@ -55,6 +56,7 @@ import { ksInternals } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 import { installEventCounts } from "./event-counts.ts";
 import { installClipboard } from "./clipboard.ts";
+import { installReportingObserver } from "./reporting.ts";
 import { installUint8Base64Hex, UINT8_CODEC_SOURCE } from "./uint8-codec.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
@@ -1101,10 +1103,75 @@ export function installGlobals(
           }
           return false;
         };
+        // A bridged buffer source reaches V8 as a proxy without the internal slots the native
+        // clone reads. Rebuild the same kind from the bytes the bridge exposes, keeping the view
+        // over the shared buffer so geometry and buffer identity survive the clone.
+        type BufferCtor = new (
+          buffer: ArrayBuffer,
+          byteOffset?: number,
+          length?: number,
+        ) => ArrayBufferView;
+        const typedArrayCtors: Record<string, BufferCtor | undefined> = {
+          "[object Int8Array]": Int8Array,
+          "[object Uint8Array]": Uint8Array,
+          "[object Uint8ClampedArray]": Uint8ClampedArray,
+          "[object Int16Array]": Int16Array,
+          "[object Uint16Array]": Uint16Array,
+          "[object Int32Array]": Int32Array,
+          "[object Uint32Array]": Uint32Array,
+          "[object Float32Array]": Float32Array,
+          "[object Float64Array]": Float64Array,
+          "[object BigInt64Array]": BigInt64Array,
+          "[object BigUint64Array]": BigUint64Array,
+        };
+        const materializeBuffer = (
+          value: object,
+          seen: WeakMap<object, unknown>,
+        ): object | undefined => {
+          const tag = Object.prototype.toString.call(value);
+          if (tag === "[object ArrayBuffer]") {
+            let bytes: Uint8Array | undefined;
+            try {
+              bytes = ks_bridge_buffer_bytes(value);
+            } catch {
+              return undefined;
+            }
+            if (bytes === undefined) return undefined;
+            const buffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buffer).set(bytes);
+            return buffer;
+          }
+          const ctor = tag === "[object DataView]" ? DataView : typedArrayCtors[tag];
+          if (!ctor) return undefined;
+          let bufferValue: unknown;
+          let byteOffset = 0;
+          let byteLength = 0;
+          let length = 0;
+          try {
+            bufferValue = Reflect.get(value, "buffer");
+            byteOffset = Number(Reflect.get(value, "byteOffset")) || 0;
+            byteLength = Number(Reflect.get(value, "byteLength")) || 0;
+            length = Number(Reflect.get(value, "length")) || 0;
+          } catch {
+            return undefined;
+          }
+          if (!bufferValue || typeof bufferValue !== "object") return undefined;
+          const buffer = materialize(bufferValue, seen);
+          if (!(buffer instanceof ArrayBuffer)) return undefined;
+          if (tag === "[object DataView]") return new DataView(buffer, byteOffset, byteLength);
+          return new ctor(buffer, byteOffset, length);
+        };
         const materialize = (value: unknown, seen: WeakMap<object, unknown>): unknown => {
           if (value === null || typeof value !== "object") return value;
           const objectValue = value as Record<string, unknown>;
           if (seen.has(objectValue)) return seen.get(objectValue);
+          if (isBridged(objectValue)) {
+            const rebuilt = materializeBuffer(objectValue, seen);
+            if (rebuilt !== undefined) {
+              seen.set(objectValue, rebuilt);
+              return rebuilt;
+            }
+          }
           if (Array.isArray(objectValue)) {
             const out = new Array(objectValue.length) as unknown[] & Record<string, unknown>;
             seen.set(objectValue, out);
@@ -1173,6 +1240,75 @@ export function installGlobals(
           }
           return false;
         };
+        const detachTransferSource = (entry: unknown): void => {
+          if (entry === null || typeof entry !== "object") return;
+          if (isBridged(entry)) {
+            try {
+              ks_bridge_buffer_detach(entry);
+            } catch {}
+            return;
+          }
+          if (entry instanceof ArrayBuffer) {
+            try {
+              nativeSC(entry, { transfer: [entry] });
+            } catch {}
+          }
+        };
+        // WebIDL reads options.transfer through the property chain and accepts any iterable, but
+        // the native clone requires a real Array. Rewrite it when the transfer list is present.
+        const normalizeOptions = (
+          options: unknown,
+          seen: WeakMap<object, unknown>,
+          sources: object[],
+        ): unknown => {
+          if (options === null || typeof options !== "object") return options;
+          let transfer: unknown;
+          try {
+            transfer = Reflect.get(options, "transfer");
+          } catch {
+            return options;
+          }
+          if (transfer === undefined || transfer === null) return options;
+          let iterator: unknown;
+          try {
+            iterator =
+              typeof transfer === "object" || typeof transfer === "function"
+                ? Reflect.get(transfer as object, Symbol.iterator)
+                : undefined;
+          } catch {
+            iterator = undefined;
+          }
+          if (typeof iterator !== "function") return options;
+          let entries: unknown[];
+          try {
+            entries = Array.from(transfer as Iterable<unknown>);
+          } catch {
+            return options;
+          }
+          const seenTransfer = new Set<unknown>();
+          for (const entry of entries) {
+            if (seenTransfer.has(entry)) {
+              // Chrome detaches each source as it walks the list before it reports the duplicate.
+              for (const seenEntry of seenTransfer) detachTransferSource(seenEntry);
+              detachTransferSource(entry);
+              const DOMExceptionCtor = ksGlobal.DOMException;
+              throw DOMExceptionCtor
+                ? new DOMExceptionCtor("Transfer list contains duplicate items.", "DataCloneError")
+                : Object.assign(new Error("Transfer list contains duplicate items."), {
+                    name: "DataCloneError",
+                  });
+            }
+            seenTransfer.add(entry);
+          }
+          return {
+            transfer: entries.map((entry) => {
+              if (entry !== null && typeof entry === "object" && isBridged(entry)) {
+                sources.push(entry);
+              }
+              return materialize(entry, seen);
+            }),
+          };
+        };
         // Native structuredClone cannot traverse Boa proxies; materialize bridged containers first.
         const wrapped: StructuredCloneFunction = function structuredClone(
           value: unknown,
@@ -1187,10 +1323,22 @@ export function installGlobals(
           } catch {
             bridged = containsBridged(value, new WeakSet());
           }
-          const materializedValue = bridged ? materialize(value, new WeakMap()) : value;
-          return options === undefined
-            ? nativeSC(materializedValue)
-            : nativeSC(materializedValue, options);
+          const seen = new WeakMap<object, unknown>();
+          const sources: object[] = [];
+          const materializedValue = bridged ? materialize(value, seen) : value;
+          const materializedOptions =
+            options === undefined ? undefined : normalizeOptions(options, seen, sources);
+          const result =
+            materializedOptions === undefined
+              ? nativeSC(materializedValue)
+              : nativeSC(materializedValue, materializedOptions);
+          // The native clone detached its V8 copy; detach the page's own bridged source too.
+          for (const source of sources) {
+            try {
+              ks_bridge_buffer_detach(source);
+            } catch {}
+          }
+          return result;
         };
         pageGlobal.structuredClone = wrapped;
       }
@@ -2323,7 +2471,7 @@ export function installGlobals(
       const scheduleTask =
         typeof ksGlobal.setTimeout === "function" ? ksGlobal.setTimeout.bind(ksGlobal) : null;
 
-      installPerformanceTimeline(
+      const perfHandle = installPerformanceTimeline(
         ksGlobal,
         {
           now: __nativeNow,
@@ -2343,6 +2491,7 @@ export function installGlobals(
         },
         options.resourceTimings ?? [],
       );
+      ksInternals.recordResourceTiming = perfHandle.recordResourceTiming;
       if (ksGlobal.performance) installEventCounts(ksGlobal.performance, ksInternals);
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
@@ -3789,6 +3938,7 @@ export function installGlobals(
     if (ksGlobal.navigator) {
       installClipboard(ksGlobal.navigator, ksGlobal);
     }
+    installReportingObserver(ksGlobal);
 
     if (typeof globalThis.RTCPeerConnection !== "function") {
       class RTCPeerConnectionStub {
@@ -5582,6 +5732,8 @@ export function installGlobals(
       "PerformanceMark",
       "PerformanceMeasure",
       "PerformanceResourceTiming",
+      "PerformanceLongTaskTiming",
+      "TaskAttributionTiming",
       "queueMicrotask",
       "reportError",
       "btoa",
