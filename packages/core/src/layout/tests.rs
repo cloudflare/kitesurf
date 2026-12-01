@@ -3,12 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Tests for the layout stage; they use crate internals.
-mod clipped_scroll_width;
 mod abs_filters_width;
 mod abspos_containing_block;
 mod block_align_content;
 mod block_pseudo_in_inline;
 mod box_decorations;
+mod clipped_scroll_width;
+mod cssom_view_geometry;
 mod display_none_release;
 mod float_cache_incremental;
 mod float_relative_insets;
@@ -24,15 +25,17 @@ mod hit_test_transform;
 mod hoist_incremental;
 mod inline_block_baseline;
 mod inline_break_index;
-mod inline_break_summary;
 mod inline_break_restore;
+mod inline_break_summary;
 mod inline_eviction;
 mod inline_flow_rect;
 mod inline_font_family;
 mod inline_margins;
+mod intersection_geometry;
 mod list_marker;
 mod nested_inline_abspos;
 mod nowrap_leading_inline_box;
+mod offset_parent_fixed;
 mod radar_grid_repro;
 mod rehomed_reach;
 mod sticky_reset;
