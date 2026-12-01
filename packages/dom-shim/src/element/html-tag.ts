@@ -83,4 +83,59 @@ function isHtmlTag<K extends keyof HtmlTagMap>(node: unknown, tag: K): node is H
   return htmlTagOf(node) === tag;
 }
 
-export { htmlInterfaceTag, htmlTagOf, isElementWrapper, isHtmlTag };
+interface IdLookupRoot {
+  getElementById(id: string): Element | null;
+}
+
+// A document, detached document, shadow root or fragment keeps an ID map over its own tree.
+function isIdLookupRoot(root: unknown): root is IdLookupRoot {
+  return (
+    root !== null &&
+    (typeof root === "object" || typeof root === "function") &&
+    typeof Reflect.get(root, "getElementById") === "function"
+  );
+}
+
+// A detached element is its own root and has no ID map, so walk its subtree, root included.
+function firstElementWithId(root: Element, id: string): Element | null {
+  if (root.getAttribute("id") === id) return root;
+  const children = root.children;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (!child) continue;
+    const found = firstElementWithId(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+// A wrapper's nodeType is the only cheap element test here; importing state.ts's isElementNode
+// would pull this module into a cycle it already sits above.
+function isElementRoot(root: unknown): root is Element {
+  if (root === null || typeof root !== "object") return false;
+  return Reflect.get(root, "nodeType") === ELEMENT_NODE;
+}
+
+// An ID reference (label for, input list, popovertarget, aria-* element reflection) names an
+// element in the referring element's own tree, so a shadow or detached tree never resolves an ID
+// in the document. One copy, because every caller must agree on that rule.
+// https://html.spec.whatwg.org/multipage/dom.html#dom-tree
+function elementWithIdInTree(owner: { getRootNode(): unknown }, id: string): Element | null {
+  let root: unknown;
+  try {
+    root = owner.getRootNode();
+  } catch {
+    return null;
+  }
+  if (isIdLookupRoot(root)) {
+    try {
+      return root.getElementById(id);
+    } catch {
+      return null;
+    }
+  }
+  if (isElementRoot(root)) return firstElementWithId(root, id);
+  return null;
+}
+
+export { elementWithIdInTree, htmlInterfaceTag, htmlTagOf, isElementWrapper, isHtmlTag };
