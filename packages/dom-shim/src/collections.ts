@@ -599,13 +599,12 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
-  // Only named slot assignment is implemented. clonable is reported, but cloning a host does
-  // not clone its shadow root yet.
+  // clonable is reported, but cloning a host does not clone its shadow root yet.
   get delegatesFocus() {
     return shadowRootOptions.get(this._id)?.delegatesFocus ?? false;
   }
   get slotAssignment(): Idl.SlotAssignmentMode {
-    return shadowRootSlotAssignments.get(this._id) || "named";
+    return shadowRootSlotAssignments.get(this._id) ?? "named";
   }
   get clonable() {
     return shadowRootOptions.get(this._id)?.clonable ?? false;

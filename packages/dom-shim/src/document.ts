@@ -269,6 +269,32 @@ function copyImportedAttributes(source: Element, destination: Element): void {
   }
 }
 
+// The body setter replaces the current body or appends one under documentElement.
+// https://html.spec.whatwg.org/#dom-document-body
+function setDocumentBody(
+  doc: { readonly body: Element | null; readonly documentElement: Element | null },
+  value: Element | null,
+): void {
+  if (value === null) return;
+  if (!isHtmlTag(value, "body")) {
+    throw new DOMException(
+      "Failed to set the 'body' property on 'Document': The new body element is not a 'body' element.",
+      "HierarchyRequestError",
+    );
+  }
+  const current = doc.body;
+  if (current === value) return;
+  const root = doc.documentElement;
+  if (!root) {
+    throw new DOMException(
+      "Failed to set the 'body' property on 'Document': The document has no document element.",
+      "HierarchyRequestError",
+    );
+  }
+  if (current) root.replaceChild(value, current);
+  else root.appendChild(value);
+}
+
 interface DocumentImpl
   extends
     Pick<
@@ -813,6 +839,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     const id = dom.querySelector("body");
     const el = id >= 0 ? elementFor(id) : null;
     return isHtmlTag(el, "body") ? el : null;
+  }
+  set body(value: Element | null) {
+    setDocumentBody(this, value);
   }
   // ParentNode mixin members. children is a live HTMLCollection of the
   // element nodes in childNodes.
@@ -2718,6 +2747,51 @@ class DetachedDocument implements Idl.Document {
       if (body) return body;
     } catch {}
     return null;
+  }
+  set body(value: Element | null) {
+    setDocumentBody(this, value);
+  }
+  // ParentNode members for created documents, matching the live document.
+  get children(): Idl.HTMLCollection {
+    return makeHtmlCollection(() => this._topChildren.filter(isElementNode));
+  }
+  get firstElementChild(): Element | null {
+    for (let i = 0; i < this._topChildren.length; i++) {
+      const child = this._topChildren[i];
+      if (isElementNode(child)) return child;
+    }
+    return null;
+  }
+  get lastElementChild(): Element | null {
+    for (let i = this._topChildren.length - 1; i >= 0; i--) {
+      const child = this._topChildren[i];
+      if (isElementNode(child)) return child;
+    }
+    return null;
+  }
+  get childElementCount(): number {
+    let count = 0;
+    for (let i = 0; i < this._topChildren.length; i++) {
+      if (isElementNode(this._topChildren[i])) count++;
+    }
+    return count;
+  }
+  // A created document has no browsing context and no running animations.
+  get defaultView(): null {
+    return null;
+  }
+  get timeline(): ReturnType<typeof getDocumentTimeline> {
+    return getDocumentTimeline();
+  }
+  getAnimations(): ReturnType<typeof animationsFor> {
+    return animationsFor(this, true);
+  }
+  // A created document has no layout, so nothing is hit.
+  elementFromPoint(_x: number, _y: number): null {
+    return null;
+  }
+  elementsFromPoint(_x: number, _y: number): Element[] {
+    return [];
   }
   // The first <title>'s text with whitespace collapsed, or "".
   get title() {
