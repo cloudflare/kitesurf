@@ -67,6 +67,7 @@ export function forgetNodeIds(ids: Iterable<number>): void {
     templateContentFragment.delete(id);
     templateOfContent.delete(id);
     stampedPiIds.delete(id);
+    piTargets.delete(id);
     commentData.delete(id);
     linkLoadFired.delete(id);
     elementScrollendSeq.delete(id);
@@ -180,6 +181,10 @@ export const templateContentFragment = new Map<number, DocumentFragmentImpl>();
 export const templateOfContent = new Map<number, number>();
 
 export const stampedPiIds = new Set<number>();
+
+// A processing instruction's target, keyed by node id: wasm has no PI node, and a rewrapped
+// wrapper would lose an own property.
+export const piTargets = new Map<number, string>();
 
 export const commentData = new Map<number, string>();
 
@@ -334,6 +339,7 @@ export function resetRegistries(): void {
   templateContentFragment.clear();
   templateOfContent.clear();
   stampedPiIds.clear();
+  piTargets.clear();
   commentData.clear();
   moPendingObservers.clear();
   elementScrollendSeq.clear();

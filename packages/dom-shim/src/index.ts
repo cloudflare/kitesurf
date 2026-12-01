@@ -36,6 +36,7 @@ import {
   installInitialNamedGlobals,
   installNamedPropertiesObject,
   installWindow,
+  setLocationAncestorOrigins,
 } from "./window.js";
 import {
   setDocumentImpl,
@@ -56,10 +57,14 @@ import {
   NodeBase,
   CharacterDataNode,
   TextNode,
+  CDATASectionNode,
+  ProcessingInstructionNode,
   CommentNode,
   DocumentTypeNode,
   GenericNode,
 } from "./node-base.js";
+import { DOMStringListCls } from "./dom-string-list.js";
+import { CustomStateSet, ElementInternalsImpl } from "./element/element-internals.js";
 import { finalizeGeneratedInterfaces, finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
 import {
@@ -313,6 +318,7 @@ const isArrayIndex = (name: string): boolean =>
 
 const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocumentOpts) {
   initState(dom, opts.pageUrl, opts.initialCookieString, opts);
+  setLocationAncestorOrigins(opts.ancestorOrigins ?? []);
   installDetachedWrapperHooks(dom);
   installCurrentScriptHook();
   const getCurrentUrl =
@@ -652,7 +658,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   cache.set(DOCUMENT_ID, document);
   setDocumentImpl(document);
 
-  const { window, Window } = installWindow(document);
+  const { window, Window, History, Navigator } = installWindow(document);
   installNamedPropertiesObject();
   installInitialNamedGlobals();
 
@@ -731,6 +737,27 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     CommentNode,
     idlInterfaceMeta("Comment", { ...BRANDED_NODE, strictInstance: true }),
   );
+  finalizeInterface(
+    CDATASectionNode,
+    idlInterfaceMeta("CDATASection", {
+      ...BRANDED_NODE,
+      parent: TextNode,
+      strictInstance: true,
+    }),
+  );
+  finalizeInterface(
+    ProcessingInstructionNode,
+    idlInterfaceMeta("ProcessingInstruction", {
+      ...BRANDED_NODE,
+      parent: CharacterDataNode,
+      strictInstance: true,
+    }),
+  );
+  finalizeInterface(DOMStringListCls, idlInterfaceMeta("DOMStringList"));
+  finalizeInterface(History, idlInterfaceMeta("History"));
+  finalizeInterface(Navigator, idlInterfaceMeta("Navigator"));
+  finalizeInterface(ElementInternalsImpl, idlInterfaceMeta("ElementInternals"));
+  finalizeInterface(CustomStateSet, idlInterfaceMeta("CustomStateSet"));
   finalizeInterface(
     DocumentTypeNode,
     idlInterfaceMeta("DocumentType", {
@@ -863,6 +890,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       all: ALL_EVENT_HANDLERS,
     },
     Window,
+    History,
+    Navigator,
+    ElementInternals: ElementInternalsImpl,
+    CustomStateSet,
     Event: KsEvent,
     CustomEvent: KsCustomEvent,
     SubmitEvent: KsSubmitEvent,
@@ -915,8 +946,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,
-    ProcessingInstruction: TextNode,
-    CDATASection: TextNode,
+    ProcessingInstruction: ProcessingInstructionNode,
+    CDATASection: CDATASectionNode,
+    DOMStringList: DOMStringListCls,
     Document: DetachedDocument,
     XMLDocument,
     DocumentType: DocumentTypeNode,

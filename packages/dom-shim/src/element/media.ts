@@ -954,6 +954,8 @@ Object.defineProperty(HTMLTrackElement.prototype, "readyState", {
 });
 
 const mediaPaused = new WeakMap<object, boolean>();
+const mediaPreservesPitch = new WeakMap<object, boolean>();
+const mediaSrcObject = new WeakMap<object, unknown>();
 
 // Resource selection is asynchronous, so setting src or calling load() only
 // queues the first event; several calls in one turn share it.
@@ -1130,6 +1132,19 @@ class HTMLMediaElement extends HTMLElement implements Idl.HTMLMediaElement {
   }
   get error(): Idl.MediaError | null {
     return null;
+  }
+  // Nothing decodes, so these only store what the page sets; preservesPitch defaults to true.
+  get preservesPitch(): boolean {
+    return mediaPreservesPitch.get(this) !== false;
+  }
+  set preservesPitch(value: boolean) {
+    mediaPreservesPitch.set(this, Boolean(value));
+  }
+  get srcObject(): unknown {
+    return mediaSrcObject.get(this) ?? null;
+  }
+  set srcObject(value: unknown) {
+    mediaSrcObject.set(this, value ?? null);
   }
 }
 

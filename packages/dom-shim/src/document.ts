@@ -134,6 +134,9 @@ import {
   NodeBase,
   type TextNode,
   type CommentNode,
+  type ProcessingInstructionNode,
+  asCDATASection,
+  asProcessingInstruction,
   DocumentTypeNode,
   adoptSubtree,
   stampOwnerDocument,
@@ -1242,9 +1245,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     commentData.set(id, text);
     return mintedNode(id, COMMENT_NODE);
   }
-  // Limitation: wasm has no PI nodes, so a PI is a Text node stamped with
-  // nodeType 7, nodeName and target. DetachedDocument does the same.
-  createProcessingInstruction(target: string, data: string): TextNode & Idl.ProcessingInstruction {
+  // Limitation: wasm has no PI nodes, so a PI is a text node stamped with nodeType 7 and given
+  // the ProcessingInstruction prototype. DetachedDocument does the same.
+  createProcessingInstruction(target: string, data: string): ProcessingInstructionNode {
     validatePIArgs(target, data);
     const t = this.createTextNode(String(data ?? ""));
     Object.defineProperty(t, "nodeType", { value: 7, enumerable: false, configurable: true });
@@ -1253,15 +1256,10 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       enumerable: false,
       configurable: true,
     });
-    Object.defineProperty(t, "target", {
-      value: String(target ?? ""),
-      configurable: true,
-    });
     // Element.textContent skips stamped PI ids. The id stays live because
     // setting textContent detaches nodes without dropping them.
     if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
-    // The stamps above make the text node a processing instruction.
-    return t as TextNode & Idl.ProcessingInstruction;
+    return asProcessingInstruction(t, String(target ?? ""));
   }
   // A CDATA section is only creatable in a non-HTML document (e.g. XHTML/XML).
   // https://dom.spec.whatwg.org/#dom-document-createcdatasection
@@ -1285,7 +1283,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       value: "#cdata-section",
       enumerable: false,
     });
-    return t as Idl.CDATASection;
+    return asCDATASection(t);
   }
   // The wasm node is a <div>; fragmentIds makes nodeFor wrap it as a
   // DocumentFragment. Limitation: a "div" selector can match the fragment.
@@ -2645,7 +2643,7 @@ class DetachedDocument implements Idl.Document {
   createNodeIterator(root: Idl.Node, whatToShow?: number, filter?: Idl.NodeFilter | null) {
     return liveDocument().createNodeIterator(root, whatToShow, filter);
   }
-  // Limitation: a CDATA section is a Text node stamped with nodeType 4.
+  // Limitation: a CDATA section is a text node stamped with nodeType 4.
   createCDATASection(data: string): Idl.CDATASection {
     // https://dom.spec.whatwg.org/#dom-document-createcdatasection
     if (this._isHtml) {
@@ -2669,10 +2667,10 @@ class DetachedDocument implements Idl.Document {
       enumerable: false,
     });
     nodeOwnerDoc.set(t, this);
-    return t;
+    return asCDATASection(t);
   }
-  // Limitation: a PI is a Text node stamped with nodeType 7 and target.
-  createProcessingInstruction(target: string, data: string): TextNode & Idl.ProcessingInstruction {
+  // Limitation: a PI is a text node stamped with nodeType 7.
+  createProcessingInstruction(target: string, data: string): ProcessingInstructionNode {
     validatePIArgs(target, data);
     const t = createTextNodeInternal(String(data ?? ""));
     Object.defineProperty(t, "nodeType", { value: 7, enumerable: false });
@@ -2680,14 +2678,10 @@ class DetachedDocument implements Idl.Document {
       value: String(target ?? ""),
       enumerable: false,
     });
-    Object.defineProperty(t, "target", {
-      value: String(target ?? ""),
-    });
     // Mark id as a PI so Element.textContent skips its data.
     if (t && t._id != null && t._id >= 0) stampedPiIds.add(t._id);
     nodeOwnerDoc.set(t, this);
-    // The stamps above make the text node a processing instruction.
-    return t as TextNode & Idl.ProcessingInstruction;
+    return asProcessingInstruction(t, String(target ?? ""));
   }
   // Queries scope to this document's tree by running on the host.
   getElementsByTagName(name: string) {
