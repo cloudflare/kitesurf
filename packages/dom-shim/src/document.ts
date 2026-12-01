@@ -1448,9 +1448,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   get currentScript() {
-    const src = ksState().currentScriptSrc;
-    if (typeof src !== "string") return null;
     const st = ksState();
+    const src = st.currentScriptSrc;
+    if (typeof src !== "string") return null;
+    if (typeof st.currentScriptNodeId === "number" && st.currentScriptNodeId >= 0) {
+      const exact = elementFor(st.currentScriptNodeId);
+      if (exact) return exact;
+    }
     const bodyKey = st.currentScriptBodyKey;
     if (
       src === "" &&
