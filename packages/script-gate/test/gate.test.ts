@@ -13,7 +13,7 @@ import {
   checkScriptResponse,
 } from "../src/gate.ts";
 import { cspAllowsInlineHandler, cspAllowsScript, parseCspPolicies } from "../src/csp.ts";
-import { blockedByNosniff, isJavaScriptMime, isModuleMime } from "../src/mime.ts";
+import { blockedByNosniff, hasNosniff, isJavaScriptMime, isModuleMime } from "../src/mime.ts";
 import { digestBase64, integrityMatches, parseIntegrity } from "../src/sri.ts";
 
 const DOC = "https://example.com/app/index.html";
@@ -176,6 +176,31 @@ test("nosniff blocks a non-JS type and an absent type", () => {
   assert.equal(blockedByNosniff(null, "nosniff"), true);
   assert.equal(blockedByNosniff("text/javascript", "nosniff"), false);
   assert.equal(blockedByNosniff("application/json", null), false);
+});
+
+test("nosniff is only the first list value, trimmed of HTTP whitespace", () => {
+  // A combined `Headers.get()` value: only the first value can be nosniff, and a vertical tab or
+  // form feed is not HTTP whitespace, so it makes the token unusable.
+  const cases: [string | null, boolean][] = [
+    ["NOSNIFF", true],
+    ["nosniff", true],
+    [" nosniff\t", true],
+    ["nosniff, no", true],
+    ["nosniff,,", true],
+    ["no, nosniff", false],
+    [", nosniff", false],
+    ["@#$,nosniff", false],
+    ["nosniff\u000B", false],
+    ["nosniff\u000C", false],
+    ["nosniff\u000B,nosniff", false],
+    ["'nosniff'", false],
+    ['"nosniff"', false],
+    ["", false],
+    [null, false],
+  ];
+  for (const [header, expected] of cases) {
+    assert.equal(hasNosniff(header), expected, JSON.stringify(header));
+  }
 });
 
 test("a nosniff JSON response is refused at the response gate", async () => {

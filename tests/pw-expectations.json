@@ -2212,12 +2212,12 @@
     "reason": "fails slowly (30s): Error: expect(locator).toHaveAttribute(expected) failed"
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and for": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and multiple controls": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByText should work": {
     "expected": "FAIL",
