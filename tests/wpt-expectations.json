@@ -10518,8 +10518,7 @@
     "reason": null
   },
   "/dom/nodes/Document-createCDATASection.html": {
-    "expected": "TIMEOUT",
-    "reason": "createCDATASection only valid on XMLDocument; our path throws NotSupportedError on the HTML document but the test then constructs an XMLDocument via implementation.createDocument(null,'foo'). The createDocument response handling hangs."
+    "expected": "PASS"
   },
   "/dom/nodes/Document-createComment.html": {
     "expected": "PASS",
@@ -10865,8 +10864,7 @@
     "reason": null
   },
   "/dom/nodes/Node-cloneNode-XMLDocument.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/Node-cloneNode-document-with-doctype.html": {
     "expected": "FAIL",
@@ -11189,16 +11187,14 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-20.htm": {
-    "expected": "PASS",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/getElementsByClassName-21.htm": {
     "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-22.htm": {
-    "expected": "PASS",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/getElementsByClassName-23.htm": {
     "expected": "PASS",
@@ -11209,8 +11205,7 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-25.htm": {
-    "expected": "PASS",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/nodes/getElementsByClassName-26.htm": {
     "expected": "PASS",
@@ -11273,8 +11268,7 @@
     "reason": "Records the outcome this produces. The previous expectation was stale: reproduced on CI and locally."
   },
   "/dom/nodes/insertion-removing-steps/later-script-removed-by-earlier-script.html": {
-    "expected": "FAIL",
-    "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
+    "expected": "PASS"
   },
   "/dom/nodes/insertion-removing-steps/script-does-not-run-on-child-removal.window.html": {
     "expected": "PASS",

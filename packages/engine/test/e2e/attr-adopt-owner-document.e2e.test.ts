@@ -70,3 +70,52 @@ test("insertion and adoptNode move a node and its Attrs to the new document", as
     replaced: true,
   });
 });
+
+test("cloned and imported attributes retain their current owner document", async ({ page }) => {
+  await setContent(page, "<!doctype html>");
+  const result = await page.evaluate(() => {
+    const other = document.implementation.createHTMLDocument("");
+    const element = other.createElement("div");
+    element.setAttribute("data-test", "value");
+    const attr = element.getAttributeNode("data-test")!;
+    document.adoptNode(element);
+    const attachedClone = attr.cloneNode();
+    element.removeAttributeNode(attr);
+    const detachedClone = attr.cloneNode();
+    const imported = other.importNode(attr, false);
+    const importedClone = imported.cloneNode();
+    return [
+      attachedClone.ownerDocument === document,
+      detachedClone.ownerDocument === document,
+      imported.ownerDocument === other,
+      importedClone.ownerDocument === other,
+      imported.value,
+    ];
+  });
+  expect(result).toEqual([true, true, true, true, "value"]);
+});
+
+test("adopting an Attr detaches it, updates its ownerDocument, and leaves the live page intact", async ({
+  page,
+}) => {
+  await setContent(page, "<!doctype html><body><div id='live'></div></body>");
+  const result = await page.evaluate(() => {
+    const other = document.implementation.createHTMLDocument("");
+    const el = document.createElement("div");
+    el.setAttribute("a", "1");
+    const attr = el.getAttributeNode("a")!;
+    other.adoptNode(attr);
+    return {
+      ownerElementNull: attr.ownerElement === null,
+      removedFromEl: !el.hasAttribute("a"),
+      attrDocIsOther: attr.ownerDocument === other,
+      livePageIntact: document.body.ownerDocument === document,
+    };
+  });
+  expect(result).toEqual({
+    ownerElementNull: true,
+    removedFromEl: true,
+    attrDocIsOther: true,
+    livePageIntact: true,
+  });
+});
