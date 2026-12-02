@@ -11,11 +11,11 @@ import { ksInternals } from "./internals.ts";
 
 /** Entry types this implementation can produce or observe. */
 const SUPPORTED_ENTRY_TYPES: readonly string[] = Object.freeze([
+  "longtask",
   "mark",
   "measure",
   "navigation",
   "resource",
-  "longtask",
 ]);
 
 // Names reserved by the legacy PerformanceTiming interface: a mark may not use
