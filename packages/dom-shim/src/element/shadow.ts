@@ -6,6 +6,7 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
+import type { ShadowRootImpl } from "../collections.js";
 import {
   customElementIsValue,
   declarativeShadowRoots,
@@ -296,6 +297,37 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
       applyDeclarativeShadowRoots(shadow);
     }
   }
+}
+
+// setHTMLUnsafe parses like innerHTML and then converts the declarative shadow roots it created.
+// The options argument (SetHTMLUnsafeOptions.sanitizer) is not implemented: the engine has no
+// Sanitizer global, so markup is parsed as-is.
+// https://html.spec.whatwg.org/#dom-element-sethtmlunsafe
+Object.defineProperties(Element.prototype, {
+  setHTMLUnsafe: {
+    configurable: true,
+    writable: true,
+    value: function setHTMLUnsafe(this: Element, value: unknown): void {
+      // setHTMLUnsafe has no [LegacyNullToEmptyString]: null parses as "null".
+      this.innerHTML = value === null ? "null" : String(value);
+      applyDeclarativeShadowRoots(this);
+    },
+  },
+});
+
+// ShadowRootImpl is defined in collections.ts, which imports this module before the class
+// exists. Install the prototype method after that class is defined instead of at module load.
+export function installShadowRootPrototypeMethods(proto: object): void {
+  Object.defineProperties(proto, {
+    setHTMLUnsafe: {
+      configurable: true,
+      writable: true,
+      value: function setHTMLUnsafe(this: ShadowRootImpl, value: unknown): void {
+        this.innerHTML = value === null ? "null" : String(value);
+        applyDeclarativeShadowRoots(this);
+      },
+    },
+  });
 }
 
 export { HTMLSlotElement };

@@ -970,10 +970,6 @@
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
   },
-  "page-event-pageerror.spec.ts::clearPageErrors should work": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
-  },
   "page-event-pageerror.spec.ts::pageErrors should work": {
     "expected": "FAIL",
     "reason": "Error: should be at least 100 errors"
