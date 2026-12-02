@@ -435,10 +435,11 @@ interface InstalledElementMembers
   extends
     Pick<Idl.Element, AriaReflection | "shadowRoot" | "webkitMatchesSelector" | "assignedSlot">,
     EventHandlerAttributes {}
-// element/shadow.ts installs getHTML and setHTMLUnsafe with the other shadow-root members.
+// element/shadow.ts installs getHTML, setHTMLUnsafe, and attachShadow with the shadow-root members.
 interface Element extends InstalledElementMembers {
   getHTML(options?: unknown): string;
   setHTMLUnsafe(html: unknown): void;
+  attachShadow(init: Idl.ShadowRootInit): Idl.ShadowRoot;
 }
 
 // Per-interface steps that Element's own algorithms call, so an interface module overrides them
