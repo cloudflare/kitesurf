@@ -12869,7 +12869,5 @@
   "/storage/storagemanager-estimate.https.any.html",
   "/clipboard-apis/text-write-read/async-writeText-readText.https.html",
   "/event-timing/event-counts-zero.html",
-  "/html/dom/documents/dom-tree-accessors/Document.body.html",
-  "/html/semantics/tabular-data/the-table-element/table-rows.html",
-  "/html/semantics/tabular-data/the-tr-element/sectionRowIndex.html"
+  "/html/dom/documents/dom-tree-accessors/Document.body.html"
 ]

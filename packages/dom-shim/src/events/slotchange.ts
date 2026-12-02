@@ -15,6 +15,8 @@ export function scheduleSlotchangeDelivery(): void {
   scheduleMoDelivery();
 }
 
+const extraSignalSlots = new Set<number>();
+
 /**
  * Queues the coalesced delivery; nothing flushes per mutation, so N mutations
  * recompute assignments once.
@@ -23,7 +25,11 @@ export function maybeScheduleSlotchange(_nodeId?: number): void {
   scheduleSlotchangeDelivery();
 }
 
-const extraSignalSlots = new Set<number>();
+/** Queues a manual-assignment slot for the next slotchange microtask delivery. */
+export function queueManualSignalSlot(slotId: number): void {
+  extraSignalSlots.add(slotId);
+  scheduleSlotchangeDelivery();
+}
 
 // Removing a slot from its shadow root drops it from Rust's shadow-tree walk in
 // flush_slot_assignments; queue it here if it held assigned nodes so its
@@ -48,20 +54,24 @@ export function noteRemovedSlot(slot: {
 // MutationObserver delivery takes this after its callbacks, so an assignment made
 // inside one signals in a later delivery.
 export function takeSignalSlots(): number[] {
-  let slots: number[];
+  const out: number[] = [];
+  const seen = new Set<number>();
   try {
-    slots = Array.from(dom.drainSignalSlots());
-  } catch {
-    slots = [];
-  }
-  if (extraSignalSlots.size > 0) {
-    const seen = new Set(slots);
-    for (const id of extraSignalSlots) {
-      if (!seen.has(id)) slots.push(id);
+    for (const id of dom.drainSignalSlots()) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
     }
-    extraSignalSlots.clear();
+  } catch {}
+  for (const id of extraSignalSlots) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
   }
-  return slots;
+  extraSignalSlots.clear();
+  return out;
 }
 
 /**
