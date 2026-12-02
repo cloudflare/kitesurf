@@ -236,6 +236,10 @@ export interface MouseEventInit extends ModifierKeys {
   deltaY: number;
   deltaZ: number;
   deltaMode: number;
+  // Private: true when this wheel event continues the transaction its predecessor started.
+  // The page reuses the document point its first event hit-tested, so scrolling under the
+  // pointer cannot retarget the gesture. Never sent to a page's event listeners.
+  _kitesurfWheelTransaction?: boolean;
 }
 
 export interface KeyEventInit extends ModifierKeys {

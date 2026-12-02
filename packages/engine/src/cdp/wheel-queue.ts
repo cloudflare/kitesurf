@@ -165,6 +165,57 @@ export class WheelQueue {
   }
 }
 
+// One gesture's wheel events share a hit-test target. The gesture ends after this much
+// idle time or when any other input fences the queue, and the next wheel re-hit-tests.
+export const WHEEL_TRANSACTION_IDLE_MS = 500;
+
+export class WheelTransaction {
+  #active = false;
+  #lastAt = 0;
+  #point: { x: number; y: number } | null = null;
+  #timer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Whether this wheel event continues the active transaction. Starts one when it does not. */
+  next(clientX: number, clientY: number, now = Date.now()): boolean {
+    const continuing =
+      this.#active &&
+      now - this.#lastAt <= WHEEL_TRANSACTION_IDLE_MS &&
+      this.#point !== null &&
+      this.#point.x === clientX &&
+      this.#point.y === clientY;
+    if (!continuing) this.#point = { x: clientX, y: clientY };
+    this.#active = true;
+    this.#lastAt = now;
+    if (this.#timer !== null) clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      this.#active = false;
+    }, WHEEL_TRANSACTION_IDLE_MS);
+    return continuing;
+  }
+
+  end(): void {
+    this.#active = false;
+    this.#lastAt = 0;
+    this.#point = null;
+    if (this.#timer !== null) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+  }
+}
+
+const wheelTransactions = new WeakMap<WheelQueue, WheelTransaction>();
+
+export function wheelTransactionFor(queue: WheelQueue): WheelTransaction {
+  let transaction = wheelTransactions.get(queue);
+  if (!transaction) {
+    transaction = new WheelTransaction();
+    wheelTransactions.set(queue, transaction);
+  }
+  return transaction;
+}
+
 type QueueStore = Map<string, WheelQueue[]>;
 
 const stores = new WeakMap<BrowserState, QueueStore>();
@@ -308,9 +359,11 @@ export async function fenceWheelQueues(
   targetId: string,
   sessionId: string | undefined,
 ): Promise<Array<() => void> | null> {
-  const releases = await Promise.all(
-    findWheelQueues(browser, targetId, sessionId).map((queue) => queue.fence()),
-  );
+  const queues = [...findWheelQueues(browser, targetId, sessionId)];
+  const releases = await Promise.all(queues.map((queue) => queue.fence()));
+  // Any other input ends the gesture, so the next wheel picks its target afresh. Ending after
+  // the fence also covers a wheel batch queued but not yet dispatched when the input arrived.
+  for (const queue of queues) wheelTransactions.get(queue)?.end();
   if (releases.some((release) => release === null)) {
     for (const release of releases) release?.();
     return null;
