@@ -33536,8 +33536,8 @@
     "reason": null
   },
   "/html/webappapis/system-state-and-capabilities/the-navigator-object/secure_context.html": {
-    "expected": "PASS",
-    "reason": null
+    "expected": "FAIL",
+    "reason": "WPT runs over http://web-platform.test:8000 which Kitesurf treats as a secure context so .https. tests pass without TLS."
   },
   "/html/webappapis/timers/setinterval-settimeout-clamping.any.html": {
     "expected": "PASS",
