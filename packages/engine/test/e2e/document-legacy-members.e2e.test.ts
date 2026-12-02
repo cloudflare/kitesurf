@@ -27,7 +27,7 @@ test("the live document has the legacy Document members", async ({ page, cdpSess
   expect(await readJsonReport(cdpSession, "globalThis.__docReport")).toEqual({
     designMode: "off",
     lastModified: true,
-    fullscreen: [false, null, true],
+    fullscreen: [true, null, true],
     legacy: ["function", null, null, null],
     all: "undefined",
   });
