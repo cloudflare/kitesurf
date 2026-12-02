@@ -447,8 +447,6 @@ function buildWindow(document: DocumentImpl) {
     return targetHref;
   };
 
-  let scrollRestoration: "auto" | "manual" = "auto";
-
   const HistoryToken = Symbol("kitesurfHistory");
   const HistoryPageToken = Symbol("kitesurfHistoryPage");
 
