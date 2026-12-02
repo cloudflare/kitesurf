@@ -42546,8 +42546,7 @@
     "reason": "2,326 reflection subtests exceed the 5s WPT timeout once ARIA element-reference properties are exposed"
   },
   "/shadow-dom/declarative/declarative-shadow-dom-slot-assignment.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/css/cssom/caretPositionFromPoint.html": {
     "expected": "FAIL",
