@@ -22,7 +22,10 @@ use style::parser::{Parse, ParserContext};
 use style::properties::declaration_block::{
     parse_one_declaration_into, parse_style_attribute, Importance, SourcePropertyDeclarationUpdate,
 };
-use style::properties::{PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration};
+use style::properties::{
+    LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
+    SourcePropertyDeclaration,
+};
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{
     AllowImportRules, CssRule, CssRuleType, Origin, PageSelectors, Stylesheet, UrlExtraData,
@@ -44,19 +47,25 @@ struct CdpInlineProp {
 }
 
 pub(crate) fn init_style_prefs() {
-    stylo_static_prefs::set_pref!("layout.css.color-mix-multi-color.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
-    // Stylo 0.24 puts these behind prefs that blitz-dom leaves off; Stylo 0.22 parsed them.
-    stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.font-variant-caps.all-values.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.font-variant-emoji.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.hyphens.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-autospace.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-combine-upright.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-emphasis.enabled", true);
-    stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.color-mix-multi-color.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.light-dark.images.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
+        // Stylo 0.24 puts these behind prefs that blitz-dom leaves off; Stylo 0.22 parsed them.
+        stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variant-caps.all-values.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.font-variant-emoji.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.hyphens.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-autospace.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-combine-upright.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-emphasis.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
+    });
 }
 
 #[derive(serde::Serialize)]
@@ -691,6 +700,17 @@ pub fn ks_canonicalize_page_selectors(prelude: &str) -> Option<String> {
     .flatten()
 }
 
+/// The CSSOM name for a longhand, keeping `-webkit-line-clamp` for Stylo's
+/// disabled longhand. `line-clamp` is behind a pref, so the style-attribute
+/// parser drops it, while the `-webkit-line-clamp` legacy shorthand still parses;
+/// naming the longhand by the shorthand keeps both forms round-trippable.
+pub(crate) fn cssom_property_name(id: LonghandId) -> &'static str {
+    if id == LonghandId::LineClamp && !PropertyId::NonCustom(id.into()).enabled_for_all_content() {
+        return "-webkit-line-clamp";
+    }
+    NonCustomPropertyId::from(id).name()
+}
+
 #[wasm_bindgen]
 pub fn ks_parse_inline_style(css: &str) -> Result<JsValue, JsError> {
     let url_data = match url::Url::parse("about:kitesurf-inline-style") {
@@ -711,7 +731,10 @@ pub fn ks_parse_inline_style(css: &str) -> Result<JsValue, JsError> {
         );
         let mut out: Vec<CdpInlineProp> = Vec::with_capacity(block.declarations().len());
         for (decl, importance) in block.declaration_importance_iter() {
-            let name = decl.id().name().into_owned();
+            let name = match decl.id().as_longhand() {
+                Some(id) => cssom_property_name(id).to_string(),
+                None => decl.id().name().into_owned(),
+            };
             let mut value = String::new();
             if decl.to_css(&mut value).is_err() {
                 continue;
@@ -743,10 +766,6 @@ pub struct RuleStyleDeclarationStore {
     backing: RuleStyleBacking,
     url_data: UrlExtraData,
     cascade_text: String,
-    names: Vec<String>,
-}
-
-struct DeclarationNameCollector {
     names: Vec<String>,
 }
 
@@ -802,55 +821,6 @@ impl<'a, 'i> DeclarationParser<'i> for FontFaceNameCollector<'a> {
     }
 }
 
-impl<'i> AtRuleParser<'i> for DeclarationNameCollector {
-    type Prelude = ();
-    type AtRule = ();
-    type Error = StyleParseErrorKind;
-}
-
-impl<'i> QualifiedRuleParser<'i> for DeclarationNameCollector {
-    type Prelude = ();
-    type QualifiedRule = ();
-    type Error = StyleParseErrorKind;
-}
-
-impl<'i> RuleBodyItemParser<'i, (), StyleParseErrorKind> for DeclarationNameCollector {
-    fn parse_qualified(&self) -> bool {
-        false
-    }
-
-    fn parse_declarations(&self) -> bool {
-        true
-    }
-}
-
-impl<'i> DeclarationParser<'i> for DeclarationNameCollector {
-    type Declaration = ();
-    type Error = StyleParseErrorKind;
-
-    fn parse_value(
-        &mut self,
-        name: CowRcStr<'i>,
-        input: &mut Parser<'i>,
-        _declaration_start: &ParserState,
-    ) -> Result<(), ParseError> {
-        while input.next_including_whitespace_and_comments().is_ok() {}
-        self.names.push(if name.starts_with("--") {
-            name.to_string()
-        } else {
-            name.to_ascii_lowercase()
-        });
-        Ok(())
-    }
-}
-
-fn declaration_names(css: &str) -> Vec<String> {
-    let mut parser = Parser::new(css);
-    let mut collector = DeclarationNameCollector { names: Vec::new() };
-    for _ in RuleBodyParser::new(&mut parser, &mut collector) {}
-    collector.names
-}
-
 fn font_face_descriptor_names(css: &str, url_data: &UrlExtraData) -> Vec<String> {
     let mut parser = Parser::new(css);
     let mut collector = FontFaceNameCollector {
@@ -861,10 +831,50 @@ fn font_face_descriptor_names(css: &str, url_data: &UrlExtraData) -> Vec<String>
     collector.names
 }
 
+/// The CSS names of a declaration block's declarations, in order. CSSOM counts
+/// the declarations in the block, so a shorthand stays expanded: `margin: 10px`
+/// is four entries, and re-parsing the serialized block would collapse them back
+/// into the shorthand.
+fn block_names(block: &PropertyDeclarationBlock) -> Vec<String> {
+    block
+        .declarations()
+        .iter()
+        .map(|declaration| declaration.id().to_css_string())
+        .collect()
+}
+
 fn rule_style_url_data(base_url: &str) -> Result<UrlExtraData, JsError> {
     url::Url::parse(base_url)
         .map(UrlExtraData::from)
         .map_err(|error| JsError::new(&error.to_string()))
+}
+
+/// Whether a property may appear in a `@page` declaration block. CSS Page 3's
+/// page property list excludes `transform`, which has no effect on the page box;
+/// `css/cssom/rule-restrictions.html` requires `CSSPageRule.style` to reject it.
+/// Other non-page properties stay so unappliable ones are preserved.
+fn page_property_allowed(id: NonCustomPropertyId) -> bool {
+    id.unaliased() != NonCustomPropertyId::from(LonghandId::Transform)
+}
+
+fn property_allowed_in_rule(rule_type: CssRuleType, id: &PropertyId) -> bool {
+    if rule_type != CssRuleType::Page {
+        return true;
+    }
+    id.non_custom_id().is_none_or(page_property_allowed)
+}
+
+fn strip_disallowed_page_declarations(
+    block: &mut PropertyDeclarationBlock,
+    rule_type: CssRuleType,
+) {
+    if rule_type != CssRuleType::Page {
+        return;
+    }
+    let id = PropertyId::NonCustom(LonghandId::Transform.into());
+    while let Some(index) = block.first_declaration_to_remove(&id) {
+        block.remove_property(&id, index);
+    }
 }
 
 fn parser_context(url_data: &UrlExtraData, rule_type: CssRuleType) -> ParserContext<'_> {
@@ -925,7 +935,8 @@ impl RuleStyleDeclarationStore {
         rule_type: CssRuleType,
         name: &str,
     ) -> Option<PropertyId> {
-        PropertyId::parse(name, &parser_context(url_data, rule_type)).ok()
+        let id = PropertyId::parse(name, &parser_context(url_data, rule_type)).ok()?;
+        property_allowed_in_rule(rule_type, &id).then_some(id)
     }
 
     fn has_descriptor(descriptors: &Descriptors, id: DescriptorId) -> bool {
@@ -934,7 +945,7 @@ impl RuleStyleDeclarationStore {
 
     fn refresh_names(&mut self, source_text: &str) {
         self.names = match &self.backing {
-            RuleStyleBacking::Properties { .. } => declaration_names(&self.canonical_text()),
+            RuleStyleBacking::Properties { block, .. } => block_names(block),
             RuleStyleBacking::FontFace(_) => {
                 font_face_descriptor_names(source_text, &self.url_data)
             }
@@ -944,8 +955,8 @@ impl RuleStyleDeclarationStore {
     fn commit_mutation(&mut self) {
         // Property-level mutations canonicalize cascade text; cssText preserves supplied text.
         let canonical = self.canonical_text();
-        if matches!(self.backing, RuleStyleBacking::Properties { .. }) {
-            self.names = declaration_names(&canonical);
+        if let RuleStyleBacking::Properties { block, .. } = &self.backing {
+            self.names = block_names(block);
         }
         self.cascade_text = canonical;
     }
@@ -978,16 +989,15 @@ impl RuleStyleDeclarationStore {
                     "keyframe" => CssRuleType::Keyframe,
                     _ => CssRuleType::Page,
                 };
-                RuleStyleBacking::Properties {
-                    block: parse_style_attribute(
-                        css_text,
-                        &url_data,
-                        None,
-                        QuirksMode::NoQuirks,
-                        rule_type,
-                    ),
+                let mut block = parse_style_attribute(
+                    css_text,
+                    &url_data,
+                    None,
+                    QuirksMode::NoQuirks,
                     rule_type,
-                }
+                );
+                strip_disallowed_page_declarations(&mut block, rule_type);
+                RuleStyleBacking::Properties { block, rule_type }
             }
             "font-face" => {
                 RuleStyleBacking::FontFace(parse_font_face_descriptors(css_text, &url_data))
@@ -1237,13 +1247,15 @@ impl RuleStyleDeclarationStore {
     fn set_css_text_inner(&mut self, css_text: &str) {
         match &mut self.backing {
             RuleStyleBacking::Properties { block, rule_type } => {
-                *block = parse_style_attribute(
+                let mut parsed = parse_style_attribute(
                     css_text,
                     &self.url_data,
                     None,
                     QuirksMode::NoQuirks,
                     *rule_type,
                 );
+                strip_disallowed_page_declarations(&mut parsed, *rule_type);
+                *block = parsed;
             }
             RuleStyleBacking::FontFace(descriptors) => {
                 *descriptors = parse_font_face_descriptors(css_text, &self.url_data);

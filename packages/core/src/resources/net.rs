@@ -57,23 +57,21 @@ impl KitesurfNetProvider {
 impl NetProvider for KitesurfNetProvider {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
         let url = request.url.to_string();
+        let kind = infer_resource_kind(&request);
 
         if url.starts_with("data:") {
-            if let Ok(bytes) = decode_data_url(&url) {
-                let bytes = if infer_resource_kind(&request) == "Font" {
-                    strip_fetched_font_for_session(bytes, &url, 0)
-                } else {
-                    bytes
-                };
-                handler.bytes(url.clone(), Bytes::from(bytes));
-            } else {
-                settle_unfetchable(handler, url, infer_resource_kind(&request));
+            // PageScript must see data: stylesheets so it records the sheet's CORS verdict and
+            // fires the link's load event; other data: kinds stay on the in-Rust fast path.
+            // Off wasm32 the fetch bridge is an unusable wasm-bindgen import, so native unit
+            // tests keep the synchronous decode for stylesheets too.
+            let defer_stylesheet_to_pagescript =
+                kind == "Stylesheet" && cfg!(target_arch = "wasm32");
+            if !defer_stylesheet_to_pagescript {
+                deliver_decoded_data_url(&url, kind, handler);
+                return;
             }
-            return;
-        }
-
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            settle_unfetchable(handler, url, infer_resource_kind(&request));
+        } else if !(url.starts_with("http://") || url.starts_with("https://")) {
+            settle_unfetchable(handler, url, kind);
             return;
         }
 
@@ -83,7 +81,6 @@ impl NetProvider for KitesurfNetProvider {
             *next = next.wrapping_add(1).max(1);
             id
         };
-        let kind = infer_resource_kind(&request);
         {
             let mut pending = self.pending.lock().expect("net_provider pending");
             pending.insert(
@@ -98,6 +95,20 @@ impl NetProvider for KitesurfNetProvider {
 
         let cors_mode = cors_mode_from_content_type(&request);
         js_fetch_resource(id, &url, kind, cors_mode);
+    }
+}
+
+/// Decode and deliver a `data:` subresource without leaving the Rust side.
+fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetHandler>) {
+    if let Ok(bytes) = decode_data_url(url) {
+        let bytes = if kind == "Font" {
+            strip_fetched_font_for_session(bytes, url, 0)
+        } else {
+            bytes
+        };
+        handler.bytes(url.to_string(), Bytes::from(bytes));
+    } else {
+        settle_unfetchable(handler, url.to_string(), kind);
     }
 }
 
