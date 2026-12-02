@@ -104,6 +104,7 @@ import {
 import {
   installResourceFetchBridge,
   fetchResource,
+  fetchTextResource,
   fontsIdle,
   fontsInflightCount,
   resolveFontUrlData,
@@ -4291,6 +4292,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.resolveNodeId = built.nodeFor || (() => null);
     state.notifyImageResults = built.notifyImageResults || (() => {});
     state.notifyStylesheetResults = built.notifyStylesheetResults || (() => {});
+    getInternalState().fetchTextTrack = (url: string) => fetchTextResource(url, "TextTrack");
     state.getActiveElement = built.getActiveElement || (() => null);
     state.drainCdpMutationsRaw = built.drainCdpMutations || (() => []);
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
