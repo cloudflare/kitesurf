@@ -214,7 +214,12 @@ fn paint_outset(doc: &HtmlDocument, node_id: NodeId) -> Option<f64> {
         let outline = styles.get_outline();
         if !outline.outline_style.none_or_hidden() {
             let width = outline.outline_width.0.to_f64_px();
-            own = own.max(width + outline.outline_offset.to_f64_px());
+            let offset = match outline.outline_offset {
+                ::style::values::computed::BorderSideOffset::Length(offset) => offset.to_f64_px(),
+                // `inset` draws the outline inside the border box.
+                ::style::values::computed::BorderSideOffset::Inset => 0.0,
+            };
+            own = own.max(width + offset);
         }
         drop(styles);
         if own > 0.0 {
