@@ -91,12 +91,23 @@ export function installEventCounts(perf: object, internals: KitesurfInternals): 
   constructible = true;
   const counts = new EventCounts();
   constructible = false;
-  Object.defineProperty(perf, "eventCounts", {
-    value: counts,
-    writable: false,
-    configurable: true,
-    enumerable: true,
-  });
+  const perfProto = Object.getPrototypeOf(perf);
+  if (perfProto && perfProto !== Object.prototype) {
+    Object.defineProperty(perfProto, "eventCounts", {
+      get() {
+        return counts;
+      },
+      configurable: true,
+      enumerable: true,
+    });
+  } else {
+    Object.defineProperty(perf, "eventCounts", {
+      value: counts,
+      writable: false,
+      configurable: true,
+      enumerable: false,
+    });
+  }
   if (typeof (globalThis as Record<string, unknown>).EventCounts === "undefined") {
     Object.defineProperty(globalThis, "EventCounts", {
       value: EventCounts,
