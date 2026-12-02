@@ -32,6 +32,7 @@ import {
   setCookieString,
 } from "./state.js";
 import { boundFromGlobal } from "./registries.js";
+import { makeDOMStringList } from "./dom-string-list.js";
 import { getDocId } from "./mutations/attached.js";
 import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
@@ -140,9 +141,17 @@ type LocationSurface = Pick<
   | "replace"
   | "reload"
   | "toString"
+  | "ancestorOrigins"
 >;
 
 export const location: LocationSurface = Object.create(Object.prototype);
+
+// Location.ancestorOrigins is a snapshot of the ancestor origins taken when the document commits.
+let ancestorOrigins: readonly string[] = [];
+
+export function setLocationAncestorOrigins(values: readonly string[]): void {
+  ancestorOrigins = values.slice();
+}
 
 // Shared callbacks preserve getter identity across DocumentImpl instances.
 export function __ks_documentImpl_location_get(): LocationSurface {
@@ -183,6 +192,11 @@ Object.defineProperties(location, {
   hash: {
     get: () => locUrl()?.hash ?? "",
     set: (v: unknown) => locationMutate("hash", String(v)),
+    enumerable: true,
+    configurable: false,
+  },
+  ancestorOrigins: {
+    get: () => makeDOMStringList(ancestorOrigins),
     enumerable: true,
     configurable: false,
   },
@@ -433,23 +447,30 @@ function buildWindow(document: DocumentImpl) {
     return targetHref;
   };
 
-  const history = {
-    get state() {
+  const HistoryToken = Symbol("kitesurfHistory");
+  const HistoryPageToken = Symbol("kitesurfHistoryPage");
+
+  class History {
+    // A default parameter keeps the constructor's length at 0, as the IDL says.
+    constructor(token: symbol = HistoryPageToken) {
+      if (token !== HistoryToken) throw new TypeError("Illegal constructor");
+    }
+    get state(): unknown {
       return historyStack[historyIndex]?.state ?? null;
-    },
-    get length() {
+    }
+    get length(): number {
       return historyStack.length;
-    },
+    }
     get scrollRestoration(): "auto" | "manual" {
       return scrollRestoration;
-    },
+    }
     set scrollRestoration(value: unknown) {
       // Enum setter: ignore values outside "auto" | "manual".
       // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
       if (value !== "auto" && value !== "manual") return;
       scrollRestoration = value;
-    },
-    pushState(state: unknown, _title: string, url?: string | null) {
+    }
+    pushState(state: unknown, _title: string, url?: string | null): void {
       const target = resolveHistoryUrl(url, "pushState");
       const current = historyStack[historyIndex];
       if (current) {
@@ -465,8 +486,8 @@ function buildWindow(document: DocumentImpl) {
       });
       historyIndex = historyStack.length - 1;
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
-    },
-    replaceState(state: unknown, _title: string, url?: string | null) {
+    }
+    replaceState(state: unknown, _title: string, url?: string | null): void {
       const target = resolveHistoryUrl(url, "replaceState");
       const current = historyStack[historyIndex];
       historyStack[historyIndex] = {
@@ -476,8 +497,8 @@ function buildWindow(document: DocumentImpl) {
         scrollY: current?.scrollY ?? 0,
       };
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
-    },
-    go(n?: number) {
+    }
+    go(n?: number): void {
       const delta = n == null ? 0 : Number(n) | 0;
       if (delta === 0) return;
       const target = historyIndex + delta;
@@ -518,29 +539,126 @@ function buildWindow(document: DocumentImpl) {
           dispatchTrustedOnKey(WINDOW_KEY, ev);
         } catch {}
       });
-    },
-    back() {
-      history.go(-1);
-    },
-    forward() {
-      history.go(1);
-    },
-  };
+    }
+    back(): void {
+      this.go(-1);
+    }
+    forward(): void {
+      this.go(1);
+    }
+  }
 
-  const navigator = {
-    userAgent: (opts && typeof opts.userAgent === "string" && opts.userAgent) || "Kitesurf/0.0.1",
-    appName: "Kitesurf",
-    appVersion: "0.0.1",
-    platform: "Cloudflare Workers",
-    language: "en-US",
-    languages: ["en-US", "en"],
-    onLine: true,
-    cookieEnabled: false,
-    sendBeacon(url: string, _data?: string | object | null) {
+  const history = new History(HistoryToken);
+
+  const navigatorLanguages = Object.freeze(["en-US", "en"]);
+  const emptyPluginArray = Object.freeze({
+    length: 0,
+    item: () => null,
+    namedItem: () => null,
+    refresh: () => {},
+    [Symbol.iterator]: function* () {},
+  });
+  const NavigatorToken = Symbol("kitesurfNavigator");
+  const NavigatorPageToken = Symbol("kitesurfNavigatorPage");
+
+  class Navigator {
+    // A default parameter keeps the constructor's length at 0, as the IDL says.
+    constructor(token: symbol = NavigatorPageToken) {
+      if (token !== NavigatorToken) throw new TypeError("Illegal constructor");
+    }
+    get userAgent(): string {
+      return (opts && typeof opts.userAgent === "string" && opts.userAgent) || "Kitesurf/0.0.1";
+    }
+    get appCodeName(): string {
+      return "Mozilla";
+    }
+    get appName(): string {
+      return "Kitesurf";
+    }
+    get appVersion(): string {
+      return "0.0.1";
+    }
+    get platform(): string {
+      return "Cloudflare Workers";
+    }
+    get product(): string {
+      return "Gecko";
+    }
+    get productSub(): string {
+      return "20030107";
+    }
+    // The UA string is Kitesurf's, so the vendor strings stay empty rather than claiming Chrome.
+    get vendor(): string {
+      return "";
+    }
+    get vendorSub(): string {
+      return "";
+    }
+    get oscpu(): string {
+      return "";
+    }
+    get language(): string {
+      return "en-US";
+    }
+    get languages(): readonly string[] {
+      return navigatorLanguages;
+    }
+    get onLine(): boolean {
+      return true;
+    }
+    get cookieEnabled(): boolean {
+      return false;
+    }
+    // One JS thread and no touch input.
+    get hardwareConcurrency(): number {
+      return 1;
+    }
+    get maxTouchPoints(): number {
+      return 0;
+    }
+    get pdfViewerEnabled(): boolean {
+      return false;
+    }
+    get plugins(): typeof emptyPluginArray {
+      return emptyPluginArray;
+    }
+    get mimeTypes(): typeof emptyPluginArray {
+      return emptyPluginArray;
+    }
+    javaEnabled(): boolean {
+      return false;
+    }
+    taintEnabled(): boolean {
+      return false;
+    }
+    // No protocol handler registry exists, so registration always fails as an unsafe scheme.
+    registerProtocolHandler(scheme: string, url: string): void {
+      if (arguments.length < 2) {
+        throw new TypeError(
+          "Failed to execute 'registerProtocolHandler' on 'Navigator': 2 arguments required.",
+        );
+      }
+      String(scheme);
+      String(url);
+      throw new DOMException("Protocol handlers are not supported.", "SecurityError");
+    }
+    unregisterProtocolHandler(scheme: string, url: string): void {
+      if (arguments.length < 2) {
+        throw new TypeError(
+          "Failed to execute 'unregisterProtocolHandler' on 'Navigator': 2 arguments required.",
+        );
+      }
+      String(scheme);
+      String(url);
+      throw new DOMException("Protocol handlers are not supported.", "SecurityError");
+    }
+    sendBeacon(url: string, _data?: string | object | null): boolean {
       new URL(url, getCurrentUrl());
       return true;
-    },
-  };
+    }
+  }
+
+  const navigator = new Navigator(NavigatorToken);
 
   const windowLiteral = {
     get navigator() {
@@ -1467,7 +1585,7 @@ function buildWindow(document: DocumentImpl) {
   setWindowObj(windowObj);
   setWindowProxy(window);
 
-  return { window, windowObj, Window };
+  return { window, windowObj, Window, History, Navigator };
 }
 
 // The HTML named properties object sits between the global and its prototype, the slot Blink's

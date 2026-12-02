@@ -112,6 +112,8 @@ export interface BuildDocumentOpts {
   initialCookieString: string;
   /** The document's origin is opaque, because its sandbox omits allow-same-origin. */
   opaqueOrigin?: boolean;
+  /** The ancestor origins Location.ancestorOrigins exposes, outermost last. */
+  ancestorOrigins?: readonly string[];
   /** A form submission may navigate, because the document's sandbox allows forms. */
   formsAllowed?: boolean;
   /** The document may navigate the top-level frame, because its sandbox allows it. */

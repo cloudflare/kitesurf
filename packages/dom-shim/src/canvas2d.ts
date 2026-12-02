@@ -963,6 +963,7 @@ interface CanvasState {
   textRendering: string;
   direction: string;
   lang: string;
+  filter: string;
   transform: number[];
 }
 
@@ -995,6 +996,7 @@ function defaultState(): CanvasState {
     textRendering: "auto",
     direction: "inherit",
     lang: "inherit",
+    filter: "none",
     transform: [1, 0, 0, 1, 0, 0],
   };
 }
@@ -2462,6 +2464,26 @@ function buildContextImpl(canvas: CanvasHost) {
       st.lang = String(v);
       // The resolved language is re-read after an explicit change.
       inheritedLang = null;
+    },
+    get filter() {
+      return st.filter;
+    },
+    set filter(v: string) {
+      const s = String(v);
+      if (s) st.filter = s;
+    },
+
+    getContextAttributes() {
+      return {
+        alpha: true,
+        desynchronized: false,
+        colorSpace: "srgb",
+        willReadFrequently: false,
+      };
+    },
+    // The shim never loses a context: the surface lives for the canvas wrapper's life.
+    isContextLost() {
+      return false;
     },
 
     save() {

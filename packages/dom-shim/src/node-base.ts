@@ -61,6 +61,7 @@ import {
   templateContentFragment,
   templateOfContent,
   stampedPiIds,
+  piTargets,
   commentData,
   nodeListCache,
   nodeListGetters,
@@ -2714,6 +2715,66 @@ class TextNode extends CharacterDataNode implements Idl.Text {
   }
 }
 
+// CDATASection is a Text node. wasm has no CDATA node type, so createCDATASection builds a text
+// node and gives it this prototype.
+const CDATASectionToken = Symbol("kitesurfCDATASection");
+
+class CDATASectionNode extends TextNode {
+  constructor(nodeId: number, info: WrapperInfo, token: symbol) {
+    if (token !== CDATASectionToken) throw new TypeError("Illegal constructor");
+    super(nodeId, info);
+  }
+}
+
+// A processing instruction is a CharacterData node over a wasm text node. Its target lives in a
+// registry because wasm has no PI node and a rewrapped wrapper would lose an own property.
+const ProcessingInstructionToken = Symbol("kitesurfProcessingInstruction");
+
+class ProcessingInstructionNode extends CharacterDataNode {
+  declare _typeCheckSeq?: number;
+  constructor(nodeId: number, info: WrapperInfo, token: symbol) {
+    if (token !== ProcessingInstructionToken) throw new TypeError("Illegal constructor");
+    super(nodeId, info);
+  }
+  get target(): string {
+    return piTargets.get(this._id) ?? "";
+  }
+  // No XML stylesheet processor, so an xml-stylesheet PI never has a sheet.
+  get sheet(): null {
+    return null;
+  }
+  get data(): string {
+    return this._info?.nodeValue ?? "";
+  }
+  set data(v) {
+    writeCharacterData(this, v);
+  }
+  get textContent(): string {
+    return this._info?.nodeValue ?? "";
+  }
+  set textContent(v) {
+    writeCharacterData(this, v);
+  }
+  get nodeValue(): string {
+    return this._info?.nodeValue ?? "";
+  }
+  set nodeValue(v) {
+    writeCharacterData(this, v);
+  }
+}
+
+function asCDATASection(node: TextNode): TextNode & Idl.CDATASection {
+  Object.setPrototypeOf(node, CDATASectionNode.prototype);
+  return node as TextNode & Idl.CDATASection;
+}
+
+function asProcessingInstruction(node: TextNode, target: string): ProcessingInstructionNode {
+  Object.setPrototypeOf(node, ProcessingInstructionNode.prototype);
+  piTargets.set(node._id, target);
+  const instruction: CharacterDataNode = node;
+  return instruction as ProcessingInstructionNode;
+}
+
 class CommentNode extends CharacterDataNode implements Idl.Comment {
   _typeCheckSeq?: number;
   constructor(arg?: unknown, info?: unknown) {
@@ -2826,6 +2887,10 @@ export {
   NodeBase,
   CharacterDataNode,
   TextNode,
+  CDATASectionNode,
+  ProcessingInstructionNode,
+  asCDATASection,
+  asProcessingInstruction,
   CommentNode,
   DocumentTypeNode,
   GenericNode,
