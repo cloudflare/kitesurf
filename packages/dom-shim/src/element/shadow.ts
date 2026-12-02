@@ -22,7 +22,7 @@ import {
 import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
-import { maybeScheduleSlotchange } from "../events/slotchange.js";
+import { queueManualSignalSlot } from "../events/slotchange.js";
 import { recordCdpMutation } from "../record.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
@@ -135,15 +135,20 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
       seen.add(id);
       ids.push(id);
     }
+    const prev = manualSlotAssignments.get(this._id) ?? [];
+    const changed = prev.length !== ids.length || prev.some((id, i) => id !== ids[i]);
     manualSlotAssignments.set(this._id, ids);
     // A node belongs to one slot: drop it from any other slot's manual list
-    // before publishing this one, then let the slotchange scan observe it.
+    // before publishing this one, and signal every slot whose list changed.
     for (const [slotId, list] of manualSlotAssignments) {
       if (slotId === this._id) continue;
       const next = list.filter((id) => !seen.has(id));
-      if (next.length !== list.length) manualSlotAssignments.set(slotId, next);
+      if (next.length !== list.length) {
+        manualSlotAssignments.set(slotId, next);
+        queueManualSignalSlot(slotId);
+      }
     }
-    maybeScheduleSlotchange(this._id);
+    if (changed) queueManualSignalSlot(this._id);
   }
 }
 

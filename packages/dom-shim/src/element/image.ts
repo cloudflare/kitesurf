@@ -7,7 +7,6 @@
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { nodeScrollInfoSafe } from "../layout/scroll.js";
-import { getRect } from "../layout/cheap.js";
 import {
   defineReflectedBoolean,
   defineReflectedCrossOrigin,
@@ -94,13 +93,29 @@ class HTMLImageElement extends HTMLElement implements Idl.HTMLImageElement {
       return "";
     }
   }
-  // x and y are the border-box offsets from the viewport, as CSSOM View reports them.
-  // https://html.spec.whatwg.org/#dom-img-x
+  // x and y are the untransformed layout border-box offsets from the initial
+  // containing block. https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x
   get x(): number {
-    return Math.round(getRect(this._id).x);
+    let total = 0;
+    let cur: HTMLElement | null = this;
+    for (let hops = 0; cur && hops < 256; hops++) {
+      total += cur.offsetLeft;
+      const parent = cur.offsetParent as HTMLElement | null;
+      if (parent) total += parent.clientLeft;
+      cur = parent;
+    }
+    return total;
   }
   get y(): number {
-    return Math.round(getRect(this._id).y);
+    let total = 0;
+    let cur: HTMLElement | null = this;
+    for (let hops = 0; cur && hops < 256; hops++) {
+      total += cur.offsetTop;
+      const parent = cur.offsetParent as HTMLElement | null;
+      if (parent) total += parent.clientTop;
+      cur = parent;
+    }
+    return total;
   }
   decode(): Promise<void> {
     // Reuse the synthetic load result because the shim has no decoder promise.

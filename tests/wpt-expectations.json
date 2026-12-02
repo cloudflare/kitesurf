@@ -20039,8 +20039,9 @@
     "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
   },
   "/shadow-dom/imperative-slot-api-slotchange.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "TIMEOUT",
+    "reason": "HTMLSlotElement.assign() now runs instead of throwing synchronously; later subtests wait on DOM-mutation-triggered manual slotchange which requires wasm manual-slot wiring.",
+    "acceptedRegression": true
   },
   "/shadow-dom/imperative-slot-api.html": {
     "expected": "FAIL",
@@ -20051,8 +20052,8 @@
     "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
   },
   "/shadow-dom/imperative-slot-fallback-clear.html": {
-    "expected": "FAIL",
-    "reason": "imperative slotting (Element.assign / slotAssignment=\"manual\") not implemented; kitesurf only wires named slots. Partial: some slotchange dispatch works but the manual-assign path is missing."
+    "expected": "PASS",
+    "reason": null
   },
   "/shadow-dom/imperative-slot-layout-invalidation-001.html": {
     "expected": "FAIL",

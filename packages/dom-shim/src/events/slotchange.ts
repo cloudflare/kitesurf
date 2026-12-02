@@ -15,6 +15,8 @@ export function scheduleSlotchangeDelivery(): void {
   scheduleMoDelivery();
 }
 
+const pendingManualSignalSlots = new Set<number>();
+
 /**
  * Queues the coalesced delivery; nothing flushes per mutation, so N mutations
  * recompute assignments once.
@@ -23,15 +25,34 @@ export function maybeScheduleSlotchange(_nodeId?: number): void {
   scheduleSlotchangeDelivery();
 }
 
+/** Queues a manual-assignment slot for the next slotchange microtask delivery. */
+export function queueManualSignalSlot(slotId: number): void {
+  pendingManualSignalSlots.add(slotId);
+  scheduleSlotchangeDelivery();
+}
+
 // Flushes pending slot assignments and takes the slots whose assignees changed.
 // MutationObserver delivery takes this after its callbacks, so an assignment made
 // inside one signals in a later delivery.
 export function takeSignalSlots(): number[] {
+  const out: number[] = [];
+  const seen = new Set<number>();
   try {
-    return Array.from(dom.drainSignalSlots());
-  } catch {
-    return [];
+    for (const id of dom.drainSignalSlots()) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  } catch {}
+  for (const id of pendingManualSignalSlots) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
   }
+  pendingManualSignalSlots.clear();
+  return out;
 }
 
 /**
