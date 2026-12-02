@@ -454,6 +454,16 @@ test("Enter fires change before it submits, and a disabled fieldset holds its bu
     await key(cdpSession, "Enter", "Enter", 13, "\r");
     expect(await takeSeen(page), id).toEqual(expected);
   }
+  await key(cdpSession, "Enter", "Enter", 13, "\r");
+  expect(await takeSeen(page), "unchanged field").toEqual([]);
+  await page.evaluate(() => {
+    (document.getElementById("h") as HTMLInputElement).value = "programmatic";
+  });
+  await key(cdpSession, "Enter", "Enter", 13, "\r");
+  expect(await takeSeen(page), "programmatic change").toEqual([]);
+  expect(
+    await page.evaluate(() => Reflect.get(document.getElementById("h")!, "__ksCommitChange")),
+  ).toBeUndefined();
 });
 
 test("keypress follows the focus a keydown handler moved, and Enter on a button has none", async ({
