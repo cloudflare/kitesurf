@@ -9,6 +9,7 @@ import {
   PageIsolateHandle,
   RendererIsolateHandle,
 } from "../src/eval/page-isolate-host.ts";
+import { isIsolateGoneError } from "../src/eval/limit-registry.ts";
 import type {
   RpcSessionCallable,
   RpcSessionEntrypoint,
@@ -70,5 +71,210 @@ describe("hosted isolate kills", () => {
 
   it("waits less than the engine's 1s teardown grace", () => {
     expect(KILL_REPLY_WAIT_MS).toBeLessThan(1_000);
+  });
+});
+
+function childPort() {
+  return {
+    recordScene: vi.fn(NEVER),
+    getPaintResources: vi.fn(NEVER),
+    getFontUrlData: vi.fn(NEVER),
+    recordPdfScenes: vi.fn(NEVER),
+    [Symbol.dispose]: vi.fn(),
+  };
+}
+
+type ChildPort = ReturnType<typeof childPort>;
+
+// A child whose session and port calls never settle, like ones the abort leaves unanswered.
+function hungChild(kill: (reason?: string) => Promise<unknown>) {
+  const port = childPort();
+  const session = {
+    call: vi.fn(NEVER),
+    close: vi.fn(NEVER),
+    makeRenderPort: vi.fn(async () => port),
+    [Symbol.dispose]: vi.fn(),
+  };
+  const entrypoint = {
+    openSession: vi.fn(async () => session),
+    killIsolate: vi.fn(kill),
+    [Symbol.dispose]: vi.fn(),
+  };
+  // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- fakes cover the calls made.
+  const handle = new PageIsolateHandle(entrypoint as unknown as RpcSessionEntrypoint);
+  return { handle, entrypoint, session, port };
+}
+
+const KILL_FAILS = () => Promise.reject(new Error("abortIsolate() was called."));
+
+async function rejection(promise: Promise<unknown>): Promise<string> {
+  try {
+    await promise;
+  } catch (err) {
+    return (err as Error).message;
+  }
+  throw new Error("expected a rejection");
+}
+
+describe("hosted page isolate calls after a kill", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("does not hand the engine the child's session stub", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    expect(opened).not.toBe(session);
+  });
+
+  it("rejects a forwarded session call the abort leaves unanswered", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const loading = opened.call("awaitLoad", {}, { t: 0 });
+    const why = rejection(loading);
+    expect(session.call).toHaveBeenCalledWith("awaitLoad", {}, { t: 0 });
+    expect(await settledWithin(loading, 10_000)).toBe(false);
+    await handle.killIsolate("Target.closeTarget");
+    expect(await settledWithin(loading, 0)).toBe(true);
+    expect(await why).toBe("page isolate killed (Target.closeTarget)");
+  });
+
+  it("rejects close and makeRenderPort calls in flight at the kill", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    session.makeRenderPort.mockImplementationOnce(() => new Promise<ChildPort>(() => {}));
+    const closing = rejection(opened.close());
+    const minting = rejection(opened.makeRenderPort());
+    await handle.killIsolate("nav");
+    expect(await closing).toBe("page isolate killed (nav)");
+    expect(await minting).toBe("page isolate killed (nav)");
+  });
+
+  it("rejects render port calls in flight at the kill", async () => {
+    const { handle, port } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const renderPort = await opened.makeRenderPort();
+    expect(renderPort).not.toBe(port);
+    const recording = rejection(renderPort.recordScene({}));
+    expect(port.recordScene).toHaveBeenCalledTimes(1);
+    await handle.killIsolate("nav");
+    expect(await recording).toBe("page isolate killed (nav)");
+  });
+
+  it("rejects in-flight calls once the timer ends when the kill reply is lost", async () => {
+    const { handle } = hungChild(NEVER);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const loading = opened.call("awaitLoad", {}, { t: 0 });
+    const why = rejection(loading);
+    const killing = handle.killIsolate("nav");
+    expect(await settledWithin(loading, KILL_REPLY_WAIT_MS - 1)).toBe(false);
+    expect(await settledWithin(loading, 1)).toBe(true);
+    await killing;
+    expect(await why).toBe("page isolate killed (nav)");
+  });
+
+  it("rejects calls after the kill at once, without reaching the child", async () => {
+    const { handle, entrypoint, session, port } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const renderPort = await opened.makeRenderPort();
+    await handle.killIsolate("nav");
+    session.call.mockClear();
+    session.close.mockClear();
+    session.makeRenderPort.mockClear();
+    const late = [
+      opened.call("drainConsole", {}, { t: 0 }),
+      opened.close(),
+      opened.makeRenderPort(),
+      renderPort.getPaintResources({
+        imageHashes: new Uint8Array(),
+        fontDataHashes: new Uint8Array(),
+      }),
+      handle.openSession({ upstream: () => {} }),
+    ];
+    const outcomes = Promise.allSettled(late);
+    expect(await settledWithin(outcomes, 0)).toBe(true);
+    for (const outcome of await outcomes) {
+      expect(outcome.status === "rejected" && (outcome.reason as Error).message).toBe(
+        "page isolate killed (nav)",
+      );
+    }
+    expect(session.call).not.toHaveBeenCalled();
+    expect(session.close).not.toHaveBeenCalled();
+    expect(session.makeRenderPort).not.toHaveBeenCalled();
+    expect(port.getPaintResources).not.toHaveBeenCalled();
+    expect(entrypoint.openSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("kills the child once", async () => {
+    const { handle, entrypoint } = hungChild(KILL_FAILS);
+    await handle.killIsolate("nav");
+    await handle.killIsolate("nav");
+    expect(entrypoint.killIsolate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the engine's isolate-gone detection off the kill rejection", async () => {
+    const { handle } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const loading = rejection(opened.call("awaitLoad", {}, { t: 0 }));
+    await handle.killIsolate("nav");
+    expect(isIsolateGoneError(await loading)).toBe(false);
+  });
+
+  it("disposes a child stub whose reply arrives after the kill", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const late = childPort();
+    let reply: (port: ChildPort) => void = () => {};
+    session.makeRenderPort.mockImplementationOnce(
+      () => new Promise<ChildPort>((resolve) => (reply = resolve)),
+    );
+    const minting = rejection(opened.makeRenderPort());
+    await handle.killIsolate("nav");
+    expect(await minting).toBe("page isolate killed (nav)");
+    reply(late);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(late[Symbol.dispose]).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes a reply on as plain data, without the child reply's disposer", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const dispose = vi.fn();
+    const reply = { console: [] };
+    Object.defineProperty(reply, Symbol.dispose, { value: dispose, configurable: true });
+    session.call.mockImplementationOnce(async () => reply);
+    const forwarded = await opened.call("drainConsole", {}, { t: 0 });
+    expect(forwarded).toEqual({ console: [] });
+    expect(Object.hasOwn(forwarded, Symbol.dispose)).toBe(false);
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("disposes the child stubs with their wrappers", async () => {
+    const { handle, session, port } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const renderPort = await opened.makeRenderPort();
+    renderPort[Symbol.dispose]();
+    expect(port[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    opened[Symbol.dispose]();
+    expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    expect(await rejection(opened.call("drainConsole", {}, { t: 0 }))).toBe(
+      "PageScript session already released",
+    );
+  });
+
+  it("disposes the wrappers' child stubs and the entrypoint with the handle", async () => {
+    const { handle, entrypoint, session, port } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    await opened.makeRenderPort();
+    await handle.killIsolate("nav");
+    handle[Symbol.dispose]();
+    expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    expect(port[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    expect(entrypoint[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    opened[Symbol.dispose]();
+    expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
   });
 });

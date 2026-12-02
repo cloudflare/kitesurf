@@ -5,7 +5,15 @@
 // Loads one page isolate from a loopback request that ends when the page is retired.
 
 import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
-import type { OpenSessionInit, PageScriptEntrypoint } from "@kitesurf/jsrpc-types/page-script";
+import type {
+  OpenSessionInit,
+  PageScriptEntrypoint,
+  PageScriptMethod,
+  PageScriptReply,
+  PageScriptWireParams,
+  WireMeta,
+} from "@kitesurf/jsrpc-types/page-script";
+import type { QueryDomArgs, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import type {
   FetchAsset,
   FetchFont,
@@ -16,7 +24,9 @@ import type {
   RenderPdfOpts,
   RenderPdfReply,
   RenderPort,
+  RenderPortStub,
 } from "@kitesurf/jsrpc-types/page-renderer";
+import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import type { RpcSessionCallable, RpcSessionEntrypoint } from "./page-script-rpc-session.ts";
 import { addStaticPageModules } from "./page-script.ts";
 import { addStaticRendererModules } from "./page-renderer.ts";
@@ -121,28 +131,232 @@ export class PageIsolateHost extends WorkerEntrypoint<{ LOADER: WorkerLoader }> 
   }
 }
 
-// Forwards the calls the engine makes on a page isolate; the session stub it returns keeps this
-// request open the same way the handle does.
+// Forwards the calls the engine makes on a page isolate. The engine holds only targets of this
+// request, never a child stub passed through: workerd cancels a request as hung when stubs into it
+// remain but nothing in it is pending, and a target here keeps it pending for as long as it lives.
 export class PageIsolateHandle extends RpcTarget {
   private entrypoint: RpcSessionEntrypoint;
+  private calls = new ChildCalls();
 
   constructor(entrypoint: RpcSessionEntrypoint) {
     super();
     this.entrypoint = entrypoint;
   }
 
-  openSession(init: OpenSessionInit): Promise<RpcSessionCallable> {
-    return this.entrypoint.openSession(init);
+  openSession(init: OpenSessionInit): Promise<PageSessionHandle> {
+    const calls = this.calls;
+    return calls
+      .forward(() => this.entrypoint.openSession(init))
+      .then((child) => new PageSessionHandle(calls, child));
   }
 
   killIsolate(reason?: string): Promise<void> {
-    return settleKill(() => this.entrypoint.killIsolate?.(reason));
+    const calls = this.calls;
+    if (calls.killed) return Promise.resolve();
+    return settleKill(() => this.entrypoint.killIsolate?.(reason)).then(() =>
+      calls.kill(reason || "generation retired"),
+    );
+  }
+
+  [Symbol.dispose](): void {
+    this.calls.releaseAll();
+    disposeRpcValue(this.entrypoint);
   }
 }
 
-// The abort can drop the kill's reply, and workerd cancels a request left waiting on nothing as
-// hung. The timer keeps this request pending until the kill lands; it is shorter than the engine's
-// 1s teardown grace, so the reply arrives before the engine disposes the handle and cancels it.
+// The calls a PageIsolateHandle and its wrappers have in flight into the child, and the child
+// stubs they own. A plain object, so none of it is reachable over RPC.
+class ChildCalls {
+  killed = false;
+  private reason = "";
+  private inflight = new Set<(err: unknown) => void>();
+  private releasers = new Set<() => void>();
+
+  forward<T>(start: () => T | Promise<T>): Promise<T> {
+    if (this.killed) return Promise.reject(this.killedError());
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        this.inflight.delete(fail);
+        reject(err);
+      };
+      this.inflight.add(fail);
+      let reply: Promise<T>;
+      try {
+        reply = Promise.resolve(start());
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      reply.then((value) => {
+        if (settled) {
+          // The kill outran this reply; nobody will receive or dispose it.
+          disposeRpcValue(value);
+          return;
+        }
+        settled = true;
+        this.inflight.delete(fail);
+        resolve(value);
+      }, fail);
+    });
+  }
+
+  adopt(child: unknown, release: () => void): void {
+    if (this.killed) {
+      disposeRpcValue(child);
+      throw this.killedError();
+    }
+    this.releasers.add(release);
+  }
+
+  forget(release: () => void): void {
+    this.releasers.delete(release);
+  }
+
+  kill(reason: string): void {
+    this.killed = true;
+    this.reason = reason;
+    const err = this.killedError();
+    for (const fail of [...this.inflight]) fail(err);
+    this.inflight.clear();
+  }
+
+  releaseAll(): void {
+    for (const release of [...this.releasers]) release();
+    this.releasers.clear();
+  }
+
+  private killedError(): Error {
+    return new Error(`page isolate killed (${this.reason})`);
+  }
+}
+
+// workerd gives a reply object from the child a disposer, and passing it on would tell the engine
+// to dispose a reply it gets as plain data. Replies carry no stubs, so the host disposes its copy.
+function asDataReply<T>(reply: T): T {
+  if (typeof reply === "object" && reply !== null && Object.hasOwn(reply, Symbol.dispose)) {
+    disposeRpcValue(reply);
+    Reflect.deleteProperty(reply, Symbol.dispose);
+  }
+  return reply;
+}
+
+function liveChild<T>(child: T | null, what: string): T {
+  if (!child) throw new Error(`PageScript ${what} already released`);
+  return child;
+}
+
+// Host-side view of the child's retained session; see PageIsolateHandle for why the engine does
+// not get the child's stub itself.
+export class PageSessionHandle extends RpcTarget {
+  private calls: ChildCalls;
+  private child: RpcSessionCallable | null;
+  private release: () => void;
+
+  constructor(calls: ChildCalls, child: RpcSessionCallable) {
+    super();
+    this.calls = calls;
+    this.child = child;
+    this.release = () => {
+      const owned = this.child;
+      this.child = null;
+      calls.forget(this.release);
+      disposeRpcValue(owned);
+    };
+    calls.adopt(child, this.release);
+  }
+
+  call<M extends PageScriptMethod>(
+    method: M,
+    params: PageScriptWireParams[M],
+    meta: WireMeta,
+  ): Promise<PageScriptReply<M>> {
+    return this.calls
+      .forward(() => {
+        const reply = liveChild(this.child, "session").call(method, params, meta);
+        // The call has copied `params`; free this request's copy of the document now.
+        if (method === "navigate") {
+          const html = (params as PageScriptWireParams["navigate"]).html;
+          if (typeof html !== "string") releaseNavigateSource(html);
+        }
+        return reply;
+      })
+      .then(asDataReply);
+  }
+
+  close(): Promise<void> {
+    return this.calls.forward(() => liveChild(this.child, "session").close());
+  }
+
+  makeRenderPort(): Promise<PageRenderPortHandle> {
+    const calls = this.calls;
+    return calls
+      .forward(() => liveChild(this.child, "session").makeRenderPort())
+      .then((port) => new PageRenderPortHandle(calls, port));
+  }
+
+  [Symbol.dispose](): void {
+    this.release();
+  }
+}
+
+// Host-side view of the child's render port, which the renderer pulls scenes through.
+export class PageRenderPortHandle extends RpcTarget implements RenderPort {
+  private calls: ChildCalls;
+  private child: RenderPortStub | null;
+  private release: () => void;
+
+  constructor(calls: ChildCalls, child: RenderPortStub) {
+    super();
+    this.calls = calls;
+    this.child = child;
+    this.release = () => {
+      const owned = this.child;
+      this.child = null;
+      calls.forget(this.release);
+      disposeRpcValue(owned);
+    };
+    calls.adopt(child, this.release);
+  }
+
+  recordScene(args: QueryDomArgs<"recordScene">): Promise<QueryDomResult<"recordScene">> {
+    return this.calls
+      .forward(() => liveChild(this.child, "render port").recordScene(args))
+      .then(asDataReply);
+  }
+
+  getPaintResources(
+    args: QueryDomArgs<"getPaintResources">,
+  ): Promise<QueryDomResult<"getPaintResources">> {
+    return this.calls
+      .forward(() => liveChild(this.child, "render port").getPaintResources(args))
+      .then(asDataReply);
+  }
+
+  getFontUrlData(args: QueryDomArgs<"getFontUrlData">): Promise<QueryDomResult<"getFontUrlData">> {
+    return this.calls
+      .forward(() => liveChild(this.child, "render port").getFontUrlData(args))
+      .then(asDataReply);
+  }
+
+  recordPdfScenes(
+    args: QueryDomArgs<"recordPdfScenes">,
+  ): Promise<QueryDomResult<"recordPdfScenes">> {
+    return this.calls
+      .forward(() => liveChild(this.child, "render port").recordPdfScenes(args))
+      .then(asDataReply);
+  }
+
+  [Symbol.dispose](): void {
+    this.release();
+  }
+}
+
+// The abort can drop the kill's reply, so the timer bounds the wait. Once the kill lands or the
+// timer ends, the handle rejects the calls still forwarded to the child. The wait is shorter than
+// the engine's 1s teardown grace, so the engine sees the kill settle before it disposes the handle.
 export const KILL_REPLY_WAIT_MS = 750;
 
 function settleKill(kill: () => unknown): Promise<void> {
