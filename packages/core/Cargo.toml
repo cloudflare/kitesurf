@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ratatui = { version = "0.29", default-features = false }
 unicode-width = "0.2"
+# UAX #29 grapheme clusters for canvas TextMetrics::getTextClusters(). Already
+# in the lock file through ratatui.
+unicode-segmentation = "1"
 tui-input = { version = "0.14", default-features = false }
 ratatui-image = { version = "=8.1.1", default-features = false }
 # Stylo (Servo/Firefox CSS engine). Used directly by `style/cssom.rs` for

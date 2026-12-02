@@ -1520,13 +1520,16 @@ function buildContextImpl(canvas: CanvasHost) {
     drawImage(img: SourceWrapper | null | undefined, ...args: number[]) {
       const src = imageSource(img);
       if (!src) return;
+      // The 3-, 5- and 9-argument forms serialize as 2, 4 and 8 numbers; the
+      // engine reads the arity to tell an omitted source rect from a negative
+      // one, so never pad the short forms with sentinel coordinates.
       let a: number[];
       if (args.length >= 8) {
         a = args.slice(0, 8).map(Number);
       } else if (args.length >= 4) {
-        a = [0, 0, -1, -1, Number(args[0]), Number(args[1]), Number(args[2]), Number(args[3])];
+        a = args.slice(0, 4).map(Number);
       } else {
-        a = [0, 0, -1, -1, Number(args[0]), Number(args[1]), -1, -1];
+        a = args.slice(0, 2).map(Number);
       }
       if (a.some((n) => !Number.isFinite(n))) return;
       if (src.kind === "canvas" && img && img.__ks2dCtx) {
