@@ -8,6 +8,7 @@ import type * as Idl from "./idl/types.generated.js";
 import {
   documentImpl as document,
   liveDocument,
+  liveWindow,
   dom,
   createDocumentFragmentInternal,
   parseFragmentInContext,
@@ -16,6 +17,8 @@ import {
   isShadowRootNode,
   isTextNode,
   isElementNode,
+  nodeFor,
+  activeElement,
 } from "./state.js";
 import { KsEvent } from "./events/event.js";
 import { dispatchTrustedEvent } from "./events/dispatch.js";
@@ -23,7 +26,13 @@ import { bumpMutationSeq } from "./mutations/seq.js";
 import { getInternalState } from "./internal-state.js";
 import { markRuntimeCreatedScript } from "./mutations/observer.js";
 import { recordParsedChildren, withCustomElementReactions } from "./custom-element-reactions.js";
-import { hasParsedHandle, nodeListGetters, nodeOwnerDoc } from "./registries.js";
+import {
+  hasParsedHandle,
+  nodeListGetters,
+  nodeOwnerDoc,
+  selectionState,
+  visibleInputValue,
+} from "./registries.js";
 import { makeDomRect, makeDomRectList } from "./element/rect.js";
 import { cloneWrapper, type NodeBase } from "./node-base.js";
 import {
@@ -41,7 +50,17 @@ import type { DetachedDocument } from "./document.js";
 import type { ParsedDocument } from "./parser.js";
 import type { DocumentFragmentImpl, ShadowRootImpl } from "./collections.js";
 import type { Element } from "./element/element.js";
-type LiveRangeEntry = RangeBounds<BoundaryNode | null> & { composedSel?: boolean };
+import { parseDeclarationText, splitDeclarations } from "./util/strings.js";
+type LiveRangeEntry = RangeBounds<BoundaryNode | null> & {
+  composedSel?: boolean;
+  // A selection range whose endpoint was removed from a shadow tree no longer
+  // represents a selection, even if the host is reinserted before the next read.
+  invalidated?: boolean;
+};
+
+// The Selection's legacy range entry, so removal can invalidate it without
+// touching ordinary Range objects, which follow their own rescoping rules.
+let selectionRangeEntry: LiveRangeEntry | null = null;
 
 const MAX_COMPOSED_ANCESTOR_HOPS = 4096;
 const MAX_SELECTION_ANCESTOR_HOPS = 1024;
@@ -102,6 +121,25 @@ function rootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | un
   let cur: BoundaryNode | null | undefined = node;
   while (cur && cur.parentNode) cur = cur.parentNode;
   return cur;
+}
+
+// A slottable renders inside its slot's tree, so a light-DOM node can sit in a
+// shadow root nested deeper than its own tree root.
+function flatTreeRootOf(node: BoundaryNode | null | undefined): BoundaryNode | null | undefined {
+  let cur: BoundaryNode | null | undefined = node;
+  let hops = 0;
+  while (cur && hops++ < MAX_COMPOSED_ANCESTOR_HOPS) {
+    const id = "_id" in cur ? cur._id : undefined;
+    if (typeof id !== "number" || id < 0) break;
+    let slot: NodeBase | null = null;
+    try {
+      const slotId = dom.assignedSlotOf(id);
+      if (slotId >= 0) slot = nodeFor(slotId);
+    } catch {}
+    if (!slot) break;
+    cur = slot;
+  }
+  return rootOf(cur);
 }
 
 function isInclusiveDescendant(
@@ -1089,6 +1127,15 @@ function selRescope(
 
 const SEL_SKIP_TAGS = /^(SCRIPT|STYLE|HEAD|TEMPLATE|NOSCRIPT|TITLE|TEXTAREA|SELECT|OPTION)$/;
 
+// A subtree that Selection.modify must not walk into: uneditable islands,
+// boxes with no rendered text, and unselectable content.
+function selElementSkippedForModify(el: Element): boolean {
+  if (el.getAttribute("contenteditable") === "false") return true;
+  if (selDisplayOf(el) === "none") return true;
+  if (selStyleValue(el, "content-visibility") === "hidden") return true;
+  return selUserSelectOf(el) === "none";
+}
+
 const SEL_BLOCK_TAGS = new Set([
   "ADDRESS",
   "ARTICLE",
@@ -1129,6 +1176,325 @@ const SEL_BLOCK_TAGS = new Set([
   "UL",
 ]);
 
+// Selection.toString() serializes rendered text: hidden boxes and unselectable
+// subtrees are skipped, and block boundaries become newlines. Range.toString()
+// stays a raw Text-node concatenation, per DOM.
+const SEL_WHITESPACE_COLLAPSE = 0;
+const SEL_WHITESPACE_PRESERVE = 1;
+const SEL_WHITESPACE_PRESERVE_BREAKS = 2;
+
+// The selection walk asks several properties per element. Each
+// getComputedStyle() call re-resolves the element's cascade, so one proxy is
+// created per element per traversal and shared by every property read.
+interface SelElementStyle {
+  value(name: string): string;
+}
+
+let selStyleCache: Map<Element, SelElementStyle> | null = null;
+
+function selWithStyleCache<T>(fn: () => T): T {
+  const previous = selStyleCache;
+  selStyleCache = new Map();
+  try {
+    return fn();
+  } finally {
+    selStyleCache = previous;
+  }
+}
+
+function selCreateElementStyle(el: Element): SelElementStyle {
+  let inline: { getPropertyValue(name: string): string } | null = null;
+  try {
+    const style = el.style;
+    if (style && typeof style.getPropertyValue === "function") inline = style;
+  } catch {}
+  // Properties the style backend drops still need their inline declaration.
+  let declarations: Map<string, string> | null = null;
+  const inlineDeclarations = (): Map<string, string> => {
+    if (declarations) return declarations;
+    declarations = new Map();
+    try {
+      const raw = el.getAttribute("style");
+      if (raw) {
+        // A quoted string or comment may contain ";", so split the raw text
+        // with the CSS-aware helpers instead of String.split(";").
+        for (const text of splitDeclarations(raw)) {
+          const parsed = parseDeclarationText(text);
+          if (!parsed) continue;
+          const name = parsed.name.toLowerCase();
+          // First declaration wins, matching the previous scan.
+          if (declarations.has(name)) continue;
+          declarations.set(
+            name,
+            parsed.value
+              .replace(/!important\s*$/i, "")
+              .trim()
+              .toLowerCase(),
+          );
+        }
+      }
+    } catch {}
+    return declarations;
+  };
+  let computed: { getPropertyValue(name: string): string } | null | undefined;
+  const computedStyle = () => {
+    if (computed !== undefined) return computed;
+    computed = null;
+    try {
+      computed = liveWindow().getComputedStyle(el);
+    } catch {}
+    return computed;
+  };
+  return {
+    value(name: string): string {
+      if (inline) {
+        try {
+          const value = inline.getPropertyValue(name);
+          if (value) return value.trim().toLowerCase();
+        } catch {}
+      }
+      const declaration = inlineDeclarations().get(name);
+      if (declaration !== undefined) return declaration;
+      const style = computedStyle();
+      if (style) {
+        try {
+          const value = style.getPropertyValue(name);
+          if (value) return value.trim().toLowerCase();
+        } catch {}
+      }
+      return "";
+    },
+  };
+}
+
+function selStyleOf(el: Element): SelElementStyle {
+  const cache = selStyleCache;
+  if (!cache) return selCreateElementStyle(el);
+  let style = cache.get(el);
+  if (!style) {
+    style = selCreateElementStyle(el);
+    cache.set(el, style);
+  }
+  return style;
+}
+
+function selStyleValue(el: Element, name: string): string {
+  return selStyleOf(el).value(name);
+}
+
+function selDisplayOf(el: Element): string {
+  const computed = selStyleValue(el, "display");
+  if (computed) return computed;
+  const rawTag = el.tagName;
+  if (typeof rawTag === "string") {
+    // ParsedElement.tagName keeps the HTML tree's lowercase name.
+    const tag = rawTag.toUpperCase();
+    if (SEL_SKIP_TAGS.test(tag)) return "none";
+    if (SEL_BLOCK_TAGS.has(tag)) return "block";
+  }
+  return "inline";
+}
+
+function selIsBlockDisplay(display: string): boolean {
+  if (display === "" || display === "none" || display === "contents") return false;
+  if (
+    display === "inline" ||
+    display === "inline-block" ||
+    display === "inline-flex" ||
+    display === "inline-grid" ||
+    display === "inline-table"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function selUserSelectOf(el: Element): string {
+  const value = selStyleValue(el, "user-select");
+  return value === "auto" ? "" : value;
+}
+
+function selWhitespaceMode(el: Element, inherited: number): number {
+  const value = selStyleValue(el, "white-space");
+  if (!value) return inherited;
+  if (value === "pre" || value === "pre-wrap" || value === "break-spaces") {
+    return SEL_WHITESPACE_PRESERVE;
+  }
+  if (value === "pre-line") return SEL_WHITESPACE_PRESERVE_BREAKS;
+  return SEL_WHITESPACE_COLLAPSE;
+}
+
+// Inherited text state at a node: whether its text is selectable, the
+// effective white-space mode, and whether an ancestor hides it from rendering.
+function selTextStateAt(node: BoundaryNode | null) {
+  let selectable = true;
+  let mode = SEL_WHITESPACE_COLLAPSE;
+  const ancestors: Element[] = [];
+  let cur = node;
+  while (cur && isElementNode(cur)) {
+    ancestors.unshift(cur);
+    cur = cur.parentNode;
+  }
+  for (const el of ancestors) {
+    if (selDisplayOf(el) === "none" || selStyleValue(el, "content-visibility") === "hidden") {
+      return { selectable, mode, hidden: true };
+    }
+    const userSelect = selUserSelectOf(el);
+    if (userSelect === "none") selectable = false;
+    else if (userSelect === "text" || userSelect === "all" || userSelect === "contain") {
+      selectable = true;
+    }
+    mode = selWhitespaceMode(el, mode);
+  }
+  return { selectable, mode, hidden: false };
+}
+
+function selRenderedRangeText(range: AbstractRangeImpl): string {
+  const sN = rangeBounds(range).startContainer;
+  const sO = rangeBounds(range).startOffset;
+  const eN = rangeBounds(range).endContainer;
+  const eO = rangeBounds(range).endOffset;
+  // A collapsed selection renders no text; skip the subtree walk and its style queries.
+  if (sN === eN && sO === eO) return "";
+  const ca = rangeCommonAncestor(range);
+  if (!ca) return "";
+
+  let out = "";
+  let pendingSpace = false;
+  let atLineStart = true;
+  let pendingBreaks = 0;
+
+  const flushBreaks = () => {
+    if (pendingBreaks > 0) {
+      out += "\n".repeat(pendingBreaks);
+      atLineStart = true;
+    }
+    pendingBreaks = 0;
+  };
+  const flushSpace = () => {
+    if (pendingSpace && !atLineStart) out += " ";
+    pendingSpace = false;
+  };
+  const pushChar = (ch: string) => {
+    flushBreaks();
+    flushSpace();
+    out += ch;
+    atLineStart = false;
+  };
+  const newline = () => {
+    pendingSpace = false;
+    flushBreaks();
+    out += "\n";
+    atLineStart = true;
+  };
+  // Adjacent blocks share one boundary, but a selection emits no newline
+  // before its first character (selection/addRange.htm,
+  // stringifier.tentative.html). Collapsed whitespace before the block is
+  // rendered as its leading boundary (selection/script-and-style-elements.html).
+  const blockBreak = (count: number) => {
+    const hadSpace = pendingSpace;
+    pendingSpace = false;
+    if (out.length === 0 && !hadSpace) return;
+    pendingBreaks = Math.max(pendingBreaks, count);
+  };
+  const emitText = (data: string, mode: number, selectable: boolean) => {
+    if (!selectable) {
+      // A deferred space belongs before the excluded subtree, not after it.
+      flushSpace();
+      return;
+    }
+    for (let i = 0; i < data.length; i++) {
+      let ch = data.charAt(i);
+      if (ch === "\r") {
+        if (data.charAt(i + 1) === "\n") i += 1;
+        ch = "\n";
+      }
+      if (mode === SEL_WHITESPACE_COLLAPSE) {
+        if (ch === " " || ch === "\t" || ch === "\n" || ch === "\f") pendingSpace = true;
+        else pushChar(ch);
+      } else if (mode === SEL_WHITESPACE_PRESERVE_BREAKS) {
+        if (ch === "\n") newline();
+        else if (ch === " " || ch === "\t") pendingSpace = true;
+        else pushChar(ch);
+      } else if (ch === "\n") {
+        newline();
+      } else {
+        pushChar(ch);
+      }
+    }
+  };
+
+  if (isTextNode(ca)) {
+    const state = selTextStateAt(ca.parentNode);
+    if (state.hidden) return "";
+    const data = typeof ca.data === "string" ? ca.data : "";
+    emitText(data.slice(sO, eO), state.mode, state.selectable);
+    return out;
+  }
+
+  const rootState = isElementNode(ca)
+    ? selTextStateAt(ca)
+    : { selectable: true, mode: SEL_WHITESPACE_COLLAPSE, hidden: false };
+  if (rootState.hidden) return "";
+
+  const startAnchor = isTextNode(sN) ? sN : sO < nodeLength(sN) ? sN.childNodes[sO] : null;
+  const endAnchor = isTextNode(eN) ? eN : eO < nodeLength(eN) ? eN.childNodes[eO] : null;
+  let collecting = false;
+  let done = false;
+
+  const walk = (node: NodeBase, selectable: boolean, mode: number): void => {
+    if (done) return;
+    if (node === startAnchor) collecting = true;
+    if (node === endAnchor && node !== eN) {
+      done = true;
+      return;
+    }
+    if (isTextNode(node)) {
+      const isStart = node === sN;
+      const isEnd = node === eN;
+      if (isStart) collecting = true;
+      if (isEnd) done = true;
+      if (collecting) {
+        const data = typeof node.data === "string" ? node.data : "";
+        emitText(data.slice(isStart ? sO : 0, isEnd ? eO : data.length), mode, selectable);
+      }
+      return;
+    }
+    if (!isElementNode(node)) {
+      const kids = node.childNodes;
+      for (let i = 0; kids && i < kids.length && !done; i++) walk(kids[i], selectable, mode);
+      return;
+    }
+    const el = node;
+    const display = selDisplayOf(el);
+    if (display === "none" || selStyleValue(el, "content-visibility") === "hidden") return;
+    const userSelect = selUserSelectOf(el);
+    const childSelectable =
+      userSelect === "none"
+        ? false
+        : userSelect === "text" || userSelect === "all" || userSelect === "contain"
+          ? true
+          : selectable;
+    const childMode = selWhitespaceMode(el, mode);
+    const block = selIsBlockDisplay(display);
+    const blockCount = el.tagName === "P" || el.tagName === "PRE" ? 2 : 1;
+    if (collecting && block) blockBreak(blockCount);
+    const kids = el.childNodes;
+    for (let i = 0; kids && i < kids.length && !done; i++) {
+      walk(kids[i], childSelectable, childMode);
+    }
+    if (collecting && block) blockBreak(blockCount);
+    if (node === sN) collecting = true;
+    if (node === eN) done = true;
+  };
+
+  const kids = ca.childNodes;
+  for (let i = 0; kids && i < kids.length && !done; i++) {
+    walk(kids[i], rootState.selectable, rootState.mode);
+  }
+  return out;
+}
+
 // Selection.modify walks a DOM-derived text stream because this shim has no line boxes.
 // One text node or <br> of the run, at its offset in the run's text.
 interface TextRunEntry {
@@ -1145,6 +1511,8 @@ function selBuildTextRun() {
   const starts = new Map<BoundaryNode, number>();
   const extents = new Map<BoundaryNode, number[]>();
   const breaks = new Set<number>([0]);
+  const paraBreaks = new Set<number>([0]);
+  const blockExtents = new Map<BoundaryNode, [number, number]>();
   let text = "";
   const visit = (node: NodeBase | null | undefined) => {
     if (!node) return;
@@ -1160,6 +1528,7 @@ function selBuildTextRun() {
     if (!isElementNode(node)) return;
     const tag = node.tagName;
     if (typeof tag === "string" && SEL_SKIP_TAGS.test(tag)) return;
+    if (selElementSkippedForModify(node)) return;
     starts.set(node, text.length);
     if (tag === "BR") {
       breaks.add(text.length);
@@ -1169,16 +1538,24 @@ function selBuildTextRun() {
       return;
     }
     const block = typeof tag === "string" && SEL_BLOCK_TAGS.has(tag);
-    if (block) breaks.add(text.length);
+    if (block) {
+      breaks.add(text.length);
+      paraBreaks.add(text.length);
+    }
     const from = text.length;
     const kids = node.childNodes;
     for (let i = 0; kids && i < kids.length; i++) visit(kids[i]);
-    if (block) breaks.add(text.length);
+    if (block) {
+      breaks.add(text.length);
+      paraBreaks.add(text.length);
+      blockExtents.set(node, [from, text.length]);
+    }
     extents.set(node, [from, text.length]);
   };
   visit(body);
   breaks.add(text.length);
-  return { entries, starts, text, breaks, extents };
+  paraBreaks.add(text.length);
+  return { entries, starts, text, breaks, paraBreaks, blockExtents, extents };
 }
 
 function selEditingHostOf(node: BoundaryNode | null) {
@@ -1196,14 +1573,59 @@ function selEditingHostOf(node: BoundaryNode | null) {
   return host;
 }
 
-function selRunLineBoundary(run: TextRun, p: number, forward: boolean) {
+function selRunBoundary(
+  run: TextRun,
+  p: number,
+  forward: boolean,
+  breaks: Set<number>,
+  strict = false,
+) {
   let best = forward ? run.text.length : 0;
-  for (const b of run.breaks) {
+  for (const b of breaks) {
     if (forward) {
       if (b > p && b < best) best = b;
-    } else if (b <= p && b > best) best = b;
+    } else if (strict ? b < p : b <= p) {
+      if (b > best) best = b;
+    }
   }
   return best;
+}
+
+function selRunLineBoundary(run: TextRun, p: number, forward: boolean) {
+  return selRunBoundary(run, p, forward, run.breaks);
+}
+
+// Sentence boundaries end at ., !, or ? plus any closing punctuation, when
+// followed by whitespace or the end of the run.
+function selRunSentenceBoundary(run: TextRun, p: number, forward: boolean) {
+  const s = run.text;
+  const closes = (i: number) => {
+    const ch = s.charAt(i);
+    return ch === '"' || ch === "'" || ch === ")" || ch === "]" || ch === "\u201d";
+  };
+  if (forward) {
+    for (let i = p; i < s.length; i++) {
+      const ch = s.charAt(i);
+      if (ch !== "." && ch !== "!" && ch !== "?") continue;
+      let j = i + 1;
+      while (j < s.length && closes(j)) j++;
+      if (j >= s.length || /\s/.test(s.charAt(j))) return j;
+    }
+    return s.length;
+  }
+  for (let i = p - 1; i >= 0; i--) {
+    const ch = s.charAt(i);
+    if (ch !== "." && ch !== "!" && ch !== "?") continue;
+    let j = i + 1;
+    while (j < s.length && closes(j)) j++;
+    if (j < s.length && /\s/.test(s.charAt(j))) {
+      while (j < s.length && /\s/.test(s.charAt(j))) j++;
+      // Already at the start of this sentence: keep scanning for the previous
+      // one instead of returning the position the caret is already at.
+      if (j !== p) return j;
+    }
+  }
+  return 0;
 }
 
 function selDirectionAt(node: BoundaryNode | null) {
@@ -1260,17 +1682,45 @@ function selRunResolve(run: TextRun, p: number, forward: boolean): [NodeBase, nu
 
 function selRunWordBoundary(run: TextRun, p: number, forward: boolean) {
   const s = run.text;
-  const ws = (i: number) => /\s/.test(s.charAt(i));
+  // 0 whitespace, 1 word character, 2 punctuation/symbol.
+  const cls = (i: number) => {
+    const ch = s.charAt(i);
+    if (/\s/.test(ch)) return 0;
+    return /[\p{L}\p{N}_]/u.test(ch) ? 1 : 2;
+  };
   if (forward) {
     let i = p;
-    while (i < s.length && ws(i)) i++;
-    while (i < s.length && !ws(i)) i++;
+    while (i < s.length && cls(i) === 0) i++;
+    if (i >= s.length) return s.length;
+    const kind = cls(i);
+    while (i < s.length && cls(i) === kind) i++;
     return i;
   }
   let i = p;
-  while (i > 0 && ws(i - 1)) i--;
-  while (i > 0 && !ws(i - 1)) i--;
+  while (i > 0 && cls(i - 1) === 0) i--;
+  if (i <= 0) return 0;
+  const kind = cls(i - 1);
+  while (i > 0 && cls(i - 1) === kind) i--;
   return i;
+}
+
+// Paragraph movement uses the innermost block box containing the caret: one
+// step lands at the end of the previous block or the start of the next.
+function selRunParagraphMove(run: TextRun, p: number, forward: boolean) {
+  let blockStart = p;
+  let blockEnd = p;
+  let bestSpan = Infinity;
+  for (const extent of run.blockExtents.values()) {
+    if (p < extent[0] || p > extent[1]) continue;
+    const span = extent[1] - extent[0];
+    if (span < bestSpan) {
+      bestSpan = span;
+      blockStart = extent[0];
+      blockEnd = extent[1];
+    }
+  }
+  if (forward) return selRunBoundary(run, blockEnd, true, run.paraBreaks, true);
+  return selRunBoundary(run, blockStart, false, run.paraBreaks, true);
 }
 
 function selAssertArgs(n: number, got: number, opName: string) {
@@ -1287,6 +1737,47 @@ function selAssertArgs(n: number, got: number, opName: string) {
         " present.",
     );
   }
+}
+
+// Input types that expose no text selection. A missing or invalid type
+// reflects to text, which does, so the complement of this set is selectable.
+const NON_SELECTABLE_INPUT_TYPES: ReadonlySet<string> = new Set([
+  "hidden",
+  "date",
+  "month",
+  "week",
+  "time",
+  "datetime-local",
+  "number",
+  "range",
+  "color",
+  "checkbox",
+  "radio",
+  "file",
+  "submit",
+  "image",
+  "reset",
+  "button",
+]);
+
+function selInputSupportsSelection(control: Element): boolean {
+  const raw = control.getAttribute("type");
+  return !NON_SELECTABLE_INPUT_TYPES.has(String(raw ?? "").toLowerCase());
+}
+
+// A focused text control keeps its selection outside the document tree, so
+// there is no live Range to serialize. Read the control's visible value instead.
+function selTextControlSelectionText(): string {
+  const control = activeElement;
+  if (!control) return "";
+  const tag = control.localName;
+  if (tag !== "textarea" && tag !== "input") return "";
+  if (tag === "input" && !selInputSupportsSelection(control)) return "";
+  if (Reflect.get(control, "ownerDocument") !== document) return "";
+  const value = visibleInputValue(control);
+  const state = selectionState.get(control._id);
+  if (!state || state.start === state.end) return "";
+  return value.slice(state.start, state.end);
 }
 
 let selectionchangeScheduled = false;
@@ -1322,34 +1813,58 @@ class SelectionImpl implements Idl.Selection {
     if (!range) return null;
     const composedRange = this.#composed;
     const hasComposedRange = this.#hasComposed();
-    const outsideDocument = hasComposedRange
-      ? !selComposedRootIsDocument(composedRange.startContainer) ||
-        !selComposedRootIsDocument(composedRange.endContainer)
-      : !selComposedRootIsDocument(rangeBounds(range).startContainer);
-    if (outsideDocument) {
+    const composedOutside =
+      hasComposedRange &&
+      (!selComposedRootIsDocument(composedRange.startContainer) ||
+        !selComposedRootIsDocument(composedRange.endContainer));
+    if (composedOutside) {
       this.#range = null;
       this.#backward = false;
       this.#clearComposed();
+      selectionRangeEntry = null;
       this.#pushToWasm();
       return null;
     }
-    // hasComposedRange means both composed containers are set.
-    const { startContainer: composedStart, endContainer: composedEnd } = composedRange;
-    if (
-      hasComposedRange &&
-      composedStart &&
-      composedEnd &&
-      !selComposedRootIsDocument(rangeBounds(range).startContainer)
-    ) {
-      try {
-        const updatedRange = new RangeImpl(document);
-        updatedRange._setStartInternal(composedStart, composedRange.startOffset);
-        updatedRange._setEndInternal(composedEnd, composedRange.endOffset);
-        this.#range = updatedRange;
-        return updatedRange;
-      } catch {}
+    // A selection whose legacy endpoint left the document tree is not a
+    // selection range any more, even when the composed pair survived the
+    // mutation. Keep the composed pair so getComposedRanges() can still
+    // report where the host used to be.
+    const bounds = rangeBounds(range);
+    const legacyInvalidated =
+      selectionRangeEntry !== null &&
+      selectionRangeEntry === bounds &&
+      selectionRangeEntry.invalidated === true;
+    const legacyOutside =
+      legacyInvalidated ||
+      !selComposedRootIsDocument(bounds.startContainer) ||
+      !selComposedRootIsDocument(bounds.endContainer);
+    if (legacyOutside) {
+      this.#range = null;
+      this.#backward = false;
+      selectionRangeEntry = null;
+      this.#collapseComposedIfInverted();
+      this.#pushToWasm();
+      return null;
     }
     return range;
+  }
+
+  #collapseComposedIfInverted() {
+    const c = this.#composed;
+    if (c.startContainer === null || c.endContainer === null) return;
+    if (compareComposed(c.startContainer, c.startOffset, c.endContainer, c.endOffset) > 0) {
+      c.endContainer = c.startContainer;
+      c.endOffset = c.startOffset;
+    }
+  }
+
+  // A caret placed in an editing host makes that host the active element.
+  #focusEditingHost(node: BoundaryNode | null) {
+    const host = selEditingHostOf(node);
+    if (!host) return;
+    try {
+      host.focus();
+    } catch {}
   }
 
   get rangeCount() {
@@ -1408,6 +1923,7 @@ class SelectionImpl implements Idl.Selection {
     composed?: [BoundaryNode, number, BoundaryNode, number],
   ) {
     this.#range = range;
+    selectionRangeEntry = range ? rangeBounds(range) : null;
     this.#backward = backward;
     if (composed) {
       this.#composed.startContainer = composed[0];
@@ -1513,8 +2029,16 @@ class SelectionImpl implements Idl.Selection {
         }
       }
     }
-    if (!this.#live() || !this.#hasComposed()) return [];
+    if (!this.#hasComposed()) return [];
     const composedRange = this.#composed;
+    // The composed pair outlives the legacy range after a shadow host is
+    // removed; it is only invalid once an endpoint leaves the document.
+    if (
+      !selComposedRootIsDocument(composedRange.startContainer) ||
+      !selComposedRootIsDocument(composedRange.endContainer)
+    ) {
+      return [];
+    }
     const startPoint = selRescope(
       composedRange.startContainer,
       composedRange.startOffset,
@@ -1610,6 +2134,26 @@ class SelectionImpl implements Idl.Selection {
     if (!range || index >>> 0 !== 0) {
       throw new DOMException("Selection.getRangeAt: index out of range", "IndexSizeError");
     }
+    // A selection that begins in the document tree and ends in a nested
+    // shadow tree has no document-tree range; its legacy range is the shadow
+    // endpoint. A range in a direct shadow root of a document host stays valid,
+    // including a slottable whose slot lives in a direct shadow root.
+    const bounds = rangeBounds(range);
+    const legacyRoot = flatTreeRootOf(bounds.startContainer);
+    const nestedLegacyShadow =
+      isHostedShadowRoot(legacyRoot) && rootOf(legacyRoot.host) !== document;
+    if (range.collapsed && isTextNode(bounds.startContainer) && nestedLegacyShadow) {
+      const c = this.#composed;
+      if (
+        this.#hasComposed() &&
+        c.startContainer !== null &&
+        c.endContainer !== null &&
+        rootOf(c.startContainer) === document &&
+        rootOf(c.endContainer) !== document
+      ) {
+        throw new DOMException("Selection.getRangeAt: index out of range", "IndexSizeError");
+      }
+    }
     return range;
   }
 
@@ -1635,6 +2179,7 @@ class SelectionImpl implements Idl.Selection {
     range._setStartInternal(node, o);
     range._setEndInternal(node, o);
     this.#apply(range, false, [node, o, node, o]);
+    this.#focusEditingHost(node);
   }
   setPosition(node: Idl.Node | null, offset?: number) {
     selAssertArgs(1, arguments.length, "setPosition");
@@ -1722,6 +2267,7 @@ class SelectionImpl implements Idl.Selection {
       return;
     }
     this.#applyAnchorFocus(anchorNode, normalizedAnchorOffset, focusNode, normalizedFocusOffset);
+    this.#focusEditingHost(focusNode);
   }
 
   selectAllChildren(node: Idl.Node) {
@@ -1801,17 +2347,9 @@ class SelectionImpl implements Idl.Selection {
       return;
     }
     if (!this.#live()) return;
-    if (
-      gran !== "character" &&
-      gran !== "word" &&
-      gran !== "lineboundary" &&
-      gran !== "documentboundary"
-    ) {
-      return;
-    }
     const rtl = (dir === "left" || dir === "right") && selDirectionAt(this.focusNode) === "rtl";
     const forward = dir === "forward" || (dir === "right" && !rtl) || (dir === "left" && rtl);
-    const run = selBuildTextRun();
+    const run = selWithStyleCache(selBuildTextRun);
     if (!run) return;
     const fN = this.focusNode,
       fO = this.focusOffset;
@@ -1821,6 +2359,14 @@ class SelectionImpl implements Idl.Selection {
       p = forward ? run.text.length : 0;
     } else if (gran === "lineboundary") {
       p = selRunLineBoundary(run, p, forward);
+    } else if (gran === "line") {
+      p = selRunBoundary(run, p, forward, run.breaks, true);
+    } else if (gran === "paragraphboundary") {
+      p = selRunBoundary(run, p, forward, run.paraBreaks, true);
+    } else if (gran === "paragraph") {
+      p = selRunParagraphMove(run, p, forward);
+    } else if (gran === "sentenceboundary" || gran === "sentence") {
+      p = selRunSentenceBoundary(run, p, forward);
     } else if (gran === "character") {
       p = forward ? Math.min(p + 1, run.text.length) : Math.max(p - 1, 0);
     } else {
@@ -1829,7 +2375,9 @@ class SelectionImpl implements Idl.Selection {
     const host = selEditingHostOf(fN);
     const extent = host && run.extents.get(host);
     if (extent) p = Math.min(Math.max(p, extent[0]), extent[1]);
-    const point = selRunResolve(run, p, forward);
+    // Paragraph movement lands at the previous block's end, so resolve at the
+    // boundary toward the preceding text.
+    const point = selRunResolve(run, p, forward || gran === "paragraph");
     if (!point) return;
     if (alt === "move") {
       this.#applyAnchorFocus(point[0], point[1], point[0], point[1]);
@@ -1851,9 +2399,9 @@ class SelectionImpl implements Idl.Selection {
 
   toString() {
     const live = this.#live();
-    if (!live) return "";
+    if (!live) return selTextControlSelectionText();
     try {
-      return String(live);
+      return selWithStyleCache(() => selRenderedRangeText(live));
     } catch {
       return "";
     }
@@ -1930,22 +2478,61 @@ function rangeAfterInsert(parent: BoundaryNode, refIndex: number, count: number)
   }
 }
 
-function rangeBeforeRemove(parent: BoundaryNode, index: number, child: BoundaryNode): void {
+// `child` is null when the removed node has no wrapper: no live endpoint can sit under it, so
+// only the offset shift of the parent's own endpoints applies.
+function rangeBeforeRemove(parent: BoundaryNode, index: number, child: BoundaryNode | null): void {
   if (liveRanges.size === 0) return;
   for (const range of liveRanges) {
     // Composed selection endpoints follow shadow hosts; ordinary Range endpoints remain tree-local.
     const contains = range.composedSel ? isShadowIncludingInclusiveAncestor : isInclusiveDescendant;
-    if (contains(child, range.startContainer)) {
+    const startRemoved = contains(child, range.startContainer);
+    const endRemoved = contains(child, range.endContainer);
+    // A selection that lives in a shadow tree goes away with its host; a
+    // document-tree selection is collapsed to the host's former position.
+    if (
+      !range.composedSel &&
+      range === selectionRangeEntry &&
+      (isShadowIncludingInclusiveAncestor(child, range.startContainer) ||
+        isShadowIncludingInclusiveAncestor(child, range.endContainer)) &&
+      (rootOf(range.startContainer) !== document || rootOf(range.endContainer) !== document)
+    ) {
+      range.invalidated = true;
+    }
+    if (startRemoved) {
       range.startContainer = parent;
       range.startOffset = index;
     } else if (range.startContainer === parent && range.startOffset > index) {
       range.startOffset -= 1;
     }
-    if (contains(child, range.endContainer)) {
+    if (endRemoved) {
       range.endContainer = parent;
       range.endOffset = index;
     } else if (range.endContainer === parent && range.endOffset > index) {
       range.endOffset -= 1;
+    }
+    if (range.composedSel && range.startContainer !== null && range.endContainer !== null) {
+      // Rescoping can leave an endpoint outside the document or invert the pair.
+      const startIn = selComposedRootIsDocument(range.startContainer);
+      const endIn = selComposedRootIsDocument(range.endContainer);
+      if (!startIn && endIn) {
+        range.startContainer = range.endContainer;
+        range.startOffset = range.endOffset;
+      } else if (startIn && !endIn) {
+        range.endContainer = range.startContainer;
+        range.endOffset = range.startOffset;
+      } else if (
+        startIn &&
+        endIn &&
+        compareComposed(
+          range.startContainer,
+          range.startOffset,
+          range.endContainer,
+          range.endOffset,
+        ) > 0
+      ) {
+        range.endContainer = range.startContainer;
+        range.endOffset = range.startOffset;
+      }
     }
   }
 }

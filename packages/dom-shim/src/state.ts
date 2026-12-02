@@ -317,6 +317,10 @@ export function setDocumentId(id: number): void {
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
 
+// The `is` option a custom element was created with (document.createElement(tag, { is })).
+// attachShadow() reads it to look up a customized built-in's disabledFeatures.
+export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
+
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();

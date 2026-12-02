@@ -35,6 +35,7 @@ import {
   createDocumentFragmentInternal,
   inScriptlessDocument,
   opts,
+  customElementIsValue,
 } from "./state.js";
 import { scrollOffset } from "./layout/scroll.js";
 import { applyDeclarativeShadowRoots } from "./element/shadow.js";
@@ -1045,7 +1046,7 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ----- Document mutation surface --------------------------------
   // Detached nodes remain in the wasm tree until navigation discards the isolate.
   createElement(localName: string, options?: string | Idl.ElementCreationOptions): Element;
-  createElement(tagName: string, _options?: string | Idl.ElementCreationOptions): Element {
+  createElement(tagName: string, options?: string | Idl.ElementCreationOptions): Element {
     const t = String(tagName);
     if (t.length === 0 || !isValidXmlName(t)) {
       throw new DOMException(
@@ -1078,6 +1079,9 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     // away from an XML element whose case it cannot reproduce.
     if (!isHtmlDocument) fastpathMarkSpecial(id);
     const node = mintedNode(id, ELEMENT_NODE);
+    if (typeof options === "object" && options !== null && typeof options.is === "string") {
+      customElementIsValue.set(node, options.is);
+    }
     // A defined custom element is constructed synchronously, so its
     // constructor has run when createElement returns. github's behaviors.js
     // reads `createElement("turbo-frame").delegate`, set in the constructor.

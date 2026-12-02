@@ -6,9 +6,19 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { declarativeShadowRoots, dom, nodeFor, shadowRootFor, shadowRootModes } from "../state.js";
+import {
+  customElementIsValue,
+  declarativeShadowRoots,
+  dom,
+  ksGlobalByKey,
+  liveDocument,
+  nodeFor,
+  shadowRootFor,
+  shadowRootModes,
+} from "../state.js";
+import { nodeOwnerDoc } from "../registries.js";
 import type { NodeBase } from "../node-base.js";
-import { ELEMENT_NODE, HTML_NS } from "../constants.js";
+import { ELEMENT_NODE, HTML_NS, TEXT_NODE } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
 import { Element } from "./element.js";
 import { defineAttribute } from "./reflect.js";
@@ -17,26 +27,67 @@ import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 // tag-attributes.ts installs name.
 interface HTMLSlotElement extends Pick<Idl.HTMLSlotElement, "name"> {}
 
+function isSlotInShadowTree(slotId: number): boolean {
+  try {
+    return dom.containingShadowRootId(slotId) >= 0;
+  } catch {
+    return false;
+  }
+}
+
+// Only Element and Text are slottable. A ProcessingInstruction is backed by a text node, so
+// Rust assigns it to a slot like one.
+function directAssignedNodes(slotId: number): NodeBase[] {
+  return Array.from(dom.assignedNodesOf(slotId))
+    .map((id) => nodeFor(id))
+    .filter(
+      (n): n is NodeBase => n !== null && (n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE),
+    );
+}
+
+// DOM "find flattened slottables": a slot's assigned nodes, recursing through
+// nested slots and using its own slottable children when nothing is assigned.
+// https://dom.spec.whatwg.org/#find-flattened-slottables
+function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number>()): NodeBase[] {
+  if (!isSlotInShadowTree(slot._id) || visited.has(slot._id)) return [];
+  visited.add(slot._id);
+
+  let slottables = directAssignedNodes(slot._id);
+  if (slottables.length === 0) {
+    slottables = Array.from(slot.childNodes).filter(
+      (n) => n.nodeType === ELEMENT_NODE || n.nodeType === TEXT_NODE,
+    );
+  }
+
+  const result: NodeBase[] = [];
+  for (const node of slottables) {
+    if (node instanceof HTMLSlotElement && isSlotInShadowTree(node._id)) {
+      result.push(...findFlattenedSlottables(node, visited));
+    } else {
+      result.push(node);
+    }
+  }
+  return result;
+}
+
 // Slots take their assigned nodes from the wasm DOM; there is no assign().
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLSlotElement");
   }
-  assignedNodes(_options?: Idl.AssignedNodesOptions): Idl.Node[] {
-    // Limitation: flatten is accepted but nested slot flattening is not implemented.
+  assignedNodes(options?: Idl.AssignedNodesOptions): Idl.Node[] {
     try {
-      return Array.from(dom.assignedNodesOf(this._id))
-        .map((id) => nodeFor(id))
-        .filter((n): n is NodeBase => n !== null);
+      return options?.flatten ? findFlattenedSlottables(this) : directAssignedNodes(this._id);
     } catch {
       return [];
     }
   }
-  assignedElements(_options?: Idl.AssignedNodesOptions): Idl.Element[] {
-    return this.assignedNodes().filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
+  assignedElements(options?: Idl.AssignedNodesOptions): Idl.Element[] {
+    return this.assignedNodes(options).filter((n): n is Idl.Element => n.nodeType === ELEMENT_NODE);
   }
 }
+
 // DOM §4.9: built-in HTML elements allowed to host a shadow root.
 // https://dom.spec.whatwg.org/#dom-element-attachshadow
 const SHADOW_HOST_SAFELIST = new Set([
@@ -140,6 +191,26 @@ Object.defineProperty(Element.prototype, "attachShadow", {
         "NotSupportedError",
       );
     }
+    // HTML §4.13.3: a custom element whose definition disables shadow roots cannot attach one.
+    const customElements: unknown = ksGlobalByKey.customElements;
+    const checkDisabled =
+      customElements && typeof customElements === "object"
+        ? Reflect.get(customElements, Symbol.for("kitesurf.customElementDisabledFeatures"))
+        : undefined;
+    if (typeof checkDisabled === "function") {
+      const isAttr = customElementIsValue.get(this) ?? this.getAttribute("is") ?? "";
+      const isDisabled = checkDisabled as (
+        localName: string,
+        isAttr: string,
+        feature: string,
+      ) => boolean;
+      if (isDisabled(this.localName, isAttr, "shadow")) {
+        throw new DOMException(
+          "Failed to execute 'attachShadow' on 'Element': Shadow root is disabled for this custom element",
+          "NotSupportedError",
+        );
+      }
+    }
     const rootId = dom.attachShadow(this._id, mode);
     if (rootId < 0) {
       throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
@@ -161,6 +232,10 @@ Object.defineProperty(Element.prototype, "attachShadow", {
     // here was a broken invariant, as mintedNode treats one.
     if (!root)
       throw new TypeError(`dom-shim: new shadow root ${rootId} did not wrap as a ShadowRoot`);
+    // DOM "attach a shadow root": the root's node document is its host's. The
+    // live document has no registry entry, so only a foreign host is stamped.
+    const hostOwner = this.ownerDocument;
+    if (hostOwner && hostOwner !== liveDocument()) nodeOwnerDoc.set(root, hostOwner);
     return root;
   },
   writable: true,
@@ -186,36 +261,40 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
   } catch {
     return;
   }
-  if (!tpls || !tpls.length) return;
-  for (let i = 0; i < tpls.length; i++) {
-    // The selector returns element wrappers, though NodeList types items as Node.
-    const tpl = tpls[i] as Element;
-    const hostNode = tpl.parentNode;
-    if (!hostNode || hostNode.nodeType !== ELEMENT_NODE) continue;
-    // nodeFor wraps every element node in an HTMLElement subclass, including namespace aliases.
-    const host = hostNode as HTMLElement;
-    const mode = tpl.getAttribute("shadowrootmode");
-    if (mode !== "open" && mode !== "closed") continue;
-    // A host keeps its first declared root; a later template stays an ordinary template.
-    if (dom.shadowRootId(host._id) >= 0) continue;
-    let shadow: Idl.ShadowRoot;
-    try {
-      shadow = host.attachShadow({
-        mode,
-        delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
-      });
-    } catch {
-      continue;
+  if (tpls) {
+    for (let i = 0; i < tpls.length; i++) {
+      // The selector returns element wrappers, though NodeList types items as Node.
+      const tpl = tpls[i] as Element;
+      const hostNode = tpl.parentNode;
+      if (!hostNode || hostNode.nodeType !== ELEMENT_NODE) continue;
+      // nodeFor wraps every element node in an HTMLElement subclass, including namespace aliases.
+      const host = hostNode as HTMLElement;
+      const mode = (tpl.getAttribute("shadowrootmode") || "").toLowerCase();
+      if (mode !== "open" && mode !== "closed") continue;
+      // A host keeps its first declared root; a later template stays an ordinary template.
+      if (dom.shadowRootId(host._id) >= 0) continue;
+      let shadow: Idl.ShadowRoot;
+      try {
+        shadow = host.attachShadow({
+          mode,
+          delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
+          slotAssignment: "named",
+          clonable: tpl.hasAttribute("shadowrootclonable"),
+          serializable: tpl.hasAttribute("shadowrootserializable"),
+        });
+      } catch {
+        continue;
+      }
+      const declaredId = dom.shadowRootId(host._id);
+      if (declaredId >= 0) declarativeShadowRoots.add(declaredId);
+      try {
+        const content = tpl.content;
+        while (content && content.firstChild) shadow.appendChild(content.firstChild);
+        tpl.remove();
+      } catch {}
+      // Nested declarations become reachable only after the outer template content moves.
+      applyDeclarativeShadowRoots(shadow);
     }
-    const declaredId = dom.shadowRootId(host._id);
-    if (declaredId >= 0) declarativeShadowRoots.add(declaredId);
-    try {
-      const content = tpl.content;
-      while (content && content.firstChild) shadow.appendChild(content.firstChild);
-      tpl.remove();
-    } catch {}
-    // Nested declarations become reachable only after the outer template content moves.
-    applyDeclarativeShadowRoots(shadow);
   }
 }
 
