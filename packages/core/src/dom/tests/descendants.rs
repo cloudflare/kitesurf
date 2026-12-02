@@ -94,3 +94,25 @@ fn lists_custom_element_candidates_deeper_than_the_call_stack() {
         .expect("walker thread");
     assert_eq!(count, 1);
 }
+
+#[test]
+fn lists_connected_resources_in_shadow_including_order() {
+    let dom = DomHandle::new(
+        "<body><div id=host><script id=light></script></div>\
+         <template><script id=inert></script></template><link id=last></body>",
+        "https://example.test/",
+    );
+    let host = id(&dom, "#host");
+    let shadow = u32::try_from(dom.attach_shadow(host, "closed")).expect("shadow root");
+    let track = dom.create_element("track");
+    assert!(dom.append_child_node(shadow, track));
+    let body = id(&dom, "body");
+    assert_eq!(
+        dom.inserted_resource_descendants(body),
+        [track, 3, id(&dom, "#light"), 1, id(&dom, "#last"), 2]
+    );
+    let detached = dom.create_element("div");
+    let script = dom.create_element("script");
+    assert!(dom.append_child_node(detached, script));
+    assert!(dom.inserted_resource_descendants(detached).is_empty());
+}

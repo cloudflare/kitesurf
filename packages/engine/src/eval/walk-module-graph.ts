@@ -11,6 +11,7 @@ import {
   checkScriptResponse,
   scriptGateIsNoop,
   type ModuleType,
+  type ScriptBlockReason,
   type ScriptGateContext,
 } from "@kitesurf/script-gate";
 import { KITESURF_NOSNIFF_HEADER } from "@kitesurf/script-gate/gateway-headers";
@@ -415,7 +416,7 @@ export function importMapModuleSource(
  function asUrl(s,base){try{return s.startsWith("/")||s.startsWith("./")||s.startsWith("../")?new URL(s,base):new URL(s)}catch{return null}}
  function inMap(normalized,url,mappings){if(mappings.has(normalized))return mappings.get(normalized);if(url!==null&&!special.has(url.protocol))return undefined;let best="",answer;for(const [key,address] of mappings){if(!key.endsWith("/")||!normalized.startsWith(key)||key.length<=best.length)continue;best=key;if(address===null){answer=null;continue}try{const resolved=new URL(normalized.slice(key.length),address).href;answer=resolved.startsWith(address)?resolved:null}catch{answer=null}}return answer}
  export function resolveImportMap(specifier,importer){specifier=String(specifier);const url=asUrl(specifier,importer);const normalized=url?url.href:specifier;for(const [scope,mappings] of scopes){if(scope!==importer&&(!scope.endsWith("/")||!importer.startsWith(scope)))continue;const resolved=inMap(normalized,url,mappings);if(resolved===undefined)continue;if(resolved===null)throw new TypeError("Import map blocked module specifier: "+specifier);return resolved}const mapped=inMap(normalized,url,imports);if(mapped!==undefined){if(mapped===null)throw new TypeError("Import map blocked module specifier: "+specifier);return mapped}if(url===null)throw new TypeError("Bare module specifier requires an import map: "+specifier);return normalized}
- export function resolveModuleRegistryUrl(url){url=String(url);const name=registryAliases.get(url)??url;if(!/^https?:\\/\\//.test(name))throw new TypeError("Not a page module URL: "+url);return name}
+ export function resolveModuleRegistryUrl(url){url=String(url);const name=registryAliases.get(url)??url;if(!/^(?:https?:|blob:)/.test(name))throw new TypeError("Not a page module URL: "+url);return name}
  `;
 }
 
@@ -450,6 +451,196 @@ export function resolveImportMapSpecifier(
 }
 
 type LexedImport = ReturnType<typeof lexerParse>[0][number];
+
+interface ImportAttributeError {
+  name: "SyntaxError" | "TypeError";
+  message: string;
+}
+
+interface ImportAttributes {
+  moduleType: ModuleType;
+  error?: ImportAttributeError;
+}
+
+// HTML's import attributes: only `type` is supported. An unknown key is a syntax error; an
+// unknown type value is a TypeError. `es-module-lexer` parses static attributes into `at`, so
+// this runs before the specifier is resolved and before anything is fetched.
+function importAttributes(imp: LexedImport): ImportAttributes {
+  const attributes = imp.at;
+  if (!attributes || attributes.length === 0) return { moduleType: "javascript" };
+  for (const [key] of attributes) {
+    if (key !== "type") {
+      return {
+        moduleType: "javascript",
+        error: { name: "SyntaxError", message: `Import attribute "${key}" is not supported` },
+      };
+    }
+  }
+  const type = attributes.find(([key]) => key === "type")?.[1];
+  if (type === "json") return { moduleType: "json" };
+  if (type === "text") return { moduleType: "text" };
+  return {
+    moduleType: "javascript",
+    error: { name: "TypeError", message: `Module type "${type}" is not supported` },
+  };
+}
+
+// Just past whitespace and comments, so a clause can follow a specifier across a line break.
+function skipTrivia(source: string, at: number): number {
+  const n = source.length;
+  let i = at;
+  for (;;) {
+    const c = source[i];
+    if (
+      c === " " ||
+      c === "\t" ||
+      c === "\n" ||
+      c === "\r" ||
+      c === "\f" ||
+      c === "\v" ||
+      c === "\u2028" ||
+      c === "\u2029"
+    ) {
+      i++;
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "/") {
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") i++;
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      i = close < 0 ? n : close + 2;
+      continue;
+    }
+    return i;
+  }
+}
+
+interface ImportAttributeClause {
+  start: number;
+  end: number;
+  type: string | null;
+}
+
+// `es-module-lexer` reports `imp.a` only for a well-formed attribute clause: a trailing comma
+// (`with { type: "text", }`) or an `assert` clause leaves it at -1, though `imp.at` may still hold
+// the attributes. The clause is located by scanning past the specifier instead, and its `type`
+// value is returned so a baked text module can drop it.
+function importAttributeClause(body: string, imp: LexedImport): ImportAttributeClause | null {
+  if (imp.t !== 1) return null;
+  let i = skipTrivia(body, imp.e + 1);
+  const keyword = /^(?:with|assert)\b/.exec(body.slice(i, i + "assert".length));
+  if (!keyword) return null;
+  i = skipTrivia(body, i + keyword[0].length);
+  if (body[i] !== "{") return null;
+  // Brace-balanced, so a brace inside a string or comment does not end the clause early.
+  let depth = 0;
+  let end = -1;
+  let j = i;
+  while (j < body.length) {
+    const c = body[j];
+    if (c === '"' || c === "'" || c === "`") {
+      j++;
+      while (j < body.length) {
+        if (body[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (body[j] === c) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      continue;
+    }
+    if (c === "/" && body[j + 1] === "/") {
+      while (j < body.length && body[j] !== "\n" && body[j] !== "\r") j++;
+      continue;
+    }
+    if (c === "/" && body[j + 1] === "*") {
+      const close = body.indexOf("*/", j + 2);
+      j = close < 0 ? body.length : close + 2;
+      continue;
+    }
+    if (c === "{") depth++;
+    else if (c === "}") {
+      depth--;
+      if (depth === 0) {
+        end = j + 1;
+        break;
+      }
+    }
+    j++;
+  }
+  if (end < 0) return null;
+  const type = /\btype\s*:\s*["'`]([^"'`]*)["'`]/.exec(body.slice(i, end))?.[1] ?? null;
+  return { start: imp.e + 1, end, type };
+}
+
+// A `type` attribute key and its string value, if any. A quoted key is allowed, and a value that
+// is not a string literal is left to the runtime loader, which rejects it as the spec does.
+const TYPE_ATTRIBUTE = /(?:["'`]type["'`]|\btype)\s*:\s*(?:["'`]([^"'`]*)["'`])?/;
+
+// A dynamic import's options are not parsed by es-module-lexer, so detect the requested type
+// from the options source. Only json can ride a native import in workerd; text and every other
+// requested type go to the runtime loader, which validates and applies them. Options that declare
+// no `type` at all (`{}`, `{ with: {} }`) are a plain native import.
+function dynamicRequestedType(body: string, imp: LexedImport): "json" | "other" | "none" {
+  if (imp.a < 0) return "none";
+  const attribute = TYPE_ATTRIBUTE.exec(withoutComments(body.slice(imp.a, imp.se)));
+  if (!attribute) return "none";
+  return attribute[1] === "json" ? "json" : "other";
+}
+
+// A comment can hold a `type` key the options do not declare, so the options source is scanned
+// without comments. Strings are copied verbatim: a `//` inside one is part of its value.
+function withoutComments(source: string): string {
+  let out = "";
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    const c = source[i];
+    if (c === "/" && source[i + 1] === "/") {
+      while (i < n && source[i] !== "\n" && source[i] !== "\r") i++;
+      out += " ";
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      i = close < 0 ? n : close + 2;
+      out += " ";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      const start = i;
+      i++;
+      while (i < n) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === c) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      out += source.slice(start, i);
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+// A module that fails to load or link must reject its import, not resolve to an empty module:
+// the rejection is what becomes a window `error` event. The error type follows the failure.
+function throwingModule(name: "SyntaxError" | "TypeError", message: string): string {
+  return `throw new ${name}(${JSON.stringify(message)});\n`;
+}
 
 // A dynamic import's whole argument list, verbatim. Its options carry the requested module
 // type, so the runtime loader has to receive them unchanged.
@@ -785,6 +976,15 @@ export function extractClassicDynamicSeeds(
       usesCallee = true;
       continue;
     }
+    // An options argument carries import attributes. A json request can stay a native import, as
+    // can options that declare no type; text and every other type go to the runtime loader, which
+    // validates and applies them.
+    if (dynamicRequestedType(body, imp) === "other") {
+      const args = dynamicImportArguments(body, imp);
+      replacements.push({ start: imp.ss, end: imp.se, text: `${callee}(${args})` });
+      usesCallee = true;
+      continue;
+    }
     const spec = imp.n ?? constSpecifier(body.slice(imp.s, imp.e));
     if (spec) {
       const resolved = resolveSpecifier(spec, baseUrl);
@@ -931,6 +1131,50 @@ export interface WalkResult {
   insertedDescriptors: ParentScriptDescriptor[];
   additionalModules: Record<string, BakedModule>;
   importMapModuleSource: string;
+}
+
+// One URL can be baked twice: a page may import it as JavaScript and also as JSON or text. workerd
+// names a module by its URL, so every per-module record is keyed by the requested type as well.
+const MODULE_KEY_SEPARATOR = "\0";
+
+function moduleKey(url: string, moduleType: ModuleType): string {
+  return `${moduleType}${MODULE_KEY_SEPARATOR}${url}`;
+}
+
+function keyUrl(key: string): string {
+  return key.slice(key.indexOf(MODULE_KEY_SEPARATOR) + 1);
+}
+
+function keyType(key: string): ModuleType {
+  const type = key.slice(0, key.indexOf(MODULE_KEY_SEPARATOR));
+  return type === "json" || type === "text" ? type : "javascript";
+}
+
+// Two bakes of one URL need two registry names. The variant follows the `.__ks_query_N` form
+// assignModuleRegistryNames uses for ?query collisions, so both stay http(s) module names.
+function variantRegistryName(base: string, occupied: ReadonlySet<string>): string {
+  let parsed: URL | null = null;
+  try {
+    const candidate = new URL(base);
+    if (candidate.protocol === "http:" || candidate.protocol === "https:") parsed = candidate;
+  } catch {}
+  let stem = "";
+  let extension = ".js";
+  if (parsed) {
+    const match = /^(.*?)(\.[^./]+)$/.exec(parsed.pathname);
+    stem = match?.[1] ?? parsed.pathname;
+    extension = match?.[2] ?? ".js";
+  }
+  for (let suffix = 0; ; suffix++) {
+    let candidate: string;
+    if (parsed) {
+      parsed.pathname = `${stem}.__ks_query_${suffix}${extension}`;
+      candidate = parsed.href;
+    } else {
+      candidate = `https://kitesurf-variant.invalid/module-${suffix}.js`;
+    }
+    if (!occupied.has(candidate)) return candidate;
+  }
 }
 
 interface WalkModuleGraphInput {
@@ -1141,6 +1385,8 @@ export async function walkModuleGraph({
     cookieKey,
   });
 
+  // Baked modules, keyed by moduleKey(url, type): a URL imported as both JavaScript and text holds
+  // one body per type, and a store of one never overwrites the other.
   const modules = new Map<string, string>();
   const responseUrlByRequest = new Map<string, string>();
   const failed = new Map<string, string>();
@@ -1152,6 +1398,7 @@ export async function walkModuleGraph({
     importerDynFanout: number;
     viaRegistry: boolean;
     namedByDoc?: boolean;
+    moduleType: ModuleType;
     preload?: true;
   }
   const queue: WalkQueueItem[] = [];
@@ -1165,8 +1412,17 @@ export async function walkModuleGraph({
   const dynamicRoots = new Set<string>();
   const webpackChunkUrls = new Set<string>();
   const jsonModules = new Map<string, unknown>();
+  // JSON bakes whose body did not parse: a JS record that throws a SyntaxError. A native JSON
+  // import of it fails with workerd's type error, so its sites drop the type attribute.
+  const jsonThrowing = new Set<string>();
+  const textModules = new Set<string>();
   const lexed = new Set<string>();
   const lexCache = new Map<string, ReturnType<typeof lexerParse>[0]>();
+
+  const hasModuleUrl = (url: string): boolean =>
+    modules.has(moduleKey(url, "javascript")) ||
+    modules.has(moduleKey(url, "json")) ||
+    modules.has(moduleKey(url, "text"));
 
   let docTokens: Set<string> | null = null;
   const namedByDocument = (url: string): boolean => {
@@ -1184,7 +1440,7 @@ export async function walkModuleGraph({
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       failed.set(fromUrl, `lex failed for ${fromUrl}: ${msg}`);
-      modules.delete(fromUrl);
+      modules.delete(moduleKey(fromUrl, "javascript"));
       return;
     }
     lexCache.set(fromUrl, imports);
@@ -1198,6 +1454,33 @@ export async function walkModuleGraph({
     for (const imp of imports) {
       if (imp.t !== 1 && imp.t !== 2) continue;
       const isDynamic = imp.t === 2;
+      // Dynamic options are evaluated in the page realm, where the runtime loader validates the
+      // requested type. A json request is still baked so its native import can resolve, as is a
+      // request that declares no type at all; text and every other type must not be baked.
+      const dynamicType = isDynamic ? dynamicRequestedType(body, imp) : "none";
+      if (dynamicType === "other") continue;
+      const attributes = isDynamic
+        ? dynamicType === "json"
+          ? { moduleType: "json" as ModuleType }
+          : null
+        : importAttributes(imp);
+      if (attributes?.error) {
+        // A module whose static import has invalid attributes fails to link: replace its body
+        // with a throw so its import rejects with the spec's error type. An asset url keeps the
+        // side-effect stub instead, as a rejected fetch does.
+        if (isAssetExtension(fromUrl)) {
+          failed.set(fromUrl, attributes.error.message);
+          modules.delete(moduleKey(fromUrl, "javascript"));
+        } else {
+          modules.set(
+            moduleKey(fromUrl, "javascript"),
+            throwingModule(attributes.error.name, attributes.error.message),
+          );
+          lexCache.delete(fromUrl);
+        }
+        return;
+      }
+      const requestedType: ModuleType = attributes?.moduleType ?? "javascript";
       const specifier = imp.n ?? (isDynamic ? constSpecifier(body.slice(imp.s, imp.e)) : undefined);
       if (!specifier) continue;
       const resolved = resolveModule(specifier, responseUrlByRequest.get(fromUrl) ?? fromUrl);
@@ -1209,7 +1492,7 @@ export async function walkModuleGraph({
             `(imported from ${fromUrl}): the document's import map ` +
             `does not remap it to a URL, or blocks it.`,
         );
-        modules.delete(fromUrl);
+        modules.delete(moduleKey(fromUrl, "javascript"));
         return;
       }
       // A static data: import is baked like an http(s) one, under a synthetic registry name; the
@@ -1224,10 +1507,10 @@ export async function walkModuleGraph({
           `Failed to load module "${specifier}" (imported from ${fromUrl}): ` +
             `${resolved} is not an http(s) module URL.`,
         );
-        modules.delete(fromUrl);
+        modules.delete(moduleKey(fromUrl, "javascript"));
         return;
       }
-      if (modules.has(resolved) || failed.has(resolved)) continue;
+      if (modules.has(moduleKey(resolved, requestedType)) || failed.has(resolved)) continue;
       // A data: URL has no path; its payload is source, not a file name.
       if (!dataModule && /\.wasm$/i.test(new URL(resolved).pathname)) {
         failed.set(
@@ -1266,12 +1549,13 @@ export async function walkModuleGraph({
         importerDynFanout: isDynamic && !named ? dynFanout : 0,
         viaRegistry: childViaReg,
         ...(named ? { namedByDoc: true } : {}),
+        moduleType: requestedType,
       });
     }
   };
 
   for (const seedUrl of classicSeeds) {
-    if (!modules.has(seedUrl) && !failed.has(seedUrl)) {
+    if (!modules.has(moduleKey(seedUrl, "javascript")) && !failed.has(seedUrl)) {
       viaDyn.set(seedUrl, false);
       depthOf.set(seedUrl, 0);
       queue.push({
@@ -1281,6 +1565,7 @@ export async function walkModuleGraph({
         depth: 0,
         importerDynFanout: 0,
         viaRegistry: false,
+        moduleType: "javascript",
       });
     }
   }
@@ -1300,7 +1585,7 @@ export async function walkModuleGraph({
       }
       if (d.integrity) integrityByUrl.set(entryUrl, d.integrity);
       if (d.nonce) nonceByUrl.set(entryUrl, d.nonce);
-      if (!modules.has(entryUrl) && !failed.has(entryUrl)) {
+      if (!modules.has(moduleKey(entryUrl, "javascript")) && !failed.has(entryUrl)) {
         viaDyn.set(entryUrl, false);
         depthOf.set(entryUrl, 0);
         queue.push({
@@ -1310,6 +1595,7 @@ export async function walkModuleGraph({
           depth: 0,
           importerDynFanout: 0,
           viaRegistry: false,
+          moduleType: "javascript",
         });
       }
     } else {
@@ -1320,10 +1606,10 @@ export async function walkModuleGraph({
       depthOf.set(entryUrl, 0);
       const rawBody = d.body ?? "";
       const body = maybeWrapInlineModule(rawBody, entryUrl);
-      modules.set(entryUrl, body);
+      modules.set(moduleKey(entryUrl, "javascript"), body);
       bakedBytes += body.length;
       d.prefetchedSource = body;
-      lexed.add(entryUrl);
+      lexed.add(moduleKey(entryUrl, "javascript"));
       crawlImports(entryUrl, body);
     }
   }
@@ -1332,7 +1618,7 @@ export async function walkModuleGraph({
     // The pin binds every fetch of the url, including one an entry's import already queued.
     if (integrity && !integrityByUrl.has(url)) integrityByUrl.set(url, integrity);
     if (nonce && !nonceByUrl.has(url)) nonceByUrl.set(url, nonce);
-    if (modules.has(url) || failed.has(url)) continue;
+    if (modules.has(moduleKey(url, "javascript")) || failed.has(url)) continue;
     if (depthOf.has(url)) {
       // Promote an already-queued registry route so it and its static children stay non-registry.
       viaDyn.set(url, false);
@@ -1357,6 +1643,7 @@ export async function walkModuleGraph({
       depth: 0,
       importerDynFanout: 0,
       viaRegistry: false,
+      moduleType: "javascript",
       preload: true,
     });
   }
@@ -1364,14 +1651,17 @@ export async function walkModuleGraph({
   const MODULE_FETCH_ATTEMPTS = 3;
   type ModuleFetchResult =
     | { ok: true; body: string; moduleType: ModuleType; responseUrl: string }
-    | { ok: false; error: string };
+    | { ok: false; error: string; reason?: ScriptBlockReason };
 
   const isTransientFetchError = (error: string): boolean =>
     /aborted|abort|connection|network connection lost|reset|HTTP 5\d\d|timed out|timeout/i.test(
       error,
     );
 
-  const attemptFetchModuleBody = async (url: string): Promise<ModuleFetchResult> => {
+  const attemptFetchModuleBody = async (
+    url: string,
+    expectedModuleType: ModuleType,
+  ): Promise<ModuleFetchResult> => {
     let fetchUrl = url;
     if (gate) {
       const pre = await checkScriptBeforeFetch(gate, {
@@ -1463,7 +1753,12 @@ export async function walkModuleGraph({
         ignoreBOM: false,
       }).decode(capped.bytes);
       const verdict = await checkScriptResponse(
-        { url, integrity, module: true },
+        {
+          url,
+          integrity,
+          module: true,
+          ...(expectedModuleType === "javascript" ? {} : { expectedModuleType }),
+        },
         {
           contentType: res.headers.get("content-type"),
           contentTypeOptions: res.headers.get(KITESURF_NOSNIFF_HEADER),
@@ -1475,6 +1770,7 @@ export async function walkModuleGraph({
         return {
           ok: false,
           error: verdict.message ?? `module blocked by policy: ${url}`,
+          reason: verdict.reason,
         };
       }
       return {
@@ -1494,16 +1790,19 @@ export async function walkModuleGraph({
     }
   };
 
-  const fetchModuleBody = async (url: string): Promise<ModuleFetchResult> => {
+  const fetchModuleBody = async (
+    url: string,
+    expectedModuleType: ModuleType,
+  ): Promise<ModuleFetchResult> => {
     // One attempt for an asset url: a failure only costs it the stub, so retrying would hold a
     // fetch slot for up to three timeouts on a dead file.
-    if (isAssetExtension(url)) return attemptFetchModuleBody(url);
+    if (isAssetExtension(url)) return attemptFetchModuleBody(url, expectedModuleType);
     let last: ModuleFetchResult = {
       ok: false,
       error: `module fetch not attempted for ${url}`,
     };
     for (let attempt = 1; attempt <= MODULE_FETCH_ATTEMPTS; attempt++) {
-      last = await attemptFetchModuleBody(url);
+      last = await attemptFetchModuleBody(url, expectedModuleType);
       if (last.ok || !isTransientFetchError(last.error)) return last;
       if (attempt < MODULE_FETCH_ATTEMPTS) {
         const base = MODULE_FETCH_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
@@ -1519,23 +1818,45 @@ export async function walkModuleGraph({
     fetched: { body: string; moduleType: ModuleType; responseUrl: string },
   ): boolean => {
     responseUrlByRequest.set(url, fetched.responseUrl);
+    const key = moduleKey(url, fetched.moduleType);
     if (fetched.moduleType === "json") {
       try {
-        jsonModules.set(url, JSON.parse(fetched.body));
+        jsonModules.set(key, JSON.parse(fetched.body));
       } catch (e) {
+        // A JSON module that does not parse rejects its import with a SyntaxError. Baking the
+        // throw keeps that type: an unbaked registry name would fail with workerd's "not found".
+        // An asset url keeps the side-effect stub instead, as a rejected fetch does.
         const msg = e instanceof Error ? e.message : String(e);
-        failed.set(url, `JSON module ${url} did not parse: ${msg}`);
-        return false;
+        const failure = `JSON module ${url} did not parse: ${msg}`;
+        if (isAssetExtension(url)) {
+          failed.set(url, failure);
+          return false;
+        }
+        modules.set(key, throwingModule("SyntaxError", failure));
+        jsonThrowing.add(key);
+        bakedBytes += fetched.body.length + dataUrlBakeBytes(url);
+        lexed.add(key);
+        return true;
       }
-      modules.set(url, fetched.body);
+      modules.set(key, fetched.body);
       bakedBytes += fetched.body.length + dataUrlBakeBytes(url);
-      lexed.add(url);
+      lexed.add(key);
       return true;
     }
-    modules.set(url, fetched.body);
+    if (fetched.moduleType === "text") {
+      // A text module's default export is its UTF-8 decoded body. Baking it as JavaScript keeps
+      // workerd from having to understand a `type: "text"` import attribute, which it rejects.
+      const source = `export default ${JSON.stringify(fetched.body)};\n`;
+      modules.set(key, source);
+      textModules.add(key);
+      bakedBytes += source.length + dataUrlBakeBytes(url);
+      lexed.add(key);
+      return true;
+    }
+    modules.set(key, fetched.body);
     bakedBytes += fetched.body.length + dataUrlBakeBytes(url);
-    if (!lexed.has(url)) {
-      lexed.add(url);
+    if (!lexed.has(key)) {
+      lexed.add(key);
       crawlImports(url, fetched.body);
     }
     return true;
@@ -1543,10 +1864,25 @@ export async function walkModuleGraph({
 
   const recordFetchFailure = (url: string, error: string, preload?: true): void => {
     if (isAssetExtension(url)) {
-      modules.set(url, ASSET_IMPORT_STUB);
+      modules.set(moduleKey(url, "javascript"), ASSET_IMPORT_STUB);
     } else if (!preload) {
       failed.set(url, error);
     }
+  };
+
+  // A dynamic import site that asked for JavaScript must reject with a TypeError when it gets no
+  // JavaScript module: workerd answers an unbaked name with `Error: Module not found`, so the
+  // site would reject with the wrong type. Baking the throw under the JavaScript key gives the
+  // post-walk rewrite a name; a JSON or text bake of the URL stays for another import.
+  const bakeJavaScriptTypeError = (item: WalkQueueItem, message: string): void => {
+    if (!item.isDynamic && !classicSeeds.has(item.url)) return;
+    if (item.moduleType !== "javascript") return;
+    // An asset URL keeps its side-effect stub, as for a rejected fetch: a page imports a
+    // stylesheet or an image for its side effect, not for a JavaScript namespace.
+    if (isAssetExtension(item.url)) return;
+    const key = moduleKey(item.url, "javascript");
+    modules.set(key, throwingModule("TypeError", message));
+    lexed.add(key);
   };
 
   let walkStartedAt = Date.now();
@@ -1569,8 +1905,11 @@ export async function walkModuleGraph({
     for (const f of w) f();
   };
 
+  // A text module is capped and budgeted like a dynamic one: a page can request any file as text,
+  // so a static text import must not bypass the per-module ceiling or the bake budget.
   const overBudget = (item: WalkQueueItem): boolean =>
-    (item.isDynamic || item.url.startsWith("data:")) && bakedBytes >= BAKE_BUDGET_BYTES;
+    (item.isDynamic || item.moduleType === "text" || item.url.startsWith("data:")) &&
+    bakedBytes >= BAKE_BUDGET_BYTES;
 
   const itemClass = (item: WalkQueueItem): number =>
     !item.isDynamic ? 0 : item.importerDynFanout > FANOUT_REGISTRY_THRESHOLD ? 2 : 1;
@@ -1585,15 +1924,16 @@ export async function walkModuleGraph({
         return inflight > 0 ? "wait" : "done";
       }
       const url = item.url;
+      const key = moduleKey(url, item.moduleType);
       if (failed.has(url)) continue;
-      if (inflightUrls.has(url)) {
+      if (inflightUrls.has(key)) {
         keep.push(item);
         continue;
       }
-      if (modules.has(url)) {
-        if (!lexed.has(url)) {
-          lexed.add(url);
-          crawlImports(url, modules.get(url)!);
+      if (modules.has(key)) {
+        if (!lexed.has(key)) {
+          lexed.add(key);
+          crawlImports(url, modules.get(key)!);
         }
         continue;
       }
@@ -1621,7 +1961,10 @@ export async function walkModuleGraph({
     if (best) {
       return {
         ...best,
-        sizeCapped: best.isDynamic || (best.importer === null && classicSeeds.has(best.url)),
+        sizeCapped:
+          best.isDynamic ||
+          best.moduleType === "text" ||
+          (best.importer === null && classicSeeds.has(best.url)),
       };
     }
     return inflight > 0 || !classicsDone ? "wait" : "done";
@@ -1661,7 +2004,7 @@ export async function walkModuleGraph({
           }
           for (const seedUrl of classicSeeds) {
             if (prevSeeds.has(seedUrl)) continue;
-            if (!modules.has(seedUrl) && !failed.has(seedUrl)) {
+            if (!modules.has(moduleKey(seedUrl, "javascript")) && !failed.has(seedUrl)) {
               viaDyn.set(seedUrl, false);
               depthOf.set(seedUrl, 0);
               queue.push({
@@ -1671,6 +2014,7 @@ export async function walkModuleGraph({
                 depth: 0,
                 importerDynFanout: 0,
                 viaRegistry: false,
+                moduleType: "javascript",
               });
             }
           }
@@ -1701,23 +2045,33 @@ export async function walkModuleGraph({
         await new Promise<void>((r) => waiters.push(r));
         continue;
       }
+      const key = moduleKey(item.url, item.moduleType);
       inflight++;
-      inflightUrls.add(item.url);
+      inflightUrls.add(key);
       let result: ModuleFetchResult;
       try {
-        result = await fetchModuleBody(item.url);
+        result = await fetchModuleBody(item.url, item.moduleType);
       } finally {
-        inflightUrls.delete(item.url);
+        inflightUrls.delete(key);
         inflight--;
         notifyAll();
       }
       totalFetches++;
       if (!result.ok) {
         recordFetchFailure(item.url, result.error, item.preload);
+        if (result.reason === "mime") bakeJavaScriptTypeError(item, result.error);
       } else if (item.sizeCapped && result.body.length > MAX_DYNAMIC_MODULE_BYTES) {
         oversizedDynamicSkipped++;
         sizeSkipped.add(item.url);
       } else if (!overBudget(item)) {
+        if (result.moduleType !== "javascript") {
+          const kind = result.moduleType === "json" ? "JSON" : "text";
+          bakeJavaScriptTypeError(
+            item,
+            `Failed to load module script: expected a JavaScript module script but the ` +
+              `server responded with a ${kind} module for '${item.url}'.`,
+          );
+        }
         storeFetched(item.url, result);
       }
     }
@@ -1742,7 +2096,7 @@ export async function walkModuleGraph({
     let composeBase: string | null = null;
     let nameMap: Record<string, string> | null = null;
     let hashMap: Record<string, string> | null = null;
-    for (const [url, body] of modules) {
+    for (const [key, body] of modules) {
       const uIdx = body.search(/\.u\s*=/);
       if (uIdx < 0) continue;
       const win = body.slice(uIdx, uIdx + MAX_WEBPACK_COMPOSER_SCAN_CHARS);
@@ -1762,7 +2116,7 @@ export async function walkModuleGraph({
       if (maps.length === 0) continue;
       nameMap = maps.length >= 2 ? maps[0]! : null;
       hashMap = maps[maps.length - 1]!;
-      composeBase = url;
+      composeBase = keyUrl(key);
       break;
     }
     const webpackBase = composeBase;
@@ -1792,7 +2146,7 @@ export async function walkModuleGraph({
           while (queue.length > 0 && wave2.length < WALK_CONCURRENCY) {
             const item = queue.shift()!;
             if (
-              modules.has(item.url) ||
+              modules.has(moduleKey(item.url, item.moduleType)) ||
               failed.has(item.url) ||
               overBudget(item) ||
               (item.isDynamic && pastDeadline())
@@ -1804,7 +2158,7 @@ export async function walkModuleGraph({
           if (wave2.length === 0) continue;
           const drained = await Promise.all(
             wave2.map(async (item) => {
-              const r = await fetchModuleBody(item.url);
+              const r = await fetchModuleBody(item.url, item.moduleType);
               totalFetches++;
               return { item, r };
             }),
@@ -1832,7 +2186,9 @@ export async function walkModuleGraph({
               `./${name}.${hash}.js`,
               responseUrlByRequest.get(webpackBase) ?? webpackBase,
             );
-            return resolved && !modules.has(resolved) && !failed.has(resolved)
+            return resolved &&
+              !modules.has(moduleKey(resolved, "javascript")) &&
+              !failed.has(resolved)
               ? { id, url: resolved }
               : null;
           })
@@ -1840,7 +2196,7 @@ export async function walkModuleGraph({
         if (wave.length === 0) continue;
         const results = await Promise.all(
           wave.map(async ({ url }) => {
-            const r = await fetchModuleBody(url);
+            const r = await fetchModuleBody(url, "javascript");
             totalFetches++;
             return { url, result: r };
           }),
@@ -1881,7 +2237,10 @@ export async function walkModuleGraph({
         if (imp.t !== 1 || !imp.n) continue;
         const resolved = resolveStatic(imp.n, responseUrlByRequest.get(url) ?? url);
         if (!resolved) continue;
-        if (!modules.has(resolved) || !staticDepsComplete(resolved)) {
+        if (
+          !modules.has(moduleKey(resolved, importAttributes(imp).moduleType)) ||
+          !staticDepsComplete(resolved)
+        ) {
           completeness.set(url, false);
           return false;
         }
@@ -1892,9 +2251,11 @@ export async function walkModuleGraph({
       changed = false;
       completeness = new Map();
       for (const root of dynamicRoots) {
-        if (!modules.has(root) || viaDyn.get(root) === false) continue;
+        // Only the JavaScript bake has a static dependency graph to check; a text or JSON bake of
+        // the same URL is a separate module and stays.
+        if (!modules.has(moduleKey(root, "javascript")) || viaDyn.get(root) === false) continue;
         if (!staticDepsComplete(root)) {
-          modules.delete(root);
+          modules.delete(moduleKey(root, "javascript"));
           evictedCount++;
           changed = true;
         }
@@ -1902,30 +2263,44 @@ export async function walkModuleGraph({
     }
     const reachable = new Set<string>();
     const stack: string[] = [];
-    const pushRoot = (u: string | null | undefined): void => {
-      if (u && modules.has(u) && !reachable.has(u)) {
-        reachable.add(u);
-        stack.push(u);
+    const pushRoot = (key: string | null | undefined): void => {
+      if (key && modules.has(key) && !reachable.has(key)) {
+        reachable.add(key);
+        stack.push(key);
       }
     };
-    for (const d of moduleEntries) pushRoot(d.resolvedSrc);
-    for (const s of classicSeeds) pushRoot(s);
-    for (const c of webpackChunkUrls) pushRoot(c);
+    for (const d of moduleEntries) {
+      pushRoot(d.resolvedSrc ? moduleKey(d.resolvedSrc, "javascript") : null);
+    }
+    for (const s of classicSeeds) pushRoot(moduleKey(s, "javascript"));
+    for (const c of webpackChunkUrls) pushRoot(moduleKey(c, "javascript"));
     while (stack.length > 0) {
-      const url = stack.pop()!;
+      const key = stack.pop()!;
+      // A JSON record and a baked text module have no imports of their own.
+      if (keyType(key) !== "javascript") continue;
+      const url = keyUrl(key);
+      const body = modules.get(key)!;
       for (const imp of lexCache.get(url) ?? []) {
         if (imp.t !== 1 && imp.t !== 2) continue;
-        const spec =
-          imp.n ??
-          (imp.t === 2 ? constSpecifier(modules.get(url)!.slice(imp.s, imp.e)) : undefined);
+        const spec = imp.n ?? (imp.t === 2 ? constSpecifier(body.slice(imp.s, imp.e)) : undefined);
         if (!spec) continue;
         const resolved = resolveStatic(spec, responseUrlByRequest.get(url) ?? url);
-        if (resolved) pushRoot(resolved);
+        if (!resolved) continue;
+        pushRoot(
+          moduleKey(
+            resolved,
+            imp.t === 1
+              ? importAttributes(imp).moduleType
+              : dynamicRequestedType(body, imp) === "json"
+                ? "json"
+                : "javascript",
+          ),
+        );
       }
     }
-    for (const u of [...modules.keys()]) {
-      if (!reachable.has(u) && viaDyn.get(u) === true) {
-        modules.delete(u);
+    for (const key of [...modules.keys()]) {
+      if (!reachable.has(key) && viaDyn.get(keyUrl(key)) === true) {
+        modules.delete(key);
         prunedCount++;
       }
     }
@@ -1935,17 +2310,19 @@ export async function walkModuleGraph({
   // JSON) keeps the side-effect stub, as a rejected fetch does. Its cached lex of the failed body
   // would otherwise be spliced into the stub by the rewrite pass.
   for (const url of [...failed.keys()]) {
-    if (!isAssetExtension(url) || modules.has(url)) continue;
+    if (!isAssetExtension(url) || hasModuleUrl(url)) continue;
     failed.delete(url);
     lexCache.delete(url);
-    modules.set(url, ASSET_IMPORT_STUB);
+    modules.set(moduleKey(url, "javascript"), ASSET_IMPORT_STUB);
   }
 
   // A missing static dependency makes every importing module fail, even if a registry alias
   // could otherwise satisfy its native import under a different URL.
   const staticImporters = new Map<string, Set<string>>();
   const missingStatic = new Map<string, string>();
-  for (const [fromUrl] of modules) {
+  for (const key of modules.keys()) {
+    if (keyType(key) !== "javascript") continue;
+    const fromUrl = keyUrl(key);
     for (const imp of lexCache.get(fromUrl) ?? []) {
       if (imp.t !== 1 || !imp.n) continue;
       const resolved = resolveModule(imp.n, responseUrlByRequest.get(fromUrl) ?? fromUrl);
@@ -1953,7 +2330,10 @@ export async function walkModuleGraph({
       const importers = staticImporters.get(resolved) ?? new Set<string>();
       importers.add(fromUrl);
       staticImporters.set(resolved, importers);
-      if (!modules.has(resolved) && !missingStatic.has(fromUrl)) {
+      if (
+        !modules.has(moduleKey(resolved, importAttributes(imp).moduleType)) &&
+        !missingStatic.has(fromUrl)
+      ) {
         missingStatic.set(fromUrl, resolved);
       }
     }
@@ -1962,7 +2342,7 @@ export async function walkModuleGraph({
   for (const fromUrl of incomplete) {
     const dependency = missingStatic.get(fromUrl);
     if (!dependency) continue;
-    modules.delete(fromUrl);
+    modules.delete(moduleKey(fromUrl, "javascript"));
     failed.set(
       fromUrl,
       `Failed to load static module ${diagnosticUrl(dependency)} imported from ${diagnosticUrl(fromUrl)}`,
@@ -1974,12 +2354,37 @@ export async function walkModuleGraph({
     }
   }
 
-  const registryNames = assignModuleRegistryNames(modules.keys());
-  const registryName = (url: string): string => registryNames.get(url) ?? url;
+  // One registry name per baked module. A URL baked as two module types takes the base name for
+  // JavaScript and a `.__ks_query_N` variant for the other, the form assignModuleRegistryNames
+  // already uses for ?query collisions. A variant name means a classic script's literal import()
+  // has to be pointed at the name of the record it requested.
+  const bakedUrls = [...new Set([...modules.keys()].map(keyUrl))];
+  const registryNames = assignModuleRegistryNames(bakedUrls);
+  const bakedNames = new Map<string, string>();
+  const occupiedNames = new Set<string>(bakedUrls);
+  for (const url of bakedUrls) occupiedNames.add(registryNames.get(url) ?? url);
+  let bakedVariant = false;
+  for (const url of bakedUrls) {
+    const base = registryNames.get(url) ?? url;
+    let assigned = 0;
+    for (const moduleType of ["javascript", "json", "text"] as const) {
+      const key = moduleKey(url, moduleType);
+      if (!modules.has(key)) continue;
+      const name = assigned === 0 ? base : variantRegistryName(base, occupiedNames);
+      if (assigned > 0) bakedVariant = true;
+      occupiedNames.add(name);
+      bakedNames.set(key, name);
+      assigned++;
+    }
+  }
+  // The resolver alias maps a requested URL to the module a native import should load: the
+  // JavaScript bake when there is one, else the JSON record, else the text bake.
+  const bakedName = (url: string, moduleType: ModuleType): string =>
+    bakedNames.get(moduleKey(url, moduleType)) ?? url;
 
-  for (const u of [...sizeSkipped]) if (modules.has(u)) sizeSkipped.delete(u);
+  for (const u of [...sizeSkipped]) if (hasModuleUrl(u)) sizeSkipped.delete(u);
 
-  if (registryNames.size > 0 || sizeSkipped.size > 0) {
+  if (registryNames.size > 0 || sizeSkipped.size > 0 || bakedVariant || jsonThrowing.size > 0) {
     for (const d of [...out, ...insertedOut]) {
       if (d.kind === "module") continue;
       const field = d.src ? "prefetchedSource" : "body";
@@ -2006,6 +2411,15 @@ export async function walkModuleGraph({
         } catch {
           continue;
         }
+        const requestedType = dynamicRequestedType(source, imp);
+        if (requestedType === "other") {
+          rewrites.push({
+            ss: imp.ss,
+            se: imp.se,
+            text: runtimeImportCall(source, imp, JSON.stringify(base), absolute),
+          });
+          continue;
+        }
         if (sizeSkipped.has(absolute)) {
           rewrites.push({
             ss: imp.ss,
@@ -2014,8 +2428,15 @@ export async function walkModuleGraph({
           });
           continue;
         }
-        const name = registryNames.get(absolute);
-        if (name) rewrites.push({ ss: imp.s, se: imp.e, text: JSON.stringify(name) });
+        const key = moduleKey(absolute, requestedType === "json" ? "json" : "javascript");
+        const name = bakedNames.get(key);
+        if (name && jsonThrowing.has(key)) {
+          // The JSON bake is a JS record that throws: a `type: "json"` import of it fails with
+          // workerd's "not of type json", so the whole call drops the attribute.
+          rewrites.push({ ss: imp.ss, se: imp.se, text: `import(${JSON.stringify(name)})` });
+        } else if (name) {
+          rewrites.push({ ss: imp.s, se: imp.e, text: JSON.stringify(name) });
+        }
       }
       let rewritten = source;
       for (const rw of rewrites.sort((a, b) => b.ss - a.ss)) {
@@ -2028,8 +2449,11 @@ export async function walkModuleGraph({
   let deferredCount = 0;
   const literalRange = (imp: LexedImport): { ss: number; se: number } =>
     imp.t === 1 ? { ss: imp.s - 1, se: imp.e + 1 } : { ss: imp.s, se: imp.e };
-  for (const [fromUrl, body] of [...modules.entries()]) {
-    if (jsonModules.has(fromUrl)) continue;
+  for (const [fromKey, body] of [...modules.entries()]) {
+    // A JSON record and a baked text module have no imports to rewrite, and their bodies are not
+    // JavaScript to lex.
+    if (jsonModules.has(fromKey) || textModules.has(fromKey)) continue;
+    const fromUrl = keyUrl(fromKey);
     let imports: ReturnType<typeof lexerParse>[0] | undefined = lexCache.get(fromUrl);
     if (!imports) {
       try {
@@ -2044,8 +2468,9 @@ export async function walkModuleGraph({
     // sites call one appended, hoisted function, so the bake holds the URL once, not once per site.
     const refFunction = unusedIdentifier(body, "__ks_module_url");
     const siteRef = `${refFunction}()`;
+    const fromName = bakedNames.get(fromKey) ?? fromUrl;
     let syntheticImportMeta: string | undefined;
-    if (registryName(fromUrl) !== responseUrl) {
+    if (fromName !== responseUrl) {
       syntheticImportMeta = unusedIdentifier(body, "__ks_import_meta");
     }
     const rewrites: { ss: number; se: number; text: string }[] = [];
@@ -2058,16 +2483,37 @@ export async function walkModuleGraph({
     };
     for (const imp of imports) {
       if (imp.t === 2) {
+        // An options argument carries import attributes. A json request can stay a native
+        // import, as can options that declare no type; text and every other type go to the
+        // runtime loader, which validates them.
+        const requestedType = dynamicRequestedType(body, imp);
+        if (requestedType === "other") {
+          toRuntimeLoader(imp);
+          deferredCount++;
+          continue;
+        }
         const spec = imp.n ?? constSpecifier(body.slice(imp.s, imp.e));
         if (!spec && imp.d > -1) toRuntimeLoader(imp);
         if (!spec) continue;
 
+        const targetType: ModuleType = requestedType === "json" ? "json" : "javascript";
         const resolved = resolveModule(spec, responseUrl);
-        const registryResolved = resolved && modules.has(resolved) ? registryName(resolved) : null;
-        if (
-          registryResolved !== null &&
-          !nativelyResolvesTo(spec, registryName(fromUrl), registryResolved)
-        ) {
+        const targetKey = resolved === null ? null : moduleKey(resolved, targetType);
+        const registryResolved =
+          resolved && modules.has(moduleKey(resolved, targetType))
+            ? bakedName(resolved, targetType)
+            : null;
+        if (registryResolved !== null && targetKey !== null && jsonThrowing.has(targetKey)) {
+          // The JSON bake is a JS record that throws: a `type: "json"` import of it fails with
+          // workerd's "not of type json", so the whole call drops the attribute.
+          rewrites.push({
+            ss: imp.ss,
+            se: imp.se,
+            text: `import(${JSON.stringify(registryResolved)})`,
+          });
+          continue;
+        }
+        if (registryResolved !== null && !nativelyResolvesTo(spec, fromName, registryResolved)) {
           rewrites.push({ ...literalRange(imp), text: JSON.stringify(registryResolved) });
         }
         if (registryResolved !== null) continue;
@@ -2093,11 +2539,20 @@ export async function walkModuleGraph({
       }
 
       if (imp.t !== 1 || !imp.n) continue;
+      const attributes = importAttributes(imp);
       const resolved = resolveModule(imp.n, responseUrl);
       if (!resolved) continue;
-      const registryResolved = registryName(resolved);
-      if (!nativelyResolvesTo(imp.n, registryName(fromUrl), registryResolved)) {
+      const registryResolved = bakedName(resolved, attributes.moduleType);
+      if (!nativelyResolvesTo(imp.n, fromName, registryResolved)) {
         rewrites.push({ ...literalRange(imp), text: JSON.stringify(registryResolved) });
+      }
+      // workerd rejects `type: "text"` on a native import; a baked text module is plain
+      // JavaScript, so its attribute clause is dropped. es-module-lexer reports `a` only for a
+      // well-formed clause, so the clause is found by scanning past the specifier: a trailing
+      // comma or an `assert` clause leaves `a` at -1.
+      const clause = importAttributeClause(body, imp);
+      if (clause && (attributes.moduleType === "text" || clause.type === "text")) {
+        rewrites.push({ ss: clause.start, se: clause.end, text: "" });
       }
     }
     if (rewrites.length > 0 || syntheticImportMeta) {
@@ -2126,7 +2581,7 @@ export async function walkModuleGraph({
       } else if (usesSiteRef) {
         b += `\n${refDeclaration}\n`;
       }
-      modules.set(fromUrl, b);
+      modules.set(fromKey, b);
     }
   }
 
@@ -2139,13 +2594,13 @@ export async function walkModuleGraph({
       d.prefetchError = failure;
       continue;
     }
-    const body = modules.get(u);
+    const body = modules.get(moduleKey(u, "javascript"));
     if (body == null) {
       d.prefetchError = `module not in graph after walk: ${u}`;
       continue;
     }
     d.prefetchedSource = body;
-    d.resolvedSrc = registryName(u);
+    d.resolvedSrc = bakedName(u, "javascript");
   }
 
   if (totalFetches > 0 || moduleEntries.length > 0) {
@@ -2174,8 +2629,9 @@ export async function walkModuleGraph({
   }
 
   const additionalModules: Record<string, BakedModule> = {};
-  for (const [u, body] of modules) {
-    additionalModules[registryName(u)] = jsonModules.has(u) ? { json: jsonModules.get(u) } : body;
+  for (const [key, body] of modules) {
+    const name = bakedNames.get(key) ?? keyUrl(key);
+    additionalModules[name] = jsonModules.has(key) ? { json: jsonModules.get(key) } : body;
   }
 
   return {
