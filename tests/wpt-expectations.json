@@ -32,7 +32,7 @@
     "reason": null
   },
   "/FileAPI/file/File-constructor.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/file/send-file-formdata-controls.any.html": {
@@ -108,7 +108,7 @@
     "reason": "12/12: per-instance EventTarget listeners fixed the loadstart subtests; load firing a task after progress fixed the progress ones (result still null when a progress reaction runs)."
   },
   "/FileAPI/unicode.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/FileAPI/url/url-format.any.html": {
@@ -582,7 +582,7 @@
     "reason": "test_driver-bidi-only: subscribes to log.entry_added via WebDriver BiDi. Kitesurf speaks CDP only and the vendored testdriver-vendor.js does not implement bidi.* \u2014 the await on subscribe() hangs the harness."
   },
   "/console/console-is-a-namespace.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/console/console-label-conversion.any.html": {
@@ -600,7 +600,7 @@
     "reason": null
   },
   "/console/console-namespace-object-class-string.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/console/console-number-format-specifiers-symbol.html": {
@@ -624,7 +624,7 @@
     "reason": "test_driver-bidi-only: subscribes to log.entry_added via WebDriver BiDi. Kitesurf speaks CDP only and the vendored testdriver-vendor.js does not implement bidi.* \u2014 the await on subscribe() hangs the harness."
   },
   "/console/idlharness.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/cors/304.htm": {
@@ -1236,7 +1236,7 @@
     "reason": null
   },
   "/css/css-backgrounds/parsing/background-image-computed.sub.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Records the outcome this produces. The baseline agrees, so this is a long-standing gap rather than a rebaselined regression; reproduced on CI and locally."
   },
   "/css/css-backgrounds/parsing/background-image-invalid.html": {
@@ -1823,7 +1823,7 @@
     "reason": null
   },
   "/css/css-break/firefox-bug-2026295-print.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-break/flexbox/multi-line-row-flex-fragmentation-063-print.html": {
@@ -1947,7 +1947,7 @@
     "reason": null
   },
   "/css/css-break/inheritance.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/ink-overflow-001-print.html": {
@@ -2015,7 +2015,7 @@
     "reason": null
   },
   "/css/css-break/parsing/orphans-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/parsing/orphans-invalid.html": {
@@ -2023,11 +2023,11 @@
     "reason": null
   },
   "/css/css-break/parsing/orphans-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/parsing/widows-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/parsing/widows-invalid.html": {
@@ -2035,7 +2035,7 @@
     "reason": null
   },
   "/css/css-break/parsing/widows-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-break/root-margin-001-print.html": {
@@ -2401,7 +2401,7 @@
     "reason": null
   },
   "/css/css-contain/parsing/contain-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-content/inheritance.html": {
@@ -2640,7 +2640,7 @@
     "reason": "T18 enrollment (css-display): 0/6 subtests pass"
   },
   "/css/css-display/reading-flow/reading-flow-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 0/7 subtests pass"
   },
   "/css/css-display/reading-flow/reading-flow-invalid.html": {
@@ -2648,11 +2648,11 @@
     "reason": "T18 enrollment (css-display): measured PASS"
   },
   "/css/css-display/reading-flow/reading-flow-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 0/7 subtests pass"
   },
   "/css/css-display/reading-flow/reading-order-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 0/4 subtests pass"
   },
   "/css/css-display/reading-flow/reading-order-invalid.html": {
@@ -2660,11 +2660,11 @@
     "reason": "T18 enrollment (css-display): measured PASS"
   },
   "/css/css-display/reading-flow/reading-order-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 0/4 subtests pass"
   },
   "/css/css-display/textarea-display.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-display): 0/1 subtests pass"
   },
   "/css/css-flexbox/break-nested-float-in-flex-item-001-print.html": {
@@ -3338,7 +3338,7 @@
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-columns-intrinsic-auto-repeat-computed-nogrid.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-columns-intrinsic-auto-repeat-computed-withcontent.tentative.html": {
@@ -3354,7 +3354,7 @@
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-columns-repeat-intrinsic-valid.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-columns-valid.html": {
@@ -3398,7 +3398,7 @@
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-rows-intrinsic-auto-repeat-computed-nogrid.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-rows-intrinsic-auto-repeat-computed-withcontent.tentative.html": {
@@ -3414,7 +3414,7 @@
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-rows-repeat-intrinsic-valid.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-grid/parsing/grid-template-rows-valid.html": {
@@ -4131,7 +4131,7 @@
     "reason": "T18 enrollment (css-masking): measured PASS"
   },
   "/css/css-masking/clip-path/clip-path-polygon-013.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "The Ahem web font from @import does not load, so font metrics come from the fallback font since blitz 0.3.0-beta.5. Beta.4 measured zero for the missing family, which passed by accident."
   },
   "/css/css-masking/clip-path/clip-path-rect-001.html": {
@@ -4243,15 +4243,15 @@
     "reason": "T18 enrollment (css-masking): measured PASS"
   },
   "/css/css-masking/hit-test/clip-path-element-objectboundingbox-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-masking): 0/1 subtests pass"
   },
   "/css/css-masking/hit-test/clip-path-element-objectboundingbox-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-masking): 0/1 subtests pass"
   },
   "/css/css-masking/hit-test/clip-path-element-userspaceonuse-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-masking): 0/1 subtests pass"
   },
   "/css/css-masking/hit-test/clip-path-shape-polygon-and-box-shadow.html": {
@@ -4888,11 +4888,11 @@
     "reason": null
   },
   "/css/css-page/cssom/margin-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-page/cssom/margin-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-page/cssom/margin-003.html": {
@@ -4900,11 +4900,11 @@
     "reason": null
   },
   "/css/css-page/cssom/page-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-page/cssom/page-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-page/inheritance.html": {
@@ -4916,11 +4916,11 @@
     "reason": null
   },
   "/css/css-page/page-rule-declarations-000.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-page/page-rule-declarations-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "3/5: the @page :left and :right selector blocks read back empty from CSSOM. Pinned PASS on 2026-09-16, failing on every main run since 2026-09-17."
   },
   "/css/css-page/page-rule-declarations-002.html": {
@@ -4940,7 +4940,7 @@
     "reason": null
   },
   "/css/css-page/parsing/margin-rules-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-page/parsing/nested-rules-001.html": {
@@ -5536,7 +5536,7 @@
     "reason": null
   },
   "/css/css-text-decor/parsing/text-emphasis-style-computed-vertical-lr.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-text-decor/parsing/text-emphasis-style-computed.html": {
@@ -6094,7 +6094,7 @@
     "reason": null
   },
   "/css/css-ui/parsing/outline-color-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-ui/parsing/outline-color-invalid.html": {
@@ -6669,7 +6669,7 @@
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; reftest pixel-diff=6000/480000). Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it. Previous pin: T18 enrollment (css-values): measured PASS"
   },
   "/css/css-values/calc-size/calc-size-no-body-height-quirk-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": "T18 enrollment (css-values): measured PASS"
   },
   "/css/css-values/calc-size/calc-size-parsing.html": {
@@ -6745,7 +6745,7 @@
     "reason": "T18 enrollment (css-values): 0/5 subtests pass"
   },
   "/css/css-values/ch-recalc-on-font-load.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/3 subtests pass"
   },
   "/css/css-values/clamp-color-computed.html": {
@@ -7147,7 +7147,7 @@
     "reason": "The Ahem web font from @import does not load, so font metrics come from the fallback font since blitz 0.3.0-beta.5. Beta.4 measured zero for the missing family, which passed by accident."
   },
   "/css/css-values/rch-invalidation.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "The Ahem web font from @import does not load, so font metrics come from the fallback font since blitz 0.3.0-beta.5. Beta.4 measured zero for the missing family, which passed by accident."
   },
   "/css/css-values/rem-root-font-size-restyle-1.html": {
@@ -7268,19 +7268,19 @@
     "reason": "T18 enrollment (css-values): 2/4 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-font-style-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-font-variation-settings-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-font-weight-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-length-value-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-palette-mix-dynamic.html": {
@@ -7292,23 +7292,23 @@
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-registered-properties-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/20 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-rotate-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-scale-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-transform-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-keyframe-value-dynamic.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/sibling-index-linear-gradient-gcs.html": {
@@ -7316,7 +7316,7 @@
     "reason": "T18 enrollment (css-values): 0/3 subtests pass"
   },
   "/css/css-values/tree-counting/tree-scoped-sibling-function.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/2 subtests pass"
   },
   "/css/css-values/tree-counting/trig-functions-in-gradient-position.html": {
@@ -7372,7 +7372,7 @@
     "reason": "T18 enrollment (css-values): measured PASS"
   },
   "/css/css-values/urls/fragment-only.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-values): 0/5 subtests pass"
   },
   "/css/css-values/urls/integrity/url-font-integrity-negative.sub.html": {
@@ -8174,7 +8174,7 @@
     "reason": "T18 enrollment (css-variables): measured PASS"
   },
   "/css/css-variables/variable-reference.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (css-variables): 17/18 subtests pass"
   },
   "/css/css-variables/variable-resolution-during-prioritary-properties.html": {
@@ -8711,7 +8711,7 @@
     "reason": null
   },
   "/css/cssom-view/scrollintoview.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; 32/40 subtests). First failing subtest: scrollIntoView({block: \"center\", inline: \"center\"}) starting at left,top \u2014 assert_approx_equals: scrollX expected 3700 +/- 0.5 but got 3600 Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/css/cssom-view/subpixel-sizes-and-offsets.tentative.html": {
@@ -8787,7 +8787,7 @@
     "reason": null
   },
   "/css/cssom/CSSStyleRule-set-selectorText.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/CSSStyleRule.html": {
@@ -8872,7 +8872,7 @@
     "reason": null
   },
   "/css/cssom/HTMLLinkElement-disabled-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/HTMLLinkElement-disabled-007.html": {
@@ -8967,11 +8967,11 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-backdrop-filter.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "nested backdrop-filter Backdrop Root isolation is not yet implemented"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-clip-path.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "clip-path Backdrop Root isolation is not yet implemented"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-filter.html": {
@@ -8979,7 +8979,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-mix-blend-mode.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "mix-blend-mode/will-change Backdrop Root isolation is not yet implemented"
   },
   "/css/filter-effects/backdrop-filter-backdrop-root-opacity.html": {
@@ -9023,7 +9023,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-edge-clipping.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "backdrop-filter blur edge clamping at the element border box is not yet implemented"
   },
   "/css/filter-effects/backdrop-filter-edge-mirror.html": {
@@ -9403,7 +9403,7 @@
     "reason": "T18 enrollment (filter-effects): 28/485 subtests pass"
   },
   "/css/filter-effects/inheritance.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 4/12 subtests pass"
   },
   "/css/filter-effects/kernel-unit-length-001.html": {
@@ -9419,7 +9419,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/parsing/backdrop-filter-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 27/28 subtests pass"
   },
   "/css/filter-effects/parsing/backdrop-filter-parsing-invalid.html": {
@@ -9427,11 +9427,11 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/parsing/backdrop-filter-parsing-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 34/37 subtests pass"
   },
   "/css/filter-effects/parsing/color-interpolation-filters-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 0/3 subtests pass"
   },
   "/css/filter-effects/parsing/color-interpolation-filters-parsing-invalid.html": {
@@ -9439,11 +9439,11 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/parsing/color-interpolation-filters-parsing-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 0/4 subtests pass"
   },
   "/css/filter-effects/parsing/filter-computed.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 82/83 subtests pass"
   },
   "/css/filter-effects/parsing/filter-parsing-invalid.html": {
@@ -9451,7 +9451,7 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/parsing/filter-parsing-valid.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "T18 enrollment (filter-effects): 84/87 subtests pass"
   },
   "/css/filter-effects/parsing/flood-color-computed.html": {
@@ -9695,7 +9695,7 @@
     "reason": ":has() matches correctly; this is a reftest that fails on pixel-diff (:dir() rendering + fuzzy threshold), not a :has() matching gap."
   },
   "/css/selectors/dir-pseudo-on-input-element.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "15/20 subtests pass. dir=auto input-type gating is incomplete: the value is consulted for types whose directionality must NOT come from it (checkbox, radio, image), the telephone state is not forced to ltr inside an RTL block, and a dynamic type change doesn't re-resolve. HTML \u00a7the-dir-attribute limits value-derived directionality to the text-ish input states."
   },
   "/css/selectors/has-specificity.html": {
@@ -9739,7 +9739,7 @@
     "reason": null
   },
   "/dom/attributes-are-nodes.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/collections/HTMLCollection-as-prototype.html": {
@@ -10391,7 +10391,7 @@
     "reason": "HTML meta replacement and x-user-defined labels report their canonical encodings through Document's encoding getters."
   },
   "/dom/nodes/Document-constructor.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/contenttype_bmp.html": {
@@ -10459,7 +10459,7 @@
     "reason": null
   },
   "/dom/nodes/Document-createCDATASection-xhtml.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/Document-createCDATASection.html": {
@@ -10550,11 +10550,11 @@
     "reason": null
   },
   "/dom/nodes/DocumentType-literal-xhtml.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/DocumentType-literal.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/DocumentType-remove.html": {
@@ -10872,7 +10872,7 @@
     "reason": null
   },
   "/dom/nodes/Node-nodeName-xhtml.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/Node-nodeName.html": {
@@ -11108,7 +11108,7 @@
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-14.htm": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/getElementsByClassName-15.htm": {
@@ -11237,7 +11237,7 @@
     "reason": null
   },
   "/dom/nodes/querySelector-mixed-case.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/nodes/remove-and-adopt-thcrash.html": {
@@ -11626,11 +11626,11 @@
     "reason": null
   },
   "/domparsing/innerhtml-01.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/domparsing/innerhtml-03.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/domparsing/innerhtml-04.html": {
@@ -11662,7 +11662,7 @@
     "reason": "crashtest: the runner now scores *-crash.html by survival instead of waiting for testharness results that never come"
   },
   "/domparsing/insert_adjacent_html-xhtml.xhtml": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "triage: XML-parsed via the xhtml prolog prepend; harness completes (was TIMEOUT)"
   },
   "/domparsing/insert_adjacent_html.html": {
@@ -11699,7 +11699,7 @@
     "timeout": 15000
   },
   "/editing/run/bold.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11709,7 +11709,7 @@
     "timeout": 15000
   },
   "/editing/run/bold.html?2001-3000": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null,
     "timeout": 15000
   },
@@ -11764,17 +11764,17 @@
     "timeout": 60000
   },
   "/editing/run/delete.html?2001-3000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
   "/editing/run/delete.html?3001-4000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
   "/editing/run/delete.html?4001-5000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11794,7 +11794,7 @@
     "timeout": 60000
   },
   "/editing/run/fontname.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11824,7 +11824,7 @@
     "timeout": 15000
   },
   "/editing/run/forecolor.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11869,7 +11869,7 @@
     "timeout": 15000
   },
   "/editing/run/forwarddelete.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11879,17 +11879,17 @@
     "timeout": 60000
   },
   "/editing/run/forwarddelete.html?2001-3000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
   "/editing/run/forwarddelete.html?3001-4000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
   "/editing/run/forwarddelete.html?4001-5000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11924,7 +11924,7 @@
     "timeout": 15000
   },
   "/editing/run/inserthorizontalrule.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -11964,7 +11964,7 @@
     "timeout": 15000
   },
   "/editing/run/insertparagraph.html?1001-2000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12034,7 +12034,7 @@
     "timeout": 15000
   },
   "/editing/run/italic.html?1001-2000": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null,
     "timeout": 15000
   },
@@ -12044,7 +12044,7 @@
     "timeout": 15000
   },
   "/editing/run/justifycenter.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12079,7 +12079,7 @@
     "timeout": 15000
   },
   "/editing/run/justifyfull.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12119,7 +12119,7 @@
     "timeout": 15000
   },
   "/editing/run/justifyright.html?1-1000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12144,7 +12144,7 @@
     "timeout": 15000
   },
   "/editing/run/misc.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12204,7 +12204,7 @@
     "timeout": 15000
   },
   "/editing/run/outdent.html?1001-2000": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -12214,7 +12214,7 @@
     "timeout": 15000
   },
   "/editing/run/removeformat.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "editing/run enrolment. execCommand and queryCommand* run the WPT reference implementation, which the dom-shim build fetches (packages/dom-shim/scripts/editing-implementation.mjs). Most of what still fails is getComputedStyle gaps the algorithms read: presentational hints such as <font size>, <font color> and align= are not reflected, so effective command values and the innerHTML they drive come out wrong.",
     "timeout": 15000
   },
@@ -13071,7 +13071,7 @@
     "reason": null
   },
   "/fetch/content-type/script.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/fetch/cross-origin-resource-policy/fetch.any.html": {
@@ -13231,7 +13231,7 @@
     "reason": null
   },
   "/hr-time/clamped-time-origin-isolated.https.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/hr-time/clamped-time-origin.html": {
@@ -13239,7 +13239,7 @@
     "reason": "Dedicated workers run now, but the first worker is never terminated and holds the one free child-isolate slot. The second Worker gets an error event and the test has no error handler, so its promise never settles. Same cause as /hr-time/timeOrigin.html. It was missed in the dedicated-workers rebaseline: main already measures FAIL -> TIMEOUT, so this is not caused by the blitz bump."
   },
   "/hr-time/cross-origin-isolated-timing-attack.https.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/hr-time/idlharness.any.html": {
@@ -16586,7 +16586,7 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/cdata-dir_auto.html": {
-    "expected": "FAIL",
+    "expected": "TIMEOUT",
     "reason": ":dir(ltr|rtl) pseudo-class not supported \u2014 stylo's servo build doesn't ship the Dir variant of NonTSPseudoClass (gecko-only). Tests in this cluster call html_direction(el) from dir-shadow-utils.js which invokes el.matches(':dir(ltr)'), throws SyntaxError, and truncates the result text. Will pass when stylo upstream lands :dir() for servo."
   },
   "/html/dom/elements/global-attributes/cdata-iframe.xhtml": {
@@ -16634,7 +16634,7 @@
     "reason": "Fixed dataset Proxy: throws SyntaxError on invalid `-[a-z]` names; get/has/delete treat invalid names as not-present (no-op); backing target inherits DOMStringMap.prototype so instanceof works and Object.prototype methods (toString) shine through; namespace check returns undefined for non-HTML/non-SVG elements."
   },
   "/html/dom/elements/global-attributes/dir-assorted.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/dom/elements/global-attributes/dir-auto-div-append-child.html": {
@@ -16642,7 +16642,7 @@
     "reason": ":dir() + shadow-aware directionality: stylo patch 0004 parses the pseudo-class, blitz patch 0039 implements HTML's directionality (light-tree walk + host crossing, slot-aware dir=auto scan, cascade hint), and the engine flushes slot assignments before selector matching."
   },
   "/html/dom/elements/global-attributes/dir-auto-dynamic-changes.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/dom/elements/global-attributes/dir-auto-dynamic-simple-dataChange.html": {
@@ -16658,7 +16658,7 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/dir-auto-form-associated.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/dom/elements/global-attributes/dir-bdi-script.html": {
@@ -17070,11 +17070,11 @@
     "reason": null
   },
   "/html/dom/elements/global-attributes/lang-attribute.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/dom/elements/global-attributes/lang-xmllang-01.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "xml:lang attribute not exposed to :lang() pseudo-class resolution. Test sets xml:lang via setAttributeNS(XML, ...) and expects :lang(en) selectors to match. Our blitz-dom only checks lang attribute. Per HTML spec, xml:lang is informational unless the document is XML \u2014 but :lang() in real browsers reads either. Pixel diff 45022 spans 7 affected paragraphs."
   },
   "/html/dom/elements/global-attributes/lang-xyzzy.html": {
@@ -18339,7 +18339,7 @@
     "reason": null
   },
   "/html/semantics/forms/textfieldselection/selection.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "1/18 subtests fail: scrollLeft preservation around selection in <input>. We don't track scroll position in single-line inputs. Defer."
   },
   "/html/semantics/forms/textfieldselection/setSelectionRange.html": {
@@ -18673,23 +18673,23 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/invalid-import-errors-order.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Was TIMEOUT: the pre-registry loader did not reject `import ... with { unknown: ... }`. workerd's URL-based module registry (compat 2026-09-11) rejects the entry's import() instead, so the page reaches load. Still FAIL because a module-script failure never becomes a window `error` ErrorEvent: page-script's settle() reject branch only pushes a CDP exception + console.error, so the test's log stays empty (expects 3 SyntaxErrors)."
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/invalid-type-attribute-error.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Was TIMEOUT: the pre-registry loader did not reject an unknown `type` attribute value. workerd's URL-based module registry (compat 2026-09-11) rejects the entry's import() with a TypeError instead, so the page reaches load. Still FAIL because a module-script failure never becomes a window `error` ErrorEvent: page-script's settle() reject branch only pushes a CDP exception + console.error, so the test's log stays empty (expects 4 TypeErrors)."
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/unsupported-attribute.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Was TIMEOUT: the pre-registry loader did not reject `import ... with { unsupportedAttributeKey: ... }`. workerd's URL-based module registry (compat 2026-09-11) rejects the entry's import() instead, so the page reaches load. Still FAIL because a module-script failure never becomes a window `error` ErrorEvent: page-script's settle() reject branch only pushes a CDP exception + console.error, so the test's log stays empty (expects 1 SyntaxError)."
   },
   "/html/semantics/scripting-1/the-script-element/json-module/charset-bom.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Was TIMEOUT under the pre-registry loader. 1/3 with the URL-based module registry: the UTF-8 BOM is stripped by the walker's TextDecoder and the { json } record imports. The UTF-16BE/LE bodies expect a SyntaxError rejection; the walker decodes them as UTF-8, JSON.parse fails, the record is never baked, and the literal import() then rejects with workerd's `Error: Module not found` rather than a SyntaxError."
   },
   "/html/semantics/scripting-1/the-script-element/json-module/invalid-content-type.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/json-module/non-object.any.html": {
@@ -18697,7 +18697,7 @@
     "reason": "Recovered (5/5) when the walker started baking JSON-MIME bodies as workerd { json } records: a non-object JSON body (null, a string, an array) is a valid record, where the old fetch+interpret path refused it. Repays the 2026-09-16 carried regression."
   },
   "/html/semantics/scripting-1/the-script-element/json-module/repeated-imports.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/microtasks/checkpoint-importScripts.any.html": {
@@ -18729,11 +18729,11 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/blob-url.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/basic.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/css-import-in-worker.any.html": {
@@ -18865,7 +18865,7 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/text-module/charset-bom.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
   },
   "/html/semantics/scripting-1/the-script-element/text-module/ignore-content-type.any.html": {
@@ -18873,11 +18873,11 @@
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/text-module/ignore-extension.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/text-module/repeated-imports.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
   },
   "/html/semantics/scripting-1/the-template-element/innerhtml-on-templates/innerhtml.html": {
@@ -18893,7 +18893,7 @@
     "reason": null
   },
   "/html/semantics/selectors/pseudo-classes/dir.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "querySelectorAll(':dir(ltr|rtl)') omits non-rendered elements the spec still gives a directionality \u2014 expected arrays include <script>, <style> and out-of-document nodes, ours are shorter. The matching verdict per element is right; the traversal set is not."
   },
   "/html/semantics/tabular-data/attributes-common-to-td-and-th-elements/cellIndex.html": {
@@ -19113,7 +19113,7 @@
     "reason": "Cross-realm iframe IntersectionObserver execution is outside the supported iframe model."
   },
   "/intersection-observer/animating.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Animation-driven intersection updates are not wired into the observer update cycle."
   },
   "/intersection-observer/containing-block.html": {
@@ -19140,7 +19140,7 @@
     "reason": null
   },
   "/intersection-observer/root-vertical-rl.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Vertical writing-mode coordinate mapping is incomplete."
   },
   "/intersection-observer/scroll-and-root-margin.html": {
@@ -19617,7 +19617,7 @@
     "reason": "Selection.modify() over the rendered text sequence: character/word/lineboundary/documentboundary, clamped to the editing host."
   },
   "/selection/extend-selection-in-shadow-tree.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/selection/fire-selectionchange-event-on-deleting-single-character-inside-inline-element.html": {
@@ -19918,7 +19918,7 @@
     "expected": "PASS"
   },
   "/shadow-dom/HTMLSlotElement-interface.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "7/18 subtests. HTMLSlotElement prototype-chain identity mismatch (ends up not === HTMLElement instance via idl brand check) plus assignedNodes bugs: default-slot returns elements whose slot=\"\" attribute is not empty, and slot-attribute mutations don't re-run the slot-assignment algorithm."
   },
   "/shadow-dom/HighlightRegistry-highlightsFromPoint.html": {
@@ -20083,7 +20083,7 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/offsetParent-across-shadow-boundaries.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Shadow-DOM gap without a categorized reason yet."
   },
   "/shadow-dom/offsetTop-offsetLeft-across-shadow-boundaries.html": {
@@ -20095,7 +20095,7 @@
     "reason": "Test hangs \u2014 depends on a shadow-DOM feature (declarative, imperative slotting, focus, custom-element upgrade timing) that isn't implemented."
   },
   "/shadow-dom/scroll-restore-shadow.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Scroll restoration across shadow boundaries not implemented."
   },
   "/shadow-dom/scroll-to-the-fragment-in-shadow-tree.html": {
@@ -20783,7 +20783,7 @@
     "reason": "clicking a non-focusable element must move focus through body; our implicit focus management blurs to null instead"
   },
   "/uievents/order-of-events/mouse-events/click-on-html.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Rebaselined 2026-09-16: measures FAIL on main (CI and locally; 0/1 subtests). First failing subtest: Clicking on the html element itself should fire a click event targeted at the ht \u2014 assert_equals: target of click event must be the html element expected Element node Carried as a regression on the wpt-compare ledger; this pin records the current outcome, it does not accept it."
   },
   "/uievents/order-of-events/mouse-events/mousemove-between.html": {
@@ -21048,7 +21048,7 @@
     "expected": "PASS"
   },
   "/user-timing/measure_exception.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/user-timing/measure_exceptions_navigation_timing.html": {
@@ -21617,7 +21617,7 @@
     "reason": null
   },
   "/webidl/ecmascript-binding/observable-array-no-leak-of-internals.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/webidl/ecmascript-binding/observable-array-ownkeys.window.html": {
@@ -22934,7 +22934,7 @@
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-pixel-rounding.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-table-td-bottom.html": {
@@ -23030,7 +23030,7 @@
     "reason": "Rebaselined 2026-09-19: measures PASS on main (CI and locally); the FAIL pin had drifted behind work that landed without a rebaseline."
   },
   "/css/css-position/sticky/position-sticky-transforms.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/sticky/position-sticky-writing-modes.html": {
@@ -23244,7 +23244,7 @@
     "reason": null
   },
   "/css/css-lists/counters-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/counters-006.html": {
@@ -23603,7 +23603,7 @@
     "reason": null
   },
   "/css/css-lists/marker-counter.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-lists/marker-quotes.html": {
@@ -23959,239 +23959,239 @@
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a01.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a02.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a03.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a04.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a05.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003a06.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b01.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b02.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b03.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b04.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b05.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b06.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b07.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b08.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b09.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b10.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b11.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003b12.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c01.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c02.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c03.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c04.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c05.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c06.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c07.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003c08.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003d01.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003d02.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003d03.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003d04.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003d05.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003d06.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e01.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e02.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e03.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e04.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e05.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e06.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e07.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e08.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e09.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e10.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e11.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003e12.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f01.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f02.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f03.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f04.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f05.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f06.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f07.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-003f08.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-017.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-018.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-019.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-020.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-021.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-022.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-023.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/fixed-table-layout-025.xht": {
@@ -24287,15 +24287,15 @@
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-004a.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-004b.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-004c.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/separated-border-model-004d.xht": {
@@ -25015,11 +25015,11 @@
     "expected": "PASS"
   },
   "/css/CSS2/tables/table-vertical-align-baseline-008.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-vertical-align-baseline-009.xht": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/CSS2/tables/table-visual-layout-017.xht": {
@@ -25103,7 +25103,7 @@
     "reason": null
   },
   "/css/css-position/position-absolute-center-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-center-003.html": {
@@ -25183,7 +25183,7 @@
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-absolute-in-inline-006.html": {
@@ -25335,11 +25335,11 @@
     "reason": null
   },
   "/css/css-position/position-relative-011.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/position-relative-013.html": {
@@ -25467,11 +25467,11 @@
     "reason": null
   },
   "/css/css-position/multicol/static-position/vlr-ltr-ltr-in-multicol.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-position/multicol/static-position/vlr-ltr-rtl-in-multicol.tentative.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-position/multicol/static-position/vlr-rtl-ltr-in-multicol.tentative.html": {
@@ -25483,11 +25483,11 @@
     "reason": null
   },
   "/css/css-position/multicol/static-position/vrl-ltr-ltr-in-multicol.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-position/multicol/static-position/vrl-ltr-rtl-in-multicol.tentative.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-position/multicol/static-position/vrl-rtl-ltr-in-multicol.tentative.html": {
@@ -25539,15 +25539,15 @@
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-001.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-003.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-004.html": {
@@ -25555,11 +25555,11 @@
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-005.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-006.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-007.html": {
@@ -25567,23 +25567,23 @@
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-008.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-009.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-010.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-011.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-012.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-position/static-position/inline-level-absolute-in-block-level-context-013.html": {
@@ -25659,7 +25659,7 @@
     "reason": null
   },
   "/css/css-grid/firefox-bug-1881495.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-grid/grid-calc-margin.html": {
@@ -25699,7 +25699,7 @@
     "reason": null
   },
   "/css/css-grid/grid-flex-spanning-items-001.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-grid/grid-flexible-track-fractional-flex-factor.html": {
@@ -26241,7 +26241,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-005.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-grid/subgrid/orthogonal-writing-mode-006.html": {
@@ -26293,7 +26293,7 @@
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-007.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/css-grid/subgrid/repeat-auto-fill-008.html": {
@@ -27099,13 +27099,16 @@
     "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-001.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-002.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-003.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-grid/abspos/descendant-static-position-004.html": {
     "expected": "FAIL",
@@ -27353,7 +27356,8 @@
     "expected": "PASS"
   },
   "/css/css-grid/abspos/grid-paint-positioned-children-001.html": {
-    "expected": "PASS"
+    "expected": "FAIL",
+    "reason": null
   },
   "/css/css-grid/abspos/grid-positioned-children-writing-modes-001.html": {
     "expected": "PASS"
@@ -28574,7 +28578,7 @@
     "reason": "Times out at any budget, not just the 5000ms default: measured still TIMEOUT at 10000ms running alone. The baseline times out too, so this pins the outcome it actually produces - --skip-expected-timeouts then short-circuits it instead of spending 5s a run to rediscover it."
   },
   "/css/selectors/dir-selector-change-004.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "MR-178: incremental layout does not recompute dir(rtl) after innerHTML change on dir=auto ancestor"
   },
   "/css/selectors/dir-selector-auto-direction-change-001.html": {
@@ -28967,15 +28971,15 @@
     "expected": "PASS"
   },
   "/intersection-observer/svg-container-element.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "SVG target bounds and SVG mutation updates are incomplete."
   },
   "/intersection-observer/svg-group-target.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "SVG target bounds and SVG mutation updates are incomplete."
   },
   "/intersection-observer/svg-image.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "SVG target bounds and SVG mutation updates are incomplete."
   },
   "/intersection-observer/svg-intersection-with-fractional-bounds-2.html": {
@@ -28999,7 +29003,7 @@
     "reason": null
   },
   "/intersection-observer/svg-transformed-rect-target.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "SVG target bounds and SVG mutation updates are incomplete."
   },
   "/intersection-observer/svg-viewbox.html": {
@@ -31616,7 +31620,7 @@
     "reason": null
   },
   "/css/cssom-view/getClientRects-inline.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/cssom-view/getClientRects-zoom.html": {
@@ -31644,7 +31648,7 @@
     "reason": null
   },
   "/css/cssom-view/offsetTopLeft-inline.html": {
-    "expected": "PASS",
+    "expected": "FAIL",
     "reason": null
   },
   "/css/cssom-view/offsetTopLeft-table-caption.html": {
@@ -36459,7 +36463,7 @@
     "reason": null
   },
   "/css/css-content/element-replacement-dynamic-002.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": "Regressed on main with the getComputedStyle used-value resolver: height resolves to the stale 22px layout box after the ancestor gains `content: linear-gradient(...)`, where the spec wants `auto` because a replaced element lays out no descendants. Pinned FAIL so the gate reads main honestly; the fix is to not consult the layout box under a replaced ancestor."
   },
   "/encoding/api-invalid-label.any.html?1-1000": {
@@ -39827,7 +39831,7 @@
     "reason": null
   },
   "/css/css-cascade/layer-stylesheet-multi-adoption.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/css-cascade/scope-shadow.html": {

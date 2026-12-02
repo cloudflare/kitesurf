@@ -1826,8 +1826,13 @@ impl DomHandle {
                 connected = true;
                 break;
             }
-            let Some(node) = doc.get_node(ancestor) else { break };
-            match node.parent_id().or_else(|| node.shadow_root_data().map(|data| data.host)) {
+            let Some(node) = doc.get_node(ancestor) else {
+                break;
+            };
+            match node
+                .parent_id()
+                .or_else(|| node.shadow_root_data().map(|data| data.host))
+            {
                 Some(parent) if parent != ancestor => ancestor = parent,
                 _ => break,
             }
@@ -1839,8 +1844,13 @@ impl DomHandle {
         let mut out = Vec::new();
         let mut stack = vec![(root, 0)];
         while let Some((id, depth)) = stack.pop() {
-            let Some(node) = doc.get_node(id) else { continue };
-            if let Some(data) = node.element_data().filter(|data| *data.namespace() == ns!(html)) {
+            let Some(node) = doc.get_node(id) else {
+                continue;
+            };
+            if let Some(data) = node
+                .element_data()
+                .filter(|data| *data.namespace() == ns!(html))
+            {
                 let local = &*data.name.local;
                 let kind = match local {
                     "iframe" => 0,
@@ -1857,8 +1867,16 @@ impl DomHandle {
                 }
             }
             if depth < MAX_DEPTH {
-                stack.extend(node.children().into_iter().rev().map(|child| (child, depth + 1)));
-                stack.extend(node.attached_shadow_root_id().map(|child| (child, depth + 1)));
+                stack.extend(
+                    node.children()
+                        .into_iter()
+                        .rev()
+                        .map(|child| (child, depth + 1)),
+                );
+                stack.extend(
+                    node.attached_shadow_root_id()
+                        .map(|child| (child, depth + 1)),
+                );
             }
         }
         drop(handles);

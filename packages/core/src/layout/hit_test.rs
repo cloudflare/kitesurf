@@ -396,11 +396,10 @@ impl DomHandle {
         self.element_from_point_impl(x, y, false, false)
     }
 
-    /// Shared body of the `elementFromPoint` entries. `viewport_bound` turns
-    /// on the CSSOM-View viewport check; `flat_tree_text` resolves a hit text
-    /// node through its flat-tree parent (for CDP pointer dispatch on slotted
-    /// text) rather than its DOM parent (which CSSOM-View `elementFromPoint`
-    /// returns).
+    /// Shared body of `elementFromPoint`: `viewport_bound` enables the CSSOM-View
+    /// viewport check; `flat_tree_text` resolves a hit text node through its
+    /// flat-tree parent (CDP pointer dispatch on slotted text) rather than its
+    /// DOM parent (CSSOM-View `elementFromPoint`).
     fn element_from_point_impl(
         &self,
         x: f32,
@@ -451,11 +450,10 @@ impl DomHandle {
         let Some(hit) = doc.hit(x, y) else {
             return fallback;
         };
-        // CSSOM View returns an Element. A text hit reports the inline
-        // formatting root (often the shadow host), so resolve the exact
-        // text node first: its DOM parent is what CSSOM-View returns, while
-        // CDP pointer dispatch walks the flat tree so slotted text activates
-        // the enclosing shadow element.
+        // CSSOM View returns an Element. A text hit reports the inline formatting
+        // root (often the shadow host), so resolve the exact text node first: its
+        // DOM parent serves CSSOM-View, while CDP pointer dispatch walks the flat
+        // tree so slotted text activates the enclosing shadow element.
         let mut id = if hit.is_text {
             doc.dom_caret_from_point(x, y)
                 .map_or(hit.node_id, |(text_id, _)| text_id)
@@ -488,8 +486,7 @@ impl DomHandle {
                     // Only skip `display: contents` `<slot>` elements when stepping out
                     // of slotted text; ordinary `display: contents` elements (e.g. `<a>`)
                     // remain valid event targets for their descendants.
-                    if flat_tree_text && &*ed.name.local == "slot" && is_display_contents(node)
-                    {
+                    if flat_tree_text && &*ed.name.local == "slot" && is_display_contents(node) {
                         match flat_tree_parent(node) {
                             Some(parent) => {
                                 id = parent;

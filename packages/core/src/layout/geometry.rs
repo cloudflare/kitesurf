@@ -1979,11 +1979,10 @@ impl DomHandle {
                     height,
                 });
             }
-            // `op_x`/`op_y` are the offsetParent's border-box origin. CSSOM View measures
-            // from its padding edge, one border inside, so the border is subtracted once.
-            // Exception: a <table> offsetParent's own border is outside its table-box origin
-            // (its clientLeft/clientTop are 0 per CSSOM View), so descendants are measured
-            // from its border-box origin without subtracting border.
+            // `op_x`/`op_y` are the offsetParent's border-box origin; CSSOM View measures from
+            // its padding edge, one border inside. Exception: a <table> offsetParent's border
+            // is outside its table-box origin (clientLeft/clientTop are 0), so descendants
+            // measure from its border-box origin without subtracting border.
             let (padding_x, padding_y) = if is_table_root(op) {
                 (op_x, op_y)
             } else {
