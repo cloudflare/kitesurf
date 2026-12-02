@@ -98,6 +98,7 @@ describe("closeTargetInternal", () => {
         stub,
         warmup: new Promise<never>(() => {}),
         finalUrl: frame.url,
+        contentType: "text/html",
         html: "",
         scriptPolicy: { cspHeaders: [], cspReportOnlyHeaders: [], metaCsp: [] },
         modulePreloadPins: [],
