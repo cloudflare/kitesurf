@@ -6,7 +6,7 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { ShadowRootImpl } from "../collections.js";
+import type { ShadowRootImpl } from "../collections.js";
 import {
   customElementIsValue,
   declarativeShadowRoots,
@@ -76,6 +76,12 @@ function findFlattenedSlottables(slot: HTMLSlotElement, visited = new Set<number
   return result;
 }
 
+function isManualShadowRoot(root: unknown): boolean {
+  if (!root || typeof root !== "object") return false;
+  const id = (root as { _id?: unknown })._id;
+  return typeof id === "number" && shadowRootSlotAssignments.get(id) === "manual";
+}
+
 // Slots take their assigned nodes from the wasm DOM unless assign() replaced
 // them on a manual-assignment root; that list lives in state.ts so init clears it.
 class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
@@ -85,7 +91,7 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   }
   assignedNodes(options?: Idl.AssignedNodesOptions): Idl.Node[] {
     const root = this.getRootNode();
-    if (root instanceof ShadowRootImpl && root.slotAssignment === "manual") {
+    if (isManualShadowRoot(root)) {
       if (!options?.flatten) {
         const manual = manualSlotAssignments.get(this._id);
         if (!manual) return [];
@@ -106,7 +112,7 @@ class HTMLSlotElement extends HTMLElement implements Idl.HTMLSlotElement {
   // https://html.spec.whatwg.org/#dom-slot-assign
   assign(...nodes: Array<Idl.Element | Idl.Text>): void {
     const root = this.getRootNode();
-    if (!(root instanceof ShadowRootImpl) || root.slotAssignment !== "manual") {
+    if (!isManualShadowRoot(root)) {
       throw new DOMException(
         "assign: the slot is not in a manual-assignment shadow root",
         "NotAllowedError",
