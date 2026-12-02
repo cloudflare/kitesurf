@@ -435,7 +435,9 @@ interface InstalledElementMembers
   extends
     Pick<Idl.Element, AriaReflection | "shadowRoot" | "webkitMatchesSelector" | "assignedSlot">,
     EventHandlerAttributes {}
-interface Element extends InstalledElementMembers {}
+interface Element extends InstalledElementMembers {
+  attachShadow(init: Idl.ShadowRootInit): Idl.ShadowRoot;
+}
 
 // Per-interface steps that Element's own algorithms call, so an interface module overrides them
 // instead of element.ts testing for its class (MODULES.md "Initialization dependencies"). Symbol

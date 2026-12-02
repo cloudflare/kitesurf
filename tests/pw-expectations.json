@@ -128,8 +128,8 @@
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "elementhandle-select-text.spec.ts::should select textarea": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-type.spec.ts::should work with number input": {
     "expected": "FAIL",
@@ -404,8 +404,8 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "locator-misc-2.spec.ts::should select textarea": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "locator-misc-2.spec.ts::should take screenshot": {
     "expected": "SKIP",
