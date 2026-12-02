@@ -22,11 +22,13 @@ const html = `<script>
     var root = host.attachShadow({ mode: "open", slotAssignment: "manual" });
     var slot = document.createElement("slot");
     root.appendChild(slot);
-    // A named-assignment root would put this child in the default slot. A
-    // manual root must keep it unassigned until assign() names it.
+    // A named-assignment root would put these children in the default slot. A
+    // manual root must keep them unassigned until assign() names them.
     host.appendChild(document.createElement("span"));
     var node = document.createElement("span");
     var text = document.createTextNode("t");
+    host.appendChild(node);
+    host.appendChild(text);
     var beforeAssign = slot.assignedNodes().length;
     var fired = 0;
     slot.addEventListener("slotchange", function () { fired++; });
