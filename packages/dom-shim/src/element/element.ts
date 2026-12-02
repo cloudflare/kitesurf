@@ -27,6 +27,7 @@ import {
   elementFor,
   isElementNode,
   isFragmentNode,
+  isShadowRootNode,
   scopedQuerySelector,
   scopedQuerySelectorAll,
   filterByQualifiedName,
@@ -91,11 +92,13 @@ import {
   DEFAULT_VIEWPORT_HEIGHT_CSS_PX,
   DEFAULT_VIEWPORT_WIDTH_CSS_PX,
   MAX_SCROLL_CHAIN_HOPS,
+  MAX_NODE_ANCESTOR_HOPS,
   GET_COMPUTED_STYLE_INTERNAL,
 } from "../constants.js";
 import {
   asciiLowercase,
   cssEscape,
+  escapeHtmlText,
   parseCssTextInto,
   cssPropCamelToKebab,
   cssPropToCamel,
@@ -129,6 +132,7 @@ import {
   dropUnwrappedSubtree,
   dropUnwrappedSubtrees,
   releaseAttr,
+  stampOwnerDocument,
 } from "../node-base.js";
 import type { DetachedDocument } from "../document.js";
 import type { HTMLFormElement } from "./forms/form.js";
@@ -213,6 +217,60 @@ function syncParsedAttributeNamespaces(
 const NO_ATTRIBUTES: string[] = [];
 Object.freeze(NO_ATTRIBUTES);
 
+// wasm receives UTF-8, so a lone UTF-16 surrogate in an attribute value reaches the
+// model as U+FFFD. Keep the exact string only for that rare case: reads return it and
+// an ID selector can tell a real U+FFFD from a surrogate that was replaced.
+const exactLoneSurrogateAttrs = new WeakMap<Element, Map<string, string>>();
+
+/** True when `value` contains a high surrogate without a low one, or a bare low surrogate. */
+export function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+// Records the exact value only while it has a lone surrogate; a normal write or a
+// removal clears the entry, so ordinary attributes never allocate.
+export function recordExactAttribute(el: Element, name: string, value: string): void {
+  const exact = exactLoneSurrogateAttrs.get(el);
+  if (!hasLoneSurrogate(value)) {
+    if (exact) {
+      exact.delete(name);
+      if (exact.size === 0) exactLoneSurrogateAttrs.delete(el);
+    }
+    return;
+  }
+  if (exact) {
+    exact.set(name, value);
+  } else {
+    const created = new Map<string, string>();
+    created.set(name, value);
+    exactLoneSurrogateAttrs.set(el, created);
+  }
+}
+
+export function forgetExactAttribute(el: Element, name: string): void {
+  const exact = exactLoneSurrogateAttrs.get(el);
+  if (!exact) return;
+  exact.delete(name);
+  if (exact.size === 0) exactLoneSurrogateAttrs.delete(el);
+}
+
+/** The exact value recorded for a lone-surrogate attribute, or undefined. */
+export function exactAttributeValue(el: Element, name: string): string | undefined {
+  return exactLoneSurrogateAttrs.get(el)?.get(name);
+}
+
 function getFormState(id: number) {
   let s = formState.get(id);
   if (!s) {
@@ -296,12 +354,27 @@ export function parseFragmentInContext(
 // Bind on first use. The `dom` binding is null until initState runs.
 // Older wasm builds do not have these methods, so callers use recordOp instead.
 let domSetAttr: ((nodeId: number, name: string, value: string) => boolean) | null = null;
+let domSetAttrNS:
+  | ((nodeId: number, namespaceUri: string, qualifiedName: string, value: string) => boolean)
+  | null = null;
 let domRemoveAttr: ((nodeId: number, name: string) => boolean) | null = null;
 let domAttrFnsBound = false;
 function ensureDomAttrFns() {
   if (domAttrFnsBound) return;
   domAttrFnsBound = true;
   domSetAttr = dom.setAttribute.bind(dom);
+  // Older wasm builds do not expose the namespaced write.
+  const nsSet = (
+    dom as {
+      setAttributeNS?: (
+        nodeId: number,
+        namespaceUri: string,
+        qualifiedName: string,
+        value: string,
+      ) => boolean;
+    }
+  ).setAttributeNS;
+  domSetAttrNS = typeof nsSet === "function" ? nsSet.bind(dom) : null;
   domRemoveAttr = dom.removeAttribute.bind(dom);
 }
 
@@ -606,6 +679,343 @@ export function fireChangeOnFocusLoss(el: Element | null): void {
   } catch {}
 }
 
+// An XML document (XHTML, SVG, plain XML) serializes and parses innerHTML/outerHTML as XML
+// fragments; every other document uses the HTML serialization and parsing algorithms.
+function isXmlDocument(node: { ownerDocument?: { contentType?: string } | null }): boolean {
+  const doc = node.ownerDocument;
+  return doc != null && doc.contentType !== "text/html";
+}
+
+// Applies an element's xmlns / xmlns:prefix declarations to `bindings`. `undo`
+// records each replaced value so a depth-first walk can restore it on exit.
+function applyXmlNamespaceDeclarations(
+  el: Element,
+  bindings: Map<string, string>,
+  undo?: Array<[string, string | undefined]>,
+): void {
+  for (const name of el.getAttributeNames()) {
+    let prefix: string;
+    // The wasm tree exposes a parsed default xmlns attribute as ":xmlns".
+    if (name === "xmlns" || name === ":xmlns") prefix = "";
+    else if (name.startsWith("xmlns:") && name.length > 6) prefix = name.slice(6);
+    else continue;
+    const value = el.getAttribute(name);
+    if (value === null) continue;
+    if (undo) undo.push([prefix, bindings.get(prefix)]);
+    bindings.set(prefix, value);
+  }
+}
+
+// Restores the bindings an element's declarations replaced when its subtree ends.
+function restoreXmlBindings(
+  bindings: Map<string, string>,
+  undo: Array<[string, string | undefined]>,
+  mark: number,
+): void {
+  while (undo.length > mark) {
+    const entry = undo.pop()!;
+    if (entry[1] === undefined) bindings.delete(entry[0]);
+    else bindings.set(entry[0], entry[1]);
+  }
+}
+
+// XML fragment parsing puts each new element in the namespace its prefix or the
+// default xmlns names in scope. Record that in elemNs, walking the ancestors once
+// and the subtree once. `includeRoot` also resolves the root, for an outerHTML
+// replacement that is already inserted.
+function resolveXmlFragmentNamespaces(root: NodeBase, includeRoot = false): void {
+  const bindings = new Map<string, string>([
+    ["xml", XML_NS],
+    ["xmlns", XMLNS_NS],
+  ]);
+  const undo: Array<[string, string | undefined]> = [];
+  const ancestors: Element[] = [];
+  let cur: NodeBase | DetachedDocument | null = includeRoot ? root.parentNode : root;
+  for (let hops = 0; cur && hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
+    if (isElementNode(cur)) {
+      ancestors.push(cur);
+      cur = cur.parentNode;
+    } else if (isShadowRootNode(cur)) {
+      cur = cur.host;
+    } else {
+      cur = cur.parentNode;
+    }
+  }
+  for (const ancestor of ancestors.reverse()) {
+    applyXmlNamespaceDeclarations(ancestor, bindings);
+  }
+  // Each step either enters a node or unwinds to the binding mark its subtree
+  // started from, which keeps sibling declarations from leaking.
+  const pending: Array<{ id: number } | { restoreTo: number }> = [];
+  if (includeRoot) pending.push({ id: root._id });
+  else for (const childId of dom.childIds(root._id)) pending.push({ id: childId });
+  while (pending.length > 0) {
+    const step = pending.pop();
+    if (!step) break;
+    if ("restoreTo" in step) {
+      restoreXmlBindings(bindings, undo, step.restoreTo);
+      continue;
+    }
+    const el = elementFor(step.id);
+    if (!el) continue;
+    const restoreTo = undo.length;
+    applyXmlNamespaceDeclarations(el, bindings, undo);
+    // tagName uppercases an HTML-namespace qualified name when the owning
+    // document is text/html, which would split "q:t" from its prefix. The wasm
+    // node keeps the parsed name.
+    const qname = String(dom.nodeInfo(step.id)?.localName || el.localName);
+    const colon = qname.indexOf(":");
+    const prefix = colon >= 0 ? qname.slice(0, colon) : null;
+    const declared = bindings.get(prefix === null ? "" : prefix);
+    // No declaration in scope means the default XHTML namespace; xmlns=""
+    // explicitly undeclares it.
+    const ns = declared === undefined ? HTML_NS : declared === "" ? null : declared;
+    elemNs.set(step.id, { qname, ns, viaNS: true });
+    if (ns !== HTML_NS || colon >= 0) fastpathMarkSpecial(step.id);
+    pending.push({ restoreTo });
+    for (const childId of dom.childIds(step.id)) pending.push({ id: childId });
+  }
+}
+
+function xmlError(name: string, message: string): Error {
+  return new (ksGlobal.DOMException || Error)(message, name);
+}
+
+// XML `Char`, minus the lone surrogates a DOMString can still hold.
+// https://www.w3.org/TR/xml/#charsets
+const XML_INVALID_CHAR = /[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
+
+// XML `NameStartChar` and `NameChar` without `:`; the prefix is a separate name part.
+// https://www.w3.org/TR/xml/#NT-NameStartChar
+const XML_NAME_START = /^[\p{L}_]/u;
+const XML_NAME_REST = /^[\p{L}\p{N}\p{Mn}\p{Mc}_.\-\u00B7\u203F\u2040]*$/u;
+
+function isXmlName(name: string): boolean {
+  return XML_NAME_START.test(name) && XML_NAME_REST.test(name.slice(1));
+}
+
+function isXmlQualifiedName(name: string): boolean {
+  const parts = name.split(":");
+  return parts.length <= 2 && parts.every((part) => isXmlName(part));
+}
+
+// A malformed fragment throws before the HTML parser can repair it.
+function xmlFragmentError(): never {
+  throw xmlError("SyntaxError", "The provided markup is not well-formed XML");
+}
+
+function checkXmlText(text: string): void {
+  if (XML_INVALID_CHAR.test(text) || text.includes("]]>")) xmlFragmentError();
+  for (let at = text.indexOf("&"); at >= 0; at = text.indexOf("&", at + 1)) {
+    const end = text.indexOf(";", at + 1);
+    if (end < 0) xmlFragmentError();
+    const reference = text.slice(at + 1, end);
+    if (!/^(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z_][\w.-]*)$/.test(reference)) xmlFragmentError();
+    at = end;
+  }
+}
+
+// Consumes one `name="value"` attribute at `start` and returns the index after it.
+function readXmlAttribute(text: string, start: number): number {
+  let i = start;
+  while (i < text.length && !/[\s=/>]/.test(text[i])) i++;
+  if (!isXmlQualifiedName(text.slice(start, i))) xmlFragmentError();
+  while (i < text.length && /\s/.test(text[i])) i++;
+  if (text[i] !== "=") xmlFragmentError();
+  i++;
+  while (i < text.length && /\s/.test(text[i])) i++;
+  const quote = text[i];
+  if (quote !== '"' && quote !== "'") xmlFragmentError();
+  i++;
+  const valueStart = i;
+  while (i < text.length && text[i] !== quote) {
+    if (text[i] === "<") xmlFragmentError();
+    i++;
+  }
+  if (i >= text.length) xmlFragmentError();
+  checkXmlText(text.slice(valueStart, i));
+  return i + 1;
+}
+
+function readXmlStartTag(
+  text: string,
+  start: number,
+): { name: string; end: number; selfClosing: boolean } {
+  let i = start + 1;
+  const nameStart = i;
+  while (i < text.length && !/[\s/>]/.test(text[i])) i++;
+  const name = text.slice(nameStart, i);
+  if (!isXmlQualifiedName(name)) xmlFragmentError();
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (i >= text.length) xmlFragmentError();
+    if (text[i] === ">") return { name, end: i + 1, selfClosing: false };
+    if (text[i] === "/") {
+      if (text[i + 1] !== ">") xmlFragmentError();
+      return { name, end: i + 2, selfClosing: true };
+    }
+    i = readXmlAttribute(text, i);
+  }
+}
+
+// Consumes a comment, CDATA section, processing instruction or end tag at `start`, and returns
+// the index after it and the text the HTML parser should see. Returns null when the markup
+// there is a start tag.
+function readXmlMarkup(
+  text: string,
+  start: number,
+  open: string[],
+): { end: number; out: string } | null {
+  if (text.startsWith("<!--", start)) {
+    const end = text.indexOf("-->", start + 4);
+    if (end < 0) xmlFragmentError();
+    const body = text.slice(start + 4, end);
+    if (body.includes("--") || body.endsWith("-") || XML_INVALID_CHAR.test(body)) {
+      xmlFragmentError();
+    }
+    return { end: end + 3, out: text.slice(start, end + 3) };
+  }
+  if (text.startsWith("<![CDATA[", start)) {
+    const end = text.indexOf("]]>", start + 9);
+    if (end < 0) xmlFragmentError();
+    const body = text.slice(start + 9, end);
+    if (XML_INVALID_CHAR.test(body)) xmlFragmentError();
+    // The HTML parser has no CDATA state, so it would read the section as a bogus
+    // comment and then parse the body as markup. Hand it over as escaped character
+    // data, which becomes the inert text node an XML parser would have produced.
+    return { end: end + 3, out: escapeHtmlText(body) };
+  }
+  if (text.startsWith("<?", start)) {
+    const end = text.indexOf("?>", start + 2);
+    if (end < 0) xmlFragmentError();
+    if (XML_INVALID_CHAR.test(text.slice(start + 2, end))) xmlFragmentError();
+    return { end: end + 2, out: text.slice(start, end + 2) };
+  }
+  if (!text.startsWith("</", start)) return null;
+  const end = text.indexOf(">", start + 2);
+  if (end < 0) xmlFragmentError();
+  const name = text.slice(start + 2, end).trim();
+  if (open.pop() !== name) xmlFragmentError();
+  // An HTML void element has no end tag: emitting `</br>` would make the HTML
+  // parser start a second `<br>`, so a well-formed `<br></br>` would become two.
+  if (XML_VOID_ELEMENT_NAMES.has(name.toLowerCase())) {
+    return { end: end + 1, out: "" };
+  }
+  return { end: end + 1, out: text.slice(start, end + 1) };
+}
+
+// The HTML parser already honors a self-closing flag on these, so expanding them would duplicate
+// the element (`</br>` starts a second br). Keep in step with parser.ts's XML_VOID_ELEMENTS, which
+// states the same rule for DOMParser; element.ts cannot import parser.ts without a cycle.
+const XML_VOID_ELEMENT_NAMES: ReadonlySet<string> = new Set([
+  "area",
+  "base",
+  "basefont",
+  "bgsound",
+  "br",
+  "col",
+  "embed",
+  "frame",
+  "hr",
+  "img",
+  "input",
+  "keygen",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+// DOM-Parsing parses a fragment with an XML parser, so malformed markup throws instead of being
+// repaired. The core has no XML parser, so the fragment is checked here first. The markup comes
+// back with every self-closing tag expanded (`<b/>` -> `<b></b>`), which the HTML parser would
+// otherwise nest. https://w3c.github.io/DOM-Parsing/#xml-fragment-parsing-algorithm
+function assertXmlFragment(text: string): string {
+  const open: string[] = [];
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "<") {
+      const end = text.indexOf("<", i);
+      const stop = end < 0 ? text.length : end;
+      checkXmlText(text.slice(i, stop));
+      out += text.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    const markup = readXmlMarkup(text, i, open);
+    if (markup !== null) {
+      out += markup.out;
+      i = markup.end;
+      continue;
+    }
+    // A doctype or another markup declaration is not a fragment.
+    if (text[i + 1] === "!") xmlFragmentError();
+    const tag = readXmlStartTag(text, i);
+    if (tag.selfClosing && !XML_VOID_ELEMENT_NAMES.has(tag.name.toLowerCase())) {
+      out += text.slice(i, tag.end - 2) + "></" + tag.name + ">";
+    } else {
+      if (!tag.selfClosing) open.push(tag.name);
+      out += text.slice(i, tag.end);
+    }
+    i = tag.end;
+  }
+  if (open.length > 0) xmlFragmentError();
+  return out;
+}
+
+// A local name the XML writer cannot serialize throws InvalidStateError, as does character data
+// outside the XML `Char` production. Attributes are not checked.
+function assertXmlSerializable(node: NodeBase, includeSelf: boolean): void {
+  const pending: NodeBase[] = includeSelf ? [node] : Array.from(node.childNodes);
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current) continue;
+    if (isElementNode(current)) {
+      // localName drops the prefix, which the XML writer serializes separately.
+      // The wasm node keeps "svg:rect" as its local name after HTML fragment
+      // parsing, so reading it raw would reject a prefixed element.
+      const localName = current.localName;
+      if (!isXmlName(localName)) {
+        throw xmlError("InvalidStateError", "'" + localName + "' is not a valid XML element name");
+      }
+    } else {
+      const data = current.nodeValue;
+      if (typeof data === "string" && XML_INVALID_CHAR.test(data)) {
+        throw xmlError("InvalidStateError", "The node holds a character XML cannot serialize");
+      }
+    }
+    for (const child of Array.from(current.childNodes)) pending.push(child);
+  }
+}
+
+// The attribute names the XML writer cannot read from the tree: one line per setAttributeNS
+// attribute with element id, stored name, prefix, local name and namespace, tab-separated.
+// xml-serializer.ts builds the same list for XMLSerializer; importing it here would close a
+// module cycle through parser.ts.
+function xmlScriptedNames(): string {
+  let out = "";
+  for (const [elementId, attributes] of attrNs) {
+    for (const [stored, info] of attributes) {
+      if (info.parsed || !info.ns) continue;
+      const fields = [String(elementId), stored, info.prefix ?? "", info.localName, info.ns];
+      if (fields.some((field) => /[\t\n]/.test(field))) continue;
+      out += `${fields.join("\t")}\n`;
+    }
+  }
+  return out;
+}
+
+function serializeXmlChildren(node: NodeBase): string {
+  assertXmlSerializable(node, false);
+  const names = xmlScriptedNames();
+  let out = "";
+  for (const childId of dom.childIds(node._id)) out += dom.serializeXml(childId, names);
+  return out;
+}
+
 class Element extends NodeBase implements Idl.Element {
   static [Symbol.hasInstance](v: unknown): boolean {
     if (v == null) return false;
@@ -639,13 +1049,20 @@ class Element extends NodeBase implements Idl.Element {
   }
   get tagName() {
     const ns = elemNs.get(this._id);
-    const isXmlDoc = xmlOwned.has(this._id);
+    const ownerDoc = this.ownerDocument;
+    // Only an HTML document uppercases an HTML-namespace qualified name. An
+    // XHTML page, a DOMParser XML result and an XMLDocument all keep its case.
+    // https://dom.spec.whatwg.org/#dom-element-tagname
+    const isXmlDoc =
+      xmlOwned.has(this._id) || (ownerDoc !== null && ownerDoc.contentType !== "text/html");
     if (ns) {
       if (isXmlDoc || ns.ns !== HTML_NS) {
         return ns.qname;
       }
       return ns.qname.replace(/[a-z]/g, (c) => c.toUpperCase());
     }
+    // Parser-created elements have no elemNs entry; XML keeps the parsed name.
+    if (isXmlDoc) return this._info.localName || this._info.nodeName;
     return this._info.nodeName;
   }
   get nodeName() {
@@ -663,10 +1080,10 @@ class Element extends NodeBase implements Idl.Element {
     return this._info.localName || "";
   }
   get namespaceURI() {
-    const wasmNs = this._info?.namespaceURI;
-    if (typeof wasmNs === "string" && wasmNs) return wasmNs;
+    // A recorded namespace wins: blitz parses an XML fragment into the context
+    // element's namespace, so its own value would shadow the xmlns resolution.
     const entry = elemNs.get(this._id);
-    if (entry !== undefined && entry.ns == null) {
+    if (entry !== undefined) {
       const liveName = String(this._info?.nodeName || "").toLowerCase();
       const qname = entry.qname.toLowerCase();
       const colon = qname.indexOf(":");
@@ -675,6 +1092,8 @@ class Element extends NodeBase implements Idl.Element {
         return entry.ns;
       }
     }
+    const wasmNs = this._info?.namespaceURI;
+    if (typeof wasmNs === "string" && wasmNs) return wasmNs;
     return HTML_NS;
   }
   get prefix() {
@@ -808,7 +1227,10 @@ class Element extends NodeBase implements Idl.Element {
         const info = nsMap.get(wasmKey);
         if (info && info.qname) exposed = info.qname;
       }
-      if (exposed === lookup) return flat[i + 1];
+      if (exposed === lookup) {
+        const exact = exactAttributeValue(this, lookup);
+        return exact !== undefined ? exact : flat[i + 1];
+      }
     }
     return null;
   }
@@ -835,6 +1257,7 @@ class Element extends NodeBase implements Idl.Element {
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
     this._attrFlatCache = null;
     const strValue = String(value);
+    recordExactAttribute(this, finalName, strValue);
     ensureDomAttrFns();
     if (domSetAttr) {
       // The old name has to be read before the write; the deferred path updates it in recordOp.
@@ -928,6 +1351,7 @@ class Element extends NodeBase implements Idl.Element {
       }
     }
     if (wasmKey === null) return;
+    forgetExactAttribute(this, lookup);
     const needsResanitize = ksAttrNeedsResanitize(this, lookup);
     const oldInputType = needsResanitize && lookup === "type" ? inputTypeOf(this) : null;
     const cache = attrInstances.get(this);
@@ -1035,26 +1459,23 @@ class Element extends NodeBase implements Idl.Element {
     return true;
   }
   setAttributeNS(namespace: string | null, qualifiedName: string, value: string | Idl.TrustedType) {
-    // Limitation: DOM splits at the first colon, so "a:b:c" is valid there.
-    // This rejects it.
     // https://dom.spec.whatwg.org/#validate-and-extract
-    const qn = String(qualifiedName ?? "");
-    validateAttrName(qn);
-    const colonCount = (qn.match(/:/g) || []).length;
-    if (colonCount > 0) {
-      const ci = qn.indexOf(":");
-      if (colonCount > 1 || ci === 0 || ci === qn.length - 1) {
-        throw new DOMException(
-          "'" + qn + "' is not a valid qualified attribute name",
-          "InvalidCharacterError",
-        );
-      }
+    const qn = String(qualifiedName);
+    const colon = qn.indexOf(":");
+    const prefix = colon >= 0 ? qn.slice(0, colon) : null;
+    const localName = colon >= 0 ? qn.slice(colon + 1) : qn;
+    if (
+      (prefix !== null && (prefix.length === 0 || /[\u0000\t\n\f\r />:]/.test(prefix))) ||
+      localName.length === 0 ||
+      /[\u0000\t\n\f\r /=>]/.test(localName)
+    ) {
+      throw new DOMException(
+        "'" + qn + "' is not a valid qualified attribute name",
+        "InvalidCharacterError",
+      );
     }
     qualifiedName = qn;
     const ns = namespace ? String(namespace) : null;
-    const colon = qualifiedName.indexOf(":");
-    const prefix = colon >= 0 ? qualifiedName.slice(0, colon) : null;
-    const localName = colon >= 0 ? qualifiedName.slice(colon + 1) : qualifiedName;
     const customAttributeHook =
       ksInternals.customElementObservesAttribute?.(this, localName) &&
       typeof ksInternals.notifyCustomElementAttributeChanged === "function"
@@ -1129,12 +1550,23 @@ class Element extends NodeBase implements Idl.Element {
     nsMap.set(finalKey, { ns, prefix, localName, qname: qualifiedName });
     this._attrFlatCache = null;
     const strValue = String(value);
-    recordOp({
-      kind: "setAttribute",
-      node: this._id,
-      name: finalKey,
-      value: strValue,
-    });
+    recordExactAttribute(this, qualifiedName, strValue);
+    ensureDomAttrFns();
+    if (ns === XML_NS && finalKey === qualifiedName && domSetAttrNS) {
+      // Keep the XML namespace on the wasm attribute. A literal HTML
+      // `xml:lang` attribute must stay distinguishable from
+      // `setAttributeNS(XML, "xml:lang", ...)` for `:lang()`.
+      if (domSetAttrNS(this._id, ns, qualifiedName, strValue)) {
+        bumpMutationSeq({ attribute: qualifiedName, node: this._id });
+      }
+    } else {
+      recordOp({
+        kind: "setAttribute",
+        node: this._id,
+        name: finalKey,
+        value: strValue,
+      });
+    }
     recordAttributeMutation(this._id, localName, ns, oldValue);
     if (clearsExplicitElementRef(localName)) clearExplicitElement(this, localName);
     if (customAttributeHook) {
@@ -1208,6 +1640,7 @@ class Element extends NodeBase implements Idl.Element {
           name: wasmKey,
         });
         nsMap.delete(wasmKey);
+        forgetExactAttribute(this, info.qname);
         recordAttributeMutation(this._id, localName, ns, oldValue);
         if (clearsExplicitElementRef(localName)) clearExplicitElement(this, localName);
         if (customAttributeHook) {
@@ -1228,6 +1661,7 @@ class Element extends NodeBase implements Idl.Element {
         }
         const oldValue = flat[i + 1];
         this._attrFlatCache = null;
+        forgetExactAttribute(this, localName);
         recordOp({
           kind: "removeAttribute",
           node: this._id,
@@ -1285,6 +1719,7 @@ class Element extends NodeBase implements Idl.Element {
         createdAttr._prefix = prefix;
         createdAttr._localName = localName;
         createdAttr._ownerElement = ownerElement;
+        stampOwnerDocument(createdAttr, ownerElement.ownerDocument);
         cache.set(wasmKey, createdAttr);
         attr = createdAttr;
       }
@@ -1363,6 +1798,7 @@ class Element extends NodeBase implements Idl.Element {
       attrInstances.set(this, cache);
     }
     attr._ownerElement = this;
+    stampOwnerDocument(attr, this.ownerDocument);
     cache.set(attr.name, attr);
     return previous;
   }
@@ -1401,17 +1837,28 @@ class Element extends NodeBase implements Idl.Element {
     return out;
   }
 
-  get innerHTML() {
-    const id = isTemplateElement(this._id) ? ensureTemplateContent(this._id)._id : this._id;
+  get innerHTML(): string {
+    const content = isTemplateElement(this._id) ? ensureTemplateContent(this._id) : null;
+    // An XML document serializes its children as an XML fragment.
+    if (isXmlDocument(this)) return serializeXmlChildren(content ?? this);
+    const id = content ? content._id : this._id;
     return inScriptlessDocument(this) ? dom.innerHTMLWithoutScripting(id) : dom.innerHTML(id);
   }
   set innerHTML(value) {
     // [LegacyNullToEmptyString]: null becomes "", but undefined stays "undefined".
     // https://webidl.spec.whatwg.org/#LegacyNullToEmptyString
     const htmlText = value === null ? "" : String(value);
-    demandSvgTextOutlines(htmlText, this.namespaceURI);
+    // An XML document's fragment is parsed as XML, so its self-closing tags are expanded before
+    // the HTML parser that actually builds the nodes sees them.
+    const xml = isXmlDocument(this);
+    const markup = xml ? assertXmlFragment(htmlText) : htmlText;
+    demandSvgTextOutlines(markup, this.namespaceURI);
     withCustomElementReactions(() => {
-      ksSpan("dom.innerHTML", { html_bytes: htmlText.length }, () => this.__setInnerHTML(htmlText));
+      ksSpan("dom.innerHTML", { html_bytes: markup.length }, () => this.__setInnerHTML(markup));
+      if (xml) {
+        const target = isTemplateElement(this._id) ? this.content : this;
+        if (target) resolveXmlFragmentNamespaces(target);
+      }
       if (!isTemplateElement(this._id)) recordParsedChildren(this);
     });
   }
@@ -1477,14 +1924,20 @@ class Element extends NodeBase implements Idl.Element {
     return ensureTemplateContent(this._id);
   }
   get outerHTML() {
+    if (isXmlDocument(this)) {
+      assertXmlSerializable(this, true);
+      return dom.serializeXml(this._id, xmlScriptedNames());
+    }
     return inScriptlessDocument(this)
       ? dom.outerHTMLWithoutScripting(this._id)
       : dom.outerHTML(this._id);
   }
   set outerHTML(value) {
     const htmlText = value === null ? "" : String(value);
+    // Same XML expansion as innerHTML: __setOuterHTML parses through a scratch element.
+    const markup = isXmlDocument(this) ? assertXmlFragment(htmlText) : htmlText;
     withCustomElementReactions(() =>
-      ksSpan("dom.outerHTML", { html_bytes: htmlText.length }, () => this.__setOuterHTML(htmlText)),
+      ksSpan("dom.outerHTML", { html_bytes: markup.length }, () => this.__setOuterHTML(markup)),
     );
   }
   // Limitation: HTML returns silently without a parent and uses the parent as context.
@@ -1545,6 +1998,33 @@ class Element extends NodeBase implements Idl.Element {
       nodeId: removedSelfId,
     });
     recordChildListMutation(parent, moved, [this], prevSibling, nextSibling);
+    // XML fragments resolve each replacement's namespace from the parent's in-scope
+    // declarations, as innerHTML does. The scratch element parsed the markup in the
+    // live HTML document, so the moved nodes still carry its names.
+    if (isXmlDocument(this)) {
+      for (const k of moved) {
+        if (isElementNode(k) && typeof k._id === "number" && k._id >= 0) {
+          resolveXmlFragmentNamespaces(k, true);
+        }
+      }
+    }
+  }
+  // DOM-Parsing puts insertAdjacentHTML on Element and parses the fragment as XML when the
+  // element's document is not HTML. The HTML path stays in NodeBase; only the XML check and the
+  // position and parent errors that precede it are handled here.
+  // https://w3c.github.io/DOM-Parsing/#dom-element-insertadjacenthtml
+  override insertAdjacentHTML(position: string, html: string | Idl.TrustedHTML): void {
+    if (isXmlDocument(this)) {
+      const pos = String(position).toLowerCase();
+      const beforeOrAfter =
+        pos === "beforebegin" || pos === "afterend"
+          ? this.parentNode != null &&
+            (isElementNode(this.parentNode) || isFragmentNode(this.parentNode))
+          : pos === "afterbegin" || pos === "beforeend";
+      // An invalid position or parent throws from NodeBase, before any parsing.
+      if (beforeOrAfter) assertXmlFragment(String(html == null ? "" : html));
+    }
+    super.insertAdjacentHTML(position, html);
   }
   get innerText(): string | undefined {
     const ns = this.namespaceURI;
@@ -2824,4 +3304,12 @@ function inlineStyleOf(target: object): ReturnType<typeof makeStyleDeclaration> 
   return Reflect.get(Element.prototype, "style", target) as ReturnType<typeof makeStyleDeclaration>;
 }
 
-export { Element, elementAttributes, inlineStyleOf, renderedTextFragmentNodes };
+export {
+  Element,
+  assertXmlFragment,
+  elementAttributes,
+  inlineStyleOf,
+  isXmlDocument,
+  renderedTextFragmentNodes,
+  resolveXmlFragmentNamespaces,
+};
