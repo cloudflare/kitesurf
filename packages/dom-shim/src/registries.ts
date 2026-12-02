@@ -108,6 +108,11 @@ export function formBehindProxy<T extends object>(form: T): T {
 
 export const inputState = new Map<number, InputControlState>();
 
+// The visible text of a text control, for the selection stringifier.
+export function visibleInputValue(el: { _id: number; value: string | number }): string {
+  return String(el.value);
+}
+
 export let selectednessWrites = 0;
 export class SelectednessMap<K, V> extends Map<K, V> {
   override set(key: K, value: V): this {

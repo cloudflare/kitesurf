@@ -46,6 +46,105 @@ export function cssPropToCamel(s: unknown): string {
   return body.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 }
 
+// CSS Syntax whitespace, narrower than JavaScript's \s.
+function isCssWhitespaceCode(c: number): boolean {
+  return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c;
+}
+
+// Scans both ends instead of matching an anchored alternation: a regex retries
+// the `$` alternative at every offset of a long inner whitespace run, which is
+// quadratic on a value that is mostly spaces.
+function trimCssWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isCssWhitespaceCode(value.charCodeAt(start))) start++;
+  while (end > start && isCssWhitespaceCode(value.charCodeAt(end - 1))) end--;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
+// Returns the index of the last character of the quoted string or comment that
+// starts at `i`, or `text.length` when it runs to the end of the text. Callers
+// that need termination compare the result against the length: an unterminated
+// string is a parse error, an unterminated comment is not.
+function skipCssConstruct(text: string, i: number): number {
+  const quote = text[i];
+  if (quote === '"' || quote === "'") {
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] === "\\") j++;
+      else if (text[j] === quote) return j;
+    }
+    return text.length;
+  }
+  for (let j = i + 2; j + 1 < text.length; j++) {
+    if (text[j] === "*" && text[j + 1] === "/") return j + 1;
+  }
+  return text.length;
+}
+
+// Splits a declaration block on top-level `;`, leaving quoted strings,
+// comments, and (), [], {} groups intact.
+export function splitDeclarations(cssText: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < cssText.length; i++) {
+    const ch = cssText[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || (ch === "/" && cssText[i + 1] === "*")) {
+      i = skipCssConstruct(cssText, i);
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (ch === ";" && depth === 0) {
+      out.push(cssText.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < cssText.length) out.push(cssText.slice(start));
+  return out;
+}
+
+// Finds the top-level `:` that separates a property name from its value,
+// skipping colons inside quoted strings, comments, and grouping characters.
+export function parseDeclarationText(decl: string): { name: string; value: string } | null {
+  let depth = 0;
+  for (let i = 0; i < decl.length; i++) {
+    const ch = decl[i];
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || (ch === "/" && decl[i + 1] === "*")) {
+      i = skipCssConstruct(decl, i);
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (depth > 0) depth--;
+      continue;
+    }
+    if (ch === ":" && depth === 0) {
+      const name = trimCssWhitespace(decl.slice(0, i));
+      if (!name) return null;
+      return { name, value: decl.slice(i + 1) };
+    }
+  }
+  return null;
+}
+
 export function parseCssTextInto(cssText: unknown, out: Record<string, string>): void {
   const decls = String(cssText).split(";");
   for (const decl of decls) {

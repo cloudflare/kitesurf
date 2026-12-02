@@ -10045,8 +10045,7 @@
     "reason": null
   },
   "/dom/events/EventTarget-add-listener-platform-object.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/events/EventTarget-add-remove-listener.any.html": {
     "expected": "PASS",
@@ -10105,8 +10104,7 @@
     "reason": null
   },
   "/dom/events/event-global.html": {
-    "expected": "TIMEOUT",
-    "reason": "window.event global (legacy). We don't surface it; tests assert presence + value during event dispatch. Times out at promise_test waits."
+    "expected": "PASS"
   },
   "/dom/events/event-handler-attribute-replace-preserves-passive.html": {
     "expected": "PASS",
@@ -10213,16 +10211,14 @@
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-fired-to-document.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/events/scrolling/scrollend-event-fired-to-element-with-overscroll-behavior.html": {
     "expected": "TIMEOUT",
     "reason": null
   },
   "/dom/events/scrolling/scrollend-event-fired-to-window.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/events/scrolling/scrollend-event-fires-for-repeat-key-ending-after-scroll-container-end-is-reached.html": {
     "expected": "PASS",
@@ -10245,8 +10241,7 @@
     "reason": "Element.animate lets the scroll helpers' waitForCompositorReady() finish, so the test reaches a waitForScrollendEventNoTimeout() for a scroll kitesurf fires no scrollend for (touch drag, iframe wheel), and waits until the harness times out"
   },
   "/dom/events/scrolling/scrollend-event-handler-content-attributes.html": {
-    "expected": "TIMEOUT",
-    "reason": null
+    "expected": "PASS"
   },
   "/dom/events/scrolling/scrollend-event-not-fired-on-no-scroll.html": {
     "expected": "PASS",
@@ -19603,8 +19598,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/contenteditable/collapse.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/contenteditable/initial-selection-on-focus.tentative.html": {
     "expected": "TIMEOUT",
@@ -19735,12 +19729,10 @@
     "reason": null
   },
   "/selection/move-paragraph-cross-editing-boundary.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/move-paragraphboundary-cross-editing-boundary.tentative.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/move-selection-range-into-different-root.tentative.html": {
     "expected": "PASS",
@@ -19767,8 +19759,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/script-and-style-elements.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/select-end-of-line-image.tentative.html": {
     "expected": "FAIL",
@@ -19779,8 +19770,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/selection-content-visibility-hidden.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/selection-direction-on-double-click.tentative.html": {
     "expected": "FAIL",
@@ -19883,8 +19873,7 @@
     "reason": null
   },
   "/selection/shadow-dom/tentative/Selection-getComposedRanges-range-update.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/shadow-dom/tentative/Selection-getComposedRanges-slot.html": {
     "expected": "PASS",
@@ -19939,8 +19928,7 @@
     "reason": "Spec-complete Selection API in the dom-shim: single range + direction model, validation order per spec, live-range unset semantics, debounced selectionchange (document + text controls), lazy hydration of parser-set on* handler attributes."
   },
   "/selection/toString-user-select-none.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/selection/type.html": {
     "expected": "PASS",
@@ -19975,8 +19963,7 @@
     "reason": "2/3 subtests. Same DocumentFragment leak issue as attachShadow: shadowRoot is on HTMLElement.prototype not Element.prototype."
   },
   "/shadow-dom/Extensions-to-Event-Interface.html": {
-    "expected": "FAIL",
-    "reason": "10/16 subtests. Event.composedPath() emits a trailing undefined entry when the event crosses a shadow boundary \u2014 mismatched flat-tree walk in the retarget path in blitz-dom."
+    "expected": "PASS"
   },
   "/shadow-dom/HTMLSlotElement-interface.html": {
     "expected": "FAIL",
