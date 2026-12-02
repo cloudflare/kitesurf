@@ -7519,7 +7519,7 @@
   },
   "/css/css-values/viewport-relative-lengths-scaled-viewport.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/1 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-unit-011.html": {
     "expected": "PASS",
@@ -7531,11 +7531,11 @@
   },
   "/css/css-values/viewport-units-after-font-load.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/1 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-compute.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/34 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-css2-001.html": {
     "expected": "PASS",
@@ -7543,7 +7543,7 @@
   },
   "/css/css-values/viewport-units-extreme-scale.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/4 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-gutter-001.html": {
     "expected": "PASS",
@@ -7579,11 +7579,11 @@
   },
   "/css/css-values/viewport-units-invalidation.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/24 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-keyframes.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/24 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-media-queries.html": {
     "expected": "FAIL",
@@ -7599,11 +7599,11 @@
   },
   "/css/css-values/viewport-units-scroll-no-cycles-001.tentative.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/1 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-scrollbars-compute.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/34 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-scrollbars-custom-001.html": {
     "expected": "PASS",
@@ -7619,7 +7619,7 @@
   },
   "/css/css-values/viewport-units-scrollbars-root-properties-001.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/1 subtests pass"
+    "reason": null
   },
   "/css/css-values/viewport-units-scrollbars-scroll-vhw-001.html": {
     "expected": "PASS",
@@ -7639,7 +7639,7 @@
   },
   "/css/css-values/viewport-units-writing-mode.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-values): 0/8 subtests pass"
+    "reason": null
   },
   "/css/css-variables/css-variable-change-style-001.html": {
     "expected": "PASS",
@@ -7667,11 +7667,11 @@
   },
   "/css/css-variables/revert-layer-in-fallback.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-variables): 3/4 subtests pass"
+    "reason": null
   },
   "/css/css-variables/revert-rule-in-fallback.html": {
     "expected": "FAIL",
-    "reason": "T18 enrollment (css-variables): 3/4 subtests pass"
+    "reason": null
   },
   "/css/css-variables/revert-rule-to-var.html": {
     "expected": "PASS",
@@ -13332,7 +13332,7 @@
     "reason": null
   },
   "/hr-time/basic.any.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/hr-time/clamped-time-origin-isolated.https.html": {
@@ -13360,7 +13360,7 @@
     "reason": null
   },
   "/hr-time/performance-tojson.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/hr-time/raf-coarsened-time.https.html": {
@@ -13368,7 +13368,7 @@
     "reason": null
   },
   "/hr-time/test_cross_frame_start.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/hr-time/timeOrigin.html": {
@@ -13384,7 +13384,7 @@
     "reason": null
   },
   "/hr-time/window-worker-timeOrigin.window.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/browsers/history/the-location-interface/document_location.html": {
@@ -19529,8 +19529,7 @@
     "reason": null
   },
   "/performance-timeline/case-sensitivity.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/performance-timeline/droppedentriescount.any.html": {
     "expected": "TIMEOUT",
@@ -21378,8 +21377,7 @@
     "reason": null
   },
   "/user-timing/idlharness.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/invoke_with_timing_attributes.html": {
     "expected": "PASS",
@@ -21394,16 +21392,14 @@
     "reason": null
   },
   "/user-timing/mark-errors.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/mark-l3.any.html": {
     "expected": "PASS",
     "reason": null
   },
   "/user-timing/mark-measure-feature-detection.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/mark-measure-return-objects.any.html": {
     "expected": "PASS",
@@ -21422,48 +21418,40 @@
     "reason": null
   },
   "/user-timing/measure-exceptions.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure-l3.any.html": {
     "expected": "PASS",
     "reason": null
   },
   "/user-timing/measure-with-dict.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure_associated_with_navigation_timing.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure_exception.html": {
     "expected": "FAIL",
     "reason": null
   },
   "/user-timing/measure_exceptions_navigation_timing.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure_navigation_timing.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measure_syntax_err.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/measures.html": {
     "expected": "PASS",
     "reason": null
   },
   "/user-timing/structured-serialize-detail.any.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/user-timing/supported-usertiming-types.any.html": {
     "expected": "PASS",
