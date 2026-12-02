@@ -1021,6 +1021,16 @@ class ParsedDocument {
     }
     return this._doctypeNode;
   }
+  // Blitz drops the doctype node during parse; the engine passes an XML child's
+  // doctype back so isEqualNode compares the same DocumentType. page-script sends
+  // the identifiers, so store them as the document's leading doctype.
+  __ksSetDoctype(info: DoctypeInfo | string | null): void {
+    if (info !== null && typeof info === "object" && !this._isXml) {
+      info = { ...info, name: info.name.toLowerCase() };
+    }
+    this._doctypeInfo = typeof info === "string" ? leadingDoctype(info.trim(), !this._isXml) : info;
+    this._doctypeNode = undefined;
+  }
   // Parsed sheets are a snapshot of inline text; later edits are not reflected.
   get styleSheets(): Array<InstanceType<typeof CSSStyleSheetCtor>> {
     const list: Array<InstanceType<typeof CSSStyleSheetCtor>> = [];
