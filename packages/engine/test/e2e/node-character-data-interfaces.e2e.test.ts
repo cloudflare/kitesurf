@@ -27,7 +27,8 @@ declare global {
 test("CDATASection and ProcessingInstruction are their own interfaces", async ({ page }) => {
   await setContent(page, "<p>text</p>");
   const result = await page.evaluate(() => {
-    const cdata = document.createCDATASection("a<b");
+    const xmlDoc = document.implementation.createDocument(null, "root", null);
+    const cdata = xmlDoc.createCDATASection("a<b");
     const pi = document.createProcessingInstruction("xml-stylesheet", "href='a.css'");
     const targetDescriptor = Object.getOwnPropertyDescriptor(
       ProcessingInstruction.prototype,
@@ -142,8 +143,9 @@ test("a page script sees the same character data interfaces", async ({ page }) =
   await setContent(
     page,
     `<script>
+      const xmlDoc = document.implementation.createDocument(null, "root", null);
       window.__ksCharData = {
-        cdataTag: Object.prototype.toString.call(document.createCDATASection("x")),
+        cdataTag: Object.prototype.toString.call(xmlDoc.createCDATASection("x")),
         piTag: Object.prototype.toString.call(document.createProcessingInstruction("t", "d")),
         piTarget: document.createProcessingInstruction("t", "d").target,
         text: document.createTextNode("x") instanceof Text,

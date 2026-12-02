@@ -235,7 +235,16 @@ function wrapCustomElementRegistry(registry: unknown): unknown {
   };
   Object.defineProperty(wrapped, "name", { value: "define", configurable: true });
   Object.defineProperty(wrapped, "length", { value: 2, configurable: true });
-  Reflect.set(registry, "define", wrapped);
+  const proto = Object.getPrototypeOf(registry);
+  if (
+    proto &&
+    proto !== Object.prototype &&
+    Object.prototype.hasOwnProperty.call(proto, "define")
+  ) {
+    Reflect.set(proto, "define", wrapped);
+  } else {
+    Reflect.set(registry, "define", wrapped);
+  }
   return registry;
 }
 
