@@ -1,0 +1,79 @@
+<!--
+Copyright (c) 2026 Cloudflare, Inc.
+Licensed under the Apache 2.0 license found in the LICENSE file or at:
+https://opensource.org/licenses/Apache-2.0
+-->
+
+<!doctype html>
+<html>
+<head><meta charset="utf-8" /><title>kitesurf websocket stream fixture</title></head>
+<body>
+<script>
+(async function () {
+  var out = {};
+  var failing = location.search.indexOf("fail") >= 0;
+  var negotiating = location.search.indexOf("protocol") >= 0;
+  var sequencing = location.search.indexOf("sequence") >= 0;
+  var aborting = location.search.indexOf("abort") >= 0;
+  var path = failing
+    ? "/__fixtures/no-such-socket"
+    : negotiating || sequencing
+      ? "/__fixtures/ws-protocol"
+      : "/__fixtures/ws-echo";
+  var url = "ws://" + location.host + path;
+  try {
+    if (aborting) {
+      var controller = new AbortController();
+      var abortedStream = new WebSocketStream(url, { signal: controller.signal });
+      out.url = abortedStream.url;
+      controller.abort();
+      try {
+        await abortedStream.opened;
+        out.opened = true;
+      } catch (error) {
+        out.error = error && error.name ? error.name : String(error);
+      }
+    } else if (negotiating || sequencing) {
+      var negotiated = sequencing
+        ? new WebSocketStream(url, ["chat"])
+        : new WebSocketStream(url, { protocols: ["chat", "superchat"] });
+      out.url = negotiated.url;
+      var protocolOpened = await negotiated.opened;
+      out.protocol = protocolOpened.protocol;
+      var protocolReader = protocolOpened.readable.getReader();
+      var requested = await protocolReader.read();
+      out.requested = requested.value;
+      await protocolOpened.writable.getWriter().close();
+      await negotiated.closed;
+    } else {
+      var stream = new WebSocketStream(url);
+      out.url = stream.url;
+      if (failing) {
+        await stream.opened;
+        out.opened = true;
+      } else {
+        var opened = await stream.opened;
+        out.opened = true;
+        out.protocol = opened.protocol;
+        var reader = opened.readable.getReader();
+        var writer = opened.writable.getWriter();
+        await writer.write("hello");
+        var first = await reader.read();
+        out.echo = first.value;
+        await writer.write(new Uint8Array([1, 2, 3]));
+        var second = await reader.read();
+        out.binary = Array.prototype.slice.call(second.value);
+        await writer.write("close-me");
+        var closed = await stream.closed;
+        out.code = closed.code;
+        out.reason = closed.reason;
+      }
+    }
+  } catch (error) {
+    out.error = error && error.name ? error.name : String(error);
+  }
+  globalThis.__wssReport = JSON.stringify(out);
+})();
+</script>
+</body>
+</html>

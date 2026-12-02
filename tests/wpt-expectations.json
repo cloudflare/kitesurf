@@ -8810,7 +8810,7 @@
     "reason": null
   },
   "/css/cssom/CSSStyleSheet-constructable-disallow-import.tentative.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/css/cssom/CSSStyleSheet-constructable-duplicate.html": {

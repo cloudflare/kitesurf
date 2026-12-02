@@ -337,6 +337,9 @@ export const manualSlotAssignments: Map<number, number[]> = new Map();
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();
 
+// Shadow roots whose contents getHTML serializes when serializableShadowRoots is set.
+export const serializableShadowRoots: Set<number> = new Set();
+
 let synthIdCounter: number = -2;
 export function nextSyntheticId(): number {
   return synthIdCounter--;
@@ -686,6 +689,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   declarativeShadowRoots.clear();
   shadowRootSlotAssignments.clear();
   manualSlotAssignments.clear();
+  serializableShadowRoots.clear();
 
   documentImpl = null;
   windowObj = null;
@@ -702,6 +706,9 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
 }
 
 // globalThis with the keys this package and page-script add to it (see global-scope.ts).
+// The element each document has made fullscreen; an absent entry means nothing is fullscreen.
+export const fullscreenElements = new WeakMap<object, unknown>();
+
 export const ksGlobal = globalThis as ShimGlobal;
 
 // The same object for computed keys: window.ts's Proxy traps, named-element globals and on*

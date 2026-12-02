@@ -102,6 +102,11 @@ pub fn ks_bridge_buffer_bytes(v: JsValue) -> JsValue {
     super::boa_bridge::boa_buffer_bytes(&v).map_or(JsValue::UNDEFINED, Into::into)
 }
 
+#[wasm_bindgen]
+pub fn ks_bridge_buffer_detach(v: JsValue) -> bool {
+    super::boa_bridge::buffer_detach(&v)
+}
+
 // O(1) clone-shim gate: a page that never minted a wrapper skips the
 // O(graph) pre-scan on every structuredClone outright.
 #[wasm_bindgen]

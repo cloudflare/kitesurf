@@ -29,6 +29,7 @@ import {
   streamGetReader,
 } from "./native-http.ts";
 import { ksGlobal, ksGlobalByKey, state } from "./state.ts";
+import { ksInternals } from "./internals.ts";
 import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
 import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
@@ -2695,6 +2696,11 @@ export function installFetchShim(): void {
     input: Parameters<typeof globalThis.fetch>[0],
     init?: Parameters<typeof globalThis.fetch>[1],
   ): Promise<Response> {
+    const pagePerformance = ksGlobal.performance;
+    const startedAt =
+      pagePerformance && typeof pagePerformance.now === "function"
+        ? pagePerformance.now()
+        : Date.now();
     let resolved: typeof input = input;
     if (!(isObjectLike(input) && isRequestInstance(input))) {
       if (typeof input === "string" || isObjectLike(input)) {
@@ -2964,6 +2970,23 @@ export function installFetchShim(): void {
         enumerable: true,
         writable: false,
       });
+    } catch {}
+    try {
+      const finalUrl = followed.url || requestUrlString(resolved, inputRequest) || "";
+      if (finalUrl) {
+        const endedAt =
+          pagePerformance && typeof pagePerformance.now === "function"
+            ? pagePerformance.now()
+            : Date.now();
+        ksInternals.recordResourceTiming?.({
+          name: finalUrl,
+          initiatorType: trustedMeta?.initiator || "fetch",
+          startTime: startedAt,
+          duration: Math.max(0, endedAt - startedAt),
+          fetchStart: startedAt,
+          responseEnd: endedAt,
+        });
+      }
     } catch {}
     return response;
   };

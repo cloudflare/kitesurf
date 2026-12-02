@@ -38,6 +38,8 @@ export const GLOBAL_EVENT_HANDLERS = [
   "onerror",
   "onfocus",
   "onformdata",
+  "onfullscreenchange",
+  "onfullscreenerror",
   "oninput",
   "oninvalid",
   "onkeydown",

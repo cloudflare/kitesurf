@@ -809,10 +809,10 @@ export interface Document extends Node {
   readonly scrollingElement: Element | null;
   getSelection(): Selection | null;
   readonly fullscreenEnabled: boolean;
-  // readonly fullscreen: boolean;
+  readonly fullscreen: boolean;
   exitFullscreen(): Promise<void>;
-  // onfullscreenchange: EventHandler;
-  // onfullscreenerror: EventHandler;
+  onfullscreenchange: EventHandler;
+  onfullscreenerror: EventHandler;
   // readonly timeline: DocumentTimeline;
   readonly modelContext: ModelContext;
   getElementById(elementId: string): Element | null;
@@ -829,7 +829,7 @@ export interface Document extends Node {
   prepend(...nodes: Array<Node | string>): void;
   append(...nodes: Array<Node | string>): void;
   replaceChildren(...nodes: Array<Node | string>): void;
-  // moveBefore(node: Node, child: Node | null): void;
+  moveBefore(node: Node, child: Node | null): void;
   querySelector(selectors: string): Element | null;
   querySelectorAll(selectors: string): NodeList;
   createExpression(expression: string, resolver?: XPathNSResolver | null): XPathExpression;
@@ -951,7 +951,7 @@ export interface DocumentFragment extends Node {
   prepend(...nodes: Array<Node | string>): void;
   append(...nodes: Array<Node | string>): void;
   replaceChildren(...nodes: Array<Node | string>): void;
-  // moveBefore(node: Node, child: Node | null): void;
+  moveBefore(node: Node, child: Node | null): void;
   querySelector(selectors: string): Element | null;
   querySelectorAll(selectors: string): NodeList;
 }
@@ -1018,7 +1018,7 @@ export interface Element extends Node {
   // streamHTMLUnsafe(options?: SetHTMLUnsafeOptions | TrustedHTMLParserOptions): unknown;
   // streamAppendHTMLUnsafe(options?: SetHTMLUnsafeOptions | TrustedHTMLParserOptions): unknown;
   // streamPrependHTMLUnsafe(options?: SetHTMLUnsafeOptions | TrustedHTMLParserOptions): unknown;
-  // getHTML(options?: GetHTMLOptions): string;
+  getHTML(options?: GetHTMLOptions): string;
   innerHTML: TrustedHTML | string;
   outerHTML: TrustedHTML | string;
   insertAdjacentHTML(position: string, string: TrustedHTML | string): void;
@@ -1045,9 +1045,9 @@ export interface Element extends Node {
   setPointerCapture(pointerId: number): void;
   releasePointerCapture(pointerId: number): void;
   hasPointerCapture(pointerId: number): boolean;
-  // requestFullscreen(options?: FullscreenOptions): Promise<void>;
-  // onfullscreenchange: EventHandler;
-  // onfullscreenerror: EventHandler;
+  requestFullscreen(options?: FullscreenOptions): Promise<void>;
+  onfullscreenchange: EventHandler;
+  onfullscreenerror: EventHandler;
   readonly children: HTMLCollection;
   readonly firstElementChild: Element | null;
   readonly lastElementChild: Element | null;
@@ -1055,7 +1055,7 @@ export interface Element extends Node {
   prepend(...nodes: Array<Node | string>): void;
   append(...nodes: Array<Node | string>): void;
   replaceChildren(...nodes: Array<Node | string>): void;
-  // moveBefore(node: Node, child: Node | null): void;
+  moveBefore(node: Node, child: Node | null): void;
   querySelector(selectors: string): Element | null;
   querySelectorAll(selectors: string): NodeList;
   readonly previousElementSibling: Element | null;
@@ -2866,13 +2866,13 @@ export interface ShadowRoot extends DocumentFragment {
   // streamHTMLUnsafe(options?: SetHTMLUnsafeOptions | TrustedHTMLParserOptions): unknown;
   // streamAppendHTMLUnsafe(options?: SetHTMLUnsafeOptions | TrustedHTMLParserOptions): unknown;
   // streamPrependHTMLUnsafe(options?: SetHTMLUnsafeOptions | TrustedHTMLParserOptions): unknown;
-  // getHTML(options?: GetHTMLOptions): string;
+  getHTML(options?: GetHTMLOptions): string;
   innerHTML: TrustedHTML | string;
   // readonly customElementRegistry: CustomElementRegistry | null;
   readonly activeElement: Element | null;
   readonly styleSheets: StyleSheetList;
   adoptedStyleSheets: Array<CSSStyleSheet>;
-  // readonly fullscreenElement: Element | null;
+  readonly fullscreenElement: Element | null;
   getAnimations(): Array<Animation>;
 }
 export interface SharedWorker extends EventTarget {
