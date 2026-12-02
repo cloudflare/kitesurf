@@ -76,7 +76,7 @@ import type { ParsedDocument } from "./parser.js";
 import type { Element } from "./element/element.js";
 import type * as Idl from "./idl/types.generated.js";
 import { cssEscape, cssString } from "./util/strings.js";
-import { isHtmlTag } from "./element/html-tag.js";
+import { htmlTagOf, isElementWrapper, isHtmlTag } from "./element/html-tag.js";
 import {
   validateAttrName,
   isValidXmlName,
@@ -267,6 +267,45 @@ function copyImportedAttributes(source: Element, destination: Element): void {
       destination.setAttribute(attribute.name, attribute.value);
     }
   }
+}
+
+// The body setter replaces the current body or appends one under documentElement.
+// https://html.spec.whatwg.org/#dom-document-body
+function isBodyOrFrameset(value: unknown): value is Element {
+  return isHtmlTag(value, "body") || htmlTagOf(value) === "frameset";
+}
+function isHtmlRoot(value: Element | null): value is Element {
+  return htmlTagOf(value) === "html";
+}
+function setDocumentBody(
+  doc: { readonly body: Element | null; readonly documentElement: Element | null },
+  value: Element | null,
+): void {
+  // WebIDL converts the value to HTMLElement? before the algorithm runs. A
+  // string or a non-element object throws TypeError; null reaches the
+  // algorithm, which rejects it as neither a body nor a frameset.
+  if (value !== null && !isElementWrapper(value)) {
+    throw new TypeError(
+      "Failed to set the 'body' property on 'Document': Failed to convert value to 'HTMLElement'.",
+    );
+  }
+  if (!isBodyOrFrameset(value)) {
+    throw new DOMException(
+      "Failed to set the 'body' property on 'Document': The new body element is not a 'body' or 'frameset' element.",
+      "HierarchyRequestError",
+    );
+  }
+  const current = doc.body;
+  if (current === value) return;
+  const root = doc.documentElement;
+  if (!root) {
+    throw new DOMException(
+      "Failed to set the 'body' property on 'Document': The document has no document element.",
+      "HierarchyRequestError",
+    );
+  }
+  if (current) root.replaceChild(value, current);
+  else root.appendChild(value);
 }
 
 interface DocumentImpl
@@ -810,9 +849,17 @@ class DocumentImpl extends NodeBase implements Idl.Document {
     return isHtmlTag(el, "head") ? el : null;
   }
   get body(): Element | null {
-    const id = dom.querySelector("body");
-    const el = id >= 0 ? elementFor(id) : null;
-    return isHtmlTag(el, "body") ? el : null;
+    const root = this.documentElement;
+    if (!isHtmlRoot(root)) return null;
+    const kids = root.children;
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (isBodyOrFrameset(el)) return el;
+    }
+    return null;
+  }
+  set body(value: Element | null) {
+    setDocumentBody(this, value);
   }
   // ParentNode mixin members. children is a live HTMLCollection of the
   // element nodes in childNodes.
@@ -2709,15 +2756,61 @@ class DetachedDocument implements Idl.Document {
     } catch {}
     return null;
   }
-  // The first <body> under documentElement, or null.
+  // The first body or frameset child of the HTML html element, or null.
   get body(): Element | null {
     const root = this.documentElement;
-    if (!root) return null;
-    try {
-      const body = root.querySelector ? root.querySelector("body") : null;
-      if (body) return body;
-    } catch {}
+    if (!isHtmlRoot(root)) return null;
+    const kids = root.children;
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (isBodyOrFrameset(el)) return el;
+    }
     return null;
+  }
+  set body(value: Element | null) {
+    setDocumentBody(this, value);
+  }
+  // ParentNode members for created documents, matching the live document.
+  get children(): Idl.HTMLCollection {
+    return makeHtmlCollection(() => this._topChildren.filter(isElementNode));
+  }
+  get firstElementChild(): Element | null {
+    for (let i = 0; i < this._topChildren.length; i++) {
+      const child = this._topChildren[i];
+      if (isElementNode(child)) return child;
+    }
+    return null;
+  }
+  get lastElementChild(): Element | null {
+    for (let i = this._topChildren.length - 1; i >= 0; i--) {
+      const child = this._topChildren[i];
+      if (isElementNode(child)) return child;
+    }
+    return null;
+  }
+  get childElementCount(): number {
+    let count = 0;
+    for (let i = 0; i < this._topChildren.length; i++) {
+      if (isElementNode(this._topChildren[i])) count++;
+    }
+    return count;
+  }
+  // A created document has no browsing context and no running animations.
+  get defaultView(): null {
+    return null;
+  }
+  get timeline(): ReturnType<typeof getDocumentTimeline> {
+    return getDocumentTimeline();
+  }
+  getAnimations(): ReturnType<typeof animationsFor> {
+    return animationsFor(this, true);
+  }
+  // A created document has no layout, so nothing is hit.
+  elementFromPoint(_x: number, _y: number): null {
+    return null;
+  }
+  elementsFromPoint(_x: number, _y: number): Element[] {
+    return [];
   }
   // The first <title>'s text with whitespace collapsed, or "".
   get title() {

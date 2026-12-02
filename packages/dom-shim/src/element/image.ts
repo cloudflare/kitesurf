@@ -93,6 +93,30 @@ class HTMLImageElement extends HTMLElement implements Idl.HTMLImageElement {
       return "";
     }
   }
+  // x and y are the untransformed layout border-box offsets from the initial
+  // containing block. https://drafts.csswg.org/cssom-view/#dom-htmlimageelement-x
+  get x(): number {
+    let total = 0;
+    let cur: HTMLElement | null = this;
+    for (let hops = 0; cur && hops < 256; hops++) {
+      total += cur.offsetLeft;
+      const parent = cur.offsetParent as HTMLElement | null;
+      if (parent) total += parent.clientLeft;
+      cur = parent;
+    }
+    return total;
+  }
+  get y(): number {
+    let total = 0;
+    let cur: HTMLElement | null = this;
+    for (let hops = 0; cur && hops < 256; hops++) {
+      total += cur.offsetTop;
+      const parent = cur.offsetParent as HTMLElement | null;
+      if (parent) total += parent.clientTop;
+      cur = parent;
+    }
+    return total;
+  }
   decode(): Promise<void> {
     // Reuse the synthetic load result because the shim has no decoder promise.
     const reloading = pendingImageReloads.has(this._id);

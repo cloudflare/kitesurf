@@ -43,11 +43,7 @@ type InstalledHTMLElementMembers = Pick<
   | "hidePopover"
   | "togglePopover"
 >;
-// The DOM puts slot on Element (idl-gaps.json lists it missing there); the shim
-// installs it on HTMLElement only.
-interface HTMLElement extends InstalledHTMLElementMembers {
-  slot: string;
-}
+interface HTMLElement extends InstalledHTMLElementMembers {}
 
 const nonceSlots = new WeakMap<object, string>();
 
@@ -162,7 +158,6 @@ class HTMLElement extends Element implements Idl.HTMLElement {
 const HTMLElementProto = HTMLElement.prototype;
 defineReflectedString(HTMLElementProto, "title", "title");
 defineReflectedString(HTMLElementProto, "lang", "lang");
-defineReflectedString(HTMLElementProto, "slot", "slot");
 defineReflectedString(HTMLElementProto, "autocapitalize", "autocapitalize");
 defineReflectedEnum(HTMLElementProto, "dir", "dir", ["ltr", "rtl", "auto"]);
 defineReflectedEnum(HTMLElementProto, "inputMode", "inputmode", [

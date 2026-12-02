@@ -23,6 +23,7 @@ import {
   elementDocument,
   setCollectionsClasses,
   shadowRootModes,
+  shadowRootSlotAssignments,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
@@ -600,13 +601,13 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
-  // Only named slot assignment is implemented; the other options report
-  // their defaults.
   get delegatesFocus() {
     return false;
   }
+  // Only named slot assignment is implemented by the wasm DOM; manual roots
+  // keep their assigned nodes in shadow.ts.
   get slotAssignment(): Idl.SlotAssignmentMode {
-    return "named";
+    return shadowRootSlotAssignments.get(this._id) ?? "named";
   }
   get clonable() {
     return false;

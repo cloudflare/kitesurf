@@ -56,6 +56,7 @@ interface HTMLIFrameElement extends Pick<
   | "referrerPolicy"
 > {
   get sandbox(): Idl.HTMLIFrameElement["sandbox"];
+  allow: string;
   fetchPriority: string;
 }
 
@@ -129,6 +130,7 @@ class HTMLObjectElement extends HTMLElement implements Idl.HTMLObjectElement {
 }
 
 defineReflectedString(HTMLIFrameElement.prototype, "name", "name");
+defineReflectedString(HTMLIFrameElement.prototype, "allow", "allow");
 defineReflectedUrl(HTMLIFrameElement.prototype, "longDesc", "longdesc");
 defineReflectedString(HTMLIFrameElement.prototype, "frameBorder", "frameborder");
 defineReflectedString(HTMLIFrameElement.prototype, "scrolling", "scrolling");
