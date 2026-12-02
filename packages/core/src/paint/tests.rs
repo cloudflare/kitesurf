@@ -14,6 +14,7 @@ mod counter_damage_gate;
 mod css_filters;
 mod damaged_subtree_skip;
 mod glyph_cache_panic;
+mod gradient_interpolation;
 mod ink_rect;
 mod inline_block_border;
 mod inline_span_background;
