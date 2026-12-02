@@ -2502,46 +2502,12 @@ function buildContextImpl(canvas: CanvasHost) {
       // The resolved language is re-read after an explicit change.
       inheritedLang = null;
     },
-    get lang() {
-      return st.lang;
-    },
-    set lang(v: string) {
-      st.lang = String(v);
-    },
     get filter() {
       return st.filter;
     },
     set filter(v: string) {
       const s = String(v);
       if (s) st.filter = s;
-    },
-    get shadowBlur() {
-      return st.shadowBlur;
-    },
-    set shadowBlur(v: number) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n >= 0) st.shadowBlur = n;
-    },
-    get shadowColor() {
-      return st.shadowColor;
-    },
-    set shadowColor(v: string) {
-      const s = String(v);
-      if (s) st.shadowColor = s;
-    },
-    get shadowOffsetX() {
-      return st.shadowOffsetX;
-    },
-    set shadowOffsetX(v: number) {
-      const n = Number(v);
-      if (Number.isFinite(n)) st.shadowOffsetX = n;
-    },
-    get shadowOffsetY() {
-      return st.shadowOffsetY;
-    },
-    set shadowOffsetY(v: number) {
-      const n = Number(v);
-      if (Number.isFinite(n)) st.shadowOffsetY = n;
     },
 
     getContextAttributes() {
@@ -2555,10 +2521,6 @@ function buildContextImpl(canvas: CanvasHost) {
     // The shim never loses a context: the surface lives for the canvas wrapper's life.
     isContextLost() {
       return false;
-    },
-    // Resets the state, path and buffer; a resize op makes wasm do the same on its surface.
-    reset() {
-      resetAll();
     },
 
     save() {
