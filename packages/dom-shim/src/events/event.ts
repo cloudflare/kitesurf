@@ -7,7 +7,7 @@
 import type * as Idl from "../idl/types.generated.js";
 import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
-import { dom, shadowRootModes } from "../state.js";
+import { dom, nodeFor, shadowRootModes } from "../state.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
@@ -54,6 +54,7 @@ export interface EventState {
   inPassiveListener: boolean;
   initialized: boolean;
   dispatched: boolean;
+  hasDispatched: boolean;
   // Snapshot of the dispatch path: invocation target plus the shadow roots enclosing it.
   path: Array<{ target: Idl.EventTarget; rootChain: ReadonlySet<number> }> | null;
   // Shadow roots visible to the listener currently running, for composedPath().
@@ -147,6 +148,7 @@ export class KsEvent implements Idl.Event {
       inPassiveListener: false,
       initialized: true,
       dispatched: false,
+      hasDispatched: false,
       path: null,
       currentRootChain: null,
     };
@@ -430,7 +432,31 @@ export class KsCommandEvent extends KsEvent implements Idl.CommandEvent {
     this.#command = i.command === undefined ? "" : String(i.command);
   }
   get source(): Idl.Element | null {
-    return this.#source;
+    const source = this.#source;
+    if (!source) return null;
+    const state = eventState(this);
+    if (!state.hasDispatched) return source;
+    const sourceId = (source as { _id?: unknown })._id;
+    if (typeof sourceId !== "number" || sourceId < 0) return source;
+    const ctx = state.currentTarget ?? state.target;
+    const ctxId = ctx && typeof ctx === "object" ? (ctx as { _id?: unknown })._id : undefined;
+    const ctxRoots =
+      typeof ctxId === "number" && ctxId >= 0 ? rootChainOf(ctxId) : EMPTY_ROOT_CHAIN;
+    let cur = sourceId;
+    for (let safety = 0; safety < MAX_SHADOW_ROOT_HOPS; safety++) {
+      let rootId = -1;
+      try {
+        rootId = dom.containingShadowRootId(cur);
+      } catch {}
+      if (rootId < 0 || ctxRoots.has(rootId)) break;
+      let host = -1;
+      try {
+        host = dom.shadowHostId(rootId);
+      } catch {}
+      if (host < 0) break;
+      cur = host;
+    }
+    return cur === sourceId ? source : ((nodeFor(cur) as Idl.Element | null) ?? source);
   }
   get command(): string {
     return this.#command;
@@ -919,7 +945,7 @@ function nearestSvgRoot(target: unknown): {
 function mouseOffset(event: KsMouseEvent, axis: "x" | "y"): number {
   const state = eventState(event);
   const page = axis === "x" ? event.pageX : event.pageY;
-  if (!state.dispatched) return page;
+  if (!state.target) return page;
   const client = axis === "x" ? event.clientX : event.clientY;
   const target: unknown = state.target;
   try {
