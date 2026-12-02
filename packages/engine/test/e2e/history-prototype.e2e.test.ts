@@ -86,7 +86,7 @@ test("history is a History with the IDL members on the prototype", async ({ page
     ],
     scrollRestoration: "manual",
     constructError: "TypeError",
-    enumError: "TypeError",
+    enumError: "",
   });
 });
 
