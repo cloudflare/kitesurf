@@ -1,0 +1,330 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Mon, 30 Nov 2026 12:01:16 +0000
+Subject: [PATCH] Wave 10: quirks-mode html/body viewport fill and
+ percentage-height quirk
+
+---
+ src/compute/block.rs | 143 ++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 128 insertions(+), 15 deletions(-)
+
+diff --git a/src/compute/block.rs b/src/compute/block.rs
+index ba9e265..5300927 100644
+--- a/src/compute/block.rs
++++ b/src/compute/block.rs
+@@ -68,6 +68,8 @@ impl BlockFormattingContext {
+             content_box_insets: FloatInsets::ZERO,
+             float_content_contribution: f32::NEG_INFINITY,
+             is_root: true,
++            is_layout_root: false,
++            quirks_percentage_basis: None,
+             #[cfg(feature = "float_layout")]
+             adjoining_floats: [false, false],
+             #[cfg(feature = "float_layout")]
+@@ -105,6 +107,15 @@ pub struct BlockContext<'bfc> {
+     float_content_contribution: f32,
+     /// Whether the node is the root of the Block Formatting Context is belongs to.
+     is_root: bool,
++    /// Whether this context is the root of the whole layout tree, rather than a nested
++    /// Block Formatting Context. The quirks-mode `html`-fills-the-viewport quirk only
++    /// applies to that root.
++    is_layout_root: bool,
++    /// The content-box height of the nearest ancestor with a definite height. Carried down
++    /// through in-flow block boxes so a percentage height can resolve against it in quirks
++    /// mode (https://quirks.spec.whatwg.org/#the-percentage-height-calculation-quirk).
++    /// `None` outside a quirks-mode document and across a float/abspos/flex/grid boundary.
++    quirks_percentage_basis: Option<f32>,
+     /// Whether a float has been placed (on each side) whose position adjoins the current
+     /// margin-collapse strut of this block (i.e. whose final position can still be moved by
+     /// margins that collapse into that strut). Such floats force clearance on cleared elements
+@@ -129,6 +140,8 @@ impl BlockContext<'_> {
+             content_box_insets: insets,
+             float_content_contribution: f32::NEG_INFINITY,
+             is_root: false,
++            is_layout_root: false,
++            quirks_percentage_basis: self.quirks_percentage_basis,
+             // Floats adjoining the parent's current strut also adjoin this block's top strut
+             // (if this block's top margin collapses with its first child's, which is checked separately)
+             #[cfg(feature = "float_layout")]
+@@ -142,6 +155,24 @@ impl BlockContext<'_> {
+     pub fn is_bfc_root(&self) -> bool {
+         self.is_root
+     }
++
++    /// Whether this context is the root of the whole layout tree (the quirks-mode `html` box).
++    #[inline(always)]
++    pub fn is_layout_root(&self) -> bool {
++        self.is_layout_root
++    }
++
++    /// The content-box height of the nearest ancestor with a definite height, for the
++    /// quirks-mode percentage height calculation quirk.
++    #[inline(always)]
++    pub fn quirks_percentage_basis(&self) -> Option<f32> {
++        self.quirks_percentage_basis
++    }
++
++    #[inline(always)]
++    fn set_quirks_percentage_basis(&mut self, basis: Option<f32>) {
++        self.quirks_percentage_basis = basis;
++    }
+ }
+
+ #[cfg(feature = "float_layout")]
+@@ -494,29 +525,37 @@ pub fn compute_block_layout(
+ 
+     // Unwrap the block formatting context if one was passed, or else create a new one
+     debug_log!("BLOCK");
++    // A new formatting context keeps the quirks percentage basis of the block that contains it:
++    // the quirk walks through block boxes, so a scroll container or flow root does not stop it.
++    let is_layout_root = block_ctx.is_none();
++    let inherited_quirks_basis = block_ctx.as_deref().and_then(|ctx| ctx.quirks_percentage_basis());
++    let child_inputs = LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs };
+     let mut output = match block_ctx {
+-        Some(inherited_bfc) if !establishes_new_bfc => compute_inner(
+-            tree,
+-            node_id,
+-            LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
+-            inherited_bfc,
+-        ),
+-        _ => {
+-            let mut root_bfc = BlockFormattingContext::new();
+-            let mut root_ctx = root_bfc.root_block_context();
+-            compute_inner(
+-                tree,
+-                node_id,
+-                LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
+-                &mut root_ctx,
+-            )
+-        }
++        Some(inherited_bfc) if !establishes_new_bfc => compute_inner(tree, node_id, child_inputs, inherited_bfc),
++        _ => compute_in_new_bfc(tree, node_id, child_inputs, is_layout_root, inherited_quirks_basis),
+     };
+ 
+     // Layout containment suppresses the box's baseline for baseline-alignment purposes
+     if contain.suppresses_baseline() {
+         output.baselines = Baselines::NONE;
+     }
+ 
+     output
+ }
++
++/// Outlined so nested blocks that inherit a BFC do not reserve a `BlockFormattingContext` on
++/// every recursive wasm stack frame.
++#[inline(never)]
++fn compute_in_new_bfc(
++    tree: &mut impl LayoutBlockContainer,
++    node_id: NodeId,
++    inputs: LayoutInput,
++    is_layout_root: bool,
++    inherited_quirks_basis: Option<f32>,
++) -> LayoutOutput {
++    let mut root_bfc = BlockFormattingContext::new();
++    let mut root_ctx = root_bfc.root_block_context();
++    root_ctx.is_layout_root = is_layout_root;
++    root_ctx.quirks_percentage_basis = inherited_quirks_basis;
++    compute_inner(tree, node_id, inputs, &mut root_ctx)
++}
+@@ -540,6 +577,19 @@ fn compute_inner(
+     let padding = raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+     let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+     let direction = style.direction();
++    // Quirks-mode `html`/`body` fill markers: the stylo presentational hints set `stretch` on
++    // *both* axes of the quirks-mode root, so an author `height: stretch` alone (which leaves
++    // width `auto`) must not enable the percentage-height quirk. `fills_viewport` still follows
++    // a lone `height: stretch`, because that value fills the initial containing block in any
++    // mode; only the percentage basis below is quirks-only.
++    let style_size = style.size();
++    let is_quirks_root = block_ctx.is_layout_root()
++        && style_size.width.is_stretch()
++        && style_size.height.is_stretch();
++    let fills_viewport = block_ctx.is_layout_root() && style_size.height.is_stretch();
++    // The `<body>` fill hint sets both `width: stretch` and `height: stretch`; unlike a
++    // definite author `height: stretch`, the quirk never shrinks below the content height.
++    let fills_at_least_content = !fills_viewport && style_size.width.is_stretch() && style_size.height.is_stretch();
+
+     // Scrollbar gutters are reserved when the `overflow` property is set to `Overflow::Scroll`.
+     // However, the axis are switched (transposed) because a node that scrolls vertically needs
+@@ -558,14 +608,26 @@ fn compute_inner(
+     let padding_border_size = padding_border.sum_axes();
+     let content_box_inset = padding_border + scrollbar_gutter;
+
++    // The quirks-mode `html`-fills-the-viewport quirk: a root whose block size is auto has a
++    // content-box height of the initial containing block minus its own vertical margins,
++    // borders, and padding. `parent_size.height` is the initial containing block here.
++    // https://quirks.spec.whatwg.org/#the-html-element-fills-the-viewport-quirk
++    let fill_content_height = if fills_viewport {
++        parent_size.height.map(|height| {
++            let margin = raw_margin.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
++            (height - margin.top - margin.bottom - padding_border_size.height).max(0.0)
++        })
++    } else {
++        None
++    };
++
+     // Apply content box inset
+     #[cfg(feature = "float_layout")]
+     block_ctx.apply_content_box_inset(FloatInsets::new(content_box_inset.left, content_box_inset.right));
+
+     let box_sizing_adjustment =
+         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+-    let size = style
+-        .size()
++    let size = style_size
+         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+         .maybe_apply_aspect_ratio(aspect_ratio)
+         .maybe_add(box_sizing_adjustment);
+@@ -595,7 +657,43 @@ fn compute_inner(
+         width: known_dimensions.width,
+         height: known_dimensions.height.filter(|_| inputs.known_dimensions_are_definite.height),
+     };
+-    let container_content_box_size = percentage_basis_dimensions.maybe_sub(content_box_inset.sum_axes());
++    // Under `SizingMode::ContentSize` the container's own `height`/`min-height` are ignored,
++    // so they cannot serve as the percentage basis for children either
++    // (https://drafts.csswg.org/css-flexbox/#min-size-auto: the content size suggestion
++    // must not be influenced by the item's specified height).
++    let container_percentage_resolution_height = percentage_basis_dimensions
++        .height
++        .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None });
++
++    // Quirks-mode percentage height calculation quirk: when a percentage height's containing
++    // block has an auto height, it resolves against the nearest ancestor with a definite
++    // height. Carry that ancestor's content-box height through auto-height block boxes.
++    // https://quirks.spec.whatwg.org/#the-percentage-height-calculation-quirk
++    //
++    // `is_quirks_root` is the marker the stylo presentational hints set on the quirks-mode
++    // `html` element, so this never runs in a standards-mode document. Flex, grid, floats and
++    // out-of-flow boxes are laid out without a `BlockContext`, so the basis stops there.
++    let definite_content_height = container_percentage_resolution_height
++        .map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0));
++    let quirks_percentage_basis = if is_quirks_root {
++        definite_content_height.or(fill_content_height)
++    } else {
++        definite_content_height.or(block_ctx.quirks_percentage_basis())
++    };
++    // The `stretch` marker is also set on a quirks-mode `<body>`, so treat it as a marker here
++    // too: a body whose height the quirk made definite must carry the basis to its descendants.
++    // Outside a quirks-mode document this stays `None`, so standards layout is unchanged.
++    let carries_quirks_basis = is_quirks_root
++        || (style_size.width.is_stretch() && style_size.height.is_stretch())
++        || block_ctx.quirks_percentage_basis().is_some();
++    let quirks_child_basis = carries_quirks_basis.then_some(quirks_percentage_basis).flatten();
++    if carries_quirks_basis {
++        block_ctx.set_quirks_percentage_basis(quirks_child_basis);
++    }
++
++    let container_content_box_size = percentage_basis_dimensions
++        .maybe_sub(content_box_inset.sum_axes())
++        .map_height(|height| height.or(quirks_child_basis));
+
+     let overflow = style.overflow();
+     let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
+@@ -621,7 +720,12 @@ fn compute_inner(
+     };
+     let own_margins_collapse_with_children = Line {
+         start: children_margins_adjoin_own_edges.start,
+-        end: children_margins_adjoin_own_edges.end && size.height.is_none(),
++        // A quirks-mode fill gives the box a definite used height even though its computed
++        // `height` is still `auto`, so its bottom margin must not collapse with its children.
++        end: children_margins_adjoin_own_edges.end
++            && size.height.is_none()
++            && !fills_viewport
++            && !fills_at_least_content,
+     };
+     let has_styles_preventing_being_collapsed_through = !style.is_block()
+         || block_ctx.is_bfc_root()
+@@ -660,14 +764,6 @@ fn compute_inner(
+         return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: 0.0 });
+     }
+
+-    // Under `SizingMode::ContentSize` the container's own `height`/`min-height` are ignored,
+-    // so they cannot serve as the percentage basis for children either
+-    // (https://drafts.csswg.org/css-flexbox/#min-size-auto: the content size suggestion
+-    // must not be influenced by the item's specified height).
+-    let container_percentage_resolution_height = percentage_basis_dimensions
+-        .height
+-        .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None });
+-
+     // 3. Perform final item layout and return content height
+     //
+     // Percentage padding and borders resolve against the *containing block's* width
+@@ -724,10 +819,34 @@ fn compute_inner(
+             .max(block_ctx.floated_content_height_contribution() + resolved_content_box_inset.bottom);
+     }
+ 
+-    let container_outer_height = known_dimensions
++    let mut container_outer_height = known_dimensions
+         .height
+         .unwrap_or(intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height))
+         .maybe_max(Some(padding_border_size.height));
++    // The quirks-mode root fills the initial containing block, but never shrinks below its
++    // content height.
++    if let Some(fill) = fill_content_height {
++        container_outer_height = container_outer_height
++            .max(fill + padding_border_size.height)
++            .max(intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height))
++            .maybe_clamp(min_size.height, max_size.height)
++            .maybe_max(Some(padding_border_size.height));
++    } else if fills_at_least_content {
++        // When the quirks-mode `<body>` fill collapses its top margin with a
++        // larger first-child top margin, the body starts further down inside
++        // `<html>`; trim the fill target by that extra margin so a short page
++        // does not overflow the viewport.
++        if own_margins_collapse_with_children.start {
++            let own_top = raw_margin.top.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
++            let collapsed_top = first_child_top_margin_set.collapse_with_margin(own_top).resolve();
++            let extra_top = (collapsed_top - own_top).max(0.0);
++            container_outer_height = (container_outer_height - extra_top).max(0.0);
++        }
++        container_outer_height = container_outer_height
++            .max(intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height))
++            .maybe_clamp(min_size.height, max_size.height)
++            .maybe_max(Some(padding_border_size.height));
++    }
+     let final_outer_size = Size { width: container_outer_width, height: container_outer_height };
+
+     // CSS2 §8.3.1: the bottom margin of a block with `height: auto` collapses with its last
+@@ -1348,7 +1458,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+     };
+     let container_percentage_resolution_height =
+         container_percentage_resolution_height.maybe_sub(resolved_content_box_inset.vertical_axis_sum());
+-    let parent_size = Size { width: Some(container_inner_width), height: container_percentage_resolution_height };
++    // The quirks-mode percentage height quirk resolves against the nearest definite ancestor
++    // rather than an auto-height containing block.
++    let child_percentage_height = container_percentage_resolution_height.or(block_ctx.quirks_percentage_basis());
++    let parent_size = Size { width: Some(container_inner_width), height: child_percentage_height };
++    let inset_parent_size = Size { height: container_percentage_resolution_height, ..parent_size };
+     // Vertical available space in block flow is indefinite, NOT a min-content
+     // constraint: MaxContent is taffy's representation of "indefinite".
+     // Passing MinContent here made every descendant grid believe it was being
+@@ -1518,7 +1632,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+ 
+                 // A relatively positioned float is placed as a float first, then offset by its
+                 // inset. The offset does not affect the placement of other content (CSS 2.2 9.4.3).
+-                let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
++                let inset_offset = resolve_relative_offset(item, inset_parent_size, direction, tree);
+                 location.x += inset_offset.x;
+                 location.y += inset_offset.y;
+ 
+@@ -1587,7 +1701,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+                     item,
+                     stretch_width,
+                     container_inner_width,
+-                    container_percentage_resolution_height,
++                    if item.size_style.width.is_stretch() && item.size_style.height.is_stretch() {
++                        child_percentage_height
++                    } else {
++                        container_percentage_resolution_height
++                    },
+                     item_non_auto_margin,
+                     children_margins_adjoin_own_edges,
+                     parent_size,
+@@ -1809,7 +1923,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+             };
+ 
+             // Resolve item inset
+-            let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
++            let inset_offset = resolve_relative_offset(item, inset_parent_size, direction, tree);
+ 
+             // Set y_margin_offset (same bfc child)
+             if item.is_in_same_bfc

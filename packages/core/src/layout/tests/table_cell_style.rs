@@ -58,7 +58,7 @@ fn cell_margins_and_widths_do_not_size_the_grid_area() {
 }
 
 #[test]
-fn collapsed_borders_are_gutters_not_cell_borders() {
+fn collapsed_borders_split_across_adjacent_cells() {
     let dom = layout_page(
         "<table style='border-collapse:collapse'><tr>\
          <td id=a style='border:6px solid;width:20px;height:20px'></td>\
@@ -70,14 +70,22 @@ fn collapsed_borders_are_gutters_not_cell_borders() {
     );
     assert_eq!(
         rect(&separate, "#a").3,
-        a.3 + 12.0,
-        "collapsed cells carry no border box"
+        32.0,
+        "separate cells carry full border boxes"
     );
-    assert_eq!((a.0, a.1), (6.0, 6.0), "the outer border is a gutter");
+    assert_eq!(
+        a.3, 26.0,
+        "collapsed cells carry half of each resolved border edge (CSS 2.1 §17.6.2)"
+    );
+    assert_eq!(
+        (a.0, a.1),
+        (3.0, 3.0),
+        "table outer border reserves the outer half"
+    );
     assert_eq!(
         b.0,
-        a.0 + a.2 + 6.0,
-        "the shared border is a gutter between cells"
+        a.0 + a.2,
+        "adjacent collapsed cells meet at the shared border centerline"
     );
 }
 
