@@ -39,6 +39,8 @@ import {
   htmlCollectionGetters,
   sheetCache,
   hasLiveWrapper,
+  nodeOwnerDoc,
+  type NodeOwnerDocument,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
@@ -61,7 +63,7 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees } from "./node-base.js";
+import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
 
 function ksState() {
@@ -170,6 +172,11 @@ class AttrCls implements Idl.Attr {
     // is unreachable from page code; it answers what the document would.
     return pageUrl;
   }
+  get ownerDocument(): NodeOwnerDocument | null {
+    const owner = this._ownerElement;
+    if (owner) return owner.ownerDocument;
+    return nodeOwnerDoc.get(this) ?? liveDocument();
+  }
   cloneNode(_deep?: boolean): AttrCls {
     const a: AttrCls = Object.create(AttrCls.prototype);
     a._name = this._name;
@@ -180,6 +187,7 @@ class AttrCls implements Idl.Attr {
     a._prefix = this._prefix;
     a._localName = this._localName;
     a._ownerElement = null;
+    stampOwnerDocument(a, this.ownerDocument);
     return a;
   }
   lookupNamespaceURI(prefix: string | null) {
@@ -418,6 +426,12 @@ Object.defineProperty(DocumentFragmentImpl.prototype, "tagName", {
   get: function tagName() {
     return undefined;
   },
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(DocumentFragmentImpl.prototype, "attachShadow", {
+  value: undefined,
+  writable: true,
   enumerable: false,
   configurable: true,
 });

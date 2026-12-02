@@ -104,62 +104,69 @@ function isValidShadowHostName(localName: string): boolean {
   return SHADOW_HOST_SAFELIST.has(localName) || isValidCustomElementName(localName);
 }
 
-// Keep attachShadow on HTMLElement because DocumentFragmentImpl extends Element.
-HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
-  const mode = opts && opts.mode;
-  if (mode !== "open" && mode !== "closed") {
-    throw new TypeError(
-      "Failed to execute 'attachShadow' on 'Element': mode must be 'open' or 'closed'",
-    );
-  }
-  if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
-    throw new DOMException(
-      "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
-      "NotSupportedError",
-    );
-  }
-  const existingId = dom.shadowRootId(this._id);
-  if (existingId >= 0) {
-    // DOM "attach a shadow root": a declarative root with the same mode is emptied, stops
-    // being declarative, and is returned. Server-rendered web components (for example
-    // NumberFlow) hydrate this way.
-    if (declarativeShadowRoots.has(existingId) && shadowRootModes.get(existingId) === mode) {
-      const existing = shadowRootFor(existingId);
-      if (existing) {
-        declarativeShadowRoots.delete(existingId);
-        // replaceChildren puts the adopted-stylesheet mirrors back after emptying the root.
-        existing.replaceChildren();
-        return existing;
+Object.defineProperty(Element.prototype, "attachShadow", {
+  value: function attachShadow(this: Element, opts: Idl.ShadowRootInit) {
+    if (this.nodeType !== ELEMENT_NODE) {
+      throw new TypeError("Illegal invocation");
+    }
+    const mode = opts && opts.mode;
+    if (mode !== "open" && mode !== "closed") {
+      throw new TypeError(
+        "Failed to execute 'attachShadow' on 'Element': mode must be 'open' or 'closed'",
+      );
+    }
+    if (this.namespaceURI !== HTML_NS || !isValidShadowHostName(this.localName)) {
+      throw new DOMException(
+        "Failed to execute 'attachShadow' on 'Element': This element does not support attachShadow",
+        "NotSupportedError",
+      );
+    }
+    const existingId = dom.shadowRootId(this._id);
+    if (existingId >= 0) {
+      // DOM "attach a shadow root": a declarative root with the same mode is emptied, stops
+      // being declarative, and is returned. Server-rendered web components (for example
+      // NumberFlow) hydrate this way.
+      if (declarativeShadowRoots.has(existingId) && shadowRootModes.get(existingId) === mode) {
+        const existing = shadowRootFor(existingId);
+        if (existing) {
+          declarativeShadowRoots.delete(existingId);
+          // replaceChildren puts the adopted-stylesheet mirrors back after emptying the root.
+          existing.replaceChildren();
+          return existing;
+        }
       }
+      throw new DOMException(
+        "Shadow root cannot be created on a host which already hosts a shadow root",
+        "NotSupportedError",
+      );
     }
-    throw new DOMException(
-      "Shadow root cannot be created on a host which already hosts a shadow root",
-      "NotSupportedError",
-    );
-  }
-  const rootId = dom.attachShadow(this._id, mode);
-  if (rootId < 0) {
-    throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
-  }
-  shadowRootModes.set(rootId, mode);
-  try {
-    // Depth 0 keeps the event small whatever the root holds; clients request its children.
-    const root = dom.nodeSubtree(rootId, 0, false);
-    if (root) {
-      recordCdpMutation({
-        kind: "shadowRootPushed",
-        hostId: this._id,
-        root,
-      });
+    const rootId = dom.attachShadow(this._id, mode);
+    if (rootId < 0) {
+      throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
     }
-  } catch {}
-  const root = shadowRootFor(rootId);
-  // nodeFor wraps a new shadow root node as a ShadowRoot; returning null
-  // here was a broken invariant, as mintedNode treats one.
-  if (!root)
-    throw new TypeError(`dom-shim: new shadow root ${rootId} did not wrap as a ShadowRoot`);
-  return root;
-};
+    shadowRootModes.set(rootId, mode);
+    try {
+      // Depth 0 keeps the event small whatever the root holds; clients request its children.
+      const root = dom.nodeSubtree(rootId, 0, false);
+      if (root) {
+        recordCdpMutation({
+          kind: "shadowRootPushed",
+          hostId: this._id,
+          root,
+        });
+      }
+    } catch {}
+    const root = shadowRootFor(rootId);
+    // nodeFor wraps a new shadow root node as a ShadowRoot; returning null
+    // here was a broken invariant, as mintedNode treats one.
+    if (!root)
+      throw new TypeError(`dom-shim: new shadow root ${rootId} did not wrap as a ShadowRoot`);
+    return root;
+  },
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
 
 defineAttribute(Element.prototype, "shadowRoot", {
   get() {

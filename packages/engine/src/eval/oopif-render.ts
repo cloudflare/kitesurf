@@ -90,6 +90,8 @@ export interface PrespawnedFrame {
   stub: PageScriptStub;
   html: string;
   finalUrl: string;
+  // The terminal document's MIME type when parsed as HTML/XHTML, empty for viewer wrappers.
+  contentType: string;
   // The terminal document's policy; the frame's isolate has no baked startup policy.
   scriptPolicy: NonNullable<NavigateOptions["scriptPolicy"]>;
   modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
@@ -331,6 +333,16 @@ export async function prespawnFrameIsolate(
         return { ok: false, error: `frame body ${body.failure}` };
       }
       html = body.text;
+      if (contentType.toLowerCase().includes("application/xhtml")) {
+        const sniffHead = html.slice(0, 512).trimStart();
+        if (
+          sniffHead.length > 0 &&
+          !/^<\?xml(?:\s|\?>)/.test(sniffHead) &&
+          !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead)
+        ) {
+          html = `<?xml version="1.0" encoding="UTF-8"?>\n${html}`;
+        }
+      }
     } else {
       const body = await readCappedBytes(resp, MAX_DOCUMENT_BYTES, args.connectionId);
       if (!body.ok) {
@@ -408,14 +420,23 @@ export async function prespawnFrameIsolate(
     warmup = prepareFrameIsolate(stub, args);
   }
 
-  return { ok: true, stub, html, finalUrl, scriptPolicy, modulePreloadPins, warmup };
+  return {
+    ok: true,
+    stub,
+    html,
+    finalUrl,
+    contentType: docKind === "html" ? contentType : "",
+    scriptPolicy,
+    modulePreloadPins,
+    warmup,
+  };
 }
 
 export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
 ): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
-  const { stub, html, finalUrl, scriptPolicy } = pre;
+  const { stub, html, finalUrl, contentType, scriptPolicy } = pre;
   try {
     await pre.warmup;
     const viewport = frameViewport(args.viewport);
@@ -425,6 +446,7 @@ export async function navigatePrespawnedFrame(
       cookieKey: args.cookieKey ?? "",
       sandbox: args.sandbox,
       ancestorOrigins: args.ancestorOrigins,
+      ...(contentType ? { contentType } : {}),
       scriptPolicy,
       modulePreloadPins: pre.modulePreloadPins,
       ...(viewport
