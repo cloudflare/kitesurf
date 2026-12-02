@@ -10016,7 +10016,7 @@
     "reason": null
   },
   "/dom/events/mouse-event-retarget.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/dom/events/no-focus-events-at-clicking-editable-content-in-link.html": {

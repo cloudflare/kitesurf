@@ -794,6 +794,7 @@ function dispatchOnKeyInnerUnsafe(
     }
   } catch {}
   state.dispatched = true;
+  state.hasDispatched = true;
   setEventTarget(event, targetForKey(targetKey));
   if (contentAttrHydrator) {
     for (const entry of path) {
