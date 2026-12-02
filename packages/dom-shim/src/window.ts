@@ -48,6 +48,8 @@ import {
   removeListener,
   dispatchOnKey,
   dispatchTrustedOnKey,
+  callbackRealmOf,
+  tagCallbackRealm,
 } from "./events/dispatch.js";
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
@@ -1041,9 +1043,20 @@ function buildWindow(document: DocumentImpl) {
           if (result === true) event.preventDefault();
           return result;
         }
-        return fn.call(this, event);
+        const result = fn.call(this, event);
+        // HTML's event handler processing algorithm coerces an
+        // OnBeforeUnloadEventHandler's return value to a string while
+        // `window.event` still names the event, so a `toString()` sees it.
+        if (eventType === "beforeunload" && result !== null && result !== undefined) {
+          return String(result);
+        }
+        return result;
       };
       winHandlerSlots.set(eventType, { fn: value, wrapper });
+      // The wrapper runs in this realm, but the handler body's realm decides which
+      // window.event its code sees and where a throw is reported.
+      const realm = callbackRealmOf(value);
+      if (realm) tagCallbackRealm(wrapper, realm);
       windowObj.addEventListener(eventType, wrapper, false);
     }, "set " + propName);
     Object.defineProperty(windowObj, propName, {
