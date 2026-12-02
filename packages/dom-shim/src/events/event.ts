@@ -7,7 +7,7 @@
 import type * as Idl from "../idl/types.generated.js";
 import { __ks_trustedFlags, __ks_isTrustedGetter } from "../trust.js";
 import { finalizeInterface, idlInterfaceMeta, type IdlInterfaceName } from "../webidl.js";
-import { dom, shadowRootModes } from "../state.js";
+import { dom, nodeFor, shadowRootModes } from "../state.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 export const EMPTY_ROOT_CHAIN: ReadonlySet<number> = new Set<number>();
@@ -51,6 +51,7 @@ export interface EventState {
   inPassiveListener: boolean;
   initialized: boolean;
   dispatched: boolean;
+  hasDispatched: boolean;
   // Snapshot of the dispatch path: invocation target plus the shadow roots enclosing it.
   path: Array<{ target: Idl.EventTarget; rootChain: ReadonlySet<number> }> | null;
   // Shadow roots visible to the listener currently running, for composedPath().
@@ -132,6 +133,7 @@ export class KsEvent implements Idl.Event {
       inPassiveListener: false,
       initialized: true,
       dispatched: false,
+      hasDispatched: false,
       path: null,
       currentRootChain: null,
     };
@@ -345,6 +347,118 @@ export class KsPageTransitionEvent extends KsEvent implements Idl.PageTransition
   }
   get persisted() {
     return this.#persisted;
+  }
+}
+
+function unsignedLongLong(value: unknown): number {
+  if (value === undefined) return 0;
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.trunc(number) : 0;
+}
+
+export class KsProgressEvent extends KsEvent implements Idl.ProgressEvent {
+  readonly #lengthComputable: boolean;
+  readonly #loaded: number;
+  readonly #total: number;
+  constructor(type: string, init?: Idl.ProgressEventInit | null) {
+    super(type, init);
+    const i = init || {};
+    this.#lengthComputable = !!i.lengthComputable;
+    this.#loaded = unsignedLongLong(i.loaded);
+    this.#total = unsignedLongLong(i.total);
+  }
+  get lengthComputable(): boolean {
+    return this.#lengthComputable;
+  }
+  get loaded(): number {
+    return this.#loaded;
+  }
+  get total(): number {
+    return this.#total;
+  }
+}
+
+export class KsToggleEvent extends KsEvent implements Idl.ToggleEvent {
+  readonly #oldState: string;
+  readonly #newState: string;
+  readonly #source: Idl.Element | null;
+  constructor(type: string, init?: Idl.ToggleEventInit | null) {
+    super(type, init);
+    const i = init || {};
+    this.#oldState = i.oldState === undefined ? "" : String(i.oldState);
+    this.#newState = i.newState === undefined ? "" : String(i.newState);
+    this.#source = i.source ?? null;
+  }
+  get oldState(): string {
+    return this.#oldState;
+  }
+  get newState(): string {
+    return this.#newState;
+  }
+  get source(): Idl.Element | null {
+    return this.#source;
+  }
+}
+
+export class KsCommandEvent extends KsEvent implements Idl.CommandEvent {
+  readonly #source: Idl.Element | null;
+  readonly #command: string;
+  constructor(type: string, init?: Idl.CommandEventInit | null) {
+    super(type, init);
+    const i = init || {};
+    const source = i.source as unknown;
+    if (
+      source != null &&
+      (typeof source !== "object" || (source as { nodeType?: number }).nodeType !== 1)
+    ) {
+      throw new TypeError("CommandEvent: source must be an Element or null.");
+    }
+    this.#source = (source as Idl.Element | null | undefined) ?? null;
+    this.#command = i.command === undefined ? "" : String(i.command);
+  }
+  get source(): Idl.Element | null {
+    const source = this.#source;
+    if (!source) return null;
+    const state = eventState(this);
+    if (!state.hasDispatched) return source;
+    const sourceId = (source as { _id?: unknown })._id;
+    if (typeof sourceId !== "number" || sourceId < 0) return source;
+    const ctx = state.currentTarget ?? state.target;
+    const ctxId = ctx && typeof ctx === "object" ? (ctx as { _id?: unknown })._id : undefined;
+    const ctxRoots =
+      typeof ctxId === "number" && ctxId >= 0 ? rootChainOf(ctxId) : EMPTY_ROOT_CHAIN;
+    let cur = sourceId;
+    for (let safety = 0; safety < MAX_SHADOW_ROOT_HOPS; safety++) {
+      let rootId = -1;
+      try {
+        rootId = dom.containingShadowRootId(cur);
+      } catch {}
+      if (rootId < 0 || ctxRoots.has(rootId)) break;
+      let host = -1;
+      try {
+        host = dom.shadowHostId(rootId);
+      } catch {}
+      if (host < 0) break;
+      cur = host;
+    }
+    return cur === sourceId ? source : ((nodeFor(cur) as Idl.Element | null) ?? source);
+  }
+  get command(): string {
+    return this.#command;
+  }
+}
+
+export class KsFormDataEvent extends KsEvent implements Idl.FormDataEvent {
+  readonly #formData: Idl.FormData;
+  constructor(type: string, init: Idl.FormDataEventInit) {
+    if (init == null || init.formData == null) {
+      throw new TypeError("FormDataEvent: the init dictionary needs a formData member.");
+    }
+    super(type, init);
+    this.#formData = init.formData;
+  }
+  get formData(): Idl.FormData {
+    return this.#formData;
   }
 }
 
@@ -792,6 +906,66 @@ type MouseEventShimInit = Idl.MouseEventInit & {
   movementY?: number;
   pseudoTarget?: unknown;
 };
+// offsetX/offsetY measure from the target's padding box. HTML targets divide the transformed
+// border box by a uniform scale and subtract the border; SVG targets use the nearest <svg>
+// root. Rotation/skew still use the transformed box; a non-dispatched event uses page
+// coordinates. https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+function nearestSvgRoot(target: unknown): {
+  getBoundingClientRect?: () => { left: number; top: number };
+} | null {
+  let node = target as {
+    localName?: unknown;
+    tagName?: unknown;
+    parentNode?: unknown;
+    getBoundingClientRect?: () => { left: number; top: number };
+  } | null;
+  for (let hops = 0; node && hops < 256; hops++) {
+    const name = String(node.localName ?? node.tagName ?? "").toLowerCase();
+    if (name === "svg") return node;
+    node = node.parentNode as typeof node;
+  }
+  return null;
+}
+
+function mouseOffset(event: KsMouseEvent, axis: "x" | "y"): number {
+  const state = eventState(event);
+  const page = axis === "x" ? event.pageX : event.pageY;
+  if (!state.target) return page;
+  const client = axis === "x" ? event.clientX : event.clientY;
+  const target: unknown = state.target;
+  try {
+    const svg = nearestSvgRoot(target);
+    if (svg) {
+      const rect = svg.getBoundingClientRect?.();
+      const edge = axis === "x" ? rect?.left : rect?.top;
+      if (typeof edge === "number") return client - edge;
+      return page;
+    }
+    const el = target as {
+      getBoundingClientRect?: () => { left: number; top: number; width: number; height: number };
+      clientLeft?: number;
+      clientTop?: number;
+      offsetWidth?: number;
+      offsetHeight?: number;
+    };
+    const rect = el?.getBoundingClientRect?.();
+    if (rect) {
+      const edge = axis === "x" ? rect.left : rect.top;
+      const border = axis === "x" ? el.clientLeft : el.clientTop;
+      const offsetSize = axis === "x" ? el.offsetWidth : el.offsetHeight;
+      const visualSize = axis === "x" ? rect.width : rect.height;
+      const scale =
+        typeof offsetSize === "number" && offsetSize > 0 && visualSize > 0
+          ? visualSize / offsetSize
+          : 1;
+      if (typeof edge === "number") {
+        return (client - edge) / (scale || 1) - (typeof border === "number" ? border : 0);
+      }
+    }
+  } catch {}
+  return client;
+}
+
 export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
   // pseudoTarget is not in the pinned IDL. PageScript sets it after
   // hit-testing the constructed event, so it keeps a setter.
@@ -847,6 +1021,21 @@ export class KsMouseEvent extends KsUIEvent implements Idl.MouseEvent {
   }
   get y() {
     return this.#clientY;
+  }
+  // offsetX/offsetY are relative to the target's padding box. The shim's bounding rect is the
+  // border box, so a bordered target differs by its border width.
+  // https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
+  get offsetX(): number {
+    return mouseOffset(this, "x");
+  }
+  get offsetY(): number {
+    return mouseOffset(this, "y");
+  }
+  get layerX(): number {
+    return this.offsetX;
+  }
+  get layerY(): number {
+    return this.offsetY;
   }
   get pageX() {
     return this.#pageX;
@@ -1280,6 +1469,10 @@ const EVENT_IFACES: Array<[Function, IdlInterfaceName]> = [
   [KsHashChangeEvent, "HashChangeEvent"],
   [KsPopStateEvent, "PopStateEvent"],
   [KsPageTransitionEvent, "PageTransitionEvent"],
+  [KsProgressEvent, "ProgressEvent"],
+  [KsToggleEvent, "ToggleEvent"],
+  [KsCommandEvent, "CommandEvent"],
+  [KsFormDataEvent, "FormDataEvent"],
   [KsTransitionEvent, "TransitionEvent"],
   [KsAnimationEvent, "AnimationEvent"],
   [KsBeforeUnloadEvent, "BeforeUnloadEvent"],

@@ -223,6 +223,17 @@ export interface KitesurfInternals {
   // Installed by page-script for dom-shim. Increments performance.eventCounts for each dispatched
   // event. Null until the page-script performance shim installs it.
   recordEventCount: ((type: string) => void) | null;
+  // Installed by page-script for dom-shim. Marks transient user activation for a trusted input
+  // event. Null until the page-script navigator.userActivation shim installs it.
+  noteUserActivation?: (() => void) | null;
+  // Installed by page-script for dom-shim. Re-evaluates live MediaQueryLists after a viewport
+  // change and dispatches change for the ones whose matches flipped.
+  notifyMediaQueryLists?: (() => void) | null;
+  // Installed by page-script for dom-shim. Dispatches resize/scroll/scrollend on the
+  // window.visualViewport instance.
+  notifyVisualViewport?: (() => void) | null;
+  notifyVisualViewportScroll?: (() => void) | null;
+  notifyVisualViewportScrollEnd?: (() => void) | null;
   // Terminal cell size in CSS px, set for TTY targets so wheel scrolls move by whole cells.
   ttyCellWidth?: number;
   ttyCellHeight?: number;

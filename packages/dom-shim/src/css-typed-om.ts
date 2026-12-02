@@ -6,6 +6,7 @@
 
 import type * as Idl from "./idl/types.generated.js";
 import { opts } from "./state.js";
+import { DOMRect } from "./element/rect.js";
 
 const NUMERIC_TYPES = [
   "length",
@@ -1712,8 +1713,22 @@ function matrixValues(values: string | Iterable<number> | ArrayLike<number>): {
       );
     }
     input = parsed;
-  } else {
+  } else if (values instanceof DOMMatrixReadOnly) {
+    const state = matrixState(values);
+    return { values: state.values.slice(), is2D: state.is2D };
+  } else if (
+    values != null &&
+    typeof (values as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function"
+  ) {
     input = Array.from(values as Iterable<number>, Number);
+  } else if (values != null && typeof (values as ArrayLike<number>).length === "number") {
+    input = Array.from(values as ArrayLike<number>, Number);
+  } else {
+    // The constructor takes a DOMString or a sequence, not a DOMMatrixInit dictionary.
+    throw new DOMException(
+      "Failed to construct 'DOMMatrix': The provided value is not a sequence of numbers.",
+      "SyntaxError",
+    );
   }
   if (input.length === 6) {
     const [a, b, c, d, e, f] = input;
@@ -1743,6 +1758,414 @@ function matrixFrom4x4(values: number[], is2D: boolean): DOMMatrix {
 
 function twoDimensionalValues(values: readonly number[]): number[] {
   return [values[0], values[1], values[4], values[5], values[12], values[13]];
+}
+
+const IDENTITY_MATRIX_VALUES: readonly number[] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+function isIdentityValues(values: readonly number[]): boolean {
+  for (let i = 0; i < 16; i++) if (values[i] !== IDENTITY_MATRIX_VALUES[i]) return false;
+  return true;
+}
+
+function matrixInitNumber(init: Record<string, unknown>, name: string, fallback: number): number {
+  const value = init[name];
+  return value === undefined ? fallback : Number(value);
+}
+
+const MATRIX_ALIAS_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["a", "m11"],
+  ["b", "m12"],
+  ["c", "m21"],
+  ["d", "m22"],
+  ["e", "m41"],
+  ["f", "m42"],
+];
+
+function sameValueZero(a: number, b: number): boolean {
+  return Object.is(a, b) || (a === 0 && b === 0);
+}
+
+// DOMMatrixInit and DOMMatrix2DInit mix 2D and 3D members; the 3D ones win when both are present.
+// https://drafts.fxtf.org/geometry/#dictdef-dommatrixinit
+function matrixInitState(init: Idl.DOMMatrixInit | null | undefined): MatrixState {
+  const source = (init ?? {}) as Record<string, unknown>;
+  for (const [alias, member] of MATRIX_ALIAS_PAIRS) {
+    if (source[alias] === undefined || source[member] === undefined) continue;
+    if (!sameValueZero(Number(source[alias]), Number(source[member]))) {
+      throw new TypeError(`The ${alias} and ${member} members disagree.`);
+    }
+  }
+  const a = matrixInitNumber(source, "a", 1);
+  const b = matrixInitNumber(source, "b", 0);
+  const c = matrixInitNumber(source, "c", 0);
+  const d = matrixInitNumber(source, "d", 1);
+  const e = matrixInitNumber(source, "e", 0);
+  const f = matrixInitNumber(source, "f", 0);
+  const values = [
+    matrixInitNumber(source, "m11", a),
+    matrixInitNumber(source, "m12", b),
+    matrixInitNumber(source, "m13", 0),
+    matrixInitNumber(source, "m14", 0),
+    matrixInitNumber(source, "m21", c),
+    matrixInitNumber(source, "m22", d),
+    matrixInitNumber(source, "m23", 0),
+    matrixInitNumber(source, "m24", 0),
+    matrixInitNumber(source, "m31", 0),
+    matrixInitNumber(source, "m32", 0),
+    matrixInitNumber(source, "m33", 1),
+    matrixInitNumber(source, "m34", 0),
+    matrixInitNumber(source, "m41", e),
+    matrixInitNumber(source, "m42", f),
+    matrixInitNumber(source, "m43", 0),
+    matrixInitNumber(source, "m44", 1),
+  ];
+  const is3D =
+    values[2] !== 0 ||
+    values[3] !== 0 ||
+    values[6] !== 0 ||
+    values[7] !== 0 ||
+    values[8] !== 0 ||
+    values[9] !== 0 ||
+    values[10] !== 1 ||
+    values[11] !== 0 ||
+    values[14] !== 0 ||
+    values[15] !== 1;
+  if (source.is2D === true && is3D) {
+    throw new TypeError("The matrix is not 2D.");
+  }
+  const is2D = source.is2D === undefined ? !is3D : Boolean(source.is2D);
+  return { values, is2D };
+}
+
+const TRANSFORM_FUNCTION = /([a-zA-Z][a-zA-Z0-9]*)\(([^()]*)\)/g;
+
+function transformSyntaxError(value: string): DOMException {
+  return new DOMException(`Failed to parse '${value}' as a transform list.`, "SyntaxError");
+}
+
+function parseTransformNumber(
+  token: string,
+  kind: "number" | "length" | "angle" | "scale",
+  source: string,
+): number {
+  const pattern =
+    kind === "angle"
+      ? /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i
+      : kind === "scale"
+        ? /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%)?$/i
+        : kind === "length"
+          ? /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?$/i
+          : /^(-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)$/i;
+  const match = pattern.exec(token);
+  if (!match) throw transformSyntaxError(source);
+  const number = Number(match[1]);
+  if (!Number.isFinite(number)) throw transformSyntaxError(source);
+  if (kind === "angle") {
+    switch ((match[2] || "deg").toLowerCase()) {
+      case "deg":
+        return number;
+      case "rad":
+        return (number * 180) / Math.PI;
+      case "grad":
+        return number * 0.9;
+      case "turn":
+        return number * 360;
+      default:
+        throw transformSyntaxError(source);
+    }
+  }
+  if (kind === "scale" && match[2] === "%") return number / 100;
+  return number;
+}
+
+function transformFunctionState(
+  name: string,
+  args: readonly string[],
+  source: string,
+): { values: number[]; is2D: boolean } {
+  const arity = (min: number, max = min): void => {
+    if (args.length < min || args.length > max) throw transformSyntaxError(source);
+  };
+  const num = (index: number, kind: "number" | "length" | "angle" | "scale"): number =>
+    parseTransformNumber(args[index], kind, source);
+  switch (name) {
+    case "matrix": {
+      arity(6);
+      const [a, b, c, d, e, f] = args.map((arg) => parseTransformNumber(arg, "number", source));
+      return { values: [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1], is2D: true };
+    }
+    case "matrix3d": {
+      arity(16);
+      return {
+        values: args.map((arg) => parseTransformNumber(arg, "number", source)),
+        is2D: false,
+      };
+    }
+    case "translate": {
+      arity(1, 2);
+      const tx = num(0, "length");
+      const ty = args.length > 1 ? num(1, "length") : 0;
+      return { values: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1], is2D: true };
+    }
+    case "translatex": {
+      arity(1);
+      return {
+        values: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, num(0, "length"), 0, 0, 1],
+        is2D: true,
+      };
+    }
+    case "translatey": {
+      arity(1);
+      return {
+        values: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, num(0, "length"), 0, 1],
+        is2D: true,
+      };
+    }
+    case "translatez": {
+      arity(1);
+      return {
+        values: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, num(0, "length"), 1],
+        is2D: false,
+      };
+    }
+    case "translate3d": {
+      arity(3);
+      return {
+        values: [
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          0,
+          num(0, "length"),
+          num(1, "length"),
+          num(2, "length"),
+          1,
+        ],
+        is2D: false,
+      };
+    }
+    case "scale": {
+      arity(1, 2);
+      const sx = num(0, "scale");
+      const sy = args.length > 1 ? num(1, "scale") : sx;
+      return { values: [sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    case "scalex": {
+      arity(1);
+      return { values: [num(0, "scale"), 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    case "scaley": {
+      arity(1);
+      return { values: [1, 0, 0, 0, 0, num(0, "scale"), 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    case "scalez": {
+      arity(1);
+      return {
+        values: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, num(0, "scale"), 0, 0, 0, 0, 1],
+        is2D: false,
+      };
+    }
+    case "scale3d": {
+      arity(3);
+      return {
+        values: [
+          num(0, "scale"),
+          0,
+          0,
+          0,
+          0,
+          num(1, "scale"),
+          0,
+          0,
+          0,
+          0,
+          num(2, "scale"),
+          0,
+          0,
+          0,
+          0,
+          1,
+        ],
+        is2D: false,
+      };
+    }
+    case "rotate":
+    case "rotatez": {
+      arity(1);
+      const radians = (num(0, "angle") * Math.PI) / 180;
+      const c = Math.cos(radians);
+      const s = Math.sin(radians);
+      return { values: [c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    case "rotatex": {
+      arity(1);
+      const radians = (num(0, "angle") * Math.PI) / 180;
+      const c = Math.cos(radians);
+      const s = Math.sin(radians);
+      return { values: [1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1], is2D: false };
+    }
+    case "rotatey": {
+      arity(1);
+      const radians = (num(0, "angle") * Math.PI) / 180;
+      const c = Math.cos(radians);
+      const s = Math.sin(radians);
+      return { values: [c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1], is2D: false };
+    }
+    case "rotate3d": {
+      arity(4);
+      const rotated = new DOMMatrix().rotateAxisAngle(
+        num(0, "number"),
+        num(1, "number"),
+        num(2, "number"),
+        num(3, "angle"),
+      );
+      return { values: matrixState(rotated).values.slice(), is2D: false };
+    }
+    case "skewx": {
+      arity(1);
+      const tangent = Math.tan((num(0, "angle") * Math.PI) / 180);
+      return { values: [1, 0, 0, 0, tangent, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    case "skewy": {
+      arity(1);
+      const tangent = Math.tan((num(0, "angle") * Math.PI) / 180);
+      return { values: [1, tangent, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    case "skew": {
+      arity(1, 2);
+      const ax = Math.tan((num(0, "angle") * Math.PI) / 180);
+      const ay = Math.tan(((args.length > 1 ? num(1, "angle") : 0) * Math.PI) / 180);
+      return { values: [1, ay, 0, 0, ax, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], is2D: true };
+    }
+    default:
+      throw transformSyntaxError(source);
+  }
+}
+
+function parseTransformList(value: string): MatrixState {
+  const text = value.trim();
+  if (text === "" || text.toLowerCase() === "none") {
+    return { values: IDENTITY_MATRIX_VALUES.slice(), is2D: true };
+  }
+  let values = IDENTITY_MATRIX_VALUES.slice();
+  let is2D = true;
+  let index = 0;
+  let sawFunction = false;
+  TRANSFORM_FUNCTION.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TRANSFORM_FUNCTION.exec(text))) {
+    if (text.slice(index, match.index).trim() !== "") throw transformSyntaxError(value);
+    index = TRANSFORM_FUNCTION.lastIndex;
+    sawFunction = true;
+    const name = match[1].toLowerCase();
+    const rawArgs = match[2].trim();
+    const args = rawArgs === "" ? [] : rawArgs.split(/[\s,]+/).filter(Boolean);
+    const state = transformFunctionState(name, args, value);
+    values = multiplyMatrices(values, state.values);
+    is2D = is2D && state.is2D;
+  }
+  if (!sawFunction || text.slice(index).trim() !== "") throw transformSyntaxError(value);
+  return { values, is2D };
+}
+
+function asMatrixState(value: unknown): MatrixState {
+  if (value === undefined || value === null) return matrixInitState(undefined);
+  if (value instanceof DOMMatrixReadOnly) return matrixState(value);
+  if (typeof value === "object") return matrixInitState(value as Idl.DOMMatrixInit);
+  throw new TypeError("A DOMMatrix or DOMMatrixInit is required.");
+}
+
+function invertMatrixValues(values: readonly number[]): number[] | null {
+  // Gauss-Jordan on a row-major copy; the stored layout is column-major.
+  const rows: number[][] = [];
+  for (let row = 0; row < 4; row++) {
+    const line = [0, 0, 0, 0, 0, 0, 0, 0];
+    for (let column = 0; column < 4; column++) {
+      line[column] = values[column * 4 + row];
+      line[column + 4] = row === column ? 1 : 0;
+    }
+    rows.push(line);
+  }
+  for (let column = 0; column < 4; column++) {
+    let pivot = column;
+    for (let row = column + 1; row < 4; row++) {
+      if (Math.abs(rows[row][column]) > Math.abs(rows[pivot][column])) pivot = row;
+    }
+    if (rows[pivot][column] === 0) return null;
+    if (pivot !== column) {
+      const swap = rows[pivot];
+      rows[pivot] = rows[column];
+      rows[column] = swap;
+    }
+    const divisor = rows[column][column];
+    for (let k = 0; k < 8; k++) rows[column][k] /= divisor;
+    for (let row = 0; row < 4; row++) {
+      if (row === column) continue;
+      const factor = rows[row][column];
+      if (factor === 0) continue;
+      for (let k = 0; k < 8; k++) rows[row][k] -= factor * rows[column][k];
+    }
+  }
+  const result = Array(16).fill(0) as number[];
+  for (let row = 0; row < 4; row++) {
+    for (let column = 0; column < 4; column++) result[column * 4 + row] = rows[row][column + 4];
+  }
+  return result;
+}
+
+// The 2D inverse keeps m33 exactly 1 and the 2D flag, which the generic
+// Gauss-Jordan path loses to rounding.
+function invert2DValues(values: readonly number[]): number[] | null {
+  const a = values[0];
+  const b = values[1];
+  const c = values[4];
+  const d = values[5];
+  const e = values[12];
+  const f = values[13];
+  const det = a * d - b * c;
+  if (det === 0 || !Number.isFinite(det)) return null;
+  return [
+    d / det,
+    -b / det,
+    0,
+    0,
+    -c / det,
+    a / det,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    (c * f - d * e) / det,
+    (b * e - a * f) / det,
+    0,
+    1,
+  ];
+}
+
+function transformPointValues(
+  values: readonly number[],
+  point: Idl.DOMPointInit | null | undefined,
+): { x: number; y: number; z: number; w: number } {
+  const x = Number(point?.x ?? 0);
+  const y = Number(point?.y ?? 0);
+  const z = Number(point?.z ?? 0);
+  const w = point?.w === undefined ? 1 : Number(point.w);
+  return {
+    x: values[0] * x + values[4] * y + values[8] * z + values[12] * w,
+    y: values[1] * x + values[5] * y + values[9] * z + values[13] * w,
+    z: values[2] * x + values[6] * y + values[10] * z + values[14] * w,
+    w: values[3] * x + values[7] * y + values[11] * z + values[15] * w,
+  };
 }
 
 export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
@@ -1819,12 +2242,15 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
   get is2D() {
     return matrixState(this).is2D;
   }
+  get isIdentity(): boolean {
+    return isIdentityValues(matrixState(this).values);
+  }
 
-  multiply(other: DOMMatrixReadOnly): DOMMatrix {
-    if (!(other instanceof DOMMatrixReadOnly)) throw new TypeError("Matrix required");
+  multiply(other?: Idl.DOMMatrixInit | null): DOMMatrix {
+    const right = asMatrixState(other);
     return matrixFrom4x4(
-      multiplyMatrices(matrixState(this).values, matrixState(other).values),
-      this.is2D && other.is2D,
+      multiplyMatrices(matrixState(this).values, right.values),
+      this.is2D && right.is2D,
     );
   }
 
@@ -1837,7 +2263,13 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
     );
   }
 
-  scale(scaleX = 1, scaleY = scaleX, scaleZ = 1): DOMMatrix {
+  scale(scaleX = 1, scaleY = scaleX, scaleZ = 1, originX = 0, originY = 0, originZ = 0): DOMMatrix {
+    const ox = Number(originX);
+    const oy = Number(originY);
+    const oz = Number(originZ);
+    if (ox !== 0 || oy !== 0 || oz !== 0) {
+      return this.translate(ox, oy, oz).scale(scaleX, scaleY, scaleZ).translate(-ox, -oy, -oz);
+    }
     return this.multiply(
       matrixFrom4x4(
         [Number(scaleX), 0, 0, 0, 0, Number(scaleY), 0, 0, 0, 0, Number(scaleZ), 0, 0, 0, 0, 1],
@@ -1846,8 +2278,29 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
     );
   }
 
-  rotate(angle = 0): DOMMatrix {
-    return this.rotateAxisAngle(0, 0, 1, angle);
+  scaleNonUniform(scaleX = 1, scaleY = 1): DOMMatrix {
+    return this.scale(scaleX, scaleY, 1);
+  }
+
+  scale3d(scale = 1, originX = 0, originY = 0, originZ = 0): DOMMatrix {
+    return this.translate(originX, originY, originZ)
+      .scale(scale, scale, scale)
+      .translate(-Number(originX), -Number(originY), -Number(originZ));
+  }
+
+  rotate(rotX = 0, rotY = 0, rotZ = 0): DOMMatrix {
+    if (arguments.length <= 1) return this.rotateAxisAngle(0, 0, 1, rotX);
+    // rotate(x, y, z) is Rz * Ry * Rx, applied to the current matrix.
+    return this.rotateAxisAngle(0, 0, 1, rotZ)
+      .rotateAxisAngle(0, 1, 0, rotY)
+      .rotateAxisAngle(1, 0, 0, rotX);
+  }
+
+  rotateFromVector(x = 0, y = 0): DOMMatrix {
+    const nx = Number(x);
+    const ny = Number(y);
+    if (nx === 0 && ny === 0) return matrixFrom4x4(matrixState(this).values.slice(), this.is2D);
+    return this.rotate((Math.atan2(ny, nx) * 180) / Math.PI);
   }
 
   rotateAxisAngle(x = 0, y = 0, z = 0, angle = 0): DOMMatrix {
@@ -1860,6 +2313,13 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
     ny /= length;
     nz /= length;
     const radians = (Number(angle) * Math.PI) / 180;
+    // A rotation about z stays 2D; build the 2D matrix directly so m33 is
+    // exactly 1 instead of (1 - cos) + cos.
+    if (nx === 0 && ny === 0) {
+      const c = Math.cos(radians);
+      const s = Math.sin(radians);
+      return this.multiply(new DOMMatrix([c, s, -s, c, 0, 0]));
+    }
     const c = Math.cos(radians),
       s = Math.sin(radians),
       t = 1 - c;
@@ -1894,6 +2354,27 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
     return this.multiply(new DOMMatrix([1, tangent, 0, 1, 0, 0]));
   }
 
+  flipX(): DOMMatrix {
+    return this.multiply(new DOMMatrix([-1, 0, 0, 1, 0, 0]));
+  }
+
+  flipY(): DOMMatrix {
+    return this.multiply(new DOMMatrix([1, 0, 0, -1, 0, 0]));
+  }
+
+  inverse(): DOMMatrix {
+    const inverse = this.is2D
+      ? invert2DValues(matrixState(this).values)
+      : invertMatrixValues(matrixState(this).values);
+    if (inverse === null) return matrixFrom4x4(Array(16).fill(NaN) as number[], false);
+    return matrixFrom4x4(inverse, this.is2D);
+  }
+
+  transformPoint(point?: Idl.DOMPointInit | null): DOMPoint {
+    const transformed = transformPointValues(matrixState(this).values, point);
+    return new DOMPoint(transformed.x, transformed.y, transformed.z, transformed.w);
+  }
+
   toFloat32Array(): Float32Array {
     return new Float32Array(matrixState(this).values);
   }
@@ -1903,9 +2384,82 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
 
   toString() {
     const stored = matrixState(this).values;
+    if (stored.some((value) => !Number.isFinite(value))) {
+      throw new DOMException("The matrix is not finite.", "InvalidStateError");
+    }
     const values = this.is2D ? twoDimensionalValues(stored) : stored;
     return `${this.is2D ? "matrix" : "matrix3d"}(${values.join(", ")})`;
   }
+
+  toJSON(): Record<string, number | boolean> {
+    const values = matrixState(this).values;
+    return {
+      a: values[0],
+      b: values[1],
+      c: values[4],
+      d: values[5],
+      e: values[12],
+      f: values[13],
+      m11: values[0],
+      m12: values[1],
+      m13: values[2],
+      m14: values[3],
+      m21: values[4],
+      m22: values[5],
+      m23: values[6],
+      m24: values[7],
+      m31: values[8],
+      m32: values[9],
+      m33: values[10],
+      m34: values[11],
+      m41: values[12],
+      m42: values[13],
+      m43: values[14],
+      m44: values[15],
+      is2D: this.is2D,
+      isIdentity: this.isIdentity,
+    };
+  }
+
+  static fromMatrix(other?: Idl.DOMMatrixInit | null): DOMMatrixReadOnly {
+    const state = matrixInitState(other);
+    const matrix = new this(state.values);
+    matrixState(matrix).is2D = state.is2D;
+    return matrix;
+  }
+
+  static fromFloat32Array(array: Float32Array): DOMMatrixReadOnly {
+    return new this(matrixValuesFromFloatArray(array, "f32"));
+  }
+
+  static fromFloat64Array(array: Float64Array): DOMMatrixReadOnly {
+    return new this(matrixValuesFromFloatArray(array, "f64"));
+  }
+}
+
+function isFloatArrayKind(array: unknown, kind: "Float32Array" | "Float64Array"): boolean {
+  const constructor = kind === "Float32Array" ? Float32Array : Float64Array;
+  if (array instanceof constructor) return true;
+  try {
+    if (Object.prototype.toString.call(array) === `[object ${kind}]`) return true;
+  } catch {}
+  try {
+    return (array as { constructor?: { name?: unknown } } | null)?.constructor?.name === kind;
+  } catch {
+    return false;
+  }
+}
+
+function matrixValuesFromFloatArray(array: unknown, kind: "f32" | "f64"): number[] {
+  const expected = kind === "f32" ? "Float32Array" : "Float64Array";
+  if (!isFloatArrayKind(array, expected)) {
+    throw new TypeError(`Matrix needs a ${expected} of 6 or 16 values.`);
+  }
+  const typed = array as Float32Array | Float64Array;
+  if (typed.length !== 6 && typed.length !== 16) {
+    throw new TypeError("Matrix needs a Float32Array or Float64Array of 6 or 16 values.");
+  }
+  return Array.from(typed);
 }
 
 export class DOMMatrix extends DOMMatrixReadOnly implements Idl.DOMMatrix {
@@ -1915,25 +2469,80 @@ export class DOMMatrix extends DOMMatrixReadOnly implements Idl.DOMMatrix {
     state.values[index] = number;
     if (twoDimensionalValue !== null && number !== twoDimensionalValue) state.is2D = false;
   }
-  multiplySelf(other: DOMMatrixReadOnly): this {
-    const result = this.multiply(other);
+  _assign(result: DOMMatrixReadOnly): this {
     matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
+    return this;
+  }
+  multiplySelf(other?: Idl.DOMMatrixInit | null): this {
+    return this._assign(this.multiply(other));
+  }
+  preMultiplySelf(other?: Idl.DOMMatrixInit | null): this {
+    const left = asMatrixState(other);
+    const right = matrixState(this);
+    const values = multiplyMatrices(left.values, right.values);
+    matrixStates.set(this, { values, is2D: left.is2D && right.is2D });
     return this;
   }
   translateSelf(tx = 0, ty = 0, tz = 0): this {
-    const result = this.translate(tx, ty, tz);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
+    return this._assign(this.translate(tx, ty, tz));
+  }
+  scaleSelf(scaleX = 1, scaleY = scaleX, scaleZ = 1, originX = 0, originY = 0, originZ = 0): this {
+    return this._assign(this.scale(scaleX, scaleY, scaleZ, originX, originY, originZ));
+  }
+  scale3dSelf(scale = 1, originX = 0, originY = 0, originZ = 0): this {
+    return this._assign(this.scale3d(scale, originX, originY, originZ));
+  }
+  rotateSelf(rotX = 0, rotY?: number, rotZ?: number): this {
+    if (arguments.length <= 1) return this._assign(this.rotate(rotX));
+    const x = Number(rotX);
+    const y = Number(rotY ?? 0);
+    const z = Number(rotZ ?? 0);
+    const was2D = matrixState(this).is2D;
+    const result = this.rotate(x, y, z);
+    matrixStates.set(this, {
+      values: matrixState(result).values.slice(),
+      is2D: was2D && x === 0 && y === 0,
+    });
     return this;
   }
-  scaleSelf(scaleX = 1, scaleY = scaleX, scaleZ = 1): this {
-    const result = this.scale(scaleX, scaleY, scaleZ);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
+  rotateFromVectorSelf(x = 0, y = 0): this {
+    return this._assign(this.rotateFromVector(x, y));
+  }
+  rotateAxisAngleSelf(x = 0, y = 0, z = 0, angle = 0): this {
+    return this._assign(this.rotateAxisAngle(x, y, z, angle));
+  }
+  skewXSelf(angle = 0): this {
+    return this._assign(this.skewX(angle));
+  }
+  skewYSelf(angle = 0): this {
+    return this._assign(this.skewY(angle));
+  }
+  invertSelf(): this {
+    const inverse = this.is2D
+      ? invert2DValues(matrixState(this).values)
+      : invertMatrixValues(matrixState(this).values);
+    matrixStates.set(this, {
+      values: inverse === null ? (Array(16).fill(NaN) as number[]) : inverse,
+      is2D: inverse === null ? false : this.is2D,
+    });
     return this;
   }
-  rotateSelf(angle = 0): this {
-    const result = this.rotate(angle);
-    matrixStates.set(this, { values: matrixState(result).values.slice(), is2D: result.is2D });
+  setMatrixValue(transformList: string): this {
+    const state = parseTransformList(String(transformList));
+    matrixStates.set(this, state);
     return this;
+  }
+  static fromMatrix(other?: Idl.DOMMatrixInit | null): DOMMatrix {
+    const state = matrixInitState(other);
+    const matrix = new this(state.values);
+    matrixState(matrix).is2D = state.is2D;
+    return matrix;
+  }
+  static fromFloat32Array(array: Float32Array): DOMMatrix {
+    return new this(matrixValuesFromFloatArray(array, "f32"));
+  }
+  static fromFloat64Array(array: Float64Array): DOMMatrix {
+    return new this(matrixValuesFromFloatArray(array, "f64"));
   }
 }
 
@@ -1972,6 +2581,173 @@ for (const [name, [index, twoDimensionalValue]] of Object.entries(MATRIX_FIELDS)
     enumerable: true,
     configurable: true,
   });
+}
+
+interface PointState {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+const pointStates = new WeakMap<object, PointState>();
+function pointState(point: object): PointState {
+  const state = pointStates.get(point);
+  if (!state) throw new TypeError("Illegal invocation");
+  return state;
+}
+
+function pointInit(value: Idl.DOMPointInit | null | undefined): PointState {
+  return {
+    x: Number(value?.x ?? 0),
+    y: Number(value?.y ?? 0),
+    z: Number(value?.z ?? 0),
+    w: value?.w === undefined ? 1 : Number(value.w),
+  };
+}
+
+export class DOMPointReadOnly implements Idl.DOMPointReadOnly {
+  constructor(x = 0, y = 0, z = 0, w = 1) {
+    pointStates.set(this, { x: Number(x), y: Number(y), z: Number(z), w: Number(w) });
+  }
+  get x(): number {
+    return pointState(this).x;
+  }
+  get y(): number {
+    return pointState(this).y;
+  }
+  get z(): number {
+    return pointState(this).z;
+  }
+  get w(): number {
+    return pointState(this).w;
+  }
+  matrixTransform(matrix?: Idl.DOMMatrixInit | null): DOMPoint {
+    const values = matrix == null ? IDENTITY_MATRIX_VALUES : asMatrixState(matrix).values;
+    const transformed = transformPointValues(values, pointState(this));
+    return new DOMPoint(transformed.x, transformed.y, transformed.z, transformed.w);
+  }
+  toJSON() {
+    const state = pointState(this);
+    return { x: state.x, y: state.y, z: state.z, w: state.w };
+  }
+  static fromPoint(other?: Idl.DOMPointInit | null): DOMPointReadOnly {
+    return new this(other?.x, other?.y, other?.z, other?.w);
+  }
+}
+
+export class DOMPoint extends DOMPointReadOnly implements Idl.DOMPoint {
+  get x(): number {
+    return pointState(this).x;
+  }
+  set x(value: number) {
+    pointState(this).x = Number(value);
+  }
+  get y(): number {
+    return pointState(this).y;
+  }
+  set y(value: number) {
+    pointState(this).y = Number(value);
+  }
+  get z(): number {
+    return pointState(this).z;
+  }
+  set z(value: number) {
+    pointState(this).z = Number(value);
+  }
+  get w(): number {
+    return pointState(this).w;
+  }
+  set w(value: number) {
+    pointState(this).w = Number(value);
+  }
+  static fromPoint(other?: Idl.DOMPointInit | null): DOMPoint {
+    return new this(other?.x, other?.y, other?.z, other?.w);
+  }
+}
+
+function asPoint(value: Idl.DOMPointInit | null | undefined): DOMPoint {
+  const state = value instanceof DOMPointReadOnly ? pointState(value) : pointInit(value);
+  return new DOMPoint(state.x, state.y, state.z, state.w);
+}
+
+interface QuadState {
+  p1: DOMPoint;
+  p2: DOMPoint;
+  p3: DOMPoint;
+  p4: DOMPoint;
+}
+const quadStates = new WeakMap<object, QuadState>();
+function quadState(quad: object): QuadState {
+  const state = quadStates.get(quad);
+  if (!state) throw new TypeError("Illegal invocation");
+  return state;
+}
+
+export class DOMQuad implements Idl.DOMQuad {
+  constructor(
+    p1?: Idl.DOMPointInit | null,
+    p2?: Idl.DOMPointInit | null,
+    p3?: Idl.DOMPointInit | null,
+    p4?: Idl.DOMPointInit | null,
+  ) {
+    // The IDL has four optional DOMPointInit arguments; missing points default
+    // to the origin. A primitive is not a DOMPointInit.
+    for (const point of [p1, p2, p3, p4]) {
+      if (point != null && typeof point !== "object") {
+        throw new TypeError("DOMQuad points must be DOMPointInit objects.");
+      }
+    }
+    quadStates.set(this, {
+      p1: asPoint(p1),
+      p2: asPoint(p2),
+      p3: asPoint(p3),
+      p4: asPoint(p4),
+    });
+  }
+  get p1() {
+    return quadState(this).p1;
+  }
+  get p2() {
+    return quadState(this).p2;
+  }
+  get p3() {
+    return quadState(this).p3;
+  }
+  get p4() {
+    return quadState(this).p4;
+  }
+  getBounds(): DOMRect {
+    const points = Object.values(quadState(this));
+    const xs = points.map((point) => point.x);
+    const ys = points.map((point) => point.y);
+    const left = Math.min(...xs);
+    const top = Math.min(...ys);
+    return new DOMRect(left, top, Math.max(...xs) - left, Math.max(...ys) - top);
+  }
+  toJSON() {
+    const state = quadState(this);
+    return {
+      p1: state.p1.toJSON(),
+      p2: state.p2.toJSON(),
+      p3: state.p3.toJSON(),
+      p4: state.p4.toJSON(),
+    };
+  }
+  static fromRect(other?: Idl.DOMRectInit | null): DOMQuad {
+    const x = Number(other?.x ?? 0);
+    const y = Number(other?.y ?? 0);
+    const width = Number(other?.width ?? 0);
+    const height = Number(other?.height ?? 0);
+    return new this(
+      { x, y },
+      { x: x + width, y },
+      { x: x + width, y: y + height },
+      { x, y: y + height },
+    );
+  }
+  static fromQuad(other?: Idl.DOMQuadInit | null): DOMQuad {
+    return new this(other?.p1, other?.p2, other?.p3, other?.p4);
+  }
 }
 
 export class CSSTransformComponent implements Idl.CSSTransformComponent {
@@ -3173,4 +3949,7 @@ export const CSS_TYPED_OM_GLOBALS = {
   CSSMatrixComponent,
   DOMMatrixReadOnly,
   DOMMatrix,
+  DOMPointReadOnly,
+  DOMPoint,
+  DOMQuad,
 };

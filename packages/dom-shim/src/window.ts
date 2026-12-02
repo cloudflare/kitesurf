@@ -631,6 +631,9 @@ function buildWindow(document: DocumentImpl) {
       return 1;
     },
     get screen() {
+      // globals.ts installs the Screen interface instance; the literal is the pre-install fallback.
+      const installed = Reflect.get(ksGlobal, "screen");
+      if (installed !== undefined) return installed;
       const { w, h } = viewportDims();
       return Object.freeze({
         width: w,

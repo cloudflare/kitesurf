@@ -262,6 +262,7 @@ function setScrollOffset(
       });
       dispatchTrustedOnKey(docKey, ev);
     } catch {}
+    ksInternals.notifyVisualViewportScroll?.();
 
     const mySeq = bumpScrollendSeq();
     const scheduleScrollend = () => {
@@ -277,6 +278,7 @@ function setScrollOffset(
         });
         dispatchTrustedOnKey(docKey, ev);
       } catch {}
+      ksInternals.notifyVisualViewportScrollEnd?.();
     };
     const rAF = ksGlobal.requestAnimationFrame;
     if (typeof rAF === "function") {
