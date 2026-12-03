@@ -8,6 +8,7 @@ mod access;
 mod cli;
 mod mcp;
 mod oauth;
+mod page_tools;
 mod tls;
 
 use kitesurf_playback::{play, FontSource, PlaybackOptions};
