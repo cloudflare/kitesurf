@@ -35,6 +35,7 @@ import { elementAttributes } from "./element/element.js";
 import {
   installInitialNamedGlobals,
   installNamedPropertiesObject,
+  namedPropertiesObject,
   installWindow,
 } from "./window.js";
 import {
@@ -951,6 +952,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
       if (target instanceof Element) fireChangeOnFocusLoss(target);
     },
     applyDeclarativeShadowRoots: () => applyDeclarativeShadowRoots(document),
+    // Its accessors print as native through their shared source (window.ts), so
+    // markEngineFunctions skips it.
+    namedPropertiesObject: namedPropertiesObject(),
   };
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);

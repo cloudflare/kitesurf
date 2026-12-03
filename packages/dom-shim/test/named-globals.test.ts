@@ -44,6 +44,7 @@ vi.mock("../src/state.js", async (importOriginal) => {
   };
 });
 
+import { getInternalState } from "../src/internal-state.js";
 import {
   installConnectedNamedGlobals,
   installNamedPropertiesObject,
@@ -278,4 +279,33 @@ it("clears the previous document's names when a second document installs", () =>
 
   expect(NAME in globalThis).toBe(false);
   expect(globalValue(NAME)).toBeUndefined();
+});
+
+// One mark covers every id's accessors, so a document with many ids pays no record per id.
+it("marks the accessor sources once, whatever the number of ids", () => {
+  const internals = getInternalState();
+  const marked: unknown[] = [];
+  internals.markNativeSource = (fn: unknown) => {
+    marked.push(fn);
+  };
+  try {
+    installNamedPropertiesObject();
+    connect(NODE, NAME, { localName: "div" });
+    connect(NODE + 1, "namedProbeSecond", { localName: "div" });
+    installConnectedNamedGlobals(NODE);
+    installConnectedNamedGlobals(NODE + 1);
+
+    const proto = Object.getPrototypeOf(globalThis);
+    const first = Object.getOwnPropertyDescriptor(proto, NAME);
+    const second = Object.getOwnPropertyDescriptor(proto, "namedProbeSecond");
+    expect(marked).toHaveLength(2);
+    expect(marked).toContain(first?.get);
+    expect(marked).toContain(first?.set);
+    // The other id's accessors share the marked source.
+    const text = (fn: unknown) => Function.prototype.toString.call(fn);
+    expect(text(second?.get)).toBe(text(first?.get));
+    expect(text(second?.set)).toBe(text(first?.set));
+  } finally {
+    internals.markNativeSource = null;
+  }
 });

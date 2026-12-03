@@ -4634,7 +4634,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     startParserStylePreloads();
     preinstallStaticIframes();
     ksSpan("dom.mark_engine_functions", null, () =>
-      markEngineFunctions([globalThis, state.window, state.document]),
+      markEngineFunctions(
+        [globalThis, state.window, state.document],
+        built.namedPropertiesObject ? [built.namedPropertiesObject] : [],
+      ),
     );
     getInternalState().afterIframeInsert = (iframeEl: unknown) => {
       try {
