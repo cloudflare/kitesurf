@@ -620,13 +620,16 @@ fn record_ua_alias_faces(result: &[(FamilyId, Vec<parley::fontique::FontInfo>)])
     });
 }
 
+// Records an outline-free face for the swap to its full file: every face of a Lazy session,
+// and the shaping files a Full session takes for faces its SVG text does not use.
 fn record_lazy_registration(
     path: &'static str,
     svg_slot: Option<blitz_dom::util::SvgGenericSlot>,
     family_name: Option<&'static str>,
+    outlined: bool,
     result: &[(FamilyId, Vec<parley::fontique::FontInfo>)],
 ) {
-    if font_mode() != FontMode::Lazy || result.is_empty() {
+    if font_mode() == FontMode::PixelFree || outlined || result.is_empty() {
         return;
     }
     let faces = result
@@ -711,10 +714,10 @@ pub(crate) fn pending_lazy_face_paths() -> Vec<String> {
 }
 
 /// JS-callable: asset paths awaiting the full-file swap, in
-/// registration order. Empty array outside Lazy mode.
+/// registration order. Empty array in PixelFree mode.
 #[wasm_bindgen(js_name = "pendingLazyFontPaths")]
 pub fn pending_lazy_font_paths_js() -> Vec<String> {
-    if font_mode() != FontMode::Lazy {
+    if font_mode() == FontMode::PixelFree {
         return Vec::new();
     }
     pending_lazy_face_paths()
@@ -730,7 +733,7 @@ pub fn upgrade_font_face(path: String, full_bytes: Vec<u8>) -> bool {
         bytes = full_bytes.len(),
     )
     .entered();
-    if font_mode() != FontMode::Lazy {
+    if font_mode() == FontMode::PixelFree {
         return false;
     }
     SHARED_FONT_CONTEXT.with(|cell| {
@@ -743,14 +746,15 @@ pub fn upgrade_font_face(path: String, full_bytes: Vec<u8>) -> bool {
 }
 
 /// JS-callable: flip Lazy→Full once every recorded face has been
-/// swapped, so later lazy registrations fetch full files directly.
+/// swapped, so later lazy registrations fetch full files directly. A
+/// Full session finishes once its recorded faces are swapped.
 #[wasm_bindgen(js_name = "finishFontUpgrade")]
 pub fn finish_font_upgrade() -> bool {
-    if font_mode() == FontMode::Lazy && !has_pending_lazy_faces() {
-        set_font_mode(FontMode::Full);
-        return true;
+    if font_mode() == FontMode::PixelFree || has_pending_lazy_faces() {
+        return false;
     }
-    false
+    set_font_mode(FontMode::Full);
+    true
 }
 
 fn note_font_asset(bytes: &[u8], path: &'static str) {
@@ -997,7 +1001,7 @@ fn register_cjk_region(bytes: &[u8], region: CjkRegion) -> bool {
                 .collection
                 .register_fonts(blob.clone(), Some(override_info));
             if lazy {
-                record_lazy_registration(region.path(), None, Some(alias), &result);
+                record_lazy_registration(region.path(), None, Some(alias), false, &result);
             }
             if i == 0 {
                 ids.extend(result.iter().map(|(id, _)| *id));
@@ -1128,7 +1132,7 @@ pub fn register_script_font(bytes: Vec<u8>, script_tag: String) -> bool {
             blitz_dom::util::register_svg_font(Arc::new(blob.clone()), None);
         }
         let result = font_ctx.collection.register_fonts(blob, None);
-        record_lazy_registration(path, None, None, &result);
+        record_lazy_registration(path, None, None, svg_usable, &result);
         let ids: Vec<FamilyId> = result.into_iter().map(|(id, _)| id).collect();
         if latin {
             // rebuild_common_fallbacks owns the Latin chain and would drop an appended entry.
@@ -1385,14 +1389,14 @@ fn register_ua_family<const N: usize>(
             blitz_dom::util::register_svg_font(Arc::new(blob.clone()), slot);
         }
         let result = c.register_fonts(blob.clone(), None);
-        record_lazy_registration(path, slot, None, &result);
+        record_lazy_registration(path, slot, None, svg_usable, &result);
         for alias in aliases {
             let info = FontInfoOverride {
                 family_name: Some(alias),
                 ..Default::default()
             };
             let aliased = c.register_fonts(blob.clone(), Some(info));
-            record_lazy_registration(path, None, Some(alias), &aliased);
+            record_lazy_registration(path, None, Some(alias), svg_usable, &aliased);
             record_ua_alias_faces(&aliased);
         }
         for (id, _) in result {
@@ -1514,8 +1518,9 @@ impl SymbolFace {
 }
 
 fn add_symbol_face(font_ctx: &mut FontContext, bytes: Vec<u8>, face: SymbolFace) {
+    let outlined = has_outline_tables(&bytes);
     let result = font_ctx.collection.register_fonts(Blob::from(bytes), None);
-    record_lazy_registration(face.path(), None, None, &result);
+    record_lazy_registration(face.path(), None, None, outlined, &result);
     SYMBOL_FACE_IDS
         .with(|c| c.borrow_mut()[face as usize] = result.iter().map(|(id, _)| *id).collect());
     let ordered: Vec<FamilyId> = SYMBOL_FACE_IDS.with(|c| c.borrow().concat());
@@ -2821,6 +2826,30 @@ mod tests {
         assert!(upgraded, "the JP aliases carry the full file's outlines");
         assert!(!has_pending_lazy_faces());
         set_font_mode(FontMode::Full);
+    }
+
+    #[test]
+    fn full_session_records_a_shaping_face_for_the_swap() {
+        set_font_mode(FontMode::Full);
+        let _ = get_or_init_font_context();
+        LAZY_REGISTERED.with(|c| c.borrow_mut().clear());
+        assert!(register_cjk_region_font(
+            &read_asset("NotoSansCJKjp-Regular.shaping.otf"),
+            "JP"
+        ));
+        let path = CjkRegion::Jp.path();
+        assert_eq!(pending_lazy_font_paths_js(), vec![path.to_string()]);
+        assert!(
+            !finish_font_upgrade(),
+            "a recorded face keeps the upgrade open"
+        );
+        assert!(upgrade_font_face(
+            path.to_string(),
+            read_asset("NotoSansCJKjp-Regular.woff2")
+        ));
+        assert!(!has_pending_lazy_faces());
+        assert!(finish_font_upgrade());
+        assert!(font_mode() == FontMode::Full);
     }
 
     /// The family whose face drew each glyph run of `text`, set in sans-serif.

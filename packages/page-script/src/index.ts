@@ -354,7 +354,7 @@ setAuthorFontUpgradeHook(async () => {
 });
 
 ksInternals.demandFontOutlines = (): Promise<void> | null => {
-  if (fontLoaderMode() !== "lazy") return null;
+  if (fontLoaderMode() === "pixelFree") return null;
   return upgradeToFullFonts();
 };
 import { packException, packResult } from "./pack.ts";
