@@ -7,6 +7,9 @@ use crate::Result;
 use std::time::Duration;
 use std::env;
 use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::HeaderValue;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, http::Request};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -15,6 +18,9 @@ const ACCESS_HEADER: &str = "Cf-Access-Token";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// An address whose packets go nowhere would use up the whole connect deadline, so the next
+// address starts this long after it, as RFC 8305 recommends.
+const CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const MAX_ASSET_REDIRECTS: usize = 10;
 
 pub struct Connection {
@@ -29,11 +35,23 @@ pub type CdpSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl Connection {
     pub async fn resolve(backend: crate::cli::Backend) -> Result<Self> {
+        Self::resolve_with(backend, crate::oauth::credentials()).await
+    }
+
+    // For a caller that cannot wait on a browser sign-in: a missing or unusable saved login is
+    // an error, not the start of one.
+    pub async fn resolve_saved(backend: crate::cli::Backend) -> Result<Self> {
+        Self::resolve_with(backend, crate::oauth::saved_credentials()).await
+    }
+
+    async fn resolve_with(
+        backend: crate::cli::Backend,
+        saved: impl Future<Output = Result<(String, String)>>,
+    ) -> Result<Self> {
         match backend {
             crate::cli::Backend::Direct(server) => Self::direct(server, token()?),
             crate::cli::Backend::BrowserRun => {
-                Self::browser_run_from_env(|name| env::var(name).ok(), crate::oauth::credentials())
-                    .await
+                Self::browser_run_from_env(|name| env::var(name).ok(), saved).await
             }
         }
     }
@@ -100,6 +118,12 @@ impl Connection {
         .await
     }
 
+    // `connect` without the sign-in a rejected saved login starts: the rejection is the caller's
+    // error to report.
+    pub async fn connect_saved(&self) -> Result<CdpSocket> {
+        self.connect_once().await
+    }
+
     async fn connect_with_login(
         &mut self,
         login: impl Future<Output = Result<Self>>,
@@ -122,10 +146,11 @@ impl Connection {
     }
 
     async fn connect_once(&self) -> Result<CdpSocket> {
-        let (socket, _) = tokio::time::timeout(
-            WS_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async(self.websocket_request()?),
-        )
+        let request = self.websocket_request()?;
+        let (socket, _) = tokio::time::timeout(WS_CONNECT_TIMEOUT, async {
+            let stream = connect_tcp(&self.websocket).await?;
+            tokio_tungstenite::client_async_tls(request, stream).await
+        })
         .await??;
         Ok(socket)
     }
@@ -190,6 +215,73 @@ fn font_client(
         }))
         .timeout(HTTP_TIMEOUT)
         .build()?)
+}
+
+async fn connect_tcp(url: &reqwest::Url) -> io::Result<tokio::net::TcpStream> {
+    let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
+    let host = url
+        .host_str()
+        .ok_or_else(|| invalid("the WebSocket URL has no host"))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| invalid("the WebSocket URL has no port"))?;
+    let addresses = tokio::net::lookup_host((host, port)).await?.collect();
+    first_to_connect(
+        interleave(addresses),
+        CONNECT_ATTEMPT_DELAY,
+        tokio::net::TcpStream::connect,
+    )
+    .await
+}
+
+// Alternates the address families, keeping the resolver's order within each, so the second
+// attempt already goes to the other family when the first one's route is dead.
+fn interleave(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let preferred = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let (first, second): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(|address| address.is_ipv6() == preferred);
+    let (mut first, mut second) = (first.into_iter(), second.into_iter());
+    let mut ordered = Vec::with_capacity(first.len() + second.len());
+    while first.len() + second.len() > 0 {
+        ordered.extend(first.next());
+        ordered.extend(second.next());
+    }
+    ordered
+}
+
+// Gives each address a head start of `delay` over the next, but a failed attempt passes its turn
+// at once: a local engine listening on one family must not wait for the other's turn to end.
+async fn first_to_connect<T, C, F>(
+    addresses: Vec<SocketAddr>,
+    delay: Duration,
+    connect: C,
+) -> io::Result<T>
+where
+    C: Fn(SocketAddr) -> F,
+    F: Future<Output = io::Result<T>>,
+{
+    let mut waiting = addresses.into_iter();
+    let mut attempts = FuturesUnordered::new();
+    let mut last_error = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
+    loop {
+        attempts.extend(waiting.next().map(&connect));
+        let settled = if waiting.as_slice().is_empty() {
+            attempts.next().await
+        } else {
+            match tokio::time::timeout(delay, attempts.next()).await {
+                Ok(settled) => settled,
+                Err(_) => continue,
+            }
+        };
+        match settled {
+            Some(Ok(connected)) => return Ok(connected),
+            Some(Err(error)) => last_error = error,
+            None => return Err(last_error),
+        }
+    }
 }
 
 pub fn websocket_request(url: &str, token: Option<&HeaderValue>) -> Result<Request<()>> {
@@ -327,6 +419,19 @@ mod tests {
             server.await.unwrap(),
             ["Bearer expired-token", "Bearer fresh-token"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_saved_only_connect_reports_the_rejection_without_signing_in() {
+        let (url, server) = handshake_server(vec![401]).await;
+        let mut connection = oauth_connection("expired-token").await;
+        connection.websocket = url;
+
+        let error = connection.connect_saved().await.unwrap_err();
+
+        assert!(matches!(error.downcast_ref::<tungstenite::Error>(),
+            Some(tungstenite::Error::Http(response)) if response.status().as_u16() == 401));
+        assert_eq!(server.await.unwrap(), ["Bearer expired-token"]);
     }
 
     #[tokio::test]
@@ -488,6 +593,88 @@ mod tests {
     fn websocket_without_token_has_no_access_header() {
         let request = websocket_request("ws://localhost:8787/devtools/browser", None).unwrap();
         assert!(!request.headers().contains_key(ACCESS_HEADER));
+    }
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_address_that_never_answers_yields_to_the_next_after_its_head_start() {
+        let silent = address("[2001:db8::1]:443");
+        let live = address("192.0.2.1:443");
+        let head_start = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+
+        let connected = first_to_connect(vec![silent, live], head_start, |address| async move {
+            if address == silent {
+                std::future::pending::<()>().await;
+            }
+            Ok(address)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(connected, live);
+        assert!(started.elapsed() >= head_start);
+    }
+
+    #[tokio::test]
+    async fn a_refused_address_passes_its_turn_at_once() {
+        let refused = address("[::1]:8787");
+        let live = address("127.0.0.1:8787");
+        let never = Duration::from_secs(3600);
+
+        let connecting = first_to_connect(vec![refused, live], never, |address| async move {
+            if address == refused {
+                return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+            }
+            Ok(address)
+        });
+        let connected = tokio::time::timeout(Duration::from_secs(5), connecting)
+            .await
+            .expect("the live address waited for the refused one's head start")
+            .unwrap();
+
+        assert_eq!(connected, live);
+    }
+
+    #[tokio::test]
+    async fn no_address_connecting_reports_the_last_failure() {
+        let addresses = vec![address("[::1]:8787"), address("127.0.0.1:8787")];
+        let failed = first_to_connect(addresses, Duration::from_millis(1), |address| async move {
+            let kind = if address.is_ipv6() {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::ConnectionRefused
+            };
+            Err::<SocketAddr, _>(io::Error::from(kind))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failed.kind(), io::ErrorKind::ConnectionRefused);
+
+        let unresolved =
+            first_to_connect(Vec::new(), Duration::from_millis(1), |address| async move {
+                Ok(address)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unresolved.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn attempts_alternate_address_families_in_the_resolver_order() {
+        let [v6a, v6b, v4a, v4b] = [
+            address("[2001:db8::1]:443"),
+            address("[2001:db8::2]:443"),
+            address("192.0.2.1:443"),
+            address("192.0.2.2:443"),
+        ];
+        assert_eq!(interleave(vec![v6a, v6b, v4a, v4b]), [v6a, v4a, v6b, v4b]);
+        assert_eq!(interleave(vec![v4a, v4b, v6a]), [v4a, v6a, v4b]);
+        assert_eq!(interleave(vec![v4a, v4b]), [v4a, v4b]);
+        assert!(interleave(Vec::new()).is_empty());
     }
 
     #[tokio::test]
