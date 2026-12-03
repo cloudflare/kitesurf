@@ -30,6 +30,8 @@ MCP server:
                 Tools come from Kitesurf.listTools and Kitesurf.callTool on one CDP
                 connection, opened with the same login and environment as a URL.
                 It never starts a sign-in: run 'kitesurf login' first.
+                A page's WebMCP tools are listed as page_NAME while the page offers
+                them; the page, not Kitesurf, writes their names and descriptions.
 
 Options:
   --playground  Connect directly to kitesurf.dev without Browser Run credentials.

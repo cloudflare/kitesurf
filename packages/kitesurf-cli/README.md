@@ -189,9 +189,10 @@ needs a Kitty-graphics terminal such as Ghostty; ANSI mode works without one.
 server over stdin and stdout. It knows no tools itself: it opens one
 browser-level CDP connection to the same endpoint as `kitesurf URL` (Browser
 Run by default, `--playground`, or `KITESURF_SERVER`), answers `tools/list`
-with the endpoint's `Kitesurf.listTools` and forwards each `tools/call` to
-`Kitesurf.callTool`. The results, including `isError` and `_meta`, pass through
-unchanged, and the endpoint's instructions become the server's `instructions`.
+with the endpoint's `Kitesurf.listTools` and forwards a `tools/call` for one of
+its tools to `Kitesurf.callTool`. The results, including `isError` and `_meta`,
+pass through unchanged, and the endpoint's instructions become the server's
+`instructions`.
 Cloudflare's hosted Kitesurf serves the Agent.do tools through these methods.
 An endpoint without them serves no tools, and the server's instructions say so.
 
@@ -253,6 +254,21 @@ one hour, and its pages close with it. When the endpoint closes the connection,
 the server answers pending calls with an error and exits; restart it from your
 client to reconnect. A request the endpoint leaves unanswered gets an error
 after 30 seconds, or after 15 minutes for a tool call.
+
+A page can also offer tools through
+[WebMCP](https://github.com/webmachinelearning/webmcp). The server lists the
+tools of every tab on its connection, the tabs the endpoint's tools open
+included, after the endpoint's own, as `page_` and the page's name for the
+tool, numbered as in `page_search_2` when another tool already holds that name.
+They come and go with the page: the server sends
+`notifications/tools/list_changed` when they change, and a call to one the page
+no longer offers returns an error that says to list the tools again. Each
+description starts by naming the page.
+
+Page tools are always on and cannot be turned off. A page writes their names,
+descriptions and schemas, so treat them as untrusted page content and point the
+server only at pages you trust. The server lists at most 256 of them and cuts
+each description at 1,024 characters.
 
 ## Options
 
