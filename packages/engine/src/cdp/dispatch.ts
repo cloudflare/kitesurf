@@ -74,6 +74,8 @@ export interface DispatchCtx {
     KITESURF_NATIVE_EVAL?: string;
     KITESURF_RESOURCE_DRAIN_QUIET_TURNS?: string;
     KITESURF_LAG_WATCHDOG?: string;
+    // "1" records debug-only memory readings at each navigate phase (page-script memory-probe.ts).
+    KITESURF_MEMORY_PROBE?: string;
     // Per-page-isolate deployment budgets: CPU cap on LOADER.load,
     // wall-clock kill timer per generation. See eval/page-script.ts.
     KITESURF_PAGE_CPU_MS_CAP?: string;

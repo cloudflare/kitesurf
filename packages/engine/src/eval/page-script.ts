@@ -345,6 +345,7 @@ interface GetOrCreatePageScriptOptions {
     KITESURF_NATIVE_EVAL?: string;
     KITESURF_RESOURCE_DRAIN_QUIET_TURNS?: string;
     KITESURF_LAG_WATCHDOG?: string;
+    KITESURF_MEMORY_PROBE?: string;
     KITESURF_PAGE_CPU_MS_CAP?: string;
     KITESURF_PAGE_WALL_MS_CAP?: string;
     HOST_TRACER?: Tracer;
@@ -422,6 +423,7 @@ export function getOrCreatePageScript({
     ? Math.max(1, configuredQuietTurns)
     : 1;
   const lagWatchdog = cdpDebug || env.KITESURF_LAG_WATCHDOG === "1";
+  const memoryProbe = env.KITESURF_MEMORY_PROBE === "1";
   const scriptBundle = startupInput.scriptBundle ?? null;
   const wasmBake = startupInput.wasmBake ?? null;
   const moduleScriptUrls = scriptBundle ? scriptBundle.moduleScriptUrls : [];
@@ -455,6 +457,7 @@ export const moduleScriptUrls = ${JSON.stringify(moduleScriptUrls)};
 export const jsonModuleUrls = ${JSON.stringify(jsonModuleUrls)};
 export const cdpDebug = ${JSON.stringify(cdpDebug)};
 export const lagWatchdog = ${JSON.stringify(lagWatchdog)};
+export const memoryProbe = ${JSON.stringify(memoryProbe)};
 export const pixelFree = ${JSON.stringify(pixelFree)};
 export const fontDefer = ${JSON.stringify(fontDefer)};
 export const fontProfile = ${JSON.stringify(fontProfile)};
