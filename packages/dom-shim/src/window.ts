@@ -1486,6 +1486,11 @@ interface NamedProperties {
 
 let namedProperties: NamedProperties | null = null;
 
+/** The named properties object on the global's prototype chain, once installed. */
+export function namedPropertiesObject(): object | null {
+  return namedProperties?.object ?? null;
+}
+
 export function installNamedPropertiesObject(): void {
   const installed = namedProperties;
   if (installed !== null && Object.getPrototypeOf(ksGlobal) === installed.object) {
@@ -1518,27 +1523,50 @@ function hasDocumentOwner(name: string): boolean {
 }
 
 // The getter resolves through the live id map at read time, so a duplicate id answers the
-// connected owner the map reports.
+// connected owner the map reports. An assignment makes a real global that shadows the named
+// property, as Chrome's writable named property does, and the accessor stays so deleting that
+// global exposes it again; a getter-only accessor would throw TypeError in strict code.
+type NamedAccessors = [get: () => unknown, set: (value: unknown) => void];
+
+// Array elements get no inferred name, so the bundle's keepNames helper leaves them alone: an
+// own `name` property would put each function in dictionary mode, about 130 bytes apiece.
+function namedAccessors(name: string): NamedAccessors {
+  return [
+    () => namedGlobalValue(name),
+    function (this: unknown, value: unknown): void {
+      const receiver = typeof this === "object" && this !== null ? this : ksGlobal;
+      try {
+        Reflect.defineProperty(receiver, name, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {}
+    },
+  ];
+}
+
+// A document can carry tens of thousands of ids, so the accessors print as native through
+// their shared source instead of one native-name record per function.
+let namedAccessorSourcesMarked = false;
+
+function markNamedAccessorSources([getter, setter]: NamedAccessors): void {
+  if (namedAccessorSourcesMarked) return;
+  const mark = getInternalState().markNativeSource;
+  if (!mark) return;
+  mark(getter);
+  mark(setter);
+  namedAccessorSourcesMarked = true;
+}
+
 function installNamedGlobal(name: string): void {
   const props = namedProperties;
   if (props === null || props.getters.has(name)) return;
   if (!isBareNamedProperty(name) || Reflect.has(props.parent, name)) return;
-  const getter = () => namedGlobalValue(name);
-  // An assignment makes a real global that shadows the named property, as Chrome's writable
-  // named property does, and the accessor stays so deleting that global exposes it again. A
-  // getter-only accessor would instead throw TypeError in strict code and drop the value in
-  // sloppy code.
-  const setter = function (this: unknown, value: unknown): void {
-    const receiver = typeof this === "object" && this !== null ? this : ksGlobal;
-    try {
-      Reflect.defineProperty(receiver, name, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    } catch {}
-  };
+  const accessors = namedAccessors(name);
+  markNamedAccessorSources(accessors);
+  const [getter, setter] = accessors;
   try {
     Object.defineProperty(props.object, name, {
       configurable: true,

@@ -7,6 +7,7 @@ import { describe, it, expect } from "vitest";
 import {
   installNativeToString,
   markEngineFunctions,
+  markNativeSource,
 } from "../../page-script/src/native-functions.ts";
 
 const source = (fn: unknown): string => Function.prototype.toString.call(fn);
@@ -46,5 +47,27 @@ describe("markEngineFunctions", () => {
     markEngineFunctions([{ list, bytes }]);
     expect(source(inArray)).not.toContain("[native code]");
     expect(source(inBytes)).not.toContain("[native code]");
+  });
+
+  it("does not walk into a skipped object on a root's prototype chain", () => {
+    installNativeToString();
+    const skipped = {};
+    Object.defineProperty(skipped, "probe", { get: unnamed() });
+    const getter = Object.getOwnPropertyDescriptor(skipped, "probe")?.get;
+    markEngineFunctions([Object.create(skipped)], [skipped]);
+    expect(source(getter)).not.toContain("[native code]");
+  });
+});
+
+describe("markNativeSource", () => {
+  it("prints every closure of the marked literal as native under its own name", () => {
+    installNativeToString();
+    const accessorsFor = (id: string) => ({ get: () => id });
+    markNativeSource(accessorsFor("first").get);
+    const other = accessorsFor("second").get;
+    expect(source(other)).toBe("function get() { [native code] }");
+    // The mark adds no own property to the closures it covers.
+    expect(Reflect.ownKeys(other).sort()).toEqual(["length", "name"]);
+    expect(source(() => "unrelated")).not.toContain("[native code]");
   });
 });

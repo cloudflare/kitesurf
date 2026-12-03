@@ -43,6 +43,27 @@ export function markNative(fn: unknown, name: string, accessor = false): void {
   }
 }
 
+// Every closure of one function literal has that literal's source, so one entry marks all of
+// them: a factory that makes one function per name (window.ts named globals) pays no
+// per-function record. An own `name` property puts a function in dictionary mode.
+const nativeSources = new Set<string>();
+
+export function markNativeSource(fn: unknown): void {
+  if (typeof fn !== "function") return;
+  try {
+    nativeSources.add(realToString.call(fn));
+  } catch {}
+}
+
+function ownName(fn: object): string {
+  try {
+    const name: unknown = Reflect.get(fn, "name");
+    return typeof name === "string" ? name : "";
+  } catch {
+    return "";
+  }
+}
+
 // The classic script bundle renames each top-level function declaration to keep it hoisted
 // (engine/src/eval/script-bundle.ts); toString shows the name the page wrote.
 const renamedFunctions = new WeakMap<object, { internal: string; name: string }>();
@@ -68,7 +89,11 @@ export function installNativeToString(): void {
             return src.slice(0, at) + renamed.name + src.slice(at + renamed.internal.length);
         }
       }
-      return realToString.call(this as () => void);
+      const src = realToString.call(this as () => void);
+      if (typeof this === "function" && nativeSources.size > 0 && nativeSources.has(src)) {
+        return `function ${ownName(this)}() { [native code] }`;
+      }
+      return src;
     },
   };
   nativeNames.set(toString, "toString");
@@ -79,13 +104,15 @@ export function installNativeToString(): void {
     configurable: true,
   });
   getInternalState().markNative = markNative;
+  getInternalState().markNativeSource = markNativeSource;
   getInternalState().markRenamed = markRenamed;
 }
 
-export function markEngineFunctions(roots: readonly unknown[]): void {
+/** Marks the functions reachable from `roots` as native; the walk never enters `skip`. */
+export function markEngineFunctions(roots: readonly unknown[], skip: readonly object[] = []): void {
   const MAX_OBJECT_TRAVERSAL_DEPTH = 1;
   const MAX_PROTOTYPE_CHAIN_HOPS = 8;
-  const seen = new Set<object>();
+  const seen = new Set<object>(skip);
   const visit = (obj: unknown, depth: number): void => {
     if ((typeof obj !== "object" && typeof obj !== "function") || obj === null) return;
     if (obj === Object.prototype || obj === Function.prototype || seen.has(obj)) return;
