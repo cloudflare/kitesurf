@@ -137,6 +137,7 @@ export class PageIsolateHost extends WorkerEntrypoint<{ LOADER: WorkerLoader }> 
 export class PageIsolateHandle extends RpcTarget {
   private entrypoint: RpcSessionEntrypoint;
   private calls = new ChildCalls();
+  private killing: Promise<void> | null = null;
 
   constructor(entrypoint: RpcSessionEntrypoint) {
     super();
@@ -150,12 +151,15 @@ export class PageIsolateHandle extends RpcTarget {
       .then((child) => new PageSessionHandle(calls, child));
   }
 
+  // A second kill while the first waits on the child joins it, so the child gets one kill.
   killIsolate(reason?: string): Promise<void> {
+    if (this.killing) return this.killing;
     const calls = this.calls;
-    if (calls.killed) return Promise.resolve();
-    return settleKill(() => this.entrypoint.killIsolate?.(reason)).then(() =>
-      calls.kill(reason || "generation retired"),
+    const why = reason || "generation retired";
+    this.killing = settleKill(() => this.entrypoint.killIsolate?.(reason)).then(() =>
+      calls.kill(why),
     );
+    return this.killing;
   }
 
   [Symbol.dispose](): void {
@@ -248,9 +252,14 @@ function liveChild<T>(child: T | null, what: string): T {
   return child;
 }
 
+// What PageSessionHandle serves; the engine receives a stub of it as an RpcSessionCallable.
+type HostSession = Pick<RpcSessionCallable, "call" | "close"> & {
+  makeRenderPort(): Promise<RenderPort>;
+};
+
 // Host-side view of the child's retained session; see PageIsolateHandle for why the engine does
 // not get the child's stub itself.
-export class PageSessionHandle extends RpcTarget {
+export class PageSessionHandle extends RpcTarget implements HostSession {
   private calls: ChildCalls;
   private child: RpcSessionCallable | null;
   private release: () => void;
@@ -273,17 +282,20 @@ export class PageSessionHandle extends RpcTarget {
     params: PageScriptWireParams[M],
     meta: WireMeta,
   ): Promise<PageScriptReply<M>> {
-    return this.calls
-      .forward(() => {
-        const reply = liveChild(this.child, "session").call(method, params, meta);
-        // The call has copied `params`; free this request's copy of the document now.
-        if (method === "navigate") {
-          const html = (params as PageScriptWireParams["navigate"]).html;
-          if (typeof html !== "string") releaseNavigateSource(html);
-        }
-        return reply;
-      })
-      .then(asDataReply);
+    // Free this request's copy of the document once the child call has copied it, or once the
+    // forward is abandoned before it reached the child.
+    const freeDocument = () => {
+      if (method !== "navigate") return;
+      const html = (params as PageScriptWireParams["navigate"]).html;
+      if (typeof html !== "string") releaseNavigateSource(html);
+    };
+    const sent = this.calls.forward(() => {
+      const reply = liveChild(this.child, "session").call(method, params, meta);
+      freeDocument();
+      return reply;
+    });
+    sent.then(undefined, freeDocument);
+    return sent.then(asDataReply);
   }
 
   close(): Promise<void> {

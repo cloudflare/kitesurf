@@ -10,6 +10,7 @@ import {
   RendererIsolateHandle,
 } from "../src/eval/page-isolate-host.ts";
 import { isIsolateGoneError } from "../src/eval/limit-registry.ts";
+import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
 import type {
   RpcSessionCallable,
   RpcSessionEntrypoint,
@@ -213,6 +214,53 @@ describe("hosted page isolate calls after a kill", () => {
     await handle.killIsolate("nav");
     await handle.killIsolate("nav");
     expect(entrypoint.killIsolate).toHaveBeenCalledTimes(1);
+  });
+
+  it("joins a second kill to the one still waiting on the child", async () => {
+    const { handle, entrypoint } = hungChild(NEVER);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const loading = rejection(opened.call("awaitLoad", {}, { t: 0 }));
+    const first = handle.killIsolate("a");
+    const second = handle.killIsolate("b");
+    await vi.advanceTimersByTimeAsync(KILL_REPLY_WAIT_MS);
+    await Promise.all([first, second]);
+    expect(entrypoint.killIsolate).toHaveBeenCalledTimes(1);
+    expect(entrypoint.killIsolate).toHaveBeenCalledWith("a");
+    expect(await loading).toBe("page isolate killed (a)");
+  });
+
+  it("frees the navigate document when the forward never reaches the child", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    await handle.killIsolate("nav");
+    const html = navigateSourceOf("<p>after the kill</p>");
+    const navigating = rejection(
+      opened.call("navigate", { html, url: "https://a.test/" }, { t: 0 }),
+    );
+    expect(await navigating).toBe("page isolate killed (nav)");
+    expect(session.call).not.toHaveBeenCalled();
+    expect(html.utf8.byteLength).toBe(0);
+  });
+
+  it("frees the navigate document when the session is already released", async () => {
+    const { handle } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    opened[Symbol.dispose]();
+    const html = navigateSourceOf("<p>after the release</p>");
+    const navigating = rejection(
+      opened.call("navigate", { html, url: "https://a.test/" }, { t: 0 }),
+    );
+    expect(await navigating).toBe("PageScript session already released");
+    expect(html.utf8.byteLength).toBe(0);
+  });
+
+  it("frees the navigate document once the child call has copied it", async () => {
+    const { handle, session } = hungChild(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const html = navigateSourceOf("<p>sent</p>");
+    void opened.call("navigate", { html, url: "https://a.test/" }, { t: 0 }).catch(() => {});
+    expect(session.call).toHaveBeenCalledTimes(1);
+    expect(html.utf8.byteLength).toBe(0);
   });
 
   it("keeps the engine's isolate-gone detection off the kill rejection", async () => {
