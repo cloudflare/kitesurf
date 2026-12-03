@@ -2,10 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! `kitesurf mcp`: a stdio MCP server that knows no tools. It forwards `tools/list` and
-//! `tools/call` to the endpoint's `Kitesurf.listTools` and `Kitesurf.callTool` over one connection.
+//! `kitesurf mcp`: a stdio MCP server that knows no tools. It serves the endpoint's, through
+//! `Kitesurf.listTools` and `Kitesurf.callTool`, and the open pages', through the `WebMCP` domain.
 
 use crate::access::CdpSocket;
+use crate::page_tools::{self, Effect, PageTools, Route};
 use crate::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -25,6 +26,7 @@ const CONNECTION_LOST: &str =
     "Connection to the Kitesurf server was lost. Restart the MCP server to reconnect.";
 const LIST_TIMED_OUT: &str = "The Kitesurf server did not answer Kitesurf.listTools in time.";
 const CALL_TIMED_OUT: &str = "The Kitesurf server did not answer the tool call in time.";
+const PAGE_TOOL_NOT_STARTED: &str = "The page's tool did not start.";
 // The engine closes a connection after ten minutes without client CDP traffic, and the pages that
 // tools open live on it; a model or its user can pause longer than that between calls.
 const KEEPALIVE: Duration = Duration::from_secs(60);
@@ -32,6 +34,9 @@ const KEEPALIVE: Duration = Duration::from_secs(60);
 // call drives pages and can run for minutes, so only a much longer silence ends it.
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+// A page registers its tools one event at a time, so the client is told once per window. A
+// change inside a window never extends it, or a page that keeps changing would never be told.
+const LIST_CHANGED_DELAY: Duration = Duration::from_millis(100);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const PARSE_ERROR: i64 = -32700;
@@ -46,6 +51,8 @@ enum Pending {
     Initialize(Value, &'static str),
     ListTools(Value),
     CallTool(Value),
+    InvokeTool(Value),
+    Watch,
     Keepalive,
 }
 
@@ -71,6 +78,12 @@ struct Bridge {
     timing: Timing,
     next_id: u64,
     pending: HashMap<u64, (Pending, Instant)>,
+    pages: PageTools,
+    // A page tool's result arrives as an event that names the invocation, after the command that
+    // started it was answered.
+    invocations: HashMap<String, (Value, Instant)>,
+    ready: bool,
+    list_changed: Option<Instant>,
 }
 
 impl Bridge {
@@ -79,6 +92,10 @@ impl Bridge {
             timing,
             next_id: 0,
             pending: HashMap::new(),
+            pages: PageTools::default(),
+            invocations: HashMap::new(),
+            ready: false,
+            list_changed: None,
         }
     }
 
@@ -123,8 +140,7 @@ impl Bridge {
                         .get("arguments")
                         .cloned()
                         .unwrap_or_else(|| json!({}));
-                    let params = json!({"name": name, "arguments": arguments});
-                    self.forward(Pending::CallTool(id), "Kitesurf.callTool", params)
+                    self.call(id, name, arguments)
                 }
                 None => reject(id, INVALID_PARAMS, "tools/call requires a name"),
             },
@@ -132,40 +148,137 @@ impl Bridge {
         }
     }
 
-    fn forward(&mut self, pending: Pending, method: &str, params: Value) -> Out {
-        let wait = match pending {
-            Pending::CallTool(_) => self.timing.call,
-            Pending::Initialize(..) | Pending::ListTools(_) | Pending::Keepalive => {
-                self.timing.list
+    fn call(&mut self, id: Value, name: &str, arguments: Value) -> Out {
+        match self.pages.route(name, &arguments) {
+            Route::Page(session, params) => self.forward_on(
+                Pending::InvokeTool(id),
+                "WebMCP.invokeTool",
+                params,
+                Some(&session),
+            ),
+            Route::Gone => Out::Client(tool_error(id, page_tool_gone(name))),
+            Route::Endpoint => {
+                let params = json!({"name": name, "arguments": arguments});
+                self.forward(Pending::CallTool(id), "Kitesurf.callTool", params)
             }
+        }
+    }
+
+    fn forward(&mut self, pending: Pending, method: &str, params: Value) -> Out {
+        self.forward_on(pending, method, params, None)
+    }
+
+    fn forward_on(
+        &mut self,
+        pending: Pending,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Out {
+        let wait = match pending {
+            Pending::CallTool(_) | Pending::InvokeTool(_) => self.timing.call,
+            Pending::Initialize(..)
+            | Pending::ListTools(_)
+            | Pending::Watch
+            | Pending::Keepalive => self.timing.list,
         };
         self.next_id += 1;
         self.pending
             .insert(self.next_id, (pending, Instant::now() + wait));
-        Out::Cdp(json!({"id": self.next_id, "method": method, "params": params}).to_string())
+        let mut command = json!({"id": self.next_id, "method": method, "params": params});
+        if let Some(session) = session {
+            command["sessionId"] = session.into();
+        }
+        Out::Cdp(command.to_string())
     }
 
     fn keepalive(&mut self) -> Out {
         self.forward(Pending::Keepalive, "Browser.getVersion", json!({}))
     }
 
-    fn cdp_message(&mut self, text: &str) -> Option<Value> {
-        let reply: Value = serde_json::from_str(text).ok()?;
-        let (pending, _) = self.pending.remove(&reply["id"].as_u64()?)?;
+    fn cdp_message(&mut self, text: &str) -> Vec<Out> {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            return Vec::new();
+        };
+        match message["id"].as_u64() {
+            Some(id) => self
+                .cdp_reply(id, &message)
+                .map(Out::Client)
+                .into_iter()
+                .collect(),
+            None => self.cdp_event(&message),
+        }
+    }
+
+    fn cdp_reply(&mut self, id: u64, reply: &Value) -> Option<Value> {
+        let (pending, deadline) = self.pending.remove(&id)?;
         let outcome = match &reply["error"] {
             Value::Null => Ok(&reply["result"]),
             error => Err(error),
         };
+        if let Pending::Initialize(..) | Pending::ListTools(_) = &pending {
+            match outcome {
+                Ok(listed) => {
+                    let last_page = !listed["nextCursor"].is_string();
+                    self.pages.endpoint_tools(&listed["tools"], last_page);
+                }
+                Err(error) if not_found(error) => self.pages.endpoint_tools(&Value::Null, true),
+                Err(_) => {}
+            }
+        }
         match pending {
-            Pending::Initialize(id, version) => Some(initialized(id, version, outcome)),
-            Pending::ListTools(id) => Some(listed(id, outcome)),
+            Pending::Initialize(id, version) => {
+                self.ready = true;
+                Some(initialized(id, version, outcome))
+            }
+            Pending::ListTools(id) => Some(listed(id, outcome, self.pages.listing())),
             Pending::CallTool(id) => Some(called(id, outcome)),
-            Pending::Keepalive => None,
+            Pending::InvokeTool(id) => {
+                match outcome.map(|started| started["invocationId"].as_str()) {
+                    Ok(Some(invocation)) => {
+                        self.invocations
+                            .insert(invocation.to_owned(), (id, deadline));
+                        None
+                    }
+                    Ok(None) => Some(tool_error(id, PAGE_TOOL_NOT_STARTED.to_owned())),
+                    Err(error) => Some(tool_error(id, reason(error))),
+                }
+            }
+            Pending::Watch | Pending::Keepalive => None,
         }
     }
 
+    // Page tools come and go with the pages, so the client is told to list again, and a tab the
+    // endpoint's tools open is watched as soon as this connection is attached to it.
+    fn cdp_event(&mut self, event: &Value) -> Vec<Out> {
+        if event["method"] == "WebMCP.toolResponded" {
+            let invocation = event["params"]["invocationId"].as_str().unwrap_or_default();
+            let answered = self.invocations.remove(invocation);
+            let reply = answered.map(|(id, _)| success(id, page_tools::result(&event["params"])));
+            return reply.map(Out::Client).into_iter().collect();
+        }
+        match self.pages.event(event) {
+            Effect::Watch(session) => {
+                vec![self.forward_on(Pending::Watch, "WebMCP.enable", json!({}), Some(&session))]
+            }
+            Effect::Changed if self.ready => {
+                self.list_changed
+                    .get_or_insert_with(|| Instant::now() + LIST_CHANGED_DELAY);
+                Vec::new()
+            }
+            Effect::Changed | Effect::None => Vec::new(),
+        }
+    }
+
+    fn announce_list_changed(&mut self) -> Out {
+        self.list_changed = None;
+        Out::Client(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+    }
+
     fn deadline(&self) -> Option<Instant> {
-        self.pending.values().map(|(_, deadline)| *deadline).min()
+        let commands = self.pending.values().map(|(_, deadline)| *deadline);
+        let invocations = self.invocations.values().map(|(_, deadline)| *deadline);
+        commands.chain(invocations).min()
     }
 
     // An endpoint can keep the socket open and stop answering; without this its client would
@@ -177,27 +290,48 @@ impl Bridge {
             .filter(|(_, (_, deadline))| *deadline <= now)
             .map(|(id, _)| *id)
             .collect();
-        late.into_iter()
+        let overdue: Vec<String> = self
+            .invocations
+            .iter()
+            .filter(|(_, (_, deadline))| *deadline <= now)
+            .map(|(invocation, _)| invocation.clone())
+            .collect();
+        let commands = late
+            .into_iter()
             .filter_map(|id| self.pending.remove(&id))
             .filter_map(|(pending, _)| match pending {
                 Pending::Initialize(id, _) | Pending::ListTools(id) => {
                     Some(failure(id, INTERNAL_ERROR, LIST_TIMED_OUT))
                 }
-                Pending::CallTool(id) => Some(tool_error(id, CALL_TIMED_OUT.to_owned())),
-                Pending::Keepalive => None,
+                Pending::CallTool(id) | Pending::InvokeTool(id) => {
+                    Some(tool_error(id, CALL_TIMED_OUT.to_owned()))
+                }
+                Pending::Watch | Pending::Keepalive => None,
             })
-            .collect()
+            .collect::<Vec<_>>();
+        let invocations = overdue
+            .into_iter()
+            .filter_map(|invocation| self.invocations.remove(&invocation))
+            .map(|(id, _)| tool_error(id, CALL_TIMED_OUT.to_owned()));
+        commands.into_iter().chain(invocations).collect()
     }
 
     fn lost(&mut self) -> Vec<Value> {
         let requests = self.pending.drain().map(|(_, (pending, _))| pending);
-        requests
+        let commands = requests
             .filter_map(|pending| match pending {
-                Pending::Initialize(id, _) | Pending::ListTools(id) | Pending::CallTool(id) => {
-                    Some(failure(id, INTERNAL_ERROR, CONNECTION_LOST))
-                }
-                Pending::Keepalive => None,
+                Pending::Initialize(id, _)
+                | Pending::ListTools(id)
+                | Pending::CallTool(id)
+                | Pending::InvokeTool(id) => Some(id),
+                Pending::Watch | Pending::Keepalive => None,
             })
+            .collect::<Vec<_>>();
+        let invocations = self.invocations.drain().map(|(_, (id, _))| id);
+        commands
+            .into_iter()
+            .chain(invocations)
+            .map(|id| failure(id, INTERNAL_ERROR, CONNECTION_LOST))
             .collect()
     }
 }
@@ -224,7 +358,7 @@ fn initialized(id: Value, version: &str, outcome: Outcome) -> Value {
     };
     let mut result = json!({
         "protocolVersion": version,
-        "capabilities": {"tools": {}},
+        "capabilities": {"tools": {"listChanged": true}},
         "serverInfo": {"name": "kitesurf", "version": env!("CARGO_PKG_VERSION")},
     });
     if instructions.is_string() {
@@ -233,18 +367,22 @@ fn initialized(id: Value, version: &str, outcome: Outcome) -> Value {
     success(id, result)
 }
 
-fn listed(id: Value, outcome: Outcome) -> Value {
-    let listed = match outcome {
-        Ok(listed) if listed["tools"].is_array() => listed,
-        Ok(_) => return failure(id, INTERNAL_ERROR, NO_TOOL_LIST),
-        Err(error) if not_found(error) => return success(id, json!({"tools": []})),
+// The page's tools follow the endpoint's own, on the endpoint's last page, so a client that
+// pages through the list sees each tool once.
+fn listed(id: Value, outcome: Outcome, page_tools: Vec<Value>) -> Value {
+    let (mut tools, next) = match outcome {
+        Ok(listed) => match listed["tools"].as_array() {
+            Some(tools) => (tools.clone(), &listed["nextCursor"]),
+            None => return failure(id, INTERNAL_ERROR, NO_TOOL_LIST),
+        },
+        Err(error) if not_found(error) => (Vec::new(), &Value::Null),
         Err(error) => return failure(id, INTERNAL_ERROR, &listing_failed(error)),
     };
-    let mut result = json!({"tools": listed["tools"]});
-    if listed["nextCursor"].is_string() {
-        result["nextCursor"] = listed["nextCursor"].clone();
+    if next.is_string() {
+        return success(id, json!({"tools": tools, "nextCursor": next}));
     }
-    success(id, result)
+    tools.extend(page_tools);
+    success(id, json!({"tools": tools}))
 }
 
 // A failed call is answered as a tool result: clients hand those to the model, which can
@@ -256,6 +394,10 @@ fn called(id: Value, outcome: Outcome) -> Value {
         Err(error) => reason(error),
     };
     tool_error(id, text)
+}
+
+fn page_tool_gone(name: &str) -> String {
+    format!("No open page offers {name} right now. List the tools again to see the ones on offer.")
 }
 
 fn tool_error(id: Value, text: String) -> Value {
@@ -324,31 +466,33 @@ async fn relay(
     let mut last_sent = Instant::now();
     loop {
         let deadline = state.deadline();
-        let out = tokio::select! {
+        let changed = state.list_changed;
+        let outs: Vec<Out> = tokio::select! {
             line = lines.next_line() => match line? {
-                Some(line) => state.client_line(&line),
+                Some(line) => state.client_line(&line).into_iter().collect(),
                 None => return Ok(()),
             },
             message = ws.next() => match message.ok_or(CONNECTION_LOST)?? {
-                Message::Text(text) => state.cdp_message(&text).map(Out::Client),
+                Message::Text(text) => state.cdp_message(&text),
                 Message::Close(_) => return Err(CONNECTION_LOST.into()),
-                _ => None,
+                _ => Vec::new(),
             },
-            () = tokio::time::sleep_until(last_sent + keepalive) => Some(state.keepalive()),
+            () = tokio::time::sleep_until(last_sent + keepalive) => vec![state.keepalive()],
             () = tokio::time::sleep_until(deadline.unwrap_or(last_sent)), if deadline.is_some() => {
-                for reply in state.expired(Instant::now()) {
-                    write_line(output, &reply).await?;
-                }
-                None
+                state.expired(Instant::now()).into_iter().map(Out::Client).collect()
+            }
+            () = tokio::time::sleep_until(changed.unwrap_or(last_sent)), if changed.is_some() => {
+                vec![state.announce_list_changed()]
             }
         };
-        match out {
-            Some(Out::Client(reply)) => write_line(output, &reply).await?,
-            Some(Out::Cdp(command)) => {
-                ws.send(Message::Text(command.into())).await?;
-                last_sent = Instant::now();
+        for out in outs {
+            match out {
+                Out::Client(reply) => write_line(output, &reply).await?,
+                Out::Cdp(command) => {
+                    ws.send(Message::Text(command.into())).await?;
+                    last_sent = Instant::now();
+                }
             }
-            None => {}
         }
     }
 }
