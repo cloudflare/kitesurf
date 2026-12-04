@@ -37,6 +37,7 @@ import { __ks_setEventTrusted, __ks_trustedFlags } from "../trust.js";
 import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 let contentAttrHydrator: ((target: Idl.EventTarget, type: string) => void) | null = null;
+let eventListenerGate: (() => boolean) | null = null;
 const eventsInFlight = new WeakSet<object>();
 const MAX_EVENT_PATH_HOPS = 1024;
 
@@ -59,6 +60,10 @@ interface PropagationEntry {
 
 export function setContentAttrHydrator(fn: (target: Idl.EventTarget, type: string) => void): void {
   contentAttrHydrator = fn;
+}
+
+export function setEventListenerGate(gate: (() => boolean) | null): void {
+  eventListenerGate = gate;
 }
 
 const objectListenerRegistry = new WeakMap<object, Map<string, ListenerEntry[]>>();
@@ -680,6 +685,7 @@ export function invokeListeners(
         noteListenerRemoved(event.type);
       }
     }
+    if (eventListenerGate && !eventListenerGate()) continue;
     let thrown: unknown = null;
     let threw = false;
     const prevPassive = isEventInPassiveListener(event);

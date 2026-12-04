@@ -370,6 +370,10 @@ export interface QueryDomMethods {
     args: { media: string; quiet?: boolean; darkColorScheme?: boolean };
     result: { ok?: boolean; media?: "screen" | "print"; changed?: boolean; error?: string };
   };
+  setScriptExecutionDisabled: {
+    args: { disabled: boolean };
+    result: { ok?: boolean; disabled?: boolean };
+  };
   setLayoutMode: {
     args: { mode: string };
     result: { ok?: boolean; mode?: string; error?: string };

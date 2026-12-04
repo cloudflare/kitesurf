@@ -997,5 +997,9 @@ export {
   sweepDetachedWrappers,
 } from "./detached-wrappers.js";
 export { setAnimationTaskScheduler } from "./animations.js";
-export { setInlineHandlerGate } from "./element/event-handlers.js";
-export { ACTIVATION_EVENT_TYPES, activationListenerNodeIds } from "./events/dispatch.js";
+export { resetInlineHandlerHydration, setInlineHandlerGate } from "./element/event-handlers.js";
+export {
+  ACTIVATION_EVENT_TYPES,
+  activationListenerNodeIds,
+  setEventListenerGate,
+} from "./events/dispatch.js";

@@ -71,6 +71,8 @@ export interface NavigateOptions {
   // The effective iframe sandbox restrictions for this document, already intersected with its
   // ancestors. Absent means no restrictions.
   sandbox?: SandboxRestrictions;
+  // Set via Emulation.setScriptExecutionDisabled; blocks page scripts without disabling CDP eval.
+  scriptExecutionDisabled?: boolean;
   // The committed origins of this document's ancestors, nearest first. The engine supplies this
   // trusted snapshot for a child navigation; page script never derives it from the page.
   ancestorOrigins?: CommittedOrigin[];

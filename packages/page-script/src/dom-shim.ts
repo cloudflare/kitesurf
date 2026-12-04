@@ -17,10 +17,12 @@ export {
   parseUrlForNode,
   setWrapperSweepScheduler,
   setAnimationTaskScheduler,
+  resetInlineHandlerHydration,
   setInlineHandlerGate,
   detachedWrapperStats,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,
+  setEventListenerGate,
   armKsOtel,
   ksSpan,
 } from "@kitesurf/dom-shim/contract";

@@ -38,6 +38,9 @@ export interface PageScriptState {
   /** The committed document's active iframe sandbox restrictions. */
   sandbox: SandboxRestrictions;
 
+  /** Whether page script execution is disabled via Emulation.setScriptExecutionDisabled. */
+  scriptExecutionDisabled: boolean;
+
   /** The committed origins of this document's ancestors, nearest first. */
   ancestorOrigins: CommittedOrigin[];
 
@@ -142,6 +145,7 @@ export const state: PageScriptState = {
   documentUrl: "",
   documentOrigin: "",
   sandbox: SANDBOX_ALLOW_ALL,
+  scriptExecutionDisabled: false,
   ancestorOrigins: [],
   opaqueOriginId: "",
   sourceDoctype: null,

@@ -454,6 +454,8 @@ import {
   decodeHtmlBytes,
   parseUrlForNode,
   detachedWrapperStats,
+  resetInlineHandlerHydration,
+  setEventListenerGate,
   setInlineHandlerGate,
   ACTIVATION_EVENT_TYPES,
   activationListenerNodeIds,
@@ -2012,6 +2014,7 @@ function dispatchWindowUnload(): void {
 }
 
 setInlineHandlerGate(inlineHandlerAllowed);
+setEventListenerGate(() => !state.scriptExecutionDisabled);
 
 function compileEventAttribute(element: any, handlerName: string): void {
   try {
@@ -3850,6 +3853,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // The engine carries the effective sandbox restrictions for this committed document. A
     // missing set on a main frame grants every capability.
     state.sandbox = navigateOptions?.sandbox ?? SANDBOX_ALLOW_ALL;
+    state.scriptExecutionDisabled = navigateOptions?.scriptExecutionDisabled === true;
     state.documentOrigin = state.sandbox.sameOrigin ? pageOriginFromUrl(safeUrl) : "";
     state.ancestorOrigins = navigateOptions?.ancestorOrigins ?? [];
     state.opaqueOriginId = crypto.randomUUID();
@@ -4436,6 +4440,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     if (
       navigateOptions?.earlyScene &&
       state.sandbox.scripts &&
+      !state.scriptExecutionDisabled &&
       (startupHasClassicRegular || startupModuleScriptCount > 0)
     ) {
       const earlySceneStart = nowMs();
@@ -4445,9 +4450,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     let scriptCount = 0;
     let legacyPlan: ReturnType<typeof planScripts> | null = null;
 
-    if (!state.sandbox.scripts) {
-      // Without allow-scripts the document still parses, lays out and fires lifecycle events.
-      bundleExec.push("sandbox:scripts-disabled");
+    if (!state.sandbox.scripts || state.scriptExecutionDisabled) {
+      // Without scripts the document still parses, lays out and fires lifecycle events.
+      bundleExec.push(
+        !state.sandbox.scripts ? "sandbox:scripts-disabled" : "emulation:scripts-disabled",
+      );
     } else if (useBundle) {
       if (startupHasClassicRegular) {
         bundleExec.push("classic:start");
@@ -4586,7 +4593,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
 
       emitNavigateDiagnostic("start", "async_scripts");
-      if (useBundle && state.sandbox.scripts) {
+      if (useBundle && state.sandbox.scripts && !state.scriptExecutionDisabled) {
         if (startupHasClassicAsync) {
           try {
             const mod = (await importModule("./__ks_user_classic_async.js")) as {
@@ -5094,7 +5101,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         contentDoc = parser.parseFromString(sourceHtml, parserMime);
         if (contentDoc) (contentDoc as any)._mutable = true;
         // A facade parsed here must not keep an inline handler from a script-disabled child.
-        if (contentDoc && sandbox && !sandbox.scripts) stripInlineHandlers(contentDoc);
+        if (contentDoc && ((sandbox && !sandbox.scripts) || state.scriptExecutionDisabled)) {
+          stripInlineHandlers(contentDoc);
+        }
         // An initial about:blank child inherits its creator's referrer.
         setFrameReferrer(
           contentDoc,
@@ -6063,6 +6072,17 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomSetViewport(state, queryArgs);
       case "setMediaType":
         return queryDomSetMediaType(state, queryArgs);
+      case "setScriptExecutionDisabled": {
+        const nextDisabled = queryArgs.disabled === true;
+        if (state.scriptExecutionDisabled && !nextDisabled) {
+          resetInlineHandlerHydration();
+        }
+        state.scriptExecutionDisabled = nextDisabled;
+        return {
+          ok: true,
+          disabled: state.scriptExecutionDisabled,
+        } satisfies QueryDomResult<"setScriptExecutionDisabled">;
+      }
       case "setSuppressBackgrounds":
         return queryDomSetSuppressBackgrounds(queryArgs);
       case "awaitPendingResources":
