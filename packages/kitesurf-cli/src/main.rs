@@ -13,6 +13,7 @@ mod tls;
 
 use kitesurf_playback::{play, FontSource, PlaybackOptions};
 use std::{error::Error, io};
+use tokio::io::AsyncBufReadExt;
 use tokio_tungstenite::tungstenite;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -128,17 +129,44 @@ fn usage_error(message: &str) -> ! {
 }
 
 // The MCP client waits on `initialize` while this connects, and stdout is its stream, so a
-// missing or rejected login ends the server with an error instead of opening a browser.
+// login that does not work is replaced through the client, never in a browser opened here.
 async fn run_mcp(backend: cli::Backend) -> Result<()> {
-    let connection = access::Connection::resolve_saved(backend).await?;
-    if connection.has_unencrypted_access_token() {
-        eprintln!("warning: CF_ACCESS_TOKEN will be sent over an unencrypted HTTP/WS connection");
-    }
-    let mut ws = connection.connect_saved().await?;
-    let input = tokio::io::BufReader::new(tokio::io::stdin());
-    mcp::serve(&mut ws, input, tokio::io::stdout()).await?;
-    mcp::close(&mut ws).await;
-    Ok(())
+    let (saved, saved_oauth) = match access::Connection::resolve_saved(backend).await {
+        Ok(connection) => {
+            if connection.has_unencrypted_access_token() {
+                eprintln!(
+                    "warning: CF_ACCESS_TOKEN will be sent over an unencrypted HTTP/WS connection"
+                );
+            }
+            (
+                connection.connect_saved().await,
+                connection.uses_saved_login(),
+            )
+        }
+        Err(error) => (Err(error), false),
+    };
+    let replaceable = matches!(&saved, Err(error) if needs_sign_in(error.as_ref(), saved_oauth));
+    let mut sign_in = replaceable.then(oauth::SignIn::new).transpose()?;
+    let login = sign_in.as_mut().map(|oauth| mcp::Login {
+        oauth,
+        account: std::env::var("CLOUDFLARE_ACCOUNT_ID").ok(),
+        connect: |account: String, token: String| async move {
+            let connection = access::Connection::browser_run(&account, &token)?;
+            connection.connect_saved().await
+        },
+    });
+    let input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    mcp::serve(saved, login, input, tokio::io::stdout()).await
+}
+
+// Only a saved OAuth login can be replaced by signing in: one that is missing, cannot be
+// refreshed, or that the endpoint rejects. An API token or a direct engine fails as before.
+fn needs_sign_in(error: &(dyn Error + 'static), saved_oauth: bool) -> bool {
+    let rejected = matches!(
+        error.downcast_ref::<tungstenite::Error>(),
+        Some(tungstenite::Error::Http(response)) if response.status().as_u16() == 401
+    );
+    error.is::<oauth::NoUsableLogin>() || (saved_oauth && rejected)
 }
 
 async fn run_playback(options: cli::Options) -> Result<()> {
@@ -184,5 +212,19 @@ mod tests {
         let refused =
             tungstenite::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(user_error(&refused).contains("Could not reach the Kitesurf server"));
+    }
+
+    #[test]
+    fn only_a_missing_or_rejected_saved_oauth_login_is_replaced_by_signing_in() {
+        let rejected = |status: u16| {
+            let response = tungstenite::http::Response::builder().status(status);
+            tungstenite::Error::Http(response.body(None).unwrap())
+        };
+        assert!(needs_sign_in(&oauth::NoUsableLogin, false));
+        assert!(needs_sign_in(&rejected(401), true));
+        assert!(!needs_sign_in(&rejected(401), false));
+        assert!(!needs_sign_in(&rejected(403), true));
+        let transient: Box<dyn Error> = "Could not refresh the saved Cloudflare login".into();
+        assert!(!needs_sign_in(transient.as_ref(), true));
     }
 }

@@ -2,9 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::sign_in::{
+    ACCOUNT_REQUEST, CHOOSE, DECLINED, NO_ACCOUNT, SIGN_IN, SIGN_IN_FIRST, SIGN_IN_REQUEST,
+    TIMED_OUT, WAITING,
+};
 use super::*;
-use std::future::Future;
-use tokio::io::{BufReader, DuplexStream, Lines};
+use crate::oauth::tests::{form, mock_sign_in, saved_account, ACCOUNT};
+use crate::oauth::NoUsableLogin;
+use std::cell::RefCell;
+use std::net::SocketAddr;
+use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
 use tokio::net::TcpListener;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -235,6 +242,7 @@ async fn endpoint(answer: Answer) -> (CdpSocket, tokio::task::JoinHandle<Vec<Val
 struct Client {
     input: DuplexStream,
     output: Lines<BufReader<DuplexStream>>,
+    received: Vec<String>,
 }
 
 impl Client {
@@ -245,6 +253,7 @@ impl Client {
 
     async fn next(&mut self) -> Option<Value> {
         let line = self.output.next_line().await.unwrap()?;
+        self.received.push(line.clone());
         Some(serde_json::from_str(&line).unwrap())
     }
 
@@ -333,8 +342,10 @@ async fn timed_session<F: Future<Output = ()>>(
     let client = Client {
         input,
         output: BufReader::new(output).lines(),
+        received: Vec::new(),
     };
-    let served = bridge(&mut ws, BufReader::new(bridge_input), bridge_output, timing);
+    let bridge_input = BufReader::new(bridge_input).lines();
+    let served = bridge(&mut ws, bridge_input, bridge_output, timing, false);
     let (served, ()) =
         tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(served, script(client)) })
             .await
@@ -840,4 +851,433 @@ async fn an_endpoint_without_webmcp_serves_only_its_own_tools() {
             "Kitesurf.listTools"
         ]
     );
+}
+
+const SECOND: &str = "abcdef0123456789abcdef0123456789";
+const ACCESS: &str = "signed-in-access";
+const LOGIN_DEADLINE: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Fixture {
+    accounts: Option<&'static [(&'static str, &'static str)]>,
+    requested: Option<&'static str>,
+    deadline: Option<Duration>,
+    saved: bool,
+}
+
+struct SignedIn {
+    served: Result<()>,
+    saved: Option<String>,
+    connected: Option<(String, String)>,
+    oauth: Vec<String>,
+    commands: Vec<Value>,
+}
+
+fn signed_in_tokens() -> String {
+    let tokens = json!({
+        "access_token": ACCESS, "token_type": "Bearer", "expires_in": 3600,
+        "refresh_token": "signed-in-refresh",
+    });
+    tokens.to_string()
+}
+
+fn account_page(accounts: &[(&str, &str)]) -> String {
+    let result: Vec<Value> = accounts
+        .iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect();
+    json!({"success": true, "result": result, "result_info": {"total_pages": 1}}).to_string()
+}
+
+// Serves `script` as the client of a server whose saved login is missing, unless `saved` says it
+// works; the fake OAuth endpoints list `accounts` once the test's browser brings the code.
+async fn signing_in<F: Future<Output = ()>>(
+    fixture: Fixture,
+    script: impl FnOnce(Client, SocketAddr) -> F,
+) -> SignedIn {
+    let responses = fixture.accounts.map_or_else(Vec::new, |accounts| {
+        vec![
+            ("200 OK", signed_in_tokens()),
+            ("200 OK", account_page(accounts)),
+        ]
+    });
+    let deadline = fixture.deadline.unwrap_or(LOGIN_DEADLINE);
+    let (mut oauth, oauth_server, callback) = mock_sign_in(responses, deadline).await;
+    let (ws, endpoint) = endpoint(tools_endpoint).await;
+    let (saved, ws) = if fixture.saved {
+        (Ok(ws), None)
+    } else {
+        (Err(NoUsableLogin.into()), Some(ws))
+    };
+    let connected = RefCell::new(None);
+    let login = Login {
+        oauth: &mut oauth,
+        account: fixture.requested.map(str::to_owned),
+        connect: |account, token| {
+            *connected.borrow_mut() = Some((account, token));
+            async move { ws.ok_or_else(|| "the saved login is connected already".into()) }
+        },
+    };
+    let (input, server_input) = tokio::io::duplex(1 << 16);
+    let (server_output, output) = tokio::io::duplex(1 << 16);
+    let client = Client {
+        input,
+        output: BufReader::new(output).lines(),
+        received: Vec::new(),
+    };
+    let lines = BufReader::new(server_input).lines();
+    let served = serve(saved, Some(login), lines, server_output);
+    let (served, ()) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(served, script(client, callback))
+    })
+    .await
+    .expect("the session should end");
+    SignedIn {
+        served,
+        saved: saved_account(&oauth),
+        connected: connected.into_inner(),
+        oauth: oauth_server.await.unwrap(),
+        commands: endpoint.await.unwrap(),
+    }
+}
+
+fn initialize_params(version: &str, capabilities: Value) -> Value {
+    let client = json!({"name": "test", "version": "1"});
+    json!({"protocolVersion": version, "capabilities": capabilities, "clientInfo": client})
+}
+
+fn answered(request: &Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+}
+
+fn accept() -> Value {
+    json!({"action": "accept"})
+}
+
+impl Client {
+    async fn elicited(&mut self, elicitation: Value) -> Value {
+        let params = initialize_params("2025-11-25", json!({"elicitation": elicitation}));
+        let initialized = self.request(json!(0), "initialize", params).await;
+        assert_eq!(initialized["result"]["instructions"], WAITING);
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        self.send(notification).await;
+        let elicited = self.reply().await;
+        assert_eq!(elicited["method"], "elicitation/create", "{elicited}");
+        elicited
+    }
+
+    // Plays the user's browser coming back from Cloudflare with a code, for the state that the
+    // elicited URL carries.
+    async fn authorize(&self, callback: SocketAddr, elicited: &Value) {
+        let url = reqwest::Url::parse(elicited["params"]["url"].as_str().unwrap()).unwrap();
+        let state = url.query_pairs().find(|(name, _)| name == "state");
+        let state = state.unwrap().1;
+        let redirect = format!("http://{callback}/oauth/callback?code=the-code&state={state}");
+        let client = crate::tls::client_builder().build().unwrap();
+        let response = client.get(redirect).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    async fn completed(&mut self, elicited: &Value) {
+        let id = &elicited["params"]["elicitationId"];
+        let complete = json!({"jsonrpc": "2.0", "method": "notifications/elicitation/complete",
+            "params": {"elicitationId": id}});
+        assert_eq!(self.reply().await, complete);
+    }
+
+    async fn connected(&mut self) {
+        assert_eq!(self.reply().await, list_changed());
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_opens_links_signs_in_then_gets_the_endpoints_tools() {
+    let fixture = Fixture {
+        accounts: Some(&[(ACCOUNT, "Only")]),
+        ..Fixture::default()
+    };
+    let signed = signing_in(fixture, |mut client, callback| async move {
+        let capabilities = json!({"elicitation": {"url": {}, "form": {}}});
+        let params = initialize_params("2025-11-25", capabilities);
+        let initialized = client.request(json!(1), "initialize", params).await;
+        assert_eq!(
+            initialized["result"],
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {"listChanged": true}},
+                "serverInfo": {"name": "kitesurf", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": WAITING,
+            })
+        );
+        client.quiet().await;
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        client.send(notification).await;
+        let elicited = client.reply().await;
+        assert_eq!(elicited["id"], SIGN_IN_REQUEST);
+        assert_eq!(elicited["method"], "elicitation/create");
+        let params = &elicited["params"];
+        assert_eq!(
+            (&params["mode"], &params["message"]),
+            (&json!("url"), &json!(SIGN_IN))
+        );
+        let id = params["elicitationId"].as_str().unwrap();
+        assert!(!id.is_empty() && !params["url"].as_str().unwrap().contains(id));
+        let url = reqwest::Url::parse(params["url"].as_str().unwrap()).unwrap();
+        let mut query: Vec<String> = url.query_pairs().map(|(name, _)| name.into()).collect();
+        query.sort();
+        let expected = [
+            "client_id",
+            "code_challenge",
+            "code_challenge_method",
+            "redirect_uri",
+            "response_type",
+            "scope",
+            "state",
+        ];
+        assert_eq!(query, expected);
+
+        let listed = client.request(json!(2), "tools/list", json!({})).await;
+        assert_eq!(listed["result"], json!({"tools": []}));
+        let call = json!({"name": "navigate", "arguments": {}});
+        let called = client.request(json!(3), "tools/call", call).await;
+        assert_eq!(called["result"], failed(SIGN_IN_FIRST));
+        let pong = client
+            .request(json!(SIGN_IN_REQUEST), "ping", json!({}))
+            .await;
+        assert_eq!(
+            pong,
+            json!({"jsonrpc": "2.0", "id": SIGN_IN_REQUEST, "result": {}})
+        );
+        client.send(answered(&elicited, accept())).await;
+        let listed = client.request(json!(4), "tools/list", json!({})).await;
+        assert_eq!(listed["result"], json!({"tools": []}));
+
+        client.authorize(callback, &elicited).await;
+        client.completed(&elicited).await;
+        client.connected().await;
+        let listed = client.request(json!(5), "tools/list", json!({})).await;
+        assert_eq!(listed["result"], json!({"tools": tools()}));
+        let leaked = client
+            .received
+            .iter()
+            .find(|line| line.contains("signed-in-"));
+        assert_eq!(leaked, None);
+    })
+    .await;
+    signed.served.unwrap();
+    assert_eq!(signed.saved.as_deref(), Some(ACCOUNT));
+    assert_eq!(
+        signed.connected,
+        Some((ACCOUNT.to_owned(), ACCESS.to_owned()))
+    );
+    let exchange = form(&signed.oauth[0]);
+    assert_eq!(exchange["code"], "the-code");
+    assert_eq!(
+        exchange["redirect_uri"],
+        "http://localhost:8976/oauth/callback"
+    );
+    assert!(signed.oauth[1].starts_with("GET /accounts?"));
+    assert_eq!(methods(&signed.commands), ["Kitesurf.listTools"]);
+}
+
+#[tokio::test]
+async fn the_code_is_exchanged_with_the_verifier_behind_the_elicited_challenge() {
+    let fixture = Fixture {
+        accounts: Some(&[(ACCOUNT, "Only")]),
+        ..Fixture::default()
+    };
+    let challenge = RefCell::new(String::new());
+    let elicited_challenge = &challenge;
+    let signed = signing_in(fixture, |mut client, callback| async move {
+        let elicited = client.elicited(json!({"url": {}})).await;
+        let url = reqwest::Url::parse(elicited["params"]["url"].as_str().unwrap()).unwrap();
+        let sent = url.query_pairs().find(|(name, _)| name == "code_challenge");
+        *elicited_challenge.borrow_mut() = sent.unwrap().1.into_owned();
+        client.authorize(callback, &elicited).await;
+        client.completed(&elicited).await;
+        client.connected().await;
+    })
+    .await;
+    signed.served.unwrap();
+    let verifier = form(&signed.oauth[0])["code_verifier"].clone();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes());
+    let derived = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, digest);
+    assert_eq!(derived, challenge.into_inner());
+}
+
+#[tokio::test]
+async fn a_declined_or_cancelled_sign_in_ends_the_server() {
+    let error = json!({"code": -32602, "message": "url mode is not allowed here"});
+    for answer in [
+        json!({"result": {"action": "decline"}}),
+        json!({"result": {"action": "cancel"}}),
+        json!({"error": error}),
+    ] {
+        let signed = signing_in(Fixture::default(), |mut client, _| async move {
+            let elicited = client.elicited(json!({"url": {}})).await;
+            let mut reply = answer;
+            reply["jsonrpc"] = "2.0".into();
+            reply["id"] = elicited["id"].clone();
+            client.send(reply).await;
+            assert_eq!(client.next().await, None);
+        })
+        .await;
+        assert_eq!(signed.served.unwrap_err().to_string(), DECLINED);
+        assert_eq!(signed.saved, None);
+        assert!(signed.commands.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_nobody_finishes_ends_at_the_login_deadline() {
+    let fixture = Fixture {
+        deadline: Some(Duration::from_millis(300)),
+        ..Fixture::default()
+    };
+    let signed = signing_in(fixture, |mut client, _| async move {
+        let elicited = client.elicited(json!({"url": {}})).await;
+        let started = Instant::now();
+        client.send(answered(&elicited, accept())).await;
+        assert_eq!(client.next().await, None);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    })
+    .await;
+    assert_eq!(signed.served.unwrap_err().to_string(), TIMED_OUT);
+    assert_eq!(signed.saved, None);
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_open_links_gets_the_sign_in_guidance() {
+    let guidance = NoUsableLogin.to_string();
+    for (version, capabilities) in [
+        ("2025-11-25", json!({})),
+        ("2025-11-25", json!({"elicitation": {}})),
+        ("2025-11-25", json!({"elicitation": {"form": {}}})),
+        (
+            "2025-06-18",
+            json!({"elicitation": {"url": {}, "form": {}}}),
+        ),
+    ] {
+        let message = guidance.clone();
+        let signed = signing_in(Fixture::default(), |mut client, _| async move {
+            let params = initialize_params(version, capabilities);
+            let refused = client.request(json!(1), "initialize", params).await;
+            let error = json!({"code": INTERNAL_ERROR, "message": message});
+            assert_eq!(refused, json!({"jsonrpc": "2.0", "id": 1, "error": error}));
+            assert_eq!(client.next().await, None);
+        })
+        .await;
+        assert_eq!(signed.served.unwrap_err().to_string(), guidance);
+    }
+    let signed = signing_in(Fixture::default(), |client, _| async move {
+        drop(client);
+    })
+    .await;
+    assert_eq!(signed.served.unwrap_err().to_string(), guidance);
+}
+
+#[tokio::test]
+async fn several_accounts_are_offered_in_a_form_and_only_an_offered_one_is_taken() {
+    let accounts: &[(&str, &str)] = &[(ACCOUNT, "First"), (SECOND, "Second")];
+    let offered = "00000000000000000000000000000000";
+    for (answer, saved) in [
+        (
+            json!({"action": "accept", "content": {"account": SECOND}}),
+            Some(SECOND),
+        ),
+        (
+            json!({"action": "accept", "content": {"account": offered}}),
+            None,
+        ),
+        (json!({"action": "decline"}), None),
+    ] {
+        let fixture = Fixture {
+            accounts: Some(accounts),
+            ..Fixture::default()
+        };
+        let signed = signing_in(fixture, |mut client, callback| async move {
+            let elicited = client.elicited(json!({"url": {}, "form": {}})).await;
+            client.authorize(callback, &elicited).await;
+            client.completed(&elicited).await;
+            let form = client.reply().await;
+            assert_eq!(form["id"], ACCOUNT_REQUEST);
+            let choices =
+                json!([{"const": ACCOUNT, "title": "First"}, {"const": SECOND, "title": "Second"}]);
+            let account =
+                json!({"type": "string", "title": "Cloudflare account", "oneOf": choices});
+            assert_eq!(
+                form["params"],
+                json!({"mode": "form", "message": CHOOSE, "requestedSchema": {
+                    "type": "object", "properties": {"account": account}, "required": ["account"],
+                }})
+            );
+            client.send(answered(&form, answer)).await;
+            if saved.is_some() {
+                client.connected().await;
+            } else {
+                assert_eq!(client.next().await, None);
+            }
+        })
+        .await;
+        assert_eq!(signed.saved.as_deref(), saved);
+        match saved {
+            Some(account) => assert_eq!(signed.connected.unwrap().0, account),
+            None => assert_eq!(signed.served.unwrap_err().to_string(), NO_ACCOUNT),
+        }
+    }
+}
+
+#[tokio::test]
+async fn several_accounts_without_forms_need_cloudflare_account_id() {
+    let fixture = Fixture {
+        accounts: Some(&[(ACCOUNT, "First"), (SECOND, "Second")]),
+        ..Fixture::default()
+    };
+    let signed = signing_in(fixture, |mut client, callback| async move {
+        let elicited = client.elicited(json!({"url": {}})).await;
+        client.authorize(callback, &elicited).await;
+        client.completed(&elicited).await;
+        assert_eq!(client.next().await, None);
+    })
+    .await;
+    assert_eq!(signed.served.unwrap_err().to_string(), NO_ACCOUNT);
+    assert_eq!(signed.saved, None);
+
+    let fixture = Fixture {
+        accounts: Some(&[(ACCOUNT, "First"), (SECOND, "Second")]),
+        requested: Some(SECOND),
+        ..Fixture::default()
+    };
+    let signed = signing_in(fixture, |mut client, callback| async move {
+        let elicited = client.elicited(json!({"url": {}, "form": {}})).await;
+        client.authorize(callback, &elicited).await;
+        client.completed(&elicited).await;
+        client.connected().await;
+    })
+    .await;
+    signed.served.unwrap();
+    assert_eq!(signed.saved.as_deref(), Some(SECOND));
+}
+
+#[tokio::test]
+async fn a_working_saved_login_is_used_without_asking() {
+    let fixture = Fixture {
+        saved: true,
+        ..Fixture::default()
+    };
+    let signed = signing_in(fixture, |mut client, _| async move {
+        let capabilities = json!({"elicitation": {"url": {}, "form": {}}});
+        let params = initialize_params("2025-11-25", capabilities);
+        let initialized = client.request(json!(1), "initialize", params).await;
+        assert_eq!(initialized["result"]["instructions"], INSTRUCTIONS);
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        client.send(notification).await;
+        client.quiet().await;
+        let listed = client.request(json!(2), "tools/list", json!({})).await;
+        assert_eq!(listed["result"], json!({"tools": tools()}));
+    })
+    .await;
+    signed.served.unwrap();
+    assert_eq!((signed.saved, signed.connected), (None, None));
+    assert_eq!(methods(&signed.commands), ["Kitesurf.listTools"; 2]);
 }
