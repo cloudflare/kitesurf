@@ -197,9 +197,16 @@ Cloudflare's hosted Kitesurf serves the Agent.do tools through these methods.
 An endpoint without them serves no tools, and the server's instructions say so.
 
 Sign in once with `kitesurf login` first, or set `KITESURF_API_TOKEN` and
-`CLOUDFLARE_ACCOUNT_ID`. The server never starts a browser sign-in, because the
-client is waiting on it: without a usable login it exits with an error that says
-to run `kitesurf login`.
+`CLOUDFLARE_ACCOUNT_ID`. When the saved login is missing, cannot be refreshed,
+or is rejected, a client that supports URL-mode elicitation (MCP 2025-11-25)
+can sign you in instead: once it has initialized, the server asks it to show you
+Cloudflare's sign-in link, waits up to five minutes for you to finish in the
+browser, and saves the login as `kitesurf login` does. With several accounts it
+takes `CLOUDFLARE_ACCOUNT_ID`, or asks you to choose in a form if the client
+supports form-mode elicitation. Until then the server lists no tools; afterwards
+it tells the client to list them again, but its `instructions` stay the
+sign-in placeholder for that session. The server never opens a browser itself.
+Any other client gets an `initialize` error that says to run `kitesurf login`.
 
 Add it to your MCP client's configuration. Most clients accept this shape:
 

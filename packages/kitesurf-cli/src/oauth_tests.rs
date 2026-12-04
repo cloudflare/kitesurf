@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use crate::tls::client_builder;
 
-const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 
 fn mock_entry() -> keyring::Entry {
     keyring::Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()))
@@ -65,7 +65,7 @@ async fn mock_oauth(
     (oauth, server)
 }
 
-fn form(request: &str) -> HashMap<String, String> {
+pub(crate) fn form(request: &str) -> HashMap<String, String> {
     Url::parse(&format!(
         "https://example.com/?{}",
         request.split_once("\r\n\r\n").unwrap().1
@@ -215,6 +215,13 @@ fn callback_rejects_wrong_state_path_and_ambiguous_parameters() {
     assert!(error.contains("account-settings.read"));
     assert!(error.contains("refresh_token"));
     assert!(!error.contains("secret"));
+    let unknown = callback_code(
+        "/oauth/callback?error=server_error%20%3Cb%3E&error_description=secret&state=expected",
+        "expected",
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(unknown, "Cloudflare authorization failed (server_errorb)");
     assert_eq!(
         callback_code(
             "/oauth/callback?code=valid%2Bcode&state=expected",
@@ -655,4 +662,34 @@ async fn logout_removes_local_credentials_even_when_revocation_fails() {
     assert_eq!(form(&requests[0])["token"], "old-refresh");
     assert_eq!(form(&requests[1])["token"], "old-access");
     assert_eq!(form(&requests[0])["token_type_hint"], "refresh_token");
+}
+
+// The sign-in `kitesurf mcp` runs, against the fake OAuth endpoints and with its callback on a
+// port of its own, so that a test never binds the registered localhost:8976.
+pub(crate) async fn mock_sign_in(
+    responses: Vec<(&'static str, String)>,
+    deadline: Duration,
+) -> (
+    SignIn,
+    tokio::task::JoinHandle<Vec<String>>,
+    std::net::SocketAddr,
+) {
+    let (oauth, server) = mock_oauth(responses).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let sign_in = SignIn {
+        oauth,
+        entry: mock_entry(),
+        callback: Some(Callback {
+            listener,
+            ipv6: None,
+        }),
+        deadline,
+    };
+    (sign_in, server, address)
+}
+
+pub(crate) fn saved_account(sign_in: &SignIn) -> Option<String> {
+    let saved = load(&sign_in.entry).unwrap();
+    saved.map(|credentials| credentials.account_id)
 }
