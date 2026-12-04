@@ -99,7 +99,7 @@ impl Connection {
         })
     }
 
-    fn browser_run(account: &str, token: &str) -> Result<Self> {
+    pub fn browser_run(account: &str, token: &str) -> Result<Self> {
         validate_account_id(account)?;
         Ok(Self {
             websocket: reqwest::Url::parse(&format!("wss://api.cloudflare.com/client/v4/accounts/{account}/browser-run/devtools/browser?browser=kitesurf"))?,
@@ -161,6 +161,10 @@ impl Connection {
             request.headers_mut().insert("Authorization", token.clone());
         }
         Ok(request)
+    }
+
+    pub fn uses_saved_login(&self) -> bool {
+        self.saved_oauth
     }
 
     pub fn has_unencrypted_access_token(&self) -> bool {

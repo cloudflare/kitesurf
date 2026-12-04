@@ -62,6 +62,17 @@ impl std::fmt::Display for RejectedGrant {
 
 impl std::error::Error for RejectedGrant {}
 
+#[derive(Debug)]
+pub struct NoUsableLogin;
+
+impl std::fmt::Display for NoUsableLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NO_SAVED_LOGIN)
+    }
+}
+
+impl std::error::Error for NoUsableLogin {}
+
 #[derive(Deserialize)]
 struct TokenErrorResponse {
     error: String,
@@ -349,7 +360,7 @@ pub async fn saved_credentials() -> Result<(String, String)> {
 }
 
 async fn no_login() -> Result<Credentials> {
-    Err(NO_SAVED_LOGIN.into())
+    Err(NoUsableLogin.into())
 }
 
 pub async fn login() -> Result<()> {
@@ -367,6 +378,42 @@ async fn login_with(oauth: &OAuth, entry: &keyring::Entry) -> Result<Credentials
     if let Some(account) = &requested_account {
         validate_account_id(account)?;
     }
+    let authorization = Authorization::new(oauth, listen().await?)?;
+    let url = &authorization.url;
+    println!("Open this URL to authorize Kitesurf:\n{url}");
+    open_browser(url.as_str());
+    let code = tokio::time::timeout(LOGIN_TIMEOUT, authorization.code())
+        .await
+        .map_err(|_| {
+            "Cloudflare login timed out after five minutes; run 'kitesurf login' again"
+        })??;
+    eprintln!("Cloudflare authorization received; exchanging the code.");
+    let tokens = authorization.exchange(oauth, &code).await?;
+    eprintln!("Discovering authorized Cloudflare accounts.");
+    let accounts = oauth.accounts(&tokens.access_token).await?;
+    let account = select_account(&accounts, requested_account.as_deref())?;
+    let credentials = signed_in(entry, account, tokens)?;
+    println!(
+        "Logged in to Cloudflare account {} ({}).",
+        account.name.escape_default(),
+        account.id
+    );
+    if credentials.refresh_token.is_none() {
+        eprintln!(
+            "Cloudflare did not issue a refresh token; login will be needed again after expiry."
+        );
+    }
+    Ok(credentials)
+}
+
+// The callback listeners stay bound for the whole authorization, so the browser's redirect
+// finds them whenever the user gets there.
+struct Callback {
+    listener: TcpListener,
+    ipv6: Option<TcpListener>,
+}
+
+async fn listen() -> Result<Callback> {
     let listener = TcpListener::bind(("127.0.0.1", 8976))
         .await
         .map_err(|error| {
@@ -389,28 +436,65 @@ async fn login_with(oauth: &OAuth, entry: &keyring::Entry) -> Result<Credentials
             )
         }
     };
-    let verifier = random_secret()?;
-    let state = random_secret()?;
-    let url = oauth.authorization_url(&state, &verifier);
-    println!("Open this URL to authorize Kitesurf:\n{url}");
-    open_browser(url.as_str());
-    let code = tokio::time::timeout(LOGIN_TIMEOUT, callback(&listener, ipv6.as_ref(), &state))
-        .await
-        .map_err(|_| {
-            "Cloudflare login timed out after five minutes; run 'kitesurf login' again"
-        })??;
-    eprintln!("Cloudflare authorization received; exchanging the code.");
-    let tokens = oauth
-        .exchange(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", REDIRECT_URI),
-            ("code_verifier", &verifier),
-        ])
-        .await?;
-    eprintln!("Discovering authorized Cloudflare accounts.");
-    let accounts = oauth.accounts(&tokens.access_token).await?;
-    let account = select_account(&accounts, requested_account.as_deref())?;
+    Ok(Callback { listener, ipv6 })
+}
+
+// One authorization in flight: its state and PKCE verifier tie the callback and the code
+// exchange to this process, so a code that another sign-in produced is never accepted.
+pub struct Authorization {
+    callback: Callback,
+    id: String,
+    state: String,
+    verifier: String,
+    url: Url,
+}
+
+impl Authorization {
+    fn new(oauth: &OAuth, callback: Callback) -> Result<Self> {
+        let verifier = random_secret()?;
+        let state = random_secret()?;
+        let url = oauth.authorization_url(&state, &verifier);
+        Ok(Self {
+            callback,
+            id: random_secret()?,
+            state,
+            verifier,
+            url,
+        })
+    }
+
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+
+    // A name for this one sign-in that a caller may show: it is not the state or the verifier,
+    // which must stay out of anything but the authorize URL and the token exchange.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub async fn code(&self) -> Result<String> {
+        let Callback { listener, ipv6 } = &self.callback;
+        callback(listener, ipv6.as_ref(), &self.state).await
+    }
+
+    async fn exchange(&self, oauth: &OAuth, code: &str) -> Result<TokenResponse> {
+        oauth
+            .exchange(&[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", REDIRECT_URI),
+                ("code_verifier", &self.verifier),
+            ])
+            .await
+    }
+}
+
+fn signed_in(
+    entry: &keyring::Entry,
+    account: &Account,
+    tokens: TokenResponse,
+) -> Result<Credentials> {
     let mut credentials = Credentials {
         account_id: account.id.clone(),
         access_token: String::new(),
@@ -419,55 +503,126 @@ async fn login_with(oauth: &OAuth, entry: &keyring::Entry) -> Result<Credentials
     };
     credentials.update(tokens, now()?)?;
     save(entry, &credentials)?;
-    println!(
-        "Logged in to Cloudflare account {} ({}).",
-        account.name.escape_default(),
-        account.id
-    );
-    if credentials.refresh_token.is_none() {
-        eprintln!(
-            "Cloudflare did not issue a refresh token; login will be needed again after expiry."
-        );
-    }
     Ok(credentials)
 }
 
+// `kitesurf login`'s steps for a caller that shows the URL and asks for the account itself, as an
+// MCP client does for its user: nothing here prints, opens a browser or reads the terminal.
+pub struct SignIn {
+    oauth: OAuth,
+    entry: keyring::Entry,
+    callback: Option<Callback>,
+    deadline: Duration,
+}
+
+pub struct Authorized {
+    tokens: TokenResponse,
+    accounts: Vec<Account>,
+}
+
+impl SignIn {
+    pub fn new() -> Result<Self> {
+        let oauth = OAuth::new()?;
+        let entry = oauth.entry()?;
+        Ok(Self {
+            oauth,
+            entry,
+            callback: None,
+            deadline: LOGIN_TIMEOUT,
+        })
+    }
+
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    pub async fn authorize(&mut self) -> Result<Authorization> {
+        let callback = match self.callback.take() {
+            Some(callback) => callback,
+            None => listen().await?,
+        };
+        Authorization::new(&self.oauth, callback)
+    }
+
+    pub async fn authorized(
+        &self,
+        authorization: &Authorization,
+        code: &str,
+    ) -> Result<Authorized> {
+        let tokens = authorization.exchange(&self.oauth, code).await?;
+        let accounts = self.oauth.accounts(&tokens.access_token).await?;
+        Ok(Authorized { tokens, accounts })
+    }
+
+    pub fn save(&self, authorized: Authorized, account: &str) -> Result<(String, String)> {
+        let Authorized { tokens, accounts } = authorized;
+        let account = accounts
+            .iter()
+            .find(|candidate| candidate.id == account)
+            .ok_or("This sign-in did not authorize that Cloudflare account")?;
+        let credentials = signed_in(&self.entry, account, tokens)?;
+        Ok((credentials.account_id, credentials.access_token))
+    }
+}
+
+impl Authorized {
+    pub fn accounts(&self) -> impl Iterator<Item = (&str, &str)> {
+        let accounts = self.accounts.iter();
+        accounts.map(|account| (account.id.as_str(), account.name.as_str()))
+    }
+
+    pub fn preselected(&self, requested: Option<&str>) -> Result<Option<&str>> {
+        let account = preselected(&self.accounts, requested)?;
+        Ok(account.map(|account| account.id.as_str()))
+    }
+}
+
 fn select_account<'a>(accounts: &'a [Account], requested: Option<&str>) -> Result<&'a Account> {
+    if let Some(account) = preselected(accounts, requested)? {
+        return Ok(account);
+    }
+    if !io::stdin().is_terminal() {
+        return Err("Multiple Cloudflare accounts are available; set CLOUDFLARE_ACCOUNT_ID and run 'kitesurf login' again".into());
+    }
+    for (index, account) in accounts.iter().enumerate() {
+        println!(
+            "  {}. {} ({})",
+            index + 1,
+            account.name.escape_default(),
+            account.id
+        );
+    }
+    print!("Select an account [1-{}]: ", accounts.len());
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    let index = line
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1));
+    index
+        .and_then(|index| accounts.get(index))
+        .ok_or_else(|| "Invalid account selection".into())
+}
+
+// The account a login takes without asking: the one CLOUDFLARE_ACCOUNT_ID names, or the only
+// one there is. `None` leaves the choice among several to the caller.
+fn preselected<'a>(
+    accounts: &'a [Account],
+    requested: Option<&str>,
+) -> Result<Option<&'a Account>> {
     if let Some(id) = requested {
         validate_account_id(id)?;
-        return accounts
-            .iter()
-            .find(|account| account.id == id)
+        let account = accounts.iter().find(|account| account.id == id);
+        return account
+            .map(Some)
             .ok_or_else(|| "CLOUDFLARE_ACCOUNT_ID was not authorized by this login".into());
     }
     match accounts {
         [] => Err("No Cloudflare accounts were authorized for Kitesurf".into()),
-        [account] => Ok(account),
-        _ => {
-            if !io::stdin().is_terminal() {
-                return Err("Multiple Cloudflare accounts are available; set CLOUDFLARE_ACCOUNT_ID and run 'kitesurf login' again".into());
-            }
-            for (index, account) in accounts.iter().enumerate() {
-                println!(
-                    "  {}. {} ({})",
-                    index + 1,
-                    account.name.escape_default(),
-                    account.id
-                );
-            }
-            print!("Select an account [1-{}]: ", accounts.len());
-            io::stdout().flush()?;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            let index = line
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1));
-            index
-                .and_then(|index| accounts.get(index))
-                .ok_or_else(|| "Invalid account selection".into())
-        }
+        [account] => Ok(Some(account)),
+        _ => Ok(None),
     }
 }
 
@@ -521,7 +676,17 @@ fn callback_code(target: &str, state: &str) -> Result<Option<String>> {
             Some("unauthorized_client") => "Cloudflare rejected the OAuth client (unauthorized_client). Check Authorization Code, PKCE, and token authentication method none in the client registration.",
             Some("access_denied") => "Cloudflare authorization was denied (access_denied). Check consent and the account's OAuth access policy.",
             Some("invalid_request") => "Cloudflare rejected the OAuth request (invalid_request). Check the registered redirect URI and client configuration.",
-            _ => "Cloudflare authorization was denied or failed",
+            Some(code) => {
+                // The code says what went wrong, and only the code is repeated: its description is
+                // free text from the redirect, which this error would carry into logs.
+                let code: String = code
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .take(40)
+                    .collect();
+                return Err(format!("Cloudflare authorization failed ({code})").into());
+            }
+            None => "Cloudflare authorization was denied or failed",
         };
         return Err(message.into());
     }
@@ -570,12 +735,12 @@ async fn callback(
         let (status, message) = match &result {
             Ok(Some(_)) => (
                 "200 OK",
-                "Cloudflare authorization received. Return to your terminal to finish login.",
+                "Cloudflare authorization received. You can close this tab and return to Kitesurf.",
             ),
             Ok(None) => ("400 Bad Request", "Invalid login callback."),
             Err(_) => (
                 "400 Bad Request",
-                "Cloudflare authorization failed. Return to your terminal.",
+                "Cloudflare authorization failed. Close this tab and return to Kitesurf.",
             ),
         };
         let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{message}", message.len());
@@ -627,4 +792,4 @@ async fn logout_saved(oauth: &OAuth, entry: &keyring::Entry) -> Result<()> {
 
 #[cfg(test)]
 #[path = "oauth_tests.rs"]
-mod tests;
+pub(crate) mod tests;

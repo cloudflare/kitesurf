@@ -11,11 +11,16 @@ use crate::Result;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, Lines};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tokio_tungstenite::tungstenite::Message;
+
+#[path = "mcp_sign_in.rs"]
+mod sign_in;
+pub use sign_in::Login;
 
 // 2025-03-26 is left out: it alone obliges a server to accept JSON-RPC batches, which this one
 // refuses. A client that asks for it is offered the latest version instead.
@@ -87,14 +92,14 @@ struct Bridge {
 }
 
 impl Bridge {
-    fn new(timing: Timing) -> Self {
+    fn new(timing: Timing, ready: bool) -> Self {
         Self {
             timing,
             next_id: 0,
             pending: HashMap::new(),
             pages: PageTools::default(),
             invocations: HashMap::new(),
-            ready: false,
+            ready,
             list_changed: None,
         }
     }
@@ -114,18 +119,11 @@ impl Bridge {
 
     fn request(&mut self, id: Value, method: &str, params: &Value) -> Out {
         match method {
-            "initialize" => {
-                let requested = params["protocolVersion"].as_str();
-                let version = PROTOCOL_VERSIONS
-                    .into_iter()
-                    .find(|&version| Some(version) == requested)
-                    .unwrap_or(PROTOCOL_VERSIONS[0]);
-                self.forward(
-                    Pending::Initialize(id, version),
-                    "Kitesurf.listTools",
-                    json!({}),
-                )
-            }
+            "initialize" => self.forward(
+                Pending::Initialize(id, negotiated(params)),
+                "Kitesurf.listTools",
+                json!({}),
+            ),
             "ping" => Out::Client(success(id, json!({}))),
             "tools/list" => {
                 let page = match params["cursor"].as_str() {
@@ -272,7 +270,7 @@ impl Bridge {
 
     fn announce_list_changed(&mut self) -> Out {
         self.list_changed = None;
-        Out::Client(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
+        Out::Client(tools_changed())
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -336,6 +334,10 @@ impl Bridge {
     }
 }
 
+fn tools_changed() -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+}
+
 fn unanswered(message: &Value) -> Option<Out> {
     let notification = message["method"].is_string();
     let response = message.get("result").is_some() || message.get("error").is_some();
@@ -350,12 +352,24 @@ fn reject(id: Value, code: i64, message: &str) -> Out {
     Out::Client(failure(id, code, message))
 }
 
+fn negotiated(params: &Value) -> &'static str {
+    let requested = params["protocolVersion"].as_str();
+    PROTOCOL_VERSIONS
+        .into_iter()
+        .find(|&version| Some(version) == requested)
+        .unwrap_or(PROTOCOL_VERSIONS[0])
+}
+
 fn initialized(id: Value, version: &str, outcome: Outcome) -> Value {
     let instructions = match outcome {
         Ok(listed) => listed["instructions"].clone(),
         Err(error) if not_found(error) => NO_TOOLS.into(),
         Err(error) => return failure(id, INTERNAL_ERROR, &listing_failed(error)),
     };
+    success(id, initialize_result(version, instructions))
+}
+
+fn initialize_result(version: &str, instructions: Value) -> Value {
     let mut result = json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": true}},
@@ -364,7 +378,7 @@ fn initialized(id: Value, version: &str, outcome: Outcome) -> Value {
     if instructions.is_string() {
         result["instructions"] = instructions;
     }
-    success(id, result)
+    result
 }
 
 // The page's tools follow the endpoint's own, on the endpoint's last page, so a client that
@@ -429,24 +443,43 @@ fn failure(id: Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-/// Serve MCP on `input` and `output` until the client closes `input`.
-/// Returns an error once the endpoint closes `ws`, after answering the requests still pending.
-pub async fn serve(
-    ws: &mut CdpSocket,
-    input: impl AsyncBufRead + Unpin,
-    output: impl AsyncWrite + Unpin,
-) -> Result<()> {
-    bridge(ws, input, output, TIMING).await
+/// Serve MCP on `lines` and `output` until the client closes its input, first signing in by
+/// `login` when `saved`, the saved login's connection, failed. Errors once the endpoint closes.
+pub async fn serve<R, W, C, F>(
+    saved: Result<CdpSocket>,
+    login: Option<Login<'_, C>>,
+    mut lines: Lines<R>,
+    mut output: W,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+    C: FnOnce(String, String) -> F,
+    F: Future<Output = Result<CdpSocket>>,
+{
+    let (mut ws, ready) = match (saved, login) {
+        (Ok(ws), _) => (ws, false),
+        (Err(error), Some(login)) => {
+            let guidance = crate::user_error(error.as_ref());
+            let ws = sign_in::sign_in(&mut lines, &mut output, login, guidance).await?;
+            (ws, true)
+        }
+        (Err(error), None) => return Err(error),
+    };
+    bridge(&mut ws, lines, &mut output, TIMING, ready).await?;
+    close(&mut ws).await;
+    Ok(())
 }
 
 async fn bridge(
     ws: &mut CdpSocket,
-    input: impl AsyncBufRead + Unpin,
+    lines: Lines<impl AsyncBufRead + Unpin>,
     mut output: impl AsyncWrite + Unpin,
     timing: Timing,
+    ready: bool,
 ) -> Result<()> {
-    let mut state = Bridge::new(timing);
-    let ended = relay(&mut state, ws, input, &mut output).await;
+    let mut state = Bridge::new(timing, ready);
+    let ended = relay(&mut state, ws, lines, &mut output).await;
     if ended.is_err() {
         for reply in state.lost() {
             let _ = write_line(&mut output, &reply).await;
@@ -458,11 +491,10 @@ async fn bridge(
 async fn relay(
     state: &mut Bridge,
     ws: &mut CdpSocket,
-    input: impl AsyncBufRead + Unpin,
+    mut lines: Lines<impl AsyncBufRead + Unpin>,
     output: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
     let keepalive = state.timing.keepalive;
-    let mut lines = input.lines();
     let mut last_sent = Instant::now();
     loop {
         let deadline = state.deadline();
