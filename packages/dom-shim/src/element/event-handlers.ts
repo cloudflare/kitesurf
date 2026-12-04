@@ -45,7 +45,12 @@ const windowForwardedEventNames = new Set([
   "onresize",
   "onscroll",
 ]);
-const hydratedAttrHandlers = new WeakMap<object, Set<string>>();
+let hydratedAttrHandlers = new WeakMap<object, Set<string>>();
+
+/** Clears memoized content-attribute hydration after a script-policy toggle. */
+export function resetInlineHandlerHydration(): void {
+  hydratedAttrHandlers = new WeakMap<object, Set<string>>();
+}
 
 function isObjectLike(value: unknown): value is object {
   return value !== null && (typeof value === "object" || typeof value === "function");

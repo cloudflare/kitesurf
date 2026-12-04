@@ -675,6 +675,7 @@ export function ensurePageScript(
     .navigate("", "about:blank", {
       connectionId: dctx.connectionId,
       cookieKey: cookieKeyFor(dctx.connectionId, target.browserContextId),
+      ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
       bindingNames:
         dctx.browser.pendingBindings.size > 0
           ? Array.from(dctx.browser.pendingBindings)
@@ -698,17 +699,19 @@ export function ensurePageScript(
         spawnKind: "blank",
         host: "",
       });
-      for (const source of [
-        ...dctx.browser.preNavScripts.values(),
-        ...target.preNavScripts.values(),
-      ]) {
-        try {
-          await stub.evaluate(source, {});
-        } catch (err) {
-          console.warn(
-            "kitesurf: blank-page pre-nav script failed:",
-            err instanceof Error ? err.message : String(err),
-          );
+      if (!target.scriptExecutionDisabled) {
+        for (const source of [
+          ...dctx.browser.preNavScripts.values(),
+          ...target.preNavScripts.values(),
+        ]) {
+          try {
+            await stub.evaluate(source, {});
+          } catch (err) {
+            console.warn(
+              "kitesurf: blank-page pre-nav script failed:",
+              err instanceof Error ? err.message : String(err),
+            );
+          }
         }
       }
       await reconcileTools(dctx, target);

@@ -26,7 +26,7 @@ import {
   yieldToPageTasks,
 } from "./native-scheduling.ts";
 import { ksInternals } from "./internals.ts";
-import { ksGlobal } from "./state.ts";
+import { ksGlobal, state } from "./state.ts";
 import type { ShimWindow } from "./types.ts";
 
 const nativeTimerNow =
@@ -162,6 +162,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     const callback = rafQueue.get(id);
     if (callback === undefined) continue;
     rafQueue.delete(id);
+    if (state.scriptExecutionDisabled) continue;
     try {
       callback(frameTimestamp);
       callbacksRun++;
@@ -191,6 +192,7 @@ interface WheelEntry {
   due: number;
   delay: number;
   repeats: boolean;
+  internal: boolean;
 }
 
 const timerWheel = new Map<number, WheelEntry>();
@@ -378,6 +380,7 @@ function scheduleWheelTimer(
   delayValue: unknown,
   callbackArgs: unknown[],
   repeats: boolean,
+  internal = false,
 ): number {
   const delay = Math.max(0, toTimerLong(delayValue));
   while (timerWheel.has(timerWheelNextId) || runningTimerIds.has(timerWheelNextId)) {
@@ -395,6 +398,7 @@ function scheduleWheelTimer(
     due,
     delay,
     repeats,
+    internal,
   };
   timerWheel.set(id, timerEntry);
   pushTimerWheelEntry(timerEntry);
@@ -427,6 +431,7 @@ function coerceWheelCallback(callback: unknown): unknown {
   if (typeof callback !== "string") return callback;
   const source = callback;
   return () => {
+    if (state.scriptExecutionDisabled) return;
     try {
       ksGlobal.eval(source);
     } catch (error) {
@@ -453,7 +458,8 @@ function installTimerWheel(): void {
     clearInterval: nativeClearInterval,
   };
   pageGlobal.setTimeout = (callback: unknown, delay?: unknown, ...callbackArgs: unknown[]) => {
-    if (!isEngineScheduling()) pageTimerSchedules++;
+    const internal = isEngineScheduling();
+    if (!internal) pageTimerSchedules++;
     callback = coerceWheelCallback(callback);
     if (typeof callback !== "function") {
       return nativeSetTimeout(callback as any, delay as any, ...callbackArgs);
@@ -463,10 +469,12 @@ function installTimerWheel(): void {
       delay,
       callbackArgs,
       false,
+      internal,
     );
   };
   pageGlobal.setInterval = (callback: unknown, delay?: unknown, ...callbackArgs: unknown[]) => {
-    if (!isEngineScheduling()) pageTimerSchedules++;
+    const internal = isEngineScheduling();
+    if (!internal) pageTimerSchedules++;
     callback = coerceWheelCallback(callback);
     if (typeof callback !== "function") {
       return nativeSetInterval(callback as any, delay as any, ...callbackArgs);
@@ -476,6 +484,7 @@ function installTimerWheel(): void {
       delay,
       callbackArgs,
       true,
+      internal,
     );
   };
   pageGlobal.clearTimeout = (id: unknown) => {
@@ -535,7 +544,9 @@ export function pumpDueTimers(
   const previousTimerDeadline = activeTimerDeadline;
   activeTimerDeadline = deadlineMs ?? previousTimerDeadline;
   try {
-    timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
+    if (!state.scriptExecutionDisabled || timerEntry.internal) {
+      timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
+    }
   } catch (error) {
     try {
       console.error("[kitesurf] pumped timer threw:", error);
@@ -748,7 +759,8 @@ export function installPageTaskGlobals(
       },
     });
   }
-  const setTimer: NonNullable<typeof engineSetTimeout> = ksGlobal.setTimeout.bind(globalThis);
+  const setTimer: NonNullable<typeof engineSetTimeout> = (callback, delay) =>
+    scheduleWheelTimer(callback, delay, [], false, true);
   const clearTimer: NonNullable<typeof engineClearTimeout> = ksGlobal.clearTimeout.bind(globalThis);
   engineSetTimeout = setTimer;
   engineClearTimeout = clearTimer;

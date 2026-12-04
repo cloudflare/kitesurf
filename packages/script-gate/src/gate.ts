@@ -18,6 +18,7 @@ import { digestBase64, integrityMatches, parseIntegrity, type SriAlgorithm } fro
 export type ScriptBlockReason =
   | "csp"
   | "sandbox"
+  | "disabled"
   | "mime"
   | "mixed-content"
   | "nosniff"
