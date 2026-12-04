@@ -38,6 +38,8 @@ export declare const moduleScriptUrls: string[];
 export declare const jsonModuleUrls: string[];
 export declare const cdpDebug: boolean;
 export declare const lagWatchdog: boolean;
+// KITESURF_MEMORY_PROBE=1: debug-only memory readings at each navigate phase (memory-probe.ts).
+export declare const memoryProbe: boolean;
 export declare const csp: string[];
 export declare const metaCsp: string[];
 export declare const insertedBaked: Array<{ url: string; module: string; digest: string }>;

@@ -354,7 +354,7 @@ setAuthorFontUpgradeHook(async () => {
 });
 
 ksInternals.demandFontOutlines = (): Promise<void> | null => {
-  if (fontLoaderMode() !== "lazy") return null;
+  if (fontLoaderMode() === "pixelFree") return null;
   return upgradeToFullFonts();
 };
 import { packException, packResult } from "./pack.ts";
@@ -403,6 +403,7 @@ import {
 } from "./page-tasks.ts";
 import { installGlobals } from "./globals.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
+import { memoryProbeEnabled, probeNavigateMemory } from "./memory-probe.ts";
 
 import {
   DomHandle,
@@ -3831,6 +3832,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       phases[name] = +(phaseEndedAt - phaseStartedAt).toFixed(3);
       phaseStartedAt = phaseEndedAt;
     };
+    // The probe's pause is left out of the phase durations.
+    const probeMemory = async (point: string) => {
+      await probeNavigateMemory(phases, point);
+      phaseStartedAt = nowMs();
+    };
 
     emitNavigateDiagnostic("start", "teardown");
 
@@ -3933,6 +3939,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     ) {
       setTtyUaCss(navigateOptions.ttyCss);
     }
+    if (memoryProbeEnabled) await probeMemory("source");
     emitNavigateDiagnostic("start", "parse");
 
     const sourceDoctype = source.doctype;
@@ -3999,6 +4006,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     invalidatePaintDom();
     emitNavigateDiagnostic("end", "parse");
     markPhase("parseMs");
+    if (memoryProbeEnabled) await probeMemory("parse");
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
@@ -4241,7 +4249,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     startParserStylePreloads();
     preinstallStaticIframes();
     ksSpan("dom.mark_engine_functions", null, () =>
-      markEngineFunctions([globalThis, state.window, state.document]),
+      markEngineFunctions(
+        [globalThis, state.window, state.document],
+        built.namedPropertiesObject ? [built.namedPropertiesObject] : [],
+      ),
     );
     getInternalState().afterIframeInsert = (iframeEl: unknown) => {
       try {
@@ -4392,6 +4403,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     emitNavigateDiagnostic("end", "shim");
     markPhase("shimMs");
+    if (memoryProbeEnabled) await probeMemory("shim");
     if (fontDeferActive() && hasScriptObservers) {
       await awaitDeferredFontBytes();
     }
@@ -4564,6 +4576,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     const writtenOk = await drainWrittenScripts(WRITTEN_SCRIPT_DRAIN_MS);
     emitNavigateDiagnostic("end", "written_scripts");
     bundleExec.push("written:done(ok=" + writtenOk + ")");
+    if (memoryProbeEnabled) await probeMemory("scripts");
 
     state.setReadyState("interactive");
     dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
@@ -4583,6 +4596,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const phaseEndedAt = nowMs();
         loadPhases[name] = +(phaseEndedAt - loadPhaseStartedAt).toFixed(3);
         loadPhaseStartedAt = phaseEndedAt;
+      };
+      const probeLoadMemory = async (point: string) => {
+        await probeNavigateMemory(loadPhases, point);
+        loadPhaseStartedAt = nowMs();
       };
 
       emitNavigateDiagnostic("start", "async_scripts");
@@ -4616,6 +4633,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       emitNavigateDiagnostic("end", "async_scripts");
       markLoadPhase("asyncScriptsMs");
+      if (memoryProbeEnabled) await probeLoadMemory("async");
 
       emitNavigateDiagnostic("start", "resource_drain");
       {
@@ -4710,6 +4728,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         });
       }
       markLoadPhase("resourceDrainMs");
+      if (memoryProbeEnabled) await probeLoadMemory("drain");
 
       try {
         const bodyEl = (state.document as any)?.body;
@@ -4771,6 +4790,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         discoverFontFaces();
       }
       markLoadPhase("postLoadDrainMs");
+      if (memoryProbeEnabled) await probeLoadMemory("load");
 
       return {
         console: drainConsole(),

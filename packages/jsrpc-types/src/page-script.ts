@@ -43,7 +43,16 @@ export interface SourceFontScan {
   scripts: string[];
   /** A named character reference the scans cannot decode, so the parsed text needs a probe. */
   namedRefs: boolean;
+  /** When `<svg>` text is the only outline consumer, the faces its text uses; the other faces
+   * can stay outline-free. Null when a `<canvas>` may draw any text, or nothing paints. */
+  outlineText: OutlineTextScan | null;
 }
+
+/** The faces a document's outline-painted text uses, scanned like the whole source. */
+export type OutlineTextScan = Pick<
+  SourceFontScan,
+  "symbols" | "symbols2" | "math" | "emoji" | "cjk" | "cjkRegions" | "scripts"
+>;
 
 /** A document sent to `navigate` as UTF-8 with the whole-source scans PageScript needs, so the
  * page isolate can free the source after the parse. A string would live until a major GC. */

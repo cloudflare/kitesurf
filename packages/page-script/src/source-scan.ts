@@ -6,7 +6,11 @@
 // and whether it has `on…=` attributes. The engine runs them and sends PageScript UTF-8 bytes, so
 // the page isolate never holds the source as a string, which would live until a major GC.
 
-import type { NavigateSource, SourceFontScan } from "@kitesurf/jsrpc-types/page-script";
+import type {
+  NavigateSource,
+  OutlineTextScan,
+  SourceFontScan,
+} from "@kitesurf/jsrpc-types/page-script";
 
 // These BMP characters use emoji presentation by default. Most loaded fonts do not contain them.
 // U+FE0F requests emoji presentation for other characters. Keep the escapes for classRanges.
@@ -225,9 +229,64 @@ function hasSerifOutsideSansSerif(html: string): boolean {
   return false;
 }
 
-function needsOutlineConsumers(html: string): boolean {
-  if (/<canvas[\s/>]/i.test(html)) return true;
+// Walks the markup tag by tag, so a name inside a quoted attribute value, a comment or another
+// tag is not a start tag: the HTML Standard's MDN `title`s mention `<canvas>`. Text, raw text
+// included, is still read, so a script's markup string that makes the element counts.
+const TAG_WALK =
+  /<(?:!--[\s\S]*?(?:-->|$)|([A-Za-z][^\t\n\f\r />]*)(?:[^>=]|=[\t\n\f\r ]*(?:"[^"]*"?|'[^']*'?)?)*>?)/g;
+
+function hasStartTag(html: string, name: string): boolean {
+  TAG_WALK.lastIndex = 0;
+  for (let match = TAG_WALK.exec(html); match !== null; match = TAG_WALK.exec(html)) {
+    if (match[1]?.toLowerCase() === name) return true;
+  }
+  return false;
+}
+
+function hasCanvas(html: string): boolean {
+  return /<canvas[\s/>]/i.test(html) && hasStartTag(html, "canvas");
+}
+
+function hasSvgText(html: string): boolean {
   return /<svg[\s/>]/i.test(html) && /<text[\s/>]/i.test(html);
+}
+
+// The markup of each outermost `<svg>` element, joined. An unclosed one runs to the end.
+function svgMarkup(html: string): string {
+  const tags = /<(\/?)svg[\s/>]/gi;
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let match = tags.exec(html); match !== null; match = tags.exec(html)) {
+    if (match[1] !== "/") {
+      if (depth++ === 0) start = match.index;
+      continue;
+    }
+    if (depth === 0 || --depth > 0) continue;
+    const close = html.indexOf(">", match.index);
+    const end = close < 0 ? html.length : close + 1;
+    parts.push(html.slice(start, end));
+    tags.lastIndex = end;
+  }
+  if (depth > 0) parts.push(html.slice(start));
+  return parts.join("");
+}
+
+// The faces SVG text uses. Han in it takes the page's regional faces, since its `lang` may sit
+// on an ancestor outside the `<svg>`.
+function scanOutlineText(markup: string, pageCjkRegions: string[]): OutlineTextScan {
+  const text = htmlWithCharRefsDecoded(markup);
+  const symbols = needsSymbols(text);
+  const cjk = CJK_SCAN.test(text);
+  return {
+    symbols,
+    symbols2: symbols && needsSymbols2(text),
+    math: symbols && needsMath(text),
+    emoji: needsEmoji(text),
+    cjk,
+    cjkRegions: cjk ? pageCjkRegions : [],
+    scripts: scriptTagsIn(text),
+  };
 }
 
 /** Script face tags present in `text`, in registration order. */
@@ -246,19 +305,23 @@ export function scanSourceFonts(html: string): SourceFontScan {
   // reads the decoded text; the markup greps read the raw `html`.
   const text = htmlWithCharRefsDecoded(html);
   const symbols = needsSymbols(text);
+  const cjkRegions = cjkRegionsIn(html, text);
+  const canvas = hasCanvas(html);
+  const svgText = hasSvgText(html);
 
   return {
-    outline: needsOutlineConsumers(html),
+    outline: canvas || svgText,
     symbols,
     symbols2: symbols && needsSymbols2(text),
     math: symbols && needsMath(text),
     emoji: needsEmoji(text),
     cjk: CJK_SCAN.test(text),
-    cjkRegions: cjkRegionsIn(html, text),
+    cjkRegions,
     mono: needsMono(html),
     serif: needsSerif(html),
     scripts: scriptTagsIn(text),
     namedRefs: hasUncommonNamedRef(html),
+    outlineText: svgText && !canvas ? scanOutlineText(svgMarkup(html), cjkRegions) : null,
   };
 }
 
