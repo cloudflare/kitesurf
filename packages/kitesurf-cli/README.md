@@ -237,6 +237,17 @@ the server answers pending calls with an error and exits; restart it from your
 client to reconnect. A request the endpoint leaves unanswered gets an error
 after 30 seconds, or after 15 minutes for a tool call.
 
+A page can also offer tools through
+[WebMCP](https://github.com/webmachinelearning/webmcp). The server lists the
+tools of every tab on its connection, the tabs the endpoint's tools open
+included, after the endpoint's own, as `page_` and the page's name for the
+tool, numbered as in `page_search_2` when another tool already holds that name.
+They come and go with the page: the server sends
+`notifications/tools/list_changed` when they change, and a call to one the page
+no longer offers returns an error that says to list the tools again. The page,
+not Kitesurf, writes their names and descriptions; each description starts by
+naming the page.
+
 ## Options
 
 | Option                     | Description                                                                                                                                                                                  |
