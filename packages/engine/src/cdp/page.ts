@@ -2132,7 +2132,7 @@ async function pushNavigateToPageScriptInner(
   let scriptBundle: ScriptBundle | null = null;
   let wasmBake: WasmBake | null = null;
   let stylesheetPrefetch: PrefetchedStylesheets | null = null;
-  try {
+  scriptPrep: try {
     stylesheetPrefetch = startStylesheetPrefetch({
       html,
       baseUrl: scriptBaseUrl,
@@ -2147,6 +2147,7 @@ async function pushNavigateToPageScriptInner(
       cspHeaders: [...(target.docCsp ? [target.docCsp] : []), ...(docScan.metaCsp ?? [])],
       sandboxOutbound: ctx.browser.sandboxOutbound,
     });
+    if (target.scriptExecutionDisabled) break scriptPrep;
     const raw = target.docScan ? docScan.scripts : extractScriptDescriptorsFromDom(target.dom);
     const preNav: ParentScriptDescriptor[] = [];
     if (ctx.browser.preNavScripts.size > 0 || target.preNavScripts.size > 0) {
@@ -2548,7 +2549,11 @@ async function pushNavigateToPageScriptInner(
           `modules=${mods} (${extra} baked)`,
       );
     } else {
-      console.log("[kitesurf-nav] bundle: null (extraction/prefetch failed)");
+      console.log(
+        target.scriptExecutionDisabled
+          ? "[kitesurf-nav] bundle: null (scripts disabled)"
+          : "[kitesurf-nav] bundle: null (extraction/prefetch failed)",
+      );
     }
   } catch (err) {
     console.warn(
@@ -2707,7 +2712,10 @@ async function pushNavigateToPageScriptInner(
         cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
         ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
         ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
-        modulePreloadPins: preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
+        ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
+        modulePreloadPins: target.scriptExecutionDisabled
+          ? []
+          : preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
         // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
         scriptPolicy: {
           cspHeaders: target.docCsp ? [target.docCsp] : [],
@@ -4112,6 +4120,7 @@ function oopifSpawnArgs(ctx: DispatchCtx, target: TargetState, f: FrameState): R
     frameLoaderId: f.loaderId,
     frameUrl: f.url,
     sandbox: f.sandbox,
+    ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
     ancestorOrigins: frameAncestorOrigins(f, target.frames, target.url),
     parentOrigin: originOf(embedder ? embedder.url : target.url),
     cookieSiteOrigin: frameCookieSiteOrigin(target, f),

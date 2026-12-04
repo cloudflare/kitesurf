@@ -376,6 +376,7 @@ export interface TargetState {
   screencastConfigurationBarrier: Promise<void>;
   screencastConfigurationVersion: number;
   emulatedMedia: "screen" | "print";
+  scriptExecutionDisabled: boolean;
   emulatedDarkColorScheme?: boolean;
   refetchOnPushState: boolean;
   autoReloadUrl: string | null;

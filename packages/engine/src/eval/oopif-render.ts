@@ -54,6 +54,7 @@ export interface RenderFrameArgs {
   frameUrl: string;
   // The child document's active sandbox restrictions, intersected with its ancestors.
   sandbox: SandboxRestrictions;
+  scriptExecutionDisabled?: boolean;
   // The trusted committed origins of this frame's ancestors, nearest first.
   ancestorOrigins: CommittedOrigin[];
   viewport?: { width: number; height: number };
@@ -424,6 +425,7 @@ export async function navigatePrespawnedFrame(
       mainFrameId: args.frameId,
       cookieKey: args.cookieKey ?? "",
       sandbox: args.sandbox,
+      ...(args.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
       ancestorOrigins: args.ancestorOrigins,
       scriptPolicy,
       modulePreloadPins: pre.modulePreloadPins,

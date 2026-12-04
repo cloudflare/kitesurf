@@ -59,6 +59,9 @@ async function scriptAllowed(
   meta: InsertedScriptMetadata,
   runtimeInserted: boolean,
 ): Promise<ScriptGateDecision> {
+  if (state.scriptExecutionDisabled) {
+    return { allowed: false, reason: "disabled" };
+  }
   if (!state.sandbox.scripts) {
     return {
       allowed: false,
@@ -87,6 +90,9 @@ export function parserScriptAllowed(meta: InsertedScriptMetadata): Promise<Scrip
 }
 
 export function inlineInsertDecisionSync(meta: InsertedScriptMetadata): ScriptGateDecision | null {
+  if (state.scriptExecutionDisabled) {
+    return { allowed: false, reason: "disabled" };
+  }
   if (!state.sandbox.scripts) {
     return {
       allowed: false,
@@ -196,6 +202,9 @@ async function responseAllowed(
   fetchedUrl: string | undefined,
   runtimeInserted: boolean,
 ): Promise<ScriptGateDecision> {
+  if (state.scriptExecutionDisabled) {
+    return { allowed: false, reason: "disabled" };
+  }
   const ctx = gateContext();
   // The redirect gate checked each hop; this covers a redirect the fetch shim hands to
   // the native fetch (a Location it cannot parse), where only the final URL is known.
@@ -263,13 +272,14 @@ export function parserResponseAllowed(
 
 /** Whether the document's CSP and sandbox let inline on* attributes compile, without logging. */
 export function inlineHandlersRun(): boolean {
-  if (!state.sandbox.scripts) return false;
+  if (state.scriptExecutionDisabled || !state.sandbox.scripts) return false;
   const ctx = gateContext();
   return ctx.policies.length === 0 || cspAllowsInlineHandler(ctx.policies).allowed;
 }
 
 /** Whether the document's CSP and sandbox let an inline on* attribute compile; logs a refusal. */
 export function inlineHandlerAllowed(attributeName: string): boolean {
+  if (state.scriptExecutionDisabled) return false;
   if (!state.sandbox.scripts) {
     try {
       console.error(
@@ -294,6 +304,7 @@ export function inlineHandlerAllowed(attributeName: string): boolean {
 }
 
 export function reportBlocked(decision: ScriptGateDecision): void {
+  if (decision.reason === "disabled") return;
   try {
     console.error(decision.message ?? "Script blocked by policy.");
   } catch {}

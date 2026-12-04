@@ -36,7 +36,7 @@ import { domStorageDomain } from "./dom-storage.ts";
 import { debuggerDomain } from "./debugger.ts";
 import { cssDomain } from "./css.ts";
 import { accessibilityDomain } from "./accessibility.ts";
-import { sessionOf } from "./page-session.ts";
+import { sessionOf, stubQueryDom } from "./page-session.ts";
 import { clampViewport } from "./viewport.ts";
 import type { KitesurfAnalytics } from "../observability.ts";
 import type { Tracer } from "../tracing.ts";
@@ -365,6 +365,25 @@ const emulationDomain = defineDomain("Emulation", {
       if (!target) return {};
       target.userAgentOverride =
         typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      return {};
+    },
+
+    "Emulation.setScriptExecutionDisabled": async ({ ctx, target }, req) => {
+      if (!target) return {};
+      const disabled = req.params?.value === true;
+      target.scriptExecutionDisabled = disabled;
+      await sessionOf(ctx, target).callIfLive.setScriptExecutionDisabled({ disabled });
+      const childUpdates: Array<Promise<unknown>> = [];
+      for (const frame of target.frames.values()) {
+        if (frame.pageScript && !frame.detached) {
+          childUpdates.push(
+            stubQueryDom(frame.pageScript, "setScriptExecutionDisabled", { disabled }).catch(
+              () => {},
+            ),
+          );
+        }
+      }
+      if (childUpdates.length > 0) await Promise.allSettled(childUpdates);
       return {};
     },
   },
