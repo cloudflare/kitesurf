@@ -395,6 +395,36 @@ console.log("[build-wasm] post-pass: capture typed-array copy intrinsics");
   }
 }
 
+// The futures executor queues its run loop once and waits for that microtask. A page polyfill
+// of queueMicrotask that never runs it would leave every wasm future unpolled for good.
+console.log("[build-wasm] post-pass: capture queueMicrotask for the futures executor");
+{
+  const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
+  const original = readFileSync(gluePath, "utf8");
+  if (original.includes("// QUEUE-MICROTASK-MARKER-v1")) {
+    console.log("[build-wasm]   marker present; skipping");
+  } else {
+    const preamble =
+      "// QUEUE-MICROTASK-MARKER-v1 — see scripts/build-wasm.mjs post-pass\n" +
+      "// Captured before page JS runs, so the executor never queues through a page polyfill.\n" +
+      'const __ksQueueMicrotask = typeof queueMicrotask === "function"' +
+      " ? queueMicrotask.bind(globalThis) : null;\n";
+    const CALL = /(__wbg_queueMicrotask_[0-9a-f]+: function\(arg0\) \{\s*)queueMicrotask\(arg0\);/g;
+    const calls = original.match(CALL) ?? [];
+    if (calls.length !== 1) {
+      console.error(
+        "[build-wasm] FATAL: expected one queueMicrotask(arg0) import, found " +
+          calls.length +
+          "; wasm-bindgen's futures queue changed, revisit the post-pass.",
+      );
+      process.exit(1);
+    }
+    const replaced = original.replace(CALL, "$1(__ksQueueMicrotask ?? queueMicrotask)(arg0);");
+    writeFileSync(gluePath, preamble + replaced);
+    console.log("[build-wasm]   captured queueMicrotask for the futures executor");
+  }
+}
+
 console.log("[build-wasm] post-pass: direct Wasm memory views");
 {
   const gluePath = resolve(PKG_DIR, "kitesurf_core.js");
