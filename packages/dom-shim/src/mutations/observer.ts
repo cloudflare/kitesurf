@@ -15,6 +15,11 @@ import type { NodeBase } from "../node-base.js";
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
 const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
 
+// Observer delivery is the engine's microtask, not the page's: a queueMicrotask polyfill built on a
+// MutationObserver would otherwise wait on this delivery, which waits on the polyfill.
+const queueObserverMicrotask: ((task: () => void) => void) | null =
+  typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
+
 type MutationKind = "attributes" | "characterData" | "childList";
 
 interface MutationRecordExtras {
@@ -190,8 +195,8 @@ function scheduleMoDelivery() {
       }
     }
   };
-  if (typeof queueMicrotask === "function") {
-    queueMicrotask(fire);
+  if (queueObserverMicrotask) {
+    queueObserverMicrotask(fire);
   } else {
     setTimeout(fire, 0);
   }
