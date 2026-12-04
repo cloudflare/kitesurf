@@ -29,7 +29,8 @@ MCP server:
   mcp           Serve the endpoint's tools to an MCP client over stdin and stdout.
                 Tools come from Kitesurf.listTools and Kitesurf.callTool on one CDP
                 connection, opened with the same login and environment as a URL.
-                It never starts a sign-in: run 'kitesurf login' first.
+                Without a usable login, a client with URL elicitation can sign you
+                in; it never opens a browser itself, so others need 'kitesurf login'.
                 A page's WebMCP tools are listed as page_NAME while the page offers
                 them; the page, not Kitesurf, writes their names and descriptions.
 
