@@ -73,7 +73,7 @@ test("a blob worker answers messages and sees a worker global", async ({ page })
   ]);
 });
 
-test("a data: worker runs, and importScripts throws", async ({ page }) => {
+test("a data: worker runs, and a relative importScripts URL is invalid there", async ({ page }) => {
   await setContent(page, "<p>x</p>");
   const reply = await page.evaluate(async () => {
     const source =
@@ -85,7 +85,53 @@ test("a data: worker runs, and importScripts throws", async ({ page }) => {
     worker.terminate();
     return data;
   });
-  expect(reply).toEqual([42, "NetworkError"]);
+  expect(reply).toEqual([42, "SyntaxError"]);
+});
+
+test("importScripts runs prefetched scripts in order, each time it is called", async ({ page }) => {
+  await setContent(page, "<p>x</p>");
+  const reply = await page.evaluate(async () => {
+    const blobUrl = (text: string) => URL.createObjectURL(new Blob([text]));
+    const a = blobUrl("var log = (self.log || []).concat('a'); function fromA() { return 'A'; }");
+    const b = blobUrl("log.push('b');");
+    const broken = blobUrl("var = ;");
+    const unnamed = blobUrl("log.push('unnamed');");
+    const source = `
+      importScripts(${JSON.stringify(a)}, ${JSON.stringify(b)});
+      importScripts(${JSON.stringify(a)});
+      var errors = [];
+      try { importScripts(${JSON.stringify(broken)}); } catch (e) { errors.push(e.name); }
+      // A computed URL is never prefetched, so it fails like a script that did not load.
+      try { importScripts(${JSON.stringify(unnamed)} + ""); } catch (e) { errors.push(e.name); }
+      try { importScripts("http://[bad"); } catch (e) { errors.push(e.name); }
+      postMessage({ log: log, fromA: fromA(), errors: errors });`;
+    const worker = new Worker(blobUrl(source));
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({
+    log: ["a", "b", "a"],
+    fromA: "A",
+    errors: ["SyntaxError", "NetworkError", "SyntaxError"],
+  });
+});
+
+test("an http worker imports scripts relative to its own URL", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const worker = new Worker("/__fixtures/worker-imports.js");
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({ lib: 42, nested: "boolean", order: ["lib", "nested"] });
 });
 
 test("an http worker loads from the page origin and fetches through the gateway", async ({

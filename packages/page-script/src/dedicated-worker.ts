@@ -6,7 +6,11 @@
 // Every worker URL, including blob: and data:, passes the inserted-script CSP gate; blob: sources
 // are read here because no other isolate can resolve them.
 
-import type { WorkerEventParams } from "@kitesurf/jsrpc-types/dedicated-worker";
+import type {
+  WorkerEventParams,
+  WorkerImportedScript,
+} from "@kitesurf/jsrpc-types/dedicated-worker";
+import { importScriptsLiterals } from "@kitesurf/script-gate";
 import { sendUpstreamEvent } from "./internal-state.js";
 import { fetchInsertedScript } from "./resource-fetch.ts";
 import {
@@ -148,7 +152,9 @@ function cloneForWorker(message: unknown, transferOrOptions: unknown): unknown {
   return data;
 }
 
-async function loadSource(url: string, creatorOrigin: string): Promise<string> {
+// A null creatorOrigin loads a script for importScripts, which may come from any origin: like a
+// classic script it is fetched no-cors and runs with the worker's origin.
+async function loadSource(url: string, creatorOrigin: string | null): Promise<string> {
   const meta = { url };
   const pre = await insertedScriptAllowed(meta);
   reportOnly(pre);
@@ -172,11 +178,13 @@ async function loadSource(url: string, creatorOrigin: string): Promise<string> {
   // still treats as the creator's own. The origin is the one the constructor already checked.
   const checkWorkerRedirect = (next: string): string | null => {
     const checked = redirects.check ? redirects.check(next) : next;
-    if (checked === null) return null;
+    if (checked === null || creatorOrigin === null) return checked;
     return urlOrigin(checked) === creatorOrigin ? checked : null;
   };
   const fetchUrl = pre.upgradeTo ?? url;
-  if (urlOrigin(fetchUrl) !== creatorOrigin) throw new Error("worker origin mismatch");
+  if (creatorOrigin !== null && urlOrigin(fetchUrl) !== creatorOrigin) {
+    throw new Error("worker origin mismatch");
+  }
   const response = await fetchInsertedScript(fetchUrl, "", checkWorkerRedirect);
   if (redirects.refusal) {
     reportBlocked(redirects.refusal);
@@ -186,7 +194,10 @@ async function loadSource(url: string, creatorOrigin: string): Promise<string> {
   if (response.status >= 400) throw new Error(`HTTP ${response.status}`);
   // Defense in depth: a successful response must still be the creator's own, and a successful
   // fetch without a final URL fails closed.
-  if (!response.finalUrl || urlOrigin(response.finalUrl) !== creatorOrigin) {
+  if (
+    !response.finalUrl ||
+    (creatorOrigin !== null && urlOrigin(response.finalUrl) !== creatorOrigin)
+  ) {
     throw new Error("worker origin mismatch");
   }
   const post = await insertedResponseAllowed(
@@ -205,6 +216,58 @@ async function loadSource(url: string, creatorOrigin: string): Promise<string> {
     throw new Error(post.reason ?? "blocked by policy");
   }
   return response.source;
+}
+
+// Bounds the scripts one worker imports, counted over every nesting level.
+const MAX_WORKER_IMPORTS = 64;
+
+// Prefetches the literal importScripts URLs of a worker's source and of the scripts it imports.
+// importScripts resolves every URL against the worker's base, never the importing script's. A
+// script that fails to load is left out, so importScripts throws NetworkError for it.
+async function loadImports(source: string, base: string): Promise<WorkerImportedScript[]> {
+  const imports: WorkerImportedScript[] = [];
+  const seen = new Set<string>();
+  let sources = [source];
+  while (sources.length > 0) {
+    const urls: string[] = [];
+    for (const text of sources) {
+      for (const spec of importScriptsLiterals(text)) {
+        let href: string;
+        try {
+          href = (base ? new NativeURL(spec, base) : new NativeURL(spec)).href;
+        } catch {
+          continue;
+        }
+        if (seen.has(href) || seen.size >= MAX_WORKER_IMPORTS) continue;
+        seen.add(href);
+        urls.push(href);
+      }
+    }
+    const loaded = await Promise.all(
+      urls.map((url) =>
+        loadSource(url, null).then(
+          (text) => ({ url, source: text }),
+          () => null,
+        ),
+      ),
+    );
+    sources = [];
+    for (const script of loaded) {
+      if (!script) continue;
+      imports.push(script);
+      sources.push(script.source);
+    }
+  }
+  return imports;
+}
+
+async function loadWorker(
+  url: string,
+  creatorOrigin: string,
+  importBase: string,
+): Promise<{ source: string; imports: WorkerImportedScript[] }> {
+  const source = await loadSource(url, creatorOrigin);
+  return { source, imports: await loadImports(source, importBase) };
 }
 
 let WorkerClass: unknown = null;
@@ -288,12 +351,15 @@ function buildWorkerClass(): unknown {
         languages: isIterable(nav.languages) ? Array.from(nav.languages, String) : ["en-US"],
         platform: String(nav.platform ?? ""),
       };
-      void loadSource(href, origin).then(
-        (source) => {
+      // The engine resolves importScripts against the same base: the worker URL, or the creating
+      // document's for a blob: worker. A data: worker has none.
+      const importBase = protocol === "data:" ? "" : protocol === "blob:" ? state.pageUrl : href;
+      void loadWorker(href, origin, importBase).then(
+        ({ source, imports }) => {
           if (ws.done) return;
           sendUpstreamEvent({
             event: "kitesurf.workerCreate",
-            params: { workerId: id, url: href, name, source, navigator: navigatorInfo },
+            params: { workerId: id, url: href, name, source, imports, navigator: navigatorInfo },
           });
           ws.created = true;
           for (const data of ws.queue) {

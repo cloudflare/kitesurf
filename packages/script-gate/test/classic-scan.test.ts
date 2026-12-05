@@ -5,7 +5,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { extractTopLevelDecls, hasUseStrictDirective } from "../src/classic-scan.ts";
+import {
+  extractTopLevelDecls,
+  hasUseStrictDirective,
+  importScriptsLiterals,
+} from "../src/classic-scan.ts";
 
 test("a slash after a string, template or postfix operator is division", () => {
   assert.deepEqual(extractTopLevelDecls('var a="50"/2,B=1;function f(){}').names, ["a", "B", "f"]);
@@ -202,4 +206,29 @@ test("braces inside parens or brackets in a function or class body stay balanced
   assert.equal(clsSource.slice(cls.classSites[0], cls.classEnds[0]).endsWith("}"), true);
   assert.equal(clsSource.slice(cls.classEnds[0]).trim(), "const afterClass = 1;");
   assert.deepEqual(cls.lexicalNames, ["Widget", "afterClass"]);
+});
+
+test("importScripts literals are listed in call and argument order", () => {
+  const source = `importScripts("/resources/testharness.js");
+    self.importScripts( 'a.js' , "b.js" );
+    importScripts("c.js", base + "d.js", "e.js");
+    myimportScripts("f.js");
+    importScripts(\`g.js\`);
+    importScripts();`;
+  assert.deepEqual(importScriptsLiterals(source), [
+    "/resources/testharness.js",
+    "a.js",
+    "b.js",
+    "c.js",
+  ]);
+  assert.deepEqual(importScriptsLiterals("importScripts('a\\\\b.js')"), []);
+});
+
+test("importScripts literals scan long runs of whitespace in linear time", () => {
+  const tabs = "\t".repeat(200_000);
+  const started = Date.now();
+  assert.deepEqual(importScriptsLiterals(`importScripts${tabs}x`), []);
+  assert.deepEqual(importScriptsLiterals(`importScripts(${tabs}"a.js"${tabs}x`), []);
+  assert.deepEqual(importScriptsLiterals(`importScripts(${tabs}"a.js"${tabs})`), ["a.js"]);
+  assert.ok(Date.now() - started < 1000);
 });

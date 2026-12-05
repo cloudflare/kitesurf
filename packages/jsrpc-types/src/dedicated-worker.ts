@@ -17,6 +17,16 @@ export interface WorkerStartParams {
   frameId: string;
   cookieKey: string;
   timeOrigin: number;
+  // The URLs of the prefetched imported scripts; the script at index i is module
+  // `__ks_import_<i>.js`.
+  imports: string[];
+}
+
+// A script the worker's source names in `importScripts`, fetched by the page before the worker
+// starts, because importScripts must run it synchronously.
+export interface WorkerImportedScript {
+  url: string;
+  source: string;
 }
 
 export interface WorkerNavigatorInfo {

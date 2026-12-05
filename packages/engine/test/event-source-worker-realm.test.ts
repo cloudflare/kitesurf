@@ -46,6 +46,7 @@ beforeAll(async () => {
     frameId: "",
     cookieKey: "",
     timeOrigin: 0,
+    imports: [],
   });
 });
 

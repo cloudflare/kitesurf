@@ -648,6 +648,41 @@ export function predeclareVarsHead(
   return `(function (names) { for (var gi = 0; gi < names.length; gi++) { try { var gn = names[gi]; var gd = Object.getOwnPropertyDescriptor(${global}, gn); if (!gd) { ${absent} continue; } var gSwallows = (gd.get || gd.set) ? !gd.set : gd.writable === false; if (gSwallows && gd.configurable) Object.defineProperty(${global}, gn, { value: ${global}[gn], writable: true, enumerable: true, configurable: true }); } catch (ge) {} } })(${JSON.stringify(names)});`;
 }
 
+// The string-literal arguments of each `importScripts(...)` call, in source order. A call with any
+// other argument contributes only the literals before it. Like the scan above, this is not a
+// parser: a call inside a comment or a string is listed too.
+export function importScriptsLiterals(source: string): string[] {
+  // A hand-written scan rather than regular expressions, which backtrack on long runs of spaces.
+  const urls: string[] = [];
+  const name = "importScripts";
+  const skipSpace = (at: number): number => {
+    while (at < source.length && /\s/.test(source.charAt(at))) at++;
+    return at;
+  };
+  for (let at = source.indexOf(name); at >= 0; at = source.indexOf(name, at + name.length)) {
+    if (at > 0 && /[\w$]/.test(source.charAt(at - 1))) continue;
+    let pos = skipSpace(at + name.length);
+    if (source.charAt(pos) !== "(") continue;
+    pos++;
+    for (;;) {
+      pos = skipSpace(pos);
+      const quote = source.charAt(pos);
+      if (quote !== '"' && quote !== "'") break;
+      let end = pos + 1;
+      while (end < source.length && !`${quote}\\\n\r`.includes(source.charAt(end))) end++;
+      if (source.charAt(end) !== quote) break;
+      const url = source.slice(pos + 1, end);
+      pos = skipSpace(end + 1);
+      const next = source.charAt(pos);
+      if (next !== "," && next !== ")") break;
+      urls.push(url);
+      if (next === ")") break;
+      pos++;
+    }
+  }
+  return urls;
+}
+
 export function hasUseStrictDirective(source: string): boolean {
   const sourceLength = source.length;
   let position = 0;

@@ -13,6 +13,7 @@ import {
 import type {
   DedicatedWorkerEntrypointStub,
   OpenWorkerSessionInit,
+  WorkerImportedScript,
   WorkerStartParams,
   WorkerStartReply,
   WorkerUpstreamEventName,
@@ -60,6 +61,7 @@ export interface SpawnDedicatedWorkerOptions {
   // background work, and must not be a way around a deployment cap.
   cpuMs: number;
   source: string;
+  imports: WorkerImportedScript[];
   sandboxOutbound: SandboxOutboundOverride;
   onUpstream: WorkerUpstreamHandler;
 }
@@ -74,7 +76,9 @@ export interface DedicatedWorkerHandle {
 
 export const WORKER_SCRIPT_LINE_OFFSET = 3;
 
-export function buildWorkerScriptModule(source: string): string {
+// importScripts runs an imported script synchronously, so its module exports a plain function; the
+// worker's own script may await.
+export function buildWorkerScriptModule(source: string, imported = false): string {
   const scan = extractTopLevelDecls(source);
   const blocked = new Set(["module", "exports", "require"]);
   let body = source;
@@ -96,7 +100,7 @@ export function buildWorkerScriptModule(source: string): string {
     .join("\n");
   const strict = hasUseStrictDirective(source) ? '"use strict"; ' : "";
   return (
-    `module.exports.run = async function () { ${strict}\n` +
+    `module.exports.run = ${imported ? "" : "async "}function () { ${strict}\n` +
     "var module=undefined,exports=undefined,require=undefined;\n" +
     `${predeclareVarsHead(varNames, "globalThis")}\n` +
     `${body}\n${promote}\n};\n`
@@ -151,6 +155,12 @@ export function spawnDedicatedWorker(
     modules: {
       "worker.js": WORKER_SCRIPT_SOURCE,
       "__ks_worker_script.js": { cjs: buildWorkerScriptModule(opts.source) },
+      ...Object.fromEntries(
+        opts.imports.map((script, index) => [
+          `__ks_import_${index}.js`,
+          { cjs: buildWorkerScriptModule(script.source, true) },
+        ]),
+      ),
     },
     globalOutbound: opts.sandboxOutbound.loaded(outboundProps),
     tails: [
