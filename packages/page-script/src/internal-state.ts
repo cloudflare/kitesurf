@@ -237,6 +237,9 @@ export interface KitesurfInternals {
   // Called after a node's child list is replaced. dom-shim rebuilds the document's adopted
   // stylesheet mirrors when the replaced node was <body> or the root element.
   documentChildrenReplaced?: (node: unknown) => void;
+  // Set by dom-shim's dispatcher: whether a listener (function or handleEvent object) ran at a
+  // given target. The legacy transition/animation alias retype is decided per target.
+  listenerInvokedAt?: (event: unknown, target: unknown) => boolean;
   jsSpanEnter?: (op: string, bytes: number, detail: string) => number;
   jsSpanExit?: (slot: number) => void;
   // In lazy font mode, upgrades to the full fonts so text shaped outside layout (canvas, SVG)

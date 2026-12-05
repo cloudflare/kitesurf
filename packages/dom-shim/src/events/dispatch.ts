@@ -18,6 +18,7 @@ import {
   listenerRegistry,
 } from "../state.js";
 import type { ListenerEntry } from "../state.js";
+import { ksInternals } from "../internals.js";
 import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";
@@ -31,6 +32,7 @@ import {
   exposesRelatedTarget,
   isEventDefaultPrevented,
   isEventInPassiveListener,
+  listenerWasInvokedAt,
   rootChainOf,
   setEventCurrentTarget,
   setEventInPassiveListener,
@@ -831,6 +833,11 @@ function writeRealmEvent(win: object, value: unknown): void {
   } catch {}
 }
 
+// page-script's transition/animation alias retype reads this: the DOM spec skips the legacy
+// alias when a modern-type listener ran, and only the dispatcher knows that for both listener
+// shapes.
+ksInternals.listenerInvokedAt = (event, target) => listenerWasInvokedAt(event as object, target);
+
 function invokeListenerCallback(listener: ListenerEntry["listener"], event: KsEvent): void {
   if (typeof listener === "function") {
     listener.call(event.currentTarget, event);
@@ -888,6 +895,9 @@ export function invokeListeners(
     }
     try {
       try {
+        if (event.currentTarget !== null) {
+          state.listenerInvokedTargets.add(event.currentTarget as object);
+        }
         invokeListenerCallback(entry.listener, event);
       } catch (err) {
         thrown = err;

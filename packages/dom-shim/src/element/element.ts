@@ -107,6 +107,7 @@ import {
   camelToDash,
 } from "../util/strings.js";
 import { validateAttrName, XML_NS, XMLNS_NS } from "../util/validation.js";
+import { parsedAttrNamespaces, type ParsedAttributeNamespace } from "../attr-namespaces.js";
 import { normalizeScrollArgs } from "../util/scroll-args.js";
 import { bumpMutationSeq, markDamageNode } from "../mutations/seq.js";
 import {
@@ -773,6 +774,20 @@ function resolveXmlFragmentNamespaces(root: NodeBase, includeRoot = false): void
     // explicitly undeclares it.
     const ns = declared === undefined ? HTML_NS : declared === "" ? null : declared;
     elemNs.set(step.id, { qname, ns, viaNS: true });
+    // Attribute prefixes resolve separately: an unprefixed attribute is in no namespace, even
+    // under a default xmlns. The XML serializer reads this to re-emit the right prefix.
+    const attrNamespaces = new Map<string, ParsedAttributeNamespace>();
+    for (const name of el.getAttributeNames()) {
+      if (name === "xmlns" || name === ":xmlns" || name.startsWith("xmlns:")) continue;
+      const attrColon = name.indexOf(":");
+      if (attrColon < 0) continue;
+      const prefix = name.slice(0, attrColon);
+      const attrNs = prefix === "xml" ? XML_NS : bindings.get(prefix);
+      if (attrNs === undefined || attrNs === "") continue;
+      attrNamespaces.set(name, { ns: attrNs, prefix, localName: name.slice(attrColon + 1) });
+    }
+    if (attrNamespaces.size > 0) parsedAttrNamespaces.set(el, attrNamespaces);
+    else parsedAttrNamespaces.delete(el);
     if (ns !== HTML_NS || colon >= 0) fastpathMarkSpecial(step.id);
     pending.push({ restoreTo });
     for (const childId of dom.childIds(step.id)) pending.push({ id: childId });
@@ -1040,7 +1055,11 @@ class Element extends NodeBase implements Idl.Element {
   // Runs after setAttribute or removeAttribute changes an attribute of an HTML element; value is
   // null for a removal. Limitation: the other attribute mutation paths do not run it.
   // https://dom.spec.whatwg.org/#concept-element-attributes-change-ext
-  [attributeChangeSteps](_localName: string, _value: string | null): void {}
+  [attributeChangeSteps](
+    _localName: string,
+    _value: string | null,
+    _oldValue?: string | null,
+  ): void {}
   // Runs after a click() dispatch nobody canceled. Limitation: click() itself still runs the
   // checkbox, anchor, summary and label steps.
   // https://dom.spec.whatwg.org/#eventtarget-activation-behavior
@@ -1253,8 +1272,12 @@ class Element extends NodeBase implements Idl.Element {
       typeof ksInternals.notifyCustomElementAttributeChanged === "function"
         ? ksInternals.notifyCustomElementAttributeChanged
         : null;
+    const hasChangeSteps =
+      isHtmlElement && this[attributeChangeSteps] !== Element.prototype[attributeChangeSteps];
     const oldValue =
-      mutationObserverCount() === 0 && !customAttributeHook ? null : this.getAttribute(finalName);
+      mutationObserverCount() === 0 && !customAttributeHook && !hasChangeSteps
+        ? null
+        : this.getAttribute(finalName);
     const needsResanitize = ksAttrNeedsResanitize(this, finalName);
     const oldInputType = needsResanitize && finalName === "type" ? inputTypeOf(this) : null;
     this._attrFlatCache = null;
@@ -1313,7 +1336,7 @@ class Element extends NodeBase implements Idl.Element {
         } catch {}
       }
     }
-    if (isHtmlElement) this[attributeChangeSteps](finalName, strValue);
+    if (isHtmlElement) this[attributeChangeSteps](finalName, strValue, oldValue);
     if (
       finalName.length > 2 &&
       finalName.charCodeAt(0) === 111 &&

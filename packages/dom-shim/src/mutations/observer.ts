@@ -9,6 +9,7 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
+import { dispatchSignalSlots, takeSignalSlots } from "../events/slotchange.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
@@ -185,7 +186,7 @@ function makeRecord(
 
 let moDeliveryScheduled = false;
 
-function scheduleMoDelivery() {
+export function scheduleMoDelivery(): void {
   if (moDeliveryScheduled) return;
   moDeliveryScheduled = true;
   const fire = () => {
@@ -206,6 +207,9 @@ function scheduleMoDelivery() {
         } catch {}
       }
     }
+    // Slot assignment rides this batch: one flush for every mutation it covers, and the
+    // snapshot is taken after the records for those mutations were delivered.
+    dispatchSignalSlots(takeSignalSlots());
   };
   if (typeof queueMicrotask === "function") {
     queueMicrotask(fire);
