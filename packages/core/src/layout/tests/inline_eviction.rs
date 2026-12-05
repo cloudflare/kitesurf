@@ -1255,3 +1255,92 @@ fn percentage_inline_margin_spacers_stay_unsummarized_and_match_live_layout() {
         );
     }
 }
+
+/// Evicted flex-item roots with fixed-px inline margins and fixed-size in-flow
+/// inline boxes reuse cached `content_widths` during horizontal `ComputeSize`
+/// and replay their break summaries across viewport resizes without reshaping.
+#[test]
+fn inflow_inline_boxes_in_flex_stay_evicted_on_resize() {
+    let items: String = (0..40)
+        .map(|i| {
+            format!(
+                "<div style=\"display:flex\"><p id=fc{i} style=\"flex:1;height:60px;margin:0\">lead \
+                 <span style=\"margin:0 8px\">m{i}</span> \
+                 <span style=\"display:inline-block;width:24px;height:18px\">b</span> \
+                 tail {i} words that wrap when narrow</p></div>"
+            )
+        })
+        .collect();
+    let html = page(120).replace("width: 600px;", "").replace(
+        "</body>",
+        &format!(
+            "{items}<div style=\"display:flex\"><p style=\"flex:1;height:60px;margin:0\">\
+             <span id=fcpct style=\"display:inline-block;width:50%;height:14px\"></span> \
+             pct</p></div></body>"
+        ),
+    );
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        is_evicted(&evict, "fc39"),
+        "precondition: flex in-flow inline-box root starts evicted"
+    );
+
+    let rebuilds_before = blitz_dom::node::inline_layout_rebuild_count();
+    for width in [530, 320, 700] {
+        evict.set_viewport(width, 600);
+        evict.resolve_layout();
+        keep.set_viewport(width, 600);
+        keep.resolve_layout();
+        assert!(
+            is_evicted(&evict, "fc39"),
+            "flex in-flow inline-box root stays evicted at {width}px"
+        );
+        assert_eq!(
+            boxes(keep.doc.borrow().as_ref()),
+            boxes(evict.doc.borrow().as_ref()),
+            "flex in-flow boxes differ at {width}px"
+        );
+    }
+    let rebuilds = blitz_dom::node::inline_layout_rebuild_count() - rebuilds_before;
+    assert!(
+        rebuilds <= 3,
+        "fixed flex in-flow roots should reuse cached content_widths (rebuilds={rebuilds})"
+    );
+}
+
+#[test]
+fn percentage_inflow_inline_block_in_flex_matches_without_eviction() {
+    let words = "alpha beta gamma delta epsilon zeta eta theta";
+    let row = |i: usize| {
+        format!(
+            "<div style=\"display:flex\"><p id=ai{i} style=\"margin:0\">pre \
+             <span style=\"display:inline-block;width:24px;height:14px\"></span> \
+             <span style=\"display:inline-block;width:50%\">{words}</span> \
+             post {i} words that wrap around the line</p></div>"
+        )
+    };
+    let html = format!(
+        "<!DOCTYPE html><html><head><style>body{{margin:0;font:16px/1.25 serif}}</style></head>\
+         <body><div style=\"height:2000px\"></div>{}{}</body></html>",
+        row(0),
+        row(1)
+    );
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(is_evicted(&evict, "ai1"), "precondition: ai1 is evicted");
+    for width in [600, 480, 720] {
+        for dom in [&keep, &evict] {
+            dom.set_viewport(width, 600);
+            dom.resolve_layout();
+        }
+        assert_eq!(
+            boxes(keep.doc.borrow().as_ref()),
+            boxes(evict.doc.borrow().as_ref()),
+            "boxes differ at {width}px"
+        );
+    }
+    assert_eq!(
+        keep.render_scene(0, 1900, 0, 0, false, true),
+        evict.render_scene(0, 1900, 0, 0, false, true),
+        "scene differs after flex resize"
+    );
+}

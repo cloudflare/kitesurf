@@ -8,14 +8,14 @@ Pack EvictedLayout into 24 B by moving rare fields to EvictedRare, and
 summarize fixed-width inline margin spacers plus horizontal LTR start-aligned
 in-flow inline boxes so far-offscreen roots evict and resize without reshaping.
 ---
- src/layout/evict.rs         | 156 +++++++++---
- src/layout/inline/layout.rs | 495 +++++++++++++++++++++++-------------
- src/node/text.rs            | 281 +++++++++++++++-----
+ src/layout/evict.rs         | 176 +++++++---
+ src/layout/inline/layout.rs | 627 ++++++++++++++++++++++++------------
+ src/node/text.rs            | 281 ++++++++++++----
  src/stylo_to_parley.rs      |  11 +-
- 4 files changed, 668 insertions(+), 275 deletions(-)
+ 4 files changed, 777 insertions(+), 318 deletions(-)
 
 diff --git a/src/layout/evict.rs b/src/layout/evict.rs
-index 71b35ab..b73d435 100644
+index 71b35ab..139a8f5 100644
 --- a/src/layout/evict.rs
 +++ b/src/layout/evict.rs
 @@ -11,10 +11,11 @@
@@ -31,7 +31,7 @@ index 71b35ab..b73d435 100644
  
  /// Roots laid out most recently in a pass keep their text until this many
  /// more are laid out: about 2.5 KB each on long documents.
-@@ -123,40 +124,75 @@ impl BaseDocument {
+@@ -123,50 +124,96 @@ impl BaseDocument {
          if layout.scale() != scale {
              return Eviction::Refused;
          }
@@ -87,37 +87,33 @@ index 71b35ab..b73d435 100644
 +            }
 +        }
 +        if has_custom_oof || (!inflow_boxes_vec.is_empty() && !out_of_flow_vec.is_empty()) {
-+            return Eviction::Unsummarized;
-+        }
-+        let out_of_flow: Box<[NodeId]> = out_of_flow_vec.into_boxed_slice();
-+        let inflow_boxes: Box<[(NodeId, u32)]> = inflow_boxes_vec.into_boxed_slice();
-+        let spacers: Vec<_> = inline.margin_spacers().to_vec();
-+        let has_percentage_spacer = self.has_percentage_margin_spacer(&spacers);
-+        let root_is_vertical = is_vertical(&self.nodes[node_id]);
-+        let root_is_rtl = self.nodes[node_id].layout_style().direction().is_rtl();
-+        let inline = self
-+            .inline_layout_mut(node_id)
-+            .expect("the root was found above");
-+        let layout = inline.live_mut();
-+        let lines = (!has_percentage_spacer)
-+            .then(|| {
-+                layout.break_summary_with_boxes(crate::node::TextLayout::is_margin_spacer, true)
-+            })
-+            .flatten();
-+        // Percentage horizontal-margin spacers depend on container width and cannot
-+        // be summarized; evict spacer-only roots without a summary. Roots with
-+        // real in-flow inline boxes require a break summary so relayout/resize
-+        // never stalls reshaping them.
-+        let evict_unsummarized = has_margin_spacer && only_margin_spacers;
-+        if lines.is_none() && !evict_unsummarized {
              return Eviction::Unsummarized;
          }
 -        if !out_of_flow.is_empty()
 -            && (is_vertical(&self.nodes[node_id])
-+        if lines.is_some()
-+            && !out_of_flow.is_empty()
+-                || !out_of_flow
++        let max_advance = layout.layout_max_advance();
++        let indent = layout.text_indent();
++        let alignment = layout.alignment();
++        let spacers: Vec<_> = if has_margin_spacer {
++            inline.margin_spacers().to_vec()
++        } else {
++            Vec::new()
++        };
++        let root_is_vertical = is_vertical(&self.nodes[node_id]);
++        let root_is_rtl = self.nodes[node_id].layout_style().direction().is_rtl();
++        let clamp_lines = self.inline_clamp_lines(node_id);
++        let (_, last_line_alignment) = self.inline_alignment(node_id);
++        if !inflow_boxes_vec.is_empty()
 +            && (root_is_vertical
-                 || !out_of_flow
++                || root_is_rtl
++                || !is_start_aligned_ltr(alignment, last_line_alignment))
++        {
++            return Eviction::Unsummarized;
++        }
++        if !out_of_flow_vec.is_empty()
++            && (root_is_vertical
++                || !out_of_flow_vec
                      .iter()
                      .all(|&id| self.abspos_static_y_is_line_independent(id)))
          {
@@ -126,29 +122,46 @@ index 71b35ab..b73d435 100644
 -        let needs_static_x = !out_of_flow
 -            .iter()
 -            .all(|&id| self.abspos_static_x_is_unused(id));
-+        let needs_static_x = lines.is_some()
-+            && !out_of_flow
-+                .iter()
-+                .all(|&id| self.abspos_static_x_is_unused(id));
-         let clamp_lines = self.inline_clamp_lines(node_id);
-         let (_, last_line_alignment) = self.inline_alignment(node_id);
-         let inline = self
-@@ -166,6 +202,14 @@ impl BaseDocument {
-         let max_advance = layout.layout_max_advance();
-         let indent = layout.text_indent();
-         let alignment = layout.alignment();
-+        if !inflow_boxes.is_empty()
-+            && (lines.is_none()
-+                || root_is_vertical
-+                || root_is_rtl
-+                || !is_start_aligned_ltr(alignment, last_line_alignment))
-+        {
+-        let clamp_lines = self.inline_clamp_lines(node_id);
+-        let (_, last_line_alignment) = self.inline_alignment(node_id);
++        let has_percentage_spacer =
++            has_margin_spacer && self.has_percentage_margin_spacer(&spacers);
++        // Percentage horizontal-margin spacers depend on container width and cannot
++        // be summarized; evict spacer-only roots without a summary. Roots with
++        // real in-flow inline boxes require a break summary so relayout/resize
++        // never stalls reshaping them.
++        let evict_unsummarized = has_margin_spacer && only_margin_spacers;
++        if has_percentage_spacer && !evict_unsummarized {
 +            return Eviction::Unsummarized;
 +        }
-         let static_x = if needs_static_x {
++        let needs_static_x = !has_percentage_spacer
++            && !out_of_flow_vec.is_empty()
++            && !out_of_flow_vec
++                .iter()
++                .all(|&id| self.abspos_static_x_is_unused(id));
+         let inline = self
+             .inline_layout_mut(node_id)
+             .expect("the root was found above");
+         let layout = inline.live_mut();
+-        let max_advance = layout.layout_max_advance();
+-        let indent = layout.text_indent();
+-        let alignment = layout.alignment();
+-        let static_x = if needs_static_x {
++        let lines = (!has_percentage_spacer)
++            .then(|| {
++                layout.break_summary_with_boxes(crate::node::TextLayout::is_margin_spacer, true)
++            })
++            .flatten();
++        if lines.is_none() && !evict_unsummarized {
++            return Eviction::Unsummarized;
++        }
++        let out_of_flow: Box<[NodeId]> = out_of_flow_vec.into_boxed_slice();
++        let inflow_boxes: Box<[(NodeId, u32)]> = inflow_boxes_vec.into_boxed_slice();
++        let static_x = if lines.is_some() && needs_static_x {
              let Some(x) = static_x_of(layout, &out_of_flow) else {
                  return Eviction::Unsummarized;
-@@ -181,14 +225,20 @@ impl BaseDocument {
+             };
+@@ -181,14 +228,20 @@ impl BaseDocument {
          } else {
              None
          };
@@ -176,7 +189,7 @@ index 71b35ab..b73d435 100644
          inline.evict(EvictedLayout::broken(
              node_id,
              scale,
-@@ -198,11 +248,33 @@ impl BaseDocument {
+@@ -198,11 +251,36 @@ impl BaseDocument {
              last_line_alignment,
              clamp_lines,
              boxes,
@@ -190,7 +203,10 @@ index 71b35ab..b73d435 100644
  
 +    /// Whether any horizontal margin spacer uses a percentage margin, whose
 +    /// resolved width depends on the container's width and cannot be summarized.
-+    fn has_percentage_margin_spacer(&self, spacers: &[crate::node::InlineMarginSpacer]) -> bool {
++    pub(crate) fn has_percentage_margin_spacer(
++        &self,
++        spacers: &[crate::node::InlineMarginSpacer],
++    ) -> bool {
 +        spacers.iter().any(|spacer| {
 +            let Some(style) = self.nodes.get(spacer.node_id).and_then(|n| n.primary_styles()) else {
 +                return false;
@@ -211,7 +227,7 @@ index 71b35ab..b73d435 100644
      /// Whether the static position of the absolutely positioned box `id`
      /// does not depend on where along its line it is: a block-level box's
      /// starts at the content box edge, and an inline-axis inset replaces it.
-@@ -496,6 +568,20 @@ fn static_x_of(
+@@ -496,6 +574,20 @@ fn static_x_of(
          .collect()
  }
  
@@ -233,7 +249,7 @@ index 71b35ab..b73d435 100644
  pub(super) fn is_vertical(node: &crate::Node) -> bool {
      #[cfg(feature = "writing-mode")]
 diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
-index e543c19..334866c 100644
+index e543c19..3cb9dbc 100644
 --- a/src/layout/inline/layout.rs
 +++ b/src/layout/inline/layout.rs
 @@ -607,7 +607,7 @@ impl LayoutPassState<'_> {
@@ -245,22 +261,29 @@ index e543c19..334866c 100644
              }
          {
              inline_layout.replayable_break = false;
-@@ -679,7 +679,38 @@ impl LayoutPassState<'_> {
-             0.0
+@@ -663,146 +663,128 @@ impl LayoutPassState<'_> {
+             ..inputs
          };
  
--        // Update inline boxes
 +        // Update inline boxes. If an evicted root holds in-flow inline boxes,
 +        // verify their sizes still match the summary before reusing it; if any
 +        // box changed size (e.g. a percentage width on resize), rebuild now so
 +        // the live update below refreshes both box metrics and content widths.
++        // Horizontal-only `ComputeSize` exits before line breaking and reads
++        // only widths (child measures omit height and baseline on that axis).
++        let horizontal_size_only = inputs.run_mode == RunMode::ComputeSize
++            && inputs.axis == taffy::RequestedAxis::Horizontal;
++        // Populated only on a mismatch that triggers a live rebuild so the live
++        // loop reuses the first `measure_inline_box` result (a second call in
++        // `ComputeSize` would hit Taffy's measure cache and drop the baseline).
++        let mut premeasured: Vec<(u32, (f32, f32, Option<f32>))> = Vec::new();
 +        if let Some(evicted) = inline_layout.evicted_break()
 +            && !evicted.inflow_boxes().is_empty()
 +        {
-+            let mut all_match = true;
-+            for &(child_id, box_idx) in evicted.inflow_boxes() {
++            let mut mismatch: Option<(usize, Option<(u32, (f32, f32, Option<f32>))>)> = None;
++            for (pos, &(child_id, box_idx)) in evicted.inflow_boxes().iter().enumerate() {
 +                let Some(&(exp_w, exp_h, exp_bl)) = evicted.boxes().get(box_idx as usize) else {
-+                    all_match = false;
++                    mismatch = Some((pos, None));
 +                    break;
 +                };
 +                let (w, h, bl) = self.measure_inline_box(
@@ -271,24 +294,61 @@ index e543c19..334866c 100644
 +                    scale,
 +                );
 +                if w.to_bits() != exp_w.to_bits()
-+                    || h.to_bits() != exp_h.to_bits()
-+                    || bl.map(f32::to_bits) != exp_bl.map(f32::to_bits)
++                    || (!horizontal_size_only
++                        && (h.to_bits() != exp_h.to_bits()
++                            || bl.map(f32::to_bits) != exp_bl.map(f32::to_bits)))
 +                {
-+                    all_match = false;
++                    mismatch = Some((pos, Some((box_idx, (w, h, bl)))));
 +                    break;
 +                }
 +            }
-+            if !all_match {
++            if let Some((pos, mismatched_box)) = mismatch {
++                premeasured.reserve(pos + usize::from(mismatched_box.is_some()));
++                for &(_, prev_idx) in &evicted.inflow_boxes()[..pos] {
++                    if let Some(&prev_metrics) = evicted.boxes().get(prev_idx as usize) {
++                        premeasured.push((prev_idx, prev_metrics));
++                    }
++                }
++                if let Some(entry) = mismatched_box {
++                    premeasured.push(entry);
++                }
 +                inline_layout.layout_mut(&self.nodes);
 +            }
 +        }
-         if let Some(layout) = inline_layout.live_layout_mut() {
-             let inline_box_count = layout.inline_boxes().len();
-             for index in 0..inline_box_count {
-@@ -697,111 +728,16 @@ impl LayoutPassState<'_> {
-                         ibox.baseline = None;
-                         return;
-                     }
+         // Horizontal margins of non-replaced inline boxes are carried by
+         // zero-height Parley inline boxes (see `build::MarginSpacers`), so
+         // Parley charges them to line breaking, alignment and glyph positions.
+-        // Resolve each spacer's width here, once the root's content width is
+-        // known. Percentage margins do not contribute to intrinsic sizes, so a
+-        // measure pass without a definite width treats them as zero.
+-        let margin_spacers = inline_layout.margin_spacers().to_vec();
+-        let margin_basis = if let Some(width) = known_dimensions.width {
+-            (width - content_box_inset.horizontal_axis_sum()).max(0.0)
+-        } else if inputs.run_mode == RunMode::PerformLayout {
+-            let committed = self.nodes[node_id].unrounded_layout().size.width;
+-            (committed - content_box_inset.horizontal_axis_sum()).max(0.0)
+-        } else {
+-            0.0
+-        };
+-
+-        // Update inline boxes
+-        if let Some(layout) = inline_layout.live_layout_mut() {
+-            let inline_box_count = layout.inline_boxes().len();
+-            for index in 0..inline_box_count {
+-                layout.edit_inline_box(index, |ibox| {
+-                    if let Some(spacer) =
+-                        margin_spacers.iter().find(|spacer| spacer.id == ibox.id)
+-                    {
+-                        ibox.width = resolve_inline_margin_width(
+-                            &self.nodes[spacer.node_id],
+-                            spacer.side,
+-                            margin_basis,
+-                            scale,
+-                        );
+-                        ibox.height = 0.0;
+-                        ibox.baseline = None;
+-                        return;
+-                    }
 -                    let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
 -                    let margin = style
 -                        .margin()
@@ -331,13 +391,8 @@ index e543c19..334866c 100644
 -                        style.size().width,
 -                        style.size().height,
 -                        margin,
-+                    let (w, h, bl) = self.measure_inline_box(
-+                        NodeId::from_u64(ibox.id),
-+                        inputs,
-                         child_inputs,
-+                        known_dimensions,
-+                        scale,
-                     );
+-                        child_inputs,
+-                    );
 -                    let is_inflow_block = !is_floated
 -                        && !is_out_of_flow
 -                        && style.effective_display().outside() == DisplayOutside::Block;
@@ -395,17 +450,101 @@ index e543c19..334866c 100644
 -                        let margin_box_height = margin.top + margin.bottom + output.size.height;
 -                        ibox.height = if ibox.baseline.is_some() {
 -                            (margin_box_height * scale).min(f32::MAX)
--                        } else {
++        // Resolve each spacer's width once the root's content width is known;
++        // percentage margins do not contribute to intrinsic sizes.
++        if inline_layout.live_layout().is_some() {
++            let margin_spacers = inline_layout.margin_spacers().to_vec();
++            let margin_basis = if margin_spacers.is_empty() {
++                0.0
++            } else if let Some(width) = known_dimensions.width {
++                (width - content_box_inset.horizontal_axis_sum()).max(0.0)
++            } else if inputs.run_mode == RunMode::PerformLayout {
++                let committed = self.nodes[node_id].unrounded_layout().size.width;
++                (committed - content_box_inset.horizontal_axis_sum()).max(0.0)
++            } else {
++                0.0
++            };
++            let mut width_changed = false;
++            let mut pre_cursor = 0;
++            if let Some(layout) = inline_layout.live_layout_mut() {
++                let inline_box_count = layout.inline_boxes().len();
++                for index in 0..inline_box_count {
++                    layout.edit_inline_box(index, |ibox| {
++                        if TextLayout::is_margin_spacer(ibox.id)
++                            && let Some(spacer) = margin_spacers
++                                .get((ibox.id - crate::node::MARGIN_SPACER_ID_BASE) as usize)
++                                .filter(|spacer| spacer.id == ibox.id)
++                                .or_else(|| {
++                                    margin_spacers.iter().find(|spacer| spacer.id == ibox.id)
++                                })
++                        {
++                            let w = resolve_inline_margin_width(
++                                &self.nodes[spacer.node_id],
++                                spacer.side,
++                                margin_basis,
++                                scale,
++                            );
++                            if ibox.width.to_bits() != w.to_bits() {
++                                width_changed = true;
++                            }
++                            ibox.width = w;
++                            ibox.height = 0.0;
++                            ibox.baseline = None;
++                            return;
++                        }
++                        let (w, h, bl) = if premeasured
++                            .get(pre_cursor)
++                            .is_some_and(|&(idx, _)| idx as usize == index)
++                        {
++                            let metrics = premeasured[pre_cursor].1;
++                            pre_cursor += 1;
++                            metrics
+                         } else {
 -                            (margin_box_height.max(0.0) * scale).min(f32::MAX)
--                        };
++                            self.measure_inline_box(
++                                NodeId::from_u64(ibox.id),
++                                inputs,
++                                child_inputs,
++                                known_dimensions,
++                                scale,
++                            )
+                         };
 -                    }
-+                    ibox.width = w;
-+                    ibox.height = h;
-+                    ibox.baseline = bl;
-                 });
+-                });
++                        if ibox.width.to_bits() != w.to_bits() {
++                            width_changed = true;
++                        }
++                        ibox.width = w;
++                        ibox.height = h;
++                        ibox.baseline = bl;
++                    });
++                }
++            }
++            if width_changed {
++                inline_layout.set_content_widths(None);
              }
          }
-@@ -1064,13 +1000,25 @@ impl LayoutPassState<'_> {
+ 
+@@ -839,11 +821,14 @@ impl LayoutPassState<'_> {
+                         let layout = inline_layout.layout_mut(&self.nodes);
+                         layout.set_text_indent(fixed_indent, indent_options);
+                         let widths = layout.calculate_content_widths();
+-                        let independent = layout.inline_boxes().all(|ibox| {
+-                            ibox.kind == parley::InlineBoxKind::OutOfFlow
+-                        });
++                        let has_custom_oof = layout
++                            .inline_boxes()
++                            .any(|ibox| ibox.kind == parley::InlineBoxKind::CustomOutOfFlow);
++                        let has_pct_spacer = !inline_layout.margin_spacers().is_empty()
++                            && self.has_percentage_margin_spacer(inline_layout.margin_spacers());
++                        let cacheable = !has_pct_spacer && !has_custom_oof;
+                         inline_layout
+-                            .set_content_widths(independent.then_some((fixed_indent, widths)));
++                            .set_content_widths(cacheable.then_some((fixed_indent, widths)));
+                         widths
+                     }
+                 };
+@@ -1064,13 +1049,25 @@ impl LayoutPassState<'_> {
              );
              // Boxes whose static position needs their place along the line
              // reuse the recorded one only when it is what aligning these lines
@@ -436,7 +575,7 @@ index e543c19..334866c 100644
                          && ids.iter().all(|&id| self.abspos_static_y_is_line_independent(id))
                          && (ids.iter().all(|&id| self.abspos_static_x_is_unused(id))
                              || static_x.is_some_and(|static_x| {
-@@ -1079,7 +1027,7 @@ impl LayoutPassState<'_> {
+@@ -1079,7 +1076,7 @@ impl LayoutPassState<'_> {
                                          == self.inline_align_inputs(node_id, max_advance, indent)
                              }))
                  })
@@ -445,7 +584,36 @@ index e543c19..334866c 100644
                  .filter(|_| clear_of_floats);
              summary_lines =
                  summary.and_then(|summary| summary.break_lines(max_advance, indent.0, indent.1));
-@@ -1375,8 +1323,7 @@ impl LayoutPassState<'_> {
+@@ -1094,9 +1091,17 @@ impl LayoutPassState<'_> {
+         }
+ 
+         if summary_lines.is_none() {
++            let has_pct_spacer = !inline_layout.margin_spacers().is_empty()
++                && self.has_percentage_margin_spacer(inline_layout.margin_spacers());
+             let layout = inline_layout.live_mut();
+             layout.set_text_indent(indent.0, indent.1);
+-            max_advance = fit_max_advance(Some(layout.calculate_content_widths().max));
++            let widths = layout.calculate_content_widths();
++            let cacheable = !has_pct_spacer
++                && indent.0.to_bits() == fixed_indent.to_bits()
++                && layout
++                    .inline_boxes()
++                    .all(|ibox| ibox.kind != parley::InlineBoxKind::CustomOutOfFlow);
++            max_advance = fit_max_advance(Some(widths.max));
+             layout.set_alignment(
+                 alignment,
+                 AlignmentOptions {
+@@ -1104,6 +1109,9 @@ impl LayoutPassState<'_> {
+                     last_line_alignment,
+                 },
+             );
++            if cacheable {
++                inline_layout.set_content_widths(Some((fixed_indent, widths)));
++            }
+             // Remember the content width these lines were broken
+             // at, in CSS px. A later measure pass can clobber parley, and
+             // resolve re-breaks to this width to put it back.
+@@ -1375,8 +1383,7 @@ impl LayoutPassState<'_> {
                      .expect("a summarized root is still evicted");
                  breaking.max_advance = max_advance;
                  breaking.set_indent(indent);
@@ -455,7 +623,7 @@ index e543c19..334866c 100644
                  breaking.set_clamp_lines(clamp_lines);
                  inline_layout.last_break_width = width / scale;
              }
-@@ -1404,7 +1351,11 @@ impl LayoutPassState<'_> {
+@@ -1404,7 +1411,11 @@ impl LayoutPassState<'_> {
          // Parley lays out empty text as a single strut-height line (text-editor semantics),
          // but a line box containing no text, inline boxes or other in-flow content is a
          // zero-height line box in CSS (CSS2 §9.4.2).
@@ -468,7 +636,7 @@ index e543c19..334866c 100644
              true
          } else if text_kind.empty {
              // A margin spacer carries no content of its own.
-@@ -1535,44 +1486,75 @@ impl LayoutPassState<'_> {
+@@ -1535,44 +1546,75 @@ impl LayoutPassState<'_> {
          // the right edge of the narrower box the container committed to,
          // and it clips away.
          let commit_positions = inputs.run_mode == taffy::RunMode::PerformLayout;
@@ -581,7 +749,7 @@ index e543c19..334866c 100644
              }
          }
          let live_lines = (has_inline_boxes && commit_positions).then(|| inline_layout.live());
-@@ -1616,14 +1598,6 @@ impl LayoutPassState<'_> {
+@@ -1616,14 +1658,6 @@ impl LayoutPassState<'_> {
  
                      // Resolve relative inset offsets against the containing block
                      // (the content box of the inline container).
@@ -596,7 +764,7 @@ index e543c19..334866c 100644
                      let inset_style = style.inset();
                      let inset = taffy::Rect {
                          left: inset_style
-@@ -1681,19 +1655,8 @@ impl LayoutPassState<'_> {
+@@ -1681,19 +1715,8 @@ impl LayoutPassState<'_> {
                          let size = output.size;
                          let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
  
@@ -618,7 +786,7 @@ index e543c19..334866c 100644
  
                          let mut layout = node.unrounded_layout();
                          layout.size = size;
-@@ -1866,6 +1829,191 @@ impl LayoutPassState<'_> {
+@@ -1866,6 +1889,191 @@ impl LayoutPassState<'_> {
              }),
          }
      }
@@ -810,7 +978,7 @@ index e543c19..334866c 100644
  }
  
  /// Relative difference between a content slot's width and the root's content
-@@ -2005,8 +2153,7 @@ impl crate::BaseDocument {
+@@ -2005,8 +2213,7 @@ impl crate::BaseDocument {
          // at the new width.
          if let Some(breaking) = inline_layout.evicted_break_mut() {
              breaking.max_advance = css_width * scale;
