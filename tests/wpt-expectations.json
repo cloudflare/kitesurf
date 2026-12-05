@@ -44609,5 +44609,65 @@
   "/websockets/Create-blocked-port.any.worker.html": {
     "expected": "FAIL",
     "reason": null
+  },
+  "/shadow-dom/declarative/declarative-shadow-dom-serialization.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/shadow-dom/declarative/declarative-shadow-dom-repeats.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/declarative/declarative-shadow-dom-slot-assignment-serialization.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/declarative/gethtml-ordering.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/shadow-dom/reference-target/tentative/property-reflection-imperative-setup.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/custom-elements/registries/template.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/reference-target/tentative/property-reflection.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/declarative/declarative-shadow-dom-slot-assignment.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom/caretPositionFromPoint.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/declarative/tentative/shadowrootadoptedstylesheets/shadowrootadoptedstylesheets-serialization.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/dynamic-markup-insertion/html-unsafe-methods/Element-setHTMLUnsafe-04.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/shadow-dom/reference-target/tentative/property-reflection-idl-setters.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/declarative/declarative-shadow-dom-basic.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/declarative/declarative-shadow-dom-attachment.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/dynamic-markup-insertion/html-unsafe-methods/setHTMLUnsafe.html": {
+    "expected": "PASS",
+    "reason": null
   }
 }
