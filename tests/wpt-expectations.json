@@ -41681,5 +41681,2933 @@
   "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-wrap&command=insertText": {
     "expected": "FAIL",
     "reason": null
+  },
+  "/FileAPI/blob/Blob-array-buffer.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-bytes.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-constructor-detached-buffer.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-newobject.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-slice-overflow.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-slice.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-stream.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/blob/Blob-text.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/file/File-constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/file/send-file-formdata-controls.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/file/send-file-formdata-punctuation.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/file/send-file-formdata-utf-8.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/file/send-file-formdata.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/FileAPI/fileReader.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/Determining-Encoding.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/FileReader-event-handler-attributes.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/FileReader-multiple-reads.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_abort.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_error.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_events.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_readAsArrayBuffer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_readAsBinaryString.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_readAsDataURL.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_readAsText.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_readystate.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/reading-data-section/filereader_result.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/unicode.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/url/url-format.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/IndexedDB/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/crypto_key_cached_slots.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/cfrg_curves_bits_curve25519.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/cfrg_curves_keys_curve25519.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/derive_key_and_encrypt.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/derived_bits_length.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/ecdh_bits.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/ecdh_keys.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?1-1000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?1001-2000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?2001-3000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?3001-4000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?4001-5000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?5001-6000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?6001-7000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?7001-8000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/derive_bits_keys/pbkdf2.https.any.worker.html?8001-last": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/digest/digest.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/encrypt_decrypt/aes_cbc.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/encrypt_decrypt/aes_ctr.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/encrypt_decrypt/aes_gcm.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/encrypt_decrypt/aes_gcm_256_iv.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/encrypt_decrypt/rsa_oaep.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_AES-CBC.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_AES-CTR.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_AES-GCM.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_AES-KW.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_ECDH.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_ECDSA.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_Ed25519.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_HMAC.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_RSA-OAEP.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_RSA-PSS.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_RSASSA-PKCS1-v1_5.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_X25519.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_bad_algorithm.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_AES-CBC.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_AES-CTR.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_AES-GCM.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_AES-KW.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_ECDH.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_ECDSA.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_Ed25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_HMAC.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_X25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/getRandomValues.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/historical.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/idlharness.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/ec_importKey.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/ec_importKey_failures_ECDH.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/ec_importKey_failures_ECDSA.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/okp_importKey_Ed25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/okp_importKey_X25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/okp_importKey_failures_Ed25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/okp_importKey_failures_X25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/rsa_importKey.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/import_export/symmetric_importKey.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/normalize-algorithm-name.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/randomUUID.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/aes-cbc.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/aes-ctr.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/aes-gcm.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/aes-kw.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/ecdh.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/ecdsa.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/ed25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/hmac.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/rsa-oaep.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/rsa-pss.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/rsassa-pkcs1-v1_5.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/serialization/x25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/sign_verify/ecdsa.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/sign_verify/eddsa_curve25519.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/sign_verify/eddsa_small_order_points.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/sign_verify/hmac.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/sign_verify/rsa_pkcs.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/sign_verify/rsa_pss.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/WebCryptoAPI/wrapKey_unwrapKey/wrapKey_unwrapKey.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-constructor-error.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-including-empty-chunk.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-large-flush-output.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-multiple-chunks.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-output-length.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-stream.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/compression-with-detach.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-bad-chunks.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-buffersource.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-constructor-error.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-correct-input.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-corrupt-input.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-empty-input.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-extra-input.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/compression/decompression-split-chunk.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-uint8array-output.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/decompression-with-detach.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/compression/idlharness.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/console/console-is-a-namespace.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/console/console-label-conversion.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/console/console-log-large-array.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/console/console-log-symbol.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/console/console-namespace-object-class-string.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/console/console-tests-historical.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/console/idlharness.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/cookiestore/idlharness.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/cors/cors-safelisted-request-header.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/cssKeywordValue-invalid.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/cssKeywordValue-value.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/cssKeywordValue.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/cssUnparsedValue-empty.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/numeric-objects/create-a-type.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/numeric-objects/cssMathInvert-type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/numeric-objects/cssMathNegate-type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/numeric-objects/cssnumericvalue-multiply-two-types.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-typed-om/stylevalue-subclasses/numeric-objects/to.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/filter-effects/idlharness.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/geometry/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/abort/AbortSignal.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/abort/abort-signal-any.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/abort/event.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/abort/timeout.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/events/AddEventListenerOptions-once.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/events/AddEventListenerOptions-passive.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/events/AddEventListenerOptions-signal.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/events/Event-constructors.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/events/Event-isTrusted.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/events/EventTarget-add-remove-listener.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/events/EventTarget-addEventListener.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/events/EventTarget-constructible.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/events/EventTarget-removeEventListener.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/dom/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-catch.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-drop.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-event-target.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-every.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-filter.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-finally.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-find.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-first.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-flatMap.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-forEach.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-from.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-inspect.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-last.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-map.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-reduce.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-some.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-switchMap.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-take.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-takeUntil.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/dom/observable/tentative/observable-toArray.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/encoding/api-basics.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/api-invalid-label.any.worker.html?1-1000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/api-invalid-label.any.worker.html?1001-2000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/api-invalid-label.any.worker.html?2001-3000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/api-invalid-label.any.worker.html?3001-last": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/api-replacement-encodings.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/api-surrogates-utf8.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/encodeInto.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/encoding/iso-2022-jp-decoder.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/legacy-mb-schinese/gb18030/gb18030-decoder.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/legacy-mb-schinese/gbk/gbk-decoder.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/replacement-encodings.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/encoding/streams/backpressure.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/decode-attributes.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/encoding/streams/decode-bad-chunks.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/decode-ignore-bom.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/decode-incomplete-input.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/decode-non-utf8.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/decode-split-character.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/decode-utf8.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/encode-bad-chunks.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/encode-utf8.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/streams/readable-writable-properties.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-arguments.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-byte-order-marks.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-copy.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-eof.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?1-1000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?1001-2000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?2001-3000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?3001-4000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?4001-5000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?5001-6000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?6001-7000": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-single-byte.any.worker.html?7001-last": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal-streaming.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/encoding/textdecoder-fatal.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-ignorebom.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-labels.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-mistakes.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/encoding/textdecoder-streaming.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textdecoder-utf16-surrogates.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textencoder-constructor-non-utf.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/textencoder-utf16-surrogates.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/encoding/unsupported-encodings.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/abort/cache.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/abort/request.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/accept-header.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/conditional-get.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/gc.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/header-value-combining.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/header-value-null-byte.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/historical.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/http-response-code.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/integrity.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/mode-no-cors.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/mode-same-origin.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/referrer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/request-head.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/request-headers-case.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/request-headers-nonascii.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/request-headers.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/request-referrer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/request-upload.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/response-null-body.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/response-url.sub.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/scheme-about.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/scheme-data.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/scheme-others.sub.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/status.h2.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/basic/stream-response.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/stream-safe-creation.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/basic/text-utf8.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/body/formdata.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/body/mime-type.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-basic.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-cookies-redirect.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-cookies.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-expose-star.sub.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-filtering.sub.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-multiple-origins.sub.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-no-preflight.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-origin.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-cache-tainted.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-cache.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-not-cors-safelisted.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-redirect.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-referrer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-response-validation.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-star.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-status.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight-unterminated-body.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-preflight.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-redirect-credentials.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-redirect-preflight.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/cors/cors-redirect.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/credentials/authentication-basic.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/credentials/authentication-redirection.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/credentials/cookies.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/header-setcookie.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/headers/header-values-normalize.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/header-values.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-basic.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-casing.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-combine.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-errors.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-forbidden-override.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-no-cors.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-normalize.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-record.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/headers/headers-structure.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/idlharness.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-back-to-original-origin.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-empty-location.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-location-escape.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-location.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-method.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-mode.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-origin.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-referrer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-schemes.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-to-dataurl.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/redirect/redirect-upload.h2.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/forbidden-method.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-bad-port.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-cache-default.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-cache-force-cache.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-cache-no-cache.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-cache-no-store.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-cache-only-if-cached.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-cache-reload.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-clone-readable-stream-body.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-constructor-init-body-override.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-consume-empty.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-consume.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-disturbed.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-error.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-headers.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-init-002.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-init-contenttype.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/request/request-init-priority.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-init-stream.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-keepalive.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/request/request-structure.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/json.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-clone.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/response-consume-empty.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/response-consume-stream.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/response-error-from-stream.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-error.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/response-from-stream.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-headers-guard.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-init-001.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-init-002.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-init-contenttype.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-static-error.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/response-static-json.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/api/response/response-static-redirect.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-bad-chunk.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-1.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-2.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-3.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-4.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-5.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-6.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-disturbed-by-pipe.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/api/response/response-stream-with-broken-then.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/content-encoding/br/big-br-body.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/content-encoding/br/br-body.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/content-encoding/gzip/bad-gzip-body.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/content-encoding/gzip/big-gzip-body.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/content-encoding/gzip/gzip-body.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/content-encoding/zstd/bad-zstd-body.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/content-encoding/zstd/big-window-zstd-body.tentative.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/content-encoding/zstd/big-zstd-body.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/content-encoding/zstd/zstd-body.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/content-length/api-and-duplicate-headers.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/content-type/multipart-malformed.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/cross-origin-resource-policy/fetch.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/cross-origin-resource-policy/fetch.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/cross-origin-resource-policy/scheme-restriction.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/cross-origin-resource-policy/syntax.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/data-urls/base64.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/data-urls/processing.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/http-cache/304-update.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/cache-mode.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/http-cache/credentials.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/heuristic.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/invalidate.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/no-vary-search.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/partial.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/post-patch.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/status.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/http-cache/vary.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/metadata/fetch-preflight.https.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/metadata/fetch.https.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/metadata/trailing-dot.https.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/orb/tentative/content-range.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/orb/tentative/known-mime-type.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/orb/tentative/nosniff.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/orb/tentative/status.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/orb/tentative/unknown-mime-type.sub.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/range/blob.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/range/data.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/range/general.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/security/1xx-response.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/fetch/stale-while-revalidate/fetch.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/hr-time/basic.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/hr-time/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/hr-time/monotonic-clock.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/dom/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/dom/self-origin.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/infrastructure/safe-passing-of-structured-data/messagechannel.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/import-attributes/dynamic-import-with-attributes-argument.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/json-module/charset-bom.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/json-module/invalid-content-type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/json-module/non-object.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/json-module/repeated-imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/microtasks/checkpoint-importScripts.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/microtasks/evaluation-order-1-nothrow-importScripts.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/microtasks/evaluation-order-1-throw-importScripts.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/module/dynamic-import/blob-url.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/basic.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/css-import-in-worker.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/module/dynamic-import/microtasks/with-import-assertions.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/module/top-level-await/sibling-imports-not-blocked.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/text-module/charset-bom.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/text-module/ignore-content-type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/text-module/ignore-extension.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/text-module/repeated-imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/atob/base64.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/microtask-queuing/queue-microtask.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/scripting/processing-model-2/integration-with-the-javascript-agent-formalism/requires-success.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/scripting/reporterror.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/structured-clone/structured-clone.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/system-state-and-capabilities/the-navigator-object/navigator.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/timers/clearinterval-from-callback.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/cleartimeout-clearinterval.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/missing-timeout-setinterval.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/negative-setinterval.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/negative-settimeout.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/setinterval-settimeout-clamping.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/type-long-setinterval.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/webappapis/timers/type-long-settimeout.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/mimesniff/mime-types/parsing.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/buffered-flag-after-timeout.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/buffered-flag-observer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/buffered-flag-with-entryTypes-observer.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/case-sensitivity.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/droppedentriescount.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/multiple-buffered-flag-observers.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/observer-buffered-false.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/performanceentry-tojson.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-callback-mutate.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-disconnect-removes-observed-types.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-disconnect.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-entries-sort.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-getentries.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-mark-measure.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-observe-repeated-type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-observe-type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-observe.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/po-takeRecords.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/supportedEntryTypes.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/performance-timeline/webtiming-resolution.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/resource-timing/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/piping/close-propagation-forward.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/piping/error-propagation-forward.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/piping/general-addition.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/piping/general.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/piping/multiple-propagation.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/piping/pipe-through.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/piping/throwing-options.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/piping/transform-streams.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/queuing-strategies.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/bad-buffers-and-views.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/construct-byob-request.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/enqueue-with-detached-buffer.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/non-transferable-buffers.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/patched-global.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/read-min.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/respond-after-enqueue.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/tee.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-byte-streams/templated.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-streams/async-iterator.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/bad-strategies.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/cancel.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-streams/constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/count-queuing-strategy-integration.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-streams/default-reader.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/floating-point-total-queue-size.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/from.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/garbage-collection.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/general.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/patched-global.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/readable-streams/reentrant-strategies.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/tee.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/readable-streams/templated.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transferable/transform-stream-members.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/transform-streams/backpressure.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/cancel.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/flush.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/general.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/lipfuzz.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/transform-streams/patched-global.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/properties.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/reentrant-strategies.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/strategies.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/transform-streams/terminate.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/bad-strategies.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/bad-underlying-sinks.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/byte-length-queuing-strategy.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/writable-streams/close.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/count-queuing-strategy.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/writable-streams/error.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/writable-streams/floating-point-total-queue-size.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/garbage-collection.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/writable-streams/general.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/properties.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/writable-streams/reentrant-strategy.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/streams/writable-streams/start.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/streams/writable-streams/write.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/url/historical.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/url/url-origin.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-searchparams.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-setters-stripping.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-statics-canparse.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-statics-parse.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-tojson.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlencoded-parser.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/url/urlsearchparams-append.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/url/urlsearchparams-delete.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-foreach.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-get.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-getall.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-has.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-set.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-size.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-sort.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/urlsearchparams-stringifier.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/urlpattern/urlpattern-constructor.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/urlpattern/urlpattern-hasregexpgroups.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/urlpattern/urlpattern.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/urlpattern/urlpattern.https.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/user-timing/buffered-flag.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/case-sensitivity.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/clear_all_marks.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/clear_all_measures.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/clear_non_existent_mark.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/clear_non_existent_measure.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/clear_one_mark.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/clear_one_measure.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/entry_type.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/mark-entry-constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/mark-errors.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/mark-l3.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/mark-measure-return-objects.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/mark.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/measure-l3.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/measure_syntax_err.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/structured-serialize-detail.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/user-timing/user_timing_exists.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/constructor/compile.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/constructor/instantiate-bad-imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/constructor/instantiate.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/constructor/multi-value.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/constructor/toStringTag.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/constructor/validate.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/exports.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/global-exports-live-bindings.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/global-exports.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/js-wasm-cycle.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/mutable-global-sharing.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/namespace-instance.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/reserved-import-names.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/resolve-export.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/source-phase-string-builtins.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/source-phase-string-constants.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/source-phase.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/string-builtins.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/string-constants.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/v128-tdz.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/esm-integration/wasm-import-wasm-export.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/exception/basic.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/exception/constructor.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/exception/getArg.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/exception/identity.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/exception/is.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/exception/toString.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/function/call.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/function/constructor.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/function/table.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/function/type.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/global/constructor.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/global/toString.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/global/type.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/global/value-get-set.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/global/valueOf.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/instance/constructor-bad-imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/instance/constructor-caching.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/instance/constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/instance/exports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/instance/toString.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/interface.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/js-string/constants.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/js-string/imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/jspi/js-promise-integration.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/jspi/notraps.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/jspi/rejects.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/buffer.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/constructor-shared.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/constructor-types.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/constructor.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/grow.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/to-fixed-length-buffer-shared.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/to-fixed-length-buffer.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/to-resizable-buffer-shared.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/to-resizable-buffer.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/toString.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/memory/type.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/module/constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/module/customSections.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/module/exports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/module/imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/module/moduleSource.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/module/toString.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/prototypes.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/table/constructor-types.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/table/constructor.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/table/grow.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/table/length.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/table/toString.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/table/type.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/jsapi/tag/constructor.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/tag/toString.tentative.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/wasm/jsapi/tag/type.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/serialization/module/nested-worker-success.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/serialization/module/serialization-via-idb.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/serialization/module/serialization-via-notifications-api.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/body.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/contenttype.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/empty-body.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/historical.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/instantiateStreaming-bad-imports.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/instantiateStreaming.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/invalid-args.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/invalid-code.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/modified-contenttype.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/origin.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/rejected-arg.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/status.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/wasm_stream_compile_test.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wasm/webapi/wasm_stream_instantiate_test.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webcodecs/idlharness.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webgl/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/builtin-function-properties.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/class-string-interface.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/class-string-iterator-prototype-object.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/es-exceptions/DOMException-constants.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/es-exceptions/DOMException-constructor-and-prototype.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/es-exceptions/DOMException-constructor-behavior.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/es-exceptions/DOMException-is-error.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/global-object-implicit-this-value.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/ecmascript-binding/no-regexp-special-casing.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webidl/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_Blob.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_DataCloneErr.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_clone_port.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_clone_port_error.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_event_properties.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_ports_readonly_array.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_target_source.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_with_transfer_entangled.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_with_transfer_incoming_messages.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/Channel_postMessage_with_transfer_outgoing_messages.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/MessageEvent-trusted.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/MessageEvent.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/MessagePort_initial_disabled.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/MessagePort_onmessage_start.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/broadcastchannel/basics.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/broadcastchannel/interface.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/message-channels/basics.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/message-channels/close.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/message-channels/dictionary-transferrable.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/message-channels/implied-start.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/message-channels/no-start.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/webmessaging/message-channels/user-activation.tentative.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/message-channels/worker-post-after-close.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webmessaging/message-channels/worker.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webnn/idlharness.https.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/websockets/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/abort-after-receive.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/abort-after-timeout.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/abort-during-unsent.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/abort-event-listeners.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/abort-with-error.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-and-redirects-async-same-origin.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-and-redirects-async.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-basic-allow-async.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-basic-allow-non-cors-safelisted-method-async.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-basic-allow-preflight-cache.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-preflight-request-allow-headers-returns-star.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/access-control-preflight-request-header-returns-origin.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/content-type-unmodified.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/cors-expose-star.sub.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/event-abort.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/event-readystate-sync-open.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/event-timeout.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/formdata/append.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/formdata/delete.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/formdata/foreach.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/formdata/get.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/formdata/has.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/formdata/set-blob.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/formdata/set.any.worker.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/idlharness.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/json.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/over-1-meg.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/responsetype.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/send-data-arraybuffer.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/send-data-arraybufferview.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/send-data-formdata.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/send-send.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/sync-no-timeout.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSA-PSS.https.any.worker.html?1-10": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSA-PSS.https.any.worker.html?11-20": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSA-PSS.https.any.worker.html?21-30": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSA-PSS.https.any.worker.html?31-last": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSASSA-PKCS1-v1_5.https.any.worker.html?1-10": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSASSA-PKCS1-v1_5.https.any.worker.html?11-20": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSASSA-PKCS1-v1_5.https.any.worker.html?21-30": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/successes_RSASSA-PKCS1-v1_5.https.any.worker.html?31-last": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/url/url-constructor.any.worker.html?exclude=(file|javascript|mailto)": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-constructor.any.worker.html?include=file": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-constructor.any.worker.html?include=javascript": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-constructor.any.worker.html?include=mailto": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-setters.any.worker.html?exclude=(file|javascript|mailto)": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-setters.any.worker.html?include=file": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-setters.any.worker.html?include=javascript": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/url/url-setters.any.worker.html?include=mailto": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/websockets/Create-blocked-port.any.worker.html": {
+    "expected": "FAIL",
+    "reason": null
   }
 }
