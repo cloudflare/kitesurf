@@ -1128,14 +1128,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock cc72a4ee1ba2ca256fcc284f3c0cb0acc32b5a770bdcacf22c73c0cbc03203ef",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 11268df7f69ba6440388c76acd4f42ecb39c212c3bcb32dc4604b2c52377fc32",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 645a60b4f0b08396a2400c1d312414a9cd1d73fd97384a993e7e79f882242147",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml fe94a6a21e6ebbbea5b193673e5b92abc891ab100022774d473055b46af97cb6",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 295ec20d819ad94a5cced3cc00437b988774983de6a55a9007b549f0b26d7a6d",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock ba91193152335add0c228fb2f5e8039e37ef3241aed78d2e0660cba0e0d544b7",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 86bd3e668558ce3e87bf9a2bc628d186f550f53ee4164c411ca9c70ce365e1af",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 645a60b4f0b08396a2400c1d312414a9cd1d73fd97384a993e7e79f882242147",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml c211cf56fd89b0d2ad50a3e05061874bb43751687f2159cf0147f00df5502350",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 295ec20d819ad94a5cced3cc00437b988774983de6a55a9007b549f0b26d7a6d",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 5b68f7ff695a90bae1615bfff30e5032133a1cba2970d2961dd43ac729a24e94",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 41cc3b3aaa543a20d0722144d2e04c81b2f4674551c6c3e2c0f48a7e92ca4661",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 645a60b4f0b08396a2400c1d312414a9cd1d73fd97384a993e7e79f882242147",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 50df3a5f0c67fd85803df6eda37380603f1638795c018ab11df855a2ef9c32e9",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 295ec20d819ad94a5cced3cc00437b988774983de6a55a9007b549f0b26d7a6d",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1665,7 +1665,11 @@
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0127-Stamp-computed-fill-and-stroke-on-inline-SVG-descend.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0128-Skip-inherited-SVG-fill-stroke-over-own-attributes-a.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0129-Map-table-valign-hints-and-honour-percentage-column-.patch",
-                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0130-Compact-DOM-layout-storage-and-pool-per-node-allocat.patch"
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0130-Compact-DOM-layout-storage-and-pool-per-node-allocat.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0131-Pass-encoded-raster-bytes-directly-to-usvg-and-share.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0132-Compact-DOM-layout-storage-shrink-Node-to-24-B-and-r.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0133-Cache-anonymous-box-styles-per-pass-and-shrink-layou.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0134-Deduplicate-repeated-heap-attribute-values-and-text-.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
@@ -4098,7 +4102,8 @@
                 "@@//scripts:patches/parley-0.13.0/0008-Compact-retained-Parley-layouts.patch",
                 "@@//scripts:patches/parley-0.13.0/0009-Break-lines-from-a-summary-of-a-layout-s-break-segme.patch",
                 "@@//scripts:patches/parley-0.13.0/0010-Reuse-the-tree-builder-s-text-buffer-and-reserve-lay.patch",
-                "@@//scripts:patches/parley-0.13.0/0011-Map-a-glyph-run-s-glyphs-to-the-source-text-they-sho.patch"
+                "@@//scripts:patches/parley-0.13.0/0011-Map-a-glyph-run-s-glyphs-to-the-source-text-they-sho.patch",
+                "@@//scripts:patches/parley-0.13.0/0012-Add-LayoutContext-release_scratch-to-drop-builder-an.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -4146,7 +4151,8 @@
                 "@@//scripts:patches/parley_engine-0.13.0/0001-Add-per-paragraph-auto-base-direction-and-first-stro.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0002-Expand-horizontal-tabs-to-CSS-tab-size-stops.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0003-Compact-retained-shaped-text.patch",
-                "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch"
+                "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch",
+                "@@//scripts:patches/parley_engine-0.13.0/0005-Add-Shaper-release_scratch-to-drop-word_cache-and-sc.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
