@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 03:44:51 +0000
+Subject: [PATCH] Cache primary font and ASCII coverage in FontSelector
+
+---
+ src/builder.rs              |  2 ++
+ src/context.rs              |  3 ++
+ src/layout/style_metrics.rs | 23 ++++++++++---
+ src/shape/mod.rs            | 69 +++++++++++++++++++++++++++++++++----
+ 4 files changed, 87 insertions(+), 10 deletions(-)
+
+diff --git a/src/builder.rs b/src/builder.rs
+index 6b53da9..f6bdbad 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -517,6 +517,7 @@ fn build_into_layout<B: Brush>(
+     }
+ 
+     // Copy the visual styles into the layout
++    layout.data.styles.reserve_exact(lcx.style_table.len());
+     layout
+         .data
+         .styles
+@@ -534,6 +535,7 @@ fn build_into_layout<B: Brush>(
+             text,
+             layout,
+             &mut lcx.style_features,
++            &mut lcx.ascii_coverage_cache,
+         );
+     }
+ 
+diff --git a/src/context.rs b/src/context.rs
+index 9712d1b..ac7f787 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -46,6 +46,8 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
+     /// Style index for each character, parallel to [`Analysis::char_info`].
+     pub(crate) char_style_indices: Vec<u16>,
+     pub(crate) scx: Shaper,
++    /// Cached 128-bit ASCII charmap coverage masks keyed by `(blob_id, font_index)`.
++    pub(crate) ascii_coverage_cache: Vec<(u64, u32, u128)>,
+ }
+ 
+ impl<B: Brush> LayoutContext<B> {
+@@ -65,6 +67,7 @@ impl<B: Brush> LayoutContext<B> {
+             tree_style_builder: TreeStyleBuilder::default(),
+             char_style_indices: vec![],
+             scx: Shaper::default(),
++            ascii_coverage_cache: Vec::new(),
+         }
+     }
+ 
+diff --git a/src/layout/style_metrics.rs b/src/layout/style_metrics.rs
+index f522435..fe87eec 100644
+--- a/src/layout/style_metrics.rs
++++ b/src/layout/style_metrics.rs
+@@ -117,16 +117,31 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
+     out: &mut Vec<StyleMetrics>,
+ ) {
+     out.clear();
+-    out.reserve(styles.len());
++    out.reserve_exact(styles.len());
+ 
+     let mut query = fcx.collection.query(&mut fcx.source_cache);
++    let mut cached_key: Option<(usize, fontique::Attributes)> = None;
++    let mut cached_font: Option<FontInstance> = None;
+ 
+     for (index, style) in styles.iter().enumerate() {
+-        let font_metrics = first_available_font(&mut query, rcx, style)
++        let key = (
++            style.font_family.id(),
++            fontique::Attributes {
++                width: style.font_width,
++                weight: style.font_weight,
++                style: style.font_style,
++            },
++        );
++        if cached_key != Some(key) {
++            cached_key = Some(key);
++            cached_font = first_available_font(&mut query, rcx, style);
++        }
++        let font_metrics = cached_font
++            .as_ref()
+             .and_then(|font| {
+                 let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
+-                shaped_run_metrics(shaped_text, &font, style.font_size, variations)
+-                    .or_else(|| FontMetrics::from_font_instance(&font, style.font_size, variations))
++                shaped_run_metrics(shaped_text, font, style.font_size, variations)
++                    .or_else(|| FontMetrics::from_font_instance(font, style.font_size, variations))
+             })
+             .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
+ 
+diff --git a/src/shape/mod.rs b/src/shape/mod.rs
+index 17e2620..b03cc76 100644
+--- a/src/shape/mod.rs
++++ b/src/shape/mod.rs
+@@ -52,6 +52,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
+     text: &str,
+     layout: &mut Layout<B>,
+     style_features: &'a mut Vec<SmallVec<[FontFeature; 8]>>,
++    ascii_coverage_cache: &mut Vec<(u64, u32, u128)>,
+ ) {
+     let scale = layout.data.scale;
+ 
+@@ -178,7 +179,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
+         })
+     };
+ 
+-    let font_selector = FontSelector::new(&mut fq, rcx, styles);
++    let font_selector = FontSelector::new(&mut fq, ascii_coverage_cache, rcx, styles);
+ 
+     scx.shape_text(
+         text,
+@@ -264,8 +265,33 @@ enum LastResortFont {
+     Unavailable,
+ }
+ 
++const ASCII_COVERAGE_CACHE_LIMIT: usize = 64;
++
++fn ascii_coverage_mask(cache: &mut Vec<(u64, u32, u128)>, font: &QueryFont) -> Option<u128> {
++    let key = (font.blob.id(), font.index);
++    if let Some(&(_, _, mask)) = cache
++        .iter()
++        .find(|&&(id, idx, _)| id == key.0 && idx == key.1)
++    {
++        return Some(mask);
++    }
++    let charmap = font.charmap()?;
++    let mut mask = 0u128;
++    for b in 0u8..128 {
++        if charmap.map(b as char).is_some_and(|g| g != 0) {
++            mask |= 1u128 << b;
++        }
++    }
++    if cache.len() >= ASCII_COVERAGE_CACHE_LIMIT {
++        cache.remove(0);
++    }
++    cache.push((key.0, key.1, mask));
++    Some(mask)
++}
++
+ struct FontSelector<'a, 'b, B: Brush> {
+     query: &'b mut Query<'a>,
++    ascii_coverage_cache: &'b mut Vec<(u64, u32, u128)>,
+     fonts_id: Option<usize>,
+     rcx: &'a ResolveContext,
+     styles: &'a [ResolvedStyle<B>],
+@@ -275,6 +301,9 @@ struct FontSelector<'a, 'b, B: Brush> {
+     /// Whether [`Self::query`] yields any font, cached.
+     query_yields_font: Option<bool>,
+ 
++    /// First font with a valid charmap for the active query, plus its ASCII coverage bitmask.
++    primary_font: Option<(FontInstance, u128)>,
++
+     /// The font to use if [`Self::query`] doesn't return any font.
+     last_resort_font: LastResortFont,
+ }
+@@ -286,6 +315,7 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
+     /// instead.
+     fn new(
+         query: &'b mut Query<'a>,
++        ascii_coverage_cache: &'b mut Vec<(u64, u32, u128)>,
+         rcx: &'a ResolveContext,
+         styles: &'a [ResolvedStyle<B>],
+     ) -> Self {
+@@ -293,12 +323,14 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
+ 
+         Self {
+             query,
++            ascii_coverage_cache,
+             fonts_id: None,
+             rcx,
+             styles,
+             style_index: 0,
+             attrs,
+             query_yields_font: None,
++            primary_font: None,
+             last_resort_font: LastResortFont::Unresolved,
+         }
+     }
+@@ -315,6 +347,7 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+             options.language.as_ref(),
+         ));
+         self.query_yields_font = None;
++        self.primary_font = None;
+     }
+ 
+     fn select_font(
+@@ -339,10 +372,12 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+                 self.query.set_families(fonts.chain(once(emoji_family)));
+                 self.fonts_id = None;
+                 self.query_yields_font = None;
++                self.primary_font = None;
+             } else if self.fonts_id != Some(fonts_id) {
+                 self.query.set_families(fonts);
+                 self.fonts_id = Some(fonts_id);
+                 self.query_yields_font = None;
++                self.primary_font = None;
+             }
+ 
+             let attrs = fontique::Attributes {
+@@ -354,20 +389,33 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+                 self.query.set_attributes(attrs);
+                 self.attrs = attrs;
+                 self.query_yields_font = None;
++                self.primary_font = None;
+             }
+         }
+ 
+         // Fall back to the last-resort font if the query doesn't yield a font (with a charmap) at
+-        // all. This is checked before the actual query below due to lifetime issues. While this is
+-        // not *too* expensive, once the new borrow checker (Polonius) is stable, we could remove
+-        // this check and do the last-resort scan after the failed query:
+-        // <https://blog.rust-lang.org/2026/08/04/enabling-polonius-alpha-on-nightly/>.
++        // all. Capture the first valid font and its cached ASCII coverage bitmask on the same
++        // probe so subsequent ASCII characters in the segment bypass fontique and cmap lookups.
+         let query = &mut *self.query;
++        let cache = &mut *self.ascii_coverage_cache;
++        let primary_font = &mut self.primary_font;
+         let query_yields_font = *self.query_yields_font.get_or_insert_with(|| {
+             let mut yields_font = false;
+             query.matches_with(|font| {
+-                if font.charmap().is_some() {
++                if let Some(mask) = ascii_coverage_mask(cache, &font) {
+                     yields_font = true;
++                    if !is_emoji {
++                        *primary_font = Some((
++                            FontInstance {
++                                font: FontData {
++                                    data: font.blob.clone(),
++                                    index: font.index,
++                                },
++                                synthesis: font.synthesis,
++                            },
++                            mask,
++                        ));
++                    }
+                     fontique::QueryStatus::Stop
+                 } else {
+                     fontique::QueryStatus::Continue
+@@ -399,6 +447,15 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+             };
+         }
+ 
++        if !is_emoji
++            && let Some((ref primary, ascii_mask)) = self.primary_font
++            && let [c] = cluster.chars()
++            && (!c.contributes_to_shaping
++                || (c.ch.is_ascii() && (ascii_mask & (1u128 << (c.ch as u32))) != 0))
++        {
++            return Some(primary.as_ref());
++        }
++
+         let mut selected_font = None;
+         let mut best_coverage = Coverage::NONE;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

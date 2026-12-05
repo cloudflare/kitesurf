@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 03:44:51 +0000
+Subject: [PATCH] Add printable ASCII analysis fast path and single-word cache
+ reuse
+
+---
+ src/analysis.rs         | 156 ++++++++++++++++++++++++++++++++++++++++
+ src/shape/shaper.rs     |  11 ++-
+ src/shape/word_cache.rs |   6 +-
+ 3 files changed, 167 insertions(+), 6 deletions(-)
+
+diff --git a/src/analysis.rs b/src/analysis.rs
+index 4ef6a02..14de3df 100644
+--- a/src/analysis.rs
++++ b/src/analysis.rs
+@@ -516,6 +516,111 @@ impl CharInfo {
+     }
+ }
+ 
++#[inline(always)]
++fn ascii_char_info(b: u8, is_word: bool, is_soft_wrap: bool) -> CharInfo {
++    let script = if b.is_ascii_alphabetic() {
++        Script::Latin
++    } else {
++        Script::Common
++    };
++    let is_emoji = b.is_ascii_digit() || b == b'#' || b == b'*';
++    let mut flags = CharInfo::CONTRIBUTES_TO_SHAPING_MASK | CharInfo::GRAPHEME_START_MASK;
++    if is_word {
++        flags |= CharInfo::WORD_BOUNDARY_MASK;
++    }
++    if is_soft_wrap {
++        flags |= CharInfo::SOFT_WRAP_OPPORTUNITY_MASK;
++    }
++    if is_emoji {
++        flags |= CharInfo::EMOJI_OR_PICTOGRAPH_MASK | CharInfo::EMOJI_MASK;
++    }
++    CharInfo { script, flags }
++}
++
++/// Fast path for pure printable ASCII (`0x20..=0x7E`) without inline objects, break-spaces,
++/// overrides, or RTL base direction. Returns `true` if handled.
++fn try_analyze_printable_ascii(
++    analyzer: &mut Analyzer,
++    text: &str,
++    options: &AnalysisOptions<'_>,
++    analysis: &mut Analysis,
++    data_sources: &AnalysisDataSources<'_>,
++) -> bool {
++    if !options.inline_objects.is_empty()
++        || !options.break_spaces.is_empty()
++        || options.line_break_override.is_some()
++        || options.base_direction == BaseDirection::Rtl
++    {
++        return false;
++    }
++
++    let bytes = text.as_bytes();
++    let mut all_alnum_space = true;
++    for &b in bytes {
++        if !(0x20..=0x7E).contains(&b) {
++            return false;
++        }
++        if !(b.is_ascii_alphanumeric() || b == b' ') {
++            all_alnum_space = false;
++        }
++    }
++
++    let mut default_line_break = true;
++    for (range, cfg) in options.line_break {
++        if range.is_empty() {
++            continue;
++        }
++        if cfg.line_break == LineBreak::Anywhere {
++            return false;
++        }
++        if SegmenterKey::new(cfg) != SegmenterKey::DEFAULT {
++            default_line_break = false;
++        }
++    }
++
++    analysis.info.reserve(bytes.len());
++    analysis.paragraph_level = BidiLevel::new(0);
++
++    if all_alnum_space && default_line_break {
++        let mut prev_was_space = false;
++        for (i, &b) in bytes.iter().enumerate() {
++            let is_space = b == b' ';
++            let is_soft_wrap = i > 0 && prev_was_space && !is_space;
++            let is_word = i == 0 || (prev_was_space != is_space);
++            analysis.info.push(ascii_char_info(b, is_word, is_soft_wrap));
++            prev_was_space = is_space;
++        }
++        return true;
++    }
++
++    // Printable ASCII with punctuation or non-default line-break config: skip grapheme
++    // segmentation, per-char ICU property lookups, and bidi resolution while keeping exact
++    // ICU4X line and word segmentation.
++    if default_line_break {
++        let line_segmenter = data_sources.line_segmenter(SegmenterKey::DEFAULT);
++        let lb_iter = line_segmenter.as_borrowed().segment_str(text);
++        let line_boundary_positions = &mut analyzer.line_boundary_positions;
++        line_boundary_positions.clear();
++        for (index, pos) in lb_iter.enumerate() {
++            if index == 0 || pos == text.len() {
++                continue;
++            }
++            line_boundary_positions.push(pos);
++        }
++        let word_segmenter = data_sources.word_segmenter();
++        let mut wb_iter = word_segmenter.as_borrowed().segment_str(text).peekable();
++        let mut lb_iter = line_boundary_positions.iter().copied().peekable();
++        for (byte_pos, &b) in bytes.iter().enumerate() {
++            let is_word = wb_iter.next_if_eq(&byte_pos).is_some();
++            let is_soft_wrap = lb_iter.next_if_eq(&byte_pos).is_some();
++            analysis.info.push(ascii_char_info(b, is_word, is_soft_wrap));
++        }
++        return true;
++    }
++
++    false
++}
++
+ pub(crate) fn analyze_text(
+     analyzer: &mut Analyzer,
+     text: &str,
+@@ -673,6 +778,10 @@ pub(crate) fn analyze_text(
+         return;
+     }
+ 
++    if try_analyze_printable_ascii(analyzer, text, options, analysis, data_sources) {
++        return;
++    }
++
+     // Line boundaries (word break naming refers to the line boundary determination config).
+     //
+     // This breaks text into sequences with similar line boundary config (part of style
+@@ -1084,4 +1193,51 @@ mod test {
+         let breaks: Vec<_> = segmenter.segment_str("中文文本测试").collect();
+         assert_eq!(breaks, &[0, 18]);
+     }
++
++    #[test]
++    fn ascii_fast_path_matches_general_analysis() {
++        use super::*;
++        let data_sources = AnalysisDataSources::new(None);
++        let all_printable: alloc::string::String = (0x20u8..=0x7Eu8).map(|b| b as char).collect();
++        let samples = [
++            all_printable.as_str(),
++            "Hello world 123",
++            "  leading  and   multiple   spaces  ",
++            "SingleWord",
++            "abc123XYZ",
++            "123 456 789",
++            "a b c d",
++            "   ",
++            "foo-bar/baz.qux (v1.2.3): $42.99 #1 *test*!",
++            "https://example.com/a/b?x=1&y=2",
++        ];
++        for sample in samples {
++            for base_direction in [BaseDirection::Ltr, BaseDirection::Auto] {
++                let mut fast_analyzer = Analyzer::new();
++                let mut fast = Analysis::new();
++                let fast_opts = AnalysisOptions {
++                    base_direction,
++                    ..AnalysisOptions::default()
++                };
++                analyze_text(&mut fast_analyzer, sample, &fast_opts, &mut fast, &data_sources);
++
++                let mut slow_analyzer = Analyzer::new();
++                let mut slow = Analysis::new();
++                let noop_override = |_: LineBreakContext| None;
++                let slow_opts = AnalysisOptions {
++                    base_direction,
++                    line_break_override: Some(&noop_override),
++                    ..AnalysisOptions::default()
++                };
++                analyze_text(&mut slow_analyzer, sample, &slow_opts, &mut slow, &data_sources);
++
++                assert_eq!(fast.info, slow.info, "info mismatch on {sample:?} ({base_direction:?})");
++                assert_eq!(fast.levels, slow.levels, "levels mismatch on {sample:?}");
++                assert_eq!(
++                    fast.paragraph_level, slow.paragraph_level,
++                    "paragraph_level mismatch on {sample:?}"
++                );
++            }
++        }
++    }
+ }
+diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
+index 29f6a00..904ffac 100644
+--- a/src/shape/shaper.rs
++++ b/src/shape/shaper.rs
+@@ -427,7 +427,12 @@ fn shape_segment(
+ 
+         let mut glyphs = mem::take(&mut scx.glyphs);
+         glyphs.clear();
+-        let sensitive = if by_words && text[range.byte_range.clone()].contains(' ') {
++        let run_text = &text[range.byte_range.clone()];
++        let is_isolated_word = range.byte_range.start == 0
++            && range.byte_range.end == text.len()
++            && !run_text.is_empty()
++            && run_text.len() <= word_cache::MAX_WORD_BYTES;
++        let sensitive = if by_words && (run_text.contains(' ') || is_isolated_word) {
+             scx.space_sensitive_cache
+                 .entry(
+                     cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
+@@ -674,14 +679,14 @@ fn remember_pieces(
+         if word.len() > word_cache::MAX_WORD_BYTES || space_sensitive {
+             continue;
+         }
+-        let word_glyphs: Vec<RawGlyph> = glyphs[range]
++        let word_glyphs: alloc::boxed::Box<[RawGlyph]> = glyphs[range]
+             .iter()
+             .map(|glyph| RawGlyph {
+                 cluster: glyph.cluster - piece.chars.start,
+                 ..*glyph
+             })
+             .collect();
+-        words.insert(word, &word_glyphs);
++        words.insert(word, word_glyphs);
+     }
+ }
+ 
+diff --git a/src/shape/word_cache.rs b/src/shape/word_cache.rs
+index de6c13e..c18b92a 100644
+--- a/src/shape/word_cache.rs
++++ b/src/shape/word_cache.rs
+@@ -95,12 +95,12 @@ impl WordGlyphs {
+         self.words.get(word).map(|glyphs| &**glyphs)
+     }
+ 
+-    /// Keep `glyphs`, whose clusters count from the word's first character.
+-    pub(crate) fn insert(&mut self, word: &str, glyphs: &[RawGlyph]) {
++    /// Keep pre-boxed `glyphs`, whose clusters count from the word's first character.
++    pub(crate) fn insert(&mut self, word: &str, glyphs: Box<[RawGlyph]>) {
+         if self.words.len() >= MAX_WORDS {
+             self.words.clear();
+         }
+-        self.words.insert(word.into(), glyphs.into());
++        self.words.insert(word.into(), glyphs);
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

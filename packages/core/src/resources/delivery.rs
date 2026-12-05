@@ -153,14 +153,37 @@ impl DomHandle {
     /// Returns `false` if its request ID is no longer pending.
     #[wasm_bindgen(js_name = "deliverResourceError")]
     pub fn deliver_resource_error(&self, request_id: u32) -> bool {
-        let dispatched = crate::resources::net::drop_pending(&self.net_provider, request_id);
-        if dispatched {
-            if let Ok(mut d) = self.doc.try_borrow_mut() {
+        let Some(kind) = crate::resources::net::drop_pending(&self.net_provider, request_id) else {
+            return false;
+        };
+        let (unblocked_critical, font_invalidated) = match self.doc.try_borrow_mut() {
+            Ok(mut d) => {
+                let was_blocked = d.as_ref().has_pending_critical_resources();
                 d.as_mut().handle_messages();
+                if kind == "Font" {
+                    d.as_mut().flush_needed_font_faces();
+                    d.as_mut().handle_messages();
+                }
+                (
+                    was_blocked && !d.as_ref().has_pending_critical_resources(),
+                    d.as_ref().has_pending_font_invalidation(),
+                )
             }
+            Err(_) => (false, false),
+        };
+        // Failed image loads and failed @font-face loads for unregistered families do not
+        // alter layout; skip layout_dirty unless they unblocked critical resources or
+        // unmasked a previously registered family.
+        let need_layout = unblocked_critical
+            || match kind {
+                "Image" => false,
+                "Font" => font_invalidated,
+                _ => true,
+            };
+        if need_layout {
             self.layout_dirty.set(true);
         }
-        dispatched
+        true
     }
 
     #[wasm_bindgen(js_name = "pumpResourceMessages")]
@@ -185,25 +208,11 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "discoverPendingImages")]
     pub fn discover_pending_images(&self) -> u32 {
-        const MAX_IMAGE_DISCOVERY_PASSES: usize = 3;
-        let mut pending = 0u32;
-        let mut last = u32::MAX;
-        for _ in 0..MAX_IMAGE_DISCOVERY_PASSES {
-            self.ensure_layout();
-            pending = match self.doc.try_borrow() {
-                Ok(d) => d.as_ref().pending_images_count() as u32,
-                Err(_) => 0,
-            };
-            if pending == 0 || pending >= last {
-                break;
-            }
-            last = pending;
-            self.layout_dirty.set(true);
+        self.resolve_until_images_settle();
+        match self.doc.try_borrow() {
+            Ok(d) => d.as_ref().pending_images_count() as u32,
+            Err(_) => 0,
         }
-        if pending > 0 {
-            self.layout_dirty.set(true);
-        }
-        pending
     }
 
     #[wasm_bindgen(js_name = "pendingImagesCount")]

@@ -4,6 +4,7 @@
 
 //! Routes Blitz resource requests through PageScript's fetch bridge and settles pending handlers.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use blitz_dom::net::kitesurf_set_pending_image;
@@ -33,6 +34,9 @@ pub(crate) struct PendingRequest {
 pub struct KitesurfNetProvider {
     next_id: Mutex<u32>,
     pending: Mutex<std::collections::HashMap<u32, PendingRequest>>,
+    /// Set when a synchronous data: fetch delivers a non-Image resource
+    /// during a resolve pass.
+    sync_layout_resource_delivered: AtomicBool,
 }
 
 impl Default for KitesurfNetProvider {
@@ -40,6 +44,7 @@ impl Default for KitesurfNetProvider {
         Self {
             next_id: Mutex::new(1),
             pending: Mutex::new(std::collections::HashMap::new()),
+            sync_layout_resource_delivered: AtomicBool::new(false),
         }
     }
 }
@@ -51,6 +56,11 @@ impl KitesurfNetProvider {
 
     pub fn take_pending(&self, request_id: u32) -> Option<PendingRequest> {
         self.pending.lock().ok()?.remove(&request_id)
+    }
+
+    pub fn take_sync_layout_resource_delivered(&self) -> bool {
+        self.sync_layout_resource_delivered
+            .swap(false, Ordering::Relaxed)
     }
 }
 
@@ -67,7 +77,10 @@ impl NetProvider for KitesurfNetProvider {
             let defer_stylesheet_to_pagescript =
                 kind == "Stylesheet" && cfg!(target_arch = "wasm32");
             if !defer_stylesheet_to_pagescript {
-                deliver_decoded_data_url(&url, kind, handler);
+                if deliver_decoded_data_url(&url, kind, handler) && kind != "Image" {
+                    self.sync_layout_resource_delivered
+                        .store(true, Ordering::Relaxed);
+                }
                 return;
             }
         } else if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -99,7 +112,8 @@ impl NetProvider for KitesurfNetProvider {
 }
 
 /// Decode and deliver a `data:` subresource without leaving the Rust side.
-fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetHandler>) {
+/// Returns `true` when bytes were decoded and delivered to `handler`.
+fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetHandler>) -> bool {
     if let Ok(bytes) = decode_data_url(url) {
         let bytes = if kind == "Font" {
             strip_fetched_font_for_session(bytes, url, 0)
@@ -107,8 +121,10 @@ fn deliver_decoded_data_url(url: &str, kind: &'static str, handler: Box<dyn NetH
             bytes
         };
         handler.bytes(url.to_string(), Bytes::from(bytes));
+        true
     } else {
         settle_unfetchable(handler, url.to_string(), kind);
+        false
     }
 }
 
@@ -312,12 +328,11 @@ pub fn deliver_bytes(
     true
 }
 
-pub fn drop_pending(provider: &KitesurfNetProvider, request_id: u32) -> bool {
-    let Some(req) = provider.take_pending(request_id) else {
-        return false;
-    };
+pub fn drop_pending(provider: &KitesurfNetProvider, request_id: u32) -> Option<&'static str> {
+    let req = provider.take_pending(request_id)?;
+    let kind = req.kind;
     req.handler.bytes(req.url, Bytes::new());
-    true
+    Some(kind)
 }
 
 fn settle_unfetchable(handler: Box<dyn NetHandler>, url: String, kind: &str) {
