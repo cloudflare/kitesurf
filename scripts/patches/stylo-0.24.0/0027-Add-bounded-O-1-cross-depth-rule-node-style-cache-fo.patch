@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 05:04:32 +0000
+Subject: [PATCH 27/29] Add bounded O(1) cross-depth rule-node style cache for
+ primary and eager pseudo styles
+
+---
+ sharing/mod.rs    | 125 ++++++++++++++++++++++++++++++++++++++++++++++
+ style_resolver.rs | 110 +++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 223 insertions(+), 12 deletions(-)
+
+diff --git a/sharing/mod.rs b/sharing/mod.rs
+index cc40d84..65f2fd2 100644
+--- a/sharing/mod.rs
++++ b/sharing/mod.rs
+@@ -72,8 +72,16 @@ use crate::properties::ComputedValues;
+ use crate::rule_tree::StyleSource;
+ use crate::selector_map::RelevantAttributes;
+ use crate::style_resolver::{PrimaryStyle, ResolvedElementStyles};
++#[cfg(feature = "servo")]
++use crate::selector_parser::{EAGER_PSEUDO_COUNT, PseudoElement};
++#[cfg(feature = "servo")]
++use crate::style_resolver::ResolvedStyle;
+ use crate::stylist::Stylist;
+ use crate::values::AtomIdent;
++#[cfg(feature = "servo")]
++use crate::{FxHashMap, rule_tree::StrongRuleNode};
++#[cfg(feature = "servo")]
++use servo_arc::Arc;
+ use atomic_refcell::{AtomicRefCell, AtomicRefMut};
+ use selectors::matching::{NeedsSelectorFlags, SelectorCaches, VisitedHandlingMode};
+ use smallbitvec::SmallBitVec;
+@@ -99,6 +107,24 @@ pub const SHARING_CACHE_SIZE: usize = 64;
+ /// The max amount of DOM depths we keep around to share styles across. See bug 2052731.
+ const SHARING_MAX_LEVELS: usize = 8;
+ 
++/// Maximum unique primary styles kept in the per-traversal rule-node sharing map.
++/// Bounded during a traversal and dropped when the traversal ends.
++#[cfg(feature = "servo")]
++const RULE_STYLE_CACHE_LIMIT: usize = 8192;
++
++#[cfg(feature = "servo")]
++#[derive(Clone, Eq, Hash, PartialEq)]
++pub(crate) struct RuleStyleKey {
++    inherited: usize,
++    layout_parent: usize,
++    rules: StrongRuleNode,
++    visited_rules: Option<StrongRuleNode>,
++    input_flags: u32,
++    local_name: web_atoms::LocalName,
++    namespace: web_atoms::Namespace,
++    bits: u8,
++}
++
+ /// Opaque pointer type to compare ComputedValues identities.
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub struct OpaqueComputedValues(NonNull<()>);
+@@ -572,6 +598,9 @@ pub struct StyleSharingCache<E: TElement> {
+     /// The per-depth LRU caches, with the type cast away to allow persisting the allocation across
+     /// traversals.
+     cache_typeless: AtomicRefMut<'static, [TypelessSharingCache; SHARING_MAX_LEVELS]>,
++    /// Cross-depth O(1) map from (parent, layout_parent, rules, tag, ns, flags) to primary style.
++    #[cfg(feature = "servo")]
++    rule_style_cache: FxHashMap<RuleStyleKey, Arc<ComputedValues>>,
+     /// Bind this structure to the lifetime of E, since that's what we effectively store.
+     marker: PhantomData<SendElement<E>>,
+ }
+@@ -614,6 +643,8 @@ impl<E: TElement> StyleSharingCache<E> {
+         debug_assert!(cache.iter().all(|c| c.is_empty()));
+         StyleSharingCache {
+             cache_typeless: cache,
++            #[cfg(feature = "servo")]
++            rule_style_cache: FxHashMap::default(),
+             marker: PhantomData,
+         }
+     }
+@@ -698,6 +729,8 @@ impl<E: TElement> StyleSharingCache<E> {
+         for c in &mut *self.cache_typeless {
+             c.clear();
+         }
++        #[cfg(feature = "servo")]
++        self.rule_style_cache.clear();
+     }
+ 
+     /// Attempts to share a style with another node.
+@@ -1017,4 +1050,96 @@ impl<E: TElement> StyleSharingCache<E> {
+             Some(data.share_primary_style())
+         })
+     }
++
++    /// Build a cross-depth rule-node cache key when the cascade output depends
++    /// only on the parent styles, matched rule nodes, input flags, tag, pseudo, and link bit.
++    #[cfg(feature = "servo")]
++    pub(crate) fn make_rule_style_key(
++        shared_context: &SharedStyleContext,
++        inherited: &ComputedValues,
++        layout_parent: Option<&ComputedValues>,
++        inputs: &CascadeInputs,
++        target: E,
++        pseudo: Option<&PseudoElement>,
++    ) -> Option<RuleStyleKey> {
++        const _: () = assert!(EAGER_PSEUDO_COUNT < 63);
++        if shared_context.options.disable_style_sharing_cache {
++            return None;
++        }
++        if !target.matches_user_and_content_rules()
++            || target.has_unique_presentational_hints()
++            || target.is_svg_element()
++            || target.is_root()
++            || target.implemented_pseudo_element().is_some()
++            || target.has_animations(shared_context)
++            || target.smil_override().is_some()
++        {
++            return None;
++        }
++        let pseudo_code = match pseudo {
++            None => 0u8,
++            Some(p) if p.is_eager() => (p.eager_index() + 1) as u8,
++            Some(_) => return None,
++        };
++        let is_link = pseudo.is_none() && target.is_link();
++        if is_link && shared_context.visited_styles_enabled {
++            return None;
++        }
++        let rules = inputs.rules.as_ref()?.clone();
++        let layout_parent_ptr = layout_parent.unwrap_or(inherited) as *const ComputedValues as usize;
++        let bits =
++            (is_link as u8) | ((target.skip_item_display_fixup() as u8) << 1) | (pseudo_code << 2);
++        Some(RuleStyleKey {
++            inherited: inherited as *const ComputedValues as usize,
++            layout_parent: layout_parent_ptr,
++            rules,
++            visited_rules: inputs.visited_rules.clone(),
++            input_flags: inputs.flags.bits(),
++            local_name: target.local_name().clone(),
++            namespace: target.namespace().clone(),
++            bits,
++        })
++    }
++
++    #[cfg(feature = "servo")]
++    pub(crate) fn lookup_rule_style_raw(&self, key: &RuleStyleKey) -> Option<ResolvedStyle> {
++        self.rule_style_cache
++            .get(key)
++            .map(|style| ResolvedStyle(style.clone()))
++    }
++
++    #[cfg(feature = "servo")]
++    pub(crate) fn lookup_rule_style(&self, key: &RuleStyleKey) -> Option<PrimaryStyle> {
++        self.lookup_rule_style_raw(key).map(|style| PrimaryStyle {
++            style,
++            reused_via_rule_node: true,
++        })
++    }
++
++    #[cfg(feature = "servo")]
++    pub(crate) fn insert_rule_style(
++        &mut self,
++        key: RuleStyleKey,
++        style: &Arc<ComputedValues>,
++    ) {
++        if self.rule_style_cache.len() >= RULE_STYLE_CACHE_LIMIT {
++            return;
++        }
++        let unshareable_flags = ComputedValueFlags::USES_CONTAINER_UNITS
++            | ComputedValueFlags::USES_SIBLING_COUNT
++            | ComputedValueFlags::USES_SIBLING_INDEX
++            | ComputedValueFlags::USES_ELEMENT_SCOPED_RANDOM;
++        let is_unshareable = |cv: &ComputedValues| {
++            cv.attribute_references.is_some() || cv.flags.intersects(unshareable_flags)
++        };
++        if is_unshareable(style)
++            || style.visited_style().is_some_and(|v| is_unshareable(v))
++        {
++            return;
++        }
++        if style.rules.as_ref() != Some(&key.rules) {
++            return;
++        }
++        self.rule_style_cache.insert(key, style.clone());
++    }
+ }
+diff --git a/style_resolver.rs b/style_resolver.rs
+index 03ac08e..7714c89 100644
+--- a/style_resolver.rs
++++ b/style_resolver.rs
+@@ -261,7 +261,30 @@ where
+             && inputs.rules.is_some()
+             && inputs.included_cascade_flags.is_empty();
+ 
++        #[cfg(feature = "servo")]
++        let rule_style_key = if may_reuse {
++            crate::sharing::StyleSharingCache::make_rule_style_key(
++                self.context.shared,
++                parent_style.unwrap(),
++                layout_parent_style,
++                &inputs,
++                self.element,
++                None,
++            )
++        } else {
++            None
++        };
++
+         if may_reuse {
++            #[cfg(feature = "servo")]
++            if let Some(ref key) = rule_style_key {
++                if let Some(primary_style) =
++                    self.context.thread_local.sharing_cache.lookup_rule_style(key)
++                {
++                    self.context.thread_local.statistics.styles_reused += 1;
++                    return primary_style;
++                }
++            }
+             let cached = self.context.thread_local.sharing_cache.lookup_by_rules(
+                 self.context.shared,
+                 parent_style.unwrap(),
+@@ -278,13 +301,21 @@ where
+ 
+         // No style to reuse. Cascade the style, starting with visited style
+         // if necessary.
++        let style = self.cascade_style_and_visited(
++            inputs,
++            parent_style,
++            layout_parent_style,
++            /* pseudo = */ None,
++        );
++        #[cfg(feature = "servo")]
++        if let Some(key) = rule_style_key {
++            self.context
++                .thread_local
++                .sharing_cache
++                .insert_rule_style(key, &style.0);
++        }
+         PrimaryStyle {
+-            style: self.cascade_style_and_visited(
+-                inputs,
+-                parent_style,
+-                layout_parent_style,
+-                /* pseudo = */ None,
+-            ),
++            style,
+             reused_via_rule_node: false,
+         }
+     }
+@@ -430,11 +461,11 @@ where
+                     if let Some(inputs) = inputs.take() {
+                         let pseudo = PseudoElement::from_eager_index(i);
+ 
+-                        let style = self.cascade_style_and_visited(
++                        let style = self.cascade_pseudo_style(
+                             inputs,
+-                            Some(primary_style.style()),
++                            primary_style.style(),
+                             layout_parent_style_for_pseudo,
+-                            Some(&pseudo),
++                            &pseudo,
+                         );
+ 
+                         if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+@@ -455,6 +486,61 @@ where
+         })
+     }
+ 
++    fn cascade_pseudo_style(
++        &mut self,
++        inputs: CascadeInputs,
++        originating_style: &ComputedValues,
++        layout_parent_style: Option<&ComputedValues>,
++        pseudo: &PseudoElement,
++    ) -> ResolvedStyle {
++        #[cfg(feature = "servo")]
++        let rule_style_key = if self.element.matches_user_and_content_rules()
++            && inputs.rules.is_some()
++            && inputs.included_cascade_flags.is_empty()
++        {
++            crate::sharing::StyleSharingCache::make_rule_style_key(
++                self.context.shared,
++                originating_style,
++                layout_parent_style,
++                &inputs,
++                self.element,
++                Some(pseudo),
++            )
++        } else {
++            None
++        };
++
++        #[cfg(feature = "servo")]
++        if let Some(ref key) = rule_style_key {
++            if let Some(style) = self
++                .context
++                .thread_local
++                .sharing_cache
++                .lookup_rule_style_raw(key)
++            {
++                self.context.thread_local.statistics.styles_reused += 1;
++                return style;
++            }
++        }
++
++        let style = self.cascade_style_and_visited(
++            inputs,
++            Some(originating_style),
++            layout_parent_style,
++            Some(pseudo),
++        );
++
++        #[cfg(feature = "servo")]
++        if let Some(key) = rule_style_key {
++            self.context
++                .thread_local
++                .sharing_cache
++                .insert_rule_style(key, &style.0);
++        }
++
++        style
++    }
++
+     fn resolve_pseudo_style(
+         &mut self,
+         pseudo: &PseudoElement,
+@@ -484,16 +570,16 @@ where
+                 });
+         }
+ 
+-        Some(self.cascade_style_and_visited(
++        Some(self.cascade_pseudo_style(
+             CascadeInputs {
+                 rules: Some(rule_node),
+                 visited_rules,
+                 flags,
+                 included_cascade_flags: RuleCascadeFlags::empty(),
+             },
+-            Some(originating_element_style.style()),
++            originating_element_style.style(),
+             layout_parent_style,
+-            Some(pseudo),
++            pseudo,
+         ))
+     }
+ 

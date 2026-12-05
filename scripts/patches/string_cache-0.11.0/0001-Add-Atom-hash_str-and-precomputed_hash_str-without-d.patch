@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 00:18:54 +0000
+Subject: [PATCH] Add Atom::hash_str and precomputed_hash_str without dynamic
+ interning
+
+---
+ src/atom.rs | 41 +++++++++++++++++++++++++++++++++--------
+ 1 file changed, 33 insertions(+), 8 deletions(-)
+
+diff --git a/src/atom.rs b/src/atom.rs
+index 31dafd2..01d263a 100644
+--- a/src/atom.rs
++++ b/src/atom.rs
+@@ -210,6 +210,28 @@ impl<Static: StaticAtomSet> Atom<Static> {
+         }
+     }
+ 
++    /// Return the exact value `Atom::<Static>::from(s).get_hash()` would produce
++    /// without interning `s` in the global dynamic atom table.
++    #[inline]
++    pub fn hash_str(s: &str) -> u64 {
++        if s.len() <= MAX_INLINE_LEN {
++            inline_data(s)
++        } else {
++            match Self::try_static_internal(s) {
++                Ok(atom) => Static::get().hashes[atom.static_index() as usize],
++                Err(hash) => (hash.g as u64) << 32 | (hash.f1 as u64),
++            }
++        }
++    }
++
++    /// Return the exact value `Atom::<Static>::from(s).precomputed_hash()` would produce
++    /// without interning `s` in the global dynamic atom table.
++    #[inline]
++    pub fn precomputed_hash_str(s: &str) -> u32 {
++        let hash64 = Self::hash_str(s);
++        (hash64 >> 32) as u32 ^ hash64 as u32
++    }
++
+     pub fn try_static(string_to_add: &str) -> Option<Self> {
+         Self::try_static_internal(string_to_add).ok()
+     }
+@@ -258,16 +280,10 @@ impl<Static: StaticAtomSet> Hash for Atom<Static> {
+ 
+ impl<'a, Static: StaticAtomSet> From<Cow<'a, str>> for Atom<Static> {
+     fn from(string_to_add: Cow<'a, str>) -> Self {
+-        let len = string_to_add.len();
+-        if len <= MAX_INLINE_LEN {
+-            let mut data: u64 = (INLINE_TAG as u64) | ((len as u64) << LEN_OFFSET);
+-            {
+-                let dest = inline_atom_slice_mut(&mut data);
+-                dest[..len].copy_from_slice(string_to_add.as_bytes());
+-            }
++        if string_to_add.len() <= MAX_INLINE_LEN {
+             Atom {
+                 // INLINE_TAG ensures this is never zero
+-                unsafe_data: unsafe { NonZeroU64::new_unchecked(data) },
++                unsafe_data: unsafe { NonZeroU64::new_unchecked(inline_data(&string_to_add)) },
+                 phantom: PhantomData,
+             }
+         } else {
+@@ -466,3 +482,12 @@ fn inline_atom_slice_mut(x: &mut u64) -> &mut [u8] {
+     let len = 7;
+     unsafe { slice::from_raw_parts_mut(data, len) }
+ }
++
++/// Pack an inline atom's bytes, length, and tag into its `u64` representation.
++#[inline(always)]
++fn inline_data(s: &str) -> u64 {
++    let len = s.len();
++    let mut data: u64 = (INLINE_TAG as u64) | ((len as u64) << LEN_OFFSET);
++    inline_atom_slice_mut(&mut data)[..len].copy_from_slice(s.as_bytes());
++    data
++}
