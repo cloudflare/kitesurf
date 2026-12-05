@@ -48,6 +48,7 @@ const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
 const nativeSetInterval = globalThis.setInterval.bind(globalThis);
 const nativeClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const nativeClearInterval = globalThis.clearInterval.bind(globalThis);
+const NativeURL = URL;
 
 let hooks: ScopeHooks = { send: () => {} };
 let closing = false;
@@ -357,13 +358,46 @@ function workerClose(): void {
   });
 }
 
+// A muted script is a cross-origin one: its errors surface as NetworkError, not as themselves.
+export type ImportedScript = ({ run: () => void } | { error: unknown }) & { muted: boolean };
+
+// The page prefetched these before the worker started (see WorkerImportedScript), keyed by URL.
+const importedScripts = new Map<string, ImportedScript>();
+let importBase = "";
+
+export function registerImportedScript(url: string, script: ImportedScript): void {
+  importedScripts.set(url, script);
+}
+
+// https://html.spec.whatwg.org/multipage/workers.html#import-scripts-into-worker-global-scope
 function importScripts(...urls: unknown[]): void {
-  if (urls.length === 0) return;
-  throw new DOMException(
-    `Failed to execute 'importScripts' on 'WorkerGlobalScope': ` +
-      `Kitesurf cannot load scripts synchronously (${String(urls[0])}).`,
-    "NetworkError",
-  );
+  const prefix = "Failed to execute 'importScripts' on 'WorkerGlobalScope': ";
+  const hrefs = urls.map((value) => {
+    const spec = String(value);
+    try {
+      return (importBase ? new NativeURL(spec, importBase) : new NativeURL(spec)).href;
+    } catch {
+      throw new DOMException(`${prefix}The URL '${spec}' is invalid.`, "SyntaxError");
+    }
+  });
+  // Every URL parses before anything runs; the scripts then run in order, so a script that
+  // failed to load stops only the ones after it.
+  for (const href of hrefs) {
+    const script = importedScripts.get(href);
+    const networkError = () =>
+      new DOMException(`${prefix}The script at '${href}' failed to load.`, "NetworkError");
+    if (!script) throw networkError();
+    if ("error" in script) throw script.muted ? networkError() : script.error;
+    if (!script.muted) {
+      script.run();
+      continue;
+    }
+    try {
+      script.run();
+    } catch {
+      throw networkError();
+    }
+  }
 }
 
 function defineValue(key: string, value: unknown, writable = true): void {
@@ -403,6 +437,7 @@ function workerLocation(url: string): Record<string, unknown> {
 export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]): void {
   hooks = { send };
   scriptUrl = params.url;
+  importBase = params.importBase;
   nameValue = params.name;
   defineValue("self", scope);
   defineValue("name", nameValue);

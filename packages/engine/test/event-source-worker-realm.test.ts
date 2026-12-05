@@ -46,6 +46,8 @@ beforeAll(async () => {
     frameId: "",
     cookieKey: "",
     timeOrigin: 0,
+    importBase: "https://worker.test/worker.js",
+    imports: [],
   });
 });
 

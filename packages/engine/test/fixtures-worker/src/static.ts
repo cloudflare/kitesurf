@@ -244,6 +244,9 @@ import webmcpModuleHtml from "../assets/webmcp-module.html";
 import webmcpToolsHtml from "../assets/webmcp-tools.html";
 import workerAtLoadHtml from "../assets/worker-at-load.html";
 import workerEchoJs from "../assets/worker-echo.js";
+import workerImportLibJs from "../assets/worker-import-lib.js";
+import workerImportNestedJs from "../assets/worker-import-nested.js";
+import workerImportsJs from "../assets/worker-imports.js";
 import workerHostHtml from "../assets/worker-host.html";
 import wsBootHtml from "../assets/ws-boot.html";
 import xhrBootHtml from "../assets/xhr-boot.html";
@@ -463,6 +466,9 @@ export const STATIC_FIXTURES: Record<string, string | ArrayBuffer> = {
   "inserted-ok.js": insertedOkJs,
   "worker-host.html": workerHostHtml,
   "worker-echo.js": workerEchoJs,
+  "worker-imports.js": workerImportsJs,
+  "worker-import-lib.js": workerImportLibJs,
+  "worker-import-nested.js": workerImportNestedJs,
   "worker-at-load.html": workerAtLoadHtml,
   "oopif-host-worker.html": oopifHostWorkerHtml,
   "oopif-child-worker.html": oopifChildWorkerHtml,
