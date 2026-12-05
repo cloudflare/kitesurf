@@ -24,21 +24,46 @@ export interface InterfaceMeta {
 }
 
 export const BRAND_WRAPPED = Symbol("ks-brand-wrapped");
+const brandWrapped = new WeakSet<object>();
 
 export function markBrandWrapped(fn: object): void {
-  Reflect.set(fn, BRAND_WRAPPED, true);
+  brandWrapped.add(fn);
+}
+
+export function finalizeBrandedAccessor<F extends Function>(fn: F, label: string): F {
+  Object.defineProperty(fn, "name", {
+    value: label,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  markBrandWrapped(fn);
+  return fn;
+}
+
+export function brandedAccessorDescriptor(
+  propName: string,
+  get: () => unknown,
+  set?: (value: never) => void,
+): PropertyDescriptor {
+  return {
+    configurable: true,
+    enumerable: true,
+    get: finalizeBrandedAccessor(get, `get ${propName}`),
+    set: set ? finalizeBrandedAccessor(set, `set ${propName}`) : undefined,
+  };
 }
 
 function isBrandWrapped(fn: object): boolean {
-  return Reflect.get(fn, BRAND_WRAPPED) === true;
+  return brandWrapped.has(fn) || Reflect.get(fn, BRAND_WRAPPED) === true;
 }
 
-const FINALIZED_NAME = Symbol("ks-finalized-name");
+const finalizedNames = new WeakMap<object, string>();
 
 const isProtoOf = Object.prototype.isPrototypeOf;
 const hasOwn = Object.prototype.hasOwnProperty;
 
-function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) => boolean {
+export function makeBrandCheck(proto: object, duck: boolean | undefined): (v: unknown) => boolean {
   // isPrototypeOf answers false for a primitive, so `v != null` keeps
   // the result and gives the call its Object.
   if (!duck) return (v) => v != null && isProtoOf.call(proto, v);
@@ -55,6 +80,7 @@ function brandWrapOp(
   required: number | undefined,
   check: (v: unknown) => boolean,
   promiseReturning?: boolean,
+  expectedLength?: number,
 ): Function {
   if (isBrandWrapped(fn)) return fn;
   const wrapped = function (this: unknown) {
@@ -76,68 +102,99 @@ function brandWrapOp(
     const result: unknown = fn.apply(this, arguments);
     return result;
   };
+  const len = expectedLength ?? fn.length;
   Object.defineProperty(wrapped, "name", {
     value: fn.name,
     writable: false,
     enumerable: false,
     configurable: true,
   });
-  Object.defineProperty(wrapped, "length", {
-    value: fn.length,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
+  if (len !== 0) {
+    Object.defineProperty(wrapped, "length", {
+      value: len,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   markBrandWrapped(wrapped);
   return wrapped;
 }
 
-function brandWrapAccessor(
+function brandWrapGetter(
   fn: Function,
-  name: string,
+  key: string,
   check: (v: unknown) => boolean,
-): (this: unknown, v?: unknown) => unknown {
-  const wrapped = function (this: unknown, v?: unknown) {
+): (this: unknown) => unknown {
+  const wrapped = function (this: unknown): unknown {
     if (!check(this)) throw new TypeError("Illegal invocation");
-    const result: unknown = fn.call(this, v);
-    return result;
+    return fn.call(this);
   };
   Object.defineProperty(wrapped, "name", {
-    value: name,
+    value: `get ${key}`,
     writable: false,
     enumerable: false,
     configurable: true,
   });
-  Object.defineProperty(wrapped, "length", {
-    value: fn.length,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
+  if (fn.length !== 0) {
+    Object.defineProperty(wrapped, "length", {
+      value: fn.length,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   markBrandWrapped(wrapped);
   return wrapped;
+}
+
+function brandWrapSetter(
+  fn: Function,
+  key: string,
+  check: (v: unknown) => boolean,
+): (this: unknown, v: unknown) => void {
+  const wrapped = function (this: unknown, v: unknown): void {
+    if (!check(this)) throw new TypeError("Illegal invocation");
+    fn.call(this, v);
+  };
+  Object.defineProperty(wrapped, "name", {
+    value: `set ${key}`,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+  if (fn.length !== 1) {
+    Object.defineProperty(wrapped, "length", {
+      value: fn.length,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  markBrandWrapped(wrapped);
+  return wrapped;
+}
+
+function canRedefine(obj: object, key: PropertyKey): boolean {
+  const cur = Object.getOwnPropertyDescriptor(obj, key);
+  return !cur || cur.configurable === true;
 }
 
 function redefine(obj: object, key: PropertyKey, desc: PropertyDescriptor): void {
-  const cur = Object.getOwnPropertyDescriptor(obj, key);
-  if (cur && !cur.configurable) return;
+  if (!canRedefine(obj, key)) return;
   Object.defineProperty(obj, key, desc);
 }
 
 /** Applies pinned WebIDL names, prototype links, descriptors, and receiver checks to a class. */
 export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void {
   const proto = C.prototype;
-  const prior: unknown = Object.prototype.hasOwnProperty.call(C, FINALIZED_NAME)
-    ? Reflect.get(C, FINALIZED_NAME)
-    : undefined;
+  const prior = finalizedNames.get(C);
   if (prior !== undefined && prior !== meta.name) return;
+
+  const ctorDescs: PropertyDescriptorMap = {};
+  let hasCtorUpdates = false;
   if (prior === undefined) {
-    Object.defineProperty(C, FINALIZED_NAME, {
-      value: meta.name,
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
+    finalizedNames.set(C, meta.name);
   }
   if (meta.parent) {
     if (Object.getPrototypeOf(C) !== meta.parent) {
@@ -147,65 +204,112 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
       Object.setPrototypeOf(proto, meta.parent.prototype);
     }
   }
-  if (
-    (meta.parent || meta.strictInstance) &&
-    !Object.prototype.hasOwnProperty.call(C, Symbol.hasInstance)
-  ) {
-    Object.defineProperty(C, Symbol.hasInstance, {
+  if ((meta.parent || meta.strictInstance) && !hasOwn.call(C, Symbol.hasInstance)) {
+    ctorDescs[Symbol.hasInstance] = {
       value: (v: unknown) => v != null && proto.isPrototypeOf(v),
       writable: false,
       enumerable: false,
       configurable: true,
-    });
+    };
+    hasCtorUpdates = true;
   }
-  redefine(C, "name", {
-    value: meta.name,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  if (meta.length !== undefined) {
-    redefine(C, "length", {
+  if (C.name !== meta.name && canRedefine(C, "name")) {
+    ctorDescs.name = {
+      value: meta.name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    };
+    hasCtorUpdates = true;
+  }
+  if (meta.length !== undefined && C.length !== meta.length && canRedefine(C, "length")) {
+    ctorDescs.length = {
       value: meta.length,
       writable: false,
       enumerable: false,
       configurable: true,
-    });
+    };
+    hasCtorUpdates = true;
   }
-  const check = makeBrandCheck(proto, meta.brandDuck);
-  for (const key of Object.getOwnPropertyNames(proto)) {
-    if (key === "constructor" || key.startsWith("_")) continue;
-    const d = Object.getOwnPropertyDescriptor(proto, key);
-    if (!d || !d.configurable) continue;
-    let changed = !d.enumerable;
-    d.enumerable = true;
-    if (meta.brandOps && typeof d.value === "function" && !isBrandWrapped(d.value)) {
-      d.value = brandWrapOp(
-        d.value,
-        meta.methodLengths ? meta.methodLengths[key] : undefined,
-        check,
-        meta.promiseOps ? meta.promiseOps.includes(key) : false,
-      );
-      changed = true;
-    }
-    if (meta.brandAttrs) {
-      if (d.get && !isBrandWrapped(d.get)) {
-        d.get = brandWrapAccessor(d.get, `get ${key}`, check);
-        changed = true;
+
+  const protoDescs: PropertyDescriptorMap = {};
+  let hasProtoUpdates = false;
+  const protoKeys = Object.getOwnPropertyNames(proto);
+  const hasMemberKeys = protoKeys.some((key) => key !== "constructor");
+  const check =
+    hasMemberKeys && (meta.brandOps || meta.brandAttrs)
+      ? makeBrandCheck(proto, meta.brandDuck)
+      : null;
+  const promiseOps = meta.promiseOps && meta.promiseOps.length > 0 ? meta.promiseOps : null;
+
+  if (hasMemberKeys)
+    for (const key of protoKeys) {
+      if (key === "constructor" || key.startsWith("_")) continue;
+      const d = Object.getOwnPropertyDescriptor(proto, key);
+      if (!d) continue;
+      const rawLen = meta.methodLengths?.[key];
+      const expectedLen = typeof rawLen === "number" ? rawLen : undefined;
+      if (!d.configurable) {
+        if (
+          expectedLen !== undefined &&
+          typeof d.value === "function" &&
+          d.value.length !== expectedLen
+        ) {
+          redefine(d.value, "length", {
+            value: expectedLen,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        continue;
       }
-      if (d.set && !isBrandWrapped(d.set)) {
-        d.set = brandWrapAccessor(d.set, `set ${key}`, check);
-        changed = true;
+      let changed = !d.enumerable;
+      d.enumerable = true;
+      if (typeof d.value === "function") {
+        if (meta.brandOps && check && !isBrandWrapped(d.value)) {
+          d.value = brandWrapOp(
+            d.value,
+            expectedLen,
+            check,
+            promiseOps ? promiseOps.includes(key) : false,
+            expectedLen,
+          );
+          changed = true;
+        } else if (expectedLen !== undefined && d.value.length !== expectedLen) {
+          redefine(d.value, "length", {
+            value: expectedLen,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      if (meta.brandAttrs && check) {
+        if (d.get && !isBrandWrapped(d.get)) {
+          d.get = brandWrapGetter(d.get, key, check);
+          changed = true;
+        }
+        if (d.set && !isBrandWrapped(d.set)) {
+          d.set = brandWrapSetter(d.set, key, check);
+          changed = true;
+        }
+      }
+      if (changed) {
+        protoDescs[key] = d;
+        hasProtoUpdates = true;
       }
     }
-    if (changed) Object.defineProperty(proto, key, d);
+
+  if (canRedefine(proto, Symbol.toStringTag)) {
+    protoDescs[Symbol.toStringTag] = {
+      value: meta.name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    };
+    hasProtoUpdates = true;
   }
-  redefine(proto, Symbol.toStringTag, {
-    value: meta.name,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
   if (meta.constants) {
     for (const k of Object.keys(meta.constants)) {
       const desc: PropertyDescriptor = {
@@ -214,75 +318,131 @@ export function finalizeInterface(C: InterfaceObject, meta: InterfaceMeta): void
         enumerable: true,
         configurable: false,
       };
-      redefine(C, k, desc);
-      redefine(proto, k, desc);
+      if (canRedefine(C, k)) {
+        ctorDescs[k] = desc;
+        hasCtorUpdates = true;
+      }
+      if (canRedefine(proto, k)) {
+        protoDescs[k] = desc;
+        hasProtoUpdates = true;
+      }
     }
   }
   const it = Object.getOwnPropertyDescriptor(proto, Symbol.iterator);
   if (it && it.enumerable && it.configurable) {
     it.enumerable = false;
-    Object.defineProperty(proto, Symbol.iterator, it);
-  }
-  if (meta.methodLengths) {
-    for (const m of Object.keys(meta.methodLengths)) {
-      const d = Object.getOwnPropertyDescriptor(proto, m);
-      if (d && typeof d.value === "function") {
-        redefine(d.value, "length", {
-          value: meta.methodLengths[m],
-          writable: false,
-          enumerable: false,
-          configurable: true,
-        });
-      }
-    }
+    protoDescs[Symbol.iterator] = it;
+    hasProtoUpdates = true;
   }
   if (meta.staticMethodLengths) {
     for (const name of Object.keys(meta.staticMethodLengths)) {
       const d = Object.getOwnPropertyDescriptor(C, name);
       if (!d || typeof d.value !== "function" || !d.configurable) continue;
+      const expectedLen = meta.staticMethodLengths[name];
       if (!isBrandWrapped(d.value)) {
-        d.value = brandWrapOp(d.value, meta.staticMethodLengths[name], () => true, false);
+        d.value = brandWrapOp(d.value, expectedLen, () => true, false, expectedLen);
+      } else if (d.value.length !== expectedLen) {
+        redefine(d.value, "length", {
+          value: expectedLen,
+          writable: false,
+          enumerable: false,
+          configurable: true,
+        });
       }
       d.enumerable = true;
-      Object.defineProperty(C, name, d);
-      redefine(d.value, "length", {
-        value: meta.staticMethodLengths[name],
-        writable: false,
-        enumerable: false,
-        configurable: true,
-      });
+      ctorDescs[name] = d;
+      hasCtorUpdates = true;
     }
   }
+
+  if (hasCtorUpdates) Object.defineProperties(C, ctorDescs);
+  if (hasProtoUpdates) Object.defineProperties(proto, protoDescs);
 }
 
 export type IdlInterfaceName = keyof typeof WEBIDL_RUNTIME;
+
+interface BaseIdlMeta {
+  length: number;
+  constants?: Record<string, number | boolean>;
+  methodLengths?: Record<string, number>;
+  staticMethodLengths?: Record<string, number>;
+  promiseOps?: string[];
+}
+
+const baseIdlMetaCache = new Map<IdlInterfaceName, BaseIdlMeta>();
+
+function getBaseIdlMeta(name: IdlInterfaceName): BaseIdlMeta {
+  const cached = baseIdlMetaCache.get(name);
+  if (cached) return cached;
+  const own: WebIdlRuntimeInterface = WEBIDL_RUNTIME[name];
+  const parentBase =
+    own.parent !== undefined && hasOwn.call(WEBIDL_RUNTIME, own.parent)
+      ? getBaseIdlMeta(own.parent as IdlInterfaceName)
+      : undefined;
+  let methodLengths = parentBase?.methodLengths;
+  if (own.methodLengths && Object.keys(own.methodLengths).length > 0) {
+    const merged: Record<string, number> = Object.create(methodLengths ?? null);
+    Object.assign(merged, own.methodLengths);
+    methodLengths = merged;
+  }
+  let promiseOps = parentBase?.promiseOps;
+  if (own.promiseOps && own.promiseOps.length > 0) {
+    const merged = new Set(promiseOps ?? []);
+    for (const op of own.promiseOps) merged.add(op);
+    promiseOps = [...merged];
+  }
+  const base: BaseIdlMeta = {
+    length: own.length,
+    constants:
+      own.constants && Object.keys(own.constants).length > 0 ? { ...own.constants } : undefined,
+    methodLengths,
+    staticMethodLengths:
+      own.staticMethodLengths && Object.keys(own.staticMethodLengths).length > 0
+        ? { ...own.staticMethodLengths }
+        : undefined,
+    promiseOps,
+  };
+  baseIdlMetaCache.set(name, base);
+  return base;
+}
 
 export function idlInterfaceMeta(
   name: IdlInterfaceName,
   extra: Omit<Partial<InterfaceMeta>, "name"> = {},
 ): InterfaceMeta {
-  const chain: WebIdlRuntimeInterface[] = [];
-  for (let n: string | undefined = name; n !== undefined && hasOwn.call(WEBIDL_RUNTIME, n);) {
-    const entry: WebIdlRuntimeInterface = WEBIDL_RUNTIME[n as IdlInterfaceName];
-    chain.unshift(entry);
-    n = entry.parent;
+  const base = getBaseIdlMeta(name);
+  if (!extra.constants && !extra.methodLengths && !extra.staticMethodLengths && !extra.promiseOps) {
+    return {
+      length: base.length,
+      ...extra,
+      name,
+      constants: base.constants,
+      methodLengths: base.methodLengths,
+      staticMethodLengths: base.staticMethodLengths,
+      promiseOps: base.promiseOps,
+    };
   }
-  const own: WebIdlRuntimeInterface = WEBIDL_RUNTIME[name];
-  const methodLengths: Record<string, number> = {};
-  const promiseOps = new Set<string>(extra.promiseOps);
-  for (const entry of chain) {
-    Object.assign(methodLengths, entry.methodLengths);
-    for (const op of entry.promiseOps ?? []) promiseOps.add(op);
-  }
-  Object.assign(methodLengths, extra.methodLengths);
+  const promiseOps =
+    base.promiseOps || extra.promiseOps
+      ? [...new Set([...(base.promiseOps ?? []), ...(extra.promiseOps ?? [])])]
+      : undefined;
   return {
-    length: own.length,
+    length: base.length,
     ...extra,
     name,
-    constants: { ...own.constants, ...extra.constants },
-    methodLengths,
-    staticMethodLengths: { ...own.staticMethodLengths, ...extra.staticMethodLengths },
-    promiseOps: [...promiseOps],
+    constants:
+      base.constants || extra.constants ? { ...base.constants, ...extra.constants } : undefined,
+    methodLengths: extra.methodLengths
+      ? Object.assign(
+          Object.create(base.methodLengths ?? null) as Record<string, number>,
+          extra.methodLengths,
+        )
+      : base.methodLengths,
+    staticMethodLengths:
+      base.staticMethodLengths || extra.staticMethodLengths
+        ? { ...base.staticMethodLengths, ...extra.staticMethodLengths }
+        : undefined,
+    promiseOps,
   };
 }
 
@@ -342,8 +502,8 @@ export function finalizeGeneratedInterfaces(
       name: meta.name,
       length: meta.length,
       ...(typeof parent === "function" ? { parent } : {}),
-      methodLengths: { ...meta.methodLengths },
-      staticMethodLengths: { ...meta.staticMethodLengths },
+      methodLengths: meta.methodLengths,
+      staticMethodLengths: meta.staticMethodLengths,
       brandOps: true,
       brandAttrs: true,
     });

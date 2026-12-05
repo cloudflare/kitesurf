@@ -11,7 +11,7 @@ import {
   LEGACY_LENIENT_THIS,
 } from "../event-handler-names.js";
 import type { EventHandlerName } from "../event-handler-names.js";
-import { BRAND_WRAPPED } from "../webidl.js";
+import { brandedAccessorDescriptor } from "../webidl.js";
 import { setContentAttrHydrator } from "../events/dispatch.js";
 
 const idlEventHandlerNames = ALL_EVENT_HANDLERS;
@@ -169,17 +169,6 @@ function handlerReceiverOk(v: unknown): v is HandlerReceiver {
   );
 }
 
-function nameHandlerAccessor<F extends Function>(fn: F, name: string): F {
-  Object.defineProperty(fn, "name", {
-    value: name,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Reflect.set(fn, BRAND_WRAPPED, true);
-  return fn;
-}
-
 function isWindowForwardedReceiver(el: { tagName?: unknown }, propName: string) {
   if (!windowForwardedEventNames.has(propName)) return false;
   let tag = "";
@@ -197,40 +186,40 @@ function windowHandlerValue(propName: string): unknown {
   return null;
 }
 
-function installIdlHandlersOn(
-  proto: object,
-  names: readonly EventHandlerName[] = idlEventHandlerNames,
-): void {
+function buildIdlHandlerDescs(names: readonly EventHandlerName[]): PropertyDescriptorMap {
+  const descs: PropertyDescriptorMap = {};
   for (const propName of names) {
     const eventType = propName.slice(2);
     const lenient = LEGACY_LENIENT_THIS.has(propName);
-    const getter = nameHandlerAccessor(function (this: unknown) {
-      if (!handlerReceiverOk(this)) {
+    const getter = function (this: unknown): unknown {
+      const self: unknown = this;
+      if (!handlerReceiverOk(self)) {
         if (lenient) return undefined;
         throw new TypeError("Illegal invocation");
       }
-      if (isWindowForwardedReceiver(this, propName)) {
+      if (isWindowForwardedReceiver(self, propName)) {
         return windowHandlerValue(propName);
       }
-      const slots = this[idlHandlerSym];
+      const slots = self[idlHandlerSym];
       if (!slots) return null;
       const entry = slots[eventType];
       return entry ? entry.fn : null;
-    }, "get " + propName);
-    const setter = nameHandlerAccessor(function (this: unknown, value: unknown) {
-      if (!handlerReceiverOk(this)) {
+    };
+    const setter = function (this: unknown, value: unknown): void {
+      const self: unknown = this;
+      if (!handlerReceiverOk(self)) {
         if (lenient) return;
         throw new TypeError("Illegal invocation");
       }
-      markHandlerExplicitlySet(this, eventType);
-      if (isWindowForwardedReceiver(this, propName)) {
+      markHandlerExplicitlySet(self, eventType);
+      if (isWindowForwardedReceiver(self, propName)) {
         forwardHandlerToWindow(propName, value);
         return;
       }
-      const existingSlots = this[idlHandlerSym];
+      const existingSlots = self[idlHandlerSym];
       const slots: HandlerSlots = existingSlots || Object.create(null);
       if (!existingSlots) {
-        Object.defineProperty(this, idlHandlerSym, {
+        Object.defineProperty(self, idlHandlerSym, {
           value: slots,
           enumerable: false,
           configurable: true,
@@ -239,7 +228,7 @@ function installIdlHandlersOn(
       }
       const prev = slots[eventType];
       if (prev) {
-        this.removeEventListener?.(eventType, prev.wrapper, false);
+        self.removeEventListener?.(eventType, prev.wrapper, false);
         delete slots[eventType];
       }
       if (typeof value !== "function") return;
@@ -250,15 +239,18 @@ function installIdlHandlersOn(
         return fn.call(this, event);
       };
       slots[eventType] = { fn: value, wrapper };
-      this.addEventListener?.(eventType, wrapper, false);
-    }, "set " + propName);
-    Object.defineProperty(proto, propName, {
-      configurable: true,
-      enumerable: true,
-      get: getter,
-      set: setter,
-    });
+      self.addEventListener?.(eventType, wrapper, false);
+    };
+    descs[propName] = brandedAccessorDescriptor(propName, getter, setter);
   }
+  return descs;
+}
+
+function installIdlHandlersOn(
+  proto: object,
+  names: readonly EventHandlerName[] = idlEventHandlerNames,
+): void {
+  Object.defineProperties(proto, buildIdlHandlerDescs(names));
 }
 
 export { idlEventHandlerNameSet, installAttrEventHandler, installIdlHandlersOn };

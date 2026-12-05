@@ -18,7 +18,7 @@ import {
   classForImageHints,
   classForKind,
 } from "./fetch-slots.ts";
-import { NativePromise } from "./native-scheduling.ts";
+import { NativePromise, nativeClearTimeout, nativeSetTimeout } from "./native-scheduling.ts";
 import { runPageTaskWhenUnpaused } from "./page-tasks.ts";
 import { getInternalState } from "./internal-state.js";
 import { cascadeSeq, invalidatePaintDom } from "./paint.ts";
@@ -159,6 +159,22 @@ let resourceSettleWaiters: Array<() => void> = [];
 export function nextResourceSettle(): Promise<void> {
   return new NativePromise<void>((resolve) => {
     resourceSettleWaiters.push(resolve);
+  });
+}
+
+export function waitForResourceSettleOrTimeout(timeoutMs: number): Promise<void> {
+  return new NativePromise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      nativeClearTimeout(timer);
+      const idx = resourceSettleWaiters.indexOf(finish);
+      if (idx >= 0) resourceSettleWaiters.splice(idx, 1);
+      resolve();
+    };
+    resourceSettleWaiters.push(finish);
+    const timer = nativeSetTimeout(finish, timeoutMs);
   });
 }
 

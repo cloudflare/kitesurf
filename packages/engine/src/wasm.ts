@@ -6,6 +6,7 @@
 
 import wasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { SourceFontScan } from "@kitesurf/jsrpc-types/page-script";
 import { registerEngineWasmProbe } from "./engine-wasm-probe.ts";
 import { setDomFactory } from "./cdp/dom-release.ts";
 import { forEachUtf8Chunk } from "./utf8-chunks.ts";
@@ -16,6 +17,7 @@ import {
   ks_parse_stylesheet_structured,
   ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
+  uaFontProfile as ks_ua_font_profile,
   __setBridgeFetchResource,
 } from "kitesurf-core";
 
@@ -113,6 +115,12 @@ export interface ScannedModulePreload {
   crossOrigin?: string | null;
 }
 
+export interface ScannedStylesheetLinkRaw {
+  href: string;
+  media: string | null;
+  crossOrigin: string | null;
+}
+
 export interface DocScan {
   title: string;
   baseHref: string | null;
@@ -126,20 +134,39 @@ export interface DocScan {
   scripts: ScannedScript[];
   iframes: ScannedIframe[];
   modulePreloads: ScannedModulePreload[];
+  stylesheetLinks: ScannedStylesheetLinkRaw[];
+  preloadScripts: string[];
+  fonts: SourceFontScan;
+  eventHandlerAttributes: boolean;
 }
 
 // UTF-16 units encoded per scan push.
 const SCAN_CHUNK_UNITS = 32 * 1024;
+const SCAN_CHUNK_BYTES = 64 * 1024;
 
 /**
  * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
- * size in the engine for the session.
+ * size in the engine for the session. Accepts pre-encoded UTF-8 bytes to avoid re-encoding.
  */
-export function scanDocument(html: string): DocScan {
+export function scanDocument(html: string | Uint8Array): DocScan {
   ensureInit();
   const scanner = new DocScanner();
   try {
-    forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    if (typeof html === "string") {
+      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    } else {
+      let pos = 0;
+      const len = html.byteLength;
+      while (pos < len) {
+        let end = Math.min(pos + SCAN_CHUNK_BYTES, len);
+        // Do not split a multi-byte UTF-8 sequence across chunks.
+        while (end < len && (html[end]! & 0xc0) === 0x80) {
+          end++;
+        }
+        scanner.push(html.subarray(pos, end));
+        pos = end;
+      }
+    }
   } catch (error) {
     scanner.free();
     throw error;
@@ -254,4 +281,39 @@ export function extractScriptDescriptorsFromDom(dom: DomHandle | null): ParentSc
     });
   }
   return out;
+}
+
+export interface EngineUaFontProfile {
+  faces: string[];
+  serifOnDemand: boolean;
+}
+
+const MAX_UA_FONT_PROFILE_CACHE = 16;
+const uaFontProfileCache = new Map<string, EngineUaFontProfile>();
+
+export function getUaFontProfile(name: string): EngineUaFontProfile | null {
+  const cached = uaFontProfileCache.get(name);
+  if (cached !== undefined) return cached;
+  ensureInit();
+  const raw = ks_ua_font_profile(name);
+  if (!raw) return null;
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "faces" in parsed &&
+    Array.isArray(parsed.faces) &&
+    parsed.faces.every((f): f is string => typeof f === "string")
+  ) {
+    const profile: EngineUaFontProfile = {
+      faces: parsed.faces,
+      serifOnDemand: "serifOnDemand" in parsed && parsed.serifOnDemand === true,
+    };
+    if (uaFontProfileCache.size >= MAX_UA_FONT_PROFILE_CACHE) {
+      uaFontProfileCache.clear();
+    }
+    uaFontProfileCache.set(name, profile);
+    return profile;
+  }
+  return null;
 }

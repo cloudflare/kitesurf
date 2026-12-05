@@ -305,7 +305,17 @@ fn ground_truth(html: &str) -> Value {
 }
 
 fn check(html: &str) {
-    let scan = scan_value(html);
+    let mut scan = scan_value(html);
+    if let Some(obj) = scan.as_object_mut() {
+        for extra in [
+            "stylesheetLinks",
+            "preloadScripts",
+            "fonts",
+            "eventHandlerAttributes",
+        ] {
+            obj.remove(extra);
+        }
+    }
     let truth = ground_truth(html);
     assert_eq!(
         scan, truth,
@@ -666,6 +676,88 @@ fn xml_stylesheet_processing_instruction_is_not_an_xml_declaration() {
     );
     check(html);
     assert_eq!(scan_value(html)["scripts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn scan_fonts_and_links_chunk_invariance() {
+    let html = concat!(
+        "<!DOCTYPE html><html lang=\"ja_JP\"><head>",
+        "<link rel=\"stylesheet\" href=\"/a.css\" media=\"screen\">",
+        "<link rel=\"alternate stylesheet\" href=\"/alt.css\">",
+        "<link rel=\"stylesheet\" disabled href=\"/off.css\">",
+        "<link rel=\"preload\" as=\"script\" href=\"/p.js\">",
+        "<template><link rel=\"stylesheet\" href=\"/tpl.css\"></template>",
+        "<style>body{font-family:sans-serif;} .m{font-family:DM%20Mono;}</style>",
+        "</head><body onclick=\"go()\">",
+        "<p>sans-serif only &rarr; &notin; &#x1F600; \u{3042} \u{0627} \u{10FB}</p>",
+        "<svg><text>hi</text></svg></body></html>",
+    );
+    let whole = scan_value(html);
+    assert_eq!(whole["stylesheetLinks"].as_array().unwrap().len(), 1);
+    assert_eq!(whole["stylesheetLinks"][0]["href"], "/a.css");
+    assert_eq!(whole["preloadScripts"], json!(["/p.js"]));
+    assert_eq!(whole["eventHandlerAttributes"], true);
+    let fonts = &whole["fonts"];
+    assert_eq!(fonts["outline"], true);
+    assert_eq!(fonts["symbols"], true);
+    assert_eq!(fonts["math"], true);
+    assert_eq!(fonts["emoji"], true);
+    assert_eq!(fonts["cjk"], true);
+    assert_eq!(fonts["cjkRegions"], json!(["JP"]));
+    assert_eq!(fonts["mono"], true);
+    assert_eq!(fonts["serif"], false);
+    assert_eq!(fonts["scripts"], json!(["Latn", "Arab", "Geor"]));
+
+    for chunk_bytes in [1, 2, 3, 5, 11, 32] {
+        assert_eq!(
+            scan_in_chunks(html, chunk_bytes),
+            whole,
+            "chunk={chunk_bytes}"
+        );
+    }
+
+    let serif_html = "<p style='font-family:sans-serif, serif'>hi</p>";
+    for chunk_bytes in [1, 2, 3, 7, serif_html.len()] {
+        assert_eq!(
+            scan_in_chunks(serif_html, chunk_bytes)["fonts"]["serif"],
+            true
+        );
+    }
+
+    // Serif hint inside the first 16 bytes followed by >48 bytes of trailing content.
+    let early_serif = "<div class=serif>xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</div>";
+    for chunk_bytes in [1, 2, 5, 17, 33, 48, 56, early_serif.len()] {
+        assert_eq!(
+            scan_in_chunks(early_serif, chunk_bytes)["fonts"]["serif"],
+            true,
+            "early serif chunk={chunk_bytes}"
+        );
+    }
+
+    // Multi-byte UTF-8 near chunk tail must not drop a serif hint or misclassify sans-serif.
+    let utf8_serif = format!("{}<p>georgia</p>{}", "😀".repeat(12), "x".repeat(64));
+    let utf8_sans = format!("{}<p>sans-serif</p>{}", "😀".repeat(12), "x".repeat(64));
+    for chunk_bytes in [4, 7, 13, 32, 48, 56, utf8_serif.len()] {
+        assert_eq!(
+            scan_in_chunks(&utf8_serif, chunk_bytes)["fonts"]["serif"],
+            true,
+            "utf8 serif chunk={chunk_bytes}"
+        );
+        assert_eq!(
+            scan_in_chunks(&utf8_sans, chunk_bytes)["fonts"]["serif"],
+            false,
+            "utf8 sans-serif chunk={chunk_bytes}"
+        );
+    }
+
+    let plain_html = "<p style='font-family:sans-serif'>hello</p>";
+    for chunk_bytes in [1, 2, 3, 7, plain_html.len()] {
+        let v = scan_in_chunks(plain_html, chunk_bytes);
+        assert_eq!(v["fonts"]["serif"], false);
+        assert_eq!(v["fonts"]["mono"], false);
+        assert_eq!(v["fonts"]["outline"], false);
+        assert_eq!(v["eventHandlerAttributes"], false);
+    }
 }
 
 #[test]

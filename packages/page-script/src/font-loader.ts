@@ -21,7 +21,12 @@ import {
   uaFontProfile,
 } from "./wasm-glue.js";
 import { NativePromise } from "./native-scheduling.ts";
-import { startupFontDefer, startupFontProfile, startupPixelFree } from "./startup-probe.ts";
+import {
+  startupFontDefer,
+  startupFontProfile,
+  startupInlinedFonts,
+  startupPixelFree,
+} from "./startup-probe.ts";
 import {
   CJK_REGION_SCANS,
   CJK_SCAN,
@@ -288,6 +293,10 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
 }
 
 async function fetchBytes(path: string): Promise<Uint8Array> {
+  const inlined = startupInlinedFonts?.[path];
+  if (inlined) {
+    return new Uint8Array(inlined);
+  }
   const response = await fetch(ASSET_HOST + path);
   if (!response.ok) {
     throw new Error(`[kitesurf-fonts] ${path}: HTTP ${response.status} ${response.statusText}`);
@@ -517,18 +526,34 @@ function classRanges(unicodeRange: RegExp): Uint32Array {
   }
   return Uint32Array.from(out);
 }
-const CJK_RANGES = classRanges(CJK_SCAN);
-const CJK_REGION_RANGES = CJK_REGION_FONTS.flatMap((font) =>
-  font.range ? [{ font, ranges: classRanges(font.range) }] : [],
-);
-const EMOJI_RANGES = Uint32Array.from([...classRanges(EMOJI_BMP_SCAN), 0x1f000, 0x1ffff]);
-const SYMBOL_RANGES = classRanges(SYMBOL_SCAN);
-const SYMBOLS2_RANGES = classRanges(SYMBOLS2_EXCLUSIVE);
-const MATH_RANGES = classRanges(MATH_EXCLUSIVE);
-const SCRIPT_FACE_RANGES = SCRIPT_FONTS.map((scriptFont) => ({
-  scriptFont,
-  ranges: classRanges(scriptFont.range),
-}));
+interface ScriptTextProbeRanges {
+  cjk: Uint32Array;
+  cjkRegions: { font: CjkRegionFont; ranges: Uint32Array }[];
+  emoji: Uint32Array;
+  symbol: Uint32Array;
+  symbols2: Uint32Array;
+  math: Uint32Array;
+  scripts: { scriptFont: ScriptFont; ranges: Uint32Array }[];
+}
+let cachedProbeRanges: ScriptTextProbeRanges | null = null;
+function probeRanges(): ScriptTextProbeRanges {
+  if (cachedProbeRanges) return cachedProbeRanges;
+  cachedProbeRanges = {
+    cjk: classRanges(CJK_SCAN),
+    cjkRegions: CJK_REGION_FONTS.flatMap((font) =>
+      font.range ? [{ font, ranges: classRanges(font.range) }] : [],
+    ),
+    emoji: Uint32Array.from([...classRanges(EMOJI_BMP_SCAN), 0x1f000, 0x1ffff]),
+    symbol: classRanges(SYMBOL_SCAN),
+    symbols2: classRanges(SYMBOLS2_EXCLUSIVE),
+    math: classRanges(MATH_EXCLUSIVE),
+    scripts: SCRIPT_FONTS.map((scriptFont) => ({
+      scriptFont,
+      ranges: classRanges(scriptFont.range),
+    })),
+  };
+  return cachedProbeRanges;
+}
 
 // Parsed text normally counts as seen, since the source scan already chose its faces. Text
 // written as named references is the exception: the next paint probes it.
@@ -541,19 +566,20 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
   const writes = dom.nonLatinTextWrites();
   if (writes === nonLatinWritesSeen) return;
   nonLatinWritesSeen = writes;
+  const r = probeRanges();
   const tasks: Promise<void>[] = [];
-  if (!cjkPending && dom.textUsesCodepoints(CJK_RANGES)) {
+  if (!cjkPending && dom.textUsesCodepoints(r.cjk)) {
     tasks.push(registerCjkIfNeeded());
   }
-  for (const { font, ranges } of CJK_REGION_RANGES) {
+  for (const { font, ranges } of r.cjkRegions) {
     if (!cjkRegionPending.has(font.region) && dom.textUsesCodepoints(ranges)) {
       tasks.push(registerCjkRegionIfNeeded(font));
     }
   }
-  if (!emojiPending && dom.textUsesCodepoints(EMOJI_RANGES)) {
+  if (!emojiPending && dom.textUsesCodepoints(r.emoji)) {
     tasks.push(registerEmojiIfNeeded());
   }
-  for (const { scriptFont, ranges } of SCRIPT_FACE_RANGES) {
+  for (const { scriptFont, ranges } of r.scripts) {
     if (
       !scriptPending.has(scriptFont.tag) &&
       scriptFontActive(scriptFont) &&
@@ -564,17 +590,17 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
   }
   // The symbol tier: the source scan misses text written as named references or built by
   // scripts, so the probe demands the faces from the document's own codepoints.
-  if (!symbolPending && !stashOwns("symbols") && dom.textUsesCodepoints(SYMBOL_RANGES)) {
-    tasks.push(registerSymbolsIfNeeded(dom.textUsesCodepoints(SYMBOLS2_RANGES)));
+  if (!symbolPending && !stashOwns("symbols") && dom.textUsesCodepoints(r.symbol)) {
+    tasks.push(registerSymbolsIfNeeded(dom.textUsesCodepoints(r.symbols2)));
   } else if (
     !symbols2Demanded &&
     !symbols2Pending &&
     !stashOwns("symbols2") &&
-    dom.textUsesCodepoints(SYMBOLS2_RANGES)
+    dom.textUsesCodepoints(r.symbols2)
   ) {
     tasks.push(registerSymbols2IfNeeded());
   }
-  if (!mathPending && !stashOwns("math") && dom.textUsesCodepoints(MATH_RANGES)) {
+  if (!mathPending && !stashOwns("math") && dom.textUsesCodepoints(r.math)) {
     tasks.push(registerMathIfNeeded());
   }
   if (tasks.length === 0) return;

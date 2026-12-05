@@ -85,6 +85,7 @@ export interface NavigateOptions {
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;
+  layoutMode?: "full" | "off";
   traced?: boolean;
   expectIframeInstalls?: boolean;
   darkColorScheme?: boolean;
@@ -95,6 +96,13 @@ export interface NavigateOptions {
   // Set while a scene stream follows the target: the page records one scene once it has parsed
   // and its stylesheets are in, before its scripts run, and sends it as `kitesurf.earlyScene`.
   earlyScene?: { producer?: "client" };
+}
+
+export interface SameDocumentNavigationEvent {
+  url: string;
+  navigationType: "fragment" | "historyApi" | "other";
+  kind: string;
+  previousUrl: string;
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -108,6 +116,7 @@ export interface NavigateSummary extends Partial<JsWindowDrain> {
   phases?: Record<string, number>;
   bundleExec?: string[];
   fontDegradedReads?: number;
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
 }
 
 export interface LoadCompletion extends JsWindowDrain {

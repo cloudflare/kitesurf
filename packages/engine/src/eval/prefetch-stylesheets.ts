@@ -15,6 +15,7 @@ import {
   readCappedBudgeted,
 } from "../read-capped.ts";
 import { rpcSafeResponse, type SandboxOutboundOverride } from "./outbound.ts";
+import type { ScannedStylesheetLinkRaw } from "../wasm.ts";
 
 const MAX_PREFETCH_STYLESHEETS = 24;
 const MAX_PRELOAD_SCRIPTS = 48;
@@ -310,8 +311,46 @@ function requestHeader(headers: Array<[string, string]>, name: string): string {
   return "";
 }
 
+export type ScannedStylesheetLinkInput = ScannedStylesheetLinkRaw;
+
+/** Resolves render-blocking stylesheet links collected by the Rust `DocScanner`. */
+export function stylesheetLinksFromScan(
+  rawLinks: readonly ScannedStylesheetLinkInput[],
+  baseUrl: string,
+): ScannedStylesheetLink[] {
+  const out: ScannedStylesheetLink[] = [];
+  const seen = new Set<string>();
+  for (const link of rawLinks) {
+    if (!isRenderBlockingMedia(link.media ?? undefined)) continue;
+    const resolved = resolveHttpLinkUrl(link.href, baseUrl);
+    if (!resolved) continue;
+    const corsMode = normalizeCrossOrigin(link.crossOrigin ?? undefined);
+    const key = `${resolved}\0${corsMode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ url: resolved, corsMode });
+    if (out.length >= MAX_PREFETCH_STYLESHEETS) break;
+  }
+  return out;
+}
+
+/** Resolves `<link rel="preload" as="script">` URLs collected by the Rust `DocScanner`. */
+export function preloadScriptsFromScan(rawHrefs: readonly string[], baseUrl: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const href of rawHrefs) {
+    const resolved = resolveHttpLinkUrl(href, baseUrl);
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    out.push(resolved);
+    if (out.length >= MAX_PRELOAD_SCRIPTS) break;
+  }
+  return out;
+}
+
 export interface StartStylesheetPrefetchOptions {
   html: string;
+  scannedLinks?: readonly ScannedStylesheetLinkInput[];
   baseUrl: string;
   pageUrl: string;
   pageOrigin: string;
@@ -333,7 +372,10 @@ export function startStylesheetPrefetch(
   opts: StartStylesheetPrefetchOptions,
 ): PrefetchedStylesheets | null {
   if (cspMayRestrictStyles(opts.cspHeaders)) return null;
-  const links = scanStylesheetLinks(opts.html, opts.baseUrl);
+  const links =
+    opts.scannedLinks !== undefined
+      ? stylesheetLinksFromScan(opts.scannedLinks, opts.baseUrl)
+      : scanStylesheetLinks(opts.html, opts.baseUrl);
   if (links.length === 0) return null;
 
   const connectionId = opts.connectionId;

@@ -29,6 +29,7 @@ import type {
   NavigateOptions,
   NavigateSummary,
   OkReply,
+  SameDocumentNavigationEvent,
   NavigateSource,
   PageScriptMethod,
   PageScriptReply,
@@ -119,6 +120,7 @@ import {
   resourceInflight,
   waitForInflightZero,
   nextResourceSettle,
+  waitForResourceSettleOrTimeout,
   snapshotFetchStats,
   stylesheetCors,
 } from "./resource-fetch.ts";
@@ -180,6 +182,7 @@ import {
   geometryDom,
   invalidatePaintDom,
   discoverFontFaces,
+  resolveInitialLayout,
   loadFontFaces,
   takePaintPrep,
   paintPrepStats,
@@ -194,6 +197,7 @@ import {
   drainScriptSettleMicrotasks,
   drainSettleMicrotasks,
   NativePromise,
+  nativeClearTimeout,
   nativeSetTimeout,
   nativeSleep,
   yieldToPageTasks,
@@ -3993,6 +3997,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         state.dom.setViewport(viewportWidth, viewportHeight);
       } catch {}
     }
+    if (
+      navigateOptions?.layoutMode &&
+      navigateOptions.layoutMode !== "full" &&
+      typeof state.dom.setLayoutMode === "function"
+    ) {
+      try {
+        state.dom.setLayoutMode(navigateOptions.layoutMode);
+      } catch {}
+    }
     ksInternals.domDebug = state.dom;
     state.scrollX = 0;
     state.scrollY = 0;
@@ -4002,6 +4015,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
+    const MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS = 256;
+    const navigateSameDocumentEvents: SameDocumentNavigationEvent[] = [];
+    let bufferingSameDocumentNavigations = true;
     const built = ksSpan("dom.build_document", null, () =>
       buildDocument(navigateDom, {
         pageUrl: safeUrl,
@@ -4130,23 +4146,43 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 : kind === "pushState" || kind === "replaceState"
                   ? "historyApi"
                   : "other";
-            const report = () => {
+            const sendNavEvent = (nav: SameDocumentNavigationEvent) => {
               try {
                 sendUpstreamEvent({
                   event: "kitesurf.navigatedWithinDocument",
                   params: {
-                    url: newUrl,
-                    navigationType,
-                    kind,
-                    previousUrl: previous,
+                    url: nav.url,
+                    navigationType: nav.navigationType,
+                    kind: nav.kind,
+                    previousUrl: nav.previousUrl,
                   },
                 });
               } catch {}
             };
+            const navEvent: SameDocumentNavigationEvent = {
+              url: newUrl,
+              navigationType,
+              kind,
+              previousUrl: previous,
+            };
             // A cross-document navigation retires this isolate, so report it after the running
             // script, as Chrome does: the evaluate that set the location must reply first.
-            if (kind === "navigate") nativeSetTimeout(() => runAfterPendingReply(report), 0);
-            else report();
+            if (kind === "navigate") {
+              nativeSetTimeout(() => runAfterPendingReply(() => sendNavEvent(navEvent)), 0);
+            } else if (bufferingSameDocumentNavigations) {
+              if (navigateSameDocumentEvents.length < MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS) {
+                navigateSameDocumentEvents.push(navEvent);
+              } else {
+                // Overflow: flush buffered entries in order so page loops stay bounded in memory
+                // and below workerd's RPC reply size cap, then stream live.
+                bufferingSameDocumentNavigations = false;
+                for (const buffered of navigateSameDocumentEvents) sendNavEvent(buffered);
+                navigateSameDocumentEvents.length = 0;
+                sendNavEvent(navEvent);
+              }
+            } else {
+              sendNavEvent(navEvent);
+            }
           }
         },
         getRectByAuthId: (authId: number) => {
@@ -4508,10 +4544,17 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         for (let moduleIndex = 0; moduleIndex < startupModuleScriptCount; moduleIndex++) {
           const moduleUrl = startupModuleScriptUrls[moduleIndex] ?? "";
           const moduleImport = trackModuleImport(moduleIndex, moduleUrl, importModule(moduleUrl));
+          let timerId: ReturnType<typeof setTimeout> | undefined;
           const outcome = await NativePromise.race([
             moduleImport.then(() => "settled" as const),
-            nativeSleep(0).then(() => "pending" as const),
+            new NativePromise<"pending">((resolve) => {
+              timerId = nativeSetTimeout(() => {
+                timerId = undefined;
+                resolve("pending");
+              }, 0);
+            }),
           ]);
+          if (timerId !== undefined) nativeClearTimeout(timerId);
           if (outcome === "pending") {
             bundleExec.push("module:tla-parked[" + moduleIndex + "]");
             drainInitShims();
@@ -4574,7 +4617,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       bubbles: true,
       cancelable: false,
     });
+    // Resolve initial layout before navigate returns (matching the layout previously
+    // triggered by the post-navigate setViewport RPC) so both Page.navigate and
+    // Page.setDocumentContent hand off a warm layout to first paint and screencast.
+    if (!fontDeferActive()) {
+      resolveInitialLayout();
+    }
 
+    // Stop buffering before loadCompletion so async scripts and load handlers stream live.
+    bufferingSameDocumentNavigations = false;
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
       const loadPhases: Record<string, number> = {};
@@ -4798,6 +4849,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       phases,
       bundleExec,
       fontDegradedReads: deferredDegradedReads(),
+      ...(navigateSameDocumentEvents.length > 0
+        ? { sameDocumentNavigations: navigateSameDocumentEvents }
+        : {}),
     };
   }
 
@@ -6915,7 +6969,6 @@ function finishQueryDomRecordScene(
   const { internalState, paint } = context;
   const { scene } = rendered;
   const { inkIds, inkNow, pinnedNow } = context.partialPlan;
-  const { allowPartial, allowScrollShift, scrolled } = context;
   const outSeq = getInternalState().mutationSeq | 0;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
@@ -6930,9 +6983,7 @@ function finishQueryDomRecordScene(
     else inkRects.delete(id);
   }
   pinnedAtRecord =
-    allowPartial && allowScrollShift && scrolled
-      ? (pinnedNow ?? readPinnedRects(paint))
-      : undefined;
+    !context.hasClip && context.allowPartial ? (pinnedNow ?? readPinnedRects(paint)) : undefined;
   state.lastRecordScrollX = state.scrollX;
   state.lastRecordScrollY = state.scrollY;
   state.lastRecordViewportW = state.paintViewportW;
@@ -7529,8 +7580,12 @@ function queryDomSetViewport(
     internalState.viewportH = viewportHeight;
   } catch {}
   try {
-    pageState.dom.setViewport(viewportWidth, viewportHeight);
-    setScrollOffset(state.scrollX, state.scrollY);
+    if (dimsChanged) {
+      pageState.dom.setViewport(viewportWidth, viewportHeight);
+    }
+    if (dimsChanged || state.scrollX !== 0 || state.scrollY !== 0) {
+      setScrollOffset(state.scrollX, state.scrollY);
+    }
     return {
       ok: true,
       width: viewportWidth,
@@ -7863,7 +7918,7 @@ async function drainPendingImages(
       });
     }
     waited = true;
-    await nativeSleep(IMAGE_DRAIN_POLL_INTERVAL_MS);
+    await waitForResourceSettleOrTimeout(IMAGE_DRAIN_POLL_INTERVAL_MS);
   }
   return {
     waited,

@@ -14,8 +14,8 @@ import {
   mkdirSync,
   renameSync,
 } from "node:fs";
-import { copyFileSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { getPatchedVendorCrates } from "./get-patched-vendor-crates.mjs";
 import { WASM_BINDGEN_VERSION, getWasmBindgen } from "./get-wasm-bindgen.mjs";
@@ -401,11 +401,24 @@ console.log("[build-wasm] post-pass: direct Wasm memory views");
   writeFileSync(gluePath, rewriteWasmMemoryViews(readFileSync(gluePath, "utf8")));
 }
 
-console.log("[build-wasm] cp kitesurf_core.js → kitesurf_core.glue.js");
-copyFileSync(resolve(PKG_DIR, "kitesurf_core.js"), resolve(PKG_DIR, "kitesurf_core.glue.js"));
+console.log("[build-wasm] minify kitesurf_core.js → kitesurf_core.glue.js");
+{
+  const rawGlue = readFileSync(resolve(PKG_DIR, "kitesurf_core.js"), "utf8");
+  const req = createRequire(import.meta.url);
+  const esbuild = req("../packages/page-script/node_modules/esbuild");
+  const minGlue = esbuild.transformSync(rawGlue, {
+    loader: "js",
+    format: "esm",
+    target: "esnext",
+    minify: true,
+  }).code;
+  writeFileSync(resolve(PKG_DIR, "kitesurf_core.glue.js"), minGlue);
+  const pct = (((rawGlue.length - minGlue.length) / rawGlue.length) * 100).toFixed(1);
+  console.log(`[build-wasm] glue minify: ${rawGlue.length} → ${minGlue.length} bytes (-${pct}%)`);
+}
 
 console.log("[build-wasm] emit kitesurf_core.glue.d.ts");
-const glueDts = `// Companion declaration for kitesurf_core.glue.js (verbatim copy of
+const glueDts = `// Companion declaration for kitesurf_core.glue.js (minified copy of
 // the wasm-bindgen JS glue). The Wrangler "Text" rule on **/*.glue.js
 // makes the import yield the file's contents as a string, which we
 // embed in the eval sandbox's module bundle.

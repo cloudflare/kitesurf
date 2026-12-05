@@ -163,6 +163,21 @@ export function discoverFontFaces(): void {
   }
 }
 
+/** Resolves initial style and layout (starting font/CSS-image fetches) without changing mode. */
+export function resolveInitialLayout(): void {
+  try {
+    const dom = geometryDom();
+    if (!dom) return;
+    if (typeof dom.discoverPendingImages === "function") {
+      dom.discoverPendingImages();
+    } else {
+      dom.flushStyles();
+    }
+  } catch {
+    invalidatePaintDom();
+  }
+}
+
 /** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
 export function loadFontFaces(request: FontLoadRequest): void {
   try {
@@ -231,11 +246,17 @@ export function setScrollOffset(
   cellW = 0,
   cellH = 0,
 ): { x: number; y: number } {
-  const size = documentScrollSize();
-  const maxY = Math.max(0, size.height - state.paintViewportH);
-  const maxX = Math.max(0, size.width - state.paintViewportW);
-  let nextX = Math.max(0, Math.min(maxX, Math.floor(Number(x) || 0)));
-  let nextY = Math.max(0, Math.min(maxY, Math.floor(Number(y) || 0)));
+  const rawX = Math.floor(Number(x) || 0);
+  const rawY = Math.floor(Number(y) || 0);
+  let nextX = 0;
+  let nextY = 0;
+  if (rawX > 0 || rawY > 0) {
+    const size = documentScrollSize();
+    const maxY = Math.max(0, size.height - state.paintViewportH);
+    const maxX = Math.max(0, size.width - state.paintViewportW);
+    nextX = Math.max(0, Math.min(maxX, rawX));
+    nextY = Math.max(0, Math.min(maxY, rawY));
+  }
   if (cellW > 0) nextX = state.scrollX + Math.trunc((nextX - state.scrollX) / cellW) * cellW;
   if (cellH > 0) nextY = state.scrollY + Math.trunc((nextY - state.scrollY) / cellH) * cellH;
   if (nextX !== state.scrollX || nextY !== state.scrollY) {

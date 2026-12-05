@@ -274,32 +274,34 @@ class HTMLVideoElement extends HTMLElement implements Idl.HTMLVideoElement {
   }
 }
 
+copyMediaMembers(HTMLAudioElement);
+copyMediaMembers(HTMLVideoElement);
 // Media loading follows the eager/lazy reflection used by images and iframes.
 // HTML leaves missing and invalid preload defaults to the UA; this uses metadata and auto.
 // https://html.spec.whatwg.org/#attr-media-preload
-defineReflectedEnumWithDefaults(
-  HTMLMediaElement.prototype,
-  "preload",
-  "preload",
-  ["none", "metadata", "auto"],
-  "metadata",
-  "auto",
-);
-defineReflectedEnumWithDefaults(
-  HTMLMediaElement.prototype,
-  "loading",
-  "loading",
-  ["eager", "lazy"],
-  "eager",
-  "eager",
-);
-defineReflectedString(HTMLMediaElement.prototype, "mediaGroup", "mediagroup");
-defineReflectedBoolean(HTMLMediaElement.prototype, "autoplay", "autoplay");
-defineReflectedBoolean(HTMLMediaElement.prototype, "loop", "loop");
-defineReflectedBoolean(HTMLMediaElement.prototype, "controls", "controls");
-defineReflectedBoolean(HTMLMediaElement.prototype, "defaultMuted", "muted");
-copyMediaMembers(HTMLAudioElement);
-copyMediaMembers(HTMLVideoElement);
+for (const cls of [HTMLMediaElement, HTMLAudioElement, HTMLVideoElement]) {
+  defineReflectedEnumWithDefaults(
+    cls.prototype,
+    "preload",
+    "preload",
+    ["none", "metadata", "auto"],
+    "metadata",
+    "auto",
+  );
+  defineReflectedEnumWithDefaults(
+    cls.prototype,
+    "loading",
+    "loading",
+    ["eager", "lazy"],
+    "eager",
+    "eager",
+  );
+  defineReflectedString(cls.prototype, "mediaGroup", "mediagroup");
+  defineReflectedBoolean(cls.prototype, "autoplay", "autoplay");
+  defineReflectedBoolean(cls.prototype, "loop", "loop");
+  defineReflectedBoolean(cls.prototype, "controls", "controls");
+  defineReflectedBoolean(cls.prototype, "defaultMuted", "muted");
+}
 defineReflectedUnsignedLong(HTMLVideoElement.prototype, "width", "width", 0);
 defineReflectedUnsignedLong(HTMLVideoElement.prototype, "height", "height", 0);
 defineReflectedUrl(HTMLVideoElement.prototype, "poster", "poster");

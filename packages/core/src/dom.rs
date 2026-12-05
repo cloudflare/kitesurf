@@ -7,6 +7,7 @@
 
 pub(crate) mod inner_text;
 pub(crate) mod scan;
+pub(crate) mod scan_fonts;
 pub(crate) mod tree;
 pub(crate) mod xml;
 pub(crate) mod mutate;

@@ -43,7 +43,7 @@ import {
   DEFAULT_TTY_CELL_HEIGHT_PX,
   DEFAULT_TTY_CELL_WIDTH_PX,
 } from "../tty/nav-params.ts";
-import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import { navigateSourceFromScan, navigateSourceOf } from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
 import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
@@ -101,7 +101,7 @@ import { nextRouteChunkUrls } from "../eval/next-route-chunks.ts";
 import { maySpeculate, prefetchBestEffort } from "../eval/speculative-prefetch.ts";
 import { scriptGateIsNoop } from "@kitesurf/script-gate";
 import {
-  scanPreloadScriptLinks,
+  preloadScriptsFromScan,
   startStylesheetPrefetch,
   type PrefetchedStylesheets,
 } from "../eval/prefetch-stylesheets.ts";
@@ -217,6 +217,7 @@ import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
   LoadCompletion,
   ReceivedUpstreamParams,
+  SameDocumentNavigationEvent,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { CdpMutation, ConsoleEntry, ExceptionEntry } from "@kitesurf/jsrpc-types/shared";
@@ -938,15 +939,19 @@ export const pageDomain = defineDomain("Page", {
       target.docCspReportOnly = null;
       target.docCharset = null;
       // Scan every document, synthetic origin included: the scan is what puts its scripts
-      // through the script gate and into the bundle.
-      target.docScan = scanDocument(html);
+      // through the script gate and into the bundle. Cap single-buffer UTF-8 staging to
+      // MAX_DOCUMENT_BYTES (at most 3 UTF-8 bytes per UTF-16 code unit).
+      const htmlUtf8 =
+        html.length * 3 <= MAX_DOCUMENT_BYTES ? new TextEncoder().encode(html) : undefined;
+      target.docScan = scanDocument(htmlUtf8 ?? html);
       target.title = target.docScan.title;
       ctx.browser.dedicatedWorkers.terminateTarget(target.targetId, "setDocumentContent");
       const {
         console: capturedConsole,
         cdpMutations,
         exceptions,
-      } = await pushNavigateToPageScript(ctx, target, html, url);
+        sameDocumentNavigations,
+      } = await pushNavigateToPageScript(ctx, target, html, url, false, htmlUtf8);
       teardownOopifStubs(target, "setDocumentContent", ctx);
       target.frames = new Map();
       target.frames.set(
@@ -958,6 +963,7 @@ export const pageDomain = defineDomain("Page", {
         }),
       );
       emitNavigationLifecycle(ctx, target, req.sessionId);
+      replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, url);
       emitExecutionContextCreated(ctx, target, req.sessionId);
       emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
       emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
@@ -1591,9 +1597,11 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
+      sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, html, blitzUrl);
     recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     emitNavigationLifecycle(ctx, target, req.sessionId);
+    replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, blitzUrl);
     emitExecutionContextCreated(ctx, target, req.sessionId);
     emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
@@ -1830,6 +1838,7 @@ async function navigatePage(
 
     const ct = resp.headers.get("content-type") ?? "text/html";
     let pageHtml: string;
+    let pageHtmlUtf8: Uint8Array;
     let networkBody: { body: string; length: number } | null = null;
     if (docKind === "html") {
       const read = await traceSpan(ctx.env.HOST_TRACER, "navigate.read_document_body", () =>
@@ -1852,11 +1861,13 @@ async function navigatePage(
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
+      const htmlUtf8 = new TextEncoder().encode(html);
+      pageHtmlUtf8 = htmlUtf8;
       target.docScan = traceSpan(
         ctx.env.HOST_TRACER,
         "navigate.scan_document",
-        () => scanDocument(html),
-        { bytes: html.length },
+        () => scanDocument(htmlUtf8),
+        { bytes: htmlUtf8.byteLength },
       );
       target.title = target.docScan.title;
       pageHtml = html;
@@ -1886,7 +1897,8 @@ async function navigatePage(
               : `<html><head></head><body><pre>${escapeHtml(text)}</pre></body></html>`;
       }
       releaseTargetDom(target);
-      target.docScan = scanDocument(wrapper);
+      pageHtmlUtf8 = new TextEncoder().encode(wrapper);
+      target.docScan = scanDocument(pageHtmlUtf8);
       target.html = wrapper;
       target.fallbackHtmlReleased = false;
       pageHtml = wrapper;
@@ -1947,7 +1959,16 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
-    } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate);
+      sameDocumentNavigations,
+    } = await pushNavigateToPageScript(
+      ctx,
+      target,
+      pageHtml,
+      finalUrl,
+      armedIframeGate,
+      pageHtmlUtf8,
+    );
+    replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
       releaseFallbackHtml(target);
@@ -2020,13 +2041,21 @@ async function pushNavigateToPageScript(
   html: string,
   url: string,
   owesIframeInstalls = false,
+  htmlUtf8?: Uint8Array,
 ): Promise<NavigatePushResult> {
   if (target.type !== "page") return { console: [] };
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   target.blankReady = gate;
   try {
-    return await pushNavigateToPageScriptInner(ctx, target, html, url, owesIframeInstalls);
+    return await pushNavigateToPageScriptInner(
+      ctx,
+      target,
+      html,
+      url,
+      owesIframeInstalls,
+      htmlUtf8,
+    );
   } finally {
     if (target.blankReady === gate) target.blankReady = null;
     release();
@@ -2038,6 +2067,31 @@ interface NavigatePushResult {
   phases?: Record<string, number>;
   cdpMutations?: CdpMutation[];
   exceptions?: ExceptionEntry[];
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
+}
+
+function replaySameDocumentNavigations(
+  ctx: DispatchCtx,
+  target: TargetState,
+  events: SameDocumentNavigationEvent[] | undefined,
+  isolateUrl: string,
+): void {
+  if (!events?.length) return;
+  for (const nav of events) {
+    handleUpstreamFrameEvent(
+      ctx,
+      target,
+      undefined,
+      "kitesurf.navigatedWithinDocument",
+      {
+        url: nav.url,
+        navigationType: nav.navigationType,
+        kind: nav.kind,
+        previousUrl: nav.previousUrl,
+      },
+      isolateUrl,
+    );
+  }
 }
 
 async function pushNavigateToPageScriptInner(
@@ -2046,8 +2100,9 @@ async function pushNavigateToPageScriptInner(
   html: string,
   url: string,
   owesIframeInstalls = false,
+  htmlUtf8?: Uint8Array,
 ): Promise<NavigatePushResult> {
-  const docScan = target.docScan ?? scanDocument(html);
+  const docScan = target.docScan ?? scanDocument(htmlUtf8 ?? html);
   const scriptBaseUrl = documentBaseUrl(url, docScan.baseHref);
   const preloadSeeds = modulePreloadSeeds(docScan.modulePreloads, scriptBaseUrl);
   target.wheelTeardownDepth += 1;
@@ -2135,6 +2190,7 @@ async function pushNavigateToPageScriptInner(
   try {
     stylesheetPrefetch = startStylesheetPrefetch({
       html,
+      scannedLinks: docScan.stylesheetLinks,
       baseUrl: scriptBaseUrl,
       pageUrl: url,
       pageOrigin: pageScriptOriginOf(url),
@@ -2196,9 +2252,10 @@ async function pushNavigateToPageScriptInner(
         if (resolved !== null) parserScriptUrls.add(resolved);
       }
     }
-    const preloadScriptUrls = scanPreloadScriptLinks(html, scriptBaseUrl).filter(
-      (u) => !parserScriptUrls.has(u) && !learnedUrls.includes(u),
-    );
+    const preloadScriptUrls = preloadScriptsFromScan(
+      docScan.preloadScripts ?? [],
+      scriptBaseUrl,
+    ).filter((u) => !parserScriptUrls.has(u) && !learnedUrls.includes(u));
     const learnedGate = learnedScriptGate(scriptGate);
     const earlySpeculativeUrls = [...learnedUrls, ...preloadScriptUrls];
     // Analyse each body as it lands so the bundle build does not rescan every
@@ -2593,6 +2650,7 @@ async function pushNavigateToPageScriptInner(
             pixelFree: ctx.browser.skipSpeculativeRaster,
             fontDefer: ctx.browser.fontDefer,
             fontProfile: ctx.browser.fontProfile,
+            fonts: docScan.fonts,
             userAgent: target.userAgentOverride || null,
             referrerPolicy: target.docReferrerPolicy ?? null,
             referrer: target.docReferrer ?? null,
@@ -2663,6 +2721,10 @@ async function pushNavigateToPageScriptInner(
     const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
     const ps = pendingPageScript;
     const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
+    const sentViewportWidth = target.viewportWidth;
+    const sentViewportHeight = target.viewportHeight;
+    const sentViewportMobile = target.viewportMobile;
+    const sentLayoutMode = target.layoutMode;
     const raNavStart = ctx.analytics.now();
     const summary = await traceSpan(ctx.env.HOST_TRACER, "init.pagescript_navigate", async (s) => {
       const tracer = ctx.env.HOST_TRACER;
@@ -2680,53 +2742,62 @@ async function pushNavigateToPageScriptInner(
           tracer.getSpanContext(),
         );
       }
-      const navPromise = ps.navigate(navigateSourceOf(html), url, {
-        cookies: initialCookies,
-        ...(traced ? { traced: true } : {}),
-        expectIframeInstalls: owesIframeInstalls,
-        ...(target.docCharset ? { charset: target.docCharset } : {}),
-        ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
-          ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
-          : {}),
-        ...(ctx.browser.ttyUaCss
-          ? {
-              ttyUaCss: ctx.browser.ttyUaCss,
-              ttyCellW: ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
-              ttyCellH: ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
-              ttyCss: ttyUaStylesheet(
-                ctx.browser.ttyUaCss,
-                ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
-                ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
-              ),
-            }
-          : ctx.browser.ttyKeyboard
-            ? { ttyCss: ttyFocusStylesheet }
+      const navPromise = ps.navigate(
+        docScan.fonts
+          ? navigateSourceFromScan(html, docScan.fonts, docScan.eventHandlerAttributes, htmlUtf8)
+          : navigateSourceOf(html),
+        url,
+        {
+          cookies: initialCookies,
+          ...(traced ? { traced: true } : {}),
+          expectIframeInstalls: owesIframeInstalls,
+          ...(target.docCharset ? { charset: target.docCharset } : {}),
+          ...((target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme) !== undefined
+            ? { darkColorScheme: target.emulatedDarkColorScheme ?? ctx.browser.darkColorScheme }
             : {}),
-        connectionId: ctx.connectionId,
-        mainFrameId: target.frameId,
-        cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
-        ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
-        ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
-        modulePreloadPins: preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
-        // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
-        scriptPolicy: {
-          cspHeaders: target.docCsp ? [target.docCsp] : [],
-          cspReportOnlyHeaders: target.docCspReportOnly ? [target.docCspReportOnly] : [],
-          metaCsp: target.docScan?.metaCsp ?? [],
+          ...(ctx.browser.ttyUaCss
+            ? {
+                ttyUaCss: ctx.browser.ttyUaCss,
+                ttyCellW: ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
+                ttyCellH: ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
+                ttyCss: ttyUaStylesheet(
+                  ctx.browser.ttyUaCss,
+                  ctx.browser.ttyCellH ?? DEFAULT_TTY_CELL_HEIGHT_PX,
+                  ctx.browser.ttyCellW ?? DEFAULT_TTY_CELL_WIDTH_PX,
+                ),
+              }
+            : ctx.browser.ttyKeyboard
+              ? { ttyCss: ttyFocusStylesheet }
+              : {}),
+          connectionId: ctx.connectionId,
+          mainFrameId: target.frameId,
+          cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+          ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
+          ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
+          modulePreloadPins: preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
+          // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
+          scriptPolicy: {
+            cspHeaders: target.docCsp ? [target.docCsp] : [],
+            cspReportOnlyHeaders: target.docCspReportOnly ? [target.docCspReportOnly] : [],
+            metaCsp: target.docScan?.metaCsp ?? [],
+          },
+          bindingNames:
+            ctx.browser.pendingBindings.size > 0
+              ? Array.from(ctx.browser.pendingBindings)
+              : undefined,
+          ...(target.viewportWidth != null && target.viewportHeight != null
+            ? {
+                viewportWidth: target.viewportWidth,
+                viewportHeight: target.viewportHeight,
+                viewportMobile: target.viewportMobile,
+              }
+            : {}),
+          ...(target.layoutMode && target.layoutMode !== "full"
+            ? { layoutMode: target.layoutMode }
+            : {}),
+          ...(earlyScene ? { earlyScene } : {}),
         },
-        bindingNames:
-          ctx.browser.pendingBindings.size > 0
-            ? Array.from(ctx.browser.pendingBindings)
-            : undefined,
-        ...(target.viewportWidth != null && target.viewportHeight != null
-          ? {
-              viewportWidth: target.viewportWidth,
-              viewportHeight: target.viewportHeight,
-              viewportMobile: target.viewportMobile,
-            }
-          : {}),
-        ...(earlyScene ? { earlyScene } : {}),
-      });
+      );
       ps.armAwaitLoad?.();
 
       const sum = await navPromise;
@@ -2811,7 +2882,16 @@ async function pushNavigateToPageScriptInner(
       });
     }
 
-    if (target.viewportWidth != null && target.viewportHeight != null) {
+    // Desktop viewport dimensions were already applied inside `ps.navigate`;
+    // only issue the follow-up RPC if mobile meta-viewport or concurrent resize applies.
+    if (
+      target.viewportWidth != null &&
+      target.viewportHeight != null &&
+      (target.viewportMobile === true ||
+        target.viewportWidth !== sentViewportWidth ||
+        target.viewportHeight !== sentViewportHeight ||
+        target.viewportMobile !== sentViewportMobile)
+    ) {
       try {
         await stubQueryDom(pendingPageScript, "setViewport", {
           width: target.viewportWidth,
@@ -2821,7 +2901,7 @@ async function pushNavigateToPageScriptInner(
       } catch {}
     }
 
-    if (target.layoutMode && target.layoutMode !== "full") {
+    if (target.layoutMode && target.layoutMode !== "full" && target.layoutMode !== sentLayoutMode) {
       try {
         await stubQueryDom(pendingPageScript, "setLayoutMode", {
           mode: target.layoutMode,
@@ -2871,6 +2951,7 @@ async function pushNavigateToPageScriptInner(
       phases: target.lastNavigatePhases ?? undefined,
       cdpMutations,
       exceptions: summary.exceptions,
+      sameDocumentNavigations: summary.sameDocumentNavigations,
     };
   } catch (err) {
     console.warn(

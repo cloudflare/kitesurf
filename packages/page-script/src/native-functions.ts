@@ -9,22 +9,109 @@ import { getInternalState } from "./internal-state.js";
 
 const nativeNames = new WeakMap<object, string>();
 const realToString = Function.prototype.toString;
-const REAL_NATIVE = /^function [\w$]+\(\) \{\s*\[native code\]\s*\}$/;
+const nativeReflectOwnKeys = Reflect.ownKeys;
+const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const nativeHasOwnProperty = Object.prototype.hasOwnProperty;
+const nativeDefineProperty = Object.defineProperty;
+const nativeArrayIsArray = Array.isArray;
+const nativeArrayBufferIsView = ArrayBuffer.isView;
+
+// Standard JS and platform built-ins that Kitesurf leaves untouched on globalThis.
+// Captured at module load before installGlobals() replaces any of them, so markEngineFunctions
+// skips walking thousands of already-native prototype methods.
+const UNMODIFIED_BUILTIN_NAMES = [
+  "Object",
+  "Function",
+  "Array",
+  "Number",
+  "Boolean",
+  "String",
+  "Symbol",
+  "BigInt",
+  "Math",
+  "Date",
+  "RegExp",
+  "Error",
+  "EvalError",
+  "RangeError",
+  "ReferenceError",
+  "SyntaxError",
+  "TypeError",
+  "URIError",
+  "AggregateError",
+  "Map",
+  "Set",
+  "WeakMap",
+  "WeakSet",
+  "WeakRef",
+  "FinalizationRegistry",
+  "Promise",
+  "Proxy",
+  "Reflect",
+  "JSON",
+  "Intl",
+  "Atomics",
+  "ArrayBuffer",
+  "SharedArrayBuffer",
+  "DataView",
+  "Int8Array",
+  "Uint8Array",
+  "Uint8ClampedArray",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float16Array",
+  "Float32Array",
+  "Float64Array",
+  "BigInt64Array",
+  "BigUint64Array",
+  "ReadableStream",
+  "WritableStream",
+  "TransformStream",
+  "ByteLengthQueuingStrategy",
+  "CountQueuingStrategy",
+  "CompressionStream",
+  "DecompressionStream",
+  "TextEncoder",
+  "TextDecoder",
+  "TextEncoderStream",
+  "TextDecoderStream",
+  "URLSearchParams",
+  "AbortController",
+  "SubtleCrypto",
+  "CryptoKey",
+  "DigestStream",
+  "FixedLengthStream",
+  "IdentityTransformStream",
+  "isFinite",
+  "isNaN",
+  "parseFloat",
+  "parseInt",
+  "decodeURI",
+  "decodeURIComponent",
+  "encodeURI",
+  "encodeURIComponent",
+  "escape",
+  "unescape",
+] as const;
+
+const unmodifiedBuiltins = new Set<unknown>();
+for (const key of UNMODIFIED_BUILTIN_NAMES) {
+  const value: unknown = Reflect.get(globalThis, key);
+  if ((typeof value === "object" && value !== null) || typeof value === "function") {
+    unmodifiedBuiltins.add(value);
+  }
+}
 
 function propertyName(key: string | symbol): string {
   return typeof key === "symbol" ? `[${key.description ?? ""}]` : key;
 }
 
-// A workerd built-in already prints the right thing under its own name; a bound copy prints
-// "function () { [native code] }" and is named "bound x", so it is ours.
+// Records the native display name without eagerly decompiling every function via realToString.
 export function markNative(fn: unknown, name: string, accessor = false): void {
   if (typeof fn !== "function" || nativeNames.has(fn)) return;
-  let src: string;
-  try {
-    src = realToString.call(fn);
-  } catch {
-    return;
-  }
   let own: string;
   try {
     own = typeof fn.name === "string" ? fn.name : "";
@@ -32,13 +119,12 @@ export function markNative(fn: unknown, name: string, accessor = false): void {
     return;
   }
   const bound = own.startsWith("bound ");
-  if (REAL_NATIVE.test(src) && own && !bound) return;
   const effective = accessor || !own || bound ? name : own;
   if (!effective) return;
   nativeNames.set(fn, effective);
   if (own !== effective) {
     try {
-      Object.defineProperty(fn, "name", { value: effective, configurable: true });
+      nativeDefineProperty(fn, "name", { value: effective, configurable: true });
     } catch {}
   }
 }
@@ -82,49 +168,63 @@ export function installNativeToString(): void {
   getInternalState().markRenamed = markRenamed;
 }
 
+// Walks each engine root eagerly before page scripts run, skipping unmodified V8 built-ins so
+// methods added later by page code on DOM prototypes or host objects are never misclassified.
 export function markEngineFunctions(roots: readonly unknown[]): void {
   const MAX_OBJECT_TRAVERSAL_DEPTH = 1;
   const MAX_PROTOTYPE_CHAIN_HOPS = 8;
   const seen = new Set<object>();
   const visit = (obj: unknown, depth: number): void => {
     if ((typeof obj !== "object" && typeof obj !== "function") || obj === null) return;
-    if (obj === Object.prototype || obj === Function.prototype || seen.has(obj)) return;
+    if (
+      obj === Object.prototype ||
+      obj === Function.prototype ||
+      unmodifiedBuiltins.has(obj) ||
+      seen.has(obj)
+    ) {
+      return;
+    }
     seen.add(obj);
+    const isFn = typeof obj === "function";
     let keys: (string | symbol)[];
     try {
-      keys = Reflect.ownKeys(obj);
+      keys = nativeReflectOwnKeys(obj);
     } catch {
       return;
     }
     for (const key of keys) {
+      if (isFn && (key === "length" || key === "name" || key === "prototype")) continue;
       try {
-        visitKey(obj, key, depth);
+        const d = nativeGetOwnPropertyDescriptor(obj, key);
+        if (d) visitDescriptor(propertyName(key), key, d, depth);
       } catch {}
     }
   };
-  const visitKey = (obj: object, key: string | symbol, depth: number): void => {
-    const d = Object.getOwnPropertyDescriptor(obj, key);
-    if (!d) return;
-    const name = propertyName(key);
+  const visitDescriptor = (
+    name: string,
+    key: string | symbol,
+    d: PropertyDescriptor,
+    depth: number,
+  ): void => {
     if (d.get) markNative(d.get, `get ${name}`, true);
     if (d.set) markNative(d.set, `set ${name}`, true);
-    const value = d.value;
+    const value: unknown = d.value;
     if (typeof value === "function") {
+      if (unmodifiedBuiltins.has(value)) return;
       markNative(value, name);
       if (key !== "constructor") visit(value, depth);
-      const proto = Object.prototype.hasOwnProperty.call(value, "prototype")
-        ? value.prototype
-        : null;
+      const proto: unknown = nativeHasOwnProperty.call(value, "prototype") ? value.prototype : null;
       visitChain(proto, depth);
     } else if (
       value &&
       typeof value === "object" &&
+      !unmodifiedBuiltins.has(value) &&
       depth < MAX_OBJECT_TRAVERSAL_DEPTH &&
-      !Array.isArray(value) &&
-      !ArrayBuffer.isView(value)
+      !nativeArrayIsArray(value) &&
+      !nativeArrayBufferIsView(value)
     ) {
       visit(value, depth + 1);
-      visitChain(Object.getPrototypeOf(value), depth + 1);
+      visitChain(nativeGetPrototypeOf(value), depth + 1);
     }
   };
   const visitChain = (proto: unknown, depth: number): void => {
@@ -132,7 +232,7 @@ export function markEngineFunctions(roots: readonly unknown[]): void {
       for (
         let prototype = proto, hops = 0;
         prototype && hops < MAX_PROTOTYPE_CHAIN_HOPS;
-        prototype = Object.getPrototypeOf(prototype), hops++
+        prototype = nativeGetPrototypeOf(prototype), hops++
       ) {
         visit(prototype, depth);
       }
@@ -141,7 +241,9 @@ export function markEngineFunctions(roots: readonly unknown[]): void {
   for (const root of roots) {
     visit(root, 0);
     try {
-      visitChain(Object.getPrototypeOf(root), 0);
+      if ((typeof root === "object" || typeof root === "function") && root !== null) {
+        visitChain(nativeGetPrototypeOf(root), 0);
+      }
     } catch {}
   }
 }

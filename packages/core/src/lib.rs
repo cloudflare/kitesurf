@@ -614,6 +614,11 @@ impl LayoutDirty {
     }
 }
 
+pub(crate) struct PinnedRectsCacheEntry {
+    pub(crate) key: (u32, u32, u32),
+    pub(crate) rects: Option<Vec<f64>>,
+}
+
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
 /// Dropping the handle releases that state; Boa fast-path references hold only weak links.
 #[wasm_bindgen]
@@ -643,6 +648,11 @@ pub struct DomHandle {
     /// Bumped by every resolve that succeeded (a panicked one leaves it), so a size
     /// poll can tell "nothing relaid out since I looked" without re-reading geometry.
     layout_epoch: Cell<u32>,
+    /// Cached `(layout_epoch, scroll_width, scroll_height)` for the root element so scroll ticks
+    /// do not re-walk the DOM tree while layout is unchanged.
+    root_scroll_excess: Cell<Option<(u32, f32, f32)>>,
+    /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
+    pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
     /// Resolves run so far: `[mutation-driven, animation-only]`. An animation-only resolve
     /// re-cascades every running animation with nothing else to show for it. Reported through
     /// Kitesurf.getMemoryStats.
@@ -789,6 +799,8 @@ impl DomHandle {
             animating: Cell::new(false),
             last_resolve_now: Cell::new(f64::NEG_INFINITY),
             layout_epoch: Cell::new(0),
+            root_scroll_excess: Cell::new(None),
+            pinned_rects_cache: RefCell::new(None),
             resolve_counts: Cell::new([0, 0]),
             #[cfg(test)]
             style_passes: std::cell::Cell::new(0),
@@ -973,33 +985,26 @@ impl DomHandle {
         use blitz_traits::shell::Viewport;
         let _ks_span = tracing::info_span!("wasm.prepare_for_paint", width, height).entered();
 
-        {
-            let mut doc = match self.doc.try_borrow_mut() {
-                Ok(d) => d,
-                Err(_) => return 0,
-            };
-            let current = doc.as_ref().viewport();
-            if current.window_size != (width, height) || current.scale_f64() != 1.0 {
-                doc.as_mut().set_viewport(Viewport::new(
-                    width,
-                    height,
-                    1.0,
-                    emulated_color_scheme(),
-                ));
-            }
-        }
-        self.layout_dirty.set(true);
-
-        let prev = self.layout_mode.get();
-        if prev != LayoutMode::Full {
-            self.layout_mode.set(LayoutMode::Full);
-        }
-
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return 0;
         };
-        clear_unstyled_cascade(&mut doc)
+        let mut changed = false;
+        let current = doc.as_ref().viewport();
+        if current.window_size != (width, height) || current.scale_f64() != 1.0 {
+            doc.as_mut()
+                .set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
+            changed = true;
+        }
+        if self.layout_mode.get() != LayoutMode::Full {
+            self.layout_mode.set(LayoutMode::Full);
+            changed = true;
+        }
+        let cleared = clear_unstyled_cascade(&mut doc);
+        drop(doc);
+        if changed || cleared > 0 {
+            self.layout_dirty.set(true);
+        }
+        cleared
     }
 
     fn flush_slot_assignments(&self) {
@@ -1009,19 +1014,18 @@ impl DomHandle {
     }
 
     fn resolve_until_images_settle(&self) {
-        let count_pending = || match self.doc.try_borrow() {
-            Ok(d) => d.as_ref().pending_images_count(),
-            Err(_) => 0,
-        };
         const MAX_RESOURCE_SETTLE_PASSES: usize = 3;
-        let mut prev_pending = count_pending();
         for _ in 0..MAX_RESOURCE_SETTLE_PASSES {
+            self.net_provider.take_sync_layout_resource_delivered();
             self.ensure_layout();
-            let pending = count_pending();
-            if pending == 0 || pending == prev_pending {
+            if let Ok(mut d) = self.doc.try_borrow_mut() {
+                // Drain synchronous data: URI responses dispatched during resolve
+                // (CSS background/mask layers update in place without layout damage).
+                d.as_mut().handle_messages();
+            }
+            if !self.net_provider.take_sync_layout_resource_delivered() {
                 break;
             }
-            prev_pending = pending;
             self.layout_dirty.set(true);
         }
     }
@@ -1171,10 +1175,20 @@ impl DomHandle {
         None
     }
 
-    /// Restyles without layout, which also starts fetching the web fonts the styles use.
+    /// Restyles without layout when pending `@font-face` rules could be triggered.
     #[wasm_bindgen(js_name = "flushStyles")]
     pub fn flush_styles(&self) {
-        self.ensure_style();
+        if self.layout_mode.get() == LayoutMode::Off {
+            return;
+        }
+        let has_pending = self
+            .doc
+            .try_borrow_mut()
+            .map(|mut doc| doc.as_mut().prepare_pending_font_faces())
+            .unwrap_or(false);
+        if has_pending {
+            self.ensure_style();
+        }
     }
 
     /// `document.fonts.load(font, text)`: fetch the pending faces matching the requested families,

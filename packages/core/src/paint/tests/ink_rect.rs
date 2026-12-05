@@ -111,6 +111,24 @@ fn pinned_rects_follow_the_page_scroll() {
         None,
         "a fixed background cannot be shifted"
     );
+
+    let fixed_only = DomHandle::new(
+        r#"<!DOCTYPE html><body style="margin:0;height:2000px"><div id="f" style="position:fixed;top:0;left:0;width:300px;height:40px"></div>"#,
+        "https://example.com/",
+    );
+    fixed_only.set_viewport(800, 600);
+    fixed_only.resolve_layout();
+    let f_only = fixed_only.query_selector("#f").unwrap() as f64;
+    assert_eq!(
+        fixed_only.pinned_rects(),
+        Some(vec![f_only, 0.0, 0.0, 300.0, 40.0])
+    );
+    fixed_only.set_page_scroll(0.0, 700.0);
+    assert_eq!(
+        fixed_only.pinned_rects(),
+        Some(vec![f_only, 0.0, 700.0, 300.0, 40.0]),
+        "fixed-only pinned rects must track page scroll without sticky nodes"
+    );
 }
 
 fn pinned_rect_of(style: &str) -> Option<Vec<f64>> {

@@ -310,14 +310,24 @@ export function releaseNavigateSource(source: NavigateSource): void {
 
 /** `html` as UTF-8 with the scans PageScript runs before the parse. */
 export function navigateSourceOf(html: string): NavigateSource {
+  return navigateSourceFromScan(html, scanSourceFonts(html), /\son\w+\s*=/i.test(html));
+}
+
+/** Builds a `NavigateSource` from a pre-computed Rust `DocScan` and optional UTF-8 buffer. */
+export function navigateSourceFromScan(
+  html: string,
+  fonts: SourceFontScan,
+  eventHandlerAttributes: boolean,
+  preEncodedUtf8?: Uint8Array,
+): NavigateSource {
   const encoder = new TextEncoder();
-  const utf8 = encoder.encode(html);
+  const utf8 = preEncodedUtf8 ?? encoder.encode(html);
   const doctype = sourceDoctypeOf(html);
 
   return {
     utf8,
-    fonts: scanSourceFonts(html),
-    eventHandlerAttributes: /\son\w+\s*=/i.test(html),
+    fonts,
+    eventHandlerAttributes,
     doctype: doctype
       ? { markup: doctype.markup, utf8End: encoder.encode(html.slice(0, doctype.end)).length }
       : null,
