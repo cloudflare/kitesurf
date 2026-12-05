@@ -610,9 +610,9 @@ impl DomHandle {
             scroll.y.to_bits(),
         );
         if let Ok(cache) = self.pinned_rects_cache.try_borrow() {
-            if let Some((cached_key, cached)) = cache.as_ref() {
-                if *cached_key == cache_key {
-                    let result = cached.clone();
+            if let Some(entry) = cache.as_ref() {
+                if entry.key == cache_key {
+                    let result = entry.rects.clone();
                     drop(cache);
                     return result;
                 }
@@ -658,7 +658,10 @@ impl DomHandle {
         .flatten();
         drop(doc);
         if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
-            *cache = Some((cache_key, computed.clone()));
+            *cache = Some(crate::PinnedRectsCacheEntry {
+                key: cache_key,
+                rects: computed.clone(),
+            });
             drop(cache);
         }
         computed

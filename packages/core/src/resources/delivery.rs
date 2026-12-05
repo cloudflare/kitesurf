@@ -127,26 +127,35 @@ impl DomHandle {
     /// https://drafts.csswg.org/selectors-4/#the-hover-pseudo
     #[wasm_bindgen(js_name = "setHoverAt")]
     pub fn set_hover_at(&self, x: f32, y: f32) -> bool {
-        self.doc.try_borrow_mut().is_ok_and(|mut d| {
+        let needs_restyle = self.doc.try_borrow_mut().is_ok_and(|mut d| {
             let prev = d.as_ref().get_hover_node_id();
             if !d.as_mut().set_hover_to(x, y) {
                 return false;
             }
             let next = d.as_ref().get_hover_node_id();
             // `set_hover_to` only snapshots nodes when a stylesheet rule depends
-            // on `:hover`. Checking `prev`/`next` (and parent for text nodes)
-            // avoids paint invalidation on pages with no `:hover` rules.
+            // on `:hover`. Walking ancestors catches descendant selectors like
+            // `div:hover button` while skipping pages with no `:hover` rules.
             let doc = d.as_ref();
-            let snapshotted = |id| {
-                doc.get_node(id).is_some_and(|n| {
-                    n.has_snapshot()
-                        || n.parent_id()
-                            .and_then(|pid| doc.get_node(pid))
-                            .is_some_and(|p| p.has_snapshot())
-                })
+            let has_snapshotted_ancestor = |start| {
+                let mut cur = Some(start);
+                while let Some(id) = cur {
+                    let Some(node) = doc.get_node(id) else {
+                        break;
+                    };
+                    if node.has_snapshot() {
+                        return true;
+                    }
+                    cur = node.parent_id();
+                }
+                false
             };
-            prev.is_some_and(snapshotted) || next.is_some_and(snapshotted)
-        })
+            prev.is_some_and(has_snapshotted_ancestor) || next.is_some_and(has_snapshotted_ancestor)
+        });
+        if needs_restyle {
+            self.layout_dirty.set(true);
+        }
+        needs_restyle
     }
 
     /// Settle a pending fetch with an empty body.

@@ -217,6 +217,7 @@ import type { ParentScriptDescriptor, DocScan } from "../wasm.ts";
 import type {
   LoadCompletion,
   ReceivedUpstreamParams,
+  SameDocumentNavigationEvent,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { CdpMutation, ConsoleEntry, ExceptionEntry } from "@kitesurf/jsrpc-types/shared";
@@ -949,6 +950,7 @@ export const pageDomain = defineDomain("Page", {
         console: capturedConsole,
         cdpMutations,
         exceptions,
+        sameDocumentNavigations,
       } = await pushNavigateToPageScript(ctx, target, html, url, false, htmlUtf8);
       teardownOopifStubs(target, "setDocumentContent", ctx);
       target.frames = new Map();
@@ -961,6 +963,7 @@ export const pageDomain = defineDomain("Page", {
         }),
       );
       emitNavigationLifecycle(ctx, target, req.sessionId);
+      replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, url);
       emitExecutionContextCreated(ctx, target, req.sessionId);
       emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
       emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
@@ -1594,9 +1597,11 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
+      sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, html, blitzUrl);
     recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     emitNavigationLifecycle(ctx, target, req.sessionId);
+    replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, blitzUrl);
     emitExecutionContextCreated(ctx, target, req.sessionId);
     emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
@@ -1954,6 +1959,7 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
+      sameDocumentNavigations,
     } = await pushNavigateToPageScript(
       ctx,
       target,
@@ -1962,6 +1968,7 @@ async function navigatePage(
       armedIframeGate,
       pageHtmlUtf8,
     );
+    replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
       releaseFallbackHtml(target);
@@ -2060,6 +2067,31 @@ interface NavigatePushResult {
   phases?: Record<string, number>;
   cdpMutations?: CdpMutation[];
   exceptions?: ExceptionEntry[];
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
+}
+
+function replaySameDocumentNavigations(
+  ctx: DispatchCtx,
+  target: TargetState,
+  events: SameDocumentNavigationEvent[] | undefined,
+  isolateUrl: string,
+): void {
+  if (!events?.length) return;
+  for (const nav of events) {
+    handleUpstreamFrameEvent(
+      ctx,
+      target,
+      undefined,
+      "kitesurf.navigatedWithinDocument",
+      {
+        url: nav.url,
+        navigationType: nav.navigationType,
+        kind: nav.kind,
+        previousUrl: nav.previousUrl,
+      },
+      isolateUrl,
+    );
+  }
 }
 
 async function pushNavigateToPageScriptInner(
@@ -2919,6 +2951,7 @@ async function pushNavigateToPageScriptInner(
       phases: target.lastNavigatePhases ?? undefined,
       cdpMutations,
       exceptions: summary.exceptions,
+      sameDocumentNavigations: summary.sameDocumentNavigations,
     };
   } catch (err) {
     console.warn(

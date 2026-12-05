@@ -89,10 +89,9 @@ fn is_rtl(node: &Node) -> bool {
         .is_some_and(|styles| styles.clone_direction() == Direction::Rtl)
 }
 
-// Compute a child's transformed scrollable overflow end in its parent's
-// padding-box logical space (inline mirrored for RTL, block), matching Taffy's
-// scrollable overflow rectangle. Returns `((right, bottom), has_unclipped_transform)`
-// in one bottom-up pass so we never re-scan subtrees per depth level.
+// Compute a child's transformed scrollable overflow end in parent padding-box logical space
+// (inline mirrored for RTL, block), returning `((right, bottom), has_unclipped_transform)` in
+// one bottom-up pass without re-scanning subtrees.
 // https://drafts.csswg.org/css-overflow-3/#scrollable
 fn transformed_child_overflow_end(
     doc: &BaseDocument,

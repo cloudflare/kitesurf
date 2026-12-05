@@ -325,13 +325,12 @@ pub(crate) fn contains_mono_face(text: &str) -> bool {
                     return true;
                 }
             }
-            b'd' | b'D' => {
+            b'd' | b'D'
                 if i + 7 <= len
                     && bytes[i + 1].eq_ignore_ascii_case(&b'm')
-                    && match_dm_mono(&bytes[i + 2..])
-                {
-                    return true;
-                }
+                    && match_dm_mono(&bytes[i + 2..]) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -358,7 +357,7 @@ fn match_dm_mono(rest: &[u8]) -> bool {
     saw_sep && j + 4 <= rest.len() && rest[j..j + 4].eq_ignore_ascii_case(b"mono")
 }
 
-/// Scans match starts in `text[min_match..limit]` while tracking lookbehind from 0 and lookahead to end.
+/// Scans match starts in `text[min_match..limit]` with lookbehind from 0 and lookahead to end.
 fn contains_serif_hint_range(text: &str, min_match: usize, limit: usize) -> bool {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -445,10 +444,11 @@ fn contains_serif_hint_range(text: &str, min_match: usize, limit: usize) -> bool
                     return true;
                 }
             }
-            b'r' if i >= min_match && word_before => {
-                if match_two_words(bytes, i, b"roboto", b"slab") {
-                    return true;
-                }
+            b'r' if i >= min_match
+                && word_before
+                && match_two_words(bytes, i, b"roboto", b"slab") =>
+            {
+                return true;
             }
             _ => {}
         }

@@ -98,6 +98,13 @@ export interface NavigateOptions {
   earlyScene?: { producer?: "client" };
 }
 
+export interface SameDocumentNavigationEvent {
+  url: string;
+  navigationType: "fragment" | "historyApi" | "other";
+  kind: string;
+  previousUrl: string;
+}
+
 export interface NavigateSummary extends Partial<JsWindowDrain> {
   readyState?: "interactive";
   title: string;
@@ -109,6 +116,7 @@ export interface NavigateSummary extends Partial<JsWindowDrain> {
   phases?: Record<string, number>;
   bundleExec?: string[];
   fontDegradedReads?: number;
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
 }
 
 export interface LoadCompletion extends JsWindowDrain {
