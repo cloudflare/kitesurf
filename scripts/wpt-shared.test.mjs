@@ -3,10 +3,13 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
+  anyJsScopes,
   EXPECT_FILE,
   rebaseline,
   reclassifiedErrors,
@@ -25,6 +28,23 @@ test("referenceUrlForVariant appends the test's variant as the WPT manifest does
   assert.equal(referenceUrlForVariant(ref, "/css/x/render.html?a=1&b=2"), `${ref}?a=1&b=2`);
   assert.equal(referenceUrlForVariant(ref, "/css/x/render.html#frag"), `${ref}#frag`);
   assert.equal(referenceUrlForVariant(ref, "/css/x/render.html?a#b"), `${ref}?a#b`);
+});
+
+test("anyJsScopes follows WPT's .any.js globals for the window and dedicated workers", () => {
+  const dir = mkdtempSync(join(tmpdir(), "any-js-"));
+  const scopes = (meta) => {
+    const path = join(dir, "t.any.js");
+    writeFileSync(path, `${meta}\ntest(() => {});\n`);
+    return [...anyJsScopes(path)].sort();
+  };
+  assert.deepEqual(scopes(""), ["dedicatedworker", "window"]);
+  assert.deepEqual(scopes("// META: global=window"), ["window"]);
+  assert.deepEqual(scopes("// META: global=window,worker"), ["dedicatedworker", "window"]);
+  assert.deepEqual(scopes("// META: global=dedicatedworker-module,sharedworker"), []);
+  assert.deepEqual(scopes("// META: global=window\n// META: global=dedicatedworker"), [
+    "dedicatedworker",
+    "window",
+  ]);
 });
 
 test("stringifyAsciiJSON escapes every non-ASCII code unit and round-trips", () => {

@@ -409,17 +409,24 @@ export function discoverWptTests(prefix) {
       if (/-mismatch\.x?html?$/.test(name)) continue;
       if (name === "META.yml" || name === ".gitignore") continue;
       if (/\.(headers|ini|lock|md|yaml|yml|py)$/.test(name)) continue;
-      let urlName = null;
+      let urlNames = [];
       let variantSource = null;
       if (/\.html$/.test(name) || /\.xhtml$/.test(name) || /\.htm$/.test(name)) {
         if (!isRunnableWptDocument(full, name)) continue;
-        urlName = name;
+        urlNames = [name];
         variantSource = "html";
       } else if (/\.any\.js$/.test(name)) {
-        urlName = name.replace(/\.any\.js$/, ".any.html");
+        const scopes = anyJsScopes(full);
+        if (scopes.has("window")) urlNames.push(name.replace(/\.any\.js$/, ".any.html"));
+        if (scopes.has("dedicatedworker")) {
+          urlNames.push(name.replace(/\.any\.js$/, ".any.worker.html"));
+        }
         variantSource = "js";
       } else if (/\.window\.js$/.test(name)) {
-        urlName = name.replace(/\.window\.js$/, ".window.html");
+        urlNames = [name.replace(/\.window\.js$/, ".window.html")];
+        variantSource = "js";
+      } else if (/\.worker\.js$/.test(name)) {
+        urlNames = [name.replace(/\.worker\.js$/, ".worker.html")];
         variantSource = "js";
       } else {
         continue;
@@ -427,15 +434,40 @@ export function discoverWptTests(prefix) {
       const rel = full.slice(WPT_ROOT.length);
       const dirPart = rel.slice(0, -name.length);
       const variants = wptFileVariants(full, variantSource);
-      if (variants.length) {
-        for (const v of variants) out.push(dirPart + urlName + v);
-      } else {
-        out.push(dirPart + urlName);
+      for (const urlName of urlNames) {
+        if (variants.length) {
+          for (const v of variants) out.push(dirPart + urlName + v);
+        } else {
+          out.push(dirPart + urlName);
+        }
       }
     }
   }
   walk(root);
   return out.sort();
+}
+
+// The scopes Kitesurf runs a .any.js test in: WPT's default is a window and a dedicated worker,
+// and `// META: global=` lists replace it. `worker` covers every worker kind
+// (tools/manifest/sourcefile.py); shared and service workers are out of scope.
+/** @param {string} path @returns {Set<string>} */
+export function anyJsScopes(path) {
+  let src;
+  try {
+    src = readFileSync(path, "utf8");
+  } catch {
+    return new Set(["window", "dedicatedworker"]);
+  }
+  const listed = [...src.matchAll(/^\/\/\s*META:\s*global=(\S*)\s*$/gm)].flatMap((m) =>
+    m[1].split(","),
+  );
+  if (!listed.length) return new Set(["window", "dedicatedworker"]);
+  const scopes = new Set();
+  for (const global of listed) {
+    if (global === "window") scopes.add("window");
+    if (global === "worker" || global === "dedicatedworker") scopes.add("dedicatedworker");
+  }
+  return scopes;
 }
 
 function wptFileVariants(path, kind) {
