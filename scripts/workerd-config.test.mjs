@@ -32,6 +32,12 @@ export default {
       const type = asset.headers.get("content-type");
       return new Response(asset.status + " " + type + " " + (await asset.text()));
     }
+    if (request.headers.get("upgrade") === "websocket") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener("message", (event) => server.send("engine " + event.data));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return new Response("engine " + pathname);
   },
 };
@@ -55,7 +61,8 @@ const BASE_CONFIG = {
   },
 };
 
-const HEADERS = "/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n  ! X-Drop\n";
+const HEADERS =
+  "# Fonts — never change\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n  ! X-Drop\n";
 
 /** An image directory with a fake engine dist, a public/ tree and the engine's wrangler.jsonc. */
 const makeImage = function (t, { config = BASE_CONFIG, headers = HEADERS, files = {} } = {}) {
@@ -224,7 +231,8 @@ test(
   "the assets service serves public/ with _headers and sends the rest to the engine",
   { timeout: TEST_TIMEOUT_MS },
   async (t) => {
-    const root = makeImage(t, { files: { "public/_redirects": "/old.txt /a.txt 301\n" } });
+    const files = { "public/_redirects": "/old.txt /a.txt 301\n", "public/page.html": "page" };
+    const root = makeImage(t, { files });
     const generated = generate(root);
     assert.equal(generated.status, 0, generated.stderr);
     const { base } = await serve(t, root);
@@ -259,5 +267,28 @@ test(
     const viaBinding = (path) => fetch(`${base}/via-binding${path}`).then((r) => r.text());
     assert.equal(await viaBinding("/fonts/a.woff2"), "200 font/woff2 woff2");
     assert.equal(await viaBinding("/missing.txt"), "404 null ");
+
+    // The DevTools link: an `.html` path redirects to its extensionless form with its query.
+    const query = "?ws=127.0.0.1:8787/devtools/page/a%3FinitialUrl%3Dx";
+    const page = await fetch(`${base}/page.html${query}`, { redirect: "manual" });
+    assert.equal(page.status, 307);
+    assert.equal(page.headers.get("location"), `/page${query}`);
+    await page.body?.cancel();
+  },
+);
+
+test(
+  "the assets service passes WebSocket upgrades to the engine",
+  { timeout: TEST_TIMEOUT_MS },
+  async (t) => {
+    const root = makeImage(t);
+    assert.equal(generate(root).status, 0);
+    const { base } = await serve(t, root);
+    const socket = new WebSocket(`${base.replace("http:", "ws:")}/devtools/browser`);
+    t.after(() => socket.close());
+    await once(socket, "open");
+    socket.send("hello");
+    const [message] = await once(socket, "message");
+    assert.equal(message.data, "engine hello");
   },
 );
