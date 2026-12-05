@@ -18,7 +18,7 @@ and lazy NodeTree version tables, and release transient post-pass scratch.
  src/layout/inline/mod.rs    |    3 +-
  src/layout/list.rs          |    2 +-
  src/layout/paint_tree.rs    |   54 +-
- src/mutator.rs              |  116 ++--
+ src/mutator.rs              |  123 ++--
  src/node/attributes.rs      |  400 ++++++++++--
  src/node/element.rs         | 1194 +++++++++++++++++++++++++++--------
  src/node/mod.rs             |    7 +-
@@ -31,7 +31,7 @@ and lazy NodeTree version tables, and release transient post-pass scratch.
  src/stylo/dom.rs            |   11 +-
  src/stylo/traversal.rs      |    7 +-
  src/tree.rs                 |  251 ++++++--
- 23 files changed, 2764 insertions(+), 921 deletions(-)
+ 23 files changed, 2768 insertions(+), 924 deletions(-)
 
 diff --git a/src/document.rs b/src/document.rs
 index 0165232..2478675 100644
@@ -750,7 +750,7 @@ index 2ed9416..da5fb7d 100644
  
          let node = &mut self.nodes[node_id];
 diff --git a/src/mutator.rs b/src/mutator.rs
-index e7b3db7..1d52de0 100644
+index e7b3db7..d891be8 100644
 --- a/src/mutator.rs
 +++ b/src/mutator.rs
 @@ -20,7 +20,6 @@ use crate::{
@@ -903,7 +903,21 @@ index e7b3db7..1d52de0 100644
      }
  
      pub fn remove_and_drop_all_children(&mut self, node_id: NodeId) {
-@@ -1728,13 +1713,10 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -1607,9 +1592,10 @@ impl<'doc> DocumentMutator<'doc> {
+             }
+         }
+ 
+-        // Snapshot form_nodes so we can both reset_form_owner
+-        // and sync_select_label without double-draining the set.
+-        let form_ids: Vec<NodeId> = self.form_nodes.drain().collect();
++        // Snapshot form_nodes in deterministic slab order so synthetic
++        // `<select>` label text nodes receive stable NodeIds across runs.
++        let mut form_ids: Vec<NodeId> = self.form_nodes.drain().collect();
++        form_ids.sort_unstable();
+         for &id in &form_ids {
+             self.doc.reset_form_owner(id);
+         }
+@@ -1728,13 +1714,10 @@ impl<'doc> DocumentMutator<'doc> {
      /// each descendant derives its own from its traversal parent, so no id node walks its
      /// ancestors.
      fn reindex_subtree_ids(&mut self, node_id: NodeId, in_shadow: bool) {
@@ -921,7 +935,7 @@ index e7b3db7..1d52de0 100644
          }
  
          // A shadow root's parent is its host, so it shares the host's containment.
-@@ -1777,10 +1759,8 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -1777,10 +1760,8 @@ impl<'doc> DocumentMutator<'doc> {
              }
  
              // If the node has an "id" attribute, store it in the ID map.
@@ -934,7 +948,7 @@ index e7b3db7..1d52de0 100644
              }
  
              let node = &mut doc.nodes[node_id];
-@@ -1904,9 +1884,7 @@ impl<'doc> DocumentMutator<'doc> {
+@@ -1904,9 +1885,7 @@ impl<'doc> DocumentMutator<'doc> {
              }
  
              // If the node has an "id" attribute remove it from the ID map.
@@ -945,7 +959,7 @@ index e7b3db7..1d52de0 100644
  
              let node = &mut doc.nodes[node_id];
              let NodeData::Element(ref mut element) = node.data else {
-@@ -3566,7 +3544,7 @@ mod test {
+@@ -3566,7 +3545,7 @@ mod test {
                          Attribute::new(qual_name!("lang"), String::new()),
                      ]
                  };
@@ -954,7 +968,7 @@ index e7b3db7..1d52de0 100644
                      qual_name!("div"),
                      attrs,
                  ))));
-@@ -3936,7 +3914,7 @@ mod test {
+@@ -3936,7 +3915,7 @@ mod test {
      #[test]
      fn mutator_remove_disabled() {
          let mut document = BaseDocument::new(DocumentConfig::default());
@@ -963,7 +977,7 @@ index e7b3db7..1d52de0 100644
              qual_name!("button"),
              vec![Attribute::new(qual_name!("disabled"), "")],
          ))));
-@@ -3969,10 +3947,10 @@ mod test {
+@@ -3969,10 +3948,10 @@ mod test {
      #[test]
      fn base_epoch_moves_only_for_connected_base_changes() {
          let mut document = BaseDocument::new(DocumentConfig::default());
@@ -976,7 +990,7 @@ index e7b3db7..1d52de0 100644
              ElementData::new(qual_name!("div"), vec![]),
          )));
          let root = document.root_node().id();
-@@ -4015,7 +3993,7 @@ mod test {
+@@ -4015,7 +3994,7 @@ mod test {
              let attrs = href.map_or_else(Vec::new, |href| {
                  vec![Attribute::new(qual_name!("href"), href)]
              });
@@ -985,7 +999,7 @@ index e7b3db7..1d52de0 100644
                  name, attrs,
              ))))
          };
-@@ -4074,7 +4052,7 @@ mod test {
+@@ -4074,7 +4053,7 @@ mod test {
              ..Default::default()
          });
          let element = |document: &mut BaseDocument, name, attrs: Vec<Attribute>| {
@@ -994,7 +1008,7 @@ index e7b3db7..1d52de0 100644
                  name, attrs,
              ))))
          };
-@@ -4108,7 +4086,7 @@ mod test {
+@@ -4108,7 +4087,7 @@ mod test {
      #[test]
      fn mutator_set_disabled() {
          let mut document = BaseDocument::new(DocumentConfig::default());
@@ -1003,7 +1017,7 @@ index e7b3db7..1d52de0 100644
              qual_name!("button"),
              vec![],
          ))));
-@@ -4142,7 +4120,7 @@ mod test {
+@@ -4142,7 +4121,7 @@ mod test {
      #[test]
      fn mutator_set_disabled_invalid_node() {
          let mut document = BaseDocument::new(DocumentConfig::default());
