@@ -37,6 +37,7 @@ import {
   opts,
 } from "./state.js";
 import { scrollOffset } from "./layout/scroll.js";
+import { applyDeclarativeShadowRoots } from "./element/shadow.js";
 import {
   elemNs,
   xmlOwned,
@@ -1247,8 +1248,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
           const id = scripts[i]?._id;
           if (typeof id === "number") markWrittenScript(id);
         }
+        const inserted: NodeBase[] = [];
         while (tmp.firstChild) {
-          target.host.insertBefore(tmp.firstChild, target.before);
+          const child = tmp.firstChild;
+          inserted.push(child);
+          target.host.insertBefore(child, target.before);
+        }
+        // HTML document.write() parses with declarative shadow roots enabled.
+        // Run after insertion so a top-level `<template shadowrootmode>` attaches
+        // to `target.host` rather than the throwaway `tmp` wrapper.
+        let hasTopLevelDsd = false;
+        for (const child of inserted) {
+          if (child.nodeType !== ELEMENT_NODE) continue;
+          const el = child as Element;
+          if (el.localName === "template" && el.hasAttribute("shadowrootmode")) {
+            hasTopLevelDsd = true;
+          } else {
+            applyDeclarativeShadowRoots(el);
+          }
+        }
+        if (hasTopLevelDsd && target.host.nodeType === ELEMENT_NODE) {
+          applyDeclarativeShadowRoots(target.host as Element);
         }
       });
     } catch {}
@@ -1448,9 +1468,13 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   }
 
   get currentScript() {
-    const src = ksState().currentScriptSrc;
-    if (typeof src !== "string") return null;
     const st = ksState();
+    const src = st.currentScriptSrc;
+    if (typeof src !== "string") return null;
+    if (typeof st.currentScriptNodeId === "number" && st.currentScriptNodeId >= 0) {
+      const exact = elementFor(st.currentScriptNodeId);
+      if (exact) return exact;
+    }
     const bodyKey = st.currentScriptBodyKey;
     if (
       src === "" &&

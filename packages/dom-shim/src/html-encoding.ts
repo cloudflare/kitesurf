@@ -59,6 +59,13 @@ function parseCharsetFromContentType(contentType: string): string | null {
   return match?.[1] ?? null;
 }
 
+/** The encoding a Content-Type charset parameter names, or null when it is absent or unusable. */
+export function encodingFromContentType(contentType: string): string | null {
+  const label = parseCharsetFromContentType(contentType);
+  const encoding = label === null ? null : getEncoding(label);
+  return encoding === "replacement" ? null : encoding;
+}
+
 function sniffMetaEncoding(bytes: Uint8Array): string | null {
   const prefix = new NativeTextDecoder("latin1").decode(
     bytes.subarray(0, META_CHARSET_SNIFF_BYTES),
