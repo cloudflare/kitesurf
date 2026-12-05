@@ -73,7 +73,7 @@ test("a blob worker answers messages and sees a worker global", async ({ page })
   ]);
 });
 
-test("a data: worker runs, and importScripts throws", async ({ page }) => {
+test("a data: worker runs, and a relative importScripts URL is invalid there", async ({ page }) => {
   await setContent(page, "<p>x</p>");
   const reply = await page.evaluate(async () => {
     const source =
@@ -85,7 +85,107 @@ test("a data: worker runs, and importScripts throws", async ({ page }) => {
     worker.terminate();
     return data;
   });
-  expect(reply).toEqual([42, "NetworkError"]);
+  expect(reply).toEqual([42, "SyntaxError"]);
+});
+
+test("importScripts runs prefetched scripts in order, each time it is called", async ({ page }) => {
+  await setContent(page, "<p>x</p>");
+  const reply = await page.evaluate(async () => {
+    const blobUrl = (text: string) => URL.createObjectURL(new Blob([text]));
+    const a = blobUrl("var log = (self.log || []).concat('a'); function fromA() { return 'A'; }");
+    const b = blobUrl("log.push('b');");
+    const broken = blobUrl("var = ;");
+    const unnamed = blobUrl("log.push('unnamed');");
+    // nested calls late(), which its importer declares after the importScripts call.
+    const nested = blobUrl("self.fromNested = late();");
+    const importer = blobUrl(
+      `importScripts(${JSON.stringify(nested)}); function late() { return 'L'; }`,
+    );
+    const revoked = blobUrl("log.push('revoked');");
+    URL.revokeObjectURL(revoked);
+    const source = `
+      importScripts(${JSON.stringify(a)}, ${JSON.stringify(b)});
+      importScripts(${JSON.stringify(a)});
+      var errors = [];
+      try { importScripts(${JSON.stringify(broken)}); } catch (e) { errors.push(e.name); }
+      // A computed URL is never prefetched, so it fails like a script that did not load.
+      try { importScripts(${JSON.stringify(unnamed)} + ""); } catch (e) { errors.push(e.name); }
+      try { importScripts("http://[bad"); } catch (e) { errors.push(e.name); }
+      // A blob: URL cannot be a base, so a relative URL does not parse.
+      try { importScripts("lib.js"); } catch (e) { errors.push(e.name); }
+      // b runs before the script that failed to load stops the call.
+      try { importScripts(${JSON.stringify(b)}, ${JSON.stringify(revoked)}); } catch (e) { errors.push(e.name); }
+      importScripts(${JSON.stringify(importer)});
+      postMessage({ log: log, fromA: fromA(), fromNested: self.fromNested, errors: errors });`;
+    const worker = new Worker(blobUrl(source));
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({
+    log: ["a", "b", "a", "b"],
+    fromA: "A",
+    fromNested: "L",
+    errors: ["SyntaxError", "NetworkError", "SyntaxError", "SyntaxError", "NetworkError"],
+  });
+});
+
+test("importScripts loads a cross-origin script no-cors and mutes its errors", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const base = "https://ks-alt.invalid/__fixtures/worker-import-nocors/";
+    const source = `
+      var reply = {};
+      importScripts(${JSON.stringify(base + "lib.js")});
+      reply.lib = self.noCors;
+      try { importScripts(${JSON.stringify(base + "broken.js")}); } catch (e) { reply.broken = e.name; }
+      postMessage(reply);`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({ lib: "lib", broken: "NetworkError" });
+});
+
+test("a redirected worker imports relative to its final URL", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const worker = new Worker(
+      "/__fixtures/cors-redirect?to=" +
+        encodeURIComponent("/__fixtures/worker-imports-dir/main.js"),
+    );
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+      worker.onerror = () => resolve("error");
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual("dir");
+});
+
+test("an http worker imports scripts relative to its own URL", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const worker = new Worker("/__fixtures/worker-imports.js");
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({ lib: 42, nested: "boolean", order: ["lib", "nested"] });
 });
 
 test("an http worker loads from the page origin and fetches through the gateway", async ({

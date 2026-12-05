@@ -59,6 +59,7 @@ export { scriptSourceDigest } from "./digest.ts";
 export {
   extractTopLevelDecls,
   hasUseStrictDirective,
+  importScriptsLiterals,
   predeclareVarsHead,
   type TopLevelDeclScan,
 } from "./classic-scan.ts";

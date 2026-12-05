@@ -6,6 +6,7 @@
 
 import type {
   WorkerEventParams,
+  WorkerImportedScript,
   WorkerNavigatorInfo,
   WorkerUpstreamMessage,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
@@ -58,6 +59,8 @@ interface WorkerEntry {
 interface WorkerStart {
   url: string;
   source: string;
+  importBase: string;
+  imports: WorkerImportedScript[];
   name: string;
   origin: string;
   baseUrl: string;
@@ -86,6 +89,19 @@ function protocolOf(url: string): string {
   } catch {
     return "";
   }
+}
+
+function readImports(raw: unknown): WorkerImportedScript[] {
+  if (!Array.isArray(raw)) return [];
+  const imports: WorkerImportedScript[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const url: unknown = Reflect.get(item, "url");
+    const source: unknown = Reflect.get(item, "source");
+    const muted = Reflect.get(item, "muted") === true;
+    if (typeof url === "string" && typeof source === "string") imports.push({ url, source, muted });
+  }
+  return imports;
 }
 
 function readNavigator(raw: unknown): WorkerNavigatorInfo {
@@ -215,6 +231,8 @@ export class DedicatedWorkers {
       return;
     }
     const source = typeof params.source === "string" ? params.source : "";
+    const imports = readImports(params.imports);
+    const importBase = typeof params.importBase === "string" ? params.importBase : "";
     const name = typeof params.name === "string" ? params.name : "";
     const protocol = protocolOf(url);
     let origin: string;
@@ -265,6 +283,8 @@ export class DedicatedWorkers {
         this.startWorker(ctx, entry, {
           url,
           source,
+          importBase,
+          imports,
           name,
           origin,
           baseUrl,
@@ -294,7 +314,16 @@ export class DedicatedWorkers {
 
   /** Starts a worker that holds a lease, whether granted now or queued. */
   private startWorker(ctx: DispatchCtx, entry: WorkerEntry, start: WorkerStart): void {
-    const { url, source, name, origin, baseUrl, navigator: navigatorInfo } = start;
+    const {
+      url,
+      source,
+      importBase,
+      imports,
+      name,
+      origin,
+      baseUrl,
+      navigator: navigatorInfo,
+    } = start;
     const { owner, workerId, label } = entry;
     const target = owner.target;
     const caps = pageIsolateCaps(ctx.env, ctx.browser.isolateCapOverrides);
@@ -339,6 +368,7 @@ export class DedicatedWorkers {
           extraHeaders: effectiveExtraHeaders(target),
           cpuMs: caps.cpuMs,
           source,
+          imports,
           sandboxOutbound: ctx.browser.sandboxOutbound,
           onUpstream: (message) => this.fromWorker(entry, message),
         });
@@ -352,6 +382,8 @@ export class DedicatedWorkers {
           frameId: owner.frameId,
           cookieKey,
           timeOrigin,
+          importBase,
+          imports: imports.map(({ url: importUrl, muted }) => ({ url: importUrl, muted })),
         });
         if (entry.dead) return;
         if (reply.parseError) {

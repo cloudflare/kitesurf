@@ -13,7 +13,11 @@ import type {
 } from "./shared.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "./query-dom.ts";
 import type { RenderPort } from "./page-renderer.ts";
-import type { WorkerEventParams, WorkerNavigatorInfo } from "./dedicated-worker.ts";
+import type {
+  WorkerEventParams,
+  WorkerImportedScript,
+  WorkerNavigatorInfo,
+} from "./dedicated-worker.ts";
 import type { SandboxRestrictions } from "./sandbox.ts";
 import type { CommittedOrigin } from "./frame-origin.ts";
 
@@ -439,6 +443,8 @@ export interface UpstreamEvents {
     url: string;
     name: string;
     source: string;
+    importBase: string;
+    imports: WorkerImportedScript[];
     navigator: WorkerNavigatorInfo;
   };
   "kitesurf.workerPostMessage": { workerId: number; data: unknown };

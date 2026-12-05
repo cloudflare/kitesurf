@@ -648,6 +648,133 @@ export function predeclareVarsHead(
   return `(function (names) { for (var gi = 0; gi < names.length; gi++) { try { var gn = names[gi]; var gd = Object.getOwnPropertyDescriptor(${global}, gn); if (!gd) { ${absent} continue; } var gSwallows = (gd.get || gd.set) ? !gd.set : gd.writable === false; if (gSwallows && gd.configurable) Object.defineProperty(${global}, gn, { value: ${global}[gn], writable: true, enumerable: true, configurable: true }); } catch (ge) {} } })(${JSON.stringify(names)});`;
 }
 
+// The string-literal arguments of each `importScripts(...)` call, in source order, with escapes
+// decoded. A call with any other argument contributes only the literals before it. Like the scan
+// above, this is not a parser: a call inside a comment or a string is listed too.
+export function importScriptsLiterals(source: string): string[] {
+  // A hand-written scan rather than regular expressions, which backtrack on long runs of spaces.
+  const urls: string[] = [];
+  const name = "importScripts";
+  const length = source.length;
+  // The end of the comment or line starting at `from`. Each search remembers the span it found
+  // empty, so a call met again inside a comment does not search the same text twice.
+  const memo = (find: (from: number) => number) => {
+    let start = -1;
+    let found = -1;
+    return (from: number): number => {
+      if (from >= start && from <= found) return found;
+      start = from;
+      found = find(from);
+      return found;
+    };
+  };
+  const blockEnd = memo((from) => {
+    const close = source.indexOf("*/", from);
+    return close < 0 ? length : close;
+  });
+  const lineEnd = memo((from) => {
+    let at = from;
+    while (at < length && !/[\n\r\u2028\u2029]/.test(source.charAt(at))) at++;
+    return at;
+  });
+  // Skips whitespace and comments between tokens.
+  const skipGap = (at: number): number => {
+    for (;;) {
+      while (at < length && /\s/.test(source.charAt(at))) at++;
+      if (source.startsWith("/*", at)) {
+        at = Math.min(length, blockEnd(at + 2) + 2);
+      } else if (source.startsWith("//", at)) {
+        at = lineEnd(at);
+      } else {
+        return at;
+      }
+    }
+  };
+  for (let at = source.indexOf(name); at >= 0; at = source.indexOf(name, at + name.length)) {
+    if (at > 0 && /[\w$]/.test(source.charAt(at - 1))) continue;
+    let pos = skipGap(at + name.length);
+    if (source.charAt(pos) !== "(") continue;
+    pos++;
+    for (;;) {
+      const literal = readStringLiteral(source, skipGap(pos));
+      if (!literal) break;
+      pos = skipGap(literal.end);
+      const next = source.charAt(pos);
+      if (next !== "," && next !== ")") break;
+      urls.push(literal.value);
+      if (next === ")") break;
+      pos++;
+    }
+  }
+  return urls;
+}
+
+// A '…', "…" or `…` literal starting at `at`, decoded; null for anything else, including a
+// template with a substitution.
+function readStringLiteral(source: string, at: number): { value: string; end: number } | null {
+  const quote = source.charAt(at);
+  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
+  let value = "";
+  let pos = at + 1;
+  while (pos < source.length) {
+    const ch = source.charAt(pos);
+    if (ch === quote) return { value, end: pos + 1 };
+    if (quote === "`" && source.startsWith("${", pos)) return null;
+    if (quote !== "`" && (ch === "\n" || ch === "\r")) return null;
+    if (ch !== "\\") {
+      value += ch;
+      pos++;
+      continue;
+    }
+    const escape = readEscape(source, pos + 1);
+    if (!escape) return null;
+    value += escape.value;
+    pos = escape.end;
+  }
+  return null;
+}
+
+const SINGLE_ESCAPES = new Map([
+  ["n", "\n"],
+  ["r", "\r"],
+  ["t", "\t"],
+  ["b", "\b"],
+  ["f", "\f"],
+  ["v", "\v"],
+  ["0", "\0"],
+]);
+
+// The escape sequence after a backslash at `at`: a line continuation decodes to nothing.
+function readEscape(source: string, at: number): { value: string; end: number } | null {
+  const ch = source.charAt(at);
+  if (ch === "") return null;
+  if (ch === "\r") return { value: "", end: source.charAt(at + 1) === "\n" ? at + 2 : at + 1 };
+  if (/[\n\u2028\u2029]/.test(ch)) return { value: "", end: at + 1 };
+  const single = SINGLE_ESCAPES.get(ch);
+  if (single !== undefined && !(ch === "0" && /\d/.test(source.charAt(at + 1)))) {
+    return { value: single, end: at + 1 };
+  }
+  const hex = (digits: string): number | null =>
+    /^[0-9a-fA-F]+$/.test(digits) ? Number.parseInt(digits, 16) : null;
+  if (ch === "x") {
+    const code = hex(source.slice(at + 1, at + 3));
+    return code === null ? null : { value: String.fromCharCode(code), end: at + 3 };
+  }
+  if (ch === "u" && source.charAt(at + 1) === "{") {
+    // At most six hex digits, so an unclosed brace never searches the rest of the source.
+    const close = source.slice(at + 2, at + 9).indexOf("}");
+    const code = close < 0 ? null : hex(source.slice(at + 2, at + 2 + close));
+    if (code === null || code > 0x10ffff) return null;
+    return { value: String.fromCodePoint(code), end: at + 3 + close };
+  }
+  if (ch === "u") {
+    const code = hex(source.slice(at + 1, at + 5));
+    return code === null ? null : { value: String.fromCharCode(code), end: at + 5 };
+  }
+  if (/\d/.test(ch)) return null;
+  return { value: ch, end: at + 1 };
+}
+
 export function hasUseStrictDirective(source: string): boolean {
   const sourceLength = source.length;
   let position = 0;
