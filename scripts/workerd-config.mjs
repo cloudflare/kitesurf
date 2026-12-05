@@ -124,6 +124,12 @@ const text = (value) => {
   if (!/^[\x20-\x7e]*$/.test(value)) throw new Error(`not printable ASCII: ${value}`);
   return JSON.stringify(value);
 };
+/** JSON with every non-ASCII UTF-16 unit escaped, so control files may hold any text. */
+const asciiJson = (value) =>
+  JSON.stringify(value).replace(
+    /[^\x20-\x7e]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 const list = (items, indent) => items.map((item) => `\n${indent}${item},`).join("");
 
 const files = [];
@@ -164,7 +170,7 @@ const config :Workerd.Config = (
       name = "assets",
       assets = (
         path = ${text(`${root}/public`)},
-        config = ${text(JSON.stringify(assetsConfig))},
+        config = ${text(asciiJson(assetsConfig))},
         userWorker = (name = "kitesurf"),
       ),
     ),

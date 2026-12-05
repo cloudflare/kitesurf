@@ -1,4 +1,4 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary")
+load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
 load("//bazel:checks.bzl", "workspace_configs")
 load("//bazel:paths.bzl", "bin_relative")
 
