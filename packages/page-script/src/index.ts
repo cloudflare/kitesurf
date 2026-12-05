@@ -402,6 +402,11 @@ import {
   yieldToDuePageTasks,
 } from "./page-tasks.ts";
 import { installGlobals } from "./globals.ts";
+import {
+  createFramePerformance,
+  markDocumentPerformanceTiming,
+  type ResourceTimingSeed,
+} from "./performance.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
 
 import {
@@ -1291,6 +1296,18 @@ function __decorateContentWindow(contentWindow: any) {
       contentWindow[globalName] = pageGlobal[globalName];
     }
   }
+  // A child document has its own time origin, so it cannot share the parent's performance.
+  try {
+    const framePerformance = createFramePerformance();
+    if (framePerformance) {
+      Object.defineProperty(contentWindow, "performance", {
+        value: framePerformance,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  } catch {}
 }
 
 const iframeElementsByFrameId = new Map<string, unknown>();
@@ -2560,7 +2577,19 @@ const IFRAME_INSTALL_WAIT_MS = 5_000;
 
 const TLA_SETTLE_BUDGET_MS = 1_500;
 
+function markFramePerformanceLoad(iframeElement: any): void {
+  try {
+    const contentWindow: unknown = iframeElement?.__ks_iframeContentWindow;
+    if (contentWindow === null || typeof contentWindow !== "object") return;
+    const framePerformance: unknown = Reflect.get(contentWindow, "performance", contentWindow);
+    if (framePerformance === null || typeof framePerformance !== "object") return;
+    const mark: unknown = Reflect.get(framePerformance, "__ksMarkLoadEvent", framePerformance);
+    if (typeof mark === "function") Reflect.apply(mark, framePerformance, []);
+  } catch {}
+}
+
 function fireIframeLoad(iframeElement: any) {
+  markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
     if (!EventConstructor) return;
@@ -3753,6 +3782,36 @@ function logNavigateInput(source: NavigateSource, url: string): void {
   } catch {}
 }
 
+// The engine prefetches external scripts before the page parses, and the startup probe carries
+// the descriptors it baked. Both feed the page's Resource Timing entries so a script the page
+// can see in the DOM is also visible through performance.getEntriesByType("resource").
+function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
+  let base = pageUrl;
+  const documentBase = state.document?.baseURI;
+  if (typeof documentBase === "string" && documentBase.length > 0) base = documentBase;
+  const seeds: ResourceTimingSeed[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0) return;
+    let resolved: string;
+    try {
+      resolved = base ? new URL(value, base).toString() : new URL(value).toString();
+    } catch {
+      return;
+    }
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    seeds.push({ name: resolved, initiatorType: "script" });
+  };
+  for (const descriptor of startupScriptDescriptors) {
+    if (descriptor === null || typeof descriptor !== "object") continue;
+    // Resolve the author's src against the document base rather than the engine's rewritten
+    // resolvedSrc, which can name a baked registry file or the internal data origin.
+    add(descriptor.src);
+  }
+  return seeds;
+}
+
 export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   async fetch(_req: Request) {
     return new Response("PageScript", { status: 404 });
@@ -4237,7 +4296,18 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
     __ks_activateLabel = built.__ks_activateLabel;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
-    installGlobals(state.document, state.window, built);
+    const resourceTimings: ResourceTimingSeed[] = [];
+    {
+      const seenResourceNames = new Set<string>();
+      const addResourceTiming = (seed: ResourceTimingSeed): void => {
+        if (seenResourceNames.has(seed.name)) return;
+        seenResourceNames.add(seed.name);
+        resourceTimings.push(seed);
+      };
+      for (const seed of navigateOptions?.resourceTimings ?? []) addResourceTiming(seed);
+      for (const seed of startupResourceTimings(safeUrl)) addResourceTiming(seed);
+    }
+    installGlobals(state.document, state.window, built, { resourceTimings });
     startParserStylePreloads();
     preinstallStaticIframes();
     ksSpan("dom.mark_engine_functions", null, () =>
@@ -4570,10 +4640,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // Scroll to the fragment identifier; HTML browsing-the-web section.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html
     scrollToFragment(state.pageUrl);
+    markDocumentPerformanceTiming("domContentLoadedStart");
     dispatchLifecycle(state.document, "DOMContentLoaded", {
       bubbles: true,
       cancelable: false,
     });
+    markDocumentPerformanceTiming("domContentLoadedEnd");
 
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
@@ -4733,8 +4805,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       state.loadEventFired = true;
       state.setReadyState("complete");
+      markDocumentPerformanceTiming("domComplete");
       dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
+      markDocumentPerformanceTiming("loadStart");
       dispatchLifecycle(state.window, "load", { bubbles: false });
+      markDocumentPerformanceTiming("loadEnd");
       dispatchLifecycle(state.window, "pageshow", { bubbles: false });
 
       let postLoadPassCount = 0;

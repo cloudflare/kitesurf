@@ -221,6 +221,9 @@ export interface KitesurfInternals {
   // The running animation frame's timestamp, in epoch ms, until the frame's task ends.
   // Document timelines read it so they agree with the rAF callbacks' timestamp.
   animationFrameTimeMs?: number;
+  // Epoch ms that performance.now() counts from, set when the performance timeline installs.
+  // rAF callbacks and document timelines subtract it so all three share one clock.
+  pageTimeOriginMs?: number;
   jsSpanEnter?: (op: string, bytes: number, detail: string) => number;
   jsSpanExit?: (slot: number) => void;
   // In lazy font mode, upgrades to the full fonts so text shaped outside layout (canvas, SVG)
