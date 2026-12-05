@@ -14,7 +14,7 @@ export declare const scriptDescriptors: Array<{
   kind: "classic" | "module";
   defer: boolean;
   async: boolean;
-  body: string;
+  bodyLength?: number;
   prefetchedLength?: number;
   prefetchError?: string;
 }>;
@@ -41,3 +41,4 @@ export declare const lagWatchdog: boolean;
 export declare const csp: string[];
 export declare const metaCsp: string[];
 export declare const insertedBaked: Array<{ url: string; module: string; digest: string }>;
+export declare const inlinedFonts: Record<string, ArrayBuffer | undefined>;

@@ -109,7 +109,7 @@ export interface OutboundProps {
 
 const ASSET_SENTINEL_HOST = "kitesurf-fonts";
 
-const ASSET_CACHE_MAX_ENTRY_BYTES = 1_048_576;
+const ASSET_CACHE_MAX_ENTRY_BYTES = 2_097_152;
 const ASSET_CACHE_MAX_TOTAL_BYTES = 4_194_304;
 const assetCache = new Map<string, Uint8Array>();
 let assetCacheBytes = 0;
@@ -134,6 +134,13 @@ function assetCacheStore(path: string, bytes: Uint8Array): void {
 
 export function assetCacheRetainedBytes(): number {
   return assetCacheBytes;
+}
+
+export function getCachedAssetBuffer(path: string): ArrayBuffer | undefined {
+  const bytes = assetCache.get(path);
+  if (!bytes) return undefined;
+  // Return an isolated copy so loader data modules cannot alias or detach assetCache.
+  return bytes.slice().buffer;
 }
 
 const EGRESS_HEADERS_TIMEOUT_MS = 10_000;

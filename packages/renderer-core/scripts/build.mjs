@@ -9,10 +9,12 @@ import {
   existsSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { delimiter, dirname, extname, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import { getWasmBindgen } from "../../../scripts/get-wasm-bindgen.mjs";
@@ -200,10 +202,23 @@ if (WASM_OPT && existsSync(WASM_OPT)) {
   console.log(`[renderer-core] wasm-opt not found at ${WASM_OPT}; skipping`);
 }
 
-renameSync(resolve(PKG_DIR, "renderer_core.js"), OUT_GLUE);
+{
+  const rawGluePath = resolve(PKG_DIR, "renderer_core.js");
+  const rawGlue = readFileSync(rawGluePath, "utf8");
+  const req = createRequire(import.meta.url);
+  const esbuild = req("../../page-script/node_modules/esbuild");
+  const minGlue = esbuild.transformSync(rawGlue, {
+    loader: "js",
+    format: "esm",
+    target: "esnext",
+    minify: true,
+  }).code;
+  writeFileSync(OUT_GLUE, minGlue);
+  rmSync(rawGluePath, { force: true });
+}
 writeFileSync(
   OUT_GLUE_DTS,
-  `// Companion declaration for renderer_core.glue.js (verbatim copy of
+  `// Companion declaration for renderer_core.glue.js (minified copy of
 // the wasm-bindgen JS glue). The Wrangler "Text" rule on **/*.glue.js
 // makes the import yield the file's contents as a string, which the
 // engine embeds in the renderer isolate's module bundle.
