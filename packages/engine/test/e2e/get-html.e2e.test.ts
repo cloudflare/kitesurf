@@ -87,3 +87,36 @@ test("setHTMLUnsafe attaches declarative shadow roots that innerHTML leaves as t
     roundTrip: true,
   });
 });
+
+test("setHTMLUnsafe leaves a top-level declarative template as a child", async ({ page }) => {
+  await setContent(page, `<!doctype html><div id="target"></div>`, {
+    waitUntil: "domcontentloaded",
+  });
+  const got = await page.evaluate(() => {
+    const target = document.getElementById("target")!;
+    target.setHTMLUnsafe('<template shadowrootmode="open"><b>x</b></template>');
+    return { shadowRoot: target.shadowRoot, child: target.firstElementChild?.localName };
+  });
+  expect(got).toEqual({ shadowRoot: null, child: "template" });
+});
+
+test("getHTML finds serializable roots inside read template content", async ({ page }) => {
+  await setContent(page, `<!doctype html><div id="wrap"><template><div></div></template></div>`, {
+    waitUntil: "domcontentloaded",
+  });
+  const got = await page.evaluate(() => {
+    const wrap = document.getElementById("wrap")!;
+    const template = wrap.firstElementChild as HTMLTemplateElement;
+    const host = template.content.firstElementChild!;
+    const root = host.attachShadow({ mode: "open", serializable: true });
+    root.innerHTML = "<i>s</i>";
+    return {
+      serializable: wrap.getHTML({ serializableShadowRoots: true }),
+      listed: wrap.getHTML({ shadowRoots: [root] }),
+    };
+  });
+  const markup =
+    '<template><div><template shadowrootmode="open" shadowrootserializable="">' +
+    "<i>s</i></template></div></template>";
+  expect(got).toEqual({ serializable: markup, listed: markup });
+});
