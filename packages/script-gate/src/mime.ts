@@ -38,10 +38,10 @@ function trimHttpWhitespace(value: string): string {
   return value.slice(start, end);
 }
 
-/** Splits a Content-Type header into list values; a quoted string is never split.
+/** Splits a header value into list values; a quoted string is never split.
  * Mirrors Fetch's "get, decode, and split a header value", keeping quotes and escapes.
  */
-function splitHeaderValues(header: string): string[] {
+export function splitHeaderValues(header: string): string[] {
   const values: string[] = [];
   let start = 0;
   let index = 0;
@@ -129,7 +129,10 @@ export function isModuleMime(type: ModuleType, contentType: string | null | unde
 
 export function hasNosniff(header: string | null | undefined): boolean {
   if (!header) return false;
-  return header.split(",").some((value) => value.trim().toLowerCase() === "nosniff");
+  // X-Content-Type-Options carries a single token: only the first list value counts, and only
+  // HTTP whitespace is trimmed, so a vertical tab or form feed makes the value unusable.
+  const [first] = header.split(",", 1);
+  return trimHttpWhitespace(first ?? "").toLowerCase() === "nosniff";
 }
 
 export function blockedByNosniff(

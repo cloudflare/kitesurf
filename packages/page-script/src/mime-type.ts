@@ -4,6 +4,8 @@
 
 // Tracks Blob MIME labels and serializes normalized MIME type strings.
 
+import { splitHeaderValues } from "@kitesurf/script-gate/mime";
+
 const blobMimeTypes = new WeakMap<object, string>();
 
 export function getBlobMimeType(blob: object): string | undefined {
@@ -119,19 +121,29 @@ function readQuotedParameterValue(
 }
 
 export function serializeMimeType(input: string): string {
+  const mimeType = parseMimeType(input);
+  return mimeType === null ? "" : serializeParsedMimeType(mimeType);
+}
+
+interface ParsedMimeType {
+  essence: string;
+  parameters: Map<string, string>;
+}
+
+function parseMimeType(input: string): ParsedMimeType | null {
   const value = trimHttpWhitespace(input);
   const slash = value.indexOf("/");
-  if (slash <= 0) return "";
+  if (slash <= 0) return null;
 
   const type = value.slice(0, slash);
-  if (!hasOnlyCodePoints(type, isHttpTokenCodePoint)) return "";
+  if (!hasOnlyCodePoints(type, isHttpTokenCodePoint)) return null;
 
   let position = slash + 1;
   const semicolon = value.indexOf(";", position);
   const subtypeEnd = semicolon < 0 ? value.length : semicolon;
   const subtype = trimTrailingHttpWhitespace(value.slice(position, subtypeEnd));
   if (subtype === "" || !hasOnlyCodePoints(subtype, isHttpTokenCodePoint)) {
-    return "";
+    return null;
   }
 
   const parameters = new Map<string, string>();
@@ -178,9 +190,36 @@ export function serializeMimeType(input: string): string {
     }
   }
 
-  let serialized = `${type.toLowerCase()}/${subtype.toLowerCase()}`;
-  for (const [name, parameterValue] of parameters) {
+  return { essence: `${type.toLowerCase()}/${subtype.toLowerCase()}`, parameters };
+}
+
+function serializeParsedMimeType(mimeType: ParsedMimeType): string {
+  let serialized = mimeType.essence;
+  for (const [name, parameterValue] of mimeType.parameters) {
     serialized += `;${name}=${serializeParameterValue(parameterValue)}`;
   }
   return serialized;
+}
+
+/** Fetch "extract a MIME type": the last parseable value wins, keeping the previous same-essence
+ * value's charset when it has none. Values arrive comma-joined from `Headers.get()`, so quoted
+ * strings must not split, and a wildcard `*` type is never usable.
+ */
+export function extractMimeType(header: string | null | undefined): string {
+  if (!header) return "";
+  let mimeType: ParsedMimeType | null = null;
+  let essence: string | null = null;
+  let charset: string | null = null;
+  for (const value of splitHeaderValues(header)) {
+    const parsed = parseMimeType(value);
+    if (parsed === null || parsed.essence === "*/*") continue;
+    if (parsed.essence !== essence) {
+      charset = parsed.parameters.get("charset") ?? null;
+      essence = parsed.essence;
+    } else if (charset !== null && !parsed.parameters.has("charset")) {
+      parsed.parameters.set("charset", charset);
+    }
+    mimeType = parsed;
+  }
+  return mimeType === null ? "" : serializeParsedMimeType(mimeType);
 }
