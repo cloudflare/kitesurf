@@ -40783,7 +40783,8 @@
   },
   "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=--custom-event&half=second": {
     "expected": "PASS",
-    "reason": null
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
   },
   "/html/rendering/non-replaced-elements/sections-and-headings/headings-styles.html": {
     "expected": "PASS",
@@ -41320,7 +41321,8 @@
   },
   "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-modal&half=first": {
     "expected": "PASS",
-    "reason": null
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
   },
   "/webgl/idlharness.any.html": {
     "expected": "FAIL",
@@ -41412,7 +41414,8 @@
   },
   "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-popover&half=second": {
     "expected": "PASS",
-    "reason": null
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
   },
   "/html/syntax/parsing/template/creating-an-element-for-the-token/template-owner-document.html": {
     "expected": "FAIL",
@@ -41595,7 +41598,8 @@
   },
   "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-popover&half=first": {
     "expected": "PASS",
-    "reason": null
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
   },
   "/css/motion/animation/offset-path-interpolation-008.html": {
     "expected": "FAIL",
