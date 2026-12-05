@@ -614,6 +614,11 @@ impl LayoutDirty {
     }
 }
 
+pub(crate) struct PinnedRectsCacheEntry {
+    pub(crate) key: (u32, u32, u32),
+    pub(crate) rects: Option<Vec<f64>>,
+}
+
 /// Holds one page's DOM and associated mutable state behind the Wasm handle.
 /// Dropping the handle releases that state; Boa fast-path references hold only weak links.
 #[wasm_bindgen]
@@ -646,8 +651,8 @@ pub struct DomHandle {
     /// Cached `(layout_epoch, scroll_width, scroll_height)` for the root element so scroll ticks
     /// do not re-walk the DOM tree while layout is unchanged.
     root_scroll_excess: Cell<Option<(u32, f32, f32)>>,
-    /// Cached `((layout_epoch, scroll_x_bits, scroll_y_bits), pinned_rects)`.
-    pinned_rects_cache: RefCell<Option<((u32, u32, u32), Option<Vec<f64>>)>>,
+    /// Cached pinned rects keyed on `(layout_epoch, scroll_x_bits, scroll_y_bits)`.
+    pinned_rects_cache: RefCell<Option<PinnedRectsCacheEntry>>,
     /// Resolves run so far: `[mutation-driven, animation-only]`. An animation-only resolve
     /// re-cascades every running animation with nothing else to show for it. Reported through
     /// Kitesurf.getMemoryStats.

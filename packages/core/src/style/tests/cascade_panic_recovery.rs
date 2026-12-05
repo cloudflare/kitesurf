@@ -90,3 +90,43 @@ fn prepare_for_paint_preserves_clean_layout_when_unchanged() {
     dom.resolve_layout();
     assert_eq!(dom.resolve_counts()[0], before + 2);
 }
+
+#[test]
+fn set_hover_at_dirties_layout_for_ancestor_hover_rules() {
+    let html = r##"<!DOCTYPE html>
+<html><head><style>
+body { margin: 0; }
+div:hover button { margin-left: 200px; }
+</style></head><body>
+<div style="width:300px;height:60px"><button id="b" style="width:80px;height:40px">Click</button></div>
+</body></html>"##;
+
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+    let btn = dom.query_selector("#b").expect("button exists") as u32;
+    let before_x = dom.ink_rect(btn).expect("initial button rect")[0];
+    assert!(before_x < 50.0, "expected initial x < 50, got {before_x}");
+
+    assert!(
+        dom.set_hover_at(20.0, 20.0),
+        "hovering text inside button under div:hover must mark restyle"
+    );
+    let after_x = dom.ink_rect(btn).expect("hovered button rect")[0];
+    assert!(
+        after_x >= 195.0,
+        "expected hovered button to shift right by 200px, got {after_x}"
+    );
+
+    // Negative control: page with no :hover rules must not dirty layout on pointer move.
+    let plain = DomHandle::new(
+        r##"<!DOCTYPE html><html><body style="margin:0"><div style="width:100px;height:40px">x</div></body></html>"##,
+        "https://test.example/",
+    );
+    plain.set_viewport(800, 600);
+    plain.resolve_layout();
+    let resolves_before = plain.resolve_counts()[0];
+    assert!(!plain.set_hover_at(20.0, 20.0));
+    plain.resolve_layout();
+    assert_eq!(plain.resolve_counts()[0], resolves_before);
+}

@@ -29,6 +29,7 @@ import type {
   NavigateOptions,
   NavigateSummary,
   OkReply,
+  SameDocumentNavigationEvent,
   NavigateSource,
   PageScriptMethod,
   PageScriptReply,
@@ -4374,6 +4375,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "shim");
 
     installNativeToString();
+    const MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS = 256;
+    const navigateSameDocumentEvents: SameDocumentNavigationEvent[] = [];
+    let bufferingSameDocumentNavigations = true;
     const built = ksSpan("dom.build_document", null, () =>
       buildDocument(navigateDom, {
         pageUrl: safeUrl,
@@ -4505,23 +4509,43 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 : kind === "pushState" || kind === "replaceState"
                   ? "historyApi"
                   : "other";
-            const report = () => {
+            const sendNavEvent = (nav: SameDocumentNavigationEvent) => {
               try {
                 sendUpstreamEvent({
                   event: "kitesurf.navigatedWithinDocument",
                   params: {
-                    url: newUrl,
-                    navigationType,
-                    kind,
-                    previousUrl: previous,
+                    url: nav.url,
+                    navigationType: nav.navigationType,
+                    kind: nav.kind,
+                    previousUrl: nav.previousUrl,
                   },
                 });
               } catch {}
             };
+            const navEvent: SameDocumentNavigationEvent = {
+              url: newUrl,
+              navigationType,
+              kind,
+              previousUrl: previous,
+            };
             // A cross-document navigation retires this isolate, so report it after the running
             // script, as Chrome does: the evaluate that set the location must reply first.
-            if (kind === "navigate") nativeSetTimeout(() => runAfterPendingReply(report), 0);
-            else report();
+            if (kind === "navigate") {
+              nativeSetTimeout(() => runAfterPendingReply(() => sendNavEvent(navEvent)), 0);
+            } else if (bufferingSameDocumentNavigations) {
+              if (navigateSameDocumentEvents.length < MAX_BUFFERED_SAME_DOCUMENT_NAVIGATIONS) {
+                navigateSameDocumentEvents.push(navEvent);
+              } else {
+                // Overflow: flush buffered entries in order so page loops stay bounded in memory
+                // and below workerd's RPC reply size cap, then stream live.
+                bufferingSameDocumentNavigations = false;
+                for (const buffered of navigateSameDocumentEvents) sendNavEvent(buffered);
+                navigateSameDocumentEvents.length = 0;
+                sendNavEvent(navEvent);
+              }
+            } else {
+              sendNavEvent(navEvent);
+            }
           }
         },
         getRectByAuthId: (authId: number) => {
@@ -5049,6 +5073,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       resolveInitialLayout();
     }
 
+    // Stop buffering before loadCompletion so async scripts and load handlers stream live.
+    bufferingSameDocumentNavigations = false;
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
       const loadPhases: Record<string, number> = {};
@@ -5275,6 +5301,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       phases,
       bundleExec,
       fontDegradedReads: deferredDegradedReads(),
+      ...(navigateSameDocumentEvents.length > 0
+        ? { sameDocumentNavigations: navigateSameDocumentEvents }
+        : {}),
     };
   }
 

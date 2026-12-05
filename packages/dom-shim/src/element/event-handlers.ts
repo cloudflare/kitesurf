@@ -191,11 +191,7 @@ function windowHandlerValue(propName: string): unknown {
   return null;
 }
 
-const cachedHandlerDescs = new WeakMap<readonly EventHandlerName[], PropertyDescriptorMap>();
-
 function buildIdlHandlerDescs(names: readonly EventHandlerName[]): PropertyDescriptorMap {
-  const existing = cachedHandlerDescs.get(names);
-  if (existing) return existing;
   const descs: PropertyDescriptorMap = {};
   for (const propName of names) {
     const eventType = propName.slice(2);
@@ -252,7 +248,6 @@ function buildIdlHandlerDescs(names: readonly EventHandlerName[]): PropertyDescr
     };
     descs[propName] = brandedAccessorDescriptor(propName, getter, setter);
   }
-  cachedHandlerDescs.set(names, descs);
   return descs;
 }
 

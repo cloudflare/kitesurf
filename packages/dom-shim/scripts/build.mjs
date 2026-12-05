@@ -59,11 +59,11 @@ async function run() {
   });
 
   // Vite's ES library mode leaves whitespace and identifiers unminified; run a single esbuild
-  // pass here so the bundle stays compact without duplicate keepNames helpers.
+  // pass with keepNames so WebIDL/Window constructor names stay intact.
   const raw = await readFile(BUNDLE_OUT, "utf8");
   const minified = await esbuildTransform(raw, {
     minify: true,
-    keepNames: false,
+    keepNames: true,
     target: "esnext",
     format: "esm",
     legalComments: "none",

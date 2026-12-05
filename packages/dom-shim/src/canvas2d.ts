@@ -1538,7 +1538,6 @@ export class Path2D implements Idl.Path2D {
     if (t.length) appendPrivate(ops, { o: "restore" });
   }
 }
-Object.defineProperty(Path2D, "name", { value: "Path2D", configurable: true });
 
 const pathMethodNames = pathBuilders(() => {});
 function isPathMethod(name: string): name is keyof typeof pathMethodNames {
