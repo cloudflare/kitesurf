@@ -114,7 +114,7 @@ RUN set -eu; \
       "An image without it needs DEVTOOLS=0 and a bundle built without that option." >&2; \
     exit 1; \
   fi
-COPY docker/front.js docker/entrypoint.sh /opt/kitesurf/
+COPY docker/entrypoint.sh /opt/kitesurf/
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="Kitesurf" \
   org.opencontainers.image.description="Kitesurf browser engine on workerd, served over CDP" \

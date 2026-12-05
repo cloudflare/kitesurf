@@ -1,13 +1,6 @@
-load("@aspect_rules_js//js:defs.bzl", "js_library", "js_run_binary")
+load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
 load("//bazel:checks.bzl", "workspace_configs")
 load("//bazel:paths.bzl", "bin_relative")
-
-# scripts/workerd-config.test.mjs runs front.js on workerd.
-js_library(
-    name = "front_js",
-    srcs = ["front.js"],
-    visibility = ["//scripts:__pkg__"],
-)
 
 # The image's workerd config and the vars' defaults, for an image that keeps them in /opt/kitesurf.
 # The generator reads the bin copy of wrangler.jsonc, beside dist/ and the assets' public/.
@@ -43,8 +36,8 @@ js_run_binary(
     tool = "//scripts:workerd_config",
 )
 
-# What docker/Dockerfile copies into the image's /opt/kitesurf, beside docker/front.js: the engine
-# bundle and assets, the workerd config and the vars' defaults.
+# What docker/Dockerfile copies into the image's /opt/kitesurf, beside docker/entrypoint.sh: the
+# engine bundle and assets, the workerd config and the vars' defaults.
 filegroup(
     name = "engine",
     srcs = [

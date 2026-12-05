@@ -2,13 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// scripts/workerd-config.mjs and docker/front.js, run on the pinned workerd in front of a fake
-// engine that logs and echoes the path it receives, answers 500 on /fail and throws on /throw.
+// scripts/workerd-config.mjs, run on the pinned workerd in front of a fake engine that echoes the
+// path it receives, and under /via-binding/ what its assets binding answers for the rest.
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -24,11 +24,20 @@ const DEADLINE_MS = 20_000;
 
 const FAKE_ENGINE = `
 export default {
-  fetch(request) {
+  async fetch(request, env) {
     const { pathname } = new URL(request.url);
-    console.log("[fake-engine] " + pathname);
-    if (pathname === "/throw") throw new Error("engine down");
-    if (pathname === "/fail") return new Response("engine down", { status: 500 });
+    if (pathname.startsWith("/via-binding/")) {
+      const path = pathname.slice("/via-binding".length);
+      const asset = await env.FONT_ASSETS.fetch(new URL(path, "http://assets"));
+      const type = asset.headers.get("content-type");
+      return new Response(asset.status + " " + type + " " + (await asset.text()));
+    }
+    if (request.headers.get("upgrade") === "websocket") {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.addEventListener("message", (event) => server.send("engine " + event.data));
+      return new Response(null, { status: 101, webSocket: client });
+    }
     return new Response("engine " + pathname);
   },
 };
@@ -52,7 +61,8 @@ const BASE_CONFIG = {
   },
 };
 
-const HEADERS = "/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n  ! X-Drop\n";
+const HEADERS =
+  "# Fonts — never change\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n  ! X-Drop\n";
 
 /** An image directory with a fake engine dist, a public/ tree and the engine's wrangler.jsonc. */
 const makeImage = function (t, { config = BASE_CONFIG, headers = HEADERS, files = {} } = {}) {
@@ -70,7 +80,6 @@ const makeImage = function (t, { config = BASE_CONFIG, headers = HEADERS, files 
     mkdirSync(dirname(join(root, name)), { recursive: true });
     writeFileSync(join(root, name), body);
   }
-  copyFileSync(join(REPO, "docker/front.js"), join(root, "front.js"));
   return root;
 };
 
@@ -122,7 +131,7 @@ const serve = async function (t, root, probe = "/health") {
     try {
       const response = await fetch(`${base}${probe}`);
       await response.body?.cancel();
-      return { base, output: () => output, probeStatus: response.status };
+      return { base, output: () => output };
     } catch (error) {
       if (Date.now() > deadline) throw error;
       await new Promise((r) => setTimeout(r, 50));
@@ -130,18 +139,7 @@ const serve = async function (t, root, probe = "/health") {
   }
 };
 
-const READY = "[kitesurf] ready: ";
-const readyLines = (output) => output().split(READY).length - 1;
-
-/** Waits for a log line, which can still be in the pipe after its request's response. */
-const waitForLog = async function (output, text) {
-  const deadline = Date.now() + DEADLINE_MS;
-  while (!output().includes(text) && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 50));
-  }
-};
-
-test("the generator rejects engine config that front.js does not translate", (t) => {
+test("the generator rejects engine config that it does not translate", (t) => {
   const assets = BASE_CONFIG.assets;
   const cases = [
     [
@@ -153,21 +151,12 @@ test("the generator rejects engine config that front.js does not translate", (t)
       /wrangler\.jsonc sets connect/,
     ],
     [
-      { config: { ...BASE_CONFIG, assets: { ...assets, html_handling: "none" } } },
-      /assets\.html_handling/,
+      { config: { ...BASE_CONFIG, assets: { ...assets, experimental_serve_directly: false } } },
+      /assets\.experimental_serve_directly is not translated/,
     ],
     [
-      {
-        config: {
-          ...BASE_CONFIG,
-          assets: { ...assets, not_found_handling: "single-page-application" },
-        },
-      },
-      /assets\.not_found_handling/,
-    ],
-    [
-      { config: { ...BASE_CONFIG, assets: { ...assets, run_worker_first: ["/"] } } },
-      /run_worker_first/,
+      { config: { ...BASE_CONFIG, assets: { directory: "./public" } } },
+      /assets needs a binding and a directory/,
     ],
     [
       { config: { ...BASE_CONFIG, worker_loaders: [{ binding: "LOADER", limits: {} }] } },
@@ -178,11 +167,6 @@ test("the generator rejects engine config that front.js does not translate", (t)
       /vars\.KITESURF_ENV is not a string/,
     ],
     [{ config: { ...BASE_CONFIG, env: {} } }, /env\.local\.vars\.KITESURF_INSPECTOR_BASE_URL/],
-    [{ files: { "public/_redirects": "/a /b 301\n" } }, /_redirects/],
-    [{ headers: "https://example.com/*\n  X-A: b\n" }, /_headers:1: only path patterns/],
-    [{ headers: "/a/:name\n  X-A: b\n" }, /_headers:1: only path patterns/],
-    [{ headers: "  X-A: b\n" }, /_headers:1: a header before any path/],
-    [{ headers: "/a\n  not a header\n" }, /_headers:2: not a header/],
   ];
   for (const [image, error] of cases) {
     const result = generate(makeImage(t, image));
@@ -234,26 +218,34 @@ test("the generator sets the hosted frontend unless the image serves its own", (
   assert.equal(fallback({ files: frontend }), "");
   // A build without the frontend leaves public/inspector/ empty.
   assert.equal(fallback({ dirs: ["public/inspector"] }), hosted);
-  // front.js serves only a file whose name has an extension.
+  // The assets service serves inspector.html at /inspector/inspector too.
+  assert.equal(fallback({ base: "/inspector/inspector", files: frontend }), "");
   assert.equal(fallback({ base: "/inspector/", files: frontend }), hosted);
   assert.equal(fallback({ base: "/inspector/", dirs: ["public/inspector"] }), hosted);
   const license = { "public/inspector/LICENSE": "" };
-  assert.equal(fallback({ base: "/inspector/LICENSE", files: license }), hosted);
+  assert.equal(fallback({ base: "/inspector/LICENSE", files: license }), "");
   assert.equal(fallback({ base: "/inspector.d", dirs: ["public/inspector.d"] }), hosted);
 });
 
 test(
-  "front.js serves public/ with _headers and sends the rest to the engine",
+  "the assets service serves public/ with _headers and sends the rest to the engine",
   { timeout: TEST_TIMEOUT_MS },
   async (t) => {
-    const root = makeImage(t);
-    assert.equal(generate(root).status, 0);
-    const { base, output } = await serve(t, root);
+    const files = { "public/_redirects": "/old.txt /a.txt 301\n", "public/page.html": "page" };
+    const root = makeImage(t, { files });
+    const generated = generate(root);
+    assert.equal(generated.status, 0, generated.stderr);
+    const { base } = await serve(t, root);
 
-    assert.equal(await (await fetch(`${base}/health`)).text(), "engine /health");
+    // run_worker_first sends `/` to the engine even with a public/index.html.
+    writeFileSync(join(root, "public/index.html"), "index");
     assert.equal(await (await fetch(`${base}/`)).text(), "engine /");
+    assert.equal(await (await fetch(`${base}/rbi/a.txt`)).text(), "engine /rbi/a.txt");
+    assert.equal(await (await fetch(`${base}/health`)).text(), "engine /health");
     assert.equal(await (await fetch(`${base}/a.txt`)).text(), "root a");
     assert.equal(await (await fetch(`${base}/missing.txt`)).text(), "engine /missing.txt");
+    assert.equal(await (await fetch(`${base}/_headers`)).text(), "engine /_headers");
+    assert.equal(await (await fetch(`${base}/old.txt`)).text(), "root a");
     // A leading `//` must not turn the first segment into a host.
     assert.equal(await (await fetch(`${base}//fonts/a.txt`)).text(), "fonts a");
     assert.equal(await (await fetch(`${base}//x.txt`)).text(), "engine //x.txt");
@@ -263,42 +255,40 @@ test(
     assert.equal(font.headers.get("content-type"), "font/woff2");
     assert.equal(font.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.equal(await font.text(), "woff2");
-    const lastModified = font.headers.get("last-modified");
-    assert.ok(lastModified);
+    const etag = font.headers.get("etag");
+    assert.ok(etag);
     const revalidated = await fetch(`${base}/fonts/a.woff2`, {
-      headers: { "if-modified-since": lastModified },
+      headers: { "if-none-match": etag },
     });
     assert.equal(revalidated.status, 304);
     assert.equal(revalidated.headers.get("cache-control"), "public, max-age=31536000, immutable");
-    const text = await fetch(`${base}/a.txt`);
-    assert.equal(text.headers.get("cache-control"), null);
-    await text.body?.cancel();
+    await revalidated.body?.cancel();
 
-    await waitForLog(output, READY);
-    assert.equal(readyLines(output), 1);
+    const viaBinding = (path) => fetch(`${base}/via-binding${path}`).then((r) => r.text());
+    assert.equal(await viaBinding("/fonts/a.woff2"), "200 font/woff2 woff2");
+    assert.equal(await viaBinding("/missing.txt"), "404 null ");
+
+    // The DevTools link: an `.html` path redirects to its extensionless form with its query.
+    const query = "?ws=127.0.0.1:8787/devtools/page/a%3FinitialUrl%3Dx";
+    const page = await fetch(`${base}/page.html${query}`, { redirect: "manual" });
+    assert.equal(page.status, 307);
+    assert.equal(page.headers.get("location"), `/page${query}`);
+    await page.body?.cancel();
   },
 );
 
 test(
-  "front.js logs ready only after the engine answers",
+  "the assets service passes WebSocket upgrades to the engine",
   { timeout: TEST_TIMEOUT_MS },
   async (t) => {
     const root = makeImage(t);
     assert.equal(generate(root).status, 0);
-    const { base, output, probeStatus } = await serve(t, root, "/throw");
-    assert.equal(probeStatus, 500);
-    const failed = await fetch(`${base}/fail`);
-    assert.equal(failed.status, 500);
-    await failed.body?.cancel();
-    assert.equal(await (await fetch(`${base}/health`)).text(), "engine /health");
-
-    const answered = "[fake-engine] /health";
-    await waitForLog(output, answered);
-    await waitForLog(output, READY);
-    const log = output();
-    assert.ok(log.includes(answered), log);
-    // A line from a failed request would come before the request that the engine answered.
-    assert.ok(log.indexOf(READY) > log.indexOf(answered), log);
-    assert.equal(readyLines(output), 1);
+    const { base } = await serve(t, root);
+    const socket = new WebSocket(`${base.replace("http:", "ws:")}/devtools/browser`);
+    t.after(() => socket.close());
+    await once(socket, "open");
+    socket.send("hello");
+    const [message] = await once(socket, "message");
+    assert.equal(message.data, "engine hello");
   },
 );
