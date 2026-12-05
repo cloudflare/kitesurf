@@ -901,3 +901,23 @@ fn restyled_nested_shadow_style_elements_cascade_in_tree_order() {
         Some(format!("rgb({}, 0, 0)", STYLES - 1))
     );
 }
+
+#[test]
+fn shadow_roots_in_lists_nested_roots_under_the_node_only() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let sibling = dom.query_selector("#sibling").expect("query ok") as u32;
+    let outer = u32::try_from(dom.attach_shadow(host, "open")).expect("outer root");
+    let nested_host = dom.create_element("div");
+    assert!(dom.append_child_node(outer, nested_host));
+    let nested = u32::try_from(dom.attach_shadow(nested_host, "closed")).expect("nested root");
+    let elsewhere = u32::try_from(dom.attach_shadow(sibling, "open")).expect("sibling root");
+
+    let mut found = dom.shadow_roots_in(host);
+    found.sort_unstable();
+    let mut expected = vec![outer, nested];
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    assert!(!dom.shadow_roots_in(host).contains(&elsewhere));
+    assert_eq!(dom.shadow_roots_in(outer), vec![nested]);
+}

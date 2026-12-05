@@ -21,6 +21,7 @@ import {
   elementDocument,
   setCollectionsClasses,
   shadowRootModes,
+  shadowRootOptions,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
@@ -52,7 +53,7 @@ import {
 } from "./util/strings.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
-import { Element, HTMLInputElement } from "./element/index.js";
+import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -456,19 +457,25 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
-  // Only named slot assignment is implemented; the other options report
-  // their defaults.
+  // Only named slot assignment is implemented. clonable is reported, but cloning a host does
+  // not clone its shadow root yet.
   get delegatesFocus() {
-    return false;
+    return shadowRootOptions.get(this._id)?.delegatesFocus ?? false;
   }
   get slotAssignment(): Idl.SlotAssignmentMode {
     return "named";
   }
   get clonable() {
-    return false;
+    return shadowRootOptions.get(this._id)?.clonable ?? false;
   }
   get serializable() {
-    return false;
+    return shadowRootOptions.get(this._id)?.serializable ?? false;
+  }
+  getHTML(options: unknown = undefined): string {
+    return getHTMLOf(this, options);
+  }
+  setHTMLUnsafe(html: unknown): void {
+    setHTMLUnsafeOn(this, html);
   }
   // Focus inside shadow trees is not modelled.
   get activeElement() {
