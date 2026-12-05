@@ -65,3 +65,57 @@ test("responseXML and document responses parse the response body", async ({ page
     networkError: [0, null],
   });
 });
+
+test("document responses follow the final MIME type and the body", async ({ page }) => {
+  // The page builds the UTF-16 blob: evaluated code passes typed arrays to Blob as text.
+  const bytes = [0xff, 0xfe, ...[..."<root>é</root>"].flatMap((c) => [c.charCodeAt(0), 0])];
+  await setContent(
+    page,
+    `<p>x</p><script>window.utf16Url = URL.createObjectURL(
+      new Blob([new Uint8Array(${JSON.stringify(bytes)})], { type: "text/xml;charset=utf-16le" }));
+    </script>`,
+    { waitUntil: "domcontentloaded" },
+  );
+  const got = await page.evaluate(async () => {
+    type Setup = (xhr: XMLHttpRequest) => void;
+    const open = (url: string, setup: Setup = () => {}) =>
+      new Promise<XMLHttpRequest>((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", url);
+        setup(xhr);
+        xhr.onloadend = () => resolve(xhr);
+        xhr.send();
+      });
+    const load = (body: string, type: string, setup?: Setup) =>
+      open(URL.createObjectURL(new Blob([body], { type })), setup);
+    const doc = (xhr: XMLHttpRequest) => xhr.responseXML;
+    return {
+      empty: doc(await load("", "text/xml")),
+      blank: doc(await load("  \n ", "application/xml")),
+      commentOnly: doc(await load("<?xml version='1.0'?><!-- none -->", "text/xml")),
+      bogusType: doc(await load("<root/>", "bogus")) !== null,
+      emptyOverride: doc(await load("<root/>", "text/xml", (x) => x.overrideMimeType(""))),
+      contentType: doc(await load("<root/>", "text/xml"))?.contentType,
+      switched: (
+        await load("<root>1</root>", "text/xml", (x) => {
+          x.responseType = "arraybuffer";
+          x.onreadystatechange = () => {
+            if (x.readyState === 2) x.responseType = "document";
+          };
+        })
+      ).responseXML?.getElementsByTagName("root")[0]?.textContent,
+      utf16: doc(await open(Reflect.get(window, "utf16Url")))?.getElementsByTagName("root")[0]
+        ?.textContent,
+    };
+  });
+  expect(got).toEqual({
+    empty: null,
+    blank: null,
+    commentOnly: null,
+    bogusType: true,
+    emptyOverride: null,
+    contentType: "text/xml",
+    switched: "1",
+    utf16: "é",
+  });
+});
