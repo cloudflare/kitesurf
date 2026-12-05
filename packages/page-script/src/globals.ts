@@ -140,6 +140,64 @@ const shimEventTargetMethods = new WeakMap<
   }
 >();
 
+// `when` also has to exist on workerd's own EventTarget prototype: AbortSignal
+// and other native targets do not inherit from the shim EventTarget. The shim
+// EventTarget gets dom-shim's implementation instead.
+function isObjectValue(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+function installNativeEventTargetWhen(
+  prototype: object,
+  ObservableCtor: BuildDocumentResult["Observable"],
+): void {
+  if (Object.prototype.hasOwnProperty.call(prototype, "when")) return;
+  Object.defineProperty(prototype, "when", {
+    value: function when(
+      this: unknown,
+      type: unknown,
+      options?: unknown,
+    ): InstanceType<BuildDocumentResult["Observable"]> {
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'when' on 'EventTarget': 1 argument required, but only 0 present.",
+        );
+      }
+      const target = this;
+      if (!isObjectValue(target)) throw new TypeError("Illegal invocation");
+      if (options !== undefined && options !== null && !isObjectValue(options)) {
+        throw new TypeError("EventTarget.when options must be an object");
+      }
+      const eventType = String(type);
+      // Normalize once so only capture/passive reach the listener store; once and
+      // signal are deliberately not forwarded.
+      const capture = options != null ? Boolean(Reflect.get(options, "capture")) : false;
+      const passive = options != null ? Reflect.get(options, "passive") : undefined;
+      const listenerOptions = {
+        capture,
+        ...(passive !== undefined ? { passive: Boolean(passive) } : {}),
+      };
+      return new ObservableCtor((subscriber) => {
+        const add: unknown = Reflect.get(target, "addEventListener");
+        const remove: unknown = Reflect.get(target, "removeEventListener");
+        if (typeof add !== "function" || typeof remove !== "function") {
+          throw new TypeError("Illegal invocation");
+        }
+        const handler = (event: Event): void => {
+          subscriber.next(event);
+        };
+        Reflect.apply(add, target, [eventType, handler, listenerOptions]);
+        subscriber.addTeardown(() => {
+          Reflect.apply(remove, target, [eventType, handler, capture]);
+        });
+      });
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 declare const document: any;
 
 export function defineEnumerableProto(proto: object, methods: Record<string, Function>): void {
@@ -1575,6 +1633,11 @@ export function installGlobals(
       }
       ksGlobal.EventTarget = built.EventTarget;
     }
+    if (built.Observable) ksGlobalByKey.Observable = built.Observable;
+    if (built.Observable && nativeEventTargetPrototype) {
+      installNativeEventTargetWhen(nativeEventTargetPrototype, built.Observable);
+    }
+    if (built.Subscriber) ksGlobalByKey.Subscriber = built.Subscriber;
     if (built.Text) globalThis.Text = built.Text;
     if (built.Comment) globalThis.Comment = built.Comment;
     if (built.CharacterData) globalThis.CharacterData = built.CharacterData;
@@ -5272,6 +5335,8 @@ export function installGlobals(
     delete globalThis.HTMLElement;
     delete globalThis.Node;
     delete ksGlobalByKey.EventTarget;
+    delete ksGlobalByKey.Observable;
+    delete ksGlobalByKey.Subscriber;
     delete globalThis.getComputedStyle;
   }
 }
