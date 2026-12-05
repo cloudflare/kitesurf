@@ -6,7 +6,16 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { declarativeShadowRoots, dom, nodeFor, shadowRootFor, shadowRootModes } from "../state.js";
+import {
+  declarativeShadowRoots,
+  dom,
+  inScriptlessDocument,
+  nodeFor,
+  shadowRootFor,
+  shadowRootModes,
+  shadowRootOptions,
+} from "../state.js";
+import { ensureTemplateContent, isTemplateElement } from "../node-base.js";
 import type { NodeBase } from "../node-base.js";
 import { ELEMENT_NODE, HTML_NS } from "../constants.js";
 import { recordCdpMutation } from "../record.js";
@@ -142,6 +151,11 @@ HTMLElement.prototype.attachShadow = function (this: HTMLElement, opts) {
     throw new DOMException("Unable to attach a shadow root here", "NotSupportedError");
   }
   shadowRootModes.set(rootId, mode);
+  shadowRootOptions.set(rootId, {
+    delegatesFocus: Boolean(opts.delegatesFocus),
+    serializable: Boolean(opts.serializable),
+    clonable: Boolean(opts.clonable),
+  });
   try {
     // Depth 0 keeps the event small whatever the root holds; clients request its children.
     const root = dom.nodeSubtree(rootId, 0, false);
@@ -196,6 +210,8 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
       shadow = host.attachShadow({
         mode,
         delegatesFocus: tpl.hasAttribute("shadowrootdelegatesfocus"),
+        serializable: tpl.hasAttribute("shadowrootserializable"),
+        clonable: tpl.hasAttribute("shadowrootclonable"),
       });
     } catch {
       continue;
@@ -211,5 +227,72 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
     applyDeclarativeShadowRoots(shadow);
   }
 }
+
+function shadowRootFlags(rootId: number): number {
+  const options = shadowRootOptions.get(rootId);
+  return (
+    (shadowRootModes.get(rootId) === "closed" ? 1 : 0) |
+    (options?.delegatesFocus ? 2 : 0) |
+    (options?.serializable ? 4 : 0) |
+    (options?.clonable ? 8 : 0)
+  );
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-gethtml
+export function getHTMLOf(node: Element, options: unknown): string {
+  const fail = (what: string): never => {
+    throw new TypeError(`Failed to execute 'getHTML': ${what}`);
+  };
+  let serializable = false;
+  let listed: unknown[] = [];
+  if (options !== undefined && options !== null) {
+    if (typeof options !== "object" && typeof options !== "function") {
+      fail("The provided value is not of type 'GetHTMLOptions'.");
+    }
+    serializable = Boolean(Reflect.get(options, "serializableShadowRoots"));
+    const roots: unknown = Reflect.get(options, "shadowRoots");
+    if (roots !== undefined) {
+      if (typeof roots !== "object" || roots === null || !(Symbol.iterator in roots)) {
+        fail("The provided value cannot be converted to a sequence.");
+      }
+      listed = Array.from(roots as Iterable<unknown>);
+    }
+  }
+  const ids: number[] = [];
+  const add = (id: number): void => {
+    if (!ids.includes(id)) ids.push(id);
+  };
+  for (const root of listed) {
+    // Only a real ShadowRoot wrapper counts, so a forged id cannot reach a closed root.
+    const id: unknown = typeof root === "object" && root !== null ? Reflect.get(root, "_id") : null;
+    if (typeof id !== "number" || shadowRootFor(id) !== root) {
+      fail("Failed to convert value to 'ShadowRoot'.");
+    }
+    add(id as number);
+  }
+  const target = isTemplateElement(node._id) ? ensureTemplateContent(node._id)._id : node._id;
+  if (serializable) {
+    for (const id of dom.shadowRootsIn(target)) {
+      if (shadowRootOptions.get(id)?.serializable) add(id);
+    }
+  }
+  const flags = Uint8Array.from(ids, shadowRootFlags);
+  return dom.getHTML(target, Uint32Array.from(ids), flags, inScriptlessDocument(node));
+}
+
+// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-sethtmlunsafe
+// Parses as innerHTML does, then attaches the declarative shadow roots that innerHTML ignores.
+export function setHTMLUnsafeOn(node: Element, html: unknown): void {
+  node.innerHTML = String(html);
+  applyDeclarativeShadowRoots(isTemplateElement(node._id) ? ensureTemplateContent(node._id) : node);
+}
+
+// Defaults keep the WebIDL lengths: getHTML takes 0 required arguments, setHTMLUnsafe 1.
+Element.prototype.getHTML = function (this: Element, options: unknown = undefined): string {
+  return getHTMLOf(this, options);
+};
+Element.prototype.setHTMLUnsafe = function (this: Element, html: unknown): void {
+  setHTMLUnsafeOn(this, html);
+};
 
 export { HTMLSlotElement };

@@ -311,6 +311,14 @@ export function setDocumentId(id: number): void {
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
 
+// The ShadowRootInit options of each shadow root, by root id, for its getters and getHTML.
+export interface ShadowRootOptions {
+  delegatesFocus: boolean;
+  serializable: boolean;
+  clonable: boolean;
+}
+export const shadowRootOptions: Map<number, ShadowRootOptions> = new Map();
+
 // Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
 // one later attachShadow() call with the same mode take such a root over instead of throwing.
 export const declarativeShadowRoots: Set<number> = new Set();
@@ -651,6 +659,7 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   cookieString = typeof cookies === "string" ? cookies : "";
   listenerRegistry.clear();
   shadowRootModes.clear();
+  shadowRootOptions.clear();
   declarativeShadowRoots.clear();
 
   documentImpl = null;

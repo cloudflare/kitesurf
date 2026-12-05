@@ -222,6 +222,7 @@ enum StreamStep {
     Open(NodeId),
     RawText(NodeId),
     Close(NodeId),
+    Markup(&'static str),
 }
 
 /// Where [`write_node_open`] queues the children and end tag still to write.
@@ -230,6 +231,8 @@ trait StepStack<'a> {
     /// A text child of a raw-text element, written as it is rather than escaped.
     fn raw_text(&mut self, node: &'a Node, text: &'a str);
     fn close(&mut self, node: &'a Node, local: &'a str);
+    /// Fixed markup that belongs to no node, such as a declarative shadow root's template tags.
+    fn markup(&mut self, s: &'static str);
 }
 
 impl<'a> StepStack<'a> for Vec<SerializeStep<'a>> {
@@ -242,6 +245,9 @@ impl<'a> StepStack<'a> for Vec<SerializeStep<'a>> {
     fn close(&mut self, _node: &'a Node, local: &'a str) {
         self.push(SerializeStep::Close(local));
     }
+    fn markup(&mut self, s: &'static str) {
+        self.push(SerializeStep::RawText(s));
+    }
 }
 
 impl<'a> StepStack<'a> for Vec<StreamStep> {
@@ -253,6 +259,9 @@ impl<'a> StepStack<'a> for Vec<StreamStep> {
     }
     fn close(&mut self, node: &'a Node, _local: &'a str) {
         self.push(StreamStep::Close(node.id()));
+    }
+    fn markup(&mut self, s: &'static str) {
+        self.push(StreamStep::Markup(s));
     }
 }
 
@@ -270,6 +279,57 @@ struct HtmlContext<'a> {
     form: HtmlForm,
     scripting: bool,
     templates: &'a TemplateContents,
+    // getHTML's shadow roots to write as declarative `<template shadowrootmode>` children.
+    shadow_roots: Option<&'a ShadowRootsMarkup>,
+}
+
+/// A shadow root's options, written as the attributes of its declarative template.
+#[derive(Clone, Copy)]
+pub(crate) struct ShadowRootMarkup {
+    closed: bool,
+    delegates_focus: bool,
+    serializable: bool,
+    clonable: bool,
+}
+
+pub(crate) type ShadowRootsMarkup = std::collections::HashMap<NodeId, ShadowRootMarkup>;
+
+impl ShadowRootMarkup {
+    /// Flag bits from JS: closed (1), delegatesFocus (2), serializable (4), clonable (8).
+    fn from_bits(bits: u8) -> Self {
+        Self {
+            closed: bits & 1 != 0,
+            delegates_focus: bits & 2 != 0,
+            serializable: bits & 4 != 0,
+            clonable: bits & 8 != 0,
+        }
+    }
+
+    /// The template's start tag, in the attribute order of the HTML serialization algorithm.
+    fn start_tag(self) -> [&'static str; 5] {
+        let pick = |on: bool, s: &'static str| if on { s } else { "" };
+        [
+            if self.closed {
+                "<template shadowrootmode=\"closed\""
+            } else {
+                "<template shadowrootmode=\"open\""
+            },
+            pick(self.delegates_focus, " shadowrootdelegatesfocus=\"\""),
+            pick(self.serializable, " shadowrootserializable=\"\""),
+            pick(self.clonable, " shadowrootclonable=\"\""),
+            ">",
+        ]
+    }
+}
+
+/// The shadow root of `host` that this serialization writes, if any.
+fn shadow_root_to_write<'a>(
+    cx: HtmlContext<'a>,
+    host: &Node,
+) -> Option<(&'a Node, ShadowRootMarkup)> {
+    let roots = cx.shadow_roots?;
+    let id = host.attached_shadow_root_id()?;
+    Some((cx.doc.get_node(id)?, *roots.get(&id)?))
 }
 
 pub(crate) type TemplateContents = std::collections::HashMap<NodeId, NodeId>;
@@ -352,6 +412,17 @@ fn write_inner_html<'a, S: HtmlSink>(cx: HtmlContext<'a>, node: &'a Node, out: &
         _ => false,
     };
     let mut entered = Vec::new();
+    if let Some((root, markup)) = shadow_root_to_write(cx, node) {
+        for part in markup.start_tag() {
+            out.push_str(part);
+        }
+        for cid in root.children() {
+            if let Some(c) = cx.doc.get_node(cid) {
+                write_outer_html(cx, c, out, &mut entered);
+            }
+        }
+        out.push_str("</template>");
+    }
     let Some(children) = serialized_children(cx.doc, cx.templates, node, &mut entered) else {
         return;
     };
@@ -543,6 +614,16 @@ fn write_node_open<'a, S: HtmlSink>(
             let raw_text = is_raw_text_element(local, cx.scripting);
             if let Some(children) = serialized_children(doc, cx.templates, node, entered) {
                 push_children(doc, children, raw_text, stack);
+            }
+            // A host's declarative template comes before its children; the stack runs backwards.
+            if let Some((root, markup)) = shadow_root_to_write(cx, node) {
+                stack.markup("</template>");
+                push_children(doc, root.children(), false, stack);
+                for &part in markup.start_tag().iter().rev() {
+                    if !part.is_empty() {
+                        stack.markup(part);
+                    }
+                }
             }
         }
     }
@@ -839,6 +920,7 @@ impl OuterHtmlStream {
                             form: HtmlForm::Markup,
                             scripting: self.scripting,
                             templates,
+                            shadow_roots: None,
                         };
                         let (sink, stack) = (&mut self.sink, &mut self.stack);
                         write_node_open(cx, node, sink, stack, &mut self.entered)
@@ -855,6 +937,7 @@ impl OuterHtmlStream {
                         return;
                     }
                 },
+                StreamStep::Markup(s) => self.sink.push_str(s),
                 StreamStep::Close(id) => match doc.get_node(id).and_then(|n| n.element_data()) {
                     Some(data) => {
                         self.sink.push_str("</");
@@ -955,6 +1038,7 @@ impl DomHandle {
             form: HtmlForm::Markup,
             scripting: self.scripting,
             templates: &templates,
+            shadow_roots: None,
         };
         write_node_outer_html(cx, node, &mut probe);
         drop(doc);
@@ -1408,6 +1492,7 @@ impl DomHandle {
             form,
             scripting,
             templates: &templates,
+            shadow_roots: None,
         };
         serialize_exact(cx, n, write_node_outer_html, write_node_outer_html, 0)
     }
@@ -1437,6 +1522,7 @@ impl DomHandle {
             form: HtmlForm::Markup,
             scripting: self.scripting,
             templates: &templates,
+            shadow_roots: None,
         };
         let mut out = serialize_exact(
             cx,
@@ -1484,6 +1570,43 @@ impl DomHandle {
             form: HtmlForm::Markup,
             scripting,
             templates: &templates,
+            shadow_roots: None,
+        };
+        serialize_exact(cx, node, write_inner_html, write_inner_html, 0)
+    }
+
+    /// `getHTML()`: innerHTML that also writes the listed shadow roots as declarative templates.
+    /// `roots` holds shadow root ids and `flags` their [`ShadowRootMarkup`] bits, index by index.
+    /// `scriptless` serializes as `innerHTMLWithoutScripting` does.
+    #[wasm_bindgen(js_name = "getHTML")]
+    pub fn get_html(&self, node_id: u32, roots: &[u32], flags: &[u8], scriptless: bool) -> String {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return String::new();
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return String::new(),
+        };
+        let Some(node) = doc.get_node(internal_id) else {
+            return String::new();
+        };
+        let shadow_roots: ShadowRootsMarkup = roots
+            .iter()
+            .zip(flags)
+            .filter_map(|(&root, &bits)| {
+                Some((
+                    self.resolve_node_id(root)?,
+                    ShadowRootMarkup::from_bits(bits),
+                ))
+            })
+            .collect();
+        let templates = self.template_contents.borrow();
+        let cx = HtmlContext {
+            doc: &doc,
+            form: HtmlForm::Markup,
+            scripting: self.scripting && !scriptless,
+            templates: &templates,
+            shadow_roots: Some(&shadow_roots),
         };
         serialize_exact(cx, node, write_inner_html, write_inner_html, 0)
     }
