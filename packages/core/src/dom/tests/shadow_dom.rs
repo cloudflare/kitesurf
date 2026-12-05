@@ -921,3 +921,21 @@ fn shadow_roots_in_lists_nested_roots_under_the_node_only() {
     assert!(!dom.shadow_roots_in(host).contains(&elsewhere));
     assert_eq!(dom.shadow_roots_in(outer), vec![nested]);
 }
+
+#[test]
+fn shadow_roots_in_follows_materialized_template_contents() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let template = dom.create_element("template");
+    assert!(dom.append_child_node(host, template));
+    let inner_host = dom.create_element("div");
+    assert!(dom.append_child_node(template, inner_host));
+    let root = u32::try_from(dom.attach_shadow(inner_host, "open")).expect("root");
+    // What the DOM shim does when a script first reads template.content.
+    let contents = dom.create_element("#document-fragment");
+    assert!(dom.remove_node(inner_host));
+    assert!(dom.append_child_node(contents, inner_host));
+    assert!(dom.set_template_contents(template, contents));
+
+    assert_eq!(dom.shadow_roots_in(host), vec![root]);
+}
