@@ -1003,69 +1003,62 @@ function buildWindow(document: DocumentImpl) {
   };
   type WinHandlerEntry = { fn: Function; wrapper: (event: unknown) => unknown };
   const winHandlerSlots = new Map<string, WinHandlerEntry>();
-  const nameWinAccessor = <F>(fn: F, name: string): F => {
-    Object.defineProperty(fn, "name", {
-      value: name,
-      writable: false,
-      enumerable: false,
-      configurable: true,
-    });
-    return fn;
-  };
   const windowHandlerNames = new Set<string>([
     ...GLOBAL_EVENT_HANDLERS,
     ...WINDOW_EVENT_HANDLERS,
     ...EXTRA_EVENT_HANDLERS,
   ]);
+  const winHandlerDescs: PropertyDescriptorMap = {};
   for (const propName of windowHandlerNames) {
     const eventType = propName.slice(2);
     const assertWindowThis = assertWindowReceiver;
-    const getter = nameWinAccessor(function (this: unknown) {
-      assertWindowThis(this);
-      return winHandlerSlots.get(eventType)?.fn ?? null;
-    }, "get " + propName);
-    const setter = nameWinAccessor(function (this: unknown, value: unknown) {
-      assertWindowThis(this);
-      const prev = winHandlerSlots.get(eventType);
-      if (prev) {
-        windowObj.removeEventListener(eventType, prev.wrapper, false);
-        winHandlerSlots.delete(eventType);
-      }
-      if (typeof value !== "function") return;
-      const wrapper = function (this: unknown, event: unknown) {
-        const fn = winHandlerSlots.get(eventType)?.fn;
-        if (typeof fn !== "function") return undefined;
-        // HTML's special error event handling: onerror on a global takes the ErrorEvent's fields,
-        // and returning true cancels the event.
-        if (eventType === "error" && event instanceof KsErrorEvent) {
-          const { message, filename, lineno, colno, error } = event;
-          const result: unknown = fn.call(this, message, filename, lineno, colno, error);
-          if (result === true) event.preventDefault();
+    const holder = {
+      get [propName]() {
+        const self: unknown = this;
+        assertWindowThis(self);
+        return winHandlerSlots.get(eventType)?.fn ?? null;
+      },
+      set [propName](value: unknown) {
+        const self: unknown = this;
+        assertWindowThis(self);
+        const prev = winHandlerSlots.get(eventType);
+        if (prev) {
+          windowObj.removeEventListener(eventType, prev.wrapper, false);
+          winHandlerSlots.delete(eventType);
+        }
+        if (typeof value !== "function") return;
+        const wrapper = function (this: unknown, event: unknown) {
+          const fn = winHandlerSlots.get(eventType)?.fn;
+          if (typeof fn !== "function") return undefined;
+          // HTML's special error event handling: onerror on a global takes the ErrorEvent's fields,
+          // and returning true cancels the event.
+          if (eventType === "error" && event instanceof KsErrorEvent) {
+            const { message, filename, lineno, colno, error } = event;
+            const result: unknown = fn.call(this, message, filename, lineno, colno, error);
+            if (result === true) event.preventDefault();
+            return result;
+          }
+          const result: unknown = fn.call(this, event);
+          // HTML's event handler processing algorithm coerces an
+          // OnBeforeUnloadEventHandler's return value to a string while
+          // `window.event` still names the event, so a `toString()` sees it.
+          if (eventType === "beforeunload" && result !== null && result !== undefined) {
+            return String(result);
+          }
           return result;
-        }
-        const result = fn.call(this, event);
-        // HTML's event handler processing algorithm coerces an
-        // OnBeforeUnloadEventHandler's return value to a string while
-        // `window.event` still names the event, so a `toString()` sees it.
-        if (eventType === "beforeunload" && result !== null && result !== undefined) {
-          return String(result);
-        }
-        return result;
-      };
-      winHandlerSlots.set(eventType, { fn: value, wrapper });
-      // The wrapper runs in this realm, but the handler body's realm decides which
-      // window.event its code sees and where a throw is reported.
-      const realm = callbackRealmOf(value);
-      if (realm) tagCallbackRealm(wrapper, realm);
-      windowObj.addEventListener(eventType, wrapper, false);
-    }, "set " + propName);
-    Object.defineProperty(windowObj, propName, {
-      configurable: true,
-      enumerable: true,
-      get: getter,
-      set: setter,
-    });
+        };
+        winHandlerSlots.set(eventType, { fn: value, wrapper });
+        // The wrapper runs in this realm, but the handler body's realm decides which
+        // window.event its code sees and where a throw is reported.
+        const realm = callbackRealmOf(value);
+        if (realm) tagCallbackRealm(wrapper, realm);
+        windowObj.addEventListener(eventType, wrapper, false);
+      },
+    };
+    const desc = Object.getOwnPropertyDescriptor(holder, propName);
+    if (desc) winHandlerDescs[propName] = desc;
   }
+  Object.defineProperties(windowObj, winHandlerDescs);
 
   for (const m of ["blur", "close", "focus", "print", "stop", "captureEvents", "releaseEvents"]) {
     if (typeof Reflect.get(windowObj, m) === "function") continue;

@@ -5,6 +5,48 @@
 // Defines helpers that map element IDL properties to HTML content attributes.
 
 import { type Element, elementAttributes } from "./element.js";
+import { brandedAccessorDescriptor, makeBrandCheck } from "../webidl.js";
+
+const protoBrandChecks = new WeakMap<object, (v: unknown) => boolean>();
+function brandCheckFor(proto: object): (v: unknown) => boolean {
+  let check = protoBrandChecks.get(proto);
+  if (!check) {
+    check = makeBrandCheck(proto, true);
+    protoBrandChecks.set(proto, check);
+  }
+  return check;
+}
+
+function makeBrandedDescriptor<P extends object>(
+  proto: P,
+  propName: string,
+  get: (this: P) => unknown,
+  set?: (this: P, value: never) => void,
+): PropertyDescriptor {
+  const check = brandCheckFor(proto);
+  return brandedAccessorDescriptor(
+    propName,
+    function (this: unknown): unknown {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      return get.call(this as P);
+    },
+    set
+      ? function (this: unknown, value: unknown): void {
+          if (!check(this)) throw new TypeError("Illegal invocation");
+          set.call(this as P, value as never);
+        }
+      : undefined,
+  );
+}
+
+function defineBrandedProperty<P extends object>(
+  proto: P,
+  propName: string,
+  get: (this: unknown) => unknown,
+  set: (this: unknown, value: never) => void,
+): void {
+  Object.defineProperty(proto, propName, brandedAccessorDescriptor(propName, get, set));
+}
 
 type IfEquals<X, Y, A, B> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? A : B;
@@ -46,12 +88,16 @@ function defineAttribute<P extends object, K extends keyof P & string>(
   name: K,
   accessors: AttributeAccessors<P, K>,
 ): void {
-  Object.defineProperty(proto, name, {
-    configurable: true,
-    enumerable: true,
-    get: accessors.get,
-    set: accessors.set,
-  });
+  Object.defineProperty(
+    proto,
+    name,
+    makeBrandedDescriptor(
+      proto,
+      name,
+      accessors.get,
+      accessors.set as ((this: P, value: never) => void) | undefined,
+    ),
+  );
 }
 
 // These helpers implement the common Web IDL reflection patterns. Each one
@@ -62,17 +108,20 @@ function defineReflectedString<P extends Element>(
   propName: ReflectKey<P, string>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): string {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const v = elementAttributes.get.call(this as Element, attrName);
       return v == null ? "" : v;
     },
-    set(this: Element, value: string) {
-      elementAttributes.set.call(this, attrName, String(value));
+    function (this: unknown, value: string): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      elementAttributes.set.call(this as Element, attrName, String(value));
     },
-  });
+  );
 }
 // [LegacyNullToEmptyString] maps null to an empty string.
 function defineReflectedStringNullEmpty<P extends Element>(
@@ -80,38 +129,44 @@ function defineReflectedStringNullEmpty<P extends Element>(
   propName: ReflectKey<P, string>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): string {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const v = elementAttributes.get.call(this as Element, attrName);
       return v == null ? "" : v;
     },
-    set(this: Element, value: string | null) {
+    function (this: unknown, value: string | null): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       if (value === null) {
-        elementAttributes.set.call(this, attrName, "");
+        elementAttributes.set.call(this as Element, attrName, "");
         return;
       }
-      elementAttributes.set.call(this, attrName, String(value));
+      elementAttributes.set.call(this as Element, attrName, String(value));
     },
-  });
+  );
 }
 function defineReflectedBoolean<P extends Element>(
   proto: P,
   propName: ReflectKey<P, boolean>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      return elementAttributes.has.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): boolean {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      return elementAttributes.has.call(this as Element, attrName);
     },
-    set(this: Element, value: boolean) {
-      if (value) elementAttributes.set.call(this, attrName, "");
-      else elementAttributes.remove.call(this, attrName);
+    function (this: unknown, value: boolean): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      if (value) elementAttributes.set.call(this as Element, attrName, "");
+      else elementAttributes.remove.call(this as Element, attrName);
     },
-  });
+  );
 }
 // The getter canonicalizes known keywords; the setter preserves the input.
 // https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
@@ -132,19 +187,22 @@ function defineReflectedEnumWithDefaults<P extends Element>(
   invalidDefault: string,
 ): void {
   const lookup = new Set(keywords.map(asciiLowercaseFast));
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): string {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const v = elementAttributes.get.call(this as Element, attrName);
       if (v == null) return missingDefault;
       const lc = asciiLowercaseFast(String(v));
       return lookup.has(lc) ? lc : invalidDefault;
     },
-    set(this: Element, value: string) {
-      elementAttributes.set.call(this, attrName, String(value));
+    function (this: unknown, value: string): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      elementAttributes.set.call(this as Element, attrName, String(value));
     },
-  });
+  );
 }
 // A DOMString? enumerated attribute limited to known values reads as null
 // while the content attribute is missing, and setting null removes it.
@@ -158,21 +216,24 @@ function defineReflectedNullableEnum<P extends Element>(
   invalidDefault: string | null,
 ): void {
   const lookup = new Set(keywords.map(asciiLowercaseFast));
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const v = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): string | null {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const v = elementAttributes.get.call(this as Element, attrName);
       if (v == null) return null;
       const lc = asciiLowercaseFast(String(v));
       if (lc === "") return emptyDefault;
       return lookup.has(lc) ? lc : invalidDefault;
     },
-    set(this: Element, value: string | null | undefined) {
-      if (value == null) elementAttributes.remove.call(this, attrName);
-      else elementAttributes.set.call(this, attrName, String(value));
+    function (this: unknown, value: string | null | undefined): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      if (value == null) elementAttributes.remove.call(this as Element, attrName);
+      else elementAttributes.set.call(this as Element, attrName, String(value));
     },
-  });
+  );
 }
 function htmlParseInteger(raw: string): number | null {
   const m = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
@@ -189,20 +250,23 @@ function defineReflectedLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): number {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const raw = elementAttributes.get.call(this as Element, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       return n == null ? def : n;
     },
-    set(this: Element, value) {
+    function (this: unknown, value: number): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       const n = value | 0;
-      elementAttributes.set.call(this, attrName, String(n));
+      elementAttributes.set.call(this as Element, attrName, String(n));
     },
-  });
+  );
 }
 // Clamp parsed values to the element's allowed range.
 function defineClampedLong<P extends Element>(
@@ -213,11 +277,13 @@ function defineClampedLong<P extends Element>(
   max: number,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): number {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const raw = elementAttributes.get.call(this as Element, attrName);
       if (raw == null) return def;
       const m = /^[\t\n\f\r ]*([+-]?\d+)/.exec(raw);
       if (!m) return def;
@@ -228,12 +294,13 @@ function defineClampedLong<P extends Element>(
       if (n > max) return max;
       return n;
     },
-    set(this: Element, value) {
+    function (this: unknown, value: number): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       const u = value >>> 0;
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      elementAttributes.set.call(this as Element, attrName, String(n));
     },
-  });
+  );
 }
 // URL getters resolve against baseURI but preserve invalid raw values.
 // https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
@@ -242,22 +309,26 @@ function defineReflectedUrl<P extends Element>(
   propName: ReflectKey<P, string>,
   attrName: string,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): string {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const self = this as Element;
+      const raw = elementAttributes.get.call(self, attrName);
       if (raw == null) return "";
       try {
-        return new URL(raw, this.baseURI || undefined).toString();
+        return new URL(raw, self.baseURI || undefined).toString();
       } catch {
         return raw;
       }
     },
-    set(this: Element, value: string) {
-      elementAttributes.set.call(this, attrName, String(value));
+    function (this: unknown, value: string): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      elementAttributes.set.call(this as Element, attrName, String(value));
     },
-  });
+  );
 }
 // Unsigned getters map negative and invalid values to their default.
 function defineReflectedUnsignedLong<P extends Element>(
@@ -266,22 +337,25 @@ function defineReflectedUnsignedLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): number {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const raw = elementAttributes.get.call(this as Element, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n < 0) return def;
       return n;
     },
-    set(this: Element, value) {
+    function (this: unknown, value: number): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       const u = value >>> 0;
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      elementAttributes.set.call(this as Element, attrName, String(n));
     },
-  });
+  );
 }
 
 // Getters use the default for zero; setters reject it.
@@ -291,17 +365,20 @@ function defineReflectedLimitedPositiveUnsignedLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): number {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const raw = elementAttributes.get.call(this as Element, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n <= 0 || n > 2147483647) return def;
       return n;
     },
-    set(this: Element, value) {
+    function (this: unknown, value: number): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       const u = value >>> 0;
       if (u === 0) {
         throw new DOMException(
@@ -313,9 +390,9 @@ function defineReflectedLimitedPositiveUnsignedLong<P extends Element>(
         );
       }
       const n = u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      elementAttributes.set.call(this as Element, attrName, String(n));
     },
-  });
+  );
 }
 
 // Textarea dimensions use the default instead of throwing on zero.
@@ -325,22 +402,25 @@ function defineReflectedLimitedPositiveUnsignedLongFallback<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): number {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const raw = elementAttributes.get.call(this as Element, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n <= 0 || n > 2147483647) return def;
       return n;
     },
-    set(this: Element, value) {
+    function (this: unknown, value: number): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       const u = value >>> 0;
       const n = u === 0 || u > 2147483647 ? def : u;
-      elementAttributes.set.call(this, attrName, String(n));
+      elementAttributes.set.call(this as Element, attrName, String(n));
     },
-  });
+  );
 }
 
 // Non-negative long setters reject negative values.
@@ -350,17 +430,20 @@ function defineReflectedNonNegativeLong<P extends Element>(
   attrName: string,
   def: number,
 ): void {
-  Object.defineProperty(proto, propName, {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const raw = elementAttributes.get.call(this, attrName);
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    propName,
+    function (this: unknown): number {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const raw = elementAttributes.get.call(this as Element, attrName);
       if (raw == null) return def;
       const n = htmlParseInteger(raw);
       if (n == null || n < 0) return def;
       return n;
     },
-    set(this: Element, value) {
+    function (this: unknown, value: number): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       const n = value | 0;
       if (n < 0) {
         throw new DOMException(
@@ -372,9 +455,9 @@ function defineReflectedNonNegativeLong<P extends Element>(
           "IndexSizeError",
         );
       }
-      elementAttributes.set.call(this, attrName, String(n));
+      elementAttributes.set.call(this as Element, attrName, String(n));
     },
-  });
+  );
 }
 function asciiLowercaseFast(s: string): string {
   return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) | 0x20));
@@ -403,29 +486,33 @@ function defineReflectedCrossOrigin<P extends Element>(
       ? unknown
       : { crossOrigin: "a writable string | null attribute" }),
 ): void {
-  Object.defineProperty(proto, "crossOrigin", {
-    configurable: true,
-    enumerable: true,
-    get(this: Element) {
-      const v = elementAttributes.get.call(this, "crossorigin");
+  const check = brandCheckFor(proto);
+  defineBrandedProperty(
+    proto,
+    "crossOrigin",
+    function (this: unknown): string | null {
+      if (!check(this)) throw new TypeError("Illegal invocation");
+      const v = elementAttributes.get.call(this as Element, "crossorigin");
       if (v == null) return null;
       const lc = String(v).toLowerCase();
       if (lc === "use-credentials") return "use-credentials";
       return "anonymous";
     },
-    set(this: Element, value: string | null) {
+    function (this: unknown, value: string | null): void {
+      if (!check(this)) throw new TypeError("Illegal invocation");
       if (value === null || value === undefined) {
-        elementAttributes.remove.call(this, "crossorigin");
+        elementAttributes.remove.call(this as Element, "crossorigin");
         return;
       }
-      elementAttributes.set.call(this, "crossorigin", String(value));
+      elementAttributes.set.call(this as Element, "crossorigin", String(value));
     },
-  });
+  );
 }
 
 export {
   defineAttribute,
   asciiLowercaseFast,
+  brandCheckFor,
   defineClampedLong,
   defineReflectedBoolean,
   defineReflectedCrossOrigin,

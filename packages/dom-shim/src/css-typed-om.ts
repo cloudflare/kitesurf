@@ -1974,6 +1974,15 @@ for (const [name, [index, twoDimensionalValue]] of Object.entries(MATRIX_FIELDS)
   });
 }
 
+Object.defineProperty(DOMMatrixReadOnly, "name", {
+  value: "DOMMatrixReadOnly",
+  configurable: true,
+});
+Object.defineProperty(DOMMatrix, "name", {
+  value: "DOMMatrix",
+  configurable: true,
+});
+
 export class CSSTransformComponent implements Idl.CSSTransformComponent {
   _is2D = true;
   get is2D() {

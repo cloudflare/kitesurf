@@ -948,6 +948,7 @@ class ParsedDocument {
   declare parentNode: null;
   declare parentElement: null;
   constructor(handle: DomHandle, baseUrl: string, contentType?: string, compatMode?: string) {
+    ensureParsedDocHandlers();
     registerParsedHandle(this, handle);
     this._baseUrl = baseUrl;
     this._contentType = contentType || "text/html";
@@ -1321,36 +1322,43 @@ class ParsedDocument {
 }
 
 const parsedDocHandlerSlots = new WeakMap<object, Map<string, Function | null>>();
-for (const propName of ALL_EVENT_HANDLERS) {
-  const getter = function (this: object) {
-    return parsedDocHandlerSlots.get(this)?.get(propName) ?? null;
-  };
-  const setter = function (this: object, v: unknown) {
-    let slots = parsedDocHandlerSlots.get(this);
-    if (!slots) {
-      slots = new Map();
-      parsedDocHandlerSlots.set(this, slots);
-    }
-    slots.set(propName, typeof v === "function" ? v : null);
-  };
-  Object.defineProperty(getter, "name", {
-    value: "get " + propName,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(setter, "name", {
-    value: "set " + propName,
-    writable: false,
-    enumerable: false,
-    configurable: true,
-  });
-  Object.defineProperty(ParsedDocument.prototype, propName, {
-    configurable: true,
-    enumerable: true,
-    get: getter,
-    set: setter,
-  });
+let parsedDocHandlersInstalled = false;
+function ensureParsedDocHandlers(): void {
+  if (parsedDocHandlersInstalled) return;
+  parsedDocHandlersInstalled = true;
+  const descs: PropertyDescriptorMap = {};
+  for (const propName of ALL_EVENT_HANDLERS) {
+    const getter = function (this: object) {
+      return parsedDocHandlerSlots.get(this)?.get(propName) ?? null;
+    };
+    const setter = function (this: object, v: unknown) {
+      let slots = parsedDocHandlerSlots.get(this);
+      if (!slots) {
+        slots = new Map();
+        parsedDocHandlerSlots.set(this, slots);
+      }
+      slots.set(propName, typeof v === "function" ? v : null);
+    };
+    Object.defineProperty(getter, "name", {
+      value: "get " + propName,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(setter, "name", {
+      value: "set " + propName,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+    descs[propName] = {
+      configurable: true,
+      enumerable: true,
+      get: getter,
+      set: setter,
+    };
+  }
+  Object.defineProperties(ParsedDocument.prototype, descs);
 }
 
 Object.assign(ParsedDocument.prototype, {

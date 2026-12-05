@@ -47,4 +47,62 @@ describe("markEngineFunctions", () => {
     expect(source(inArray)).not.toContain("[native code]");
     expect(source(inBytes)).not.toContain("[native code]");
   });
+
+  it("masks prototype methods even after page code tampers with Object/Reflect intrinsics", () => {
+    installNativeToString();
+    class TamperTarget {
+      method() {
+        return 2;
+      }
+    }
+    markEngineFunctions([Object.create(TamperTarget.prototype)]);
+    const realGopd = Object.getOwnPropertyDescriptor;
+    const realOwnKeys = Reflect.ownKeys;
+    const realGetProto = Object.getPrototypeOf;
+    Object.getOwnPropertyDescriptor = () => undefined;
+    Reflect.ownKeys = () => [];
+    Object.getPrototypeOf = () => null;
+    try {
+      expect(source(TamperTarget.prototype.method)).toBe("function method() { [native code] }");
+    } finally {
+      Object.getOwnPropertyDescriptor = realGopd;
+      Reflect.ownKeys = realOwnKeys;
+      Object.getPrototypeOf = realGetProto;
+    }
+  });
+
+  it("does not mask methods added to host prototypes or objects after markEngineFunctions", () => {
+    installNativeToString();
+    class FakeElement {
+      nativeMethod() {
+        return 1;
+      }
+    }
+    const hostObject: Record<string, unknown> = {
+      nativeHelper() {
+        return 2;
+      },
+    };
+    markEngineFunctions([{ FakeElement, hostObject }]);
+
+    function userMethod() {
+      return 42;
+    }
+    function userHelper() {
+      return 99;
+    }
+    Object.defineProperty(FakeElement.prototype, "userMethod", {
+      value: userMethod,
+      configurable: true,
+    });
+    hostObject.userHelper = userHelper;
+
+    expect(source(FakeElement.prototype.nativeMethod)).toBe(
+      "function nativeMethod() { [native code] }",
+    );
+    expect(source(userMethod)).not.toContain("[native code]");
+    expect(source(userMethod)).toContain("return 42");
+    expect(source(userHelper)).not.toContain("[native code]");
+    expect(source(userHelper)).toContain("return 99");
+  });
 });

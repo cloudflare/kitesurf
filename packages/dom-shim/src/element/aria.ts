@@ -5,7 +5,8 @@
 // Installs Element's ARIA and role attribute reflections.
 
 import { Element } from "./element.js";
-import { defineAttribute } from "./reflect.js";
+import { brandedAccessorDescriptor } from "../webidl.js";
+import { brandCheckFor, defineAttribute } from "./reflect.js";
 import { elementWithIdInTree } from "./html-tag.js";
 import {
   clearExplicitElement,
@@ -283,20 +284,26 @@ function reflectAriaEnum(this: Element, spec: AriaSpec): string | null {
   }
   return spec.invalidVal ?? null;
 }
+const ariaCheck = brandCheckFor(Element.prototype);
+const ariaDescs: PropertyDescriptorMap = {};
 for (const [idl, spec] of ariaSpecs) {
-  defineAttribute(Element.prototype, idl, {
-    get() {
-      return reflectAriaEnum.call(this, spec);
+  ariaDescs[idl] = brandedAccessorDescriptor(
+    idl,
+    function (this: unknown): string | null {
+      if (!ariaCheck(this)) throw new TypeError("Illegal invocation");
+      return reflectAriaEnum.call(this as Element, spec);
     },
-    set(value) {
+    function (this: unknown, value: unknown): void {
+      if (!ariaCheck(this)) throw new TypeError("Illegal invocation");
       if (value === null || value === undefined) {
-        this.removeAttribute(spec.attr);
+        (this as Element).removeAttribute(spec.attr);
       } else {
-        this.setAttribute(spec.attr, String(value));
+        (this as Element).setAttribute(spec.attr, String(value));
       }
     },
-  });
+  );
 }
+Object.defineProperties(Element.prototype, ariaDescs);
 
 function treeRootOf(element: Element): object {
   return element.getRootNode();

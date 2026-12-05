@@ -72,32 +72,6 @@ import {
   HTMLElement,
   HTML_ELEMENT_INTERFACES,
   ValidityStateImpl,
-  HTMLInputElement,
-  HTMLTextAreaElement,
-  HTMLSelectElement,
-  HTMLOptionElement,
-  HTMLOptGroupElement,
-  HTMLButtonElement,
-  HTMLLabelElement,
-  HTMLFieldSetElement,
-  HTMLOutputElement,
-  HTMLProgressElement,
-  HTMLMeterElement,
-  HTMLFormElement,
-  HTMLAnchorElement,
-  HTMLAreaElement,
-  HTMLImageElement,
-  HTMLTitleElement,
-  HTMLScriptElement,
-  HTMLLinkElement,
-  HTMLMetaElement,
-  HTMLStyleElement,
-  HTMLBaseElement,
-  HTMLTableElement,
-  HTMLTableRowElement,
-  HTMLTableSectionElement,
-  HTMLDetailsElement,
-  HTMLDialogElement,
   resolveElementClass,
   runCloneSteps,
   runCloneStepsDeep,
@@ -518,8 +492,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   const DOCUMENT_ID = dom.documentNodeId();
 
-  installIdlHandlersOn(DocumentImpl.prototype);
-
   // An interface class: what these helpers read off it.
   type InterfaceClass = { readonly prototype: object };
   function installAsOwn(
@@ -565,58 +537,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     installAsOwn(cls, NodeBase.prototype, PARENT_NODE_METHODS);
   }
   installAsOwn(HTMLElement, Element.prototype, ["click", "focus", "blur"]);
-
-  function forceEnumerableProtoOwnProps(klass: InterfaceClass | null | undefined) {
-    if (!klass || !klass.prototype) return;
-    const proto = klass.prototype;
-    for (const name of Object.getOwnPropertyNames(proto)) {
-      if (name === "constructor") continue;
-      const desc = Object.getOwnPropertyDescriptor(proto, name);
-      if (!desc) continue;
-      if (desc.enumerable === true) continue;
-      if (desc.configurable === false) continue;
-      try {
-        Object.defineProperty(proto, name, { ...desc, enumerable: true });
-      } catch {}
-    }
-  }
-  for (const cls of [
-    NodeBase,
-    Element,
-    HTMLElement,
-    CharacterDataNode,
-    DocumentTypeNode,
-    DocumentImpl,
-    DocumentFragmentImpl,
-    HTMLInputElement,
-    HTMLTextAreaElement,
-    HTMLSelectElement,
-    HTMLOptionElement,
-    HTMLOptGroupElement,
-    HTMLButtonElement,
-    HTMLLabelElement,
-    HTMLFieldSetElement,
-    HTMLOutputElement,
-    HTMLProgressElement,
-    HTMLMeterElement,
-    HTMLFormElement,
-    HTMLAnchorElement,
-    HTMLAreaElement,
-    HTMLImageElement,
-    HTMLLinkElement,
-    HTMLScriptElement,
-    HTMLMetaElement,
-    HTMLStyleElement,
-    HTMLBaseElement,
-    HTMLTableElement,
-    HTMLTableRowElement,
-    HTMLTableSectionElement,
-    HTMLTitleElement,
-    HTMLDetailsElement,
-    HTMLDialogElement,
-  ]) {
-    forceEnumerableProtoOwnProps(cls);
-  }
   if (!Object.prototype.hasOwnProperty.call(Element.prototype, "webkitMatchesSelector")) {
     Object.defineProperty(Element.prototype, "webkitMatchesSelector", {
       value: function (selector: string) {
@@ -730,9 +650,12 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(DocumentFragmentImpl, idlInterfaceMeta("DocumentFragment", BRANDED_NODE));
   finalizeInterface(ShadowRootImpl, idlInterfaceMeta("ShadowRoot", BRANDED_NODE));
   finalizeInterface(AttrCls, idlInterfaceMeta("Attr", { ...BRANDED_NODE, parent: NodeBase }));
-  installIdlHandlersOn(DetachedDocument.prototype);
   finalizeInterface(DetachedDocument, idlInterfaceMeta("Document", BRANDED_NODE));
   finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
+  // Install pre-branded on* event handler accessors after finalizeInterface so
+  // finalizeInterface does not walk 240 already-wrapped handler descriptors.
+  installIdlHandlersOn(DetachedDocument.prototype);
+  installIdlHandlersOn(DocumentImpl.prototype);
   finalizeInterface(XMLDocument, idlInterfaceMeta("XMLDocument"));
   finalizeInterface(
     DOMImplementationCls,
