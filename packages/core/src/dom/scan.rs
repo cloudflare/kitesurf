@@ -4,6 +4,7 @@
 
 //! Tokenizes HTML to collect script, import-map, and iframe metadata before page setup.
 
+use crate::dom::scan_fonts::{contains_mono_face, is_event_handler_attr, FontScanState, ScanFonts};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
@@ -61,6 +62,14 @@ pub(crate) struct ScanModulePreload {
 }
 
 #[derive(Serialize)]
+pub(crate) struct ScanStylesheetLink {
+    pub href: String,
+    pub media: Option<String>,
+    #[serde(rename = "crossOrigin")]
+    pub cross_origin: Option<String>,
+}
+
+#[derive(Default, Serialize)]
 pub(crate) struct ScanResult {
     pub title: String,
     #[serde(rename = "baseHref")]
@@ -73,6 +82,13 @@ pub(crate) struct ScanResult {
     pub iframes: Vec<ScanIframe>,
     #[serde(rename = "modulePreloads")]
     pub module_preloads: Vec<ScanModulePreload>,
+    #[serde(rename = "stylesheetLinks")]
+    pub stylesheet_links: Vec<ScanStylesheetLink>,
+    #[serde(rename = "preloadScripts")]
+    pub preload_scripts: Vec<String>,
+    pub fonts: ScanFonts,
+    #[serde(rename = "eventHandlerAttributes")]
+    pub event_handler_attributes: bool,
 }
 
 enum Capture {
@@ -163,6 +179,10 @@ struct ScanState {
     scripts: Vec<ScanScript>,
     iframes: Vec<ScanIframe>,
     module_preloads: Vec<ScanModulePreload>,
+    stylesheet_links: Vec<ScanStylesheetLink>,
+    preload_scripts: Vec<String>,
+    fonts: FontScanState,
+    in_style: bool,
     capture: Option<Capture>,
     template_depth: usize,
     foreign_depth: usize,
@@ -291,6 +311,9 @@ impl TokenSink for ScanSink {
         let mut s = self.state.borrow_mut();
 
         if s.capture.is_some() {
+            if let Token::CharacterTokens(t) = &token {
+                s.fonts.scan_text(t);
+            }
             let done = match (&mut s.capture, &token) {
                 (Some(Capture::Script { body, .. }), Token::CharacterTokens(t)) => {
                     body.push_str(t);
@@ -353,6 +376,14 @@ impl TokenSink for ScanSink {
             return TokenSinkResult::Continue;
         }
 
+        if let Token::CharacterTokens(t) = &token {
+            s.fonts.scan_text(t);
+            if s.in_style {
+                s.fonts.scan_style_chunk(t);
+            }
+            return TokenSinkResult::Continue;
+        }
+
         let Token::TagToken(tag) = &token else {
             return TokenSinkResult::Continue;
         };
@@ -362,10 +393,16 @@ impl TokenSink for ScanSink {
             match name {
                 "template" => s.template_depth = s.template_depth.saturating_sub(1),
                 "svg" | "math" => s.foreign_depth = s.foreign_depth.saturating_sub(1),
+                "style" => {
+                    s.in_style = false;
+                    s.fonts.clear_style_tail();
+                }
                 _ => {}
             }
             return TokenSinkResult::Continue;
         }
+
+        scan_start_tag_fonts(&mut s.fonts, name, tag);
 
         if s.foreign_depth > 0 {
             match name {
@@ -403,7 +440,11 @@ impl TokenSink for ScanSink {
                 TokenSinkResult::RawData(RawKind::Rcdata)
             }
             "textarea" if !xml_closed => TokenSinkResult::RawData(RawKind::Rcdata),
-            "style" | "xmp" | "noembed" | "noframes" | "noscript" if !xml_closed => {
+            "style" if !xml_closed => {
+                s.in_style = true;
+                TokenSinkResult::RawData(RawKind::Rawtext)
+            }
+            "xmp" | "noembed" | "noframes" | "noscript" if !xml_closed => {
                 TokenSinkResult::RawData(RawKind::Rawtext)
             }
             "iframe" => {
@@ -436,26 +477,7 @@ impl TokenSink for ScanSink {
                 TokenSinkResult::Continue
             }
             "link" => {
-                if s.template_depth == 0 {
-                    let attrs = tag_attrs(tag);
-                    let is_modulepreload = attr(&attrs, "rel")
-                        .unwrap_or("")
-                        .split_ascii_whitespace()
-                        .any(|rel| rel.eq_ignore_ascii_case("modulepreload"));
-                    let script_destination = attr(&attrs, "as")
-                        .map(|value| value.is_empty() || value.eq_ignore_ascii_case("script"))
-                        .unwrap_or(true);
-                    if let Some(href) = attr(&attrs, "href").filter(|href| !href.is_empty()) {
-                        if is_modulepreload && script_destination {
-                            s.module_preloads.push(ScanModulePreload {
-                                href: href.to_string(),
-                                nonce: attr(&attrs, "nonce").map(str::to_string),
-                                integrity: attr(&attrs, "integrity").map(str::to_string),
-                                cross_origin: attr(&attrs, "crossorigin").map(str::to_string),
-                            });
-                        }
-                    }
-                }
+                capture_link(&mut s, tag);
                 TokenSinkResult::Continue
             }
             "meta" => {
@@ -476,6 +498,87 @@ impl TokenSink for ScanSink {
             }
             _ => TokenSinkResult::Continue,
         }
+    }
+}
+
+fn scan_start_tag_fonts(fonts: &mut FontScanState, name: &str, tag: &Tag) {
+    match name {
+        "canvas" => fonts.seen_canvas = true,
+        "svg" => fonts.seen_svg = true,
+        "text" => fonts.seen_text = true,
+        "ul" | "ol" | "li" => {
+            fonts.symbols = true;
+            fonts.symbols2 = true;
+        }
+        "pre" | "code" | "kbd" | "samp" | "tt" | "xmp" | "listing" | "plaintext" => {
+            fonts.mono = true;
+        }
+        _ => {}
+    }
+    for attr in &tag.attrs {
+        let local: &str = attr.name.local.as_ref();
+        let val: &str = attr.value.as_ref();
+        if !fonts.event_handler_attributes && is_event_handler_attr(local) {
+            fonts.event_handler_attributes = true;
+        }
+        if !fonts.mono
+            && (local.eq_ignore_ascii_case("class") || local.eq_ignore_ascii_case("style"))
+            && contains_mono_face(val)
+        {
+            fonts.mono = true;
+        }
+        if local.eq_ignore_ascii_case("lang") || local.eq_ignore_ascii_case("xml:lang") {
+            fonts.check_lang_attr(val);
+        }
+        fonts.scan_text(val);
+    }
+}
+
+fn capture_link(state: &mut ScanState, tag: &Tag) {
+    if state.template_depth != 0 {
+        return;
+    }
+    let attrs = tag_attrs(tag);
+    let Some(href) = attr(&attrs, "href").filter(|href| !href.is_empty()) else {
+        return;
+    };
+    let rel = attr(&attrs, "rel").unwrap_or("");
+    let mut is_modulepreload = false;
+    let mut is_stylesheet = false;
+    let mut is_alternate = false;
+    let mut is_preload = false;
+    for tok in rel.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("modulepreload") {
+            is_modulepreload = true;
+        } else if tok.eq_ignore_ascii_case("stylesheet") {
+            is_stylesheet = true;
+        } else if tok.eq_ignore_ascii_case("alternate") {
+            is_alternate = true;
+        } else if tok.eq_ignore_ascii_case("preload") {
+            is_preload = true;
+        }
+    }
+    let as_attr = attr(&attrs, "as").map(str::trim);
+    let script_destination = as_attr
+        .map(|value| value.is_empty() || value.eq_ignore_ascii_case("script"))
+        .unwrap_or(true);
+    if is_modulepreload && script_destination {
+        state.module_preloads.push(ScanModulePreload {
+            href: href.to_string(),
+            nonce: attr(&attrs, "nonce").map(str::to_string),
+            integrity: attr(&attrs, "integrity").map(str::to_string),
+            cross_origin: attr(&attrs, "crossorigin").map(str::to_string),
+        });
+    }
+    if is_stylesheet && !is_alternate && attr(&attrs, "disabled").is_none() {
+        state.stylesheet_links.push(ScanStylesheetLink {
+            href: href.to_string(),
+            media: attr(&attrs, "media").map(str::to_string),
+            cross_origin: attr(&attrs, "crossorigin").map(str::to_string),
+        });
+    }
+    if is_preload && as_attr.is_some_and(|value| value.eq_ignore_ascii_case("script")) {
+        state.preload_scripts.push(href.to_string());
     }
 }
 
@@ -581,10 +684,8 @@ impl DocScanner {
 
     /// The scan of everything pushed, as JSON.
     pub fn finish(self) -> String {
-        serde_json::to_string(&self.finish_scan()).unwrap_or_else(|_| {
-            "{\"title\":\"\",\"baseHref\":null,\"metaCsp\":[],\"importMaps\":[],\"scripts\":[],\"iframes\":[],\"modulePreloads\":[]}"
-                .to_string()
-        })
+        serde_json::to_string(&self.finish_scan())
+            .unwrap_or_else(|_| serde_json::to_string(&ScanResult::default()).unwrap_or_default())
     }
 }
 
@@ -596,6 +697,12 @@ impl DocScanner {
         } else {
             chunk
         };
+        self.tokenizer
+            .sink
+            .state
+            .borrow_mut()
+            .fonts
+            .scan_serif_chunk(chunk);
         let Some(pending) = &mut self.pending else {
             self.feed(chunk);
             return;
@@ -631,7 +738,9 @@ impl DocScanner {
             self.start(is_xhtml);
         }
         self.tokenizer.end();
-        let s = self.tokenizer.sink.state.into_inner();
+        let mut s = self.tokenizer.sink.state.into_inner();
+        s.fonts.finish_serif();
+        let event_handler_attributes = s.fonts.event_handler_attributes;
         ScanResult {
             title: s.title.unwrap_or_default(),
             base_href: s.base_href,
@@ -640,6 +749,10 @@ impl DocScanner {
             scripts: s.scripts,
             iframes: s.iframes,
             module_preloads: s.module_preloads,
+            stylesheet_links: s.stylesheet_links,
+            preload_scripts: s.preload_scripts,
+            fonts: s.fonts.into_scan_fonts(),
+            event_handler_attributes,
         }
     }
 }

@@ -24,7 +24,7 @@ import type { FontProfile } from "../cdp/font-profile.ts";
 import type { SessionContext } from "../cdp/dispatch.ts";
 import { stubQueryDom } from "../cdp/page-session.ts";
 import { disposeStub } from "../cdp/page-script-generation.ts";
-import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import { navigateSourceFromScan, navigateSourceOf } from "@kitesurf/page-script/source-scan";
 import { walkRedirects } from "./redirect-walk.ts";
 import {
   documentKind,
@@ -37,7 +37,7 @@ import { DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH } from "../cdp/viewport
 import { MAX_DOCUMENT_BYTES, readCappedBytes, readCappedText } from "../read-capped.ts";
 import { localTraceParentProps } from "../tracing-local.ts";
 import { schemefulSite } from "../public-suffix.ts";
-import { scanDocument } from "../wasm.ts";
+import { scanDocument, type DocScan } from "../wasm.ts";
 import { documentBaseUrl } from "./script-gate.ts";
 import { committedOriginOfUrl, embeddingPolicyVerdict } from "@kitesurf/script-gate";
 import { modulePreloadSeeds } from "./walk-module-graph.ts";
@@ -90,6 +90,7 @@ export interface PrespawnedFrame {
   ok: true;
   stub: PageScriptStub;
   html: string;
+  scan?: DocScan;
   finalUrl: string;
   // The terminal document's MIME type when parsed as HTML/XHTML, empty for viewer wrappers.
   contentType: string;
@@ -375,8 +376,9 @@ export async function prespawnFrameIsolate(
 
   let metaCsp: string[];
   let modulePreloadPins: NonNullable<NavigateOptions["modulePreloadPins"]>;
+  let scan: DocScan;
   try {
-    const scan = scanDocument(html);
+    scan = scanDocument(html);
     metaCsp = scan.metaCsp;
     modulePreloadPins = modulePreloadSeeds(
       scan.modulePreloads,
@@ -425,6 +427,7 @@ export async function prespawnFrameIsolate(
     ok: true,
     stub,
     html,
+    scan,
     finalUrl,
     contentType: docKind === "html" ? contentType : "",
     scriptPolicy,
@@ -437,27 +440,33 @@ export async function navigatePrespawnedFrame(
   pre: PrespawnedFrame,
   args: RenderFrameArgs,
 ): Promise<{ ok: true; stub: PageScriptStub; finalUrl: string } | RenderFrameError> {
-  const { stub, html, finalUrl, contentType, scriptPolicy } = pre;
+  const { stub, html, scan, finalUrl, contentType, scriptPolicy } = pre;
   try {
     await pre.warmup;
     const viewport = frameViewport(args.viewport);
-    await stub.navigate(navigateSourceOf(html), finalUrl, {
-      connectionId: args.connectionId,
-      mainFrameId: args.frameId,
-      cookieKey: args.cookieKey ?? "",
-      sandbox: args.sandbox,
-      ...(args.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
-      ancestorOrigins: args.ancestorOrigins,
-      ...(contentType ? { contentType } : {}),
-      scriptPolicy,
-      modulePreloadPins: pre.modulePreloadPins,
-      ...(viewport
-        ? {
-            viewportWidth: viewport.width,
-            viewportHeight: viewport.height,
-          }
-        : {}),
-    });
+    await stub.navigate(
+      scan
+        ? navigateSourceFromScan(html, scan.fonts, scan.eventHandlerAttributes)
+        : navigateSourceOf(html),
+      finalUrl,
+      {
+        connectionId: args.connectionId,
+        mainFrameId: args.frameId,
+        cookieKey: args.cookieKey ?? "",
+        sandbox: args.sandbox,
+        ...(args.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
+        ancestorOrigins: args.ancestorOrigins,
+        ...(contentType ? { contentType } : {}),
+        scriptPolicy,
+        modulePreloadPins: pre.modulePreloadPins,
+        ...(viewport
+          ? {
+              viewportWidth: viewport.width,
+              viewportHeight: viewport.height,
+            }
+          : {}),
+      },
+    );
     let loadTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const loadP = stub.awaitLoad().then(() => false);
