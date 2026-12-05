@@ -105,7 +105,12 @@ import {
   HTMLTableCellElement,
 } from "./table.js";
 import { HTMLCanvasElement } from "./canvas.js";
-import { applyDeclarativeShadowRoots, HTMLSlotElement } from "./shadow.js";
+import {
+  applyDeclarativeShadowRoots,
+  getHTMLOf,
+  HTMLSlotElement,
+  setHTMLUnsafeOn,
+} from "./shadow.js";
 import "./tag-attributes.js";
 import { resolveElementClass } from "./resolve.js";
 
@@ -248,5 +253,7 @@ export {
   notifyImageResults,
   notifyStylesheetResults,
   applyDeclarativeShadowRoots,
+  getHTMLOf,
+  setHTMLUnsafeOn,
   parseFragmentInContext,
 };
