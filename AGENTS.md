@@ -49,9 +49,9 @@ A pnpm monorepo. One line per package; read the code for details.
 - `packages/engine-server/`: serves the built `:dist` on Miniflare without `wrangler dev`, for the
   WPT, Playwright and Puppeteer runners (`scripts/wpt-engine.mjs serve`).
 - `docker/`: the Docker image (`Dockerfile`, built from the repository root), which runs the
-  engine on workerd alone behind `front.js` with the config from `scripts/workerd-config.mjs`,
-  and the Jaeger compose file for `pnpm dev:tracing`. `.github/workflows/docker.yml` publishes
-  the image on tags.
+  engine on workerd alone, behind workerd's assets service, with the config from
+  `scripts/workerd-config.mjs`, and the Jaeger compose file for `pnpm dev:tracing`.
+  `.github/workflows/docker.yml` publishes the image on tags.
 - `packages/engine/test/fixtures-worker/`: the fixtures Worker that serves `/__fixtures/*` in dev
   and tests only.
 - `scripts/`: development and CI tooling, including the WPT runners, the lint rules and the

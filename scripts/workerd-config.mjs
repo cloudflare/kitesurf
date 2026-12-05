@@ -3,11 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Writes the Docker image's workerd config (//docker:workerd_config), which runs the engine dist
-// on workerd alone, behind docker/front.js, and env.sh, the vars' defaults for the entry point.
-// Both come from the engine's wrangler.jsonc. `--root` is the image directory that holds dist/,
-// public/ and front.js.
+// on workerd alone, behind workerd's assets service, and env.sh, the vars' defaults for the entry
+// point. Both come from the engine's wrangler.jsonc. `--root` is the image directory that holds
+// dist/ and public/.
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -32,10 +32,9 @@ const TRANSLATED = new Set([
   "assets",
 ]);
 const IGNORED = new Set(["$schema", "name", "main", "rules", "observability", "limits", "env"]);
-// The `assets` keys that docker/front.js implements.
-const ASSET_KEYS = new Set(["binding", "directory", "run_worker_first"]);
-// Wrangler's `run_worker_first` routes, which docker/front.js sends to the engine first.
-const WORKER_FIRST = ["/", "/rbi/*"];
+// The `assets` keys that workerd's assets service takes as wrangler does (AssetsService in
+// workerd.capnp), beside `binding` and `directory`, which this config translates itself.
+const ASSET_KEYS = new Set(["html_handling", "not_found_handling", "run_worker_first"]);
 // The vars that the image takes from env.local: the dev server's DevTools frontend pair.
 const LOCAL_VARS = ["KITESURF_INSPECTOR_BASE_URL", "KITESURF_INSPECTOR_FALLBACK_URL"];
 // The secret that wrangler.jsonc documents but cannot list among its vars.
@@ -70,11 +69,12 @@ for (const key of Object.keys(wrangler)) {
 }
 const assets = wrangler.assets ?? {};
 for (const key of Object.keys(assets)) {
-  if (!ASSET_KEYS.has(key)) throw new Error(`assets.${key} is not translated; update front.js`);
+  if (key !== "binding" && key !== "directory" && !ASSET_KEYS.has(key)) {
+    throw new Error(`assets.${key} is not translated`);
+  }
 }
-const runWorkerFirst = assets.run_worker_first ?? [];
-if (JSON.stringify(runWorkerFirst) !== JSON.stringify(WORKER_FIRST)) {
-  throw new Error(`assets.run_worker_first is ${JSON.stringify(runWorkerFirst)}; update front.js`);
+if (typeof assets.binding !== "string" || typeof assets.directory !== "string") {
+  throw new Error("assets needs a binding and a directory");
 }
 const loaders = (wrangler.worker_loaders ?? []).map((loader) => {
   const keys = Object.keys(loader);
@@ -93,44 +93,25 @@ for (const [key, value] of Object.entries(vars)) {
   if (typeof value !== "string") throw new Error(`vars.${key} is not a string`);
 }
 const publicDir = resolve(dirname(wranglerConfig), assets.directory);
-if (existsSync(resolve(publicDir, "_redirects"))) {
-  throw new Error("public/_redirects is not translated; update front.js");
-}
-
-/** Compiles Cloudflare's `_headers` format into docker/front.js's rules. Supports path patterns
- * with `*` splats, `Name: value` and `! Name` lines; anything else fails the build. */
-const headerRules = function (source) {
-  const rules = [];
-  for (const [index, raw] of source.split(/\r?\n/).entries()) {
-    const fail = (why) => {
-      throw new Error(`public/_headers:${index + 1}: ${why}: ${raw}`);
-    };
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    if (!/^\s/.test(raw)) {
-      if (!/^\/[\w\-./*]*$/.test(line)) fail("only path patterns with `*` are translated");
-      const pattern = `^${line.replaceAll(".", "\\.").replaceAll("*", ".*")}$`;
-      rules.push({ pattern, set: [], unset: [] });
-      continue;
-    }
-    const rule = rules.at(-1) ?? fail("a header before any path");
-    const unset = /^!\s*([\w-]+)$/.exec(line);
-    const set = /^([\w-]+):\s*(.*)$/.exec(line);
-    if (unset) rule.unset.push(unset[1].toLowerCase());
-    else if (set) rule.set.push([set[1].toLowerCase(), set[2]]);
-    else fail("not a header");
-  }
-  return rules;
+const isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+/** The text of a control file in public/, which the assets service takes in its config. */
+const controlFile = function (name) {
+  const path = resolve(publicDir, name);
+  return isFile(path) ? readFileSync(path, "utf8") : undefined;
 };
-const headersFile = resolve(publicDir, "_headers");
-const HEADER_RULES = existsSync(headersFile) ? headerRules(readFileSync(headersFile, "utf8")) : [];
-/** Whether docker/front.js serves a path base from public/: it must name a file, and front.js
- * takes only a name with an extension for one. */
+const assetsConfig = {
+  ...Object.fromEntries(Object.entries(assets).filter(([key]) => ASSET_KEYS.has(key))),
+  headers: controlFile("_headers"),
+  redirects: controlFile("_redirects"),
+  ignore: controlFile(".assetsignore"),
+};
+/** Whether the assets service serves a path base from public/: a file, or unless `html_handling`
+ * is "none" its `.html` or `index.html` form. */
 const servesInspector = function (base) {
   if (!base.startsWith("/")) return false;
-  const { pathname } = new URL(base, "http://public");
-  if (!/\.[a-z0-9]+$/i.test(pathname)) return false;
-  return statSync(resolve(publicDir, `.${pathname}`), { throwIfNoEntry: false })?.isFile() === true;
+  const path = resolve(publicDir, `.${new URL(base, "http://public").pathname}`);
+  const htmlForms = assets.html_handling === "none" ? [] : [`${path}.html`, `${path}/index.html`];
+  return [path, ...htmlForms].some(isFile);
 };
 // With a fallback, the engine probes public/ once for a path base and keeps the answer, so one
 // failed probe would send Chrome to the fallback until the container restarts. A base that the
@@ -167,7 +148,7 @@ const bindings = [
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   ),
   ...loaders.map((name) => `(name = ${text(name)}, workerLoader = ())`),
-  `(name = ${text(assets.binding)}, service = (name = "front", entrypoint = "Assets"))`,
+  `(name = ${text(assets.binding)}, service = (name = "assets", entrypoint = "AssetWorker"))`,
 ];
 // Native eval is an experimental flag that the engine grants its page isolates, which only an
 // engine with `experimental` may do; KITESURF_NATIVE_EVAL decides at run time.
@@ -178,27 +159,24 @@ using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
   services = [
-    (name = "front", worker = .front),
+    # Routes each request to public/ or the engine, as Cloudflare does for the assets config.
+    (
+      name = "assets",
+      assets = (
+        path = ${text(`${root}/public`)},
+        config = ${text(JSON.stringify(assetsConfig))},
+        userWorker = (name = "kitesurf"),
+      ),
+    ),
     (name = "kitesurf", worker = .engine),
-    (name = "public", disk = (path = ${text(`${root}/public`)})),
     # Miniflare's outbound network: public and private addresses, as a local runtime reaches.
     (
       name = "internet",
       network = (allow = ["public", "private", "240.0.0.0/4"], tlsOptions = (trustBrowserCas = true)),
     ),
   ],
-  sockets = [(name = "http", address = "*:8787", http = (), service = "front")],
+  sockets = [(name = "http", address = "*:8787", http = (), service = "assets")],
   v8Flags = [${flag("v8-flag").map(text).join(", ")}],
-);
-
-const front :Workerd.Worker = (
-  compatibilityDate = ${text(wrangler.compatibility_date)},
-  modules = [(name = "front.js", esModule = embed "front.js")],
-  bindings = [
-    (name = "ENGINE", service = "kitesurf"),
-    (name = "PUBLIC", service = "public"),
-    (name = "HEADERS", json = ${text(JSON.stringify(HEADER_RULES))}),
-  ],
 );
 
 const engine :Workerd.Worker = (
