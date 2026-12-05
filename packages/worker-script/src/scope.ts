@@ -358,7 +358,8 @@ function workerClose(): void {
   });
 }
 
-export type ImportedScript = { run: () => void } | { error: unknown };
+// A muted script is a cross-origin one: its errors surface as NetworkError, not as themselves.
+export type ImportedScript = ({ run: () => void } | { error: unknown }) & { muted: boolean };
 
 // The page prefetched these before the worker started (see WorkerImportedScript), keyed by URL.
 const importedScripts = new Map<string, ImportedScript>();
@@ -379,16 +380,23 @@ function importScripts(...urls: unknown[]): void {
       throw new DOMException(`${prefix}The URL '${spec}' is invalid.`, "SyntaxError");
     }
   });
-  const scripts = hrefs.map((href) => {
+  // Every URL parses before anything runs; the scripts then run in order, so a script that
+  // failed to load stops only the ones after it.
+  for (const href of hrefs) {
     const script = importedScripts.get(href);
-    if (!script) {
-      throw new DOMException(`${prefix}The script at '${href}' failed to load.`, "NetworkError");
+    const networkError = () =>
+      new DOMException(`${prefix}The script at '${href}' failed to load.`, "NetworkError");
+    if (!script) throw networkError();
+    if ("error" in script) throw script.muted ? networkError() : script.error;
+    if (!script.muted) {
+      script.run();
+      continue;
     }
-    return script;
-  });
-  for (const script of scripts) {
-    if ("error" in script) throw script.error;
-    script.run();
+    try {
+      script.run();
+    } catch {
+      throw networkError();
+    }
   }
 }
 
@@ -429,7 +437,7 @@ function workerLocation(url: string): Record<string, unknown> {
 export function installScope(params: WorkerStartParams, send: ScopeHooks["send"]): void {
   hooks = { send };
   scriptUrl = params.url;
-  importBase = params.baseUrl;
+  importBase = params.importBase;
   nameValue = params.name;
   defineValue("self", scope);
   defineValue("name", nameValue);

@@ -59,6 +59,7 @@ interface WorkerEntry {
 interface WorkerStart {
   url: string;
   source: string;
+  importBase: string;
   imports: WorkerImportedScript[];
   name: string;
   origin: string;
@@ -97,7 +98,8 @@ function readImports(raw: unknown): WorkerImportedScript[] {
     if (typeof item !== "object" || item === null) continue;
     const url: unknown = Reflect.get(item, "url");
     const source: unknown = Reflect.get(item, "source");
-    if (typeof url === "string" && typeof source === "string") imports.push({ url, source });
+    const muted = Reflect.get(item, "muted") === true;
+    if (typeof url === "string" && typeof source === "string") imports.push({ url, source, muted });
   }
   return imports;
 }
@@ -230,6 +232,7 @@ export class DedicatedWorkers {
     }
     const source = typeof params.source === "string" ? params.source : "";
     const imports = readImports(params.imports);
+    const importBase = typeof params.importBase === "string" ? params.importBase : "";
     const name = typeof params.name === "string" ? params.name : "";
     const protocol = protocolOf(url);
     let origin: string;
@@ -280,6 +283,7 @@ export class DedicatedWorkers {
         this.startWorker(ctx, entry, {
           url,
           source,
+          importBase,
           imports,
           name,
           origin,
@@ -310,7 +314,16 @@ export class DedicatedWorkers {
 
   /** Starts a worker that holds a lease, whether granted now or queued. */
   private startWorker(ctx: DispatchCtx, entry: WorkerEntry, start: WorkerStart): void {
-    const { url, source, imports, name, origin, baseUrl, navigator: navigatorInfo } = start;
+    const {
+      url,
+      source,
+      importBase,
+      imports,
+      name,
+      origin,
+      baseUrl,
+      navigator: navigatorInfo,
+    } = start;
     const { owner, workerId, label } = entry;
     const target = owner.target;
     const caps = pageIsolateCaps(ctx.env, ctx.browser.isolateCapOverrides);
@@ -369,7 +382,8 @@ export class DedicatedWorkers {
           frameId: owner.frameId,
           cookieKey,
           timeOrigin,
-          imports: imports.map((script) => script.url),
+          importBase,
+          imports: imports.map(({ url: importUrl, muted }) => ({ url: importUrl, muted })),
         });
         if (entry.dead) return;
         if (reply.parseError) {

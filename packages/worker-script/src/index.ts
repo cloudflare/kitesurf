@@ -10,6 +10,7 @@ import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import type {
   OpenWorkerSessionInit,
   RetainedWorkerSession,
+  WorkerImportedScriptInfo,
   WorkerStartParams,
   WorkerStartReply,
   WorkerUpstreamMessage,
@@ -49,18 +50,18 @@ let started = false;
 
 // Loads each prefetched script's module now, so importScripts can run it synchronously. A script
 // that fails to parse is kept as its error, which importScripts throws.
-async function loadImportedScripts(urls: readonly string[]): Promise<void> {
-  for (const [index, url] of urls.entries()) {
+async function loadImportedScripts(imports: readonly WorkerImportedScriptInfo[]): Promise<void> {
+  for (const [index, { url, muted }] of imports.entries()) {
     // A computed specifier, so the bundler leaves this import to the loaded worker's module map.
     const specifier = `./__ks_import_${index}.js`;
     try {
       const mod: { run?: unknown; default?: { run?: unknown } } = await import(specifier);
       const run = mod.default?.run ?? mod.run;
       if (typeof run === "function") {
-        registerImportedScript(url, { run: () => Reflect.apply(run, globalThis, []) });
+        registerImportedScript(url, { run: () => Reflect.apply(run, globalThis, []), muted });
       }
     } catch (error) {
-      registerImportedScript(url, { error });
+      registerImportedScript(url, { error, muted });
     }
   }
 }

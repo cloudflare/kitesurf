@@ -228,7 +228,8 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
 
 - Running iframe JS in the parent isolate. Iframes render, and script-free same-origin
   `contentDocument` supports a partial mutation subset.
-- Service and shared workers. Dedicated workers work, except module workers and `importScripts`.
+- Service and shared workers. Dedicated workers work, except module workers and `importScripts`
+  with a computed URL, because only string-literal URLs are prefetched.
 - A live SVG DOM. Inline `<svg>` is painted from a usvg snapshot that DOM mutations refresh;
   SVG-specific interfaces are `Element` aliases.
 - Synchronous XHR. workerd has no way to block the JS thread on network I/O.

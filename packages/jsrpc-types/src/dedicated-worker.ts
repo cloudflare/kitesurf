@@ -17,15 +17,21 @@ export interface WorkerStartParams {
   frameId: string;
   cookieKey: string;
   timeOrigin: number;
-  // The URLs of the prefetched imported scripts; the script at index i is module
-  // `__ks_import_<i>.js`.
-  imports: string[];
+  // What importScripts resolves its arguments against: the worker's final script URL.
+  importBase: string;
+  // The prefetched imported scripts; the script at index i is module `__ks_import_<i>.js`.
+  imports: WorkerImportedScriptInfo[];
+}
+
+export interface WorkerImportedScriptInfo {
+  url: string;
+  // A cross-origin script fetched no-cors: its errors surface as NetworkError, not as themselves.
+  muted: boolean;
 }
 
 // A script the worker's source names in `importScripts`, fetched by the page before the worker
 // starts, because importScripts must run it synchronously.
-export interface WorkerImportedScript {
-  url: string;
+export interface WorkerImportedScript extends WorkerImportedScriptInfo {
   source: string;
 }
 

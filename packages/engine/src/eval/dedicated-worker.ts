@@ -98,10 +98,20 @@ export function buildWorkerScriptModule(source: string, imported = false): strin
     .filter((n) => !varSet.has(n) && !blocked.has(n))
     .map((n) => `try { if (typeof ${n} !== "undefined") globalThis.${n} = ${n}; } catch (e) {}`)
     .join("\n");
+  // A classic script's function declarations exist before it runs, so a script it imports can
+  // call one declared later. Promote them first; the rest are promoted after the body, and
+  // lexical names too, since each script is compiled on its own and that is how the next sees them.
+  const hoisted = scan.unreliable
+    ? ""
+    : scan.functionNames
+        .filter((n) => !blocked.has(n))
+        .map((n) => ` try { globalThis.${n} = ${n}; } catch (e) {}`)
+        .join("");
   const strict = hasUseStrictDirective(source) ? '"use strict"; ' : "";
+  // The body starts on line WORKER_SCRIPT_LINE_OFFSET + 1, so the promotions share a line.
   return (
     `module.exports.run = ${imported ? "" : "async "}function () { ${strict}\n` +
-    "var module=undefined,exports=undefined,require=undefined;\n" +
+    `var module=undefined,exports=undefined,require=undefined;${hoisted}\n` +
     `${predeclareVarsHead(varNames, "globalThis")}\n` +
     `${body}\n${promote}\n};\n`
   );

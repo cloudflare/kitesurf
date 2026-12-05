@@ -443,6 +443,7 @@ export interface UpstreamEvents {
     url: string;
     name: string;
     source: string;
+    importBase: string;
     imports: WorkerImportedScript[];
     navigator: WorkerNavigatorInfo;
   };

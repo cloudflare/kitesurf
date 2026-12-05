@@ -220,8 +220,8 @@ test("importScripts literals are listed in call and argument order", () => {
     "a.js",
     "b.js",
     "c.js",
+    "g.js",
   ]);
-  assert.deepEqual(importScriptsLiterals("importScripts('a\\\\b.js')"), []);
 });
 
 test("importScripts literals scan long runs of whitespace in linear time", () => {
@@ -230,5 +230,28 @@ test("importScripts literals scan long runs of whitespace in linear time", () =>
   assert.deepEqual(importScriptsLiterals(`importScripts${tabs}x`), []);
   assert.deepEqual(importScriptsLiterals(`importScripts(${tabs}"a.js"${tabs}x`), []);
   assert.deepEqual(importScriptsLiterals(`importScripts(${tabs}"a.js"${tabs})`), ["a.js"]);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test("importScripts literals skip comments and decode escapes and plain templates", () => {
+  assert.deepEqual(
+    importScriptsLiterals(
+      `importScripts(/* a */ "a.js" /* b */, // next\n 'b.js');
+       importScripts("https:\\/\\/cdn\\/c.js", "\\x64.js", "\\u0065.js", "\\u{66}.js");
+       importScripts(\`g.js\`, \`h\${x}.js\`, "i.js");
+       importScripts("a\\
+b.js");`,
+    ),
+    ["a.js", "b.js", "https://cdn/c.js", "d.js", "e.js", "f.js", "g.js", "ab.js"],
+  );
+  assert.deepEqual(importScriptsLiterals("importScripts('\\u{110000}.js')"), []);
+  assert.deepEqual(importScriptsLiterals("importScripts('\\01.js')"), []);
+});
+
+test("importScripts literals scan unclosed comments and escapes in linear time", () => {
+  const started = Date.now();
+  importScriptsLiterals("/*" + "importScripts(".repeat(50_000));
+  importScriptsLiterals("// " + "importScripts(".repeat(50_000));
+  importScriptsLiterals("importScripts('\\u{".repeat(50_000));
   assert.ok(Date.now() - started < 1000);
 });
