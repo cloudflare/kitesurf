@@ -121,6 +121,12 @@ pub fn ks_boa_force_collect() -> String {
     )
 }
 
+/// The literal `importScripts` URLs of a classic worker script, for the engine to prefetch.
+#[wasm_bindgen]
+pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
+    crate::js::import_scripts::import_scripts_literals(src)
+}
+
 #[wasm_bindgen]
 pub fn ks_eval_sync(src: &str) -> String {
     use boa_engine::{Context, Source};

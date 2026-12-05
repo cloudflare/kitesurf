@@ -10,6 +10,9 @@ export declare function initSync(opts: { module: WebAssembly.Module }): unknown;
 
 export declare function ks_eval(src: string, awaitPromise: boolean): Promise<string>;
 
+/** The literal URLs a classic worker script passes to importScripts, found with Boa's parser. */
+export declare function ks_import_scripts_literals(src: string): string[];
+
 export declare function ks_eval_cdp(
   src: string,
   awaitPromise: boolean,
