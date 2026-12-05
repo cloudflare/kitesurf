@@ -13,7 +13,6 @@ import { attributionTails, type AttributionTailExports } from "./attribution-tai
 import { getFontBytes, getImageBytes } from "./resource-store.ts";
 import { isIsolateGoneError } from "./limit-registry.ts";
 import type { PageIsolateHostExport, RendererIsolateCallable } from "./page-isolate-host.ts";
-import { collectRetiredWorkers } from "./retired-worker-gc.ts";
 import type { Tracer } from "../tracing.ts";
 import type {
   PageRendererEntrypoint,
@@ -338,17 +337,13 @@ export class PageRendererManager {
     // `gone` means the isolate was evicted: a call on its entrypoint would start a fresh one only
     // for the kill to abort it. Still dispose the host handle so its loopback request ends.
     if (!gone && stub && typeof stub.killIsolate === "function") {
-      const timer = setTimeout(() => {
-        disposeStub();
-        collectRetiredWorkers();
-      }, RENDERER_KILL_GRACE_MS);
+      const timer = setTimeout(disposeStub, RENDERER_KILL_GRACE_MS);
       try {
         Promise.resolve(stub.killIsolate(reason))
           .catch(() => {})
           .finally(() => {
             clearTimeout(timer);
             disposeStub();
-            collectRetiredWorkers();
           });
       } catch {
         clearTimeout(timer);
