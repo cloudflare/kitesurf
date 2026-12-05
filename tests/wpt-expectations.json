@@ -44663,7 +44663,7 @@
     "reason": null
   },
   "/shadow-dom/declarative/declarative-shadow-dom-attachment.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/webappapis/dynamic-markup-insertion/html-unsafe-methods/setHTMLUnsafe.html": {

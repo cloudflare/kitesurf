@@ -185,7 +185,12 @@ defineAttribute(Element.prototype, "shadowRoot", {
   },
 });
 
-export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelectorAll">): void {
+// `contextHost` is the element a fragment was parsed into: during parsing it is the fragment's
+// root, so a template that is its direct child never gives it a shadow root.
+export function applyDeclarativeShadowRoots(
+  root: Pick<Idl.Document, "querySelectorAll">,
+  contextHost?: number,
+): void {
   // Blitz parses declarative shadow templates as ordinary templates.
   let tpls: Idl.NodeList | null = null;
   try {
@@ -201,6 +206,7 @@ export function applyDeclarativeShadowRoots(root: Pick<Idl.Document, "querySelec
     if (!hostNode || hostNode.nodeType !== ELEMENT_NODE) continue;
     // nodeFor wraps every element node in an HTMLElement subclass, including namespace aliases.
     const host = hostNode as HTMLElement;
+    if (host._id === contextHost) continue;
     const mode = tpl.getAttribute("shadowrootmode");
     if (mode !== "open" && mode !== "closed") continue;
     // A host keeps its first declared root; a later template stays an ordinary template.
@@ -259,8 +265,11 @@ export function getHTMLOf(node: Element, options: unknown): string {
     }
   }
   const ids: number[] = [];
+  const seen = new Set<number>();
   const add = (id: number): void => {
-    if (!ids.includes(id)) ids.push(id);
+    if (seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
   };
   for (const root of listed) {
     // Only a real ShadowRoot wrapper counts, so a forged id cannot reach a closed root.
@@ -284,7 +293,8 @@ export function getHTMLOf(node: Element, options: unknown): string {
 // Parses as innerHTML does, then attaches the declarative shadow roots that innerHTML ignores.
 export function setHTMLUnsafeOn(node: Element, html: unknown): void {
   node.innerHTML = String(html);
-  applyDeclarativeShadowRoots(isTemplateElement(node._id) ? ensureTemplateContent(node._id) : node);
+  const target = isTemplateElement(node._id) ? ensureTemplateContent(node._id) : node;
+  applyDeclarativeShadowRoots(target, node._id);
 }
 
 // Defaults keep the WebIDL lengths: getHTML takes 0 required arguments, setHTMLUnsafe 1.
