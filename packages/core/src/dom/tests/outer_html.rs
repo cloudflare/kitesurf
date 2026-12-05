@@ -541,3 +541,35 @@ fn forgets_a_template_once_it_is_dropped() {
     assert!(dom.set_node_text(element(&dom, "two"), "y"));
     assert!(dom.template_contents.borrow().is_empty());
 }
+
+#[test]
+fn get_html_writes_listed_shadow_roots_as_declarative_templates() {
+    let dom = DomHandle::new(
+        "<body><div id=outer><span>light</span><p id=inner></p></div></body>",
+        "https://example.test/",
+    );
+    let outer = dom.query_selector("#outer").expect("query ok") as u32;
+    let inner = dom.query_selector("#inner").expect("query ok") as u32;
+    let body = dom.query_selector("body").expect("query ok") as u32;
+    let outer_root = u32::try_from(dom.attach_shadow(outer, "open")).expect("outer root");
+    let inner_root = u32::try_from(dom.attach_shadow(inner, "closed")).expect("inner root");
+    assert!(dom.append_child_node(outer_root, dom.create_element("slot")));
+    let bold = dom.create_element("b");
+    assert!(dom.append_child_node(bold, dom.create_text_node("in")));
+    assert!(dom.append_child_node(inner_root, bold));
+
+    assert_eq!(dom.get_html(body, &[], &[], false), dom.inner_html(body));
+    assert_eq!(
+        dom.get_html(body, &[outer_root, inner_root], &[4, 1 | 2 | 8], false),
+        "<div id=\"outer\"><template shadowrootmode=\"open\" shadowrootserializable=\"\">\
+         <slot></slot></template><span>light</span><p id=\"inner\">\
+         <template shadowrootmode=\"closed\" shadowrootdelegatesfocus=\"\" \
+         shadowrootclonable=\"\"><b>in</b></template></p></div>"
+    );
+    // The element's own shadow root comes first; an unlisted root is left out.
+    assert_eq!(
+        dom.get_html(outer, &[outer_root], &[0], false),
+        "<template shadowrootmode=\"open\"><slot></slot></template>\
+         <span>light</span><p id=\"inner\"></p>"
+    );
+}
