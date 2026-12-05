@@ -1109,14 +1109,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 0788a1e5e4d8e92892198c4a07ba47cf1ab1a499554c5b71add5e2ad2b6655bf",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml fbd71a7ae816feb550261f0e50c98e8678299b36bc4e259712e89761c840de34",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json f339a645b873e88dba9afda07813895fc2589fee4930d4f0835ce4ae297df321",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 27e2a8c3dcbd255e5c3de7e4b9da3af34ec0b0a84275dcd2a885537ab737a31a",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 7638df827f5d21c6fbcbdf13ec6a8005ebbed35beb95609a806f80a62efd0ad2",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 3016afd70c71d7d8f46e1c436a048c7d6542a196d257c9e1dfa3e8997793e949",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 0e0dabac2aacf350f6fe48982b4da7f92fb964ebcac019c90940703d7e61caba",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json f339a645b873e88dba9afda07813895fc2589fee4930d4f0835ce4ae297df321",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 47091b85afdc831a35e4cd5b5c7ffd3bf26a76dca00569dadac8553f32a869b4",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 7638df827f5d21c6fbcbdf13ec6a8005ebbed35beb95609a806f80a62efd0ad2",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock c307938dacbf708918bc3a7e6274a1632e7c1901413e6db8734f96a6605ffe11",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml a83a95ac9654362d902e38fc2554ec23351de85a8e9a6927a6608ea8f1352130",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json f339a645b873e88dba9afda07813895fc2589fee4930d4f0835ce4ae297df321",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 224f4bc6c6f946d3dc14c20bbca4f627fdf824273cb1cf8bd68bb0c81baa4740",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 7638df827f5d21c6fbcbdf13ec6a8005ebbed35beb95609a806f80a62efd0ad2",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1646,7 +1646,9 @@
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0127-Stamp-computed-fill-and-stroke-on-inline-SVG-descend.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0128-Skip-inherited-SVG-fill-stroke-over-own-attributes-a.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0129-Map-table-valign-hints-and-honour-percentage-column-.patch",
-                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0130-Compact-DOM-layout-storage-and-pool-per-node-allocat.patch"
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0130-Compact-DOM-layout-storage-and-pool-per-node-allocat.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0131-Expose-prepare_pending_font_faces-to-skip-empty-style-flushes.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0132-Skip-inline-invalidation-when-a-failed-font-face-has.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
@@ -4079,7 +4081,8 @@
                 "@@//scripts:patches/parley-0.13.0/0008-Compact-retained-Parley-layouts.patch",
                 "@@//scripts:patches/parley-0.13.0/0009-Break-lines-from-a-summary-of-a-layout-s-break-segme.patch",
                 "@@//scripts:patches/parley-0.13.0/0010-Reuse-the-tree-builder-s-text-buffer-and-reserve-lay.patch",
-                "@@//scripts:patches/parley-0.13.0/0011-Map-a-glyph-run-s-glyphs-to-the-source-text-they-sho.patch"
+                "@@//scripts:patches/parley-0.13.0/0011-Map-a-glyph-run-s-glyphs-to-the-source-text-they-sho.patch",
+                "@@//scripts:patches/parley-0.13.0/0012-Cache-primary-font-and-ASCII-coverage-in-FontSelecto.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -4127,7 +4130,8 @@
                 "@@//scripts:patches/parley_engine-0.13.0/0001-Add-per-paragraph-auto-base-direction-and-first-stro.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0002-Expand-horizontal-tabs-to-CSS-tab-size-stops.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0003-Compact-retained-shaped-text.patch",
-                "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch"
+                "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch",
+                "@@//scripts:patches/parley_engine-0.13.0/0005-Add-printable-ASCII-analysis-fast-path-and-single-wo.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
@@ -6190,7 +6194,8 @@
                 "@@//scripts:patches/vello_cpu-0.4.0/0002-Rasterize-recorded-scenes-in-bounded-row-bands.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0003-Execute-ColorMatrix-filter-primitives-on-pixmaps.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0004-Implement-backdrop-filter-rendering-in-vello_cpu.patch",
-                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch"
+                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0006-Vectorize-gaussian-blur-vertical-passes-and-hoist-ro.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",
@@ -8449,7 +8454,8 @@
                 "@@//scripts:patches/vello_cpu-0.4.0/0002-Rasterize-recorded-scenes-in-bounded-row-bands.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0003-Execute-ColorMatrix-filter-primitives-on-pixmaps.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0004-Implement-backdrop-filter-rendering-in-vello_cpu.patch",
-                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch"
+                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0006-Vectorize-gaussian-blur-vertical-passes-and-hoist-ro.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",
@@ -9736,7 +9742,8 @@
                 "@@//scripts:patches/vello_cpu-0.4.0/0002-Rasterize-recorded-scenes-in-bounded-row-bands.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0003-Execute-ColorMatrix-filter-primitives-on-pixmaps.patch",
                 "@@//scripts:patches/vello_cpu-0.4.0/0004-Implement-backdrop-filter-rendering-in-vello_cpu.patch",
-                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch"
+                "@@//scripts:patches/vello_cpu-0.4.0/0005-Clip-filter-layers-to-active-render-band-and-cap-fil.patch",
+                "@@//scripts:patches/vello_cpu-0.4.0/0006-Vectorize-gaussian-blur-vertical-passes-and-hoist-ro.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf",

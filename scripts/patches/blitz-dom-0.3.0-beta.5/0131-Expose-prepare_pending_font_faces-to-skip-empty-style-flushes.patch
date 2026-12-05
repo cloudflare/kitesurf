@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 02:41:20 +0000
+Subject: [PATCH] Expose prepare_pending_font_faces to skip empty style flushes
+
+---
+ src/resolve.rs | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/resolve.rs b/src/resolve.rs
+index 1158cfc..a67c142 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -129,6 +129,14 @@ impl BaseDocument {
+         }
+     }
+ 
++    /// Ingest deferred `<style>` elements and pending resource messages, then report whether any
++    /// `@font-face` rule is still waiting for a style pass to trigger its fetch.
++    pub fn prepare_pending_font_faces(&mut self) -> bool {
++        self.process_pending_style_elements();
++        self.handle_messages();
++        !self.pending_font_faces.is_empty()
++    }
++
+     /// Restyle the tree without box construction or layout, leaving damage for the next `resolve`.
+     /// False means the caller must still run `resolve`: no DOM, render-blocking resources are
+     /// pending, or a query container exists, since `@container` rules read laid-out sizes.
+-- 
+2.54.0 (Apple Git-157)
+

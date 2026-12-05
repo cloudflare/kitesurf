@@ -119,6 +119,7 @@ import {
   resourceInflight,
   waitForInflightZero,
   nextResourceSettle,
+  waitForResourceSettleOrTimeout,
   snapshotFetchStats,
   stylesheetCors,
 } from "./resource-fetch.ts";
@@ -194,6 +195,7 @@ import {
   drainScriptSettleMicrotasks,
   drainSettleMicrotasks,
   NativePromise,
+  nativeClearTimeout,
   nativeSetTimeout,
   nativeSleep,
   yieldToPageTasks,
@@ -4508,10 +4510,17 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         for (let moduleIndex = 0; moduleIndex < startupModuleScriptCount; moduleIndex++) {
           const moduleUrl = startupModuleScriptUrls[moduleIndex] ?? "";
           const moduleImport = trackModuleImport(moduleIndex, moduleUrl, importModule(moduleUrl));
+          let timerId: ReturnType<typeof setTimeout> | undefined;
           const outcome = await NativePromise.race([
             moduleImport.then(() => "settled" as const),
-            nativeSleep(0).then(() => "pending" as const),
+            new NativePromise<"pending">((resolve) => {
+              timerId = nativeSetTimeout(() => {
+                timerId = undefined;
+                resolve("pending");
+              }, 0);
+            }),
           ]);
+          if (timerId !== undefined) nativeClearTimeout(timerId);
           if (outcome === "pending") {
             bundleExec.push("module:tla-parked[" + moduleIndex + "]");
             drainInitShims();
@@ -6915,7 +6924,6 @@ function finishQueryDomRecordScene(
   const { internalState, paint } = context;
   const { scene } = rendered;
   const { inkIds, inkNow, pinnedNow } = context.partialPlan;
-  const { allowPartial, allowScrollShift, scrolled } = context;
   const outSeq = getInternalState().mutationSeq | 0;
   internalState.damageNodes.clear();
   internalState.layoutDirtySinceRecord = false;
@@ -6930,9 +6938,7 @@ function finishQueryDomRecordScene(
     else inkRects.delete(id);
   }
   pinnedAtRecord =
-    allowPartial && allowScrollShift && scrolled
-      ? (pinnedNow ?? readPinnedRects(paint))
-      : undefined;
+    !context.hasClip && context.allowPartial ? (pinnedNow ?? readPinnedRects(paint)) : undefined;
   state.lastRecordScrollX = state.scrollX;
   state.lastRecordScrollY = state.scrollY;
   state.lastRecordViewportW = state.paintViewportW;
@@ -7529,8 +7535,12 @@ function queryDomSetViewport(
     internalState.viewportH = viewportHeight;
   } catch {}
   try {
-    pageState.dom.setViewport(viewportWidth, viewportHeight);
-    setScrollOffset(state.scrollX, state.scrollY);
+    if (dimsChanged) {
+      pageState.dom.setViewport(viewportWidth, viewportHeight);
+    }
+    if (dimsChanged || state.scrollX !== 0 || state.scrollY !== 0) {
+      setScrollOffset(state.scrollX, state.scrollY);
+    }
     return {
       ok: true,
       width: viewportWidth,
@@ -7863,7 +7873,7 @@ async function drainPendingImages(
       });
     }
     waited = true;
-    await nativeSleep(IMAGE_DRAIN_POLL_INTERVAL_MS);
+    await waitForResourceSettleOrTimeout(IMAGE_DRAIN_POLL_INTERVAL_MS);
   }
   return {
     waited,

@@ -603,8 +603,24 @@ impl DomHandle {
             return None;
         }
         self.ensure_layout();
+        let scroll = self.page_scroll.get();
+        let cache_key = (
+            self.layout_epoch.get(),
+            scroll.x.to_bits(),
+            scroll.y.to_bits(),
+        );
+        if let Ok(cache) = self.pinned_rects_cache.try_borrow() {
+            if let Some((cached_key, cached)) = cache.as_ref() {
+                if *cached_key == cache_key {
+                    let result = cached.clone();
+                    drop(cache);
+                    return result;
+                }
+            }
+            drop(cache);
+        }
         let doc = self.doc.try_borrow().ok()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let computed = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let mut out = Vec::new();
             for (id, node) in doc.tree().iter() {
                 let Some(styles) = node.primary_styles() else {
@@ -639,7 +655,13 @@ impl DomHandle {
             Some(out)
         }))
         .ok()
-        .flatten()
+        .flatten();
+        drop(doc);
+        if let Ok(mut cache) = self.pinned_rects_cache.try_borrow_mut() {
+            *cache = Some((cache_key, computed.clone()));
+            drop(cache);
+        }
+        computed
     }
 
     #[wasm_bindgen(js_name = "renderSceneStats")]
