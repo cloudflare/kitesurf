@@ -26,7 +26,6 @@ import type { PageScriptStub, UpstreamEventHandler } from "./page-script.ts";
 import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
 import { noteIsolateKillRequested } from "./isolate-kill-registry.ts";
 import { isIsolateGoneError, notifyIsolateLimit } from "./limit-registry.ts";
-import { collectRetiredWorkers } from "./retired-worker-gc.ts";
 
 export type RpcSessionCallable = Pick<RetainedPageScriptSessionStub, "close"> &
   Pick<RetainedPageScriptSession, "call"> & {
@@ -350,8 +349,7 @@ export class PageScriptRpcSession implements PageScriptStub {
           return settleTeardownWithin(Promise.resolve(ep.killIsolate?.(reason)));
         } catch {}
       })
-      .then(() => this.releaseEntrypoint())
-      .finally(collectRetiredWorkers);
+      .then(() => this.releaseEntrypoint());
     return this.killing;
   }
 
