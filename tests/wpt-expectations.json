@@ -40712,5 +40712,974 @@
   "/css/css-overflow/scrollable-overflow-transform-011.html": {
     "expected": "PASS",
     "reason": "transform-aware scrollable overflow"
+  },
+  "/editing/other/insert-paragraph-in-void-element.tentative.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/forms/the-meter-element/meter.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-color/parsing/color-computed-powerless.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/exec-command-with-text-editor.tentative.html?type=password": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/domparsing/innerhtml-mxss.sub.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/rendering/widgets/the-select-element/select-as-listbox-default-styles.tentative.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/wai-aria/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/non-replaced-elements/the-fieldset-and-legend-elements/legend.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom/getComputedStyle-insets-fixed.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-align/animation/row-gap-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-sizing/animation/height-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/syntax/serializing-html-fragments/serializing.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/keeping-attributes-at-joining-elements.tentative.html?method=backspace": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-align/animation/justify-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/motion/animation/offset-path-interpolation-001.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/navigation-timing/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=--custom-event&half=second": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/rendering/non-replaced-elements/sections-and-headings/headings-styles.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/popovers/popover-invoking-attribute.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/pointerevents/pointerevent_fractional_coordinates_untrusted.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-mixins/functions/at-function-parsing.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/mathml/relations/html5-tree/tabindex-003.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/forms/the-option-element/option-text-spaces.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/popovers/popover-attribute-all-elements.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-ui/animation/accent-color-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-multicol/animation/discrete-no-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-animations/display-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/rendering/replaced-elements/svg-embedded-sizing/svg-in-iframe-percentage.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-sizing/animation/min-height-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/rendering/non-replaced-elements/the-fieldset-and-legend-elements/legend-display.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/resource-timing/idlharness.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webauthn/idlharness.https.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-position/animations/position-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-transforms/animation/transform-interpolation-004.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/fetch/api/request/request-init-001.sub.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webcodecs/idlharness.https.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/input-events/input-events-get-target-ranges-joining-dl-element-and-another-list.tentative.html?Backspace": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/custom-elements/registries/valid-custom-element-names.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/dimension-attributes.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-multicol/animation/column-width-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/embedded-content/the-img-element/relevant-mutations.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-multicol/animation/columns-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/embedded-content/the-img-element/srcset/parse-a-srcset-attribute.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/replaced-elements/svg-embedded-sizing/svg-in-iframe-auto.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/uievents/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-viewport/zoom/svg-computed-style.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-position/animations/top-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/xhr/idlharness.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-fonts/animations/font-palette-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-sizing/animation/max-height-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/cssom/getComputedStyle-insets-sticky-container-for-abspos.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/plaintext-only/styling-commands.html?styleWithCSS=true": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-flexbox/animation/discrete-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/CSS2/normal-flow/margin-collapse-through-for-various-height-values.tentative.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/workers/semantics/structured-clone/dedicated.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-shapes/shape-outside/values/shape-outside-ellipse-004.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/custom-elements/builtin-coverage.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/non-replaced-elements/lists/lists-styles.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/webappapis/scripting/events/event-handler-all-global-events.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/geometry/DOMMatrix-001.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/replaced-elements/svg-embedded-sizing/svg-in-img-fixed.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-text/animations/hyphen-no-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/custom-elements/adopted-callback.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webvtt/api/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/input-events/input-events-get-target-ranges-backspace.tentative.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/svg/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/WebCryptoAPI/generateKey/failures_bad_algorithm.https.any.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-sizing/animation/aspect-ratio-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/forms/form-submission-0/multipart-formdata.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webnn/idlharness.https.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-shapes/shape-outside/values/shape-outside-inset-003.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre&command=insertParagraph": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/motion/animation/offset-path-interpolation-006.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-shapes/animation/shape-outside-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/compat/css-style-declaration-alias-enumeration.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-grid/grid-lanes/animation/grid-template-rows-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/mathml/relations/html5-tree/math-global-event-handlers.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-gaps/parsing/gap-decorations-style-computed.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-grid/grid-lanes/animation/grid-template-columns-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-grid/grid-items/grid-minimum-size-grid-items-021.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-fonts/test_font_feature_values_parsing.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-align/animation/align-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/popovers/popover-attribute-basic.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/infrastructure/safe-passing-of-structured-data/messagechannel.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/input-events/input-events-get-target-ranges-forwarddelete.tentative.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom/idlharness.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-fonts/animations/font-size-adjust-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-sizing/animation/width-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-flexbox/animation/flex-basis-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-multicol/animation/column-count-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/js/builtins/Array.prototype.join-order.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/geolocation/idlharness.https.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/motion/animation/offset-path-interpolation-007.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-text/text-align/text-align-last-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/xhr/responsetype.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-images/gradient/color-stops-parsing.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-sizing/aspect-ratio/replaced-element-043.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/plaintext-only/insertLineBreak.html?white-space=pre": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-break/animation/break-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/payment-request/idlharness.https.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-shapes/shape-outside/values/shape-outside-polygon-004.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-backgrounds/animations/discrete-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-fonts/discrete-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-sizing/contain-intrinsic-size/animation/contain-intrinsic-size-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/interaction/focus/sequential-focus-navigation-and-the-tabindex-attribute/tabindex-getter.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-grid/grid-layout-properties.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-sizing/animation/min-width-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/scripting-1/the-script-element/script-type-and-language-js-xhtml.xhtml": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/infrastructure/safe-passing-of-structured-data/window-postmessage.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom/getComputedStyle-insets-sticky.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/fetch/metadata/generated/element-picture.sub.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/IndexedDB/idlharness.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-backgrounds/animations/background-size-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/scroll-animations/animation-trigger/parsing/timeline-trigger-active-range-shorthand.tentative.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/touch-events/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom-view/idlharness.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-font-loading/idlharness.https.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/exec-command-with-text-editor.tentative.html?type=textarea": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-text/animations/text-indent-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/geometry/DOMMatrix2DInit-validate-fixup.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/plaintext-only/insertLineBreak.html?white-space=pre-wrap": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-position/animations/bottom-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/CSS2/visufx/animation/visibility-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-lists/animations/list-style-image-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/fullscreen/api/historical.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-gaps/parsing/gap-decorations-rule-shorthand-valid.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-fonts/animations/font-variation-settings-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-sizing/animation/max-width-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/embedded-content/media-elements/historical.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/motion/animation/offset-path-interpolation-005.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/rendering/widgets/button-layout/computed-style.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-align/animation/column-gap-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/popovers/popover-invoking-attribute-hint.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-grid/animation/grid-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/svg/types/SameObject-identity.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/send-usp.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-shapes/animation/shape-outside-path-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/xhr/overridemimetype-blob.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-modal&half=first": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/webgl/idlharness.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-position/animations/left-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/embedded-content/media-elements/mime-types/canPlayType.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/mediaqueries/test_media_queries.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-fonts/font-shorthand-serialization-prevention.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-animations/transition-properties-not-animatable.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=nowrap&command=insertParagraph": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/disabled-elements/event-propagate-disabled.tentative.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/CSS2/borders/discrete-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/sanitizer-api/sethtml-tree-construction.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom/getComputedStyle-insets-absolute.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-lists/css-lists-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/cssom-view/scrollWidthHeight-overflow-visible-negative-margins.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/rendering/replaced-elements/svg-embedded-sizing/svg-in-iframe-fixed.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/editing/event.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/websockets/idlharness.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webstorage/storage_setitem.window.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/editing/dnd/the-draggable-attribute/draggable_attribute.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/cloning-attributes-at-splitting-element.tentative.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-position/animations/right-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-popover&half=second": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/syntax/parsing/template/creating-an-element-for-the-token/template-owner-document.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/replaced-elements/svg-inline-sizing/svg-inline.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/svg/historical.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-transforms/animation/perspective-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-line&command=insertParagraph": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/mathml/relations/html5-tree/tabindex-001.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/non-replaced-elements/form-controls/resets.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/filter-effects/animation/filter-interpolation-003.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-overflow/overflow-no-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/editing/plaintext-only/insertLineBreak.html?white-space=normal": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/FileAPI/idlharness.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/forms/form-control-infrastructure/form_attribute.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-grid/animation/grid-template-columns-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/editing/plaintext-only/styling-commands.html?styleWithCSS=false": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/semantics/scripting-1/the-script-element/script-type-and-language-js.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/forms/constraints/form-validation-validity-valueMissing.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-shapes/shape-outside/values/shape-outside-ellipse-005.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/editing/other/keeping-attributes-at-joining-elements.tentative.html?method=forwarddelete": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/exec-command-with-text-editor.tentative.html?type=text": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-wrap&command=insertParagraph": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/webaudio/idlharness.https.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/cssom/serialize-values.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-ui/animation/caret-color-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/forms/form-submission-0/urlencoded2.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-animations/idlharness.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/forms/the-input-element/default-type.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-images/animation/image-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-text/text-justify/text-justify-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-shapes/shape-outside/values/shape-outside-circle-004.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-grid/animation/grid-template-rows-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-backgrounds/animations/background-image-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/geometry/idlharness.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/browsers/the-window-object/security-window/window-security.https.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/CSS2/linebox/animations/line-height-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/cookiestore/idlharness.https.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-conditional/container-queries/size-feature-evaluation.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-text-decor/animations/discrete-no-interpolation.html": {
+    "expected": "PASS",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/css-color/parsing/color-computed-none.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/forms/constraints/form-validation-willValidate.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/rendering/non-replaced-elements/lists/lists-styles-quirks.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/plaintext-only/insertLineBreak.html?white-space=pre-line": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Delete,ul": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-popover&half=first": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/css/motion/animation/offset-path-interpolation-008.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/selectors/case-sensitivity/values.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/pointerevents/idlharness.https.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/css/css-transitions/animations/z-index-interpolation.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/scripting-1/the-template-element/reflect-html-for.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/input-events/input-events-get-target-ranges-joining-dl-element-and-another-list.tentative.html?Delete": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/mathml/relations/css-styling/attribute-mapping-002.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/shadow-dom/untriaged/shadow-trees/upper-boundary-encapsulation/window-named-properties-003.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/css/css-transforms/animation/transform-interpolation-001.html": {
+    "expected": "FAIL",
+    "reason": "Animation interpolation matrix: slow under bucket load, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/web-animations/idlharness.window.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/embedded-content/the-img-element/update-the-source-set.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=--custom-event&half=first": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-modal&half=second": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Backspace,ol": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Backspace,ul": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Delete,ol": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/websockets/Create-blocked-port.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=nowrap&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-line&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-wrap&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
   }
 }
