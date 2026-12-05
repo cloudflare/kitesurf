@@ -85,6 +85,7 @@ export interface NavigateOptions {
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;
+  layoutMode?: "full" | "off";
   traced?: boolean;
   expectIframeInstalls?: boolean;
   darkColorScheme?: boolean;

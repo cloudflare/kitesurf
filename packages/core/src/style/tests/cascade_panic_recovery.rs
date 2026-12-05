@@ -58,3 +58,35 @@ fn clear_style_snapshots_resets_pending_snapshots() {
     dom.layout_dirty.set(true);
     dom.resolve_layout();
 }
+
+#[test]
+fn prepare_for_paint_preserves_clean_layout_when_unchanged() {
+    let html = r##"<!DOCTYPE html>
+<html><body><div id="a" style="width:100px;height:40px">hi</div></body></html>"##;
+
+    let dom = DomHandle::new(html, "https://test.example/");
+    dom.set_viewport(1280, 720);
+    dom.resolve_layout();
+    let before = dom.resolve_counts()[0];
+    assert_eq!(before, 1);
+
+    // Same viewport, already LayoutMode::Full, no unstyled nodes -> stays clean.
+    assert_eq!(dom.prepare_for_paint(1280, 720), 0);
+    dom.resolve_layout();
+    assert_eq!(
+        dom.resolve_counts()[0],
+        before,
+        "unchanged prepare_for_paint must not force a redundant layout resolve"
+    );
+
+    // Negative control 1: viewport change dirties layout.
+    dom.prepare_for_paint(800, 600);
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], before + 1);
+
+    // Negative control 2: transitioning from layoutMode off to full dirties layout.
+    dom.set_layout_mode("off");
+    dom.prepare_for_paint(800, 600);
+    dom.resolve_layout();
+    assert_eq!(dom.resolve_counts()[0], before + 2);
+}

@@ -980,33 +980,26 @@ impl DomHandle {
         use blitz_traits::shell::Viewport;
         let _ks_span = tracing::info_span!("wasm.prepare_for_paint", width, height).entered();
 
-        {
-            let mut doc = match self.doc.try_borrow_mut() {
-                Ok(d) => d,
-                Err(_) => return 0,
-            };
-            let current = doc.as_ref().viewport();
-            if current.window_size != (width, height) || current.scale_f64() != 1.0 {
-                doc.as_mut().set_viewport(Viewport::new(
-                    width,
-                    height,
-                    1.0,
-                    emulated_color_scheme(),
-                ));
-            }
-        }
-        self.layout_dirty.set(true);
-
-        let prev = self.layout_mode.get();
-        if prev != LayoutMode::Full {
-            self.layout_mode.set(LayoutMode::Full);
-        }
-
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return 0;
         };
-        clear_unstyled_cascade(&mut doc)
+        let mut changed = false;
+        let current = doc.as_ref().viewport();
+        if current.window_size != (width, height) || current.scale_f64() != 1.0 {
+            doc.as_mut()
+                .set_viewport(Viewport::new(width, height, 1.0, emulated_color_scheme()));
+            changed = true;
+        }
+        if self.layout_mode.get() != LayoutMode::Full {
+            self.layout_mode.set(LayoutMode::Full);
+            changed = true;
+        }
+        let cleared = clear_unstyled_cascade(&mut doc);
+        drop(doc);
+        if changed || cleared > 0 {
+            self.layout_dirty.set(true);
+        }
+        cleared
     }
 
     fn flush_slot_assignments(&self) {

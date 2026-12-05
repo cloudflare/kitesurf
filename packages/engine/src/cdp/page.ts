@@ -2692,6 +2692,7 @@ async function pushNavigateToPageScriptInner(
     const sentViewportWidth = target.viewportWidth;
     const sentViewportHeight = target.viewportHeight;
     const sentViewportMobile = target.viewportMobile;
+    const sentLayoutMode = target.layoutMode;
     const raNavStart = ctx.analytics.now();
     const summary = await traceSpan(ctx.env.HOST_TRACER, "init.pagescript_navigate", async (s) => {
       const tracer = ctx.env.HOST_TRACER;
@@ -2758,6 +2759,9 @@ async function pushNavigateToPageScriptInner(
                 viewportHeight: target.viewportHeight,
                 viewportMobile: target.viewportMobile,
               }
+            : {}),
+          ...(target.layoutMode && target.layoutMode !== "full"
+            ? { layoutMode: target.layoutMode }
             : {}),
           ...(earlyScene ? { earlyScene } : {}),
         },
@@ -2865,7 +2869,7 @@ async function pushNavigateToPageScriptInner(
       } catch {}
     }
 
-    if (target.layoutMode && target.layoutMode !== "full") {
+    if (target.layoutMode && target.layoutMode !== "full" && target.layoutMode !== sentLayoutMode) {
       try {
         await stubQueryDom(pendingPageScript, "setLayoutMode", {
           mode: target.layoutMode,

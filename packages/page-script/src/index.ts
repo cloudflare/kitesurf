@@ -181,6 +181,7 @@ import {
   geometryDom,
   invalidatePaintDom,
   discoverFontFaces,
+  resolveInitialLayout,
   loadFontFaces,
   takePaintPrep,
   paintPrepStats,
@@ -3995,6 +3996,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         state.dom.setViewport(viewportWidth, viewportHeight);
       } catch {}
     }
+    if (
+      navigateOptions?.layoutMode &&
+      navigateOptions.layoutMode !== "full" &&
+      typeof state.dom.setLayoutMode === "function"
+    ) {
+      try {
+        state.dom.setLayoutMode(navigateOptions.layoutMode);
+      } catch {}
+    }
     ksInternals.domDebug = state.dom;
     state.scrollX = 0;
     state.scrollY = 0;
@@ -4583,6 +4593,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       bubbles: true,
       cancelable: false,
     });
+    // Resolve initial layout before navigate returns (matching the layout previously
+    // triggered by the post-navigate setViewport RPC) so both Page.navigate and
+    // Page.setDocumentContent hand off a warm layout to first paint and screencast.
+    if (!fontDeferActive()) {
+      resolveInitialLayout();
+    }
 
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
