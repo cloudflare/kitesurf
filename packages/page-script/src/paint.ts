@@ -163,6 +163,21 @@ export function discoverFontFaces(): void {
   }
 }
 
+/** Resolves initial style and layout (starting font/CSS-image fetches) without changing mode. */
+export function resolveInitialLayout(): void {
+  try {
+    const dom = geometryDom();
+    if (!dom) return;
+    if (typeof dom.discoverPendingImages === "function") {
+      dom.discoverPendingImages();
+    } else {
+      dom.flushStyles();
+    }
+  } catch {
+    invalidatePaintDom();
+  }
+}
+
 /** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
 export function loadFontFaces(request: FontLoadRequest): void {
   try {

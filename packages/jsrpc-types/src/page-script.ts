@@ -92,6 +92,7 @@ export interface NavigateOptions {
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;
+  layoutMode?: "full" | "off";
   traced?: boolean;
   expectIframeInstalls?: boolean;
   // Resource Timing entries for external scripts the engine prefetched before the page parsed
