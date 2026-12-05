@@ -1,0 +1,518 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 05:27:26 +0000
+Subject: [PATCH 134/135] Deduplicate repeated heap attribute values and text
+ nodes via safe SharedStr
+
+---
+ src/document.rs        |  59 ++++++-
+ src/lib.rs             |   2 +-
+ src/node/mod.rs        |   6 +-
+ src/node/node.rs       |   8 +-
+ src/node/shared_str.rs | 354 +++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 419 insertions(+), 10 deletions(-)
+ create mode 100644 src/node/shared_str.rs
+
+diff --git a/src/document.rs b/src/document.rs
+index 2478675..3bec9fb 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -1316,18 +1316,71 @@ impl BaseDocument {
+     }
+ 
+     /// Release the growth slack the parser left in every node's child list, text and
+-    /// attributes. Push growth starts child lists at four entries, while most nodes keep one or
++    /// attributes, and deduplicate repeated heap-backed attribute values and text nodes.
++    /// Push growth starts child lists at four entries, while most nodes keep one or
+     /// two children for the life of the document.
+     pub fn shrink_node_storage(&mut self) {
++        // First pass: find candidate hashes that appear at least twice so unique heap strings
++        // stay shrunk `CompactString`s without allocating a transient `Arc<str>`.
++        let mut seen: style::FxHashSet<u64> = Default::default();
++        let mut repeated: style::FxHashSet<u64> = Default::default();
++        let hasher = repeated.hasher().clone();
++        let mut record = |s: &crate::SharedStr| {
++            let Some(hash) = s.intern_candidate_hash(&hasher) else {
++                return;
++            };
++            if seen.contains(&hash) {
++                if repeated.len() < crate::node::shared_str::MAX_INTERN_POOL {
++                    repeated.insert(hash);
++                }
++            } else if seen.len() < crate::node::shared_str::MAX_SEEN_HASHES {
++                seen.insert(hash);
++            }
++        };
++        for (_, node) in self.nodes.iter() {
++            match &node.data {
++                NodeData::Text(text) => record(&text.content),
++                NodeData::Element(el) | NodeData::AnonymousBlock(el) => {
++                    for attr in el.attrs.iter() {
++                        if attr.name.local != local_name!("id") {
++                            record(&attr.value);
++                        }
++                    }
++                }
++                _ => {}
++            }
++        }
++        drop(seen);
++
++        let mut string_pool: style::FxHashSet<std::sync::Arc<str>> = Default::default();
+         for (_, node) in self.nodes.iter_mut() {
+             node.shrink_children_to_fit();
+             match &mut node.data {
+-                NodeData::Text(text) => text.content.shrink_to_fit(),
++                NodeData::Text(text) => {
++                    if text
++                        .content
++                        .intern_candidate_hash(&hasher)
++                        .is_some_and(|h| repeated.contains(&h))
++                    {
++                        text.content.intern(&mut string_pool);
++                    } else {
++                        text.content.shrink_to_fit();
++                    }
++                }
+                 NodeData::Element(el) | NodeData::AnonymousBlock(el) => {
+                     el.classes.shrink_to_fit();
+                     el.attrs.shrink_to_fit();
+                     for attr in el.attrs.iter_mut() {
+-                        attr.value.shrink_to_fit();
++                        if attr.name.local != local_name!("id")
++                            && attr
++                                .value
++                                .intern_candidate_hash(&hasher)
++                                .is_some_and(|h| repeated.contains(&h))
++                        {
++                            attr.value.intern(&mut string_pool);
++                        } else {
++                            attr.value.shrink_to_fit();
++                        }
+                     }
+                 }
+                 _ => {}
+diff --git a/src/lib.rs b/src/lib.rs
+index a5dcd0d..d640557 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -106,7 +106,7 @@ pub use markup5ever::{
+     namespace_prefix, namespace_url, ns,
+ };
+ pub use mutator::DocumentMutator;
+-pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, TextNodeData};
++pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, SharedStr, TextNodeData};
+ pub use parley::FontContext;
+ pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
+ pub use stylo::UserAgentStylesheet;
+diff --git a/src/node/mod.rs b/src/node/mod.rs
+index 7b08276..d723206 100644
+--- a/src/node/mod.rs
++++ b/src/node/mod.rs
+@@ -8,12 +8,14 @@ mod element;
+ mod node;
+ pub(crate) mod scrollbar;
+ mod serialize;
++pub(crate) mod shared_str;
+ mod stylo_data;
+ #[cfg(feature = "svg")]
+ mod svg;
+ mod text;
+ 
+ pub use attributes::{AttrName, Attribute, Attributes, ClassList};
++pub use shared_str::SharedStr;
+ #[cfg(feature = "custom-widget")]
+ pub use custom_widget::{
+     ComputedStyles, CustomWidgetData, CustomWidgetStatus, ProxyRenderContext, Widget,
+@@ -35,7 +37,7 @@ pub use text::{
+     TextLayout, inline_layout_rebuild_count, inline_summary_stats,
+ };
+ pub(crate) use text::{
+-    AlignInputs, EvictedLayout, EvictedSummary, InlineMarginSide, InlineMarginSpacer,
+-    InlineRebuild, MARGIN_SPACER_ID_BASE, OutOfFlow, StaticX, SummaryCell, count_inline_summary,
++    AlignInputs, EvictedLayout, InlineMarginSide, InlineMarginSpacer, InlineRebuild,
++    MARGIN_SPACER_ID_BASE, OutOfFlow, StaticX, SummaryCell, count_inline_summary,
+     release_rebuild_layout_ctx, with_rebuild_contexts,
+ };
+diff --git a/src/node/node.rs b/src/node/node.rs
+index c87abce..9807ff3 100644
+--- a/src/node/node.rs
++++ b/src/node/node.rs
+@@ -2473,13 +2473,13 @@ impl NodeData {
+ 
+ #[derive(Debug, Clone)]
+ pub struct TextNodeData {
+-    /// The textual content of the text node. Inline up to 12 bytes on wasm32, which holds
+-    /// three quarters of a typical document's text nodes without an allocation.
+-    pub content: compact_str::CompactString,
++    /// The textual content of the text node. Inline up to 12 bytes on wasm32, or a
++    /// deduplicated `Arc<str>` after `shrink_node_storage`.
++    pub content: super::SharedStr,
+ }
+ 
+ impl TextNodeData {
+-    pub fn new(content: impl Into<compact_str::CompactString>) -> Self {
++    pub fn new(content: impl Into<super::SharedStr>) -> Self {
+         Self {
+             content: content.into(),
+         }
+diff --git a/src/node/shared_str.rs b/src/node/shared_str.rs
+new file mode 100644
+index 0000000..be6fcf0
+--- /dev/null
++++ b/src/node/shared_str.rs
+@@ -0,0 +1,354 @@
++use std::borrow::{Borrow, Cow};
++use std::cmp::Ordering;
++use std::fmt;
++use std::hash::{BuildHasher, Hash, Hasher};
++use std::ops::{AddAssign, Deref};
++use std::sync::Arc;
++
++use compact_str::CompactString;
++
++/// Strings longer than this are rarely repeated (scripts, stylesheets, data URIs) and are
++/// left owned so the transient deduplication set stays small.
++const MAX_INTERN_BYTES: usize = 1024;
++/// Upper bound on unique strings tracked during one `shrink_node_storage` pass so a
++/// pathological document with millions of unique long strings cannot blow up temporary memory.
++pub(crate) const MAX_INTERN_POOL: usize = 131_072;
++/// Upper bound on first-pass seen hashes so singleton-heavy documents stay bounded.
++pub(crate) const MAX_SEEN_HASHES: usize = 262_144;
++
++/// String storage for DOM text and attribute values: inline up to `3 * size_of::<usize>()`
++/// bytes (12 B on wasm32) via [`CompactString`], or a deduplicated `Arc<str>` for repeated
++/// longer strings. Reuses `CompactString`'s discriminant niche so `size_of::<SharedStr>() ==
++/// size_of::<CompactString>()` with zero `unsafe`.
++#[derive(Clone)]
++pub struct SharedStr(SharedStrRepr);
++
++#[derive(Clone)]
++enum SharedStrRepr {
++    Compact(CompactString),
++    Shared(Arc<str>),
++}
++
++const _: () = assert!(std::mem::size_of::<SharedStr>() == std::mem::size_of::<CompactString>());
++
++impl SharedStr {
++    #[inline]
++    pub fn as_str(&self) -> &str {
++        match &self.0 {
++            SharedStrRepr::Compact(s) => s.as_str(),
++            SharedStrRepr::Shared(s) => s,
++        }
++    }
++
++    #[inline]
++    pub fn is_heap_allocated(&self) -> bool {
++        match &self.0 {
++            SharedStrRepr::Compact(s) => s.is_heap_allocated(),
++            SharedStrRepr::Shared(_) => true,
++        }
++    }
++
++    #[inline]
++    pub fn clear(&mut self) {
++        self.0 = SharedStrRepr::Compact(CompactString::const_new(""));
++    }
++
++    pub fn push_str(&mut self, rhs: &str) {
++        if rhs.is_empty() {
++            return;
++        }
++        match &mut self.0 {
++            SharedStrRepr::Compact(s) => s.push_str(rhs),
++            SharedStrRepr::Shared(arc) => {
++                let mut owned = CompactString::with_capacity(arc.len() + rhs.len());
++                owned.push_str(arc);
++                owned.push_str(rhs);
++                self.0 = SharedStrRepr::Compact(owned);
++            }
++        }
++    }
++
++    #[inline]
++    pub fn shrink_to_fit(&mut self) {
++        if let SharedStrRepr::Compact(s) = &mut self.0 {
++            s.shrink_to_fit();
++        }
++    }
++
++    /// Hash of this string when eligible for deduplication (heap-allocated and at most
++    /// [`MAX_INTERN_BYTES`]), used by the two-pass pre-filter in `shrink_node_storage` so
++    /// singleton strings stay shrunk `CompactString`s without an extra `Arc<str>` allocation.
++    #[inline]
++    pub(crate) fn intern_candidate_hash<S: BuildHasher>(&self, hasher: &S) -> Option<u64> {
++        let s = self.as_str();
++        if !self.is_heap_allocated() || s.len() > MAX_INTERN_BYTES {
++            return None;
++        }
++        Some(hasher.hash_one(s))
++    }
++
++    /// Deduplicates heap-backed strings up to [`MAX_INTERN_BYTES`] against `pool`, leaving
++    /// inline strings untouched and shrinking oversized or unpooled strings in place.
++    pub(crate) fn intern(&mut self, pool: &mut style::FxHashSet<Arc<str>>) {
++        match &mut self.0 {
++            SharedStrRepr::Compact(s) => {
++                if !s.is_heap_allocated() {
++                    return;
++                }
++                if s.len() > MAX_INTERN_BYTES {
++                    s.shrink_to_fit();
++                    return;
++                }
++                if let Some(existing) = pool.get(s.as_str()) {
++                    self.0 = SharedStrRepr::Shared(Arc::clone(existing));
++                } else if pool.len() < MAX_INTERN_POOL {
++                    let arc: Arc<str> = Arc::from(s.as_str());
++                    pool.insert(Arc::clone(&arc));
++                    self.0 = SharedStrRepr::Shared(arc);
++                } else {
++                    s.shrink_to_fit();
++                }
++            }
++            SharedStrRepr::Shared(arc) => {
++                if arc.len() > MAX_INTERN_BYTES {
++                    return;
++                }
++                if let Some(existing) = pool.get(arc.as_ref()) {
++                    if !Arc::ptr_eq(arc, existing) {
++                        *arc = Arc::clone(existing);
++                    }
++                } else if pool.len() < MAX_INTERN_POOL {
++                    pool.insert(Arc::clone(arc));
++                }
++            }
++        }
++    }
++}
++
++impl Default for SharedStr {
++    #[inline]
++    fn default() -> Self {
++        Self(SharedStrRepr::Compact(CompactString::const_new("")))
++    }
++}
++
++impl Deref for SharedStr {
++    type Target = str;
++
++    #[inline]
++    fn deref(&self) -> &str {
++        self.as_str()
++    }
++}
++
++impl AsRef<str> for SharedStr {
++    #[inline]
++    fn as_ref(&self) -> &str {
++        self.as_str()
++    }
++}
++
++impl Borrow<str> for SharedStr {
++    #[inline]
++    fn borrow(&self) -> &str {
++        self.as_str()
++    }
++}
++
++impl fmt::Debug for SharedStr {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        fmt::Debug::fmt(self.as_str(), f)
++    }
++}
++
++impl fmt::Display for SharedStr {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        fmt::Display::fmt(self.as_str(), f)
++    }
++}
++
++impl PartialEq for SharedStr {
++    #[inline]
++    fn eq(&self, other: &Self) -> bool {
++        self.as_str() == other.as_str()
++    }
++}
++
++impl Eq for SharedStr {}
++
++impl PartialOrd for SharedStr {
++    #[inline]
++    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
++impl Ord for SharedStr {
++    #[inline]
++    fn cmp(&self, other: &Self) -> Ordering {
++        self.as_str().cmp(other.as_str())
++    }
++}
++
++impl Hash for SharedStr {
++    #[inline]
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        self.as_str().hash(state);
++    }
++}
++
++impl PartialEq<str> for SharedStr {
++    #[inline]
++    fn eq(&self, other: &str) -> bool {
++        self.as_str() == other
++    }
++}
++
++impl PartialEq<&str> for SharedStr {
++    #[inline]
++    fn eq(&self, other: &&str) -> bool {
++        self.as_str() == *other
++    }
++}
++
++impl PartialEq<String> for SharedStr {
++    #[inline]
++    fn eq(&self, other: &String) -> bool {
++        self.as_str() == other.as_str()
++    }
++}
++
++impl PartialEq<CompactString> for SharedStr {
++    #[inline]
++    fn eq(&self, other: &CompactString) -> bool {
++        self.as_str() == other.as_str()
++    }
++}
++
++impl From<&str> for SharedStr {
++    #[inline]
++    fn from(s: &str) -> Self {
++        Self(SharedStrRepr::Compact(CompactString::from(s)))
++    }
++}
++
++impl From<String> for SharedStr {
++    #[inline]
++    fn from(s: String) -> Self {
++        Self(SharedStrRepr::Compact(CompactString::from(s)))
++    }
++}
++
++impl From<&String> for SharedStr {
++    #[inline]
++    fn from(s: &String) -> Self {
++        Self(SharedStrRepr::Compact(CompactString::from(s.as_str())))
++    }
++}
++
++impl From<CompactString> for SharedStr {
++    #[inline]
++    fn from(s: CompactString) -> Self {
++        Self(SharedStrRepr::Compact(s))
++    }
++}
++
++impl From<Arc<str>> for SharedStr {
++    #[inline]
++    fn from(s: Arc<str>) -> Self {
++        Self(SharedStrRepr::Shared(s))
++    }
++}
++
++impl From<Cow<'_, str>> for SharedStr {
++    #[inline]
++    fn from(s: Cow<'_, str>) -> Self {
++        Self(SharedStrRepr::Compact(CompactString::from(s)))
++    }
++}
++
++impl AddAssign<&str> for SharedStr {
++    #[inline]
++    fn add_assign(&mut self, rhs: &str) {
++        self.push_str(rhs);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn intern_deduplicates_heap_strings_and_preserves_copy_on_write() {
++        let mut pool = style::FxHashSet::default();
++
++        let mut short = SharedStr::from("short");
++        short.intern(&mut pool);
++        assert!(!short.is_heap_allocated());
++        assert!(pool.is_empty(), "inline strings are never interned");
++
++        let long = "a repeated string long enough to allocate on every target";
++        let mut a = SharedStr::from(long);
++        let mut b = SharedStr::from(long);
++        a.intern(&mut pool);
++        b.intern(&mut pool);
++        assert_eq!(pool.len(), 1);
++        match (&a.0, &b.0) {
++            (SharedStrRepr::Shared(pa), SharedStrRepr::Shared(pb)) => {
++                assert!(Arc::ptr_eq(pa, pb), "equal strings share one Arc<str>");
++            }
++            _ => panic!("expected both strings to be shared"),
++        }
++
++        // Mutating one copy must leave the other untouched.
++        a.push_str("!");
++        assert_eq!(a.as_str(), format!("{long}!"));
++        assert_eq!(b.as_str(), long);
++
++        let mut huge = SharedStr::from("x".repeat(MAX_INTERN_BYTES + 1));
++        huge.intern(&mut pool);
++        assert_eq!(pool.len(), 1, "strings past MAX_INTERN_BYTES are not pooled");
++    }
++
++    #[test]
++    fn shrink_node_storage_deduplicates_attrs_and_text_but_skips_ids() {
++        use markup5ever::{QualName, local_name, ns};
++
++        let mut doc = crate::BaseDocument::new(Default::default());
++        let shared_val = "https://html.spec.whatwg.org/#concept-repeated-target";
++        let unique_id = "concept-unique-element-identifier-1234567890";
++        let a = doc.mutate().create_element(
++            QualName::new(None, ns!(html), local_name!("a")),
++            vec![
++                crate::Attribute::new(QualName::new(None, ns!(), local_name!("href")), shared_val),
++                crate::Attribute::new(QualName::new(None, ns!(), local_name!("id")), unique_id),
++            ],
++        );
++        let b = doc.mutate().create_element(
++            QualName::new(None, ns!(html), local_name!("a")),
++            vec![crate::Attribute::new(
++                QualName::new(None, ns!(), local_name!("href")),
++                shared_val,
++            )],
++        );
++        let t = doc.create_text_node(shared_val);
++
++        doc.shrink_node_storage();
++
++        let href_a = &doc.nodes[a].element_data().unwrap().attrs.iter().next().unwrap().value;
++        let id_a = &doc.nodes[a].element_data().unwrap().attrs.iter().nth(1).unwrap().value;
++        let href_b = &doc.nodes[b].element_data().unwrap().attrs.iter().next().unwrap().value;
++        let text_t = &doc.nodes[t].text_data().unwrap().content;
++        match (&href_a.0, &href_b.0, &text_t.0) {
++            (SharedStrRepr::Shared(pa), SharedStrRepr::Shared(pb), SharedStrRepr::Shared(pt)) => {
++                assert!(Arc::ptr_eq(pa, pb));
++                assert!(Arc::ptr_eq(pa, pt), "identical attr and text share one allocation");
++            }
++            _ => panic!("expected href and text to share one Arc<str>"),
++        }
++        assert!(
++            matches!(id_a.0, SharedStrRepr::Compact(_)),
++            "id attributes stay owned and skip the intern pool"
++        );
++    }
++}

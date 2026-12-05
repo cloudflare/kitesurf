@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 00:27:38 +0000
+Subject: [PATCH 28/29] Avoid interning DOM id attributes during Stylo matching
+ and sharing
+
+---
+ bloom.rs                                     |  6 ++
+ dom.rs                                       |  7 +++
+ invalidation/element/relative_selector.rs    | 12 ++++
+ invalidation/element/state_and_attributes.rs | 31 ++++++++--
+ invalidation/stylesheets.rs                  |  9 +++
+ selector_map.rs                              | 64 ++++++++++++++++++++
+ sharing/checks.rs                            | 25 ++++----
+ stylesheets/scope_rule.rs                    |  8 +++
+ stylist.rs                                   | 31 ++++++++++
+ 9 files changed, 178 insertions(+), 15 deletions(-)
+
+diff --git a/bloom.rs b/bloom.rs
+index c75f5a6..1df2f31 100644
+--- a/bloom.rs
++++ b/bloom.rs
+@@ -120,6 +120,12 @@ where
+     f(element.local_name().get_hash32());
+     f(element.namespace().get_hash32());
+ 
++    #[cfg(feature = "servo")]
++    if let Some(id) = element.id_str() {
++        f(crate::Atom::precomputed_hash_str(id));
++    }
++
++    #[cfg(feature = "gecko")]
+     if let Some(id) = element.id() {
+         f(id.get_hash32());
+     }
+diff --git a/dom.rs b/dom.rs
+index bf28e55..5f524be 100644
+--- a/dom.rs
++++ b/dom.rs
+@@ -542,6 +542,13 @@ pub trait TElement:
+     /// The ID for this element.
+     fn id(&self) -> Option<&WeakAtom>;
+ 
++    /// The ID for this element as a plain string slice, avoiding dynamic atom interning.
++    #[cfg(feature = "servo")]
++    #[inline]
++    fn id_str(&self) -> Option<&str> {
++        self.id().map(|id| id.as_str())
++    }
++
+     /// Internal iterator for the classes of this element.
+     fn each_class<F>(&self, callback: F)
+     where
+diff --git a/invalidation/element/relative_selector.rs b/invalidation/element/relative_selector.rs
+index 3daac88..5e238af 100644
+--- a/invalidation/element/relative_selector.rs
++++ b/invalidation/element/relative_selector.rs
+@@ -645,6 +645,18 @@ where
+         additional_relative_selector_invalidation_map: &'a AdditionalRelativeSelectorInvalidationMap,
+         operation: DomMutationOperation,
+     ) {
++        #[cfg(feature = "servo")]
++        element.id_str().map(|v| {
++            if let Some(v) = map.id_to_selector.get_str(v, quirks_mode) {
++                for dependency in v {
++                    if !operation.accept(dependency, element) {
++                        continue;
++                    }
++                    self.add_dependency(dependency, element, scope);
++                }
++            }
++        });
++        #[cfg(feature = "gecko")]
+         element.id().map(|v| {
+             if let Some(v) = map.id_to_selector.get(v, quirks_mode) {
+                 for dependency in v {
+diff --git a/invalidation/element/state_and_attributes.rs b/invalidation/element/state_and_attributes.rs
+index 806944c..4011f1e 100644
+--- a/invalidation/element/state_and_attributes.rs
++++ b/invalidation/element/state_and_attributes.rs
+@@ -42,6 +42,9 @@ where
+     matching_context: &'a mut MatchingContext<'b, E::Impl>,
+     lookup_element: E,
+     removed_id: Option<&'a WeakAtom>,
++    #[cfg(feature = "servo")]
++    added_id: Option<&'a str>,
++    #[cfg(feature = "gecko")]
+     added_id: Option<&'a WeakAtom>,
+     classes_removed: &'a SmallVec<[Atom; 8]>,
+     classes_added: &'a SmallVec<[Atom; 8]>,
+@@ -324,11 +327,22 @@ where
+         let mut id_added = None;
+         if snapshot.id_changed() {
+             let old_id = snapshot.id_attr();
+-            let current_id = element.id();
++            #[cfg(feature = "servo")]
++            {
++                let current_id = element.id_str();
++                if old_id.map(|a| a.as_str()) != current_id {
++                    id_removed = old_id;
++                    id_added = current_id;
++                }
++            }
++            #[cfg(feature = "gecko")]
++            {
++                let current_id = element.id();
+ 
+-            if old_id != current_id {
+-                id_removed = old_id;
+-                id_added = current_id;
++                if old_id != current_id {
++                    id_removed = old_id;
++                    id_added = current_id;
++                }
+             }
+         }
+ 
+@@ -489,6 +503,15 @@ where
+         }
+ 
+         let added_id = self.added_id;
++        #[cfg(feature = "servo")]
++        if let Some(id) = added_id
++            && let Some(deps) = map.id_to_selector.get_str(id, quirks_mode)
++        {
++            for dep in deps {
++                self.scan_dependency(dep, false);
++            }
++        }
++        #[cfg(feature = "gecko")]
+         if let Some(id) = added_id
+             && let Some(deps) = map.id_to_selector.get(id, quirks_mode)
+         {
+diff --git a/invalidation/stylesheets.rs b/invalidation/stylesheets.rs
+index 4dfaa8b..7c85e67 100644
+--- a/invalidation/stylesheets.rs
++++ b/invalidation/stylesheets.rs
+@@ -225,6 +225,15 @@ impl StylesheetInvalidationSet {
+         }
+ 
+         if !self.buckets.ids.is_empty() {
++            #[cfg(feature = "servo")]
++            if let Some(id) = element.id_str() {
++                kind.add(self.buckets.ids.get_str(id, quirks_mode));
++                if kind.is_scope() {
++                    return kind;
++                }
++            }
++
++            #[cfg(feature = "gecko")]
+             if let Some(id) = element.id() {
+                 kind.add(self.buckets.ids.get(id, quirks_mode));
+                 if kind.is_scope() {
+diff --git a/selector_map.rs b/selector_map.rs
+index d5cb851..e260555 100644
+--- a/selector_map.rs
++++ b/selector_map.rs
+@@ -252,6 +252,22 @@ impl SelectorMap<Rule> {
+             );
+         }
+ 
++        #[cfg(feature = "servo")]
++        if let Some(id) = rule_hash_target.id_str()
++            && let Some(rules) = self.id_hash.get_str(id, quirks_mode)
++        {
++            SelectorMap::get_matching_rules(
++                element,
++                rules,
++                matching_rules_list,
++                matching_context,
++                cascade_level,
++                cascade_data,
++                stylist,
++            )
++        }
++
++        #[cfg(feature = "gecko")]
+         if let Some(id) = rule_hash_target.id()
+             && let Some(rules) = self.id_hash.get(id, quirks_mode)
+         {
+@@ -552,6 +568,18 @@ impl<T: SelectorMapEntry> SelectorMap<T> {
+             }
+         }
+ 
++        #[cfg(feature = "servo")]
++        if let Some(id) = element.id_str()
++            && let Some(v) = self.id_hash.get_str(id, quirks_mode)
++        {
++            for entry in v.iter() {
++                if !f(entry) {
++                    return false;
++                }
++            }
++        }
++
++        #[cfg(feature = "gecko")]
+         if let Some(id) = element.id()
+             && let Some(v) = self.id_hash.get(id, quirks_mode)
+         {
+@@ -1049,6 +1077,42 @@ impl<V> MaybeCaseInsensitiveHashMap<Atom, V> {
+         };
+         self.0.get(key)
+     }
++
++    /// HashMap::get for an uninterned string slice, avoiding dynamic atom allocation.
++    #[cfg(feature = "servo")]
++    #[inline]
++    pub fn get_str(&self, key: &str, quirks_mode: QuirksMode) -> Option<&V> {
++        if self.0.is_empty() {
++            return None;
++        }
++        if quirks_mode == QuirksMode::Quirks && key.bytes().any(|b| b.is_ascii_uppercase()) {
++            let lower = key.to_ascii_lowercase();
++            return self.0.get(&StrAtomKey(&lower));
++        }
++        self.0.get(&StrAtomKey(key))
++    }
++}
++
++/// Lookup key that hashes and compares a `&str` identically to `stylo_atoms::Atom`
++/// without interning into `string_cache`'s global dynamic table.
++#[cfg(feature = "servo")]
++#[derive(Copy, Clone)]
++pub(crate) struct StrAtomKey<'a>(pub(crate) &'a str);
++
++#[cfg(feature = "servo")]
++impl Hash for StrAtomKey<'_> {
++    #[inline]
++    fn hash<H: Hasher>(&self, state: &mut H) {
++        state.write_u64(Atom::hash_str(self.0))
++    }
++}
++
++#[cfg(feature = "servo")]
++impl hashbrown::Equivalent<Atom> for StrAtomKey<'_> {
++    #[inline]
++    fn equivalent(&self, key: &Atom) -> bool {
++        key.as_str() == self.0
++    }
+ }
+ 
+ #[test]
+diff --git a/sharing/checks.rs b/sharing/checks.rs
+index f0678fb..fe50200 100644
+--- a/sharing/checks.rs
++++ b/sharing/checks.rs
+@@ -243,28 +243,31 @@ pub fn may_match_different_id_rules<E>(
+ where
+     E: TElement,
+ {
+-    let element_id = element.id();
+-    let candidate_id = candidate.id();
++    #[cfg(feature = "servo")]
++    let (element_id, candidate_id) = (element.id_str(), candidate.id_str());
++    #[cfg(feature = "gecko")]
++    let (element_id, candidate_id) = (element.id(), candidate.id());
+ 
+     if element_id == candidate_id {
+         return false;
+     }
+ 
+     let stylist = &shared_context.stylist;
+-
+-    let may_have_rules_for_element = match element_id {
+-        Some(id) => stylist.may_have_rules_for_id(id, element),
+-        None => false,
+-    };
++    #[cfg(feature = "servo")]
++    let may_have_rules_for_element =
++        element_id.is_some_and(|id| stylist.may_have_rules_for_id_str(id, element));
++    #[cfg(feature = "gecko")]
++    let may_have_rules_for_element =
++        element_id.is_some_and(|id| stylist.may_have_rules_for_id(id, element));
+ 
+     if may_have_rules_for_element {
+         return true;
+     }
+ 
+-    match candidate_id {
+-        Some(id) => stylist.may_have_rules_for_id(id, candidate),
+-        None => false,
+-    }
++    #[cfg(feature = "servo")]
++    return candidate_id.is_some_and(|id| stylist.may_have_rules_for_id_str(id, candidate));
++    #[cfg(feature = "gecko")]
++    return candidate_id.is_some_and(|id| stylist.may_have_rules_for_id(id, candidate));
+ }
+ 
+ /// Returns whether the cascade data of the given shadow roots is the same.
+diff --git a/stylesheets/scope_rule.rs b/stylesheets/scope_rule.rs
+index 492a5d5..f8b235c 100644
+--- a/stylesheets/scope_rule.rs
++++ b/stylesheets/scope_rule.rs
+@@ -442,6 +442,14 @@ impl ScopeSubjectMap {
+             return false;
+         }
+ 
++        #[cfg(feature = "servo")]
++        if let Some(id) = element.id_str()
++            && self.buckets.ids.get_str(id, quirks_mode).is_some()
++        {
++            return false;
++        }
++
++        #[cfg(feature = "gecko")]
+         if let Some(id) = element.id()
+             && self.buckets.ids.get(id, quirks_mode).is_some()
+         {
+diff --git a/stylist.rs b/stylist.rs
+index 94952df..2f1f6c4 100644
+--- a/stylist.rs
++++ b/stylist.rs
+@@ -1798,6 +1798,26 @@ impl Stylist {
+         self.any_applicable_rule_data(element, |data| data.mapped_ids.contains(id))
+     }
+ 
++    /// Given an uninterned id string, returns whether there might be any rules for it.
++    #[cfg(feature = "servo")]
++    #[inline]
++    pub fn may_have_rules_for_id_str<E>(&self, id: &str, element: E) -> bool
++    where
++        E: TElement,
++    {
++        match self.quirks_mode().classes_and_ids_case_sensitivity() {
++            CaseSensitivity::AsciiCaseInsensitive => return true,
++            CaseSensitivity::CaseSensitive => {},
++        }
++
++        self.any_applicable_rule_data(element, |data| {
++            !data.mapped_ids.is_empty()
++                && data
++                    .mapped_ids
++                    .contains(&crate::selector_map::StrAtomKey(id))
++        })
++    }
++
+     /// Looks up a CascadeData-dependent rule for a given element.
+     ///
+     /// NOTE(emilio): This is a best-effort thing, the right fix is a bit TBD because it involves
+@@ -3712,6 +3732,17 @@ impl CascadeData {
+         self.nth_of_mapped_ids.contains(id)
+     }
+ 
++    /// Returns whether the given uninterned ID might appear in an ID selector in
++    /// `:nth-child(... of <selector list>)`.
++    #[cfg(feature = "servo")]
++    #[inline]
++    pub fn might_have_nth_of_id_dependency_str(&self, id: &str) -> bool {
++        !self.nth_of_mapped_ids.is_empty()
++            && self
++                .nth_of_mapped_ids
++                .contains(&crate::selector_map::StrAtomKey(id))
++    }
++
+     /// Returns whether the given class might appear in a class selector in the
+     /// selector list of :nth-child(... of <selector list>).
+     #[inline]

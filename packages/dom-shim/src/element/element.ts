@@ -149,6 +149,19 @@ const computedStyleMaps = new WeakMap<object, ReturnType<typeof makeComputedStyl
 const inlineStyleResync = new WeakMap<object, (text: string | null) => void>();
 const inlineStyleProxies = new WeakMap<object, ReturnType<typeof makeStyleDeclaration>>();
 const longhandKeysCache = new Map<string, string[]>();
+// Cap non-empty `_attrFlatCache` retention across large DOMs without pinning detached wrappers.
+const ATTR_FLAT_CACHE_LIMIT = 512;
+const attrFlatCacheRing: (WeakRef<Element> | null)[] = new Array<WeakRef<Element> | null>(
+  ATTR_FLAT_CACHE_LIMIT,
+).fill(null);
+let attrFlatCacheCursor = 0;
+
+function rememberAttrFlatCache(el: Element): void {
+  const prev = attrFlatCacheRing[attrFlatCacheCursor]?.deref();
+  if (prev !== undefined && prev !== el) prev._attrFlatCache = null;
+  attrFlatCacheRing[attrFlatCacheCursor] = new WeakRef(el);
+  attrFlatCacheCursor = (attrFlatCacheCursor + 1) % ATTR_FLAT_CACHE_LIMIT;
+}
 type PseudoElementStub = { readonly type: string; readonly element: Element };
 type OffsetMetrics = {
   parent?: unknown;
@@ -664,6 +677,7 @@ class Element extends NodeBase implements Idl.Element {
       const arr = fresh?.attributes ?? NO_ATTRIBUTES;
       this._attrFlatCache = arr;
       this._attrFlatCacheSeq = curSeqEarly;
+      if (arr.length > 0) rememberAttrFlatCache(this);
       if (fresh) syncParsedAttributeNamespaces(this, fresh.attributeNamespaces);
       return arr;
     } catch {

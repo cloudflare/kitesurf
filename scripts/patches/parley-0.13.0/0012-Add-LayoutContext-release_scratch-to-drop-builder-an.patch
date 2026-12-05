@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 05:04:32 +0000
+Subject: [PATCH 12/13] Add LayoutContext::release_scratch to drop builder and
+ shaping scratch while keeping font caches warm
+
+---
+ src/context.rs | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/context.rs b/src/context.rs
+index 9712d1b..23fe8de 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -68,6 +68,25 @@ impl<B: Brush> LayoutContext<B> {
+         }
+     }
+ 
++    /// Release builder, analysis, and shaping scratch buffers while keeping `scx` (`Shaper`)
++    /// font instance, shape-plan, and space-sensitivity caches warm across resolves.
++    pub fn release_scratch(&mut self) {
++        self.rcx = ResolveContext::default();
++        self.style_table = Vec::new();
++        self.style_features = Vec::new();
++        self.style_runs = Vec::new();
++        self.inline_boxes = thin_vec::ThinVec::new();
++        self.inline_objects = Vec::new();
++        self.analyzer = Analyzer::new();
++        self.analysis = Analysis::new();
++        self.line_break = Vec::new();
++        self.break_spaces = Vec::new();
++        self.ranged_style_builder = RangedStyleBuilder::default();
++        self.tree_style_builder = TreeStyleBuilder::default();
++        self.char_style_indices = Vec::new();
++        self.scx.release_scratch();
++    }
++
+     fn resolve_style_set(
+         &mut self,
+         font_ctx: &mut FontContext,
