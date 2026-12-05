@@ -82,6 +82,12 @@ export interface KitesurfInternalState {
 
   afterIframeSrcChange: ((iframeEl: unknown) => void) | null;
 
+  // Starts a <track> load when the element joins the document; installed by dom-shim.
+  afterTrackInsert: ((trackEl: unknown) => void) | null;
+
+  // Fetches a <track> resource's text; installed by page-script.
+  fetchTextTrack: ((url: string) => Promise<string | null>) | null;
+
   navigateIframe: ((iframeEl: unknown, url: string, post?: IframePost) => void) | null;
 
   markNative: ((fn: unknown, name: string) => void) | null;
@@ -159,6 +165,8 @@ export function createInternalState(): KitesurfInternalState {
     afterIframeRemove: null,
     afterScriptInsert: null,
     afterIframeSrcChange: null,
+    afterTrackInsert: null,
+    fetchTextTrack: null,
     navigateIframe: null,
     markNative: null,
     markRenamed: null,
