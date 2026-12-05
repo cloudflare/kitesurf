@@ -9061,8 +9061,8 @@
     "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-corner-shape-change.html": {
-    "expected": "FAIL",
-    "reason": "Test omits reftest-wait and mutates corner-shape in load -> rAF -> rAF (~32ms); faster load-to-screenshot now captures before the second rAF fires."
+    "expected": "PASS",
+    "reason": "T18 enrollment (filter-effects): measured PASS"
   },
   "/css/filter-effects/backdrop-filter-edge-behavior.html": {
     "expected": "PASS",
