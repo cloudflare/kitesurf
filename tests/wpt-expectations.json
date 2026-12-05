@@ -41582,7 +41582,8 @@
   },
   "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Delete,ul": {
     "expected": "FAIL",
-    "reason": null
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
   },
   "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-popover&half=first": {
     "expected": "PASS",
@@ -41636,7 +41637,48 @@
     "expected": "FAIL",
     "reason": null
   },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=--custom-event&half=first": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/html/semantics/the-button-element/command-and-commandfor/invalid-element-types.html?command=show-modal&half=second": {
+    "expected": "PASS",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Backspace,ol": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Backspace,ul": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
+  "/input-events/input-events-get-target-ranges-deleting-in-list-items.tentative.html?Delete,ol": {
+    "expected": "FAIL",
+    "reason": "Each variant takes about 5 s alone, at the default timeout, so it gets headroom rather than a TIMEOUT pin.",
+    "timeout": 15000
+  },
   "/websockets/Create-blocked-port.any.html": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=nowrap&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-line&command=insertText": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/editing/other/insertparagraph-with-white-space-style.tentative.html?white-space=pre-wrap&command=insertText": {
     "expected": "FAIL",
     "reason": null
   }
