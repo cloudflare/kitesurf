@@ -16867,24 +16867,24 @@
     "reason": null
   },
   "/html/dom/aria-attribute-reflection.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined"
+    "expected": "PASS",
+    "reason": null
   },
   "/html/dom/aria-attribute-reflection.tentative.html": {
     "expected": "PASS",
     "reason": null
   },
   "/html/dom/aria-element-reflection-disconnected.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined"
+    "expected": "PASS",
+    "reason": null
   },
   "/html/dom/aria-element-reflection-labelledby.html": {
     "expected": "FAIL",
     "reason": "auto: rebaselined"
   },
   "/html/dom/aria-element-reflection.html": {
-    "expected": "FAIL",
-    "reason": "auto: rebaselined"
+    "expected": "PASS",
+    "reason": null
   },
   "/html/dom/elements/elements-in-the-dom/historical.html": {
     "expected": "PASS",
@@ -18519,20 +18519,16 @@
     "reason": "Same-origin frames that carry <script> now take the OOPIF path, so the child's JS actually runs and can answer postMessage. Previously the script-detection ran on already-stripped HTML, so hasScript was always false and these hung or failed."
   },
   "/html/semantics/forms/attributes-common-to-form-controls/dirname-ltr.html": {
-    "expected": "FAIL",
-    "reason": "The dirname attribute is not implemented: a submission into the target iframe carries no <dirname>=ltr|rtl entry."
+    "expected": "PASS"
   },
   "/html/semantics/forms/attributes-common-to-form-controls/dirname-only-if-applies.html": {
-    "expected": "FAIL",
-    "reason": "The dirname attribute is not implemented: a submission into the target iframe carries no <dirname>=ltr|rtl entry."
+    "expected": "PASS"
   },
   "/html/semantics/forms/attributes-common-to-form-controls/dirname-rtl-auto.html": {
-    "expected": "FAIL",
-    "reason": "The dirname attribute is not implemented: a submission into the target iframe carries no <dirname>=ltr|rtl entry."
+    "expected": "PASS"
   },
   "/html/semantics/forms/attributes-common-to-form-controls/dirname-rtl-inherited.html": {
-    "expected": "FAIL",
-    "reason": "The dirname attribute is not implemented: a submission into the target iframe carries no <dirname>=ltr|rtl entry."
+    "expected": "PASS"
   },
   "/html/semantics/forms/attributes-common-to-form-controls/dirname-rtl-manual.html": {
     "expected": "TIMEOUT",
@@ -18579,8 +18575,7 @@
     "reason": null
   },
   "/html/semantics/forms/form-submission-0/constructing-form-data-set.html": {
-    "expected": "FAIL",
-    "reason": "form.submit named access (form2.submit is the <button>) and the formdata-event entries for form-associated custom elements are missing."
+    "expected": "PASS"
   },
   "/html/semantics/forms/form-submission-0/form-data-set-usv.html": {
     "expected": "FAIL",
@@ -18599,8 +18594,8 @@
     "reason": null
   },
   "/html/semantics/forms/input-change-event-properties.html": {
-    "expected": "FAIL",
-    "reason": "testdriver bridge: the test now runs instead of timing out, and fails on the change event's properties"
+    "expected": "PASS",
+    "reason": null
   },
   "/html/semantics/forms/resetting-a-form/reset-event.html": {
     "expected": "PASS",
@@ -18693,8 +18688,7 @@
     "reason": null
   },
   "/html/semantics/forms/the-form-element/form-elements-filter.html": {
-    "expected": "FAIL",
-    "reason": "1/2 pass. Remaining: form.elements must include every listed-element type (output1 / select1 / textarea1 / etc.) \u2014 our HTMLFormControlsCollection now indexes by name, but the WPT also exercises attachShadow + slotted-control inclusion which is shadow-DOM territory. Out of scope per AGENTS.md."
+    "expected": "PASS"
   },
   "/html/semantics/forms/the-form-element/form-elements-interfaces-01.html": {
     "expected": "PASS",
@@ -18817,8 +18811,7 @@
     "reason": null
   },
   "/html/semantics/forms/the-input-element/radio.html": {
-    "expected": "FAIL",
-    "reason": null
+    "expected": "PASS"
   },
   "/html/semantics/forms/the-input-element/range-2.html": {
     "expected": "PASS",
@@ -18973,7 +18966,7 @@
     "reason": null
   },
   "/html/semantics/popovers/popovertarget-reflection.html": {
-    "expected": "FAIL",
+    "expected": "PASS",
     "reason": null
   },
   "/html/semantics/scripting-1/the-script-element/import-attributes/dynamic-import-with-attributes-argument.any.html": {
@@ -20357,8 +20350,8 @@
     "reason": "Focus tracking inside shadow trees not implemented (kitesurf has no notion of a focused element in a shadow root)."
   },
   "/shadow-dom/form-control-form-attribute.html": {
-    "expected": "FAIL",
-    "reason": "2/3 subtests. Form-control association crosses shadow boundaries in kitesurf \u2014 form-element and input.list lookup should stop at the shadow root but currently walks up the raw DOM tree."
+    "expected": "PASS",
+    "reason": null
   },
   "/shadow-dom/host-with-namespace.xhtml": {
     "expected": "TIMEOUT",
@@ -20401,8 +20394,8 @@
     "reason": "2/4 subtests. XHTML innerHTML setter parsing differs from HTML setter and doesn't re-parse subtree correctly."
   },
   "/shadow-dom/input-element-list.html": {
-    "expected": "FAIL",
-    "reason": "2/3 subtests. Form-control association crosses shadow boundaries in kitesurf \u2014 form-element and input.list lookup should stop at the shadow root but currently walks up the raw DOM tree."
+    "expected": "PASS",
+    "reason": null
   },
   "/shadow-dom/invalidate-shadow-dom-crash.html": {
     "expected": "PASS",

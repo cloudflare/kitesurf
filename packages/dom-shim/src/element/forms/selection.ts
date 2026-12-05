@@ -11,7 +11,7 @@ import { dispatchTrustedEvent } from "../../events/dispatch.js";
 import { selectionState } from "../../registries.js";
 import { markDamageNode, bumpMutationSeq } from "../../mutations/seq.js";
 import { KsEvent } from "../../events/event.js";
-import { inputTypeOf } from "./input-state.js";
+import { inputTypeOf, SELECTION_TYPES } from "./input-state.js";
 import { isHtmlTag } from "../html-tag.js";
 import { defineAttribute } from "../reflect.js";
 import type { HTMLInputElement } from "./input.js";
@@ -20,12 +20,20 @@ import type { HTMLTextAreaElement } from "./textarea.js";
 type TextControl = HTMLInputElement | HTMLTextAreaElement;
 type SelectionState = NonNullable<ReturnType<typeof selectionState.get>>;
 
-const SELECTION_TYPES = new Set(["text", "search", "url", "tel", "password"]);
-
 function supportsSelection(control: unknown): boolean {
   if (isHtmlTag(control, "textarea")) return true;
   if (isHtmlTag(control, "input")) {
     return SELECTION_TYPES.has(inputTypeOf(control));
+  }
+  return false;
+}
+
+// select() also applies to input[type=email], which has no selection range API.
+function supportsSelect(control: unknown): boolean {
+  if (isHtmlTag(control, "textarea")) return true;
+  if (isHtmlTag(control, "input")) {
+    const type = inputTypeOf(control);
+    return SELECTION_TYPES.has(type) || type === "email";
   }
   return false;
 }
@@ -37,7 +45,7 @@ function selectionStateOf(control: TextControl): SelectionState {
     s = { start: 0, end: 0, direction: "none" };
     selectionState.set(id, s);
   }
-  const len = (control.value || "").length;
+  const len = String(control.value).length;
   if (s.start > len) s.start = len;
   if (s.end > len) s.end = len;
   return s;
@@ -54,7 +62,7 @@ function ksSetSelectionRange(
   end: number,
   direction: string | undefined,
 ) {
-  const len = (control.value || "").length;
+  const len = String(control.value).length;
   const b = Math.min(end, len);
   const a = Math.min(start, b);
   const dir = direction === "forward" || direction === "backward" ? direction : "none";
@@ -112,7 +120,7 @@ function ksFireControlSelectionchange(control: TextControl) {
 }
 
 function ksCollapseSelectionTo(control: TextControl, offset: number) {
-  const position = Math.min(Math.max(offset, 0), (control.value || "").length);
+  const position = Math.min(Math.max(offset, 0), String(control.value).length);
   const s = selectionStateOf(control);
   const changed = s.start !== position || s.end !== position || s.direction !== "none";
   s.start = position;
@@ -123,7 +131,7 @@ function ksCollapseSelectionTo(control: TextControl, offset: number) {
 }
 
 function ksCollapseSelectionToEnd(control: TextControl): void {
-  ksCollapseSelectionTo(control, (control.value || "").length);
+  ksCollapseSelectionTo(control, String(control.value).length);
 }
 
 function ksPushSelectionToWasm(control: TextControl) {
@@ -211,8 +219,8 @@ function installSelectionMixin(Cls: { prototype: SelectionPrototype }): void {
     if (supportsSelection(this)) ksCollapseSelectionTo(this, offset);
   };
   Cls.prototype.select = function (this: TextControl) {
-    if (!supportsSelection(this)) return;
-    ksSetSelectionRange(this, 0, (this.value || "").length, "none");
+    if (!supportsSelect(this)) return;
+    ksSetSelectionRange(this, 0, String(this.value).length, "none");
   };
   Cls.prototype.setRangeText = function (
     this: TextControl,
