@@ -1,0 +1,1341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 10:48:22 +0000
+Subject: [PATCH 135/135] Compact EvictedLayout to 24 B and evict summarized
+ in-flow inline boxes
+
+Pack EvictedLayout into 24 B by moving rare fields to EvictedRare, and
+summarize fixed-width inline margin spacers plus horizontal LTR start-aligned
+in-flow inline boxes so far-offscreen roots evict and resize without reshaping.
+---
+ src/layout/evict.rs         | 156 +++++++++---
+ src/layout/inline/layout.rs | 495 +++++++++++++++++++++++-------------
+ src/node/text.rs            | 281 +++++++++++++++-----
+ src/stylo_to_parley.rs      |  11 +-
+ 4 files changed, 668 insertions(+), 275 deletions(-)
+
+diff --git a/src/layout/evict.rs b/src/layout/evict.rs
+index 71b35ab..b73d435 100644
+--- a/src/layout/evict.rs
++++ b/src/layout/evict.rs
+@@ -11,10 +11,11 @@
+ 
+ use crate::BaseDocument;
+ use crate::node::{
+-    AlignInputs, EvictedLayout, EvictedSummary, OutOfFlow, StaticX, SummaryCell, TextLayout,
++    AlignInputs, EvictedLayout, OutOfFlow, StaticX, SummaryCell, TextLayout,
+ };
+ use blitz_traits::node_id::NodeId;
+ use style::values::specified::box_::DisplayOutside;
++use taffy::CoreStyle;
+ 
+ /// Roots laid out most recently in a pass keep their text until this many
+ /// more are laid out: about 2.5 KB each on long documents.
+@@ -123,40 +124,75 @@ impl BaseDocument {
+         if layout.scale() != scale {
+             return Eviction::Refused;
+         }
+-        // A summary holds only absolutely positioned boxes, the line each
+-        // lands on, and where along it when their static position needs that.
+-        // Horizontal-margin spacers are not boxes and have no static position.
+-        let out_of_flow: Box<[NodeId]> = layout
+-            .inline_boxes()
+-            .filter(|ibox| !crate::node::TextLayout::is_margin_spacer(ibox.id))
+-            .map(|ibox| NodeId::from_u64(ibox.id))
+-            .collect();
+-        // Parley's break summary keeps no in-flow inline boxes, so a root with
+-        // horizontal-margin spacers cannot summarize. If spacers are its only
+-        // inline boxes, still evict: the root reshapes on first access instead
+-        // of keeping its shaped text resident for the whole page. Other
+-        // unsummarizable roots keep their shaped text, as before.
+-        let has_margin_spacer = layout
+-            .inline_boxes()
+-            .any(|ibox| crate::node::TextLayout::is_margin_spacer(ibox.id));
+-        let only_margin_spacers = layout
+-            .inline_boxes()
+-            .all(|ibox| crate::node::TextLayout::is_margin_spacer(ibox.id));
+-        let lines = layout.break_summary();
+-        if lines.is_none() && !(has_margin_spacer && only_margin_spacers) {
++        // A summary holds out-of-flow boxes (line index + optional static-x) or
++        // non-spacer in-flow boxes in horizontal LTR start/left-aligned roots
++        // (line index + `(x, y)` position). Horizontal-margin spacers are not
++        // elements and need no positioned box entry.
++        let mut out_of_flow_vec = Vec::new();
++        let mut inflow_boxes_vec = Vec::new();
++        let mut has_custom_oof = false;
++        let mut has_margin_spacer = false;
++        let mut only_margin_spacers = true;
++        for (idx, ibox) in layout.inline_boxes().enumerate() {
++            if crate::node::TextLayout::is_margin_spacer(ibox.id) {
++                has_margin_spacer = true;
++                continue;
++            }
++            only_margin_spacers = false;
++            match ibox.kind {
++                parley::InlineBoxKind::OutOfFlow => {
++                    out_of_flow_vec.push(NodeId::from_u64(ibox.id));
++                }
++                parley::InlineBoxKind::CustomOutOfFlow => {
++                    has_custom_oof = true;
++                }
++                parley::InlineBoxKind::InFlow => {
++                    let Ok(box_idx) = u32::try_from(idx) else {
++                        return Eviction::Unsummarized;
++                    };
++                    inflow_boxes_vec.push((NodeId::from_u64(ibox.id), box_idx));
++                }
++            }
++        }
++        if has_custom_oof || (!inflow_boxes_vec.is_empty() && !out_of_flow_vec.is_empty()) {
++            return Eviction::Unsummarized;
++        }
++        let out_of_flow: Box<[NodeId]> = out_of_flow_vec.into_boxed_slice();
++        let inflow_boxes: Box<[(NodeId, u32)]> = inflow_boxes_vec.into_boxed_slice();
++        let spacers: Vec<_> = inline.margin_spacers().to_vec();
++        let has_percentage_spacer = self.has_percentage_margin_spacer(&spacers);
++        let root_is_vertical = is_vertical(&self.nodes[node_id]);
++        let root_is_rtl = self.nodes[node_id].layout_style().direction().is_rtl();
++        let inline = self
++            .inline_layout_mut(node_id)
++            .expect("the root was found above");
++        let layout = inline.live_mut();
++        let lines = (!has_percentage_spacer)
++            .then(|| {
++                layout.break_summary_with_boxes(crate::node::TextLayout::is_margin_spacer, true)
++            })
++            .flatten();
++        // Percentage horizontal-margin spacers depend on container width and cannot
++        // be summarized; evict spacer-only roots without a summary. Roots with
++        // real in-flow inline boxes require a break summary so relayout/resize
++        // never stalls reshaping them.
++        let evict_unsummarized = has_margin_spacer && only_margin_spacers;
++        if lines.is_none() && !evict_unsummarized {
+             return Eviction::Unsummarized;
+         }
+-        if !out_of_flow.is_empty()
+-            && (is_vertical(&self.nodes[node_id])
++        if lines.is_some()
++            && !out_of_flow.is_empty()
++            && (root_is_vertical
+                 || !out_of_flow
+                     .iter()
+                     .all(|&id| self.abspos_static_y_is_line_independent(id)))
+         {
+             return Eviction::Unsummarized;
+         }
+-        let needs_static_x = !out_of_flow
+-            .iter()
+-            .all(|&id| self.abspos_static_x_is_unused(id));
++        let needs_static_x = lines.is_some()
++            && !out_of_flow
++                .iter()
++                .all(|&id| self.abspos_static_x_is_unused(id));
+         let clamp_lines = self.inline_clamp_lines(node_id);
+         let (_, last_line_alignment) = self.inline_alignment(node_id);
+         let inline = self
+@@ -166,6 +202,14 @@ impl BaseDocument {
+         let max_advance = layout.layout_max_advance();
+         let indent = layout.text_indent();
+         let alignment = layout.alignment();
++        if !inflow_boxes.is_empty()
++            && (lines.is_none()
++                || root_is_vertical
++                || root_is_rtl
++                || !is_start_aligned_ltr(alignment, last_line_alignment))
++        {
++            return Eviction::Unsummarized;
++        }
+         let static_x = if needs_static_x {
+             let Some(x) = static_x_of(layout, &out_of_flow) else {
+                 return Eviction::Unsummarized;
+@@ -181,14 +225,20 @@ impl BaseDocument {
+         } else {
+             None
+         };
+-        let boxes: Box<[(f32, f32, Option<f32>)]> = layout
+-            .inline_boxes()
+-            .map(|ibox| (ibox.width, ibox.height, ibox.baseline))
+-            .collect();
++        // Fixed-width margin spacers resolve solely from style and scale (no container-width
++        // basis), so omit their `(width, 0, None)` triples here and recompute them on rebuild.
++        let boxes: Box<[(f32, f32, Option<f32>)]> =
++            if only_margin_spacers && !has_percentage_spacer {
++                Box::new([])
++            } else {
++                layout
++                    .inline_boxes()
++                    .map(|ibox| (ibox.width, ibox.height, ibox.baseline))
++                    .collect()
++            };
+         // Content widths the layout pass measured stay in `inline.content_widths`.
+-        let out_of_flow = (!out_of_flow.is_empty())
+-            .then(|| Box::new(OutOfFlow { ids: out_of_flow, static_x }));
+-        let summary = lines.map(|lines| EvictedSummary { lines, out_of_flow });
++        let out_of_flow =
++            (lines.is_some() && !out_of_flow.is_empty()).then(|| OutOfFlow { ids: out_of_flow, static_x });
+         inline.evict(EvictedLayout::broken(
+             node_id,
+             scale,
+@@ -198,11 +248,33 @@ impl BaseDocument {
+             last_line_alignment,
+             clamp_lines,
+             boxes,
+-            SummaryCell::new(summary),
++            out_of_flow,
++            inflow_boxes,
++            SummaryCell::new(lines),
+         ));
+         Eviction::Evicted
+     }
+ 
++    /// Whether any horizontal margin spacer uses a percentage margin, whose
++    /// resolved width depends on the container's width and cannot be summarized.
++    fn has_percentage_margin_spacer(&self, spacers: &[crate::node::InlineMarginSpacer]) -> bool {
++        spacers.iter().any(|spacer| {
++            let Some(style) = self.nodes.get(spacer.node_id).and_then(|n| n.primary_styles()) else {
++                return false;
++            };
++            let margin = style.get_margin();
++            let value = match spacer.side {
++                crate::node::InlineMarginSide::Start => &margin.margin_left,
++                crate::node::InlineMarginSide::End => &margin.margin_right,
++            };
++            matches!(
++                value,
++                style::values::generics::length::GenericMargin::LengthPercentage(lp)
++                    if lp.has_percentage()
++            )
++        })
++    }
++
+     /// Whether the static position of the absolutely positioned box `id`
+     /// does not depend on where along its line it is: a block-level box's
+     /// starts at the content box edge, and an inline-axis inset replaces it.
+@@ -496,6 +568,20 @@ fn static_x_of(
+         .collect()
+ }
+ 
++/// Whether line alignment keeps every LTR line's alignment offset at zero (`line_indent` only).
++pub(super) fn is_start_aligned_ltr(
++    alignment: Option<parley::Alignment>,
++    last_line_alignment: Option<parley::Alignment>,
++) -> bool {
++    matches!(
++        alignment,
++        None | Some(parley::Alignment::Start | parley::Alignment::Left)
++    ) && matches!(
++        last_line_alignment,
++        None | Some(parley::Alignment::Start | parley::Alignment::Left)
++    )
++}
++
+ /// Whether `node` lays out in a vertical writing mode.
+ pub(super) fn is_vertical(node: &crate::Node) -> bool {
+     #[cfg(feature = "writing-mode")]
+diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
+index e543c19..334866c 100644
+--- a/src/layout/inline/layout.rs
++++ b/src/layout/inline/layout.rs
+@@ -607,7 +607,7 @@ impl LayoutPassState<'_> {
+                 Some(layout) => layout.inline_boxes().len() == 0,
+                 None => inline_layout
+                     .evicted_summary()
+-                    .is_none_or(|summary| summary.out_of_flow.is_none()),
++                    .is_none_or(|(_, oof)| oof.is_none()),
+             }
+         {
+             inline_layout.replayable_break = false;
+@@ -679,7 +679,38 @@ impl LayoutPassState<'_> {
+             0.0
+         };
+ 
+-        // Update inline boxes
++        // Update inline boxes. If an evicted root holds in-flow inline boxes,
++        // verify their sizes still match the summary before reusing it; if any
++        // box changed size (e.g. a percentage width on resize), rebuild now so
++        // the live update below refreshes both box metrics and content widths.
++        if let Some(evicted) = inline_layout.evicted_break()
++            && !evicted.inflow_boxes().is_empty()
++        {
++            let mut all_match = true;
++            for &(child_id, box_idx) in evicted.inflow_boxes() {
++                let Some(&(exp_w, exp_h, exp_bl)) = evicted.boxes().get(box_idx as usize) else {
++                    all_match = false;
++                    break;
++                };
++                let (w, h, bl) = self.measure_inline_box(
++                    child_id,
++                    inputs,
++                    child_inputs,
++                    known_dimensions,
++                    scale,
++                );
++                if w.to_bits() != exp_w.to_bits()
++                    || h.to_bits() != exp_h.to_bits()
++                    || bl.map(f32::to_bits) != exp_bl.map(f32::to_bits)
++                {
++                    all_match = false;
++                    break;
++                }
++            }
++            if !all_match {
++                inline_layout.layout_mut(&self.nodes);
++            }
++        }
+         if let Some(layout) = inline_layout.live_layout_mut() {
+             let inline_box_count = layout.inline_boxes().len();
+             for index in 0..inline_box_count {
+@@ -697,111 +728,16 @@ impl LayoutPassState<'_> {
+                         ibox.baseline = None;
+                         return;
+                     }
+-                    let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
+-                    let margin = style
+-                        .margin()
+-                        .resolve_or_zero(inputs.parent_size, resolve_calc_value);
+-
+-                    #[cfg(feature = "floats")]
+-                    let is_floated = style.float().is_floated();
+-                    #[cfg(not(feature = "floats"))]
+-                    let is_floated = false;
+-
+-                    let is_out_of_flow = style.position().is_out_of_flow();
+-                    // `baseline-source: auto` selects the last baseline for inline-blocks and the first
+-                    // for other atomic inlines. A block-axis scroll-container inline-block (except buttons)
+-                    // instead uses its bottom margin edge, but only with `auto` (css-align-3 §9.1).
+-                    // `overflow: clip` is not a scroll container. Exported scroll-container baselines
+-                    // are clamped to the border box.
+-                    // A layout-contained box is treated as having no baseline (css-contain-1 §3.3).
+-                    let overflow = style.overflow();
+-                    let box_style = style.style.get_box();
+-                    let is_flow = matches!(
+-                        style.effective_display().inside(),
+-                        DisplayInside::Flow | DisplayInside::FlowRoot
+-                    );
+-                    let baseline_source = box_style.slow_clone_baseline_source();
+-                    let uses_last_baseline = match baseline_source {
+-                        BaselineSource::Auto => is_flow,
+-                        BaselineSource::First => false,
+-                        BaselineSource::Last => true,
+-                    };
+-                    let is_scroll_container = !matches!(overflow.y, Overflow::Visible | Overflow::Clip);
+-                    let is_block_axis_scroll_container = is_flow
+-                        && is_scroll_container
+-                        && !style
+-                            .flags
+-                            .intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
+-                    let contain_layout = box_style.slow_clone_contain().contains(Contain::LAYOUT);
+-                    let exports_baseline = !(contain_layout
+-                        || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
+-                    let mut box_inputs = inline_box_inputs(
+-                        style.size().width,
+-                        style.size().height,
+-                        margin,
++                    let (w, h, bl) = self.measure_inline_box(
++                        NodeId::from_u64(ibox.id),
++                        inputs,
+                         child_inputs,
++                        known_dimensions,
++                        scale,
+                     );
+-                    let is_inflow_block = !is_floated
+-                        && !is_out_of_flow
+-                        && style.effective_display().outside() == DisplayOutside::Block;
+-                    // A block-level box inside an inline formatting context (such as
+-                    // `a::before { display: block }`) stretches to the line's available
+-                    // width when `width: auto`, placing it on its own line per CSS2 §9.2.1.1.
+-                    // https://drafts.csswg.org/css2/#anonymous-block-level
+-                    //
+-                    // Only stretch when the inline root's own width is definite. A
+-                    // shrink-to-fit container (inline-block, float, abspos) is measured
+-                    // under a definite available width with no known width of its own;
+-                    // stretching there would report the available width as the pseudo's
+-                    // max-content contribution and make the container fill the line
+-                    // instead of shrink-to-fit. Its pseudo keeps its content width.
+-                    let inline_root_width_is_definite = known_dimensions.width.is_some();
+-                    if is_inflow_block && style.size().width.is_auto() && inline_root_width_is_definite
+-                        && let Some(width) = box_inputs.available_space.width.into_option()
+-                    {
+-                        box_inputs.known_dimensions.width = Some(width);
+-                    }
+-                    drop(style);
+-
+-                    if is_out_of_flow || is_floated {
+-                        ibox.width = 0.0;
+-                        ibox.height = 0.0;
+-                        ibox.baseline = None;
+-                    } else {
+-                        let output =
+-                            self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
+-                        ibox.width = (margin.left + margin.right + output.size.width) * scale;
+-                        ibox.baseline = if exports_baseline {
+-                            let baseline = if uses_last_baseline {
+-                                output.baselines.last.or(output.baselines.first)
+-                            } else {
+-                                output.baselines.first.or(output.baselines.last)
+-                            };
+-                            baseline.map(|baseline| {
+-                                let baseline = if is_scroll_container {
+-                                    baseline.clamp(0.0, output.size.height)
+-                                } else {
+-                                    baseline
+-                                };
+-                                (margin.top + baseline) * scale
+-                            })
+-                        } else {
+-                            None
+-                        };
+-                        // Vertical margins adjust the space the box reserves in the line. A box with a
+-                        // baseline splits that space into ascent (`margin.top + baseline`) and descent
+-                        // (`margin.bottom + height - baseline`), either of which may be negative. A box
+-                        // without a baseline sits on the baseline and cannot reserve negative space.
+-                        // Kept finite: huge author lengths can sum to infinity, which is taller than
+-                        // the line breaker's `f32::MAX` height limit, and it then yields
+-                        // `MaxHeightExceeded` for this box forever without advancing.
+-                        let margin_box_height = margin.top + margin.bottom + output.size.height;
+-                        ibox.height = if ibox.baseline.is_some() {
+-                            (margin_box_height * scale).min(f32::MAX)
+-                        } else {
+-                            (margin_box_height.max(0.0) * scale).min(f32::MAX)
+-                        };
+-                    }
++                    ibox.width = w;
++                    ibox.height = h;
++                    ibox.baseline = bl;
+                 });
+             }
+         }
+@@ -1064,13 +1000,25 @@ impl LayoutPassState<'_> {
+             );
+             // Boxes whose static position needs their place along the line
+             // reuse the recorded one only when it is what aligning these lines
+-            // again gives; a measure pass places no boxes.
++            // again gives; a measure pass places no boxes. In-flow boxes use
++            // the summary only for horizontal LTR start/left-aligned lines.
++            let has_inflow = inline_layout
++                .evicted_break()
++                .is_some_and(|evicted| !evicted.inflow_boxes().is_empty());
++            let inflow_ok = !has_inflow
++                || (!crate::layout::evict::is_vertical(&self.nodes[node_id])
++                    && !self.nodes[node_id].layout_style().direction().is_rtl()
++                    && crate::layout::evict::is_start_aligned_ltr(
++                        Some(alignment),
++                        last_line_alignment,
++                    ));
+             let summary = inline_layout
+                 .evicted_summary()
+-                .filter(|summary| {
+-                    let static_x = summary.out_of_flow.as_deref().and_then(|oof| oof.static_x.as_ref());
+-                    let ids = summary.out_of_flow_ids();
+-                    !crate::layout::evict::is_vertical(&self.nodes[node_id])
++                .filter(|&(_, oof)| {
++                    let static_x = oof.and_then(|oof| oof.static_x.as_ref());
++                    let ids = oof.map_or(&[][..], |oof| &oof.ids);
++                    inflow_ok
++                        && !crate::layout::evict::is_vertical(&self.nodes[node_id])
+                         && ids.iter().all(|&id| self.abspos_static_y_is_line_independent(id))
+                         && (ids.iter().all(|&id| self.abspos_static_x_is_unused(id))
+                             || static_x.is_some_and(|static_x| {
+@@ -1079,7 +1027,7 @@ impl LayoutPassState<'_> {
+                                         == self.inline_align_inputs(node_id, max_advance, indent)
+                             }))
+                 })
+-                .map(|summary| &summary.lines)
++                .map(|(lines, _)| lines)
+                 .filter(|_| clear_of_floats);
+             summary_lines =
+                 summary.and_then(|summary| summary.break_lines(max_advance, indent.0, indent.1));
+@@ -1375,8 +1323,7 @@ impl LayoutPassState<'_> {
+                     .expect("a summarized root is still evicted");
+                 breaking.max_advance = max_advance;
+                 breaking.set_indent(indent);
+-                breaking.alignment = Some(alignment);
+-                breaking.last_line_alignment = last_line_alignment;
++                breaking.set_alignment(Some(alignment), last_line_alignment);
+                 breaking.set_clamp_lines(clamp_lines);
+                 inline_layout.last_break_width = width / scale;
+             }
+@@ -1404,7 +1351,11 @@ impl LayoutPassState<'_> {
+         // Parley lays out empty text as a single strut-height line (text-editor semantics),
+         // but a line box containing no text, inline boxes or other in-flow content is a
+         // zero-height line box in CSS (CSS2 §9.4.2).
+-        let has_inline_content = if !text_is_only_bidi_controls {
++        let has_inline_content = if !text_is_only_bidi_controls
++            || summary_lines
++                .as_ref()
++                .is_some_and(|lines| !lines.inflow_boxes().is_empty())
++        {
+             true
+         } else if text_kind.empty {
+             // A margin spacer carries no content of its own.
+@@ -1535,44 +1486,75 @@ impl LayoutPassState<'_> {
+         // the right edge of the narrower box the container committed to,
+         // and it clips away.
+         let commit_positions = inputs.run_mode == taffy::RunMode::PerformLayout;
+-        // A summarized root's inline boxes are all absolutely positioned, with
+-        // static positions that need only their line, or recorded offsets
+-        // along it that the summary check found current (see eviction).
+-        if let (true, Some(lines), Some(summary)) = (
+-            commit_positions,
+-            &summary_lines,
+-            inline_layout.evicted_summary(),
+-        ) {
+-            let content_inline = taffy::Line {
+-                start: container_pb.left,
+-                end: final_size.width - container_pb.right,
+-            };
+-            let static_x = summary.out_of_flow.as_deref().and_then(|oof| oof.static_x.as_ref());
+-            let ids = summary.out_of_flow_ids();
+-            for (index, (&box_id, &line)) in ids.iter().zip(lines.box_lines()).enumerate() {
+-                // Clamped away: the missing-box pass below offers it.
+-                let Some(line) = lines.lines().get(line as usize) else {
+-                    continue;
++        let containing_block_size = Size {
++            width: (final_size - content_box_inset.sum_axes()).width,
++            height: known_dimensions
++                .height
++                .or(node_size.height)
++                .map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0))
++                .unwrap_or(0.0),
++        };
++        // A summarized root's inline boxes are either out-of-flow (positioned by
++        // line index + optional static-x) or horizontal-LTR start-aligned in-flow
++        // boxes (positioned directly from `lines.inflow_boxes()`).
++        if let (true, Some(lines)) = (commit_positions, &summary_lines) {
++            if let Some((_, oof)) = inline_layout.evicted_summary() {
++                let content_inline = taffy::Line {
++                    start: container_pb.left,
++                    end: final_size.width - container_pb.right,
+                 };
+-                span_cb_flags |= self.inline_span_cb_flags(node_id, box_id);
+-                oof_candidates.push(self.abspos_inline_candidate(
+-                    box_id,
+-                    ibox_order,
+-                    AbsposLine {
+-                        // Without recorded offsets every box has a horizontal
+-                        // inset or is block-level, so this is unused.
+-                        x: static_x.map_or(container_pb.left, |static_x| {
+-                            (static_x.x[index] / scale) + container_pb.left
+-                        }),
+-                        top: (line.block_min_coord / scale) + line_box_top,
+-                        bottom: (line.block_max_coord / scale) + line_box_top,
+-                        // Unused: eviction requires a vertical inset on a block-level box.
+-                        after_in_flow_content: true,
+-                    },
+-                    content_inline,
+-                    container_direction,
+-                ));
+-                ibox_order += 1;
++                let static_x = oof.and_then(|oof| oof.static_x.as_ref());
++                let ids = oof.map_or(&[][..], |oof| &oof.ids);
++                for (index, (&box_id, &line)) in ids.iter().zip(lines.box_lines()).enumerate() {
++                    // Clamped away: the missing-box pass below offers it.
++                    let Some(line) = lines.lines().get(line as usize) else {
++                        continue;
++                    };
++                    span_cb_flags |= self.inline_span_cb_flags(node_id, box_id);
++                    oof_candidates.push(self.abspos_inline_candidate(
++                        box_id,
++                        ibox_order,
++                        AbsposLine {
++                            // Without recorded offsets every box has a horizontal
++                            // inset or is block-level, so this is unused.
++                            x: static_x.map_or(container_pb.left, |static_x| {
++                                (static_x.x[index] / scale) + container_pb.left
++                            }),
++                            top: (line.block_min_coord / scale) + line_box_top,
++                            bottom: (line.block_max_coord / scale) + line_box_top,
++                            // Unused: eviction requires a vertical inset on a block-level box.
++                            after_in_flow_content: true,
++                        },
++                        content_inline,
++                        container_direction,
++                    ));
++                    ibox_order += 1;
++                }
++            }
++            if let Some(evicted) = inline_layout.evicted_break()
++                && !evicted.inflow_boxes().is_empty()
++            {
++                for (&(box_id, _), pos) in
++                    evicted.inflow_boxes().iter().zip(lines.inflow_boxes())
++                {
++                    if pos.line as usize >= lines.lines().len() {
++                        continue;
++                    }
++                    ibox_order += 1;
++                    span_cb_flags |= self.inline_span_cb_flags(node_id, box_id);
++                    self.commit_inflow_inline_box_layout(
++                        box_id,
++                        pos.x,
++                        pos.y,
++                        scale,
++                        container_pb,
++                        line_box_top,
++                        container_direction,
++                        containing_block_size,
++                        child_inputs,
++                        &mut oof_candidates,
++                    );
++                }
+             }
+         }
+         let live_lines = (has_inline_boxes && commit_positions).then(|| inline_layout.live());
+@@ -1616,14 +1598,6 @@ impl LayoutPassState<'_> {
+ 
+                     // Resolve relative inset offsets against the containing block
+                     // (the content box of the inline container).
+-                    let containing_block_size = Size {
+-                        width: (final_size - content_box_inset.sum_axes()).width,
+-                        height: known_dimensions
+-                            .height
+-                            .or(node_size.height)
+-                            .map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0))
+-                            .unwrap_or(0.0),
+-                    };
+                     let inset_style = style.inset();
+                     let inset = taffy::Rect {
+                         left: inset_style
+@@ -1681,19 +1655,8 @@ impl LayoutPassState<'_> {
+                         let size = output.size;
+                         let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
+ 
+-                        let is_relative = position == taffy::Position::Relative;
+-                        let inset_offset = if is_relative {
+-                            taffy::Point {
+-                                x: if container_direction == Direction::Rtl {
+-                                    inset.right.map(|x| -x).or(inset.left).unwrap_or(0.0)
+-                                } else {
+-                                    inset.left.or(inset.right.map(|x| -x)).unwrap_or(0.0)
+-                                },
+-                                y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0),
+-                            }
+-                        } else {
+-                            taffy::Point::ZERO
+-                        };
++                        let inset_offset =
++                            relative_inset_offset(position, inset, container_direction);
+ 
+                         let mut layout = node.unrounded_layout();
+                         layout.size = size;
+@@ -1866,6 +1829,191 @@ impl LayoutPassState<'_> {
+             }),
+         }
+     }
++
++    /// Measure one non-spacer inline box child for Parley: returns `(width, height, baseline)`
++    /// in Parley layout units (scaled px).
++    fn measure_inline_box(
++        &mut self,
++        child_id: NodeId,
++        inputs: LayoutInput,
++        child_inputs: LayoutInput,
++        known_dimensions: Size<Option<f32>>,
++        scale: f32,
++    ) -> (f32, f32, Option<f32>) {
++        let style = self.child_layout_style(&self.nodes[child_id]);
++        let margin = style
++            .margin()
++            .resolve_or_zero(inputs.parent_size, resolve_calc_value);
++
++        #[cfg(feature = "floats")]
++        let is_floated = style.float().is_floated();
++        #[cfg(not(feature = "floats"))]
++        let is_floated = false;
++
++        let is_out_of_flow = style.position().is_out_of_flow();
++        let overflow = style.overflow();
++        let box_style = style.style.get_box();
++        let is_flow = matches!(
++            style.effective_display().inside(),
++            DisplayInside::Flow | DisplayInside::FlowRoot
++        );
++        let baseline_source = box_style.slow_clone_baseline_source();
++        let uses_last_baseline = match baseline_source {
++            BaselineSource::Auto => is_flow,
++            BaselineSource::First => false,
++            BaselineSource::Last => true,
++        };
++        let is_scroll_container = !matches!(overflow.y, Overflow::Visible | Overflow::Clip);
++        let is_block_axis_scroll_container = is_flow
++            && is_scroll_container
++            && !style
++                .flags
++                .intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
++        let contain_layout = box_style.slow_clone_contain().contains(Contain::LAYOUT);
++        let exports_baseline = !(contain_layout
++            || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
++        let mut box_inputs = inline_box_inputs(
++            style.size().width,
++            style.size().height,
++            margin,
++            child_inputs,
++        );
++        let is_inflow_block = !is_floated
++            && !is_out_of_flow
++            && style.effective_display().outside() == DisplayOutside::Block;
++        let inline_root_width_is_definite = known_dimensions.width.is_some();
++        if is_inflow_block
++            && style.size().width.is_auto()
++            && inline_root_width_is_definite
++            && let Some(width) = box_inputs.available_space.width.into_option()
++        {
++            box_inputs.known_dimensions.width = Some(width);
++        }
++        drop(style);
++
++        if is_out_of_flow || is_floated {
++            return (0.0, 0.0, None);
++        }
++
++        let output = self.compute_child_layout(taffy::NodeId::from(child_id.as_u64()), box_inputs);
++        let width = (margin.left + margin.right + output.size.width) * scale;
++        let baseline = if exports_baseline {
++            let baseline = if uses_last_baseline {
++                output.baselines.last.or(output.baselines.first)
++            } else {
++                output.baselines.first.or(output.baselines.last)
++            };
++            baseline.map(|baseline| {
++                let baseline = if is_scroll_container {
++                    baseline.clamp(0.0, output.size.height)
++                } else {
++                    baseline
++                };
++                (margin.top + baseline) * scale
++            })
++        } else {
++            None
++        };
++        let margin_box_height = margin.top + margin.bottom + output.size.height;
++        let height = if baseline.is_some() {
++            (margin_box_height * scale).min(f32::MAX)
++        } else {
++            (margin_box_height.max(0.0) * scale).min(f32::MAX)
++        };
++        (width, height, baseline)
++    }
++
++    /// Commit the laid-out position of one non-spacer in-flow inline box placed at `(ibox_x, ibox_y)`.
++    #[allow(clippy::too_many_arguments)]
++    fn commit_inflow_inline_box_layout(
++        &mut self,
++        box_id: NodeId,
++        ibox_x: f32,
++        ibox_y: f32,
++        scale: f32,
++        container_pb: taffy::Rect<f32>,
++        line_box_top: f32,
++        container_direction: Direction,
++        containing_block_size: Size<f32>,
++        child_inputs: LayoutInput,
++        oof_candidates: &mut OofCandidates,
++    ) {
++        let node = &self.nodes[box_id];
++        let style = self.child_layout_style(node);
++        let padding = style
++            .padding()
++            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
++        let border = style
++            .border()
++            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
++        let margin = style
++            .margin()
++            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
++        let position = style.position();
++        let inset_style = style.inset();
++        let inset = taffy::Rect {
++            left: inset_style
++                .left
++                .maybe_resolve(containing_block_size.width, resolve_calc_value),
++            right: inset_style
++                .right
++                .maybe_resolve(containing_block_size.width, resolve_calc_value),
++            top: inset_style
++                .top
++                .maybe_resolve(containing_block_size.height, resolve_calc_value),
++            bottom: inset_style
++                .bottom
++                .maybe_resolve(containing_block_size.height, resolve_calc_value),
++        };
++        let box_inputs = inline_box_inputs(
++            style.size().width,
++            style.size().height,
++            margin,
++            child_inputs,
++        );
++        drop(style);
++
++        let mut output =
++            self.compute_child_layout(taffy::NodeId::from(box_id.as_u64()), box_inputs);
++        let size = output.size;
++        let node = &mut self.nodes[box_id];
++
++        let inset_offset = relative_inset_offset(position, inset, container_direction);
++
++        let mut layout = node.unrounded_layout();
++        layout.size = size;
++        layout.scrollable_overflow_rect = output.scrollable_overflow_rect;
++        layout.location.x = (ibox_x / scale) + margin.left + container_pb.left + inset_offset.x;
++        layout.location.y = (ibox_y / scale) + margin.top + line_box_top + inset_offset.y;
++        layout.padding = padding;
++        layout.border = border;
++        layout.margin = margin;
++        node.set_unrounded_layout(&layout);
++
++        if !output.oof_candidates.is_empty() {
++            let location = layout.location;
++            output.oof_candidates.translate(location);
++            oof_candidates.append(&mut output.oof_candidates);
++        }
++    }
++}
++
++fn relative_inset_offset(
++    position: taffy::Position,
++    inset: taffy::Rect<Option<f32>>,
++    direction: Direction,
++) -> taffy::Point<f32> {
++    if position != taffy::Position::Relative {
++        return taffy::Point::ZERO;
++    }
++    taffy::Point {
++        x: if direction == Direction::Rtl {
++            inset.right.map(|x| -x).or(inset.left).unwrap_or(0.0)
++        } else {
++            inset.left.or(inset.right.map(|x| -x)).unwrap_or(0.0)
++        },
++        y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0),
++    }
+ }
+ 
+ /// Relative difference between a content slot's width and the root's content
+@@ -2005,8 +2153,7 @@ impl crate::BaseDocument {
+         // at the new width.
+         if let Some(breaking) = inline_layout.evicted_break_mut() {
+             breaking.max_advance = css_width * scale;
+-            breaking.alignment = Some(alignment);
+-            breaking.last_line_alignment = last_line_alignment;
++            breaking.set_alignment(Some(alignment), last_line_alignment);
+             breaking.set_clamp_lines(clamp_lines);
+             inline_layout.last_break_width = css_width;
+             inline_layout.replayable_break = true;
+diff --git a/src/node/text.rs b/src/node/text.rs
+index d441818..7ffa6c3 100644
+--- a/src/node/text.rs
++++ b/src/node/text.rs
+@@ -268,10 +268,10 @@ impl TextLayout {
+     }
+ }
+ 
+-// One pooled slot per evicted root (combining identity, break inputs, and summary): 36 bytes on
+-// wasm32 release, replacing the prior 16 B + 44 B two-box pair.
++// One pooled slot per evicted root (combining packed slot+alignment flags, break width,
++// summary cell, and rare box): 24 bytes on wasm32 release.
+ #[cfg(target_pointer_width = "32")]
+-const _: () = assert!(size_of::<EvictedLayout>() <= 36);
++const _: () = assert!(size_of::<EvictedLayout>() <= 24);
+ 
+ /// What every evicted root of a document rebuilds with.
+ pub(crate) struct InlineRebuild {
+@@ -288,15 +288,20 @@ unsafe impl crate::pool::Pooled for EvictedLayout {
+     }
+ }
+ 
+-/// Rare eviction inputs boxed out of line so ordinary paragraphs keep a single 36-byte slot.
++/// Rare eviction inputs boxed out of line so ordinary paragraphs keep a single 24-byte slot.
+ #[derive(Clone)]
+ struct EvictedRare {
+     scale: f32,
+     indent: f32,
+     indent_options: IndentOptions,
++    last_line_alignment: Option<Alignment>,
+     clamp_lines: Option<NonZeroU32>,
+     /// (width, height, baseline) per inline box, in text order.
+     boxes: Box<[(f32, f32, Option<f32>)]>,
++    /// Out-of-flow inline boxes in layout order, when the root holds any.
++    out_of_flow: Option<OutOfFlow>,
++    /// Non-spacer in-flow inline boxes `(node_id, index into boxes)` in layout order.
++    inflow_boxes: Box<[(NodeId, u32)]>,
+ }
+ 
+ impl Default for EvictedRare {
+@@ -305,28 +310,78 @@ impl Default for EvictedRare {
+             scale: 1.0,
+             indent: 0.0,
+             indent_options: IndentOptions::default(),
++            last_line_alignment: None,
+             clamp_lines: None,
+             boxes: Box::new([]),
++            out_of_flow: None,
++            inflow_boxes: Box::new([]),
+         }
+     }
+ }
+ 
++const EVICT_SLOT_BITS: u32 = crate::node::SLOT_INDEX_BITS;
++const EVICT_SLOT_MASK: u32 = crate::node::SLOT_INDEX_MASK;
++const EVICT_HAS_BREAKING: u32 = 1 << EVICT_SLOT_BITS;
++const EVICT_ALIGN_SHIFT: u32 = EVICT_SLOT_BITS + 1;
++const EVICT_ALIGN_MASK: u32 = 0b111;
++
++const _: () = {
++    assert!(EVICT_ALIGN_SHIFT + 3 <= 32);
++    assert!(EVICT_HAS_BREAKING & EVICT_SLOT_MASK == 0);
++    assert!((EVICT_ALIGN_MASK << EVICT_ALIGN_SHIFT) & (EVICT_SLOT_MASK | EVICT_HAS_BREAKING) == 0);
++};
++
++#[inline]
++fn encode_alignment(alignment: Option<Alignment>) -> u32 {
++    match alignment {
++        None => 0,
++        Some(Alignment::Start) => 1,
++        Some(Alignment::End) => 2,
++        Some(Alignment::Left) => 3,
++        Some(Alignment::Center) => 4,
++        Some(Alignment::Right) => 5,
++        Some(Alignment::Justify) => 6,
++    }
++}
++
++#[inline]
++fn decode_alignment(code: u32) -> Option<Alignment> {
++    match code {
++        1 => Some(Alignment::Start),
++        2 => Some(Alignment::End),
++        3 => Some(Alignment::Left),
++        4 => Some(Alignment::Center),
++        5 => Some(Alignment::Right),
++        6 => Some(Alignment::Justify),
++        _ => None,
++    }
++}
++
++#[inline]
++fn pack_slot_and_flags(
++    node_id: NodeId,
++    has_breaking: bool,
++    alignment: Option<Alignment>,
++) -> u32 {
++    let slot = node_id.as_u64() as u32;
++    assert!(slot <= EVICT_SLOT_MASK, "evicted node slot {slot} out of range");
++    slot | (u32::from(has_breaking) << EVICT_SLOT_BITS)
++        | (encode_alignment(alignment) << EVICT_ALIGN_SHIFT)
++}
++
+ /// Everything needed to rebuild an evicted layout with the lines it had:
+ /// the shaping inputs are re-read from the DOM, the line-breaking inputs are
+ /// the ones the dropped layout was last broken with.
+ #[derive(Clone)]
+ pub(crate) struct EvictedLayout {
+-    pub(crate) node_id: NodeId,
++    /// Low 27 bits: node slot index (`SLOT_INDEX_BITS`); bit 27: `has_breaking`;
++    /// bits 28..31: `alignment`.
++    slot_and_flags: u32,
+     pub(crate) max_advance: f32,
+     /// Sizes the root at another width without rebuilding, when parley can
+     /// summarize this paragraph. The rebuild drops it.
+     pub(crate) summary: SummaryCell,
+     rare: Option<Box<EvictedRare>>,
+-    pub(crate) alignment: Option<Alignment>,
+-    pub(crate) last_line_alignment: Option<Alignment>,
+-    /// `false` for a layout never broken (only its text was collected), which
+-    /// rebuilds shaped but without lines, as box construction left it.
+-    has_breaking: bool,
+ }
+ 
+ impl EvictedLayout {
+@@ -338,13 +393,10 @@ impl EvictedLayout {
+             })
+         });
+         Self {
+-            node_id,
++            slot_and_flags: pack_slot_and_flags(node_id, false, None),
+             max_advance: f32::NAN,
+             summary: SummaryCell::default(),
+             rare,
+-            alignment: None,
+-            last_line_alignment: None,
+-            has_breaking: false,
+         }
+     }
+ 
+@@ -358,6 +410,8 @@ impl EvictedLayout {
+         last_line_alignment: Option<Alignment>,
+         clamp_lines: Option<usize>,
+         boxes: Box<[(f32, f32, Option<f32>)]>,
++        out_of_flow: Option<OutOfFlow>,
++        inflow_boxes: Box<[(NodeId, u32)]>,
+         summary: SummaryCell,
+     ) -> Self {
+         let clamp = clamp_lines.map(|lines| {
+@@ -369,28 +423,82 @@ impl EvictedLayout {
+         let needs_rare = scale.to_bits() != 1.0f32.to_bits()
+             || indent.0.to_bits() != 0.0f32.to_bits()
+             || indent.1 != IndentOptions::default()
++            || last_line_alignment.is_some()
+             || clamp.is_some()
+-            || !boxes.is_empty();
++            || !boxes.is_empty()
++            || out_of_flow.is_some()
++            || !inflow_boxes.is_empty();
+         let rare = needs_rare.then(|| {
+             Box::new(EvictedRare {
+                 scale,
+                 indent: indent.0,
+                 indent_options: indent.1,
++                last_line_alignment,
+                 clamp_lines: clamp,
+                 boxes,
++                out_of_flow,
++                inflow_boxes,
+             })
+         });
+         Self {
+-            node_id,
++            slot_and_flags: pack_slot_and_flags(node_id, true, alignment),
+             max_advance,
+             summary,
+             rare,
+-            alignment,
+-            last_line_alignment,
+-            has_breaking: true,
+         }
+     }
+ 
++    #[inline]
++    pub(crate) fn node_slot(&self) -> u32 {
++        self.slot_and_flags & EVICT_SLOT_MASK
++    }
++
++    #[inline]
++    pub(crate) fn has_breaking(&self) -> bool {
++        self.slot_and_flags & EVICT_HAS_BREAKING != 0
++    }
++
++    #[inline]
++    pub(crate) fn alignment(&self) -> Option<Alignment> {
++        decode_alignment((self.slot_and_flags >> EVICT_ALIGN_SHIFT) & EVICT_ALIGN_MASK)
++    }
++
++    #[inline]
++    pub(crate) fn last_line_alignment(&self) -> Option<Alignment> {
++        self.rare.as_deref().and_then(|rare| rare.last_line_alignment)
++    }
++
++    #[inline]
++    pub(crate) fn set_alignment(
++        &mut self,
++        alignment: Option<Alignment>,
++        last_line_alignment: Option<Alignment>,
++    ) {
++        let clear = !(EVICT_ALIGN_MASK << EVICT_ALIGN_SHIFT);
++        self.slot_and_flags =
++            (self.slot_and_flags & clear) | (encode_alignment(alignment) << EVICT_ALIGN_SHIFT);
++        if let Some(rare) = self.rare.as_deref_mut() {
++            rare.last_line_alignment = last_line_alignment;
++        } else if last_line_alignment.is_some() {
++            self.rare = Some(Box::new(EvictedRare {
++                last_line_alignment,
++                ..EvictedRare::default()
++            }));
++        }
++    }
++
++    #[inline]
++    pub(crate) fn out_of_flow(&self) -> Option<&OutOfFlow> {
++        self.rare.as_deref().and_then(|rare| rare.out_of_flow.as_ref())
++    }
++
++    #[inline]
++    pub(crate) fn summary_and_oof(&mut self) -> Option<(&parley::BreakSummary, Option<&OutOfFlow>)> {
++        let lines = self.summary.get_mut()?;
++        let oof = self.rare.as_deref().and_then(|rare| rare.out_of_flow.as_ref());
++        Some((lines, oof))
++    }
++
+     #[inline]
+     pub(crate) fn scale(&self) -> f32 {
+         self.rare.as_deref().map_or(1.0, |rare| rare.scale)
+@@ -448,21 +556,10 @@ impl EvictedLayout {
+     pub(crate) fn boxes(&self) -> &[(f32, f32, Option<f32>)] {
+         self.rare.as_deref().map_or(&[], |rare| &rare.boxes)
+     }
+-}
+ 
+-/// What lays out an evicted root without rebuilding it.
+-pub(crate) struct EvictedSummary {
+-    /// Breaks the lines at another width.
+-    pub(crate) lines: parley::BreakSummary,
+-    /// `None` when the root has no inline boxes. A thin box keeps every
+-    /// evicted root's state within its wasm32 chunk.
+-    pub(crate) out_of_flow: Option<Box<OutOfFlow>>,
+-}
+-
+-impl EvictedSummary {
+-    /// The root's inline boxes, all absolutely positioned, in layout order.
+-    pub(crate) fn out_of_flow_ids(&self) -> &[NodeId] {
+-        self.out_of_flow.as_deref().map_or(&[], |oof| &oof.ids)
++    #[inline]
++    pub(crate) fn inflow_boxes(&self) -> &[(NodeId, u32)] {
++        self.rare.as_deref().map_or(&[], |rare| &rare.inflow_boxes)
+     }
+ }
+ 
+@@ -480,7 +577,7 @@ pub(crate) struct OutOfFlow {
+ #[derive(Clone)]
+ pub(crate) struct StaticX {
+     pub(crate) aligned: AlignInputs,
+-    /// Per box in [`EvictedSummary::out_of_flow_ids`] order.
++    /// Per box in [`OutOfFlow::ids`] order.
+     pub(crate) x: Box<[f32]>,
+ }
+ 
+@@ -506,24 +603,24 @@ impl PartialEq for AlignInputs {
+     }
+ }
+ 
+-/// An [`EvictedSummary`] that a rebuild, which only borrows the layout, can
++/// A [`parley::BreakSummary`] that a rebuild, which only borrows the layout, can
+ /// still drop: the live layout makes it redundant.
+ #[derive(Default)]
+-pub(crate) struct SummaryCell(Mutex<Option<EvictedSummary>>);
++pub(crate) struct SummaryCell(Mutex<Option<parley::BreakSummary>>);
+ 
+ impl SummaryCell {
+-    pub(crate) fn new(summary: Option<EvictedSummary>) -> Self {
++    pub(crate) fn new(summary: Option<parley::BreakSummary>) -> Self {
+         Self(Mutex::new(summary))
+     }
+ 
+-    pub(crate) fn get_mut(&mut self) -> Option<&EvictedSummary> {
++    pub(crate) fn get_mut(&mut self) -> Option<&parley::BreakSummary> {
+         self.0
+             .get_mut()
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .as_ref()
+     }
+ 
+-    fn take(&self) -> Option<EvictedSummary> {
++    fn take(&self) -> Option<parley::BreakSummary> {
+         self.0
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+@@ -535,24 +632,14 @@ impl SummaryCell {
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .as_ref()
+-            .map_or(0, |summary| {
+-                let oof = summary.out_of_flow.as_deref().map_or(0, |oof| {
+-                    size_of::<OutOfFlow>()
+-                        + size_of_val(&*oof.ids)
+-                        + oof.static_x.as_ref().map_or(0, |s| size_of_val(&*s.x))
+-                });
+-                summary.lines.heap_size() + oof
+-            })
++            .map_or(0, parley::BreakSummary::heap_size)
+     }
+ }
+ 
+ impl Clone for SummaryCell {
+     fn clone(&self) -> Self {
+         let summary = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+-        Self::new(summary.as_ref().map(|summary| EvictedSummary {
+-            lines: summary.lines.clone(),
+-            out_of_flow: summary.out_of_flow.clone(),
+-        }))
++        Self::new(summary.clone())
+     }
+ }
+ 
+@@ -696,7 +783,7 @@ impl TextLayout {
+     /// normally its own layout call, fills both. Box construction uses this
+     /// so it does not walk the subtree once more than shaping does.
+     pub(crate) fn set_unbuilt(&mut self, inputs: EvictedLayout) {
+-        debug_assert!(!inputs.has_breaking, "an unbuilt layout has no lines");
++        debug_assert!(!inputs.has_breaking(), "an unbuilt layout has no lines");
+         self.built = OnceLock::new();
+         self.text_kind = TextKindCell::default();
+         self.evict(inputs);
+@@ -745,7 +832,9 @@ impl TextLayout {
+         if self.built.get().is_some() {
+             return None;
+         }
+-        self.evicted.as_deref().filter(|evicted| evicted.has_breaking)
++        self.evicted
++            .as_deref()
++            .filter(|evicted| evicted.has_breaking())
+     }
+ 
+     /// Mutable [`Self::evicted_break`], so laying out an evicted root at a
+@@ -756,12 +845,12 @@ impl TextLayout {
+         }
+         self.evicted
+             .as_deref_mut()
+-            .filter(|evicted| evicted.has_breaking)
++            .filter(|evicted| evicted.has_breaking())
+     }
+ 
+     /// What lays out this root without rebuilding it, while evicted with one.
+-    pub(crate) fn evicted_summary(&mut self) -> Option<&EvictedSummary> {
+-        self.evicted_break_mut()?.summary.get_mut()
++    pub(crate) fn evicted_summary(&mut self) -> Option<(&parley::BreakSummary, Option<&OutOfFlow>)> {
++        self.evicted_break_mut()?.summary_and_oof()
+     }
+ 
+     /// Heap bytes held by the break summaries of this root's eviction state,
+@@ -769,8 +858,20 @@ impl TextLayout {
+     pub fn break_summary_heap_size(&self) -> usize {
+         self.evicted
+             .as_deref()
+-            .filter(|evicted| evicted.has_breaking)
+-            .map_or(0, |evicted| evicted.summary.heap_size())
++            .filter(|evicted| evicted.has_breaking())
++            .map_or(0, |evicted| {
++                let summary_bytes = evicted.summary.heap_size();
++                if summary_bytes == 0 {
++                    return 0;
++                }
++                let oof = evicted.out_of_flow().map_or(0, |oof| {
++                    size_of::<OutOfFlow>()
++                        + size_of_val(&*oof.ids)
++                        + oof.static_x.as_ref().map_or(0, |s| size_of_val(&*s.x))
++                });
++                let inflow = size_of_val(evicted.inflow_boxes());
++                summary_bytes + oof + inflow
++            })
+     }
+ 
+     /// The live layout, or `None` while evicted. For the eviction pass only.
+@@ -839,6 +940,10 @@ pub(crate) fn with_rebuild_contexts<R>(
+ 
+ fn rebuild_evicted_layout(nodes: &crate::NodeTree, evicted: &EvictedLayout) -> Box<Built> {
+     REBUILD_COUNT.with(|count| count.set(count.get() + 1));
++    let node_id = nodes
++        .get_slot(evicted.node_slot())
++        .expect("an evicted layout always belongs to a live node")
++        .id();
+     let mut scratch = TextLayout::unfilled();
+     with_rebuild_contexts(nodes, |layout_ctx, font_ctx| {
+         crate::layout::inline::build_inline_layout_into(
+@@ -847,12 +952,12 @@ fn rebuild_evicted_layout(nodes: &crate::NodeTree, evicted: &EvictedLayout) -> B
+             font_ctx,
+             &mut scratch,
+             evicted.scale(),
+-            evicted.node_id,
++            node_id,
+         );
+     });
+-    nodes.inline_rebuild.rebuilt.lock().unwrap().push(evicted.node_id);
++    nodes.inline_rebuild.rebuilt.lock().unwrap().push(node_id);
+     let mut built = scratch.built.take().expect("built just above");
+-    if !evicted.has_breaking {
++    if !evicted.has_breaking() {
+         return built;
+     }
+     let layout = &mut built.layout;
+@@ -866,7 +971,11 @@ fn rebuild_evicted_layout(nodes: &crate::NodeTree, evicted: &EvictedLayout) -> B
+         debug_assert_eq!(count, built.margin_spacers.len());
+         for index in 0..count {
+             layout.edit_inline_box(index, |ibox| {
+-                if let Some(spacer) = built.margin_spacers.iter().find(|s| s.id == ibox.id) {
++                let spacer = built
++                    .margin_spacers
++                    .get(index)
++                    .filter(|s| s.id == ibox.id);
++                if let Some(spacer) = spacer {
+                     ibox.width = crate::layout::inline::resolve_inline_margin_width(
+                         &nodes[spacer.node_id],
+                         spacer.side,
+@@ -891,12 +1000,12 @@ fn rebuild_evicted_layout(nodes: &crate::NodeTree, evicted: &EvictedLayout) -> B
+     let (indent, indent_options) = evicted.indent();
+     layout.set_text_indent(indent, indent_options);
+     // Parley applies the alignment set here when it breaks the lines.
+-    if let Some(alignment) = evicted.alignment {
++    if let Some(alignment) = evicted.alignment() {
+         layout.set_alignment(
+             alignment,
+             AlignmentOptions {
+                 align_when_overflowing: false,
+-                last_line_alignment: evicted.last_line_alignment,
++                last_line_alignment: evicted.last_line_alignment(),
+             },
+         );
+     }
+@@ -1714,6 +1823,50 @@ impl TextInputData {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn evicted_layout_packs_slot_breaking_and_all_alignments() {
++        let variants = [
++            None,
++            Some(Alignment::Start),
++            Some(Alignment::End),
++            Some(Alignment::Left),
++            Some(Alignment::Center),
++            Some(Alignment::Right),
++            Some(Alignment::Justify),
++        ];
++        let max_slot_id =
++            NodeId::from_u64((5u64 << 32) | u64::from(crate::node::SLOT_INDEX_MASK));
++        let unbuilt = EvictedLayout::unbuilt(max_slot_id, 1.0);
++        assert_eq!(unbuilt.node_slot(), crate::node::SLOT_INDEX_MASK);
++        assert!(!unbuilt.has_breaking());
++        assert_eq!(unbuilt.alignment(), None);
++        assert_eq!(unbuilt.last_line_alignment(), None);
++
++        let mut broken = EvictedLayout::broken(
++            max_slot_id,
++            1.0,
++            120.0,
++            (0.0, IndentOptions::default()),
++            Some(Alignment::Start),
++            None,
++            None,
++            Box::new([]),
++            None,
++            Box::new([]),
++            SummaryCell::default(),
++        );
++        assert!(broken.rare.is_none());
++        for a in variants {
++            for last in variants {
++                broken.set_alignment(a, last);
++                assert_eq!(broken.node_slot(), crate::node::SLOT_INDEX_MASK);
++                assert!(broken.has_breaking());
++                assert_eq!(broken.alignment(), a);
++                assert_eq!(broken.last_line_alignment(), last);
++            }
++        }
++    }
++
+     #[test]
+     fn ime_commit_replaces_preedit() {
+         for committed in ["完成", ""] {
+diff --git a/src/stylo_to_parley.rs b/src/stylo_to_parley.rs
+index 343041b..5772c72 100644
+--- a/src/stylo_to_parley.rs
++++ b/src/stylo_to_parley.rs
+@@ -580,12 +580,19 @@ fn extract_box_decorations(
+     }
+ }
+ 
+-/// Whether an inline span's parley decorations differ between the styles. Padding and border
+-/// are baked into line breaking when the layout is built; background presence is handled apart.
++/// Whether an inline span's parley decorations or horizontal margins differ between the styles.
++/// Padding, border, and horizontal margin spacers are baked into line breaking and break summaries.
+ pub(crate) fn inline_box_decorations_differ(
+     old: &stylo::ComputedValues,
+     new: &stylo::ComputedValues,
+ ) -> bool {
++    let old_margin = old.get_margin();
++    let new_margin = new.get_margin();
++    if old_margin.margin_left != new_margin.margin_left
++        || old_margin.margin_right != new_margin.margin_right
++    {
++        return true;
++    }
+     let without_background = |style| parley::BoxDecorations {
+         background_brush: None,
+         ..extract_box_decorations(NodeId::default(), style)
