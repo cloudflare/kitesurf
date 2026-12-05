@@ -10506,8 +10506,8 @@
     "reason": null
   },
   "/dom/nodes/Document-contentType/contentType/xhr_responseType_document.html": {
-    "expected": "FAIL",
-    "reason": "doom-on-kitesurf fetch-backed XHR: send() performs a real fetch so the harness completes (was TIMEOUT). Remaining failures are deeper semantics (responseType document parsing / blob-XHR detail)."
+    "expected": "PASS",
+    "reason": null
   },
   "/dom/nodes/Document-createAttribute.html": {
     "expected": "PASS",
@@ -43442,6 +43442,38 @@
     "reason": null
   },
   "/html/webappapis/dynamic-markup-insertion/html-unsafe-methods/setHTMLUnsafe.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/domxpath/expression-cross-realm.tentative.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/domxpath/variables-in-expression-crash.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/domxpath/xpath-evaluate-crash.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/html/syntax/charset/xhr.html": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/responsedocument-decoding.htm": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/responsexml-document-properties.htm": {
+    "expected": "FAIL",
+    "reason": null
+  },
+  "/xhr/responsexml-get-twice.htm": {
+    "expected": "PASS",
+    "reason": null
+  },
+  "/xhr/responsexml-non-document-types.htm": {
     "expected": "PASS",
     "reason": null
   }
