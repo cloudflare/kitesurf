@@ -111,6 +111,34 @@ const NativeTextDecoder = ksGlobal.TextDecoder;
 const charsetOf = (mime: string | null | undefined): string | null =>
   /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(mime || "")?.[1] ?? null;
 
+// Whether an XML body has a root element: something other than whitespace, comments, processing
+// instructions and a doctype. There is no XML parser yet, so malformed markup still parses.
+function xmlHasRootElement(text: string): boolean {
+  let at = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (;;) {
+    while (at < text.length && /\s/.test(text.charAt(at))) at++;
+    let close = -1;
+    if (text.startsWith("<?", at)) {
+      close = text.indexOf("?>", at + 2);
+      if (close >= 0) close += 2;
+    } else if (text.startsWith("<!--", at)) {
+      close = text.indexOf("-->", at + 4);
+      if (close >= 0) close += 3;
+    } else if (text.startsWith("<!DOCTYPE", at)) {
+      // A doctype's internal subset may hold `>` inside brackets.
+      const end = text.indexOf(">", at);
+      const subset = text.indexOf("[", at);
+      const from = subset >= 0 && subset < end ? text.indexOf("]", subset) : at;
+      close = from < 0 ? -1 : text.indexOf(">", from);
+      if (close >= 0) close += 1;
+    } else {
+      return text.charAt(at) === "<" && /[A-Za-z_:\u00C0-\uFFFF]/.test(text.charAt(at + 1));
+    }
+    if (close < 0) return false;
+    at = close;
+  }
+}
+
 function xhrTextResponse(
   buf: ArrayBuffer,
   responseType: string,
@@ -4340,7 +4368,7 @@ export function installGlobals(
         declare _timedOut: boolean;
         declare _method: string;
         declare _url: string;
-        declare _overrideMimeType: string;
+        declare _overrideMimeType: string | undefined;
         declare _gen: number;
         declare _ctrl: AbortController | null | undefined;
         declare _jsonCache: unknown;
@@ -4444,14 +4472,26 @@ export function installGlobals(
           return this._documentCache;
         }
         _parseDocument() {
-          // A network error has no body, so it has no document.
-          if (this._resHeaders === null) return null;
-          // A response without a usable Content-Type is XML (the spec's final MIME type).
-          const essence = this._mimeFor().split(";")[0].trim().toLowerCase() || "text/xml";
+          // A network error, a HEAD request and a null-body status have no body, so no document.
+          if (this._resHeaders === null || this._method === "HEAD") return null;
+          if (this.status === 204 || this.status === 205 || this.status === 304) return null;
+          const essence = this._finalMimeEssence();
           const html = essence === "text/html";
           const xml =
             essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml");
           if (!xml && !(html && this._responseType === "document")) return null;
+          // responseType may have changed after the body was kept as bytes.
+          const text =
+            this._text ||
+            (this._buf
+              ? xhrTextResponse(
+                  this._buf,
+                  this._responseType,
+                  this._overrideMimeType,
+                  this._headerMime(),
+                )
+              : "");
+          if (xml && !xmlHasRootElement(text)) return null;
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;
           const parserType =
@@ -4459,15 +4499,31 @@ export function installGlobals(
               ? essence
               : "application/xml";
           try {
-            const doc: unknown = new DOMParserCtor().parseFromString(this._text, parserType);
+            const doc: unknown = new DOMParserCtor().parseFromString(text, parserType);
             if (typeof doc !== "object" || doc === null) return null;
-            // The document's URL is the response's, not the page's.
-            Object.defineProperty(doc, "_baseUrl", {
-              value: this.responseURL || this._url,
-              configurable: true,
-              writable: true,
-            });
+            // The document's URL is the response's and its type the final MIME type, not the
+            // page's URL and the parser's type.
+            const own = (key: string, value: string) =>
+              Object.defineProperty(doc, key, { value, configurable: true, writable: true });
+            own("_baseUrl", this.responseURL || this._url);
+            own("_contentType", essence);
             return doc;
+          } catch {
+            return null;
+          }
+        }
+        // https://xhr.spec.whatwg.org/#final-mime-type: a Content-Type that is not a MIME type, or
+        // none, means text/xml; an override that is not one means application/octet-stream.
+        _finalMimeEssence() {
+          const override = this._overrideMimeType;
+          const raw = override !== undefined ? override : (this._headerMime() ?? "");
+          const essence = raw.split(";")[0].trim().toLowerCase();
+          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return essence;
+          return override !== undefined ? "application/octet-stream" : "text/xml";
+        }
+        _headerMime() {
+          try {
+            return this._resHeaders?.get("content-type") ?? null;
           } catch {
             return null;
           }
@@ -4578,7 +4634,14 @@ export function installGlobals(
                   return;
                 }
                 const buf = await blob.arrayBuffer();
-                const txt = this._wantsText() ? await blob.text() : "";
+                const txt = this._wantsText()
+                  ? xhrTextResponse(
+                      buf,
+                      this._responseType,
+                      this._overrideMimeType,
+                      blob.type || null,
+                    )
+                  : "";
                 if (!live()) return;
                 this.status = 200;
                 this.statusText = "OK";
