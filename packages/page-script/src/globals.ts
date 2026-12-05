@@ -4350,6 +4350,7 @@ export function installGlobals(
         declare _ctrl: AbortController | null | undefined;
         declare _jsonCache: unknown;
         declare _blobCache: unknown;
+        declare _documentCache: unknown;
         constructor() {
           super();
           this.readyState = 0;
@@ -4418,6 +4419,7 @@ export function installGlobals(
             }
             return this._jsonCache;
           }
+          if (responseType === "document") return this._documentResponse();
           return null;
         }
         get responseText() {
@@ -4431,7 +4433,49 @@ export function installGlobals(
           return this._text;
         }
         get responseXML() {
-          return null;
+          const responseType = this._responseType;
+          if (responseType !== "" && responseType !== "document") {
+            throw new ksGlobal.DOMException(
+              "XMLHttpRequest.responseXML: responseType is '" + responseType + "'",
+              "InvalidStateError",
+            );
+          }
+          return this._documentResponse();
+        }
+        // https://xhr.spec.whatwg.org/#document-response
+        _documentResponse() {
+          if (this.readyState !== 4) return null;
+          if (this._documentCache === undefined) this._documentCache = this._parseDocument();
+          return this._documentCache;
+        }
+        _parseDocument() {
+          // A network error has no body, so it has no document.
+          if (this._resHeaders === null) return null;
+          // A response without a usable Content-Type is XML (the spec's final MIME type).
+          const essence = this._mimeFor().split(";")[0].trim().toLowerCase() || "text/xml";
+          const html = essence === "text/html";
+          const xml =
+            essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml");
+          if (!xml && !(html && this._responseType === "document")) return null;
+          const DOMParserCtor = ksGlobal.DOMParser;
+          if (typeof DOMParserCtor !== "function") return null;
+          const parserType =
+            html || essence === "application/xhtml+xml" || essence === "image/svg+xml"
+              ? essence
+              : "application/xml";
+          try {
+            const doc: unknown = new DOMParserCtor().parseFromString(this._text, parserType);
+            if (typeof doc !== "object" || doc === null) return null;
+            // The document's URL is the response's, not the page's.
+            Object.defineProperty(doc, "_baseUrl", {
+              value: this.responseURL || this._url,
+              configurable: true,
+              writable: true,
+            });
+            return doc;
+          } catch {
+            return null;
+          }
         }
         _mimeFor() {
           if (this._overrideMimeType) return this._overrideMimeType;
@@ -4486,6 +4530,7 @@ export function installGlobals(
           this._resHeaders = null;
           this._blobCache = undefined;
           this._jsonCache = undefined;
+          this._documentCache = undefined;
           this._rsc(1);
         }
         setRequestHeader(name, value) {
@@ -4629,9 +4674,10 @@ export function installGlobals(
             }
           })();
         }
+        // Every response type but the binary ones reads the body as text.
         _wantsText() {
           const responseType = this._responseType;
-          return responseType === "" || responseType === "text" || responseType === "json";
+          return responseType !== "arraybuffer" && responseType !== "blob";
         }
         abort() {
           this._abortedFlag = true;
