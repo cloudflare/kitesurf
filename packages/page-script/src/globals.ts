@@ -166,6 +166,18 @@ function defineOrAssignFallback(
   }
 }
 
+function definePropertiesBestEffort(target: object, descs: PropertyDescriptorMap): void {
+  try {
+    Object.defineProperties(target, descs);
+  } catch {
+    for (const [name, desc] of Object.entries(descs)) {
+      try {
+        Object.defineProperty(target, name, desc);
+      } catch {}
+    }
+  }
+}
+
 function stampFunction<F extends Function>(functionValue: F, name: string, length: number): F {
   try {
     Object.defineProperty(functionValue, "name", { value: name, configurable: true });
@@ -338,56 +350,70 @@ export function installGlobals(
   };
   const copyHandlerAccessors = (proto: object | undefined, names: unknown) => {
     if (!proto || !Array.isArray(names)) return;
-    const preserveFunctionShape = (wrapped: Function, originalFunction: Function): void => {
-      try {
-        Object.defineProperty(wrapped, "name", {
-          value: originalFunction.name,
-          configurable: true,
-        });
-        Object.defineProperty(wrapped, "length", {
-          value: originalFunction.length,
-          configurable: true,
-        });
-      } catch {}
-    };
     const rewrapGetter = (originalFunction: PropertyDescriptor["get"]) => {
       if (typeof originalFunction !== "function") return undefined;
-      const wrapped: NonNullable<PropertyDescriptor["get"]> = function (this: unknown) {
-        const getter: Function = originalFunction;
-        return getter.apply(this, arguments);
-      };
-      preserveFunctionShape(wrapped, originalFunction);
+      const fnName = originalFunction.name;
+      const wrapped: NonNullable<PropertyDescriptor["get"]> = {
+        [fnName](this: unknown) {
+          const getter: Function = originalFunction;
+          return getter.apply(this, arguments);
+        },
+      }[fnName];
+      if (originalFunction.length !== 0) {
+        try {
+          Object.defineProperty(wrapped, "length", {
+            value: originalFunction.length,
+            configurable: true,
+          });
+        } catch {}
+      }
       return wrapped;
     };
     const rewrapSetter = (originalFunction: PropertyDescriptor["set"]) => {
       if (typeof originalFunction !== "function") return undefined;
-      const wrapped: NonNullable<PropertyDescriptor["set"]> = function (this: unknown) {
-        const setter: Function = originalFunction;
-        return setter.apply(this, arguments);
-      };
-      preserveFunctionShape(wrapped, originalFunction);
+      const fnName = originalFunction.name;
+      const wrapped: NonNullable<PropertyDescriptor["set"]> = {
+        [fnName](this: unknown, _value: unknown) {
+          const setter: Function = originalFunction;
+          return setter.apply(this, arguments);
+        },
+      }[fnName];
+      if (originalFunction.length !== 1) {
+        try {
+          Object.defineProperty(wrapped, "length", {
+            value: originalFunction.length,
+            configurable: true,
+          });
+        } catch {}
+      }
       return wrapped;
     };
+    const descs: PropertyDescriptorMap = {};
+    let hasDescs = false;
+    const immediateProto: object | null = Object.getPrototypeOf(proto);
     for (const name of names) {
       if (Object.prototype.hasOwnProperty.call(proto, name)) continue;
-      let prototype = Object.getPrototypeOf(proto);
-      let descriptor: PropertyDescriptor | undefined;
-      while (prototype && !descriptor) {
-        descriptor = Object.getOwnPropertyDescriptor(prototype, name);
-        if (!descriptor) prototype = Object.getPrototypeOf(prototype);
+      let descriptor: PropertyDescriptor | undefined = immediateProto
+        ? Object.getOwnPropertyDescriptor(immediateProto, name)
+        : undefined;
+      if (!descriptor && immediateProto) {
+        let prototype: object | null = Object.getPrototypeOf(immediateProto);
+        while (prototype && !descriptor) {
+          descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+          prototype = Object.getPrototypeOf(prototype);
+        }
       }
       if (descriptor && (descriptor.get || descriptor.set)) {
-        const copy: PropertyDescriptor = {
+        descs[name] = {
           configurable: descriptor.configurable,
           enumerable: descriptor.enumerable,
           get: rewrapGetter(descriptor.get),
           set: rewrapSetter(descriptor.set),
         };
-        try {
-          Object.defineProperty(proto, name, copy);
-        } catch {}
+        hasDescs = true;
       }
     }
+    if (hasDescs) definePropertiesBestEffort(proto, descs);
   };
   // Keep React on MessageChannel; inherited workerd setImmediate can prevent Suspense retries.
   for (const name of ["setImmediate", "clearImmediate"]) {
@@ -657,9 +683,13 @@ export function installGlobals(
       } catch {}
     } catch {}
     // Publish through the shim-global view, not WorkerGlobalScope's typed event methods.
-    ksGlobalByKey.addEventListener = win.addEventListener.bind(win);
-    ksGlobalByKey.removeEventListener = win.removeEventListener.bind(win);
-    ksGlobalByKey.dispatchEvent = win.dispatchEvent.bind(win);
+    for (const name of ["addEventListener", "removeEventListener", "dispatchEvent"] as const) {
+      const bound = win[name].bind(win);
+      try {
+        Object.defineProperty(bound, "name", { value: name, configurable: true });
+      } catch {}
+      ksGlobalByKey[name] = bound;
+    }
 
     // Workerd host methods can reject detached calls, so page globals need bound receiver shadows.
     const __ks_boundCache = new WeakMap<Function, Function>();
@@ -684,6 +714,7 @@ export function installGlobals(
       let bound: Function;
       try {
         bound = method.bind(thisArg);
+        Object.defineProperty(bound, "name", { value: name, configurable: true });
       } catch {
         return;
       }
@@ -708,7 +739,13 @@ export function installGlobals(
     // Chrome exposes these as bare globals; the shim only had them on window.
     for (const name of ["alert", "confirm", "prompt"]) {
       const method = Reflect.get(win, name);
-      if (typeof method === "function") Reflect.set(globalThis, name, method.bind(win));
+      if (typeof method === "function") {
+        const bound = method.bind(win);
+        try {
+          Object.defineProperty(bound, "name", { value: name, configurable: true });
+        } catch {}
+        Reflect.set(globalThis, name, bound);
+      }
     }
 
     {
@@ -4990,18 +5027,20 @@ export function installGlobals(
       }
       return false;
     };
+    const winOnDescs: PropertyDescriptorMap = {};
+    let hasWinOnDescs = false;
     for (const name of winOnHandlers) {
       if (Object.prototype.hasOwnProperty.call(win, name)) continue;
       if (hasAccessorOnPrototype(win, name)) continue;
-      try {
-        Object.defineProperty(win, name, {
-          value: null,
-          writable: true,
-          configurable: true,
-          enumerable: true,
-        });
-      } catch {}
+      winOnDescs[name] = {
+        value: null,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      };
+      hasWinOnDescs = true;
     }
+    if (hasWinOnDescs) definePropertiesBestEffort(win, winOnDescs);
 
     const barPropStub = () => ({ visible: false });
     const winMiscDefaults: Record<string, any> = {
@@ -5116,19 +5155,21 @@ export function installGlobals(
       "atob",
       "WebAssembly",
     ];
+    const ownCtorDescs: PropertyDescriptorMap = {};
+    let hasOwnCtorDescs = false;
     for (const name of ownConstructorNames) {
       const constructor = ksGlobalByKey[name];
       if (typeof constructor === "undefined") continue;
       if (Object.prototype.hasOwnProperty.call(globalThis, name)) continue;
-      try {
-        Object.defineProperty(globalThis, name, {
-          value: constructor,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      } catch {}
+      ownCtorDescs[name] = {
+        value: constructor,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      };
+      hasOwnCtorDescs = true;
     }
+    if (hasOwnCtorDescs) definePropertiesBestEffort(globalThis, ownCtorDescs);
 
     if (typeof ksGlobal.ImageData === "undefined") {
       class ImageData {
@@ -5510,20 +5551,20 @@ export function installGlobals(
       "Worklet",
     ];
     const unconstructible = new Set(["SharedWorker"]);
+    const stubDescs: PropertyDescriptorMap = {};
+    let hasStubs = false;
     for (const name of idlStubs) {
       if (typeof ksGlobalByKey[name] !== "undefined") continue;
       const cls = unconstructible.has(name)
-        ? {
-            [name]: class {
-              constructor() {
-                throw new DOMException(
-                  `Failed to construct '${name}': workers are not supported`,
-                  "SecurityError",
-                );
-              }
-            },
-          }[name]
-        : { [name]: class {} }[name];
+        ? class {
+            constructor() {
+              throw new DOMException(
+                `Failed to construct '${name}': workers are not supported`,
+                "SecurityError",
+              );
+            }
+          }
+        : class {};
       try {
         Object.defineProperty(cls, "name", {
           value: name,
@@ -5538,15 +5579,15 @@ export function installGlobals(
           configurable: true,
         });
       } catch {}
-      try {
-        Object.defineProperty(globalThis, name, {
-          value: cls,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      } catch {}
+      stubDescs[name] = {
+        value: cls,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      };
+      hasStubs = true;
     }
+    if (hasStubs) definePropertiesBestEffort(globalThis, stubDescs);
 
     const mirrorKeys = [
       "document",
@@ -5781,6 +5822,8 @@ export function installGlobals(
       ...Object.keys(indexedDbGlobals),
     ];
     const winOwnKeys = new Set(Reflect.ownKeys(win));
+    const winMirrorDescs: PropertyDescriptorMap = {};
+    let hasWinMirrors = false;
     for (const k of mirrorKeys) {
       // A sandboxed opaque origin installs throwing localStorage/sessionStorage accessors.
       let globalValue: unknown;
@@ -5791,15 +5834,16 @@ export function installGlobals(
       }
       if (globalValue === undefined) continue;
       if (winOwnKeys.has(k)) continue;
-      try {
-        Object.defineProperty(win, k, {
-          value: globalValue,
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
-      } catch {}
+      winOwnKeys.add(k);
+      winMirrorDescs[k] = {
+        value: globalValue,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      };
+      hasWinMirrors = true;
     }
+    if (hasWinMirrors) definePropertiesBestEffort(win, winMirrorDescs);
   } else {
     delete globalThis.document;
     delete globalThis.window;
@@ -5834,8 +5878,10 @@ function defineEventHandlerAttributes(
   brand: abstract new (...args: never[]) => EventTarget,
   types: readonly string[],
 ): void {
+  if (types.length === 0) return;
+  const descs: PropertyDescriptorMap = {};
   for (const type of types) {
-    Object.defineProperty(brand.prototype, "on" + type, {
+    descs["on" + type] = {
       configurable: true,
       enumerable: true,
       get(this: unknown) {
@@ -5869,8 +5915,9 @@ function defineEventHandlerAttributes(
         slots.set(type, { fn: value, wrapper });
         this.addEventListener(type, wrapper);
       },
-    });
+    };
   }
+  Object.defineProperties(brand.prototype, descs);
 }
 
 function installBlobMimeTypeSerialization(): void {
