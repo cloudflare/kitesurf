@@ -10,6 +10,7 @@ import { WorkerEntrypoint, RpcTarget, abortIsolate } from "cloudflare:workers";
 import type {
   OpenWorkerSessionInit,
   RetainedWorkerSession,
+  WorkerImportedScriptInfo,
   WorkerStartParams,
   WorkerStartReply,
   WorkerUpstreamMessage,
@@ -35,6 +36,7 @@ import {
   installScope,
   isClosing,
   markTopLevelDone,
+  registerImportedScript,
 } from "./scope.ts";
 
 type ReceivedInit = {
@@ -45,6 +47,24 @@ type ReceivedInit = {
 const ISOLATE_KILL_MARKER: IsolateKillMarker = "[ks-kill]";
 
 let started = false;
+
+// Loads each prefetched script's module now, so importScripts can run it synchronously. A script
+// that fails to parse is kept as its error, which importScripts throws.
+async function loadImportedScripts(imports: readonly WorkerImportedScriptInfo[]): Promise<void> {
+  for (const [index, { url, muted }] of imports.entries()) {
+    // A computed specifier, so the bundler leaves this import to the loaded worker's module map.
+    const specifier = `./__ks_import_${index}.js`;
+    try {
+      const mod: { run?: unknown; default?: { run?: unknown } } = await import(specifier);
+      const run = mod.default?.run ?? mod.run;
+      if (typeof run === "function") {
+        registerImportedScript(url, { run: () => Reflect.apply(run, globalThis, []), muted });
+      }
+    } catch (error) {
+      registerImportedScript(url, { error, muted });
+    }
+  }
+}
 
 // Props, not env: the page's worker script runs here and can import env.
 interface DedicatedWorkerProps {
@@ -123,6 +143,7 @@ export class DedicatedWorker extends WorkerEntrypoint<unknown, DedicatedWorkerPr
           } catch {}
           return { ok: false, parseError: true };
         }
+        await loadImportedScripts(params.imports);
         try {
           const run = mod?.default?.run ?? mod?.run;
           if (typeof run === "function") await run.call(globalThis);

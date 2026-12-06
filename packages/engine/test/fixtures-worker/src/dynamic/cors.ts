@@ -54,6 +54,25 @@ cors.all("/worker-hop/:file{[\\w-]+\\.js}", (c) => {
   });
 });
 
+// A script a worker imports from another origin. It sends no CORS headers, so only a no-cors
+// fetch loads it; "broken" fails to parse.
+cors.all("/worker-import-nocors/:file{[\\w-]+\\.js}", (c) => {
+  const name = c.req.param("file").slice(0, -".js".length);
+  const source = name === "broken" ? "var = ;" : `self.noCors = ${JSON.stringify(name)};`;
+  return c.body(source, 200, { "content-type": "text/javascript; charset=utf-8" });
+});
+
+// A worker one directory down that imports its neighbour by a relative URL, so a test reaching
+// it through a redirect can tell the final URL from the requested one.
+cors.all("/worker-imports-dir/main.js", (c) =>
+  c.body('importScripts("dep.js"); postMessage(self.depValue);', 200, {
+    "content-type": "text/javascript; charset=utf-8",
+  }),
+);
+cors.all("/worker-imports-dir/dep.js", (c) =>
+  c.body('self.depValue = "dir";', 200, { "content-type": "text/javascript; charset=utf-8" }),
+);
+
 cors.all("/worker-hop-hits/:key{[\\w-]+}", (c) =>
   c.json({ hits: workerHopHits.get(c.req.param("key")) ?? 0 }, 200, {
     "cache-control": "no-store",
