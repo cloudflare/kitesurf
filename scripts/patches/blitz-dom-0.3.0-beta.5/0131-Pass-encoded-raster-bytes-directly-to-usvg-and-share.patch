@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 4 Dec 2026 20:21:57 +0000
+Subject: [PATCH 131/135] Pass encoded raster bytes directly to usvg and share
+ SVG image blobs
+
+Signed-off-by: bpereira <bpereira@cloudflare.com>
+---
+ src/document.rs |  7 ++++-
+ src/net.rs      | 40 +++++++++++++++++++++++++--
+ src/util.rs     | 72 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 114 insertions(+), 5 deletions(-)
+
+diff --git a/src/document.rs b/src/document.rs
+index e395f93..0165232 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -1362,6 +1362,11 @@ impl BaseDocument {
+         tracing::info!("Fetching image {url}");
+         self.pending_images
+             .insert(url.as_str().to_string(), vec![waiting]);
++        let handler = if self.dims_only_images {
++            ImageHandler::new_keep_encoded(image_type)
++        } else {
++            ImageHandler::new(image_type)
++        };
+         self.net_provider.fetch(
+             self.id(),
+             self.build_request(url),
+@@ -1370,7 +1375,7 @@ impl BaseDocument {
+                 self.id(),
+                 None, // Don't pass node_id, we'll handle it via pending_images
+                 self.shell_provider.clone(),
+-                ImageHandler::new(image_type),
++                handler,
+             ),
+         );
+     }
+diff --git a/src/net.rs b/src/net.rs
+index 2d8797b..07cdb21 100644
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -886,6 +886,10 @@ pub struct ImageHandler {
+     /// original bytes and no pixel decode. An unreadable header falls back to
+     /// normal decoding; renderer mode decodes retained bytes in another isolate.
+     dims_only: bool,
++    /// When true, PNG/JPEG/GIF/WebP inputs stay encoded as `Resource::EncodedImage`
++    /// with their original bytes intact (never empty) so usvg can reuse them directly
++    /// without decoding to RGBA and re-encoding to PNG.
++    keep_encoded: bool,
+     /// URL fragment from the image src (`img.svg#viewname`),
+     /// applied as an SVG view selection before the usvg parse.
+     view_fragment: Option<String>,
+@@ -898,13 +902,18 @@ const DEFAULT_DECODE_MAX_DIM: u32 = 600;
+ 
+ impl ImageHandler {
+     pub fn new(kind: ImageType) -> Self {
+-        Self { kind, decode_max_dim: None, dims_only: false, view_fragment: None }
++        Self { kind, decode_max_dim: None, dims_only: false, keep_encoded: false, view_fragment: None }
+     }
+ 
+     /// Dims-only handler for renderer mode. See the
+     /// `dims_only` field doc.
+     pub fn new_dims_only(kind: ImageType) -> Self {
+-        Self { kind, decode_max_dim: None, dims_only: true, view_fragment: None }
++        Self { kind, decode_max_dim: None, dims_only: true, keep_encoded: false, view_fragment: None }
++    }
++
++    /// Keep encoded bytes for usvg-supported raster formats (PNG, JPEG, GIF, WebP).
++    pub fn new_keep_encoded(kind: ImageType) -> Self {
++        Self { kind, decode_max_dim: None, dims_only: false, keep_encoded: true, view_fragment: None }
+     }
+ 
+     /// Remember the src URL's fragment so an SVG body can
+@@ -927,6 +936,7 @@ impl ImageHandler {
+             kind,
+             decode_max_dim: Some(cap),
+             dims_only: false,
++            keep_encoded: false,
+             view_fragment: None,
+         }
+     }
+@@ -1007,6 +1017,32 @@ impl ImageHandler {
+         // sniff, retain the encoded container bytes for the out-of-
+         // isolate rasterizer. Falls through to the normal decode
+         // (and the SVG fallback) when the header can't be read.
++        if self.keep_encoded {
++            if let Ok(reader) = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format() {
++                let is_usvg_raster = matches!(
++                    reader.format(),
++                    Some(
++                        image::ImageFormat::Png
++                            | image::ImageFormat::Jpeg
++                            | image::ImageFormat::Gif
++                            | image::ImageFormat::WebP
++                    )
++                );
++                if is_usvg_raster {
++                    if let Ok((w, h)) = reader.into_dimensions() {
++                        if w > 0 && h > 0 {
++                            return Ok(Resource::EncodedImage(
++                                self.kind,
++                                w,
++                                h,
++                                Arc::new(bytes.to_vec()),
++                                0,
++                            ));
++                        }
++                    }
++                }
++            }
++        }
+         if self.dims_only {
+             // Embedder-supplied dimensions: the payload is absent by
+             // design, so there is nothing to sniff and nothing to keep.
+diff --git a/src/util.rs b/src/util.rs
+index c853b40..4644d3c 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -546,15 +546,60 @@ fn parse_svg_uncached(
+     crate::node::SvgImageData::from_data(source, &options)
+ }
+ 
++#[cfg(feature = "svg")]
++static SVG_RASTER_CACHE: LazyLock<
++    std::sync::RwLock<std::collections::HashMap<u64, std::sync::Weak<Vec<u8>>>>,
++> = LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
++
++#[cfg(feature = "svg")]
++const SVG_RASTER_CACHE_CAP: usize = 256;
++
++#[cfg(feature = "svg")]
++fn cached_svg_raster_bytes(
++    blob_id: u64,
++    build: impl FnOnce() -> Option<Vec<u8>>,
++) -> Option<Arc<Vec<u8>>> {
++    if let Ok(cache) = SVG_RASTER_CACHE.read() {
++        if let Some(hit) = cache.get(&blob_id).and_then(std::sync::Weak::upgrade) {
++            return Some(hit);
++        }
++    }
++    let bytes = Arc::new(build()?);
++    if let Ok(mut cache) = SVG_RASTER_CACHE.write() {
++        cache.retain(|_, entry| entry.strong_count() > 0);
++        if cache.len() >= SVG_RASTER_CACHE_CAP {
++            cache.clear();
++        }
++        cache.insert(blob_id, Arc::downgrade(&bytes));
++    }
++    Some(bytes)
++}
++
+ /// A loaded image as an image usvg can render
+ #[cfg(feature = "svg")]
+ fn svg_image_kind(image: &crate::node::ImageData) -> Option<usvg::ImageKind> {
+     use crate::node::ImageData;
+     match image {
++        ImageData::Raster(raster) if raster.encoded => {
++            let bytes = raster.data.data();
++            if bytes.is_empty() {
++                return None;
++            }
++            let format = image::guess_format(bytes).ok()?;
++            let shared = cached_svg_raster_bytes(raster.data.id(), || Some(bytes.to_vec()))?;
++            match format {
++                image::ImageFormat::Png => Some(usvg::ImageKind::PNG(shared)),
++                image::ImageFormat::Jpeg => Some(usvg::ImageKind::JPEG(shared)),
++                image::ImageFormat::Gif => Some(usvg::ImageKind::GIF(shared)),
++                image::ImageFormat::WebP => Some(usvg::ImageKind::WEBP(shared)),
++                _ => None,
++            }
++        }
+         // TODO: hand usvg the decoded pixels instead of re-encoding them once
+         // usvg supports that: https://github.com/linebender/resvg/issues/1096
+         ImageData::Raster(raster) => {
+-            encode_png(raster).map(|png| usvg::ImageKind::PNG(Arc::new(png)))
++            cached_svg_raster_bytes(raster.data.id(), || encode_png(raster))
++                .map(usvg::ImageKind::PNG)
+         }
+         ImageData::Svg(svg) => Some(usvg::ImageKind::SVG((*svg.tree).clone())),
+         ImageData::None => None,
+@@ -567,7 +612,7 @@ fn encode_png(image: &crate::node::RasterImageData) -> Option<Vec<u8>> {
+     let mut encoder = png::Encoder::new(&mut png, image.width, image.height);
+     encoder.set_color(png::ColorType::Rgba);
+     encoder.set_depth(png::BitDepth::Eight);
+-    encoder.set_compression(png::Compression::Fastest);
++    encoder.set_compression(png::Compression::default());
+     let mut writer = encoder.write_header().ok()?;
+     writer.write_image_data(image.data.data()).ok()?;
+     writer.finish().ok()?;
+@@ -677,6 +722,29 @@ mod svg_tests {
+         assert_eq!(svg.intrinsic_width(), None);
+         assert_eq!(svg.intrinsic_height(), Some(20.0));
+     }
++
++    #[test]
++    fn svg_image_kind_reuses_encoded_bytes_and_shares_arc() {
++        use super::{Arc, svg_image_kind};
++        use crate::node::{ImageData, RasterImageData};
++
++        // Minimal valid JPEG SOI + APP0 header for image::guess_format.
++        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
++        let encoded = ImageData::Raster(RasterImageData::new_encoded(1, 1, Arc::new(jpeg.clone()), 0));
++        let first = svg_image_kind(&encoded);
++        let second = svg_image_kind(&encoded);
++        match (first, second) {
++            (Some(usvg::ImageKind::JPEG(a)), Some(usvg::ImageKind::JPEG(b))) => {
++                assert_eq!(*a, jpeg);
++                assert!(Arc::ptr_eq(&a, &b), "repeated SVG image refs share one Arc");
++            }
++            other => panic!("expected shared JPEG ImageKind, got {other:?}"),
++        }
++
++        // Empty dims-only payload returns None cleanly instead of failing inside PNG encoding.
++        let empty = ImageData::Raster(RasterImageData::new_encoded(10, 10, Arc::new(Vec::new()), 1));
++        assert!(svg_image_kind(&empty).is_none());
++    }
+ }
+ 
+ /// Creates an markup5ever::QualName.

@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 04:13:07 +0000
+Subject: [PATCH 133/135] Cache anonymous box styles per pass and shrink
+ layout/paint child vectors
+
+---
+ src/layout/construct.rs  | 96 +++++++++++++++++++++++++++-------------
+ src/layout/paint_tree.rs |  4 +-
+ 2 files changed, 68 insertions(+), 32 deletions(-)
+
+diff --git a/src/layout/construct.rs b/src/layout/construct.rs
+index 838605b..1d30bf5 100644
+--- a/src/layout/construct.rs
++++ b/src/layout/construct.rs
+@@ -374,13 +374,23 @@ pub(crate) enum ConstructionTaskResultData {
+     InlineLayout(crate::pool::PoolBox<TextLayout>),
+ }
+ 
++/// Pass-local cache deduplicating anonymous box/table `ComputedValues` by `(is_table, parent_ptr)`.
++/// Stores the parent `Arc` alongside the derived style so no cached pointer can be freed and
++/// reused while the cache is live.
++pub(crate) type AnonStyleCache = std::collections::HashMap<
++    (bool, usize),
++    (
++        style::servo_arc::Arc<style::properties::ComputedValues>,
++        style::servo_arc::Arc<style::properties::ComputedValues>,
++    ),
++>;
++
+ /// Accumulator threaded through layout-child collection.
+ ///
+ /// `children` is the list of layout children being built up, and
+ /// `anonymous_block_id` is the currently-open anonymous block container (if
+ /// any) that wrapping children are being appended to.
+-#[derive(Default)]
+-pub(crate) struct LayoutChildren {
++pub(crate) struct LayoutChildren<'a> {
+     pub(crate) children: ThinVec<NodeId>,
+     pub(crate) anonymous_block_id: Option<NodeId>,
+     /// All anonymous blocks created while collecting these layout children.
+@@ -391,6 +401,19 @@ pub(crate) struct LayoutChildren {
+     /// Open anonymous `display: table` wrapper collecting a run of
+     /// misparented table-internal children (CSS 2.2 §17.2.1 fixup).
+     pub(crate) anonymous_table_id: Option<NodeId>,
++    anon_styles: &'a mut AnonStyleCache,
++}
++
++impl<'a> LayoutChildren<'a> {
++    pub(crate) fn new(anon_styles: &'a mut AnonStyleCache) -> Self {
++        Self {
++            children: ThinVec::new(),
++            anonymous_block_id: None,
++            anonymous_blocks: ThinVec::new(),
++            anonymous_table_id: None,
++            anon_styles,
++        }
++    }
+ }
+ 
+ // Table-internal display values that require a table ancestor; a run of
+@@ -406,7 +429,38 @@ pub(crate) fn is_table_internal(display: Display) -> bool {
+     )
+ }
+ 
+-impl LayoutChildren {
++impl LayoutChildren<'_> {
++    fn style_for_anonymous_cached(
++        &mut self,
++        doc: &BaseDocument,
++        container_node_id: NodeId,
++        is_table: bool,
++    ) -> style::servo_arc::Arc<style::properties::ComputedValues> {
++        use style::selector_parser::PseudoElement;
++        let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
++        let key = (
++            is_table,
++            (&**parent_style) as *const style::properties::ComputedValues as usize,
++        );
++        if let Some((_, cached)) = self.anon_styles.get(&key) {
++            return cached.clone();
++        }
++        let pseudo = if is_table {
++            PseudoElement::ServoAnonymousTable
++        } else {
++            PseudoElement::ServoAnonymousBox
++        };
++        let read_guard = doc.guard.read();
++        let guards = StylesheetGuards::same(&read_guard);
++        let style = doc
++            .stylist
++            .style_for_anonymous::<BlitzNode>(&guards, &pseudo, &parent_style);
++        let parent_keepalive = (*parent_style).clone();
++        self.anon_styles
++            .insert(key, (parent_keepalive, style.clone()));
++        style
++    }
++
+     /// Append a single layout child.
+     fn push(&mut self, child_id: NodeId, doc: &mut BaseDocument) {
+         self.maybe_push_anon_block(doc);
+@@ -437,8 +491,6 @@ impl LayoutChildren {
+     }
+ 
+     fn create_anonymous_table(&mut self, container_node_id: NodeId, doc: &mut BaseDocument) {
+-        use style::selector_parser::PseudoElement;
+-
+         const NAME: QualName = QualName {
+             prefix: None,
+             ns: ns!(html),
+@@ -449,21 +501,13 @@ impl LayoutChildren {
+             Vec::new(),
+         ))));
+ 
+-        let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
+-        let read_guard = doc.guard.read();
+-        let guards = StylesheetGuards::same(&read_guard);
+         // display:table comes from the UA sheet's ::-servo-anonymous-table
+         // rule; everything else inherits from the real parent.
+-        let style = doc.stylist.style_for_anonymous::<BlitzNode>(
+-            &guards,
+-            &PseudoElement::ServoAnonymousTable,
+-            &parent_style,
+-        );
++        let style = self.style_for_anonymous_cached(doc, container_node_id, true);
+         let mut stylo_element_data = StyloElementData {
+             damage: ALL_DAMAGE,
+             ..Default::default()
+         };
+-        drop(parent_style);
+ 
+         stylo_element_data.styles.primary = Some(style);
+         stylo_element_data.set_restyled();
+@@ -527,8 +571,6 @@ impl LayoutChildren {
+     }
+ 
+     fn create_anonymous_block(&mut self, container_node_id: NodeId, doc: &mut BaseDocument) {
+-        use style::selector_parser::PseudoElement;
+-
+         const NAME: QualName = QualName {
+             prefix: None,
+             ns: ns!(html),
+@@ -540,19 +582,11 @@ impl LayoutChildren {
+         ))));
+ 
+         // Set style data
+-        let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
+-        let read_guard = doc.guard.read();
+-        let guards = StylesheetGuards::same(&read_guard);
+-        let style = doc.stylist.style_for_anonymous::<BlitzNode>(
+-            &guards,
+-            &PseudoElement::ServoAnonymousBox,
+-            &parent_style,
+-        );
++        let style = self.style_for_anonymous_cached(doc, container_node_id, false);
+         let mut stylo_element_data = StyloElementData {
+             damage: ALL_DAMAGE,
+             ..Default::default()
+         };
+-        drop(parent_style);
+ 
+         stylo_element_data.styles.primary = Some(style);
+         stylo_element_data.set_restyled();
+@@ -625,7 +659,7 @@ fn text_item_needs_wrap(child: &Node, _display_outside: DisplayOutside, open: bo
+ fn push_hoisted_child(
+     doc: &mut BaseDocument,
+     child_id: NodeId,
+-    out: &mut LayoutChildren,
++    out: &mut LayoutChildren<'_>,
+     wrap: Option<WrapContext>,
+ ) {
+     let child = &doc.nodes[child_id];
+@@ -654,7 +688,7 @@ fn push_hoisted_child(
+ fn push_hoisted_children_and_pseudos(
+     doc: &mut BaseDocument,
+     container_node_id: NodeId,
+-    out: &mut LayoutChildren,
++    out: &mut LayoutChildren<'_>,
+     wrap: Option<WrapContext>,
+ ) {
+     if let Some(before) = doc.nodes[container_node_id].before() {
+@@ -670,7 +704,7 @@ fn push_hoisted_children_and_pseudos(
+         .is_some_and(|a| !a.is_empty());
+     let push_all = |doc: &mut BaseDocument,
+                     ids: &mut dyn Iterator<Item = NodeId>,
+-                    out: &mut LayoutChildren| {
++                    out: &mut LayoutChildren<'_>| {
+         for child_id in ids {
+             let child = &doc.nodes[child_id];
+             if child.data.kind() == NodeKind::Comment || child.is_collapsible_whitespace_node() {
+@@ -819,7 +853,7 @@ fn classify_flow_children(
+ pub(crate) fn collect_layout_children(
+     doc: &mut BaseDocument,
+     container_node_id: NodeId,
+-    out: &mut LayoutChildren,
++    out: &mut LayoutChildren<'_>,
+ ) {
+     collect_layout_children_with_wrap(doc, container_node_id, out, None)
+ }
+@@ -827,7 +861,7 @@ pub(crate) fn collect_layout_children(
+ fn collect_layout_children_with_wrap(
+     doc: &mut BaseDocument,
+     container_node_id: NodeId,
+-    out: &mut LayoutChildren,
++    out: &mut LayoutChildren<'_>,
+     wrap: Option<WrapContext>,
+ ) {
+     // Record the `display` the box is being constructed with
+@@ -1423,7 +1457,7 @@ enum ChildFlow {
+ fn collect_complex_layout_children(
+     doc: &mut BaseDocument,
+     container_node_id: NodeId,
+-    out: &mut LayoutChildren,
++    out: &mut LayoutChildren<'_>,
+     child_flow: ChildFlow,
+     needs_wrap: fn(&Node, DisplayOutside, bool) -> bool,
+ ) {
+diff --git a/src/layout/paint_tree.rs b/src/layout/paint_tree.rs
+index da5fb7d..4fa0f1f 100644
+--- a/src/layout/paint_tree.rs
++++ b/src/layout/paint_tree.rs
+@@ -122,7 +122,8 @@ pub struct StackingContext {
+ 
+ impl StackingContext {
+     /// Build a sorted stacking context from the hoisted entries collected for it.
+-    fn from_children(children: ThinVec<HoistedPaintChild>) -> Self {
++    fn from_children(mut children: ThinVec<HoistedPaintChild>) -> Self {
++        children.shrink_to_fit();
+         let mut sc = Self {
+             children,
+             negative_z_count: 0,
+@@ -479,6 +480,7 @@ impl BaseDocument {
+         if let Some(stacking_context) = stacking_context {
+             node.set_stacking_context(None);
+             stacking_context.extend(entries.iter().cloned());
++            entries.shrink_to_fit();
+             node.set_sc_contribution_cache(entries);
+         } else {
+             node.clear_sc_contribution_cache();

@@ -102,7 +102,7 @@ const EMPTY_FACE = new Uint8Array(0);
 
 function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
   const face = (i: number): Uint8Array => faces[i] ?? EMPTY_FACE;
-  return register_ua_fonts(
+  const ok = register_ua_fonts(
     face(0),
     face(1),
     face(2),
@@ -115,6 +115,14 @@ function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
     mono,
     activeUaFontProfile().name,
   );
+  // Latin-only `<svg><text>` registered full UA faces in Full mode; flip core to Lazy now so
+  // non-Latin faces arriving after `uaFacesRegistered()` stay on `.shaping.otf`.
+  if (latinOutlinesFull) {
+    try {
+      setFontShapingLazy(true);
+    } catch {}
+  }
+  return ok;
 }
 
 const SYMBOL_FONT_PATHS = ["/fonts/NotoSansSymbols.ttf", "/fonts/NotoSansSymbols2.ttf"];
@@ -315,6 +323,7 @@ async function fetchCjkFace(path: string, shapingPath: string): Promise<Uint8Arr
 }
 
 let fontMode: "full" | "pixelFree" | "lazy" | null = null;
+let latinOutlinesFull = false;
 
 export function fontLoaderMode(): "full" | "pixelFree" | "lazy" {
   return fontMode ?? "full";
@@ -326,14 +335,22 @@ function decideFontMode(scan: SourceFontScan | undefined): void {
     fontMode = "pixelFree";
     return;
   }
-  if (scan?.outline) {
+  if (scan?.outline && scan.outlineNonLatin !== false) {
     fontMode = "full";
     return;
   }
   fontMode = "lazy";
+  if (scan?.outline) {
+    latinOutlinesFull = true;
+    return;
+  }
   try {
     setFontShapingLazy(true);
   } catch {}
+}
+
+async function fetchCoreFaceBytes(path: string): Promise<Uint8Array> {
+  return latinOutlinesFull ? fetchBytes(path) : fetchFaceBytes(path);
 }
 
 async function fetchFaceBytes(path: string): Promise<Uint8Array> {
@@ -638,7 +655,7 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
       try {
         // Only the sans pair is required; any other face settles empty and its generics use sans.
         const optional = (path: string): Promise<Uint8Array> =>
-          fetchFaceBytes(path).catch((e) => {
+          fetchCoreFaceBytes(path).catch((e) => {
             console.warn(`[kitesurf-fonts] ${path} fetch failed:`, String(e));
             return EMPTY_FACE;
           });
@@ -646,7 +663,7 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
           Promise.all(
             uaFacePaths(wantSerif).map((path, i) => {
               if (!path) return EMPTY_FACE;
-              return i < REQUIRED_UA_FACES ? fetchFaceBytes(path) : optional(path);
+              return i < REQUIRED_UA_FACES ? fetchCoreFaceBytes(path) : optional(path);
             }),
           ),
           wantMono ? optional(MONO_FONT_PATH) : EMPTY_FACE,
@@ -849,14 +866,19 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
   deferCorePaths.forEach((path, i) => {
     if (!path) return;
     kick(
-      fetchFaceBytes(path),
+      fetchCoreFaceBytes(path),
       (bytes) => (deferStash.core[i] = bytes),
       i < REQUIRED_UA_FACES ? "core" : "optional",
       path,
     );
   });
   if (wants.mono) {
-    kick(fetchFaceBytes(MONO_FONT_PATH), (bytes) => (deferStash.mono = bytes), "optional", "mono");
+    kick(
+      fetchCoreFaceBytes(MONO_FONT_PATH),
+      (bytes) => (deferStash.mono = bytes),
+      "optional",
+      "mono",
+    );
   }
   if (wants.symbols) {
     kick(

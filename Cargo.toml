@@ -91,6 +91,7 @@ taffy = { path = "packages/core/target/vendor-patched/taffy-0.16.0" }
 # (taffy would blindly shift the box; sticky.rs owns the shift).
 stylo_taffy = { path = "packages/core/target/vendor-patched/stylo_taffy-0.3.0-beta.5" }
 stylo = { path = "packages/core/target/vendor-patched/stylo-0.24.0" }
+string_cache = { path = "packages/core/target/vendor-patched/string_cache-0.11.0" }
 selectors = { path = "packages/core/target/vendor-patched/selectors-0.43.0" }
 boa_ast = { path = "packages/core/target/vendor-patched/boa_ast-0.22.0" }
 boa_interner = { path = "packages/core/target/vendor-patched/boa_interner-0.22.0" }
