@@ -54,6 +54,42 @@ impl DomHandle {
             .unwrap_or(-1)
     }
 
+    /// The shadow roots attached in `node_id`'s subtree, including inside those roots and inside
+    /// materialized template contents, the tree getHTML serializes, so that getHTML can pick its
+    /// serializable roots without scanning every root ever attached.
+    #[wasm_bindgen(js_name = "shadowRootsIn")]
+    pub fn shadow_roots_in(&self, node_id: u32) -> Vec<u32> {
+        let Some(start) = self.resolve_node_id(node_id) else {
+            return Vec::new();
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        let templates = self.template_contents.borrow();
+        let mut roots = Vec::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            let Some(node) = doc.get_node(id) else {
+                continue;
+            };
+            if let Some(root) = node.attached_shadow_root_id() {
+                roots.push(root);
+                stack.push(root);
+            }
+            let contents = templates
+                .get(&id)
+                .and_then(|&contents| doc.get_node(contents));
+            stack.extend(contents.map_or(node.children(), |c| c.children()).iter());
+        }
+        drop(templates);
+        drop(doc);
+        roots
+            .into_iter()
+            .map(|root| self.external_node_id(root))
+            .collect()
+    }
+
     #[wasm_bindgen(js_name = "assignedNodesOf")]
     pub fn assigned_nodes_of(&self, slot_id: u32) -> Vec<u32> {
         let Some(slot_id) = self.resolve_node_id(slot_id) else {
