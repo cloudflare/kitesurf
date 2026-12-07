@@ -2128,6 +2128,7 @@ async function pushNavigateToPageScriptInner(
 
   const raPreSpawnWaitMs = ctx.analytics.sessionAgeMs();
   const raBakeStart = ctx.analytics.now();
+  const scriptExecutionDisabled = target.scriptExecutionDisabled;
   let scriptDescriptors: ParentScriptDescriptor[] = [];
   let scriptBundle: ScriptBundle | null = null;
   let wasmBake: WasmBake | null = null;
@@ -2147,7 +2148,7 @@ async function pushNavigateToPageScriptInner(
       cspHeaders: [...(target.docCsp ? [target.docCsp] : []), ...(docScan.metaCsp ?? [])],
       sandboxOutbound: ctx.browser.sandboxOutbound,
     });
-    if (target.scriptExecutionDisabled) break scriptPrep;
+    if (scriptExecutionDisabled) break scriptPrep;
     const raw = target.docScan ? docScan.scripts : extractScriptDescriptorsFromDom(target.dom);
     const preNav: ParentScriptDescriptor[] = [];
     if (ctx.browser.preNavScripts.size > 0 || target.preNavScripts.size > 0) {
@@ -2712,8 +2713,8 @@ async function pushNavigateToPageScriptInner(
         cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
         ...(localStorageSeed ? { localStorage: localStorageSeed } : {}),
         ...(sessionStorageSeed ? { sessionStorage: sessionStorageSeed } : {}),
-        ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
-        modulePreloadPins: target.scriptExecutionDisabled
+        ...(scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
+        modulePreloadPins: scriptExecutionDisabled
           ? []
           : preloadSeeds.map(({ url, integrity }) => ({ url, integrity })),
         // The legacy plan (no bundle: a failed bake) gates its parser scripts from these.
@@ -2854,6 +2855,13 @@ async function pushNavigateToPageScriptInner(
     ctx.browser.screencasts.get(target.targetId)?.wake?.();
     // Wake an RBI stream waiting on this target's new generation as well.
     wakeSceneStream(ctx.browser, target.targetId);
+    if (target.scriptExecutionDisabled !== scriptExecutionDisabled) {
+      try {
+        await stubQueryDom(pendingPageScript, "setScriptExecutionDisabled", {
+          disabled: target.scriptExecutionDisabled,
+        });
+      } catch {}
+    }
     // New isolates default to screen; restore print mode before the new cascade.
     if (target.emulatedMedia === "print") {
       try {
@@ -4445,6 +4453,13 @@ async function spawnOopifPipeline(
     f.pageScriptUrl = spawn.finalUrl || urlAtStart;
     f.pageScript = spawn.stub;
     f.pageScriptSandbox = args.sandbox;
+    if (target.scriptExecutionDisabled !== Boolean(args.scriptExecutionDisabled)) {
+      try {
+        await stubQueryDom(spawn.stub, "setScriptExecutionDisabled", {
+          disabled: target.scriptExecutionDisabled,
+        });
+      } catch {}
+    }
     if (spawn.finalUrl && spawn.finalUrl !== f.url) {
       f.url = spawn.finalUrl;
       f.securityOrigin = originOf(spawn.finalUrl);

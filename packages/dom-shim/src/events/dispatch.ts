@@ -38,6 +38,7 @@ import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 let contentAttrHydrator: ((target: Idl.EventTarget, type: string) => void) | null = null;
 let eventListenerGate: (() => boolean) | null = null;
+let cdpEvalProbe: (() => boolean) | null = null;
 const eventsInFlight = new WeakSet<object>();
 const MAX_EVENT_PATH_HOPS = 1024;
 
@@ -62,8 +63,20 @@ export function setContentAttrHydrator(fn: (target: Idl.EventTarget, type: strin
   contentAttrHydrator = fn;
 }
 
-export function setEventListenerGate(gate: (() => boolean) | null): void {
+export function setEventListenerGate(
+  gate: (() => boolean) | null,
+  cdpEval?: (() => boolean) | null,
+): void {
   eventListenerGate = gate;
+  cdpEvalProbe = cdpEval ?? null;
+}
+
+export function isEventListenerAllowed(): boolean {
+  return !eventListenerGate || eventListenerGate();
+}
+
+export function isCdpEvalActive(): boolean {
+  return cdpEvalProbe ? cdpEvalProbe() : false;
 }
 
 const objectListenerRegistry = new WeakMap<object, Map<string, ListenerEntry[]>>();
@@ -203,6 +216,7 @@ export function addListener(
   type: unknown,
   listener: unknown,
   options: unknown,
+  internal = false,
 ): void {
   if (typeof type !== "string") return;
   const opts = normalizeListenerOptions(options);
@@ -218,7 +232,13 @@ export function addListener(
   for (const entry of list) {
     if (entry.listener === listener && entry.capture === opts.capture) return;
   }
-  const entry: ListenerEntry = { listener, capture: opts.capture, once: opts.once, passive };
+  const entry: ListenerEntry = {
+    listener,
+    capture: opts.capture,
+    once: opts.once,
+    passive,
+    ...(internal ? { internal: true } : {}),
+  };
   if (signal) {
     const onAbort = () => removeListener(key, type, listener, opts.capture);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -227,6 +247,16 @@ export function addListener(
   list.push(entry);
   if (typeof key === "number" && ACTIVATION_EVENT_TYPES.has(type)) activationListenerIds.add(key);
   noteListenerType(type);
+}
+
+export function addInternalListener(
+  target: Idl.EventTarget & { _id?: number },
+  type: string,
+  listener: Idl.EventListener,
+  options?: Idl.AddEventListenerOptions | boolean,
+): void {
+  const key = typeof target._id === "number" ? target._id : target;
+  addListener(key, type, listener, options, true);
 }
 
 export function defaultPassiveFor(key: EventTargetKey, type: string): boolean {
@@ -675,6 +705,7 @@ export function invokeListeners(
     if (state.stopImmediatePropagation) return;
     if (captureOnly !== null && captureOnly !== entry.capture) continue;
     if (list.indexOf(entry) < 0) continue;
+    if (!entry.internal && !isEventListenerAllowed()) continue;
     // Remove once-listeners before page code so reentrant dispatch cannot invoke them again.
     if (entry.once) {
       const idx = list.indexOf(entry);
@@ -685,7 +716,6 @@ export function invokeListeners(
         noteListenerRemoved(event.type);
       }
     }
-    if (eventListenerGate && !eventListenerGate()) continue;
     let thrown: unknown = null;
     let threw = false;
     const prevPassive = isEventInPassiveListener(event);

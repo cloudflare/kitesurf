@@ -543,8 +543,9 @@ export function pumpDueTimers(
   runningTimerIds.add(timerEntry.id);
   const previousTimerDeadline = activeTimerDeadline;
   activeTimerDeadline = deadlineMs ?? previousTimerDeadline;
+  const shouldRun = !state.scriptExecutionDisabled || timerEntry.internal;
   try {
-    if (!state.scriptExecutionDisabled || timerEntry.internal) {
+    if (shouldRun) {
       timerEntry.callback.call(globalThis, ...timerEntry.callbackArgs);
     }
   } catch (error) {
@@ -557,7 +558,7 @@ export function pumpDueTimers(
   runBridgedPageJobs();
   runningTimerIds.delete(timerEntry.id);
   const wasCancelled = cancelledTimerIds.delete(timerEntry.id);
-  if (timerEntry.repeats && !wasCancelled) {
+  if (timerEntry.repeats && !wasCancelled && shouldRun) {
     timerEntry.due = nativeTimerNow() + timerEntry.delay;
     timerEntry.order = timerWheelNextOrder++;
     timerWheel.set(timerEntry.id, timerEntry);
@@ -729,14 +730,13 @@ export function timerWheelStats(): TimerWheelStats {
 export function installIdleCallbackGlobals(): void {
   if (typeof globalThis.requestIdleCallback !== "function") {
     globalThis.requestIdleCallback = (callback) =>
-      (engineSetTimeout ?? setTimeout)(
-        () =>
-          callback({
-            didTimeout: false,
-            timeRemaining: () => IDLE_CALLBACK_BUDGET_MS,
-          }),
-        0,
-      );
+      (engineSetTimeout ?? setTimeout)(() => {
+        if (state.scriptExecutionDisabled) return;
+        callback({
+          didTimeout: false,
+          timeRemaining: () => IDLE_CALLBACK_BUDGET_MS,
+        });
+      }, 0);
     globalThis.cancelIdleCallback = (id) => (engineClearTimeout ?? clearTimeout)(id);
   }
 }
@@ -759,8 +759,10 @@ export function installPageTaskGlobals(
       },
     });
   }
-  const setTimer: NonNullable<typeof engineSetTimeout> = (callback, delay) =>
-    scheduleWheelTimer(callback, delay, [], false, true);
+  const setTimer: NonNullable<typeof engineSetTimeout> = (callback, delay, ...callbackArgs) => {
+    if (!isEngineScheduling()) pageTimerSchedules++;
+    return scheduleWheelTimer(callback, delay, callbackArgs, false, true);
+  };
   const clearTimer: NonNullable<typeof engineClearTimeout> = ksGlobal.clearTimeout.bind(globalThis);
   engineSetTimeout = setTimer;
   engineClearTimeout = clearTimer;

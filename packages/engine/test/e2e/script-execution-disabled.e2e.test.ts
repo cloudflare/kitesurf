@@ -122,32 +122,137 @@ test("live disable stops already-registered listeners and queued timers", async 
       <p id="listener">initial</p>
       <p id="timer">idle</p>
       <p id="str-timer">idle</p>
+      <p id="interval">idle</p>
+      <p id="idle">idle</p>
       <button id="btn">go</button>
       <script>
         document.getElementById("btn").addEventListener("click", () => {
           document.getElementById("listener").textContent = "clicked";
         });
-        setTimeout(() => {
-          document.getElementById("timer").textContent = "fired";
-        }, 50);
-        setTimeout('document.getElementById("str-timer").textContent = "fired";', 50);
+        window.__armTimers = () => {
+          setTimeout(() => {
+            document.getElementById("timer").textContent = "fired";
+          }, 600);
+          setTimeout('document.getElementById("str-timer").textContent = "fired";', 600);
+          setInterval(() => {
+            document.getElementById("interval").textContent = "fired";
+          }, 600);
+        };
       </script>
     </body></html>`,
   );
 
+  // Schedule timers after navigation settles so CI load latency cannot expire them before disable.
+  await page.evaluate(() => {
+    const armTimers = Reflect.get(window, "__armTimers");
+    if (typeof armTimers !== "function") throw new Error("missing __armTimers");
+    armTimers();
+  });
   await page.setJavaScriptEnabled(false);
+
+  // Also queue an idle callback while disabled to verify requestIdleCallback honors the gate.
+  await page.evaluate(() => {
+    requestIdleCallback(() => {
+      const el = document.getElementById("idle");
+      if (el) el.textContent = "fired";
+    });
+  });
+
   await page.click("#btn");
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await new Promise((resolve) => setTimeout(resolve, 750));
 
   const texts = await page.evaluate(() => ({
     listener: document.getElementById("listener")?.textContent,
     timer: document.getElementById("timer")?.textContent,
     strTimer: document.getElementById("str-timer")?.textContent,
+    interval: document.getElementById("interval")?.textContent,
+    idle: document.getElementById("idle")?.textContent,
   }));
   expect(texts).toEqual({
     listener: "initial",
     timer: "idle",
     strTimer: "idle",
+    interval: "idle",
+    idle: "idle",
+  });
+});
+
+test("live disable stops observer and MessagePort callbacks", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><html><body>
+      <p id="io">idle</p>
+      <p id="mo">idle</p>
+      <p id="mp">idle</p>
+      <div id="target" style="width:20px;height:20px;margin-top:1200px"></div>
+      <script>
+        new IntersectionObserver(() => {
+          document.getElementById("io").textContent = "fired";
+        }).observe(document.getElementById("target"));
+        new MutationObserver(() => {
+          document.getElementById("mo").textContent = "fired";
+        }).observe(document.body, { childList: true });
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          document.getElementById("mp").textContent = "fired";
+        };
+        window.__postPort = () => ch.port2.postMessage("ping");
+      </script>
+    </body></html>`,
+  );
+
+  await page.setJavaScriptEnabled(false);
+  await page.evaluate(() => {
+    const io = document.getElementById("io");
+    if (io) io.textContent = "idle";
+    const postPort = Reflect.get(window, "__postPort");
+    if (typeof postPort !== "function") throw new Error("missing __postPort");
+    postPort();
+    document.body.appendChild(document.createElement("span"));
+  });
+  await page.setViewport({ width: 100, height: 1500 });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+
+  const texts = await page.evaluate(() => ({
+    io: document.getElementById("io")?.textContent,
+    mo: document.getElementById("mo")?.textContent,
+    mp: document.getElementById("mp")?.textContent,
+  }));
+  expect(texts).toEqual({
+    io: "idle",
+    mo: "idle",
+    mp: "idle",
+  });
+});
+
+test("native select option click still works when scripts are disabled", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><html><body>
+      <p id="changed">no</p>
+      <select id="s"><option>one</option><option>two</option></select>
+      <script>
+        document.getElementById("s").addEventListener("change", () => {
+          document.getElementById("changed").textContent = "yes";
+        });
+      </script>
+    </body></html>`,
+  );
+
+  await page.setJavaScriptEnabled(false);
+  await page.click("#s");
+  await page.click('[data-kitesurf-ua="select-option"]:nth-child(2)');
+
+  const result = await page.evaluate(() => {
+    const select = document.getElementById("s");
+    return {
+      selectedIndex: select instanceof HTMLSelectElement ? select.selectedIndex : -1,
+      changed: document.getElementById("changed")?.textContent,
+    };
+  });
+  expect(result).toEqual({
+    selectedIndex: 1,
+    changed: "no",
   });
 });
 

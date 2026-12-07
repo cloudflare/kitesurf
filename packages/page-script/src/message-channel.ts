@@ -16,6 +16,7 @@ export function installMessageChannel(
   queueTask: (task: () => void) => void = (task) => {
     setTimeout(task, 0);
   },
+  canDispatch: () => boolean = () => true,
 ): void {
   type QueuedMessage = { data: unknown; ports: KsMessagePort[] };
   type PageMessageEventConstructor = new (
@@ -66,6 +67,7 @@ export function installMessageChannel(
       if (listenerIndex !== -1) this._listeners.splice(listenerIndex, 1);
     }
     dispatchEvent(event: any): boolean {
+      if (!canDispatch()) return true;
       for (const listener of this._listeners.slice()) {
         try {
           listener.call(this, event);

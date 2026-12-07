@@ -5,6 +5,7 @@
 // Manages the shim's single open select popup and its selection events.
 
 import { KsEvent, KsInputEvent } from "./events/event.js";
+import { addInternalListener } from "./events/dispatch.js";
 import { elementDocument, ksGlobal } from "./state.js";
 import type * as Idl from "./idl/types.generated.js";
 import { isOptionEffectivelyDisabled, selectOptions } from "./element/forms/select-options.js";
@@ -76,7 +77,7 @@ function openDropdown(select: HTMLSelectElement): void {
     row.textContent = opt.text || "\u00a0";
     if (!disabled) {
       const index = i;
-      row.addEventListener("click", (ev: Idl.Event) => {
+      addInternalListener(row, "click", (ev: Idl.Event) => {
         try {
           ev.stopPropagation();
         } catch {}
@@ -108,7 +109,7 @@ function openDropdown(select: HTMLSelectElement): void {
   };
   doc.body.appendChild(overlay);
   try {
-    doc.addEventListener("click", outsideListener, true);
+    addInternalListener(doc, "click", outsideListener, true);
   } catch {}
   openState = { select, overlay, outsideListener };
 }

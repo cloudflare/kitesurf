@@ -394,6 +394,7 @@ function buildWorkerClass(): unknown {
   }
 
   function dispatch(ws: KsWorkerState, event: PageEvent): void {
+    if (state.scriptExecutionDisabled) return;
     const worker = ws.owner;
     for (const key of ["target", "currentTarget", "srcElement"]) {
       try {

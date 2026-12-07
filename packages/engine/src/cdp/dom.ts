@@ -670,18 +670,26 @@ export function ensurePageScript(
     void stubQueryDom(stub, "setCdpDomActive", { active: true }).catch(() => {});
   }
   const rpcStart = dctx.analytics.now();
+  const scriptExecutionDisabled = target.scriptExecutionDisabled;
   // Page reads wait for the lazy isolate to finish its initial about:blank setup.
   target.blankReady = stub
     .navigate("", "about:blank", {
       connectionId: dctx.connectionId,
       cookieKey: cookieKeyFor(dctx.connectionId, target.browserContextId),
-      ...(target.scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
+      ...(scriptExecutionDisabled ? { scriptExecutionDisabled: true } : {}),
       bindingNames:
         dctx.browser.pendingBindings.size > 0
           ? Array.from(dctx.browser.pendingBindings)
           : undefined,
     })
     .then(async () => {
+      if (target.scriptExecutionDisabled !== scriptExecutionDisabled) {
+        try {
+          await stubQueryDom(stub, "setScriptExecutionDisabled", {
+            disabled: target.scriptExecutionDisabled,
+          });
+        } catch {}
+      }
       const firstRpcMs = dctx.analytics.now() - rpcStart;
       const wsUpgradeMs = initTimings.wsUpgradeMs ?? 0;
       emitSessionStart(dctx.analytics, {
