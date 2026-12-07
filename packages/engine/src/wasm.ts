@@ -16,6 +16,7 @@ import {
   ks_parse_stylesheet_structured,
   ks_render_html_to_image,
   stripFontForShaping as ks_strip_font_for_shaping,
+  ks_wasm_module_literals,
   __setBridgeFetchResource,
 } from "kitesurf-core";
 
@@ -167,6 +168,17 @@ export function renderHtmlToImage(
 ): Uint8Array {
   ensureInit();
   return ks_render_html_to_image(html, baseUrl, width, height, format, quality);
+}
+
+// The script is copied into wasm memory whole and parsed by Boa; the caller gates and caps it,
+// because that memory never shrinks.
+export function wasmModuleLiterals(
+  source: string,
+  maxLiterals: number,
+  maxBytes: number,
+): Uint8Array[] {
+  ensureInit();
+  return ks_wasm_module_literals(source, maxLiterals, maxBytes);
 }
 
 export function stripFontForShaping(bytes: Uint8Array): Uint8Array | undefined {
