@@ -16,6 +16,7 @@ pub(crate) mod dom_fastpath;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod exports;
 pub(crate) mod import_scripts;
+pub(crate) mod wasm_literals;
 // Only the wasm-only boa bridge and the wasm clock read it.
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod internals;
