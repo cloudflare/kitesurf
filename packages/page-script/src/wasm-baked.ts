@@ -11,16 +11,17 @@ import { state } from "./state.ts";
 
 const EMPTY_WASM = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
+const WASM_FINGERPRINT_EDGE_BYTES = 16;
+
 interface DecodedEntry {
   url: string;
-  size: number;
   sha256: string;
-  head16: Uint8Array;
-  tail16: Uint8Array;
   bytes: Uint8Array | null;
 }
 
-let decodedCache: DecodedEntry[] | null = null;
+// Entries keyed by size and both 16-byte edges, so a compile looks up its candidates instead of
+// scanning a manifest that can hold thousands of spec-test modules.
+let fingerprintIndex: Map<string, DecodedEntry[]> | null = null;
 
 function b64ToBytes(s: string): Uint8Array {
   const bin = atob(s);
@@ -29,17 +30,27 @@ function b64ToBytes(s: string): Uint8Array {
   return out;
 }
 
-function decodedEntries(): DecodedEntry[] {
-  if (decodedCache) return decodedCache;
-  decodedCache = Object.entries(manifest).map(([url, e]) => ({
-    url,
-    size: e.size,
-    sha256: e.sha256,
-    head16: b64ToBytes(e.head16),
-    tail16: b64ToBytes(e.tail16),
-    bytes: e.bytesB64 ? b64ToBytes(e.bytesB64) : null,
-  }));
-  return decodedCache;
+function bytesToB64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+
+function fingerprintKey(size: number, head16: string, tail16: string): string {
+  return size + ":" + head16 + ":" + tail16;
+}
+
+function decodedIndex(): Map<string, DecodedEntry[]> {
+  if (fingerprintIndex) return fingerprintIndex;
+  fingerprintIndex = new Map();
+  for (const [url, e] of Object.entries(manifest)) {
+    const key = fingerprintKey(e.size, e.head16, e.tail16);
+    const entry = { url, sha256: e.sha256, bytes: e.bytesB64 ? b64ToBytes(e.bytesB64) : null };
+    const list = fingerprintIndex.get(key);
+    if (list) list.push(entry);
+    else fingerprintIndex.set(key, [entry]);
+  }
+  return fingerprintIndex;
 }
 
 function toU8(src: unknown): Uint8Array | null {
@@ -73,13 +84,11 @@ export function matchWasmByUrl(url: unknown): BakedWasmModule | null {
 }
 
 function fingerprintCandidates(u8: Uint8Array): DecodedEntry[] {
-  const WASM_FINGERPRINT_EDGE_BYTES = 16;
-  return decodedEntries().filter((e) => {
-    if (e.size !== u8.length) return false;
-    const head = u8.subarray(0, Math.min(WASM_FINGERPRINT_EDGE_BYTES, u8.length));
-    const tail = u8.subarray(Math.max(0, u8.length - WASM_FINGERPRINT_EDGE_BYTES));
-    return bytesEqual(e.head16, head) && bytesEqual(e.tail16, tail);
-  });
+  const index = decodedIndex();
+  if (index.size === 0) return [];
+  const head = u8.subarray(0, Math.min(WASM_FINGERPRINT_EDGE_BYTES, u8.length));
+  const tail = u8.subarray(Math.max(0, u8.length - WASM_FINGERPRINT_EDGE_BYTES));
+  return index.get(fingerprintKey(u8.length, bytesToB64(head), bytesToB64(tail))) ?? [];
 }
 
 export function matchWasmByBytesSync(src: unknown): BakedWasmModule | null {
