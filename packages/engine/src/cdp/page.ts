@@ -59,7 +59,6 @@ import {
   createDom,
   extractScriptDescriptorsFromDom,
   scanDocument,
-  wasmModuleLiterals,
   type DomHandle,
 } from "../wasm.ts";
 import { prefetchExternalScripts } from "../eval/prefetch-scripts.ts";
@@ -2449,7 +2448,7 @@ async function pushNavigateToPageScriptInner(
         scanForInlineWasm(wasmScanSources),
       );
       const stringWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_wasm_strings", () =>
-        scanForWasmStringLiterals(wasmScanSources, wasmModuleLiterals),
+        scanForWasmStringLiterals(wasmScanSources),
       );
       if (wasmUrls.length > 0 || inlineWasm.length > 0 || stringWasm.length > 0) {
         const prefetchedWasmBake = await traceSpan(
