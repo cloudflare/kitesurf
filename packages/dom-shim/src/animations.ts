@@ -7,6 +7,7 @@
 
 import type * as Idl from "./idl/types.generated.js";
 import { KsEvent, setEventCurrentTarget, setEventTarget } from "./events/event.js";
+import { isEventListenerAllowed } from "./events/dispatch.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { dom, ksGlobal } from "./state.js";
 import { ksInternals } from "./internals.js";
@@ -837,6 +838,7 @@ export class KsAnimation implements Idl.Animation {
     if (list && at >= 0) list.splice(at, 1);
   }
   dispatchEvent(event: Idl.Event): boolean {
+    if (!isEventListenerAllowed()) return true;
     const list = this.#listeners.get(event.type);
     setEventTarget(event, this);
     setEventCurrentTarget(event, this);

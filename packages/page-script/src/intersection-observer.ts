@@ -53,6 +53,7 @@ type ObserverInstance = {
   _thresholds: readonly number[];
   _delay: number;
   _trackVisibility: boolean;
+  _cdpCreated: boolean;
   _check: (target: any, resolve: boolean) => void;
   _checkAll: (resolve: boolean) => void;
   takeRecords: () => any[];
@@ -331,13 +332,26 @@ function queueTask(callback: () => void): void {
   }
 }
 
+function observerAllowed(observer: ObserverInstance): boolean {
+  return !state.scriptExecutionDisabled || observer._cdpCreated;
+}
+
+function hasCdpActiveObservers(): boolean {
+  for (const observer of active) {
+    if (observer._cdpCreated) return true;
+  }
+  return false;
+}
+
 function poll(resetGate = true): void {
   const schedule = setTask;
   if (timer !== null || active.size === 0 || !schedule) return;
   const tick = () => {
     timer = null;
     if (active.size === 0) return;
-    recheckIntersectionObservers("poll");
+    if (!state.scriptExecutionDisabled || hasCdpActiveObservers()) {
+      recheckIntersectionObservers("poll");
+    }
     timer = schedule(tick, POLL_INTERVAL_MS);
   };
   if (resetGate) gate = gateValue(installedWindow);
@@ -431,6 +445,7 @@ function crossed(
 export function runIntersectionObservers(resolve: boolean): void {
   if (active.size === 0) return;
   for (const observer of active) {
+    if (!observerAllowed(observer)) continue;
     observer._checkAll(resolve);
   }
 }
@@ -538,6 +553,10 @@ export function installIntersectionObserver(
       _thresholds: { configurable: true, value: thresholdValues },
       _delay: { configurable: true, value: delay },
       _trackVisibility: { configurable: true, value: trackVisibility },
+      _cdpCreated: {
+        configurable: true,
+        value: state.scriptExecutionDisabled && state.cdpEvalDepth > 0,
+      },
     });
   } as any;
 
@@ -621,6 +640,7 @@ export function installIntersectionObserver(
         this._delivery = true;
         queueTask(() => {
           this._delivery = null;
+          if (!observerAllowed(this)) return;
           const records = this.takeRecords();
           if (records.length === 0) return;
           try {

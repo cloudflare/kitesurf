@@ -8,6 +8,7 @@ import { packException, packResult } from "./pack.ts";
 import { ks_eval_cdp, ks_eval_cdp_in_frame } from "./wasm-glue.js";
 import type { EvalResult } from "@kitesurf/jsrpc-types/page-script";
 import { drainEvalResult, type EvalResultBody } from "./eval-results.ts";
+import { state } from "./state.ts";
 import type { DomRect, ShimElement } from "./types.ts";
 
 // Native eval runs where the engine grants it (KITESURF_NATIVE_EVAL); elsewhere workerd's
@@ -265,6 +266,7 @@ export async function boaEvalFallback(
   returnByValue: boolean,
   frame?: FrameEvalTarget,
 ): Promise<EvalResultBody> {
+  state.cdpEvalDepth++;
   try {
     const boaResult = frame
       ? await ks_eval_cdp_in_frame(
@@ -278,6 +280,8 @@ export async function boaEvalFallback(
     return packBoaResult(boaResult, returnByValue, frame?.frameId);
   } catch (error) {
     return packException(error instanceof Error ? error : new Error(String(error)));
+  } finally {
+    state.cdpEvalDepth--;
   }
 }
 
@@ -319,7 +323,13 @@ export async function runExpression(
   try {
     const expr = typeof expression === "string" ? expression : "undefined";
     const asyncFunction = asyncExpression(expr);
-    let value = asyncFunction ? (await asyncFunction()).value : NATIVE_INDIRECT_EVAL(expr);
+    state.cdpEvalDepth++;
+    let value: unknown;
+    try {
+      value = asyncFunction ? (await asyncFunction()).value : NATIVE_INDIRECT_EVAL(expr);
+    } finally {
+      state.cdpEvalDepth--;
+    }
     if (
       awaitPromise &&
       value !== null &&

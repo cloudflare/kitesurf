@@ -2014,7 +2014,10 @@ function dispatchWindowUnload(): void {
 }
 
 setInlineHandlerGate(inlineHandlerAllowed);
-setEventListenerGate(() => !state.scriptExecutionDisabled);
+setEventListenerGate(
+  () => !state.scriptExecutionDisabled,
+  () => state.scriptExecutionDisabled && state.cdpEvalDepth > 0,
+);
 
 function compileEventAttribute(element: any, handlerName: string): void {
   try {
@@ -5286,6 +5289,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       const thisValue = thisObjectId !== null ? lookupHandle(thisObjectId) : undefined;
       let frameResult: EvalResultBody;
+      state.cdpEvalDepth++;
       try {
         const boaResult = await ks_call_cdp_in_frame(
           functionSource,
@@ -5301,6 +5305,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         frameResult = packException(
           boaError instanceof Error ? boaError : new Error(String(boaError)),
         );
+      } finally {
+        state.cdpEvalDepth--;
       }
       return drainEvalResult(frameResult);
     }
@@ -5313,7 +5319,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       const thisValue =
         thisObjectId !== null ? (lookupHandle(thisObjectId) ?? globalThis) : globalThis;
-      let value = pageFunction.apply(thisValue, decodeArgSpecs());
+      state.cdpEvalDepth++;
+      let value;
+      try {
+        value = pageFunction.apply(thisValue, decodeArgSpecs());
+      } finally {
+        state.cdpEvalDepth--;
+      }
       if (awaitPromise && value && typeof value.then === "function") {
         value = await value;
       }
@@ -5327,6 +5339,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ) {
         const thisValue =
           thisObjectId !== null ? (lookupHandle(thisObjectId) ?? globalThis) : globalThis;
+        state.cdpEvalDepth++;
         try {
           const boaResult = await ks_call_cdp(
             functionSource,
@@ -5340,6 +5353,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           result = packException(
             boaError instanceof Error ? boaError : new Error(String(boaError)),
           );
+        } finally {
+          state.cdpEvalDepth--;
         }
       } else {
         result = packException(error);

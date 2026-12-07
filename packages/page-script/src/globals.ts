@@ -1388,7 +1388,12 @@ export function installGlobals(
       } catch {}
     }
 
-    installMessageChannel(ksGlobal, () => ksEventCtors.MessageEvent, queuePortTask);
+    installMessageChannel(
+      ksGlobal,
+      () => ksEventCtors.MessageEvent,
+      queuePortTask,
+      () => !state.scriptExecutionDisabled,
+    );
 
     for (const eventName of Object.keys(built)) {
       if (eventName === "Event" || eventName.endsWith("Event")) {
