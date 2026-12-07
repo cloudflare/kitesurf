@@ -9,7 +9,7 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
-import { isCdpEvalActive, isEventListenerAllowed } from "../events/dispatch.js";
+import { isEventListenerAllowed } from "../events/dispatch.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
@@ -691,7 +691,7 @@ let invokeObserverCallback!: (observer: MutationObserverImpl, records: MutationR
 
 export class MutationObserverImpl implements Idl.MutationObserver {
   readonly #callback: MutationCallback;
-  readonly #cdpCreated: boolean;
+  readonly #createdWhileDisabled: boolean;
   #records: MutationRecord[] = [];
   static {
     queueObserverRecord = (observer, record) => {
@@ -703,7 +703,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       return records;
     };
     invokeObserverCallback = (observer, records) => {
-      if (!observer.#cdpCreated && !isEventListenerAllowed()) return;
+      if (!observer.#createdWhileDisabled && !isEventListenerAllowed()) return;
       observer.#callback.call(observer, records, observer);
     };
   }
@@ -712,7 +712,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       throw new TypeError("MutationObserver: callback is not a function");
     }
     this.#callback = callback;
-    this.#cdpCreated = isCdpEvalActive();
+    this.#createdWhileDisabled = !isEventListenerAllowed();
   }
   /**
    * Empty or contradictory options throw `TypeError`.

@@ -129,6 +129,12 @@ test("live disable stops already-registered listeners and queued timers", async 
         document.getElementById("btn").addEventListener("click", () => {
           document.getElementById("listener").textContent = "clicked";
         });
+        window.__rafCount = 0;
+        const tickRaf = () => {
+          window.__rafCount++;
+          requestAnimationFrame(tickRaf);
+        };
+        requestAnimationFrame(tickRaf);
         window.__armTimers = () => {
           setTimeout(() => {
             document.getElementById("timer").textContent = "fired";
@@ -149,6 +155,7 @@ test("live disable stops already-registered listeners and queued timers", async 
     armTimers();
   });
   await page.setJavaScriptEnabled(false);
+  const rafAtDisable = await page.evaluate(() => Reflect.get(window, "__rafCount") as number);
 
   // Also queue an idle callback while disabled to verify requestIdleCallback honors the gate.
   await page.evaluate(() => {
@@ -167,6 +174,7 @@ test("live disable stops already-registered listeners and queued timers", async 
     strTimer: document.getElementById("str-timer")?.textContent,
     interval: document.getElementById("interval")?.textContent,
     idle: document.getElementById("idle")?.textContent,
+    rafCount: Reflect.get(window, "__rafCount") as number,
   }));
   expect(texts).toEqual({
     listener: "initial",
@@ -174,6 +182,7 @@ test("live disable stops already-registered listeners and queued timers", async 
     strTimer: "idle",
     interval: "idle",
     idle: "idle",
+    rafCount: rafAtDisable,
   });
 });
 
@@ -289,23 +298,31 @@ test("setInterval pauses while scripts are disabled and resumes on re-enable", a
         window.__timeoutFired = false;
         setInterval(() => { window.__count++; }, 0);
         window.__clearedId = setInterval(() => { window.__cleared++; }, 0);
+        window.__armTimeout = () => {
+          setTimeout(() => { window.__timeoutFired = true; }, 500);
+        };
       </script>
     </body></html>`,
   );
 
+  // Arm the one-shot page setTimeout before disable so it expires during the paused window.
+  await page.evaluate(() => {
+    const armTimeout = Reflect.get(window, "__armTimeout");
+    if (typeof armTimeout !== "function") throw new Error("missing __armTimeout");
+    armTimeout();
+  });
   await page.setJavaScriptEnabled(false);
   const atDisable = await page.evaluate(() => {
     clearInterval(Reflect.get(window, "__clearedId") as number);
-    setTimeout(() => {
-      Reflect.set(window, "__timeoutFired", true);
-    }, 0);
     return {
       count: Reflect.get(window, "__count") as number,
       cleared: Reflect.get(window, "__cleared") as number,
+      timeoutFired: Reflect.get(window, "__timeoutFired") as boolean,
     };
   });
+  expect(atDisable.timeoutFired).toBe(false);
 
-  await new Promise((resolve) => setTimeout(resolve, 150));
+  await new Promise((resolve) => setTimeout(resolve, 650));
   const afterPause = await page.evaluate(() => ({
     count: Reflect.get(window, "__count") as number,
     cleared: Reflect.get(window, "__cleared") as number,
@@ -327,6 +344,81 @@ test("setInterval pauses while scripts are disabled and resumes on re-enable", a
   expect(afterResume.count).toBeGreaterThan(atDisable.count);
   expect(afterResume.cleared).toBe(atDisable.cleared);
   expect(afterResume.timeoutFired).toBe(false);
+});
+
+test("Puppeteer waitForSelector visible works while scripts are disabled", async ({ page }) => {
+  await page.setJavaScriptEnabled(false);
+  await setContent(
+    page,
+    `<!doctype html><html><body>
+      <p id="status">blocked</p>
+      <script>document.getElementById("status").textContent = "ran";</script>
+    </body></html>`,
+  );
+
+  const pending = page.waitForSelector("#late", { visible: true, timeout: 5_000 });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await page.evaluate(() => {
+    const el = document.createElement("div");
+    el.id = "late";
+    el.style.width = "20px";
+    el.style.height = "20px";
+    el.textContent = "appeared";
+    document.body.appendChild(el);
+  });
+
+  const handle = await pending;
+  expect(handle).not.toBeNull();
+  const result = await page.evaluate(() => ({
+    late: document.getElementById("late")?.textContent,
+    status: document.getElementById("status")?.textContent,
+  }));
+  expect(result).toEqual({ late: "appeared", status: "blocked" });
+});
+
+test("isolated-world chained rAF, timers, and async observers keep working while scripts are disabled", async ({
+  page,
+  cdpSession: cdp,
+}) => {
+  await page.setJavaScriptEnabled(false);
+  await setContent(
+    page,
+    `<!doctype html><html><body>
+      <button id="b">go</button>
+      <p id="status">blocked</p>
+      <script>document.getElementById("status").textContent = "ran";</script>
+    </body></html>`,
+  );
+
+  const { frameTree } = await cdp.send("Page.getFrameTree");
+  const world = (await cdp.send("Page.createIsolatedWorld", {
+    frameId: frameTree.frame.id,
+    worldName: "utility",
+  })) as { executionContextId: number };
+
+  const evalRes = (await cdp.send("Runtime.evaluate", {
+    contextId: world.executionContextId,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const observed = await new Promise((resolve) => {
+        const mo = new MutationObserver(() => {
+          mo.disconnect();
+          resolve(true);
+        });
+        mo.observe(document.body, { childList: true });
+        setTimeout(() => document.body.appendChild(document.createElement("span")), 0);
+      });
+      return observed;
+    })()`,
+  })) as { result: { value?: unknown }; exceptionDetails?: unknown };
+
+  expect(evalRes.exceptionDetails).toBeUndefined();
+  expect(evalRes.result.value).toBe(true);
+  await page.click("#b");
+  expect(await page.evaluate(() => document.getElementById("status")?.textContent)).toBe("blocked");
 });
 
 test("evaluateOnNewDocument still runs on navigation when scripts are disabled", async ({

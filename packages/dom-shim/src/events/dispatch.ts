@@ -38,7 +38,6 @@ import { MAX_SHADOW_ROOT_HOPS } from "../constants.js";
 
 let contentAttrHydrator: ((target: Idl.EventTarget, type: string) => void) | null = null;
 let eventListenerGate: (() => boolean) | null = null;
-let cdpEvalProbe: (() => boolean) | null = null;
 const eventsInFlight = new WeakSet<object>();
 const MAX_EVENT_PATH_HOPS = 1024;
 
@@ -63,20 +62,12 @@ export function setContentAttrHydrator(fn: (target: Idl.EventTarget, type: strin
   contentAttrHydrator = fn;
 }
 
-export function setEventListenerGate(
-  gate: (() => boolean) | null,
-  cdpEval?: (() => boolean) | null,
-): void {
+export function setEventListenerGate(gate: (() => boolean) | null): void {
   eventListenerGate = gate;
-  cdpEvalProbe = cdpEval ?? null;
 }
 
 export function isEventListenerAllowed(): boolean {
   return !eventListenerGate || eventListenerGate();
-}
-
-export function isCdpEvalActive(): boolean {
-  return cdpEvalProbe ? cdpEvalProbe() : false;
 }
 
 const objectListenerRegistry = new WeakMap<object, Map<string, ListenerEntry[]>>();

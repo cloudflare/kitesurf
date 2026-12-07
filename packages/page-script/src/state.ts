@@ -41,9 +41,6 @@ export interface PageScriptState {
   /** Whether page script execution is disabled via Emulation.setScriptExecutionDisabled. */
   scriptExecutionDisabled: boolean;
 
-  /** Nesting depth of active CDP Runtime.evaluate / Runtime.callFunctionOn calls. */
-  cdpEvalDepth: number;
-
   /** The committed origins of this document's ancestors, nearest first. */
   ancestorOrigins: CommittedOrigin[];
 
@@ -149,7 +146,6 @@ export const state: PageScriptState = {
   documentOrigin: "",
   sandbox: SANDBOX_ALLOW_ALL,
   scriptExecutionDisabled: false,
-  cdpEvalDepth: 0,
   ancestorOrigins: [],
   opaqueOriginId: "",
   sourceDoctype: null,
