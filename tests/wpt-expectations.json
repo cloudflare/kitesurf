@@ -43476,5 +43476,9 @@
   "/xhr/responsexml-non-document-types.htm": {
     "expected": "PASS",
     "reason": null
+  },
+  "/domxpath/xml_xpath_runner.html": {
+    "expected": "PASS",
+    "reason": null
   }
 }
