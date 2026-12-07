@@ -22,3 +22,4 @@ mod shadow_dom;
 mod template_resources;
 mod text_selection;
 mod xml;
+mod xml_document;

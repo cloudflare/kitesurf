@@ -4,7 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
-import { isDomNode } from "./dom-shim.js";
+import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
@@ -16,6 +16,7 @@ import {
   ks_is_bridged,
   ks_parse_inline_style,
   ks_set_boa_strict,
+  XmlDocument,
 } from "./wasm-glue.js";
 import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-baked.ts";
 import { installWebSocketFacade } from "./websocket.ts";
@@ -4345,7 +4346,7 @@ export function installGlobals(
         declare _timedOut: boolean;
         declare _method: string;
         declare _url: string;
-        declare _overrideMimeType: string;
+        declare _overrideMimeType: string | undefined;
         declare _gen: number;
         declare _ctrl: AbortController | null | undefined;
         declare _jsonCache: unknown;
@@ -4449,30 +4450,72 @@ export function installGlobals(
           return this._documentCache;
         }
         _parseDocument() {
-          // A network error has no body, so it has no document.
-          if (this._resHeaders === null) return null;
-          // A response without a usable Content-Type is XML (the spec's final MIME type).
-          const essence = this._mimeFor().split(";")[0].trim().toLowerCase() || "text/xml";
-          const html = essence === "text/html";
-          const xml =
-            essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml");
-          if (!xml && !(html && this._responseType === "document")) return null;
+          // A network error, a HEAD request and a null-body status have no body, so no document.
+          if (this._resHeaders === null || this._method === "HEAD") return null;
+          if (this.status === 204 || this.status === 205 || this.status === 304) return null;
+          const kind = this._documentKind();
+          const bytes = this._buf;
+          if (kind === null || bytes === null) return null;
+          const { essence, charset } = this._finalMime();
+          const url = this.responseURL || this._url;
+          if (kind === "xml") {
+            // Core decodes the bytes and returns nothing for a body that is not well-formed.
+            const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
+            if (!parsed) return null;
+            const name = parsed.doctypeName;
+            const doctype =
+              name === undefined
+                ? null
+                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
+            const encoding = parsed.encoding;
+            return xmlDocumentFromHandle(parsed.intoHandle(), url, essence, encoding, doctype);
+          }
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;
-          const parserType =
-            html || essence === "application/xhtml+xml" || essence === "image/svg+xml"
-              ? essence
-              : "application/xml";
+          const text = xhrTextResponse(
+            bytes,
+            this._responseType,
+            this._overrideMimeType,
+            this._headerMime(),
+          );
           try {
-            const doc: unknown = new DOMParserCtor().parseFromString(this._text, parserType);
+            const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
             if (typeof doc !== "object" || doc === null) return null;
             // The document's URL is the response's, not the page's.
             Object.defineProperty(doc, "_baseUrl", {
-              value: this.responseURL || this._url,
+              value: url,
               configurable: true,
               writable: true,
             });
             return doc;
+          } catch {
+            return null;
+          }
+        }
+        // The parser a document response needs: XML for an XML MIME type, HTML for text/html with
+        // responseType "document", and none otherwise.
+        _documentKind() {
+          const responseType = this._responseType;
+          if (responseType !== "" && responseType !== "document") return null;
+          const { essence } = this._finalMime();
+          if (essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml")) {
+            return "xml";
+          }
+          return essence === "text/html" && responseType === "document" ? "html" : null;
+        }
+        // https://xhr.spec.whatwg.org/#final-mime-type: a Content-Type that is not a MIME type, or
+        // none, means text/xml; an override that is not one means application/octet-stream.
+        _finalMime() {
+          const override = this._overrideMimeType;
+          const raw = override !== undefined ? override : (this._headerMime() ?? "");
+          const essence = raw.split(";")[0].trim().toLowerCase();
+          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
+          const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
+          return { essence: fallback, charset: null };
+        }
+        _headerMime() {
+          try {
+            return this._resHeaders?.get("content-type") ?? null;
           } catch {
             return null;
           }
@@ -4583,7 +4626,6 @@ export function installGlobals(
                   return;
                 }
                 const buf = await blob.arrayBuffer();
-                const txt = this._wantsText() ? await blob.text() : "";
                 if (!live()) return;
                 this.status = 200;
                 this.statusText = "OK";
@@ -4595,7 +4637,14 @@ export function installGlobals(
                 this._rsc(2);
                 this._rsc(3);
                 this._buf = buf;
-                this._text = txt;
+                if (this._wantsText()) {
+                  this._text = xhrTextResponse(
+                    buf,
+                    this._responseType,
+                    this._overrideMimeType,
+                    blob.type || null,
+                  );
+                }
                 this._rsc(4);
                 this._fire("load");
                 this._fire("loadend");
@@ -4642,17 +4691,7 @@ export function installGlobals(
                 resourceType: "XHR",
                 initiator: "script",
               });
-              const wantsBinary =
-                this._responseType === "arraybuffer" || this._responseType === "blob";
-              const responseBuffer = wantsBinary ? await response.arrayBuffer() : null;
-              const responseText = wantsBinary
-                ? ""
-                : xhrTextResponse(
-                    await response.arrayBuffer(),
-                    this._responseType,
-                    this._overrideMimeType,
-                    response.headers.get("content-type"),
-                  );
+              const responseBuffer = await response.arrayBuffer();
               if (timeoutTimer) clearTimeout(timeoutTimer);
               if (!live()) return;
               this.status = response.status;
@@ -4661,8 +4700,23 @@ export function installGlobals(
               this._resHeaders = response.headers;
               this._rsc(2);
               this._rsc(3);
-              if (wantsBinary) this._buf = responseBuffer;
-              else this._text = responseText;
+              // responseType is fixed from LOADING on. A document is parsed from the bytes.
+              const responseType = this._responseType;
+              if (
+                responseType === "arraybuffer" ||
+                responseType === "blob" ||
+                this._documentKind() !== null
+              ) {
+                this._buf = responseBuffer;
+              }
+              if (this._wantsText()) {
+                this._text = xhrTextResponse(
+                  responseBuffer,
+                  responseType,
+                  this._overrideMimeType,
+                  response.headers.get("content-type"),
+                );
+              }
               this._rsc(4);
               this._fire("load");
               this._fire("loadend");
@@ -4674,10 +4728,10 @@ export function installGlobals(
             }
           })();
         }
-        // Every response type but the binary ones reads the body as text.
+        // A document response decodes the bytes itself, so only these types read text.
         _wantsText() {
           const responseType = this._responseType;
-          return responseType !== "arraybuffer" && responseType !== "blob";
+          return responseType === "" || responseType === "text" || responseType === "json";
         }
         abort() {
           this._abortedFlag = true;

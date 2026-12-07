@@ -1435,10 +1435,29 @@ class DOMParser implements Idl.DOMParser {
   }
 }
 
+/**
+ * Wraps the handle of an XML document parsed outside DOMParser, such as an XMLHttpRequest
+ * response, as an XML document at `url`.
+ */
+function xmlDocumentFromHandle(
+  handle: DomHandle,
+  url: string,
+  contentType: string,
+  characterSet: string,
+  doctype: DoctypeInfo | null,
+): ParsedDocument {
+  weakSetInsert(parsedHandleXml, handle);
+  const doc = new ParsedDocument(handle, url, contentType, "CSS1Compat");
+  doc._characterSet = characterSet;
+  doc._doctypeInfo = doctype;
+  return doc;
+}
+
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
 export {
   DOMParser,
+  xmlDocumentFromHandle,
   ParsedElement,
   ParsedFragment,
   ParsedDocument,
