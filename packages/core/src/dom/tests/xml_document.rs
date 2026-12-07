@@ -2,10 +2,50 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use crate::dom::xml_document::{decode, is_well_formed, leading_doctype, Doctype, XmlDocument};
+use crate::dom::xml_document::{
+    decode, leading_doctype, nesting_bound, parse_tree, Doctype, Parsed, XmlDocument, MAX_NESTING,
+};
+use crate::DomHandle;
+use blitz_dom::NodeData;
 
 fn well_formed(text: &str) -> bool {
-    is_well_formed(text, leading_doctype(text).as_ref())
+    parse_tree(text, leading_doctype(text).as_ref()).is_some()
+}
+
+fn parse(text: &str) -> DomHandle {
+    XmlDocument::parse(text.as_bytes(), None, "https://example.test/doc.xml")
+        .expect("document")
+        .into_handle()
+}
+
+/// Every element's prefix, namespace and local name, in tree order.
+fn element_names(dom: &DomHandle) -> Vec<String> {
+    let doc = dom.doc.borrow();
+    let mut names = Vec::new();
+    let mut pending = vec![doc.root_node().id()];
+    while let Some(id) = pending.pop() {
+        let node = doc.get_node(id).expect("node");
+        if let NodeData::Element(data) = &node.data {
+            let prefix = data.prefix().map_or(String::new(), |p| format!("{p}:"));
+            names.push(format!(
+                "{prefix}{{{}}}{}",
+                data.namespace(),
+                data.name.local
+            ));
+        }
+        pending.extend(node.children().iter().rev());
+    }
+    drop(doc);
+    names
+}
+
+/// The document's children in XML form, as XMLSerializer writes each. The serializer picks
+/// element prefixes itself, so `element_names` checks those.
+fn serialized(dom: &DomHandle) -> Vec<String> {
+    dom.child_ids(0)
+        .into_iter()
+        .map(|id| dom.serialize_xml(id, ""))
+        .collect()
 }
 
 fn decoded(bytes: &[u8], charset: Option<&str>) -> Option<(&'static str, String)> {
@@ -68,7 +108,12 @@ fn undeclared_entities_pass_only_with_an_external_subset_and_no_standalone() {
         r#""http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">"#,
         "<html xmlns='http://www.w3.org/1999/xhtml'>&nbsp;</html>",
     );
-    assert!(well_formed(xhtml));
+    assert!(matches!(
+        parse_tree(xhtml, leading_doctype(xhtml).as_ref()),
+        Some(Parsed::Unchecked)
+    ));
+    let parsed = XmlDocument::parse(xhtml.as_bytes(), None, "https://example.test/").expect("doc");
+    assert!(!parsed.exact_names());
     assert!(well_formed("<!DOCTYPE r SYSTEM ''><r>&x;</r>"));
     assert!(!well_formed("<!DOCTYPE r [<!ENTITY y 'y'>]><r>&x;</r>"));
     assert!(!well_formed(
@@ -145,10 +190,96 @@ fn parse_builds_the_document_and_reports_its_encoding_and_doctype() {
         b"<?xml version='1.0' encoding='windows-1252'?><!DOCTYPE r SYSTEM 's'><r id='a'>\xe9</r>";
     let parsed = XmlDocument::parse(bytes, None, "https://example.test/doc.xml").expect("document");
     assert_eq!(parsed.encoding(), "windows-1252");
+    assert!(parsed.exact_names());
     assert_eq!(parsed.doctype_name().as_deref(), Some("r"));
     assert_eq!(parsed.doctype_system_id(), "s");
     let dom = parsed.into_handle();
     let element = u32::try_from(dom.get_element_by_id("a")).expect("element");
     assert_eq!(dom.text_content(element), "\u{e9}");
     assert!(XmlDocument::parse(b"<r>", None, "https://example.test/").is_none());
+}
+
+#[test]
+fn the_document_keeps_names_namespaces_and_prefixes() {
+    let dom = parse(concat!(
+        "<?xml version='1.0'?><!-- lead --><?pi data?>\n",
+        "<r xmlns='urn:d' xmlns:p='urn:p' a='1' p:b='2' xml:lang='en'>",
+        "<p:x><y xmlns=''>t&amp;<![CDATA[<c>]]></y></p:x><!-- in --></r>",
+    ));
+    assert_eq!(
+        serialized(&dom),
+        [
+            "<!-- lead -->".to_string(),
+            concat!(
+                r#"<r xmlns="urn:d" xmlns:p="urn:p" a="1" p:b="2" xml:lang="en">"#,
+                r#"<x xmlns="urn:p"><y xmlns="">t&amp;&lt;c&gt;</y></x><!-- in --></r>"#,
+            )
+            .to_string(),
+        ]
+    );
+    assert_eq!(element_names(&dom), ["{urn:d}r", "p:{urn:p}x", "{}y"]);
+}
+
+#[test]
+fn entity_replacement_text_builds_elements() {
+    let dom = parse(r#"<!DOCTYPE r [<!ENTITY e "<p:i xmlns:p='urn:p'>v</p:i>">]><r>&e;</r>"#);
+    assert_eq!(
+        serialized(&dom),
+        [r#"<r><i xmlns="urn:p" xmlns:p="urn:p">v</i></r>"#]
+    );
+    assert_eq!(element_names(&dom), ["{}r", "p:{urn:p}i"]);
+}
+
+#[test]
+fn nesting_deeper_than_the_limit_gives_no_document() {
+    // roxmltree recurses per level, and unoptimized test builds use far more stack per frame.
+    let run = std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+        let nested = |depth: usize| "<a>".repeat(depth) + &"</a>".repeat(depth);
+        let dom = parse(&nested(MAX_NESTING));
+        let mut id = dom.child_ids(0)[0];
+        for _ in 1..MAX_NESTING {
+            id = dom.child_ids(id)[0];
+        }
+        assert!(dom.child_ids(id).is_empty());
+        let deeper = nested(MAX_NESTING + 1);
+        assert!(XmlDocument::parse(deeper.as_bytes(), None, "https://e.test/").is_none());
+    });
+    run.expect("thread").join().expect("deep parse");
+}
+
+#[test]
+fn the_nesting_bound_reads_quotes_comments_and_entity_text() {
+    assert_eq!(nesting_bound("<a><b/><c x='/>'><d></d></c></a>"), 3);
+    assert_eq!(nesting_bound("<a x=\"/>\"><a x='/>'><a/></a></a>"), 2);
+    assert_eq!(
+        nesting_bound("<a><!-- <b><b> --><![CDATA[<c>]]><?p <d>?></a>"),
+        1
+    );
+    assert_eq!(
+        nesting_bound("<!DOCTYPE r [<!-- it's --><!ENTITY e '<x><y/></x>'>]><r>&e;</r>"),
+        4
+    );
+}
+
+#[test]
+fn import_subtree_keeps_names_and_lists_the_copied_elements() {
+    let source = parse("<r xmlns:p='urn:p'><p:x xml:id='a'>t<y/></p:x></r>");
+    let root = source.child_ids(0)[0];
+    let x = source.child_ids(root)[0];
+    let dest = DomHandle::new("<p></p>", "https://example.test/");
+    let copied = dest.import_subtree(&source, x);
+    assert_eq!(copied.len(), 2);
+    assert_eq!(
+        dest.element_name(copied[0]),
+        Some(vec!["urn:p".to_string(), "p".to_string(), "x".to_string()])
+    );
+    assert_eq!(
+        dest.element_name(copied[1]),
+        Some(vec![String::new(), String::new(), "y".to_string()])
+    );
+    assert_eq!(
+        dest.serialize_xml(copied[0], ""),
+        r#"<x xmlns="urn:p" xml:id="a">t<y xmlns=""/></x>"#
+    );
+    assert!(dest.import_subtree(&dest, copied[0]).is_empty());
 }

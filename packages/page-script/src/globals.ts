@@ -4467,8 +4467,9 @@ export function installGlobals(
               name === undefined
                 ? null
                 : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
-            const encoding = parsed.encoding;
-            return xmlDocumentFromHandle(parsed.intoHandle(), url, essence, encoding, doctype);
+            const { encoding, exactNames } = parsed;
+            const handle = parsed.intoHandle();
+            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
           }
           const DOMParserCtor = ksGlobal.DOMParser;
           if (typeof DOMParserCtor !== "function") return null;

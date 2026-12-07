@@ -8,6 +8,7 @@ import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
   parsedHandle,
+  parsedHandleExactNames,
   parsedHandleXml,
   registerFinalizationHeld,
   registerParsedHandle,
@@ -246,7 +247,18 @@ class ParsedElement {
       this.tagName = this.localName;
     }
     this.ownerDocument = ownerDoc || null;
-    if (this.nodeType !== ELEMENT_NODE) {
+    this.prefix = null;
+    const exact =
+      this.nodeType === ELEMENT_NODE && weakSetContains(parsedHandleExactNames, handle)
+        ? handle.elementName(id)
+        : undefined;
+    if (exact) {
+      const [ns, prefix, local] = exact;
+      this.namespaceURI = ns || null;
+      this.prefix = prefix || null;
+      this.localName = local;
+      this.nodeName = this.tagName = prefix ? prefix + ":" + local : local;
+    } else if (this.nodeType !== ELEMENT_NODE) {
       this.namespaceURI = null;
     } else if (weakSetContains(parsedHandleXml, handle)) {
       const xmlnsAttr = (() => {
@@ -260,7 +272,6 @@ class ParsedElement {
     } else {
       this.namespaceURI = HTML_NS;
     }
-    this.prefix = null;
   }
   get textContent(): string {
     try {
@@ -1435,18 +1446,19 @@ class DOMParser implements Idl.DOMParser {
   }
 }
 
-/**
- * Wraps the handle of an XML document parsed outside DOMParser, such as an XMLHttpRequest
- * response, as an XML document at `url`.
- */
+// Wraps the handle of an XML document parsed outside DOMParser, such as an XMLHttpRequest
+// response, as an XML document at `url`. With `exactNames`, its elements carry the namespaces
+// and prefixes the markup gives them.
 function xmlDocumentFromHandle(
   handle: DomHandle,
   url: string,
   contentType: string,
   characterSet: string,
   doctype: DoctypeInfo | null,
+  exactNames: boolean,
 ): ParsedDocument {
   weakSetInsert(parsedHandleXml, handle);
+  if (exactNames) weakSetInsert(parsedHandleExactNames, handle);
   const doc = new ParsedDocument(handle, url, contentType, "CSS1Compat");
   doc._characterSet = characterSet;
   doc._doctypeInfo = doctype;
