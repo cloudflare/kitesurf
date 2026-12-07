@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rui Figueira <rfigueira@cloudflare.com>
+Date: Mon, 7 Dec 2026 16:16:18 +0000
+Subject: [PATCH] Let an embedder wrap a document it built itself
+
+HtmlDocument has no constructor besides the parsers, so an embedder
+that builds the tree from another parser's output, such as a strict
+XML parser, cannot hand the result to code that expects an
+HtmlDocument. Add From<BaseDocument>, the inverse of the existing
+From<HtmlDocument> for BaseDocument.
+---
+ src/html_document.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/html_document.rs b/src/html_document.rs
+index 97c11f7..6a2ce3f 100644
+--- a/src/html_document.rs
++++ b/src/html_document.rs
+@@ -24,6 +24,12 @@ impl From<HtmlDocument> for BaseDocument {
+         doc.inner
+     }
+ }
++/// Wraps a document an embedder built itself, for example from another parser's tree.
++impl From<BaseDocument> for HtmlDocument {
++    fn from(inner: BaseDocument) -> HtmlDocument {
++        HtmlDocument { inner }
++    }
++}
+ impl Document for HtmlDocument {
+     fn inner(&self) -> DocGuard<'_> {
+         DocGuard::Ref(&self.inner)
