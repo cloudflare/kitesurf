@@ -49,9 +49,36 @@ const MIN_WASM_BYTES = 8;
 // build them. The harness that compiles them is usually a different script, so the `WebAssembly`
 // gate looks at the whole page. One spec-test page has up to 2,558 such literals, about 560 KB.
 // The scan keeps twice what the bake takes, so literals that fail to validate leave room.
-const STRING_WASM_MAGIC_RE = /\\(?:x00|0)(?:\\x61|a)(?:\\x73|s)(?:\\x6[dD]|m)/;
-// Boa's parse grows the engine's wasm memory for good: by about 26 MB for the largest spec-test
-// script, 5.05 MB. The magic test keeps every other script out of wasm.
+const WASM_MAGIC = "\0asm";
+// A magic byte in each spelling the decoder reads: `\xHH`, `\uHHHH`, `\u{H…}` or the raw char.
+function magicByteRe(hex: string, raw: string): string {
+  const h = hex.replace(/[a-f]/g, (c) => `[${c}${c.toUpperCase()}]`);
+  const braced = hex === "00" ? "0+" : "0*" + h;
+  return String.raw`(?:\\x${h}|\\u00${h}|\\u\{${braced}\}|${raw})`;
+}
+const LINE_CONTINUATIONS = String.raw`(?:\\(?:\r\n?|[\n\u2028\u2029]))*`;
+// A quote that opens a literal whose value starts with the magic. The magic's text holds no
+// quote, so the lookaheads from different quotes read disjoint text.
+const STRING_WASM_START_RE = new RegExp(
+  "[\"'\\x60](?=" +
+    LINE_CONTINUATIONS +
+    magicByteRe("00", String.raw`\\0|\x00`) +
+    LINE_CONTINUATIONS +
+    magicByteRe("61", "a") +
+    LINE_CONTINUATIONS +
+    magicByteRe("73", "s") +
+    LINE_CONTINUATIONS +
+    magicByteRe("6d", "m") +
+    ")",
+  "g",
+);
+// One escape: `\xHH`, `\uHHHH`, `\u{H…}`, `\0`, a line continuation or `\c`. A bare backslash
+// is left over only by a malformed escape or legacy octal.
+const STRING_ESCAPE_RE =
+  /\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]+)\}|(0)(?![0-7])|(\r\n?|[\n\u2028\u2029])|([^xu0-7]))|\\/g;
+const NON_LATIN1_RE = /[^\x00-\xff]/;
+// The scan reads each character once; this cap bounds its CPU time per script. The largest
+// spec-test script is 5.05 MB.
 const MAX_STRING_WASM_SCAN_CHARS = 6 * 1024 * 1024;
 const MAX_STRING_WASM_MODULES = 4096;
 const MAX_STRING_WASM_BYTES = 8 * 1024 * 1024;
@@ -82,41 +109,98 @@ export function scanForInlineWasm(sources: Array<{ body: string }>): string[] {
   return found;
 }
 
-/** Finds a script's wasm module string literals; the engine passes core's Boa-based finder. */
-export type WasmStringLiteralFinder = (
-  source: string,
-  maxLiterals: number,
-  maxBytes: number,
-) => Uint8Array[];
+interface StringWasmScan {
+  found: Uint8Array[];
+  // Decoded values as latin1 strings, to dedupe by content.
+  seen: Set<string>;
+  bytesLeft: number;
+}
 
-/** The wasm module string literals of the page's scripts that name the escaped magic. */
-export function scanForWasmStringLiterals(
-  sources: Array<{ body: string }>,
-  findLiterals: WasmStringLiteralFinder,
-): Uint8Array[] {
+// The distinct string and template literals of the page's scripts whose value is a wasm binary,
+// as bytes, in source order. This is a lexical scan, not a parse: a literal in a comment counts
+// too. It costs bake budget and can hide a real literal, but never yields wrong bytes, because the
+// bake validates each module and the page matches it by sha256.
+export function scanForWasmStringLiterals(sources: Array<{ body: string }>): Uint8Array[] {
   if (!sources.some(({ body }) => !!body && body.indexOf("WebAssembly") !== -1)) return [];
-  const found: Uint8Array[] = [];
-  let bytes = 0;
+  const scan: StringWasmScan = {
+    found: [],
+    seen: new Set(),
+    bytesLeft: MAX_STRING_WASM_SCAN_BYTES,
+  };
   for (const { body } of sources) {
-    if (found.length >= MAX_STRING_WASM_SCAN_LITERALS) break;
+    if (scan.found.length >= MAX_STRING_WASM_SCAN_LITERALS) break;
+    if (scan.bytesLeft < MIN_WASM_BYTES) break;
     if (!body || body.length > MAX_STRING_WASM_SCAN_CHARS) continue;
-    if (!STRING_WASM_MAGIC_RE.test(body)) continue;
-    let literals: Uint8Array[];
-    try {
-      literals = findLiterals(
-        body,
-        MAX_STRING_WASM_SCAN_LITERALS - found.length,
-        MAX_STRING_WASM_SCAN_BYTES - bytes,
-      );
-    } catch {
-      continue;
-    }
-    for (const literal of literals) {
-      bytes += literal.length;
-      found.push(literal);
-    }
+    scanScriptForWasmStrings(body, scan);
   }
-  return found;
+  return scan.found;
+}
+
+// Stops at the literal cap, and skips a literal longer than the bytes left. Each quote type has its
+// own cursor at the end of its last literal, so a false start, as in a comment or a regex, hides
+// only quotes of its own type, and each character is read once per type. The closing quote can
+// open the next literal. Skipped quotes cost a bake, never wrong bytes.
+function scanScriptForWasmStrings(body: string, scan: StringWasmScan): void {
+  STRING_WASM_START_RE.lastIndex = 0;
+  const resume = new Map<number, number>();
+  let m: RegExpExecArray | null;
+  try {
+    while ((m = STRING_WASM_START_RE.exec(body)) !== null) {
+      const quote = body.charCodeAt(m.index);
+      if (m.index < (resume.get(quote) ?? 0)) continue;
+      const stop = literalStop(body, m.index);
+      resume.set(quote, stop);
+      if (body.charCodeAt(stop) !== quote) continue;
+      const value = decodeStringLiteral(body.slice(m.index + 1, stop));
+      if (value === null || !value.startsWith(WASM_MAGIC) || scan.seen.has(value)) continue;
+      if (value.length > scan.bytesLeft) continue;
+      scan.seen.add(value);
+      scan.bytesLeft -= value.length;
+      const bytes = new Uint8Array(value.length);
+      for (let i = 0; i < value.length; i++) bytes[i] = value.charCodeAt(i);
+      scan.found.push(bytes);
+      if (scan.found.length >= MAX_STRING_WASM_SCAN_LITERALS) return;
+    }
+  } catch {
+    // A match that outgrows V8's regexp stack throws; keep what was found.
+  }
+}
+
+// The index of the quote that closes the literal opened at `open`, or of the first character that
+// cannot continue it: a raw line terminator, a template substitution or the end of the script.
+function literalStop(body: string, open: number): number {
+  const quote = body.charCodeAt(open);
+  let i = open + 1;
+  while (i < body.length) {
+    const c = body.charCodeAt(i);
+    if (c === quote || c === 0x0a || c === 0x0d) return i;
+    if (quote === 0x60 && c === 0x24 && body.charCodeAt(i + 1) === 0x7b) return i;
+    if (c !== 0x5c) i += 1;
+    else i += body.charCodeAt(i + 1) === 0x0d && body.charCodeAt(i + 2) === 0x0a ? 3 : 2;
+  }
+  return body.length;
+}
+
+// The value of a literal's raw text, or null if an escape is malformed or legacy octal, or a code
+// unit is above 0xFF.
+function decodeStringLiteral(raw: string): string | null {
+  let ok = true;
+  const value = raw.replace(
+    STRING_ESCAPE_RE,
+    (_m, x?: string, u4?: string, braced?: string, zero?: string, eol?: string, c?: string) => {
+      if (eol !== undefined) return "";
+      if (zero !== undefined) return "\0";
+      if (c !== undefined) {
+        const i = "nrtbfv".indexOf(c);
+        return i < 0 ? c : "\n\r\t\b\f\v".charAt(i);
+      }
+      const hex = x ?? u4 ?? braced;
+      const unit = hex === undefined ? NaN : parseInt(hex, 16);
+      if (!(unit <= 0xff)) ok = false;
+      return ok ? String.fromCharCode(unit) : "";
+    },
+  );
+  return ok && !NON_LATIN1_RE.test(value) ? value : null;
 }
 
 interface LiteralBakeBudget {
