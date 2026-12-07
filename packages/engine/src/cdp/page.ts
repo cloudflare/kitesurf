@@ -59,6 +59,7 @@ import {
   createDom,
   extractScriptDescriptorsFromDom,
   scanDocument,
+  wasmModuleLiterals,
   type DomHandle,
 } from "../wasm.ts";
 import { prefetchExternalScripts } from "../eval/prefetch-scripts.ts";
@@ -108,7 +109,9 @@ import {
 import {
   scanForWasmUrls,
   scanForInlineWasm,
+  scanForWasmStringLiterals,
   bakeInlineWasm,
+  bakeWasmStringLiterals,
   prefetchWasmModules,
   type WasmBake,
 } from "../eval/prefetch-wasm.ts";
@@ -2445,7 +2448,10 @@ async function pushNavigateToPageScriptInner(
       const inlineWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_inline_wasm", () =>
         scanForInlineWasm(wasmScanSources),
       );
-      if (wasmUrls.length > 0 || inlineWasm.length > 0) {
+      const stringWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_wasm_strings", () =>
+        scanForWasmStringLiterals(wasmScanSources, wasmModuleLiterals),
+      );
+      if (wasmUrls.length > 0 || inlineWasm.length > 0 || stringWasm.length > 0) {
         const prefetchedWasmBake = await traceSpan(
           ctx.env.HOST_TRACER,
           "navigate.prefetch_wasm",
@@ -2471,13 +2477,21 @@ async function pushNavigateToPageScriptInner(
             { count: inlineWasm.length },
           );
         }
+        if (stringWasm.length > 0) {
+          await traceSpan(
+            ctx.env.HOST_TRACER,
+            "navigate.bake_wasm_strings",
+            () => bakeWasmStringLiterals(stringWasm, prefetchedWasmBake),
+            { count: stringWasm.length },
+          );
+        }
         const okCount = Object.keys(prefetchedWasmBake.modules).length;
         const errs = Object.entries(prefetchedWasmBake.errors)
           .map(([u, e]) => `${u}: ${e.slice(0, MAX_NAVIGATION_ERROR_PREVIEW_CHARS)}`)
           .slice(0, MAX_NAVIGATION_ERROR_SAMPLES);
         console.log(
           `[kitesurf-nav] wasm bake: discovered=${wasmUrls.length} ` +
-            `inline=${inlineWasm.length} baked=${okCount}` +
+            `inline=${inlineWasm.length} strings=${stringWasm.length} baked=${okCount}` +
             (errs.length ? ` errors=[${errs.join(" | ")}]` : ""),
         );
       }

@@ -45,6 +45,20 @@ const INLINE_WASM_B64_RE = new RegExp(
 );
 const MIN_WASM_BYTES = 8;
 
+// Wasm modules written as string literals, `"\x00\x61\x73\x6d…"`, as the wasm spec-test scripts
+// build them. The harness that compiles them is usually a different script, so the `WebAssembly`
+// gate looks at the whole page. One spec-test page has up to 2,558 such literals, about 560 KB.
+// The scan keeps twice what the bake takes, so literals that fail to validate leave room.
+const STRING_WASM_MAGIC_RE = /\\(?:x00|0)(?:\\x61|a)(?:\\x73|s)(?:\\x6[dD]|m)/;
+// Boa's parse grows the engine's wasm memory for good: by about 26 MB for the largest spec-test
+// script, 5.05 MB. The magic test keeps every other script out of wasm.
+const MAX_STRING_WASM_SCAN_CHARS = 6 * 1024 * 1024;
+const MAX_STRING_WASM_MODULES = 4096;
+const MAX_STRING_WASM_BYTES = 8 * 1024 * 1024;
+const MAX_STRING_WASM_SCAN_LITERALS = MAX_STRING_WASM_MODULES * 2;
+const MAX_STRING_WASM_SCAN_BYTES = MAX_STRING_WASM_BYTES * 2;
+const STRING_WASM_ERROR_KEY = "inline-wasm@string";
+
 function inlineWasmKey(sha256: string): string {
   return "inline-wasm:sha256:" + sha256;
 }
@@ -68,54 +82,136 @@ export function scanForInlineWasm(sources: Array<{ body: string }>): string[] {
   return found;
 }
 
-export async function bakeInlineWasm(literals: string[], bake: WasmBake): Promise<WasmBake> {
-  let totalBytes = 0;
-  for (const buf of Object.values(bake.modules)) totalBytes += buf.byteLength;
-  for (const lit of literals) {
-    const label = "inline-wasm@" + lit.slice(0, MAX_INLINE_WASM_LABEL_PREFIX_CHARS) + "…";
-    if (Object.keys(bake.modules).length >= MAX_WASM_URLS) {
-      bake.errors[label] = "skipped: wasm bake module-count cap reached";
+/** Finds a script's wasm module string literals; the engine passes core's Boa-based finder. */
+export type WasmStringLiteralFinder = (
+  source: string,
+  maxLiterals: number,
+  maxBytes: number,
+) => Uint8Array[];
+
+/** The wasm module string literals of the page's scripts that name the escaped magic. */
+export function scanForWasmStringLiterals(
+  sources: Array<{ body: string }>,
+  findLiterals: WasmStringLiteralFinder,
+): Uint8Array[] {
+  if (!sources.some(({ body }) => !!body && body.indexOf("WebAssembly") !== -1)) return [];
+  const found: Uint8Array[] = [];
+  let bytes = 0;
+  for (const { body } of sources) {
+    if (found.length >= MAX_STRING_WASM_SCAN_LITERALS) break;
+    if (!body || body.length > MAX_STRING_WASM_SCAN_CHARS) continue;
+    if (!STRING_WASM_MAGIC_RE.test(body)) continue;
+    let literals: Uint8Array[];
+    try {
+      literals = findLiterals(
+        body,
+        MAX_STRING_WASM_SCAN_LITERALS - found.length,
+        MAX_STRING_WASM_SCAN_BYTES - bytes,
+      );
+    } catch {
       continue;
     }
+    for (const literal of literals) {
+      bytes += literal.length;
+      found.push(literal);
+    }
+  }
+  return found;
+}
+
+interface LiteralBakeBudget {
+  modules: number;
+  bytes: number;
+}
+
+// Validates one literal module and records it under its digest. Returns why it was skipped, or
+// null once it is baked or was already baked.
+async function bakeLiteralModule(
+  u8: Uint8Array,
+  bake: WasmBake,
+  budget: LiteralBakeBudget,
+): Promise<string | null> {
+  if (budget.modules <= 0) return "skipped: wasm bake module-count cap reached";
+  if (u8.length < MIN_WASM_BYTES) return "skipped: shorter than the wasm preamble";
+  if (u8.length > budget.bytes) return "skipped: total .wasm bake budget exceeded";
+  const whole = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength;
+  const buf = whole && u8.buffer instanceof ArrayBuffer ? u8.buffer : u8.slice().buffer;
+  try {
+    if (
+      typeof WebAssembly !== "undefined" &&
+      typeof WebAssembly.validate === "function" &&
+      !WebAssembly.validate(buf)
+    ) {
+      return "skipped: failed WebAssembly.validate";
+    }
+  } catch {}
+  const sha = await sha256Hex(buf);
+  const key = inlineWasmKey(sha);
+  if (Object.prototype.hasOwnProperty.call(bake.modules, key)) return null;
+  const bytes = new Uint8Array(buf);
+  const entry: WasmBakeManifestEntry = {
+    size: buf.byteLength,
+    sha256: sha,
+    head16: b64(bytes.subarray(0, 16)),
+    tail16: b64(bytes.subarray(Math.max(0, bytes.length - 16))),
+  };
+  if (buf.byteLength <= TINY_MODULE_MAX_BYTES) entry.bytesB64 = b64(bytes);
+  bake.modules[key] = buf;
+  bake.manifest[key] = entry;
+  budget.modules--;
+  budget.bytes -= buf.byteLength;
+  return null;
+}
+
+function bakedBytes(bake: WasmBake): number {
+  let total = 0;
+  for (const buf of Object.values(bake.modules)) total += buf.byteLength;
+  return total;
+}
+
+export async function bakeInlineWasm(literals: string[], bake: WasmBake): Promise<WasmBake> {
+  const budget: LiteralBakeBudget = {
+    modules: MAX_WASM_URLS - Object.keys(bake.modules).length,
+    bytes: MAX_TOTAL_WASM_BYTES - bakedBytes(bake),
+  };
+  for (const lit of literals) {
+    const label = "inline-wasm@" + lit.slice(0, MAX_INLINE_WASM_LABEL_PREFIX_CHARS) + "…";
     try {
       const bin = atob(lit);
-      if (bin.length < MIN_WASM_BYTES) {
-        bake.errors[label] = "skipped: shorter than the wasm preamble";
-        continue;
-      }
-      if (bin.length > MAX_TOTAL_WASM_BYTES - totalBytes) {
-        bake.errors[label] = "skipped: total .wasm bake budget exceeded";
-        continue;
-      }
       const u8 = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-      const buf = u8.buffer;
-      try {
-        if (
-          typeof WebAssembly !== "undefined" &&
-          typeof WebAssembly.validate === "function" &&
-          !WebAssembly.validate(buf)
-        ) {
-          bake.errors[label] = "skipped: failed WebAssembly.validate";
-          continue;
-        }
-      } catch {}
-      const sha = await sha256Hex(buf);
-      const key = inlineWasmKey(sha);
-      if (Object.prototype.hasOwnProperty.call(bake.modules, key)) continue;
-      const entry: WasmBakeManifestEntry = {
-        size: buf.byteLength,
-        sha256: sha,
-        head16: b64(u8.subarray(0, 16)),
-        tail16: b64(u8.subarray(Math.max(0, u8.length - 16))),
-      };
-      if (buf.byteLength <= TINY_MODULE_MAX_BYTES) entry.bytesB64 = b64(u8);
-      bake.modules[key] = buf;
-      bake.manifest[key] = entry;
-      totalBytes += buf.byteLength;
+      const skipped = await bakeLiteralModule(u8, bake, budget);
+      if (skipped) bake.errors[label] = skipped;
     } catch (err) {
       bake.errors[label] = err instanceof Error ? err.message : String(err);
     }
+  }
+  return bake;
+}
+
+/** Bakes wasm string literals; skips are summed under one error entry, not one per literal. */
+export async function bakeWasmStringLiterals(
+  literals: Uint8Array[],
+  bake: WasmBake,
+): Promise<WasmBake> {
+  const budget: LiteralBakeBudget = {
+    modules: MAX_STRING_WASM_MODULES,
+    bytes: Math.min(MAX_STRING_WASM_BYTES, MAX_TOTAL_WASM_BYTES - bakedBytes(bake)),
+  };
+  const skips = new Map<string, number>();
+  for (const lit of literals) {
+    let skipped: string | null;
+    try {
+      skipped = await bakeLiteralModule(lit, bake, budget);
+    } catch (err) {
+      skipped = err instanceof Error ? err.message : String(err);
+    }
+    if (skipped) skips.set(skipped, (skips.get(skipped) ?? 0) + 1);
+  }
+  if (skips.size > 0) {
+    bake.errors[STRING_WASM_ERROR_KEY] = [...skips]
+      .map(([reason, count]) => `${count}× ${reason}`)
+      .join("; ");
   }
   return bake;
 }
