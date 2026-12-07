@@ -2016,10 +2016,7 @@ function dispatchWindowUnload(): void {
 }
 
 setInlineHandlerGate(inlineHandlerAllowed);
-setEventListenerGate(
-  () => !state.scriptExecutionDisabled,
-  () => state.scriptExecutionDisabled && state.cdpEvalDepth > 0,
-);
+setEventListenerGate(() => !state.scriptExecutionDisabled);
 
 function compileEventAttribute(element: any, handlerName: string): void {
   try {
@@ -3627,14 +3624,11 @@ function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
   } catch {}
 }
 
-// Runs only in a fresh navigate isolate before page code exists, so cdpEvalDepth is unreachable
-// from untrusted page scripts.
 async function runPreNavBucket(
   bundleExec: string[],
   scriptStartedAt: number,
   nowMs: () => number,
 ): Promise<void> {
-  state.cdpEvalDepth++;
   try {
     const mod = await import("./__ks_user_pre_nav.js");
     const run = (mod && mod.default && mod.default.run) || mod.run;
@@ -3655,8 +3649,6 @@ async function runPreNavBucket(
       text: "Uncaught",
     });
     console.error("[kitesurf] pre-nav bucket threw: " + detail);
-  } finally {
-    state.cdpEvalDepth--;
   }
 }
 
@@ -5336,7 +5328,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       const thisValue = thisObjectId !== null ? lookupHandle(thisObjectId) : undefined;
       let frameResult: EvalResultBody;
-      state.cdpEvalDepth++;
       try {
         const boaResult = await ks_call_cdp_in_frame(
           functionSource,
@@ -5352,8 +5343,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         frameResult = packException(
           boaError instanceof Error ? boaError : new Error(String(boaError)),
         );
-      } finally {
-        state.cdpEvalDepth--;
       }
       return drainEvalResult(frameResult);
     }
@@ -5366,13 +5355,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       const thisValue =
         thisObjectId !== null ? (lookupHandle(thisObjectId) ?? globalThis) : globalThis;
-      state.cdpEvalDepth++;
-      let value;
-      try {
-        value = pageFunction.apply(thisValue, decodeArgSpecs());
-      } finally {
-        state.cdpEvalDepth--;
-      }
+      let value = pageFunction.apply(thisValue, decodeArgSpecs());
       if (awaitPromise && value && typeof value.then === "function") {
         value = await value;
       }
@@ -5386,7 +5369,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ) {
         const thisValue =
           thisObjectId !== null ? (lookupHandle(thisObjectId) ?? globalThis) : globalThis;
-        state.cdpEvalDepth++;
         try {
           const boaResult = await ks_call_cdp(
             functionSource,
@@ -5400,8 +5382,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           result = packException(
             boaError instanceof Error ? boaError : new Error(String(boaError)),
           );
-        } finally {
-          state.cdpEvalDepth--;
         }
       } else {
         result = packException(error);

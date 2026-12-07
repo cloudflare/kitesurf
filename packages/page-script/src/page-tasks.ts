@@ -41,6 +41,7 @@ const nativeTimeOrigin =
     : 0;
 
 const rafQueue = new Map<number, (ts: number) => void>();
+const rafQueuedWhileDisabled = new Set<number>();
 let rafNextId = 1;
 let rafTimer: ReturnType<typeof setTimeout> | null = null;
 let activeTimerDeadline: number | undefined;
@@ -162,7 +163,8 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     const callback = rafQueue.get(id);
     if (callback === undefined) continue;
     rafQueue.delete(id);
-    if (state.scriptExecutionDisabled) continue;
+    const queuedWhileDisabled = rafQueuedWhileDisabled.delete(id);
+    if (state.scriptExecutionDisabled && !queuedWhileDisabled) continue;
     try {
       callback(frameTimestamp);
       callbacksRun++;
@@ -395,6 +397,8 @@ function scheduleWheelTimer(
   const id = timerWheelNextId;
   timerWheelNextId = id === MAX_PAGE_TIMER_ID ? FIRST_PAGE_TIMER_ID : id + 1;
   const due = nativeTimerNow() + delay;
+  // Page code cannot run while scripts are disabled, so timers scheduled then originate from CDP
+  // evaluation or engine hooks and must keep running for client automation pollers.
   const timerEntry = {
     id,
     order: timerWheelNextOrder++,
@@ -403,7 +407,7 @@ function scheduleWheelTimer(
     due,
     delay,
     repeats,
-    internal,
+    internal: internal || state.scriptExecutionDisabled,
   };
   timerWheel.set(id, timerEntry);
   pushTimerWheelEntry(timerEntry);
@@ -801,6 +805,7 @@ export function installPageTaskGlobals(
       const id = rafNextId++;
       const wasQueueEmpty = rafQueue.size === 0;
       rafQueue.set(id, callback);
+      if (state.scriptExecutionDisabled) rafQueuedWhileDisabled.add(id);
       if (wasQueueEmpty) {
         rafNextFrameAt = Date.now() + RAF_FRAME_MS;
         notePaintWake();
@@ -810,6 +815,7 @@ export function installPageTaskGlobals(
     };
     globalThis.cancelAnimationFrame = (id) => {
       rafQueue.delete(id);
+      rafQueuedWhileDisabled.delete(id);
     };
   }
 }

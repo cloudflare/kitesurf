@@ -53,7 +53,7 @@ type ObserverInstance = {
   _thresholds: readonly number[];
   _delay: number;
   _trackVisibility: boolean;
-  _cdpCreated: boolean;
+  _createdWhileDisabled: boolean;
   _check: (target: any, resolve: boolean) => void;
   _checkAll: (resolve: boolean) => void;
   takeRecords: () => any[];
@@ -333,12 +333,12 @@ function queueTask(callback: () => void): void {
 }
 
 function observerAllowed(observer: ObserverInstance): boolean {
-  return !state.scriptExecutionDisabled || observer._cdpCreated;
+  return !state.scriptExecutionDisabled || observer._createdWhileDisabled;
 }
 
-function hasCdpActiveObservers(): boolean {
+function hasExemptActiveObservers(): boolean {
   for (const observer of active) {
-    if (observer._cdpCreated) return true;
+    if (observer._createdWhileDisabled) return true;
   }
   return false;
 }
@@ -349,7 +349,7 @@ function poll(resetGate = true): void {
   const tick = () => {
     timer = null;
     if (active.size === 0) return;
-    if (!state.scriptExecutionDisabled || hasCdpActiveObservers()) {
+    if (!state.scriptExecutionDisabled || hasExemptActiveObservers()) {
       recheckIntersectionObservers("poll");
     }
     timer = schedule(tick, POLL_INTERVAL_MS);
@@ -553,9 +553,9 @@ export function installIntersectionObserver(
       _thresholds: { configurable: true, value: thresholdValues },
       _delay: { configurable: true, value: delay },
       _trackVisibility: { configurable: true, value: trackVisibility },
-      _cdpCreated: {
+      _createdWhileDisabled: {
         configurable: true,
-        value: state.scriptExecutionDisabled && state.cdpEvalDepth > 0,
+        value: state.scriptExecutionDisabled,
       },
     });
   } as any;
