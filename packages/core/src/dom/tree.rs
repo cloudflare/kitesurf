@@ -1715,6 +1715,24 @@ impl DomHandle {
         serde_wasm_bindgen::to_value(&info).map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// An element's namespace (`""` for none), prefix (`""` for none) and local name, which
+    /// `nodeInfo` folds into one name and omits the HTML and null namespaces from.
+    #[wasm_bindgen(js_name = "elementName")]
+    pub fn element_name(&self, node_id: u32) -> Option<Vec<String>> {
+        let internal_id = self.resolve_node_id(node_id)?;
+        let doc = self.doc.try_borrow().ok()?;
+        let name = match &doc.get_node(internal_id)?.data {
+            NodeData::Element(data) => vec![
+                data.namespace().to_string(),
+                data.prefix().map_or_else(String::new, |p| p.to_string()),
+                data.name.local.to_string(),
+            ],
+            _ => return None,
+        };
+        drop(doc);
+        Some(name)
+    }
+
     #[wasm_bindgen(js_name = "childIds")]
     pub fn child_ids(&self, node_id: u32) -> Vec<u32> {
         let Some(internal_id) = self.resolve_node_id(node_id) else {

@@ -210,3 +210,58 @@ test("fetched responses keep text and parse documents from the body", async ({ p
     textOnly: true,
   });
 });
+
+test("XML responses keep namespaces and adopt into other documents", async ({ page }) => {
+  await setContent(page, "<p>x</p>", { waitUntil: "domcontentloaded" });
+  const got = await page.evaluate(async () => {
+    const load = (body: string) =>
+      new Promise<XMLHttpRequest>((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", URL.createObjectURL(new Blob([body], { type: "application/xml" })));
+        xhr.onloadend = () => resolve(xhr);
+        xhr.send();
+      });
+    const doc = (
+      await load(
+        "<tests xmlns:p='urn:p'><tree><mu xml:id='a'><rho title='t' xml:lang='en'/>" +
+          "<p:rho/></mu></tree></tests>",
+      )
+    ).responseXML!;
+    const root = doc.documentElement;
+    const tree = root.firstElementChild!;
+    const prefixed = tree.firstElementChild!.lastElementChild!;
+    const target = document.implementation.createDocument("", "");
+    const mu = target.adoptNode(tree.firstElementChild!);
+    target.appendChild(mu);
+    const result = target.evaluate(
+      "//mu[@xml:id='a']/rho[@title][@xml:lang='en']",
+      mu,
+      target.createNSResolver(mu),
+      XPathResult.ANY_TYPE,
+      null,
+    );
+    const matched = result.iterateNext();
+    const plain = target.getElementsByTagNameNS("", "rho");
+    const deep = (await load("<a>".repeat(600) + "</a>".repeat(600))).responseXML;
+    return {
+      root: [root.tagName, root.namespaceURI],
+      prefixed: [prefixed.tagName, prefixed.namespaceURI, prefixed.prefix],
+      adopted: [mu.namespaceURI, mu.getAttributeNS("http://www.w3.org/XML/1998/namespace", "id")],
+      sameNode: target.documentElement === mu,
+      matched: [plain.length, matched !== null && matched === plain[0]],
+      prefixedAdopted: target.getElementsByTagNameNS("urn:p", "rho").length,
+      deep,
+      afterDeep: (await load("<r/>")).responseXML !== null,
+    };
+  });
+  expect(got).toEqual({
+    root: ["tests", null],
+    prefixed: ["p:rho", "urn:p", "p"],
+    adopted: [null, "a"],
+    sameNode: true,
+    matched: [1, true],
+    prefixedAdopted: 1,
+    deep: null,
+    afterDeep: true,
+  });
+});

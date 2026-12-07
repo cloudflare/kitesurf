@@ -407,6 +407,60 @@ impl DomHandle {
         }
     }
 
+    /// Copies the subtree at `source_id` in `source` into this document, unattached, with every
+    /// element and attribute name's namespace and prefix. Returns the copies' element ids, the
+    /// root's first, or nothing when the node is missing or not an element.
+    #[wasm_bindgen(js_name = "importSubtree")]
+    pub fn import_subtree(&self, source: &DomHandle, source_id: u32) -> Vec<u32> {
+        let Some(source_root) = source.resolve_node_id(source_id) else {
+            return Vec::new();
+        };
+        let (Ok(from), Ok(mut to)) = (source.doc.try_borrow(), self.doc.try_borrow_mut()) else {
+            return Vec::new();
+        };
+        if !matches!(
+            from.get_node(source_root).map(|n| &n.data),
+            Some(NodeData::Element(_))
+        ) {
+            return Vec::new();
+        }
+        let mut mutr = to.mutate();
+        let mut elements = Vec::new();
+        // An explicit stack, so a deeply nested subtree cannot overflow the wasm stack.
+        let mut pending: Vec<(NodeId, Option<NodeId>)> = vec![(source_root, None)];
+        while let Some((from_id, parent)) = pending.pop() {
+            let Some(node) = from.get_node(from_id) else {
+                continue;
+            };
+            let id = match &node.data {
+                NodeData::Element(data) => {
+                    let name = QualName::new(
+                        data.prefix().cloned(),
+                        data.namespace().clone(),
+                        data.name.local.clone(),
+                    );
+                    let id = mutr.create_element(name, data.attrs().to_vec());
+                    elements.push(id);
+                    id
+                }
+                NodeData::Text(text) => mutr.create_text_node(&text.content),
+                NodeData::Comment { contents } => mutr.create_comment_node(contents),
+                _ => continue,
+            };
+            if let Some(parent) = parent {
+                mutr.append_children(parent, &[id]);
+            }
+            pending.extend(node.children().iter().rev().map(|child| (child, Some(id))));
+        }
+        drop(mutr);
+        drop(to);
+        drop(from);
+        elements
+            .into_iter()
+            .map(|id| self.external_node_id(id))
+            .collect()
+    }
+
     #[wasm_bindgen(js_name = "deepCloneNode")]
     pub fn deep_clone_node(&self, node_id: u32) -> u32 {
         let Some(source_id) = self.resolve_node_id(node_id) else {

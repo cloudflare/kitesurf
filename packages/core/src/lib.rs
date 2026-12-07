@@ -745,10 +745,22 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        use blitz_traits::shell::Viewport;
         let _ks_span =
             tracing::info_span!("wasm.parse_document", html_bytes = html.len()).entered();
+        Self::build_with(base_url, scripting, viewport_w, viewport_h, |config| {
+            parse_html_document(html, config, scripting)
+        })
+    }
 
+    /// A handle for the document `parse` builds from the handle's configuration.
+    pub(crate) fn build_with(
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+        parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
+    ) -> DomHandle {
+        use blitz_traits::shell::Viewport;
         let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
 
         let resolved_base = match url::Url::parse(base_url) {
@@ -769,7 +781,7 @@ impl DomHandle {
             dims_only_images: DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
             ..Default::default()
         };
-        let mut doc = parse_html_document(html, config, scripting);
+        let mut doc = parse(config);
         doc.shrink_node_storage();
         if let Some(sheet) = tty_ua_sheet() {
             doc.add_user_agent_stylesheet(sheet);

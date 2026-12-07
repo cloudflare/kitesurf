@@ -64,7 +64,10 @@ import {
   nodeListCache,
   nodeListGetters,
   parsedHandle,
+  parsedHandleExactNames,
   registerParsedHandle,
+  unregisterParsedHandle,
+  weakSetContains,
 } from "./registries.js";
 import { getInternalState } from "./internal-state.js";
 import type { DocumentFragmentImpl, NodeListCls } from "./collections.js";
@@ -365,9 +368,30 @@ function copyOneNodeAcross(
   return null;
 }
 
+// Copies an XML element's subtree into the live document with each name's namespace and prefix.
+// A live wrapper reads a name outside the HTML namespace from elemNs, so each copy that has one
+// gets an entry there, as createElementNS gives it. Null for a node that is not an element.
+function importXmlSubtree(sourceDom: DomHandle, sourceId: number): number | null {
+  const ids = dom.importSubtree(sourceDom, sourceId);
+  if (ids.length === 0) return null;
+  for (const id of ids) {
+    const name = dom.elementName(id);
+    if (!name) continue;
+    const [ns, prefix, local] = name;
+    if (ns === HTML_NS && !prefix) continue;
+    elemNs.set(id, { qname: prefix ? prefix + ":" + local : local, ns: ns || null, viaNS: true });
+    fastpathMarkSpecial(id);
+  }
+  return ids[0] ?? null;
+}
+
 // A deep copy of `sourceId`'s subtree in `destDom`, built with an explicit stack so a deeply
 // nested parsed document cannot overflow the call stack. Skipped node types drop their subtree.
 function copyNodeAcross(sourceDom: DomHandle, sourceId: number, destDom: DomHandle): number | null {
+  if (destDom === dom && weakSetContains(parsedHandleExactNames, sourceDom)) {
+    const copied = importXmlSubtree(sourceDom, sourceId);
+    if (copied !== null) return copied;
+  }
   const rootId = copyOneNodeAcross(sourceDom, sourceId, destDom);
   if (rootId === null) return null;
   const pending: Array<[number, number]> = [[sourceId, rootId]];
@@ -394,6 +418,7 @@ export function adoptIntoDom(
   if (!sourceDom || sourceDom === destDom) return;
   // wasm-bindgen converts a node id argument to a number; do it here.
   const sourceId = Number(wrapper._id);
+  const exactNames = weakSetContains(parsedHandleExactNames, sourceDom);
   const newId = copyNodeAcross(sourceDom, sourceId, destDom);
   if (newId === null) return;
   // Adoption moves the node out of its old tree. Leaving it there made
@@ -406,6 +431,12 @@ export function adoptIntoDom(
   wrapper._id = newId;
   nodeListCache.delete(wrapper);
   if (destDom === dom) {
+    if (exactNames && !NodeBase.prototype.isPrototypeOf(wrapper)) {
+      becomeLiveWrapper(wrapper, newId);
+      adoptedWrapperIds.add(newId);
+      if (destOwnerDoc !== undefined) stampOwnerDocument(wrapper, destOwnerDoc);
+      return;
+    }
     if (wrapper instanceof NodeBase) cache.set(newId, wrapper);
     adoptedWrapperIds.add(newId);
   }
@@ -415,6 +446,20 @@ export function adoptIntoDom(
     const adoptable: AdoptableNode = wrapper;
     adoptable.ownerDocument = destOwnerDoc;
   }
+}
+
+// Turns a parser-owned wrapper into the live wrapper of its copy at `id`, so the adopted node
+// keeps its identity and gets the live element's full surface, as a browser's adopted node does.
+// Its own fields would shadow the live class's getters, so they go before the live ones come in.
+function becomeLiveWrapper(wrapper: object, id: number): void {
+  cache.delete(id);
+  const live = nodeFor(id);
+  if (!live) return;
+  unregisterParsedHandle(wrapper);
+  for (const key of Reflect.ownKeys(wrapper)) Reflect.deleteProperty(wrapper, key);
+  Object.setPrototypeOf(wrapper, Object.getPrototypeOf(live));
+  Object.assign(wrapper, live);
+  cache.set(id, wrapper as NodeBase);
 }
 
 // The clone of a node inside a tree: cloneNode answers a DetachedDocument

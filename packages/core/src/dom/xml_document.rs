@@ -2,11 +2,16 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! The document an XMLHttpRequest XML response parses into, decoded and checked for
-//! well-formedness from the response's bytes, so the page never holds the body as a string.
+//! The document an XMLHttpRequest XML response parses into. The response's bytes are decoded,
+//! parsed by roxmltree, which rejects markup that is not well-formed, and its tree is copied into
+//! a Blitz document with each name's namespace and prefix, so the page never holds the body.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use blitz_dom::node::Attribute;
+use blitz_dom::{BaseDocument, DocumentConfig, LocalName, Namespace, NodeId, Prefix, QualName};
+use blitz_html::{HtmlDocument, HtmlProvider};
 use encoding_rs::{Encoding, UTF_8};
 use usvg::roxmltree;
 use wasm_bindgen::prelude::*;
@@ -20,6 +25,7 @@ pub struct XmlDocument {
     handle: DomHandle,
     encoding: &'static Encoding,
     doctype: Option<Doctype>,
+    exact_names: bool,
 }
 
 // wasm-bindgen requires this marker for `into_handle`, which takes the result by value. The
@@ -44,14 +50,28 @@ impl XmlDocument {
     pub fn parse(bytes: &[u8], charset: Option<String>, base_url: &str) -> Option<XmlDocument> {
         let (encoding, text) = decode(bytes, charset.as_deref())?;
         let doctype = leading_doctype(&text);
-        if !is_well_formed(&text, doctype.as_ref()) {
-            return None;
-        }
+        let (handle, exact_names) = match parse_tree(&text, doctype.as_ref())? {
+            Parsed::Tree(tree) => {
+                let handle = DomHandle::build_with(base_url, false, 1280, 720, |config| {
+                    build_document(&tree, config)
+                });
+                (handle, true)
+            }
+            Parsed::Unchecked => (DomHandle::new(&text, base_url), false),
+        };
         Some(XmlDocument {
-            handle: DomHandle::new(&text, base_url),
+            handle,
             encoding,
             doctype,
+            exact_names,
         })
+    }
+
+    /// Whether the document's elements and attributes carry the namespaces and prefixes the
+    /// markup gives them. A document roxmltree could not finish comes from the forgiving parser.
+    #[wasm_bindgen(getter, js_name = "exactNames")]
+    pub fn exact_names(&self) -> bool {
+        self.exact_names
     }
 
     /// The name of the encoding the body was decoded with.
@@ -145,20 +165,276 @@ fn pseudo_attribute<'a>(decl: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     Some(&rest[..end])
 }
 
-/// Whether `text` is a well-formed XML document. An undeclared entity is no error when the
-/// doctype names an external subset, which Kitesurf never reads, unless the document is
-/// standalone (XML 1.0, WFC: Entity Declared); the parser stops there, so the rest goes unchecked.
-pub(crate) fn is_well_formed(text: &str, doctype: Option<&Doctype>) -> bool {
+pub(crate) enum Parsed<'input> {
+    Tree(roxmltree::Document<'input>),
+    /// Well-formed as far as roxmltree read, which stopped at an entity it cannot resolve.
+    Unchecked,
+}
+
+/// `text` as an XML document, or `None` when it is not well-formed. An undeclared entity is no
+/// error when the doctype names an external subset, which Kitesurf never reads, unless the
+/// document is standalone (XML 1.0, WFC: Entity Declared); roxmltree stops there, so the rest
+/// goes unchecked and the forgiving parser builds the document.
+pub(crate) fn parse_tree<'input>(
+    text: &'input str,
+    doctype: Option<&Doctype>,
+) -> Option<Parsed<'input>> {
+    if nesting_bound(text) > MAX_NESTING {
+        return None;
+    }
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..Default::default()
     };
     match roxmltree::Document::parse_with_options(text, options) {
-        Ok(_) => true,
-        Err(roxmltree::Error::UnknownEntityReference(..)) => {
-            doctype.is_some_and(|d| d.external) && !is_standalone(text)
+        Ok(tree) => Some(Parsed::Tree(tree)),
+        Err(roxmltree::Error::UnknownEntityReference(..))
+            if doctype.is_some_and(|d| d.external) && !is_standalone(text) =>
+        {
+            Some(Parsed::Unchecked)
         }
-        Err(_) => false,
+        Err(_) => None,
+    }
+}
+
+/// The deepest nesting parsed; deeper markup gives no document, as Chrome's parser does past
+/// 5000 levels. roxmltree recurses once per level, and a page isolate's stack ran out between
+/// 1536 and 1792 levels, so this keeps room for the JS frames below the call.
+pub(crate) const MAX_NESTING: usize = 512;
+
+/// An upper bound on how deep roxmltree nests for `text`: the open elements in the body, plus
+/// every `<` in a literal of the internal subset, since an entity's replacement text nests
+/// where it is referenced. Comments, CDATA and processing instructions are skipped.
+pub(crate) fn nesting_bound(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let skip_past = |from: usize, end: &[u8]| {
+        bytes[from..]
+            .windows(end.len())
+            .position(|w| w == end)
+            .map_or(bytes.len(), |at| from + at + end.len())
+    };
+    let (mut depth, mut deepest, mut in_literals) = (0usize, 0usize, 0usize);
+    let mut i = 0;
+    while let Some(at) = bytes[i..].iter().position(|&b| b == b'<') {
+        i += at;
+        let rest = &bytes[i..];
+        if rest.starts_with(b"<!--") {
+            i = skip_past(i + 4, b"-->");
+        } else if rest.starts_with(b"<![CDATA[") {
+            i = skip_past(i + 9, b"]]>");
+        } else if rest.starts_with(b"<?") {
+            i = skip_past(i + 2, b"?>");
+        } else if rest.starts_with(b"<!") {
+            let (end, literal_tags) = doctype_extent(bytes, i);
+            in_literals += literal_tags;
+            i = end;
+        } else if rest.starts_with(b"</") {
+            depth = depth.saturating_sub(1);
+            i = skip_past(i + 2, b">");
+        } else {
+            let (end, self_closing) = start_tag_extent(bytes, i);
+            if !self_closing {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            i = end;
+        }
+    }
+    deepest + in_literals
+}
+
+/// The end of the start tag at `start`, past its `>`, and whether it closes itself. Quoted
+/// attribute values may hold `>` and `/`.
+fn start_tag_extent(bytes: &[u8], start: usize) -> (usize, bool) {
+    let mut quote = None;
+    for (i, &b) in bytes.iter().enumerate().skip(start + 1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return (i + 1, bytes[i - 1] == b'/'),
+            None => {}
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// The end of the `<!…>` declaration at `start`, past its `>`, and the number of `<` in its
+/// quoted literals. Comments and processing instructions in an internal subset are skipped, so
+/// a quote in them does not open a literal.
+fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
+    let (mut quote, mut brackets, mut tags) = (None, 0usize, 0usize);
+    let mut i = start + 2;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => tags += usize::from(b == b'<'),
+            None if bytes[i..].starts_with(b"<!--") || bytes[i..].starts_with(b"<?") => {
+                let end: &[u8] = if bytes[i + 1] == b'!' { b"-->" } else { b"?>" };
+                i = bytes[i + 2..]
+                    .windows(end.len())
+                    .position(|w| w == end)
+                    .map_or(bytes.len(), |at| i + 2 + at + end.len());
+                continue;
+            }
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'[' => brackets += 1,
+            None if b == b']' => brackets = brackets.saturating_sub(1),
+            None if b == b'>' && brackets == 0 => return (i + 1, tags),
+            None => {}
+        }
+        i += 1;
+    }
+    (bytes.len(), tags)
+}
+
+/// Copies roxmltree's tree into a new document. Processing instructions are dropped: Blitz
+/// has no node for them. Text outside the root element is only whitespace, which XML drops.
+fn build_document(tree: &roxmltree::Document, mut config: DocumentConfig) -> HtmlDocument {
+    // Markup set later through innerHTML still parses as HTML, as in a DOMParser XML document.
+    config.html_parser_provider = Some(Arc::new(HtmlProvider));
+    let mut doc = BaseDocument::new(config);
+    let mut mutr = doc.mutate();
+    let document_id = mutr.doc.root_node().id();
+    let source = tree.input_text();
+    // An explicit stack, so a deeply nested document cannot overflow the wasm stack.
+    let mut pending: Vec<(roxmltree::Node, NodeId)> = tree
+        .root()
+        .children()
+        .rev()
+        .map(|child| (child, document_id))
+        .collect();
+    while let Some((node, parent_id)) = pending.pop() {
+        let id = match node.node_type() {
+            roxmltree::NodeType::Element => {
+                let name = element_name(source, &node);
+                mutr.create_element(name, element_attributes(source, &node))
+            }
+            roxmltree::NodeType::Text if parent_id != document_id => {
+                mutr.create_text_node(node.text().unwrap_or_default())
+            }
+            roxmltree::NodeType::Comment => {
+                mutr.create_comment_node(node.text().unwrap_or_default())
+            }
+            _ => continue,
+        };
+        mutr.append_children(parent_id, &[id]);
+        pending.extend(node.children().rev().map(|child| (child, id)));
+    }
+    drop(mutr);
+    HtmlDocument::from(doc)
+}
+
+fn namespace(uri: Option<&str>) -> Namespace {
+    uri.map(Namespace::from).unwrap_or_default()
+}
+
+/// The prefix of the qualified name in `source` at `at`, checked against the parsed local name.
+/// `None` when the name has no prefix or `at` does not point at it, as for an element that an
+/// entity's replacement text declared.
+fn source_prefix<'a>(source: &'a str, at: usize, local: &str) -> Option<Option<&'a str>> {
+    let rest = source.get(at..)?;
+    let end = rest
+        .find(|c: char| is_xml_space_char(c) || matches!(c, '/' | '>' | '='))
+        .unwrap_or(rest.len());
+    match rest[..end].split_once(':') {
+        Some((prefix, name)) if name == local => Some(Some(prefix)),
+        None if &rest[..end] == local => Some(None),
+        _ => None,
+    }
+}
+
+fn element_name(source: &str, node: &roxmltree::Node) -> QualName {
+    let tag = node.tag_name();
+    let prefix = source_prefix(source, node.range().start + 1, tag.name()).unwrap_or_else(|| {
+        tag.namespace()
+            .and_then(|uri| node.lookup_prefix(uri))
+            .filter(|p| !p.is_empty())
+    });
+    QualName::new(
+        prefix.map(Prefix::from),
+        namespace(tag.namespace()),
+        LocalName::from(tag.name()),
+    )
+}
+
+/// The element's attributes in source order, with its namespace declarations, which roxmltree
+/// keeps apart from them.
+fn element_attributes(source: &str, node: &roxmltree::Node) -> Vec<Attribute> {
+    let mut attributes: Vec<(usize, Attribute)> = node
+        .attributes()
+        .map(|attr| {
+            let at = attr.range_qname().start;
+            let prefix = source_prefix(source, at, attr.name()).unwrap_or_else(|| {
+                attr.namespace()
+                    .and_then(|uri| node.lookup_prefix(uri))
+                    .filter(|p| !p.is_empty())
+            });
+            let name = QualName::new(
+                prefix.map(Prefix::from),
+                namespace(attr.namespace()),
+                LocalName::from(attr.name()),
+            );
+            (at, Attribute::new(name, attr.value()))
+        })
+        .collect();
+    for (at, prefix) in namespace_declarations(source, node.range().start) {
+        let value = node.lookup_namespace_uri(prefix).unwrap_or_default();
+        let name = match prefix {
+            Some(prefix) => QualName::new(
+                Some(Prefix::from("xmlns")),
+                Namespace::from(XMLNS_NS),
+                LocalName::from(prefix),
+            ),
+            None => QualName::new(None, Namespace::from(XMLNS_NS), LocalName::from("xmlns")),
+        };
+        attributes.push((at, Attribute::new(name, value)));
+    }
+    attributes.sort_by_key(|(at, _)| *at);
+    attributes.into_iter().map(|(_, attr)| attr).collect()
+}
+
+const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+
+/// The namespace declarations in the start tag at `start`, with their offsets: `None` for
+/// `xmlns`, the prefix for `xmlns:prefix`. The tag is well-formed, so quotes always close.
+fn namespace_declarations(source: &str, start: usize) -> Vec<(usize, Option<&str>)> {
+    let mut found = Vec::new();
+    let Some(tag) = source.get(start..).and_then(|s| s.strip_prefix('<')) else {
+        return found;
+    };
+    let bytes = tag.as_bytes();
+    let mut i = bytes
+        .iter()
+        .position(|&b| is_xml_space(b) || b == b'/' || b == b'>')
+        .unwrap_or(bytes.len());
+    loop {
+        while i < bytes.len() && is_xml_space(bytes[i]) {
+            i += 1;
+        }
+        if i >= bytes.len() || matches!(bytes[i], b'/' | b'>') {
+            return found;
+        }
+        let name_start = i;
+        while i < bytes.len() && !is_xml_space(bytes[i]) && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        if name == "xmlns" {
+            found.push((start + 1 + name_start, None));
+        } else if let Some(prefix) = name.strip_prefix("xmlns:") {
+            found.push((start + 1 + name_start, Some(prefix)));
+        }
+        let Some(quote_at) = bytes[i..].iter().position(|&b| b == b'"' || b == b'\'') else {
+            return found;
+        };
+        let quote = bytes[i + quote_at];
+        let value_start = i + quote_at + 1;
+        let Some(len) = bytes[value_start..].iter().position(|&b| b == quote) else {
+            return found;
+        };
+        i = value_start + len + 1;
     }
 }
 
