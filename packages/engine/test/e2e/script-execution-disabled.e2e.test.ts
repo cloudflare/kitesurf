@@ -278,3 +278,85 @@ test("CSP-refused inline handler logs once across repeated clicks", async ({ pag
 
   expect(errors).toHaveLength(1);
 });
+
+test("setInterval pauses while scripts are disabled and resumes on re-enable", async ({ page }) => {
+  await setContent(
+    page,
+    `<!doctype html><html><body>
+      <script>
+        window.__count = 0;
+        window.__cleared = 0;
+        window.__timeoutFired = false;
+        setInterval(() => { window.__count++; }, 0);
+        window.__clearedId = setInterval(() => { window.__cleared++; }, 0);
+      </script>
+    </body></html>`,
+  );
+
+  await page.setJavaScriptEnabled(false);
+  const atDisable = await page.evaluate(() => {
+    clearInterval(Reflect.get(window, "__clearedId") as number);
+    setTimeout(() => {
+      Reflect.set(window, "__timeoutFired", true);
+    }, 0);
+    return {
+      count: Reflect.get(window, "__count") as number,
+      cleared: Reflect.get(window, "__cleared") as number,
+    };
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const afterPause = await page.evaluate(() => ({
+    count: Reflect.get(window, "__count") as number,
+    cleared: Reflect.get(window, "__cleared") as number,
+    timeoutFired: Reflect.get(window, "__timeoutFired") as boolean,
+  }));
+  expect(afterPause).toEqual({
+    count: atDisable.count,
+    cleared: atDisable.cleared,
+    timeoutFired: false,
+  });
+
+  await page.setJavaScriptEnabled(true);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const afterResume = await page.evaluate(() => ({
+    count: Reflect.get(window, "__count") as number,
+    cleared: Reflect.get(window, "__cleared") as number,
+    timeoutFired: Reflect.get(window, "__timeoutFired") as boolean,
+  }));
+  expect(afterResume.count).toBeGreaterThan(atDisable.count);
+  expect(afterResume.cleared).toBe(atDisable.cleared);
+  expect(afterResume.timeoutFired).toBe(false);
+});
+
+test("evaluateOnNewDocument still runs on navigation when scripts are disabled", async ({
+  page,
+}) => {
+  await page.evaluateOnNewDocument(() => {
+    Reflect.set(globalThis, "__preNav", "ran");
+  });
+  await page.setJavaScriptEnabled(false);
+  await page.goto(
+    `data:text/html,${encodeURIComponent(
+      "<!doctype html><html><body><p>x</p><script>window.__pageRan = true;</script></body></html>",
+    )}`,
+  );
+
+  const result = await page.evaluate(() => ({
+    preNav: Reflect.get(globalThis, "__preNav") ?? "absent",
+    pageRan: Reflect.get(globalThis, "__pageRan") ?? false,
+  }));
+  expect(result).toEqual({ preNav: "ran", pageRan: false });
+});
+
+test("evaluateOnNewDocument still runs on initial about:blank when scripts are disabled", async ({
+  page,
+}) => {
+  await page.evaluateOnNewDocument(() => {
+    Reflect.set(globalThis, "__preNav", "ran");
+  });
+  await page.setJavaScriptEnabled(false);
+
+  const result = await page.evaluate(() => Reflect.get(globalThis, "__preNav") ?? "absent");
+  expect(result).toBe("ran");
+});

@@ -432,6 +432,7 @@ export function getOrCreatePageScript({
         .filter(([, baked]) => typeof baked !== "string")
         .map(([url]) => url)
     : [];
+  const hasPreNav = !!(scriptBundle && scriptBundle.preNavSource);
   const hasClassicRegular = !!(scriptBundle && scriptBundle.classicRegularSource);
   const hasClassicAsync = !!(scriptBundle && scriptBundle.classicAsyncSource);
   const csp = Array.isArray(startupInput.csp) ? startupInput.csp : [];
@@ -448,6 +449,7 @@ export const scriptDescriptors = ${JSON.stringify(scriptDescriptors)};
 export const userAgent = ${JSON.stringify(userAgent)};
 export const referrer = ${JSON.stringify(referrer)};
 export const referrerPolicy = ${JSON.stringify(referrerPolicy)};
+export const hasPreNav = ${JSON.stringify(hasPreNav)};
 export const hasClassicRegular = ${JSON.stringify(hasClassicRegular)};
 export const hasClassicAsync = ${JSON.stringify(hasClassicAsync)};
 export const moduleScriptCount = ${JSON.stringify(moduleScriptCount)};

@@ -69,6 +69,7 @@ import {
   startupCdpDebug,
   startupLagWatchdog,
   startupHasClassicAsync,
+  startupHasPreNav,
   startupHasClassicRegular,
   startupInputSnapshot,
   startupResourceDrainQuietTurns,
@@ -395,6 +396,7 @@ import {
   pumpDuePageTasks,
   pumpPageTask,
   pausePageTaskPump,
+  resumePausedIntervals,
   runAfterPendingReply,
   runPageTaskOrQueue,
   timerWheelStats,
@@ -3625,6 +3627,39 @@ function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
   } catch {}
 }
 
+// Runs only in a fresh navigate isolate before page code exists, so cdpEvalDepth is unreachable
+// from untrusted page scripts.
+async function runPreNavBucket(
+  bundleExec: string[],
+  scriptStartedAt: number,
+  nowMs: () => number,
+): Promise<void> {
+  state.cdpEvalDepth++;
+  try {
+    const mod = await import("./__ks_user_pre_nav.js");
+    const run = (mod && mod.default && mod.default.run) || mod.run;
+    if (typeof run !== "function") {
+      bundleExec.push("pre-nav:no-run-export");
+      console.error("[kitesurf] pre-nav bucket: no run() export", Object.keys(mod || {}));
+      return;
+    }
+    await run();
+    bundleExec.push("pre-nav:run-ok(ms=" + Math.round(nowMs() - scriptStartedAt) + ")");
+  } catch (error) {
+    const PRE_NAV_ERROR_DETAIL_CHARS = 200;
+    const detail = classicBucketErrorDetail(error);
+    bundleExec.push("pre-nav:threw(" + detail.slice(0, PRE_NAV_ERROR_DETAIL_CHARS) + ")");
+    pushException(error, {
+      scriptId: "bundle:pre-nav",
+      url: "/__ks_user_pre_nav.js",
+      text: "Uncaught",
+    });
+    console.error("[kitesurf] pre-nav bucket threw: " + detail);
+  } finally {
+    state.cdpEvalDepth--;
+  }
+}
+
 async function runClassicRegularBucket(
   bundleExec: string[],
   scriptStartedAt: number,
@@ -4399,7 +4434,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     emitNavigateDiagnostic("end", "shim");
     markPhase("shimMs");
-    if (fontDeferActive() && hasScriptObservers) {
+    if (
+      fontDeferActive() &&
+      hasScriptObservers &&
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled
+    ) {
       await awaitDeferredFontBytes();
     }
     emitNavigateDiagnostic("start", "regular_scripts");
@@ -4410,7 +4450,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     const useBundle =
       startupHasClassicRegular || startupHasClassicAsync || startupModuleScriptCount > 0;
 
-    if (startupHasClassicRegular || startupModuleScriptCount > 0) {
+    if (
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled &&
+      (startupHasClassicRegular || startupModuleScriptCount > 0)
+    ) {
       const CSS_CRITICAL_RESOURCE_WAIT_BUDGET_MS = 5000;
       const CSS_CRITICAL_RESOURCE_POLL_INTERVAL_MS = 25;
       const cssStart = Date.now();
@@ -4458,6 +4502,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       bundleExec.push(
         !state.sandbox.scripts ? "sandbox:scripts-disabled" : "emulation:scripts-disabled",
       );
+      if (state.sandbox.scripts && startupHasPreNav) {
+        await runPreNavBucket(bundleExec, nowMs(), nowMs);
+      }
     } else if (useBundle) {
       if (startupHasClassicRegular) {
         bundleExec.push("classic:start");
@@ -6089,10 +6136,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomSetMediaType(state, queryArgs);
       case "setScriptExecutionDisabled": {
         const nextDisabled = queryArgs.disabled === true;
-        if (state.scriptExecutionDisabled && !nextDisabled) {
-          resetInlineHandlerHydration();
-        }
+        const wasDisabled = state.scriptExecutionDisabled;
         state.scriptExecutionDisabled = nextDisabled;
+        if (wasDisabled && !nextDisabled) {
+          resetInlineHandlerHydration();
+          resumePausedIntervals();
+        }
         return {
           ok: true,
           disabled: state.scriptExecutionDisabled,

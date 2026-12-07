@@ -2148,8 +2148,6 @@ async function pushNavigateToPageScriptInner(
       cspHeaders: [...(target.docCsp ? [target.docCsp] : []), ...(docScan.metaCsp ?? [])],
       sandboxOutbound: ctx.browser.sandboxOutbound,
     });
-    if (scriptExecutionDisabled) break scriptPrep;
-    const raw = target.docScan ? docScan.scripts : extractScriptDescriptorsFromDom(target.dom);
     const preNav: ParentScriptDescriptor[] = [];
     if (ctx.browser.preNavScripts.size > 0 || target.preNavScripts.size > 0) {
       for (const source of [
@@ -2166,6 +2164,15 @@ async function pushNavigateToPageScriptInner(
         });
       }
     }
+    if (scriptExecutionDisabled) {
+      if (preNav.length > 0) {
+        scriptBundle = traceSpan(ctx.env.HOST_TRACER, "navigate.build_bundle", () =>
+          buildScriptBundle(preNav, { cdpDebug: ctx.browser.cdpDebug }),
+        );
+      }
+      break scriptPrep;
+    }
+    const raw = target.docScan ? docScan.scripts : extractScriptDescriptorsFromDom(target.dom);
     const rawWithPreNav = preNav.length > 0 ? [...preNav, ...raw] : raw;
     const scriptGate = documentGateContext(url, {
       csp: target.docCsp,
@@ -2551,7 +2558,7 @@ async function pushNavigateToPageScriptInner(
       );
     } else {
       console.log(
-        target.scriptExecutionDisabled
+        scriptExecutionDisabled
           ? "[kitesurf-nav] bundle: null (scripts disabled)"
           : "[kitesurf-nav] bundle: null (extraction/prefetch failed)",
       );

@@ -707,19 +707,17 @@ export function ensurePageScript(
         spawnKind: "blank",
         host: "",
       });
-      if (!target.scriptExecutionDisabled) {
-        for (const source of [
-          ...dctx.browser.preNavScripts.values(),
-          ...target.preNavScripts.values(),
-        ]) {
-          try {
-            await stub.evaluate(source, {});
-          } catch (err) {
-            console.warn(
-              "kitesurf: blank-page pre-nav script failed:",
-              err instanceof Error ? err.message : String(err),
-            );
-          }
+      for (const source of [
+        ...dctx.browser.preNavScripts.values(),
+        ...target.preNavScripts.values(),
+      ]) {
+        try {
+          await stub.evaluate(source, {});
+        } catch (err) {
+          console.warn(
+            "kitesurf: blank-page pre-nav script failed:",
+            err instanceof Error ? err.message : String(err),
+          );
         }
       }
       await reconcileTools(dctx, target);
