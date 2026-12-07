@@ -7131,6 +7131,7 @@
   "/domxpath/text-html-attributes.html",
   "/domxpath/text-html-elements.html",
   "/domxpath/variables-in-expression-crash.html",
+  "/domxpath/xml_xpath_runner.html",
   "/domxpath/xpath-evaluate-crash.html",
   "/domxpath/xpath-shadow-dom.html",
   "/domxpath/xpathevaluatorbase-creatensresolver.html",
