@@ -127,20 +127,6 @@ pub fn ks_import_scripts_literals(src: &str) -> Vec<String> {
     crate::js::import_scripts::import_scripts_literals(src)
 }
 
-/// The distinct wasm module string literals of a page script, for the engine to bake. The caps
-/// bound how many it returns and their total bytes.
-#[wasm_bindgen]
-pub fn ks_wasm_module_literals(
-    src: &str,
-    max_literals: usize,
-    max_bytes: usize,
-) -> Vec<js_sys::Uint8Array> {
-    crate::js::wasm_literals::wasm_module_literals(src, max_literals, max_bytes)
-        .iter()
-        .map(|bytes| js_sys::Uint8Array::from(bytes.as_slice()))
-        .collect()
-}
-
 #[wasm_bindgen]
 pub fn ks_eval_sync(src: &str) -> String {
     use boa_engine::{Context, Source};

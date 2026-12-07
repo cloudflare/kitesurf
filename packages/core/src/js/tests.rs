@@ -13,4 +13,3 @@ mod boa_bytecode_swap;
 mod boa_body_swap;
 mod boa_live_marker;
 mod import_scripts;
-mod wasm_literals;
