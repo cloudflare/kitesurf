@@ -196,6 +196,7 @@ interface WheelEntry {
 }
 
 const timerWheel = new Map<number, WheelEntry>();
+const pausedIntervals = new Map<number, WheelEntry>();
 const timerWheelHeap: WheelEntry[] = [];
 let timerWheelWake: number | null = null;
 let timerWheelWakeDue = Infinity;
@@ -383,7 +384,11 @@ function scheduleWheelTimer(
   internal = false,
 ): number {
   const delay = Math.max(0, toTimerLong(delayValue));
-  while (timerWheel.has(timerWheelNextId) || runningTimerIds.has(timerWheelNextId)) {
+  while (
+    timerWheel.has(timerWheelNextId) ||
+    runningTimerIds.has(timerWheelNextId) ||
+    pausedIntervals.has(timerWheelNextId)
+  ) {
     timerWheelNextId =
       timerWheelNextId === MAX_PAGE_TIMER_ID ? FIRST_PAGE_TIMER_ID : timerWheelNextId + 1;
   }
@@ -415,6 +420,7 @@ function scheduleWheelTimer(
 }
 
 function clearWheelTimer(id: number): boolean {
+  if (pausedIntervals.delete(id)) return true;
   if (timerWheel.delete(id)) {
     compactTimerWheelHeap();
     if (timerWheel.size === 0) armTimerWheelWake();
@@ -558,11 +564,15 @@ export function pumpDueTimers(
   runBridgedPageJobs();
   runningTimerIds.delete(timerEntry.id);
   const wasCancelled = cancelledTimerIds.delete(timerEntry.id);
-  if (timerEntry.repeats && !wasCancelled && shouldRun) {
-    timerEntry.due = nativeTimerNow() + timerEntry.delay;
-    timerEntry.order = timerWheelNextOrder++;
-    timerWheel.set(timerEntry.id, timerEntry);
-    pushTimerWheelEntry(timerEntry);
+  if (timerEntry.repeats && !wasCancelled) {
+    if (shouldRun) {
+      timerEntry.due = nativeTimerNow() + timerEntry.delay;
+      timerEntry.order = timerWheelNextOrder++;
+      timerWheel.set(timerEntry.id, timerEntry);
+      pushTimerWheelEntry(timerEntry);
+    } else {
+      pausedIntervals.set(timerEntry.id, timerEntry);
+    }
   }
   armTimerWheelWake();
   if (timerTaskWaiters.length > 0) {
@@ -571,6 +581,20 @@ export function pumpDueTimers(
     for (const waiter of pendingWaiters) waiter();
   }
   return 1;
+}
+
+export function resumePausedIntervals(): void {
+  if (pausedIntervals.size === 0) return;
+  const now = nativeTimerNow();
+  for (const entry of pausedIntervals.values()) {
+    // Entries enter pausedIntervals only once due, so fire once promptly on resume.
+    entry.due = now;
+    entry.order = timerWheelNextOrder++;
+    timerWheel.set(entry.id, entry);
+    pushTimerWheelEntry(entry);
+  }
+  pausedIntervals.clear();
+  armTimerWheelWake();
 }
 
 const portTasks: Array<() => void> = [];
