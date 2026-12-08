@@ -179,6 +179,80 @@ describe("yieldToDuePageTasks", () => {
   });
 });
 
+describe("pumpAnimationFrames cadence", () => {
+  const rafGlobal = globalThis as typeof globalThis & {
+    requestAnimationFrame: (callback: (time: number) => void) => number;
+    cancelAnimationFrame: (id: number) => void;
+  };
+  let cadenceClock = 1_000_000;
+
+  it("keeps self-driven chained rAF on the full 16ms cadence", () => {
+    cadenceClock += 100_000;
+    let now = cadenceClock;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let secondFired = false;
+    let firstId = 0;
+    let secondId = 0;
+    try {
+      firstId = rafGlobal.requestAnimationFrame(() => {
+        secondId = rafGlobal.requestAnimationFrame(() => {
+          secondFired = true;
+        });
+      });
+      now += 16;
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(false);
+
+      // The 4ms jitter slack belongs to external drivers, not self-driven rAF.
+      now += 12;
+      expect(pageTasks.pumpAnimationFrames()).toBe(0);
+      expect(secondFired).toBe(false);
+
+      now += 3;
+      expect(pageTasks.pumpAnimationFrames()).toBe(0);
+      expect(secondFired).toBe(false);
+
+      now += 1;
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(true);
+    } finally {
+      if (firstId) rafGlobal.cancelAnimationFrame(firstId);
+      if (secondId) rafGlobal.cancelAnimationFrame(secondId);
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("retains the 4ms jitter slack for external frame drivers", () => {
+    cadenceClock += 100_000;
+    let now = cadenceClock;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let secondFired = false;
+    let firstId = 0;
+    let secondId = 0;
+    try {
+      pageTasks.beginRafDriverTurn(16);
+      firstId = rafGlobal.requestAnimationFrame(() => {
+        secondId = rafGlobal.requestAnimationFrame(() => {
+          secondFired = true;
+        });
+      });
+      now += 16;
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(false);
+
+      now += 12;
+      pageTasks.beginRafDriverTurn(16);
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(true);
+    } finally {
+      pageTasks.endRafDriverTurn();
+      if (firstId) rafGlobal.cancelAnimationFrame(firstId);
+      if (secondId) rafGlobal.cancelAnimationFrame(secondId);
+      nowSpy.mockRestore();
+    }
+  });
+});
+
 afterAll(() => {
   globalThis.setTimeout = realSetTimeout;
   globalThis.clearTimeout = realClearTimeout;
