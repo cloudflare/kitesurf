@@ -16,6 +16,7 @@ use encoding_rs::{Encoding, UTF_8};
 use usvg::roxmltree;
 use wasm_bindgen::prelude::*;
 
+use crate::dom::xml::{XMLNS_NS, XML_NS};
 use crate::DomHandle;
 
 /// A well-formed XML response: its document, the encoding the body was decoded with and the
@@ -396,7 +397,11 @@ fn element_attributes(source: &str, node: &roxmltree::Node) -> Vec<Attribute> {
         })
         .collect();
     for (at, prefix) in namespace_declarations(source, node.range().start) {
-        let value = node.lookup_namespace_uri(prefix).unwrap_or_default();
+        // roxmltree binds no element to the `xml` prefix, so its lookup finds nothing.
+        let value = match prefix {
+            Some("xml") => XML_NS,
+            _ => node.lookup_namespace_uri(prefix).unwrap_or_default(),
+        };
         let name = match prefix {
             Some(prefix) => QualName::new(
                 Some(Prefix::from("xmlns")),
@@ -410,8 +415,6 @@ fn element_attributes(source: &str, node: &roxmltree::Node) -> Vec<Attribute> {
     attributes.sort_by_key(|(at, _)| *at);
     attributes.into_iter().map(|(_, attr)| attr).collect()
 }
-
-const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The namespace declarations in the start tag at `start`, with their offsets: `None` for
 /// `xmlns`, the prefix for `xmlns:prefix`. The tag is well-formed, so quotes always close.
