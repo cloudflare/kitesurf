@@ -180,9 +180,13 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   }
   if (!stoppedByDeadline) {
     const nextFromStart = pumpStartedAt + RAF_FRAME_MS - RAF_FRAME_SLACK_MS;
+    const nextSelfFrame = pumpStartedAt + RAF_FRAME_MS;
     const frameEndedAt = Date.now();
     rafBatchDueAt = frameEndedAt < nextFromStart ? nextFromStart : frameEndedAt + RAF_FRAME_MS;
-    if (rafQueue.size > 0) rafNextFrameAt = rafBatchDueAt;
+    // Keep jitter slack for external frame drivers only; self-driven rAF stays on the 16ms cadence.
+    if (rafQueue.size > 0) {
+      rafNextFrameAt = frameEndedAt < nextSelfFrame ? nextSelfFrame : frameEndedAt + RAF_FRAME_MS;
+    }
   }
   recheckIntersectionObservers("frame");
   lastPumpMs = Date.now() - pumpStartedAt;
