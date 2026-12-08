@@ -154,15 +154,39 @@ function registrationRecorder(outcomes) {
 }
 
 // Each fresh VM context is one page isolate with deferred fonts, pixel-free unless `lazy`, where
-// the full-font upgrade finds no recorded face and finishes at once.
-function loadFontLoader(outcomes = {}, { lazy = false } = {}) {
+// the mock mirrors core's FontMode::Lazy gating on pendingLazyFontPaths and finishFontUpgrade.
+function loadFontLoader(
+  outcomes = {},
+  { lazy = false, pendingLazy = [], onUpgradeSwap = null } = {},
+) {
   const { calls, wasmGlue } = registrationRecorder(outcomes);
+  const lazyTransitions = [];
+  let coreLazy = false;
+  let finishUpgradeCalls = 0;
+  const pendingLazyQueue = [...pendingLazy];
+  const upgradedPaths = [];
   if (lazy) {
     Object.assign(wasmGlue, {
-      setFontShapingLazy: () => {},
-      pendingLazyFontPaths: () => [],
-      upgradeFontFace: () => false,
-      finishFontUpgrade: () => true,
+      setFontShapingLazy: (enabled) => {
+        coreLazy = Boolean(enabled);
+        lazyTransitions.push([enabled, calls.length]);
+      },
+      pendingLazyFontPaths: () => (coreLazy ? [...pendingLazyQueue] : []),
+      upgradeFontFace: (path, bytes) => {
+        if (!coreLazy) return false;
+        const idx = pendingLazyQueue.indexOf(path);
+        if (idx < 0) return false;
+        pendingLazyQueue.splice(idx, 1);
+        upgradedPaths.push([path, bytes.byteLength]);
+        onUpgradeSwap?.(path, pendingLazyQueue);
+        return true;
+      },
+      finishFontUpgrade: () => {
+        finishUpgradeCalls++;
+        if (!coreLazy || pendingLazyQueue.length > 0) return false;
+        coreLazy = false;
+        return true;
+      },
     });
   }
   const requested = [];
@@ -212,6 +236,9 @@ function loadFontLoader(outcomes = {}, { lazy = false } = {}) {
   return {
     loader: exports,
     calls,
+    lazyTransitions,
+    upgradedPaths,
+    finishUpgradeCalls: () => finishUpgradeCalls,
     requested,
     arrive: (...faces) => faces.forEach((face) => respond(face, response(200, size(face)))),
     arriveFull: (face) => {
@@ -225,6 +252,8 @@ function loadFontLoader(outcomes = {}, { lazy = false } = {}) {
       failing.add(ASSET_ORIGIN + FACES[face].fallback);
       respond(face, response(404));
     },
+    failShaping: (face) => respond(face, response(404)),
+    failFull: (face) => failing.add(ASSET_ORIGIN + FACES[face].fallback),
     heldBytes: () => stagedBytes(runInContext("deferStash", context)),
   };
 }
@@ -638,4 +667,331 @@ test("a CJK face whose shaping file lands after the full-font upgrade registers 
     page.calls.filter(([name]) => name === "register_cjk_region_font"),
     [["register_cjk_region_font", size("JP") + 1, "JP"]],
   );
+});
+
+test("Latin-only SVG text via ensureFontsRegistered fetches full core faces and keeps non-Latin faces shaping-only", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  assert.deepEqual(page.requested, [
+    ASSET_ORIGIN + FACES.sans.fallback,
+    ASSET_ORIGIN + FACES.sansItalic.fallback,
+    ASSET_ORIGIN + FACES.cjk.url,
+  ]);
+  assert.deepEqual(page.lazyTransitions, []);
+
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arrive("cjk");
+  await done;
+
+  assert.equal(page.calls[0][0], "register_ua_fonts");
+  assert.deepEqual(page.lazyTransitions, [[true, 1]]);
+});
+
+test("non-Latin SVG text via ensureFontsRegistered keeps full mode for both core and non-Latin faces", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<svg><text>漢字</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.deepEqual(page.requested, [
+    ASSET_ORIGIN + FACES.sans.fallback,
+    ASSET_ORIGIN + FACES.sansItalic.fallback,
+    ASSET_ORIGIN + FACES.cjk.fallback,
+  ]);
+  assert.deepEqual(page.lazyTransitions, []);
+
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arriveFull("cjk");
+  await done;
+
+  assert.equal(page.calls[0][0], "register_ua_fonts");
+  assert.deepEqual(page.lazyTransitions, []);
+});
+
+test("upgradeToFullFonts before UA arrival promotes to full without calling finishFontUpgrade in Full core mode", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+
+  await page.loader.upgradeToFullFonts();
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.equal(page.finishUpgradeCalls(), 0);
+
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arrive("cjk");
+  await drainFetchCallbacks();
+  page.arriveFull("cjk");
+  await done;
+
+  assert.equal(page.calls[0][0], "register_ua_fonts");
+  assert.deepEqual(page.lazyTransitions, []);
+});
+
+test("dynamic non-Latin script write on a Latin-only SVG page upgrades outlines before fetching new non-Latin faces", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<svg><text id=t>Hello</text></svg>"));
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  await done;
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  assert.deepEqual(page.lazyTransitions, [[true, 1]]);
+
+  const dom = {
+    writes: 0,
+    svgWrites: 0,
+    nonLatinTextWrites() {
+      return this.writes;
+    },
+    svgNonLatinTextWrites() {
+      return this.svgWrites;
+    },
+    textUsesCodepoints(ranges) {
+      return this.svgWrites > 0 && ranges.includes(0x4e00);
+    },
+  };
+  page.loader.noteNavigateText(dom);
+  // HTML-only non-Latin script writes keep non-Latin faces shaping-only on Latin-SVG pages.
+  dom.writes = 1;
+  page.loader.demandFacesForScriptText(dom);
+  assert.equal(page.loader.upgradePendingPromise(), null);
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  // Writing non-Latin text into an SVG subtree promotes outlines to Full once.
+  dom.writes = 2;
+  dom.svgWrites = 1;
+  page.loader.demandFacesForScriptText(dom);
+
+  await page.loader.upgradePendingPromise();
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.equal(page.finishUpgradeCalls(), 1);
+  await drainFetchCallbacks();
+  assert.equal(
+    page.requested.includes(ASSET_ORIGIN + FACES.cjk.url),
+    false,
+    "must fetch full CJK face directly after upgrade, not shaping file",
+  );
+  assert.equal(page.requested.includes(ASSET_ORIGIN + FACES.cjk.fallback), true);
+  page.arriveFull("cjk");
+  await page.loader.cjkPendingPromise();
+});
+
+test("parsed named-ref probe without new script writes does not upgrade a Latin-only SVG page", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(
+    scan("<p>&rarr;</p><svg><text>Hello</text></svg>"),
+  );
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  await done;
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+
+  const dom = {
+    nonLatinTextWrites: () => 2,
+    textUsesCodepoints: () => false,
+  };
+  page.loader.noteNavigateText(dom);
+  page.loader.demandFacesForScriptText(dom);
+  assert.equal(page.loader.upgradePendingPromise(), null);
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+});
+
+test("shaping face arriving before a pre-UA upgrade re-fetches full bytes after UA registration", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+
+  // Shaping CJK arrives first and parks on uaFacesRegistered() before upgradeToFullFonts() runs.
+  page.arrive("cjk");
+  await drainFetchCallbacks();
+  await page.loader.upgradeToFullFonts();
+  assert.equal(page.loader.fontLoaderMode(), "full");
+
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  await drainFetchCallbacks();
+  page.arriveFull("cjk");
+  await done;
+  await page.loader.cjkPendingPromise();
+
+  const cjkCallRecord = page.calls.find(([name]) => name === "register_cjk_font");
+  assert.deepEqual(cjkCallRecord, ["register_cjk_font", size("cjk") + 1]);
+  assert.deepEqual(page.lazyTransitions, []);
+});
+
+test("shaping 404 fallback does not double-fetch the full face across a mode flip", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<p>→</p><svg><text>Hello</text></svg>"));
+  page.failShaping("symbols");
+  await drainFetchCallbacks();
+  await page.loader.upgradeToFullFonts();
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  page.arriveFull("symbols");
+  await done;
+  await Promise.all(page.loader.symbolPendingPromises());
+
+  const fullSymbolFetches = page.requested.filter(
+    (url) => url === ASSET_ORIGIN + FACES.symbols.fallback,
+  );
+  assert.equal(fullSymbolFetches.length, 1);
+});
+
+test("upgradeToFullFonts retries when another lazy face lands during pass 0 and aborts cleanly on fetch failure", async () => {
+  let addedSecond = false;
+  const cjkPath = `/fonts/${FACES.cjk.fallback}`;
+  const symbolsPath = `/fonts/${FACES.symbols.fallback}`;
+  const page = loadFontLoader(
+    {},
+    {
+      lazy: true,
+      pendingLazy: [cjkPath],
+      onUpgradeSwap: (_path, queue) => {
+        if (!addedSecond) {
+          addedSecond = true;
+          queue.push(symbolsPath);
+        }
+      },
+    },
+  );
+  const done = page.loader.ensureFontsRegistered(scan("<p>Hello</p>"));
+  page.arrive("sans");
+  page.arrive("sansItalic");
+  await done;
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+
+  const upgrade = page.loader.upgradeToFullFonts();
+  await drainFetchCallbacks();
+  page.arriveFull("cjk");
+  await drainFetchCallbacks();
+  page.arriveFull("symbols");
+  await upgrade;
+
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  assert.deepEqual(page.upgradedPaths, [
+    [cjkPath, size("cjk") + 1],
+    [symbolsPath, size("symbols") + 1],
+  ]);
+
+  // Separate isolate: a failing upgrade fetch leaves the page lazy so a later call can retry.
+  const failingPage = loadFontLoader({}, { lazy: true, pendingLazy: [cjkPath] });
+  const failingDone = failingPage.loader.ensureFontsRegistered(scan("<p>Hello</p>"));
+  failingPage.arrive("sans");
+  failingPage.arrive("sansItalic");
+  await failingDone;
+  failingPage.failFull("cjk");
+  await failingPage.loader.upgradeToFullFonts();
+  assert.equal(failingPage.loader.fontLoaderMode(), "lazy");
+  assert.equal(failingPage.loader.upgradePendingPromise(), null);
+});
+
+test("deferred prefetch only runs in pixelFree mode where upgradeToFullFonts is a no-op", async () => {
+  const page = loadFontLoader({}, { lazy: false });
+  assert.equal(page.loader.fontDeferActive(), true);
+  page.loader.startFontPrefetch(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
+  assert.equal(page.loader.fontLoaderMode(), "pixelFree");
+  assert.equal(page.loader.upgradeToFullFonts(), null);
+  assert.deepEqual(page.lazyTransitions, []);
+});
+
+test("a failed script-write upgrade does not refetch per subsequent non-Latin text write", async () => {
+  const cjkPath = `/fonts/${FACES.cjk.fallback}`;
+  const page = loadFontLoader({}, { lazy: true, pendingLazy: [cjkPath] });
+  const done = page.loader.ensureFontsRegistered(scan("<svg><text>Hello</text></svg>"));
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  await done;
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  page.failFull("cjk");
+
+  const dom = {
+    writes: 0,
+    nonLatinTextWrites() {
+      return this.writes;
+    },
+    svgNonLatinTextWrites() {
+      return this.writes;
+    },
+    textUsesCodepoints() {
+      return false;
+    },
+  };
+  page.loader.noteNavigateText(dom);
+  for (let i = 1; i <= 5; i++) {
+    dom.writes = i;
+    page.loader.demandFacesForScriptText(dom);
+    await drainFetchCallbacks();
+  }
+
+  const fullCjkFetches = page.requested.filter((url) => url === ASSET_ORIGIN + FACES.cjk.fallback);
+  assert.equal(fullCjkFetches.length, 1);
+  // Explicit upgrade demand can still retry after the asset recovers.
+  assert.notEqual(page.loader.upgradeToFullFonts(), null);
+});
+
+test("zero-pending upgradeToFullFonts racing a waking CJK shaping fetch still registers full bytes", async () => {
+  const page = loadFontLoader({}, { lazy: true });
+  const done = page.loader.ensureFontsRegistered(scan("<p>漢字</p><svg><text>Hello</text></svg>"));
+  page.arriveFull("sans");
+  page.arriveFull("sansItalic");
+  await done;
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+
+  // Shaping CJK resolves and an immediate 0-pending upgrade flips core to Full in the same turn.
+  page.arrive("cjk");
+  const upgrade = page.loader.upgradeToFullFonts();
+  await upgrade;
+  assert.equal(page.loader.fontLoaderMode(), "full");
+  await drainFetchCallbacks();
+  page.arriveFull("cjk");
+  await page.loader.cjkPendingPromise();
+
+  const cjkCall = page.calls.find(([name]) => name === "register_cjk_font");
+  assert.deepEqual(cjkCall, ["register_cjk_font", size("cjk") + 1]);
+});
+
+test("multi-pass upgradeToFullFonts skips already-failed faces within the same upgrade", async () => {
+  let addedMath = false;
+  const symbolsPath = `/fonts/${FACES.symbols.fallback}`;
+  const cjkPath = `/fonts/${FACES.cjk.fallback}`;
+  const mathPath = `/fonts/${FACES.math.fallback}`;
+  const page = loadFontLoader(
+    {},
+    {
+      lazy: true,
+      pendingLazy: [symbolsPath, cjkPath],
+      onUpgradeSwap: (_path, queue) => {
+        if (!addedMath) {
+          addedMath = true;
+          queue.push(mathPath);
+        }
+      },
+    },
+  );
+  const done = page.loader.ensureFontsRegistered(scan("<p>Hello</p>"));
+  page.arrive("sans");
+  page.arrive("sansItalic");
+  await done;
+
+  // Pass 0: symbols full fetch fails (404), cjk succeeds and triggers a new pending math face.
+  page.failFull("symbols");
+  const upgrade = page.loader.upgradeToFullFonts();
+  await drainFetchCallbacks();
+  page.arriveFull("cjk");
+  await drainFetchCallbacks();
+  // Pass 1 must fetch only the newly arrived math face, not refetch the failed symbols face.
+  page.arriveFull("math");
+  await upgrade;
+
+  assert.equal(page.loader.fontLoaderMode(), "lazy");
+  const symbolFullFetches = page.requested.filter(
+    (url) => url === ASSET_ORIGIN + FACES.symbols.fallback,
+  );
+  assert.equal(symbolFullFetches.length, 1);
+  assert.deepEqual(page.upgradedPaths, [
+    [cjkPath, size("cjk") + 1],
+    [mathPath, size("math") + 1],
+  ]);
+  // A subsequent explicit upgrade call can still retry the previously failed face.
+  assert.notEqual(page.loader.upgradeToFullFonts(), null);
 });

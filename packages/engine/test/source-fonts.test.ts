@@ -1,0 +1,104 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+import { describe, expect, it } from "vitest";
+import { scanSourceFonts } from "../../page-script/src/source-scan.ts";
+
+describe("scanSourceFonts outline scoping", () => {
+  it("keeps full outlines (including non-Latin) for a real <canvas> element", () => {
+    const scan = scanSourceFonts("<canvas width=100 height=100></canvas><p>漢字 한글 →</p>");
+    expect(scan.outline).toBe(true);
+    expect(scan.outlineNonLatin).toBe(true);
+    expect(scan.cjk).toBe(true);
+    expect(scan.scripts).toContain("Hang");
+  });
+
+  it("ignores <canvas> mentions inside quoted HTML attributes, comments, and scripts", () => {
+    const attr = scanSourceFonts(
+      '<a title="Use the HTML <img> or <canvas> element">canvas</a><p>漢字 한글 →</p>',
+    );
+    expect(attr.outline).toBe(false);
+    expect(attr.outlineNonLatin).toBe(false);
+    expect(attr.cjk).toBe(true);
+
+    const commented = scanSourceFonts("<!-- <canvas></canvas> --><p>漢字</p>");
+    expect(commented.outline).toBe(false);
+    expect(commented.outlineNonLatin).toBe(false);
+
+    const scripted = scanSourceFonts('<script>const s = "<canvas></canvas>";</script><p>漢字</p>');
+    expect(scripted.outline).toBe(false);
+    expect(scripted.outlineNonLatin).toBe(false);
+  });
+
+  it("handles repeated unclosed <svg tokens and large Latin SVG pages", () => {
+    const unclosed = scanSourceFonts("<text>" + "<svg ".repeat(40_000) + ">");
+    expect(unclosed.outline).toBe(false);
+    expect(unclosed.outlineNonLatin).toBe(false);
+
+    const manySvgs = scanSourceFonts(
+      "<p>&amp;</p>" + "<svg><text>hello</text></svg>".repeat(120_000),
+    );
+    expect(manySvgs.outline).toBe(true);
+    expect(manySvgs.outlineNonLatin).toBe(false);
+  });
+
+  it("keeps non-Latin faces lazy when static <svg><text> is purely Latin", () => {
+    const html =
+      "<p>漢字 한글 العربية ∑</p>" +
+      '<svg viewBox="0 0 100 20"><text x="0" y="15">Hello 10\u2009px — €5</text></svg>' +
+      '<svg viewBox="0 0 100 20"><foreignObject><a href="#x">fetch graph</a></foreignObject></svg>';
+    const scan = scanSourceFonts(html);
+    expect(scan.outline).toBe(true);
+    expect(scan.outlineNonLatin).toBe(false);
+    expect(scan.cjk).toBe(true);
+  });
+
+  it.each([
+    ["CJK in SVG", "<svg><text>漢字</text></svg>"],
+    ["CJK punctuation in SVG", "<svg><text>「テスト」</text></svg>"],
+    ["Katakana extension in SVG", "<svg><text>\u31F0</text></svg>"],
+    ["Hangul in SVG", "<svg><text>한글</text></svg>"],
+    ["symbol in SVG", "<svg><text>→</text></svg>"],
+    ["numeric char ref in SVG", "<svg><text>&#x6F22;</text></svg>"],
+    ["uncommon named ref in SVG", "<svg><text>&rarr;</text></svg>"],
+    ["quoted /> in svg open tag", '<svg data-x="a/>b"><text>漢</text></svg>'],
+    ["unquoted / in svg attr", "<svg width=100%/><text>漢</text></svg>"],
+    ["quoted </svg> inside svg", '<svg><rect data-x="</svg>"/><text>漢</text></svg>'],
+    ["commented </svg>", "<svg><!-- </svg> --><text>漢</text></svg>"],
+    ["bang-commented </svg>", "<svg><!-- </svg> --!><text>漢</text></svg>"],
+    ["bogus-comment </svg>", "<svg><! </svg> --><text>漢</text></svg>"],
+    ["processing-instruction </svg>", "<svg><?pi </svg> ?><text>漢</text></svg>"],
+    ["slash-space in svg open tag", "<svg/ ><text>漢</text></svg>"],
+    ["CDATA </svg>", "<svg><![CDATA[</svg>]]><text>漢</text></svg>"],
+    ["unquoted quote before canvas", '<div data=a"b><canvas></canvas></div>'],
+    [
+      "<foreignObject>",
+      "<svg><foreignObject><textarea></svg></textarea></foreignObject><text>漢</text></svg>",
+    ],
+    ["<iframe srcdoc>", '<iframe srcdoc="<svg><text>Hello</text></svg>"></iframe>'],
+    [
+      "self-closing XHTML script before canvas",
+      '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><script src="a.js"/><canvas></canvas></html>',
+    ],
+  ])("requests full non-Latin outlines for %s", (_label, html) => {
+    const scan = scanSourceFonts(html);
+    expect(scan.outline).toBe(true);
+    expect(scan.outlineNonLatin).toBe(true);
+  });
+
+  it.each([
+    ["<text> outside <svg>", "<svg><rect/></svg><text>outside</text>"],
+    ["quoted </x><canvas>", '<div title="</x><canvas>">t</div>'],
+    [
+      "escaped <iframe srcdoc>",
+      "<pre>&lt;iframe srcdoc=&quot;&lt;svg&gt;&lt;/svg&gt;&quot;&gt;</pre><p>漢字</p>",
+    ],
+    ["data-srcdoc attribute on iframe", '<iframe data-srcdoc="x"></iframe><p>漢</p>'],
+    ["commented <iframe srcdoc>", '<!-- <iframe srcdoc="x"> --><p>漢</p>'],
+  ])("keeps outlines off for %s", (_label, html) => {
+    const scan = scanSourceFonts(html);
+    expect(scan.outline).toBe(false);
+    expect(scan.outlineNonLatin).toBe(false);
+  });
+});
