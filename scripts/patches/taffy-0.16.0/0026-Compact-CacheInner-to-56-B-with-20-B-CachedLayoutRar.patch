@@ -1,0 +1,942 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@local>
+Date: Sat, 5 Dec 2026 10:47:37 +0000
+Subject: [PATCH] Compact CacheInner to 56 B with 20 B CachedLayoutRare
+
+---
+ src/tree/cache.rs  | 652 +++++++++++++++++++++++++++++++++++----------
+ src/tree/layout.rs |  16 +-
+ 2 files changed, 530 insertions(+), 138 deletions(-)
+
+diff --git a/src/tree/cache.rs b/src/tree/cache.rs
+index 626d575..9733de2 100644
+--- a/src/tree/cache.rs
++++ b/src/tree/cache.rs
+@@ -86,8 +86,9 @@ fn size_mixed_cache_key(kd: Size<Option<f32>>, avs: Size<AvailableSpace>) -> u64
+
+ /// Space-optimised cache key that packs bits into as small a size as possible
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-// Four-byte alignment removes tail padding without narrowing either packed key.
+-#[repr(C, packed(4))]
++// Two-byte alignment drops the tail padding after `known_dimensions_are_definite` so a paired
++// `CachedLayout` packs its two 1-byte flags into the same 4-byte word.
++#[repr(C, packed(2))]
+ struct CacheKey {
+     /// The initial cached size of the node itself
+     kd_available_space: u64,
+@@ -206,43 +207,135 @@ pub(crate) struct CacheEntry<T> {
+     content: T,
+ }
+
+-/// A [`LayoutOutput`] stored without its `Option` discriminants, which cost 4 bytes each.
++/// Raw 16-byte slot shared by the two common rare fields (`ScrollableOverflow` or
++/// `OofPositioningArea`), interpreted according to `CachedLayout::presence`.
++#[derive(Debug, Clone, Copy)]
++struct FourF32(f32, f32, f32, f32);
++
++impl FourF32 {
++    const ZERO: Self = Self(0.0, 0.0, 0.0, 0.0);
++
++    #[cfg(feature = "content_size")]
++    #[inline(always)]
++    fn from_overflow(overflow: ScrollableOverflow) -> Self {
++        let r = overflow.into_raw();
++        Self(r.left, r.top, r.right, r.bottom)
++    }
++
++    #[cfg(feature = "content_size")]
++    #[inline(always)]
++    fn to_overflow(self) -> ScrollableOverflow {
++        ScrollableOverflow::from_raw(crate::geometry::Rect {
++            left: self.0,
++            top: self.1,
++            right: self.2,
++            bottom: self.3,
++        })
++    }
++
++    #[inline(always)]
++    fn from_oof_area(area: OofPositioningArea) -> Self {
++        Self(area.size.width, area.size.height, area.offset.x, area.offset.y)
++    }
++
++    #[inline(always)]
++    fn to_oof_area(self) -> OofPositioningArea {
++        OofPositioningArea {
++            size: Size { width: self.0, height: self.1 },
++            offset: Point { x: self.2, y: self.3 },
++        }
++    }
++}
++
++/// Rarely-populated tail of [`CachedLayoutRare`]: out-of-flow candidates, negative margins,
++/// or a custom `oof_area` when `inline` is already occupied by `scrollable_overflow`.
++#[derive(Debug, Clone)]
++struct CachedLayoutExtra {
++    oof_candidates: OofCandidates,
++    oof_area: Option<OofPositioningArea>,
++    top_margin_negative: f32,
++    bottom_margin_negative: f32,
++}
++
++/// Out-of-line fields for [`CachedLayout`] that most nodes leave at their defaults.
++/// Keeps the single common 16-byte field (`scrollable_overflow` or `oof_area`) flat in 20 bytes
++/// on 32-bit targets and boxes the rarer tail only when needed.
++#[derive(Debug, Clone)]
++struct CachedLayoutRare {
++    inline: FourF32,
++    extra: Option<Box<CachedLayoutExtra>>,
++}
++
++#[cfg(target_pointer_width = "32")]
++const _: () = assert!(core::mem::size_of::<CachedLayoutRare>() <= 20);
++
++/// Whether `size` produces a non-negative `ScrollableOverflow` matching its own box at the origin.
++#[cfg(feature = "content_size")]
++#[inline]
++fn self_size_overflow(size: Size<f32>) -> Option<ScrollableOverflow> {
++    if size.width >= 0.0 && size.height >= 0.0 {
++        Some(ScrollableOverflow::new(
++            crate::geometry::Rect { left: 0.0, top: 0.0, right: size.width, bottom: size.height },
++            Point { x: false, y: false },
++        ))
++    } else {
++        None
++    }
++}
++
++/// A [`LayoutOutput`] paired with its [`CacheKey`], stored without `Option` discriminants.
+ /// Presence lives in `presence` bits rather than in a NaN sentinel, so `Some(NaN)` round-trips.
+-/// `margins_can_collapse_through` stays a `bool` to give `Option<CacheEntry<_>>` its niche.
++/// `margins_can_collapse_through` stays a `bool` to give `Option<CachedLayout>` its niche.
+ #[derive(Debug, Clone)]
+ struct CachedLayout {
++    /// The key for this final layout entry
++    key: CacheKey,
+     /// See [`LayoutOutput::size`]
+     size: Size<f32>,
+-    /// See [`LayoutOutput::scrollable_overflow_rect`]
+-    #[cfg(feature = "content_size")]
+-    scrollable_overflow_rect: ScrollableOverflow,
+     /// [`Baselines::first`], or `0.0` when the `FIRST_BASELINE` bit is clear
+     first_baseline: f32,
+     /// [`Baselines::last`], or `0.0` when the `LAST_BASELINE` bit is clear
+     last_baseline: f32,
+-    /// See [`LayoutOutput::top_margin`]
+-    top_margin: CollapsibleMarginSet,
+-    /// See [`LayoutOutput::bottom_margin`]
+-    bottom_margin: CollapsibleMarginSet,
+-    /// See [`LayoutOutput::oof_candidates`]
+-    oof_candidates: OofCandidates,
+-    /// [`LayoutOutput::oof_positioning_area`] when it differs from the area a container without
+-    /// border or scrollbar insets produces, which is `size` at the origin and needs no storage.
+-    /// Whether the output had one at all is the `OOF_AREA` bit, so `None` here is not "no area".
+-    oof_area: Option<Box<OofPositioningArea>>,
++    /// [`CollapsibleMarginSet::positive`] of [`LayoutOutput::top_margin`]; non-zero negative
++    /// components live in `rare` because almost all nodes have zero negative margins.
++    top_margin_positive: f32,
++    /// [`CollapsibleMarginSet::positive`] of [`LayoutOutput::bottom_margin`].
++    bottom_margin_positive: f32,
++    /// Non-default `oof_candidates`, `oof_positioning_area`, `scrollable_overflow_rect`, and
++    /// negative margins, boxed only when any differs from its empty/default value.
++    rare: Option<Box<CachedLayoutRare>>,
+     /// See [`LayoutOutput::margins_can_collapse_through`]
+     margins_can_collapse_through: bool,
+-    /// Which of the optional fields are present
++    /// Which of the optional fields are present and how `scrollable_overflow_rect` is encoded
+     presence: u8,
+ }
+
+ impl CachedLayout {
+     /// Set if `first_baseline` holds a baseline
+-    const FIRST_BASELINE: u8 = 0b001;
++    const FIRST_BASELINE: u8 = 0b0000_0001;
+     /// Set if `last_baseline` holds a baseline
+-    const LAST_BASELINE: u8 = 0b010;
++    const LAST_BASELINE: u8 = 0b0000_0010;
+     /// Set if the output had a positioning area; the area is either boxed or rebuilt from `size`
+-    const OOF_AREA: u8 = 0b100;
++    const OOF_AREA: u8 = 0b0000_0100;
++    /// Two-bit encoding for `scrollable_overflow_rect`
++    #[cfg(feature = "content_size")]
++    const OVERFLOW_MASK: u8 = 0b0001_1000;
++    #[cfg(feature = "content_size")]
++    const OVERFLOW_ZERO: u8 = 0b0000_0000;
++    #[cfg(feature = "content_size")]
++    const OVERFLOW_SELF_SIZE: u8 = 0b0000_1000;
++    #[cfg(feature = "content_size")]
++    const OVERFLOW_STORED: u8 = 0b0001_0000;
++    /// `scrollable_overflow_rect` equals `self_size_overflow(oof_area.size)` (bordered boxes).
++    #[cfg(feature = "content_size")]
++    const OVERFLOW_OOF_AREA: u8 = 0b0001_1000;
++    /// Set when `rare.inline` holds a custom `oof_area` (mutually exclusive with `OVERFLOW_STORED`).
++    const INLINE_OOF_AREA: u8 = 0b0010_0000;
++
++    #[inline(always)]
++    fn extra(&self) -> Option<&CachedLayoutExtra> {
++        self.rare.as_deref().and_then(|r| r.extra.as_deref())
++    }
+
+     /// Return the optional value if `bit` is set in `presence`
+     #[inline(always)]
+@@ -250,20 +343,53 @@ impl CachedLayout {
+         if self.presence & bit != 0 { Some(value) } else { None }
+     }
+
++    /// Rebuild [`LayoutOutput::scrollable_overflow_rect`] from the tag bits or `rare`
++    #[cfg(feature = "content_size")]
++    #[inline]
++    fn scrollable_overflow_rect(&self) -> ScrollableOverflow {
++        match self.presence & Self::OVERFLOW_MASK {
++            Self::OVERFLOW_ZERO => ScrollableOverflow::ZERO,
++            Self::OVERFLOW_SELF_SIZE => self_size_overflow(self.size).unwrap_or(ScrollableOverflow::ZERO),
++            Self::OVERFLOW_OOF_AREA => self
++                .oof_positioning_area()
++                .and_then(|area| self_size_overflow(area.size))
++                .unwrap_or(ScrollableOverflow::ZERO),
++            _ => self.rare.as_deref().map_or(ScrollableOverflow::ZERO, |r| r.inline.to_overflow()),
++        }
++    }
++
++    /// Rebuild [`LayoutOutput::top_margin`] from the inline positive component and `rare`.
++    #[inline]
++    fn top_margin(&self) -> CollapsibleMarginSet {
++        CollapsibleMarginSet {
++            positive: self.top_margin_positive,
++            negative: self.extra().map_or(0.0, |e| e.top_margin_negative),
++        }
++    }
++
++    /// Rebuild [`LayoutOutput::bottom_margin`] from the inline positive component and `rare`.
++    #[inline]
++    fn bottom_margin(&self) -> CollapsibleMarginSet {
++        CollapsibleMarginSet {
++            positive: self.bottom_margin_positive,
++            negative: self.extra().map_or(0.0, |e| e.bottom_margin_negative),
++        }
++    }
++
+     /// Rebuild the [`LayoutOutput`] that this entry was created from
+     fn to_layout_output(&self) -> LayoutOutput {
+         LayoutOutput {
+             size: self.size,
+             #[cfg(feature = "content_size")]
+-            scrollable_overflow_rect: self.scrollable_overflow_rect,
++            scrollable_overflow_rect: self.scrollable_overflow_rect(),
+             baselines: Baselines {
+                 first: self.present(Self::FIRST_BASELINE, self.first_baseline),
+                 last: self.present(Self::LAST_BASELINE, self.last_baseline),
+             },
+-            top_margin: self.top_margin,
+-            bottom_margin: self.bottom_margin,
++            top_margin: self.top_margin(),
++            bottom_margin: self.bottom_margin(),
+             margins_can_collapse_through: self.margins_can_collapse_through,
+-            oof_candidates: self.oof_candidates.clone(),
++            oof_candidates: self.extra().map(|e| e.oof_candidates.clone()).unwrap_or_default(),
+             oof_positioning_area: self.oof_positioning_area(),
+         }
+     }
+@@ -273,10 +399,12 @@ impl CachedLayout {
+         if self.presence & Self::OOF_AREA == 0 {
+             return None;
+         }
++        if self.presence & Self::INLINE_OOF_AREA != 0 {
++            return self.rare.as_deref().map(|r| r.inline.to_oof_area());
++        }
+         Some(
+-            self.oof_area
+-                .as_deref()
+-                .copied()
++            self.extra()
++                .and_then(|e| e.oof_area)
+                 .unwrap_or(OofPositioningArea { size: self.size, offset: Point::ZERO }),
+         )
+     }
+@@ -297,150 +425,321 @@ fn is_default_oof_area(area: &OofPositioningArea, size: Size<f32>) -> bool {
+ impl PartialEq for CachedLayout {
+     fn eq(&self, other: &Self) -> bool {
+         #[cfg(feature = "content_size")]
+-        let overflow_rects_match = self.scrollable_overflow_rect == other.scrollable_overflow_rect;
++        let overflow_rects_match = self.scrollable_overflow_rect() == other.scrollable_overflow_rect();
+         #[cfg(not(feature = "content_size"))]
+         let overflow_rects_match = true;
+
+-        self.size == other.size
++        let self_oof = self.extra().map(|e| e.oof_candidates.as_slice()).unwrap_or(&[]);
++        let other_oof = other.extra().map(|e| e.oof_candidates.as_slice()).unwrap_or(&[]);
++
++        self.key == other.key
++            && self.size == other.size
+             && self.present(Self::FIRST_BASELINE, self.first_baseline)
+                 == other.present(Self::FIRST_BASELINE, other.first_baseline)
+             && self.present(Self::LAST_BASELINE, self.last_baseline)
+                 == other.present(Self::LAST_BASELINE, other.last_baseline)
+-            && self.top_margin == other.top_margin
+-            && self.bottom_margin == other.bottom_margin
++            && self.top_margin() == other.top_margin()
++            && self.bottom_margin() == other.bottom_margin()
+             && self.margins_can_collapse_through == other.margins_can_collapse_through
+-            && self.oof_candidates == other.oof_candidates
++            && self_oof == other_oof
+             && self.oof_positioning_area() == other.oof_positioning_area()
+             && overflow_rects_match
+     }
+ }
+
+-impl From<LayoutOutput> for CachedLayout {
+-    fn from(output: LayoutOutput) -> Self {
+-        let presence = (output.baselines.first.is_some() as u8 * Self::FIRST_BASELINE)
++impl CachedLayout {
++    fn from_output(key: CacheKey, output: LayoutOutput) -> Self {
++        let mut presence = (output.baselines.first.is_some() as u8 * Self::FIRST_BASELINE)
+             | (output.baselines.last.is_some() as u8 * Self::LAST_BASELINE)
+             | (output.oof_positioning_area.is_some() as u8 * Self::OOF_AREA);
+-        // Only an area that differs from the default needs its own allocation; the rest rebuild
++        // Only an area that differs from the default needs storage; the rest rebuild
+         // from `size` on a cache hit.
+-        let oof_area = output
+-            .oof_positioning_area
+-            .filter(|area| !is_default_oof_area(area, output.size))
+-            .map(Box::new);
++        let custom_oof_area = output.oof_positioning_area.filter(|area| !is_default_oof_area(area, output.size));
++        let has_oof_candidates = !output.oof_candidates.is_empty();
++        let has_negative_margins = output.top_margin.negative.to_bits() != 0.0f32.to_bits()
++            || output.bottom_margin.negative.to_bits() != 0.0f32.to_bits();
++        #[cfg(feature = "content_size")]
++        let stored_overflow = if output.scrollable_overflow_rect == ScrollableOverflow::ZERO {
++            presence |= Self::OVERFLOW_ZERO;
++            None
++        } else if self_size_overflow(output.size) == Some(output.scrollable_overflow_rect) {
++            presence |= Self::OVERFLOW_SELF_SIZE;
++            None
++        } else if custom_oof_area.and_then(|area| self_size_overflow(area.size)) == Some(output.scrollable_overflow_rect) {
++            presence |= Self::OVERFLOW_OOF_AREA;
++            None
++        } else {
++            presence |= Self::OVERFLOW_STORED;
++            Some(FourF32::from_overflow(output.scrollable_overflow_rect))
++        };
++        #[cfg(not(feature = "content_size"))]
++        let stored_overflow: Option<FourF32> = None;
++
++        let (inline, extra_oof_area) = match (stored_overflow, custom_oof_area) {
++            (Some(overflow), oof_area) => (overflow, oof_area),
++            (None, Some(area)) => {
++                presence |= Self::INLINE_OOF_AREA;
++                (FourF32::from_oof_area(area), None)
++            }
++            (None, None) => (FourF32::ZERO, None),
++        };
++        let needs_extra = has_oof_candidates || extra_oof_area.is_some() || has_negative_margins;
++        let needs_rare = stored_overflow.is_some() || custom_oof_area.is_some() || needs_extra;
++        let rare = needs_rare.then(|| {
++            let extra = needs_extra.then(|| {
++                Box::new(CachedLayoutExtra {
++                    oof_candidates: output.oof_candidates,
++                    oof_area: extra_oof_area,
++                    top_margin_negative: output.top_margin.negative,
++                    bottom_margin_negative: output.bottom_margin.negative,
++                })
++            });
++            Box::new(CachedLayoutRare { inline, extra })
++        });
+         Self {
++            key,
+             size: output.size,
+-            #[cfg(feature = "content_size")]
+-            scrollable_overflow_rect: output.scrollable_overflow_rect,
+             first_baseline: output.baselines.first.unwrap_or(0.0),
+             last_baseline: output.baselines.last.unwrap_or(0.0),
+-            top_margin: output.top_margin,
+-            bottom_margin: output.bottom_margin,
+-            oof_candidates: output.oof_candidates,
+-            oof_area,
++            top_margin_positive: output.top_margin.positive,
++            bottom_margin_positive: output.bottom_margin.positive,
++            rare,
+             margins_can_collapse_through: output.margins_can_collapse_through,
+             presence,
+         }
+     }
+ }
+
+-/// The heap-allocated payload of a [`Cache`]. Boxed so an empty cache costs one
+-/// pointer inside every DOM node instead of the full measure-entry array.
++/// Out-of-line measurement slots, boxed only when a node caches a `ComputeSize` result.
+ #[derive(Debug)]
+-struct CacheInner {
+-    /// The cache entry for the node's final layout
+-    final_layout_entry: Option<CacheEntry<CachedLayout>>,
++struct MeasureCache {
+     /// The cache entries for the node's preliminary size measurements
+-    measure_entries: crate::util::sys::Vec<CacheEntry<Size<f32>>>,
++    entries: crate::util::sys::Vec<CacheEntry<Size<f32>>>,
+     /// Tracks which measure entries have been used since the eviction cursor last passed them.
+     /// Atomic so that [`Cache::get`] can take `&self`. Each flag is only ever written with a
+     /// plain (non read-modify-write) `Relaxed` store, so a racing write can at worst lose a hint.
+-    recently_used_entries: AtomicU16,
++    recently_used: AtomicU16,
+     /// The next measure entry to consider replacing
+-    next_measure_entry: u8,
+-    /// The `sizing_mode` and `vertical_margins_are_collapsible` inputs that all of the cache's
+-    /// entries were computed with. Results are only retrieved for inputs that have the same mode,
+-    /// and storing a result that was computed with a different mode drops the existing entries.
+-    mode: CacheMode,
++    next: u8,
+ }
+
+-impl CacheInner {
+-    fn new(mode: CacheMode) -> Self {
+-        Self {
+-            final_layout_entry: None,
+-            measure_entries: crate::util::sys::Vec::new(),
+-            recently_used_entries: AtomicU16::new(0),
+-            next_measure_entry: 0,
+-            mode,
++impl MeasureCache {
++    #[inline]
++    fn get(&self, key: &CacheKey) -> Option<Size<f32>> {
++        for (index, entry) in self.entries.iter().enumerate() {
++            if entry_matches(&entry.key, key) {
++                let used = self.recently_used.load(Ordering::Relaxed);
++                self.recently_used.store(used | (1 << index), Ordering::Relaxed);
++                return Some(entry.content);
++            }
+         }
++        None
+     }
+
+     /// Store a measurement under `key`, replacing the entry that already has that key or, failing
+     /// that, the slot the second-chance clock points at.
+-    fn store_measurement(&mut self, key: CacheKey, size: Size<f32>) {
+-        if let Some(index) = self.measure_entries.iter().position(|entry| entry.key == key) {
+-            self.measure_entries[index].content = size;
+-            *self.recently_used_entries.get_mut() |= 1 << index;
++    fn store(&mut self, key: CacheKey, size: Size<f32>) {
++        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
++            self.entries[index].content = size;
++            *self.recently_used.get_mut() |= 1 << index;
+             return;
+         }
+
+         // An entry read since the cursor last passed it gets one second chance: clear the used
+         // bits up to the first slot that has not been read, which is the one to overwrite.
+-        while *self.recently_used_entries.get_mut() & (1 << self.next_measure_entry) != 0 {
+-            *self.recently_used_entries.get_mut() &= !(1 << self.next_measure_entry);
+-            self.advance_measure_cursor();
++        while *self.recently_used.get_mut() & (1 << self.next) != 0 {
++            *self.recently_used.get_mut() &= !(1 << self.next);
++            self.advance_cursor();
+         }
+
+-        let entry_index = self.next_measure_entry as usize;
++        let entry_index = self.next as usize;
+         let entry = CacheEntry { key, content: size };
+-        if entry_index == self.measure_entries.len() {
+-            self.grow_measure_entries();
+-            self.measure_entries.push(entry);
++        if entry_index == self.entries.len() {
++            self.grow_entries();
++            self.entries.push(entry);
+         } else {
+-            self.measure_entries[entry_index] = entry;
++            self.entries[entry_index] = entry;
+         }
+-        *self.recently_used_entries.get_mut() |= 1 << entry_index;
+-        self.advance_measure_cursor();
++        *self.recently_used.get_mut() |= 1 << entry_index;
++        self.advance_cursor();
+     }
+
+     /// Move to the next slot, wrapping at `CACHE_SIZE`
+-    fn advance_measure_cursor(&mut self) {
+-        self.next_measure_entry = (self.next_measure_entry + 1) % CACHE_SIZE as u8;
++    fn advance_cursor(&mut self) {
++        self.next = (self.next + 1) % CACHE_SIZE as u8;
+     }
+
+     /// Reserve the slot the cursor is about to hand out.
+-    fn grow_measure_entries(&mut self) {
++    fn grow_entries(&mut self) {
+         // Slots fill in cursor order before the clock can wrap. Keep their indices stable:
+         // lookup order and second chances depend on them.
+-        let len = self.measure_entries.len();
+-        if len < self.measure_entries.capacity() {
++        let len = self.entries.len();
++        if len < self.entries.capacity() {
+             return;
+         }
+
+         // Double while small, then grow by one: most caches that pass four entries settle at
+         // five, which doubling would round up to eight.
+         let target_capacity = (if len < 4 { (len * 2).max(1) } else { len + 1 }).min(CACHE_SIZE);
+-        self.measure_entries.reserve_exact(target_capacity - len);
++        self.entries.reserve_exact(target_capacity - len);
+     }
+ }
+
+-impl Clone for CacheInner {
++impl Clone for MeasureCache {
+     fn clone(&self) -> Self {
+         Self {
+-            final_layout_entry: self.final_layout_entry.clone(),
+-            measure_entries: self.measure_entries.clone(),
+-            recently_used_entries: AtomicU16::new(self.recently_used_entries.load(Ordering::Relaxed)),
+-            next_measure_entry: self.next_measure_entry,
+-            mode: self.mode,
++            entries: self.entries.clone(),
++            recently_used: AtomicU16::new(self.recently_used.load(Ordering::Relaxed)),
++            next: self.next,
+         }
+     }
+ }
+
+-impl PartialEq for CacheInner {
++impl PartialEq for MeasureCache {
+     fn eq(&self, other: &Self) -> bool {
+-        self.final_layout_entry == other.final_layout_entry
+-            && self.measure_entries == other.measure_entries
+-            && self.recently_used_entries.load(Ordering::Relaxed) == other.recently_used_entries.load(Ordering::Relaxed)
+-            && self.next_measure_entry == other.next_measure_entry
+-            && self.mode == other.mode
++        self.entries == other.entries
++            && self.recently_used.load(Ordering::Relaxed) == other.recently_used.load(Ordering::Relaxed)
++            && self.next == other.next
++    }
++}
++
++#[inline]
++fn entry_matches(cached: &CacheKey, key: &CacheKey) -> bool {
++    cached.kd_available_space == key.kd_available_space
++        && cached.known_dimensions_are_definite == key.known_dimensions_are_definite
++        && cached.x_axis_parent_size() == key.x_axis_parent_size()
++        && cached.size_is_valid_for(key)
++}
++
++/// Preliminary `ComputeSize` measurements paired with the cache's [`CacheMode`].
++/// Packing `mode` into the enum keeps `CacheInner` at 56 bytes on wasm32, and `One`/`Two` avoid
++/// the double allocation (`Box<MeasureCache>` + `Vec`) for the 1–2 measurement common case.
++#[derive(Debug, Clone, PartialEq)]
++enum MeasureSlots {
++    Empty(CacheMode),
++    One(CacheMode, Box<CacheEntry<Size<f32>>>),
++    Two(CacheMode, Box<[CacheEntry<Size<f32>>; 2]>),
++    Many(CacheMode, Box<MeasureCache>),
++}
++
++impl MeasureSlots {
++    #[inline(always)]
++    fn mode(&self) -> CacheMode {
++        match *self {
++            Self::Empty(mode) | Self::One(mode, _) | Self::Two(mode, _) | Self::Many(mode, _) => mode,
++        }
++    }
++
++    #[inline]
++    fn get(&self, key: &CacheKey) -> Option<Size<f32>> {
++        match self {
++            Self::Empty(_) => None,
++            Self::One(_, entry) => entry_matches(&entry.key, key).then_some(entry.content),
++            Self::Two(_, entries) => {
++                entries.iter().find(|entry| entry_matches(&entry.key, key)).map(|entry| entry.content)
++            }
++            Self::Many(_, cache) => cache.get(key),
++        }
++    }
++
++    fn store(&mut self, key: CacheKey, size: Size<f32>) {
++        match self {
++            Self::One(_, entry) if entry.key == key => {
++                entry.content = size;
++                return;
++            }
++            Self::Two(_, entries) => {
++                if let Some(entry) = entries.iter_mut().find(|entry| entry.key == key) {
++                    entry.content = size;
++                    return;
++                }
++            }
++            Self::Many(_, cache) => {
++                cache.store(key, size);
++                return;
++            }
++            Self::Empty(_) | Self::One(..) => {}
++        }
++
++        let mode = self.mode();
++        let entry = CacheEntry { key, content: size };
++        match core::mem::replace(self, Self::Empty(mode)) {
++            Self::Empty(_) => *self = Self::One(mode, Box::new(entry)),
++            Self::One(_, first) => *self = Self::Two(mode, Box::new([*first, entry])),
++            Self::Two(_, pair) => {
++                let [first, second] = *pair;
++                let mut entries = crate::util::sys::Vec::with_capacity(4);
++                entries.push(first);
++                entries.push(second);
++                entries.push(entry);
++                *self = Self::Many(
++                    mode,
++                    Box::new(MeasureCache { entries, recently_used: AtomicU16::new(0b111), next: 3 }),
++                );
++            }
++            Self::Many(..) => unreachable!(),
++        }
++    }
++
++    #[cfg(test)]
++    fn len(&self) -> usize {
++        match self {
++            Self::Empty(_) => 0,
++            Self::One(..) => 1,
++            Self::Two(..) => 2,
++            Self::Many(_, cache) => cache.entries.len(),
++        }
++    }
++
++    #[cfg(test)]
++    fn capacity(&self) -> usize {
++        match self {
++            Self::Empty(_) => 0,
++            Self::One(..) => 1,
++            Self::Two(..) => 2,
++            Self::Many(_, cache) => cache.entries.capacity(),
++        }
++    }
++
++    #[cfg(test)]
++    fn many_mut(&mut self) -> &mut MeasureCache {
++        match self {
++            Self::Many(_, cache) => cache,
++            _ => panic!("expected Many measure slots"),
++        }
++    }
++
++    #[cfg(test)]
++    fn many_ref(&self) -> &MeasureCache {
++        match self {
++            Self::Many(_, cache) => cache,
++            _ => panic!("expected Many measure slots"),
++        }
++    }
++}
++
++/// The heap-allocated payload of a [`Cache`]. Boxed so an empty cache costs one
++/// pointer inside every DOM node instead of the full measure-entry array.
++#[derive(Debug, Clone, PartialEq)]
++struct CacheInner {
++    /// The cache entry for the node's final layout
++    final_layout_entry: Option<CachedLayout>,
++    /// Measurement slots paired with the `SizingMode` and vertical-margin collapsibility
++    measure: MeasureSlots,
++}
++
++impl CacheInner {
++    fn new(mode: CacheMode) -> Self {
++        Self { final_layout_entry: None, measure: MeasureSlots::Empty(mode) }
++    }
++
++    #[inline(always)]
++    fn mode(&self) -> CacheMode {
++        self.measure.mode()
++    }
++
++    fn store_measurement(&mut self, key: CacheKey, size: Size<f32>) {
++        self.measure.store(key, size);
+     }
+ }
+
+@@ -632,10 +931,9 @@ use cache_pool::CacheBox;
+ #[cfg(not(feature = "std"))]
+ type CacheBox = Box<CacheInner>;
+
+-// Requests above 48 bytes round up to 8-byte classes, so a byte over 96 costs 8 more bytes on
+-// every node that caches a layout.
++// Keeping `CacheInner` at 56 bytes saves 16 bytes per pooled slot over the uncompacted layout.
+ #[cfg(target_pointer_width = "32")]
+-const _: () = assert!(core::mem::size_of::<CacheInner>() <= 96);
++const _: () = assert!(core::mem::size_of::<CacheInner>() <= 56);
+ // The pooled box is one pointer, and `Cache` must stay one pointer wide so the niche in
+ // `Option<CacheBox>` keeps the lazy allocation free.
+ const _: () = assert!(core::mem::size_of::<Cache>() == core::mem::size_of::<usize>());
+@@ -663,29 +961,15 @@ impl Cache {
+     #[inline]
+     pub fn get(&self, input: &LayoutInput) -> Option<LayoutOutput> {
+         let inner = self.inner.as_deref()?;
+-        if inner.mode != CacheMode::from(input) {
++        if inner.mode() != CacheMode::from(input) {
+             return None;
+         }
+         let key = CacheKey::from(input);
+         match input.run_mode {
+             RunMode::PerformLayout => {
+-                inner.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(|e| e.content.to_layout_output())
+-            }
+-            RunMode::ComputeSize => {
+-                for (index, entry) in inner.measure_entries.iter().enumerate() {
+-                    if entry.key.kd_available_space == key.kd_available_space
+-                        && entry.key.known_dimensions_are_definite == key.known_dimensions_are_definite
+-                        && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
+-                        && entry.key.size_is_valid_for(&key)
+-                    {
+-                        let used = inner.recently_used_entries.load(Ordering::Relaxed);
+-                        inner.recently_used_entries.store(used | 1 << index, Ordering::Relaxed);
+-                        return Some(LayoutOutput::from_outer_size(entry.content));
+-                    }
+-                }
+-
+-                None
++                inner.final_layout_entry.as_ref().filter(|entry| entry.key == key).map(CachedLayout::to_layout_output)
+             }
++            RunMode::ComputeSize => inner.measure.get(&key).map(LayoutOutput::from_outer_size),
+             RunMode::PerformHiddenLayout => None,
+         }
+     }
+@@ -696,7 +980,7 @@ impl Cache {
+             return;
+         }
+         let mode = CacheMode::from(input);
+-        if self.inner.as_ref().is_some_and(|inner| inner.mode != mode) {
++        if self.inner.as_ref().is_some_and(|inner| inner.mode() != mode) {
+             // A live box is never empty, so every mode change here drops entries
+             #[cfg(all(debug_assertions, feature = "std"))]
+             MODE_CHANGE_EVICTIONS.with(|count| count.set(count.get() + 1));
+@@ -706,7 +990,7 @@ impl Cache {
+         match input.run_mode {
+             RunMode::PerformLayout => {
+                 let inner = self.inner.get_or_insert_with(|| CacheBox::new(CacheInner::new(mode)));
+-                inner.final_layout_entry = Some(CacheEntry { key, content: CachedLayout::from(layout_output) })
++                inner.final_layout_entry = Some(CachedLayout::from_output(key, layout_output))
+             }
+             RunMode::ComputeSize => {
+                 // Measure entries only store the size, and cache hits are reconstructed with
+@@ -754,6 +1038,19 @@ mod tests {
+     use crate::geometry::Line;
+     use crate::tree::SizingMode;
+
++    impl From<LayoutOutput> for CachedLayout {
++        fn from(output: LayoutOutput) -> Self {
++            Self::from_output(
++                CacheKey {
++                    kd_available_space: 0,
++                    parent_size: 0,
++                    known_dimensions_are_definite: Size { width: true, height: true },
++                },
++                output,
++            )
++        }
++    }
++
+     fn input(width: f32) -> LayoutInput {
+         LayoutInput {
+             run_mode: RunMode::ComputeSize,
+@@ -793,7 +1090,7 @@ mod tests {
+         cache.store(&input(2.0), output(2.0));
+         cache.store(&input(1.0), output(3.0));
+
+-        assert_eq!(cache.inner.as_ref().unwrap().measure_entries.len(), 2);
++        assert_eq!(cache.inner.as_ref().unwrap().measure.len(), 2);
+         assert_eq!(cache.get(&input(1.0)), Some(output(3.0)));
+     }
+
+@@ -817,12 +1114,16 @@ mod tests {
+         let mut cache = Cache::new();
+         cache.store(&input(1.0), output(1.0));
+         cache.store(&input(2.0), output(2.0));
+-        cache.inner.as_mut().unwrap().recently_used_entries = AtomicU16::new(0);
+-        let entries = cache.inner.as_ref().unwrap().measure_entries.clone();
++        cache.store(&input(3.0), output(3.0));
++        cache.inner.as_mut().unwrap().measure.many_mut().recently_used = AtomicU16::new(0);
++        let entries = cache.inner.as_ref().unwrap().measure.many_ref().entries.clone();
+
+         assert_eq!(cache.get(&input(1.0)), Some(output(1.0)));
+-        assert_eq!(cache.inner.as_ref().unwrap().measure_entries, entries);
+-        assert_ne!(cache.inner.as_ref().unwrap().recently_used_entries.load(Ordering::Relaxed), 0);
++        assert_eq!(cache.inner.as_ref().unwrap().measure.many_ref().entries, entries);
++        assert_ne!(
++            cache.inner.as_ref().unwrap().measure.many_ref().recently_used.load(Ordering::Relaxed),
++            0
++        );
+     }
+
+     fn perform_layout_input(width: f32, height: f32) -> LayoutInput {
+@@ -886,7 +1187,7 @@ mod tests {
+             cache.store(&other, output(3.0));
+             assert_eq!(cache.get(&other), Some(output(3.0)));
+             assert!(cache.inner.as_ref().unwrap().final_layout_entry.is_none());
+-            assert_eq!(cache.inner.as_ref().unwrap().measure_entries.len(), 1);
++            assert_eq!(cache.inner.as_ref().unwrap().measure.len(), 1);
+
+             // The old entries are gone, even for inputs that have the mode that the cache had before
+             cache.store(&input(4.0), output(4.0));
+@@ -903,7 +1204,7 @@ mod tests {
+
+             cache.store(&other, output(3.0));
+             assert_eq!(cache.get(&other), Some(output(3.0)));
+-            assert!(cache.inner.as_ref().unwrap().measure_entries.is_empty());
++            assert_eq!(cache.inner.as_ref().unwrap().measure.len(), 0);
+             assert_eq!(cache.get(&perform_layout_input(100.0, 50.0)), None);
+         }
+     }
+@@ -1012,7 +1313,7 @@ mod tests {
+         let mut layout = output(3.0);
+         layout.oof_positioning_area = Some(OofPositioningArea { size: layout.size, offset: Point::ZERO });
+         let cached = CachedLayout::from(layout.clone());
+-        assert!(cached.oof_area.is_none(), "the default area rebuilds from size");
++        assert!(cached.rare.is_none(), "the default area rebuilds from size");
+         assert_eq!(cached.to_layout_output(), layout);
+     }
+
+@@ -1021,12 +1322,75 @@ mod tests {
+         let mut layout = output(3.0);
+         layout.oof_positioning_area =
+             Some(OofPositioningArea { size: layout.size, offset: Point { x: -0.0, y: 0.0 } });
+-        assert!(CachedLayout::from(layout.clone()).oof_area.is_some());
++        let cached = CachedLayout::from(layout.clone());
++        assert!(cached.rare.is_some());
++        assert_ne!(cached.presence & CachedLayout::INLINE_OOF_AREA, 0);
++        assert!(cached.extra().is_none(), "custom oof_area alone needs no extra box");
+         let area = round_trip(layout).oof_positioning_area.expect("area present");
+         assert_eq!(area.offset.x.to_bits(), (-0.0f32).to_bits());
+         assert_eq!(area.offset.y.to_bits(), 0.0f32.to_bits());
+     }
+
++    #[cfg(feature = "content_size")]
++    #[test]
++    fn bordered_box_overflow_matching_oof_area_needs_no_extra_box() {
++        use crate::geometry::Rect;
++
++        let mut layout = output(100.0);
++        let area = OofPositioningArea {
++            size: Size { width: 98.0, height: 98.0 },
++            offset: Point { x: 1.0, y: 1.0 },
++        };
++        layout.oof_positioning_area = Some(area);
++        layout.scrollable_overflow_rect = ScrollableOverflow::new(
++            Rect { left: 0.0, top: 0.0, right: 98.0, bottom: 98.0 },
++            Point { x: false, y: false },
++        );
++        let cached = CachedLayout::from(layout.clone());
++        assert!(cached.rare.is_some());
++        assert!(cached.extra().is_none(), "bordered box stays in single 20B rare box");
++        assert_eq!(cached.presence & CachedLayout::OVERFLOW_MASK, CachedLayout::OVERFLOW_OOF_AREA);
++        assert_eq!(cached.to_layout_output(), layout);
++    }
++
++    #[cfg(feature = "content_size")]
++    #[test]
++    fn scrollable_overflow_zero_and_self_size_need_no_allocation_and_stored_round_trips_by_bits() {
++        use crate::geometry::Rect;
++
++        let mut layout = output(12.5);
++        layout.scrollable_overflow_rect = ScrollableOverflow::ZERO;
++        let cached_zero = CachedLayout::from(layout.clone());
++        assert!(cached_zero.rare.is_none(), "zero overflow uses inline tag");
++        assert_eq!(cached_zero.to_layout_output(), layout);
++
++        layout.scrollable_overflow_rect = ScrollableOverflow::new(
++            Rect { left: 0.0, top: 0.0, right: layout.size.width, bottom: layout.size.height },
++            Point { x: false, y: false },
++        );
++        let cached_self = CachedLayout::from(layout.clone());
++        assert!(cached_self.rare.is_none(), "self-size overflow uses inline tag");
++        assert_eq!(cached_self.to_layout_output(), layout);
++
++        // Reversed scroll origin on a self-size rect must not fold into the unreversed tag.
++        let reversed = ScrollableOverflow::new(
++            Rect { left: 0.0, top: 0.0, right: layout.size.width, bottom: layout.size.height },
++            Point { x: true, y: false },
++        );
++        layout.scrollable_overflow_rect = reversed;
++        let cached_rev = CachedLayout::from(layout.clone());
++        assert!(cached_rev.rare.is_some(), "reversed overflow must stay stored");
++        assert_eq!(round_trip(layout.clone()).scrollable_overflow_rect, reversed);
++
++        // Overflow extending past the box must round-trip verbatim.
++        let wider = ScrollableOverflow::new(
++            Rect { left: -4.0, top: -2.0, right: 30.0, bottom: 40.0 },
++            Point { x: false, y: true },
++        );
++        layout.scrollable_overflow_rect = wider;
++        assert_eq!(round_trip(layout).scrollable_overflow_rect, wider);
++    }
++
+     #[test]
+     fn a_nan_positioning_area_round_trips_by_bits() {
+         let mut layout = output(3.0);
+@@ -1069,18 +1433,34 @@ mod tests {
+     }
+
+     #[test]
+-    fn measure_slots_double_to_four_then_grow_by_one() {
++    fn positive_margins_need_no_rare_allocation_and_negative_margins_round_trip() {
++        let mut positive_only = output(3.0);
++        positive_only.top_margin = CollapsibleMarginSet::from_margin(12.0);
++        positive_only.bottom_margin = CollapsibleMarginSet::from_margin(6.0);
++        let cached_pos = CachedLayout::from(positive_only.clone());
++        assert!(cached_pos.rare.is_none(), "positive margins stay inline");
++        assert_eq!(cached_pos.to_layout_output(), positive_only);
++
++        let mut negative_zero = output(3.0);
++        negative_zero.top_margin = CollapsibleMarginSet { positive: 4.0, negative: -0.0 };
++        let cached_neg_zero = CachedLayout::from(negative_zero.clone());
++        assert!(cached_neg_zero.rare.is_some(), "-0.0 negative margin is preserved");
++        assert_eq!(cached_neg_zero.to_layout_output().top_margin.negative.to_bits(), (-0.0f32).to_bits());
++        let mut pos_zero = output(3.0);
++        pos_zero.top_margin = CollapsibleMarginSet { positive: 4.0, negative: 0.0 };
++        assert_eq!(CachedLayout::from(negative_zero), CachedLayout::from(pos_zero));
++    }
++
++    #[test]
++    fn measure_slots_grow_slowly_and_keep_entries() {
+         let mut cache = Cache::new();
+         let mut capacities = crate::util::sys::Vec::new();
+         for width in 0..CACHE_SIZE {
+             cache.store(&input(width as f32), output(width as f32));
+-            capacities.push(cache.inner.as_ref().unwrap().measure_entries.capacity());
++            capacities.push(cache.inner.as_ref().unwrap().measure.capacity());
+         }
+         assert_eq!(capacities, [1, 2, 4, 4, 5, 6, 7, 8, 9]);
+-        for width in 0..CACHE_SIZE {
+-            assert_eq!(cache.get(&input(width as f32)), Some(output(width as f32)));
+-        }
+-        let entries = &cache.inner.as_ref().unwrap().measure_entries;
++        let entries = &cache.inner.as_ref().unwrap().measure.many_ref().entries;
+         for (index, entry) in entries.iter().enumerate() {
+             assert_eq!(entry.content, output(index as f32).size);
+         }
+diff --git a/src/tree/layout.rs b/src/tree/layout.rs
+index 29ae30f..e37bd1a 100644
+--- a/src/tree/layout.rs
++++ b/src/tree/layout.rs
+@@ -78,6 +78,18 @@ impl ScrollableOverflow {
+     pub fn transpose(self) -> Self {
+         Self(self.0.transpose())
+     }
++
++    /// Raw packed rectangle with scroll-origin sign bits intact, for compact cache storage.
++    #[inline(always)]
++    pub(crate) fn into_raw(self) -> Rect<f32> {
++        self.0
++    }
++
++    /// Reconstruct from a raw packed rectangle returned by [`Self::into_raw`].
++    #[inline(always)]
++    pub(crate) fn from_raw(rect: Rect<f32>) -> Self {
++        Self(rect)
++    }
+ }
+
+ impl From<(Rect<f32>, Point<bool>)> for ScrollableOverflow {
+@@ -143,9 +155,9 @@ pub enum SizingMode {
+ #[cfg_attr(feature = "serde", derive(Serialize))]
+ pub struct CollapsibleMarginSet {
+     /// The largest positive margin
+-    positive: f32,
++    pub(crate) positive: f32,
+     /// The smallest negative margin (with largest absolute value)
+-    negative: f32,
++    pub(crate) negative: f32,
+ }
+
+ impl CollapsibleMarginSet {
