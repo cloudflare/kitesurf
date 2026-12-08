@@ -3,7 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::dom::xml_document::{
-    decode, leading_doctype, nesting_bound, parse_tree, Doctype, Parsed, XmlDocument, MAX_NESTING,
+    decode, leading_doctype, nesting_bound, parse_tree, Doctype, Parsed, XmlDocument,
+    ENTITY_DEPTH_LIMIT, MAX_NESTING,
 };
 use crate::DomHandle;
 use blitz_dom::NodeData;
@@ -257,8 +258,26 @@ fn the_nesting_bound_reads_quotes_comments_and_entity_text() {
     );
     assert_eq!(
         nesting_bound("<!DOCTYPE r [<!-- it's --><!ENTITY e '<x><y/></x>'>]><r>&e;</r>"),
-        4
+        1 + ENTITY_DEPTH_LIMIT
     );
+}
+
+#[test]
+fn the_nesting_bound_counts_the_deepest_literal_once_per_expansion() {
+    let depth = MAX_NESTING / ENTITY_DEPTH_LIMIT + 1;
+    let looping = format!(
+        "<!DOCTYPE r [<!ENTITY e '{}&e;{}'>]><r>&e;</r>",
+        "<a>".repeat(depth),
+        "</a>".repeat(depth)
+    );
+    assert!(nesting_bound(&looping) > MAX_NESTING);
+    assert!(!well_formed(&looping));
+    let siblings: String = (0..MAX_NESTING)
+        .map(|i| format!("<!ENTITY e{i} '<x></x>'>"))
+        .collect();
+    let unreferenced = format!("<!DOCTYPE r [{siblings}]><r/>");
+    assert_eq!(nesting_bound(&unreferenced), ENTITY_DEPTH_LIMIT);
+    assert!(well_formed(&unreferenced));
 }
 
 #[test]
