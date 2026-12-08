@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Sat, 5 Dec 2026 00:18:54 +0000
+Subject: [PATCH] Add Atom::hash_str and precomputed_hash_str without dynamic
+ interning
+
+---
+ src/atom.rs | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/src/atom.rs b/src/atom.rs
+index 31dafd2..fcd8640 100644
+--- a/src/atom.rs
++++ b/src/atom.rs
+@@ -210,6 +210,31 @@ impl<Static: StaticAtomSet> Atom<Static> {
+         }
+     }
+ 
++    /// Return the exact value `Atom::<Static>::from(s).get_hash()` would produce
++    /// without interning `s` in the global dynamic atom table.
++    #[inline]
++    pub fn hash_str(s: &str) -> u64 {
++        let len = s.len();
++        if len <= MAX_INLINE_LEN {
++            let mut data: u64 = (INLINE_TAG as u64) | ((len as u64) << LEN_OFFSET);
++            inline_atom_slice_mut(&mut data)[..len].copy_from_slice(s.as_bytes());
++            data
++        } else {
++            match Self::try_static_internal(s) {
++                Ok(atom) => Static::get().hashes[atom.static_index() as usize],
++                Err(hash) => (hash.g as u64) << 32 | (hash.f1 as u64),
++            }
++        }
++    }
++
++    /// Return the exact value `Atom::<Static>::from(s).precomputed_hash()` would produce
++    /// without interning `s` in the global dynamic atom table.
++    #[inline]
++    pub fn precomputed_hash_str(s: &str) -> u32 {
++        let hash64 = Self::hash_str(s);
++        (hash64 >> 32) as u32 ^ hash64 as u32
++    }
++
+     pub fn try_static(string_to_add: &str) -> Option<Self> {
+         Self::try_static_internal(string_to_add).ok()
+     }
+@@ -466,3 +491,22 @@ fn inline_atom_slice_mut(x: &mut u64) -> &mut [u8] {
+     let len = 7;
+     unsafe { slice::from_raw_parts_mut(data, len) }
+ }
++
++#[cfg(test)]
++mod hash_str_tests {
++    use super::Atom;
++    use crate::EmptyStaticAtomSet;
++    use precomputed_hash::PrecomputedHash;
++
++    #[test]
++    fn hash_str_matches_interned_atom() {
++        for sample in ["", "a", "seven77", "eight888", "a-longer-dynamic-dom-identifier"] {
++            let atom = Atom::<EmptyStaticAtomSet>::from(sample);
++            assert_eq!(Atom::<EmptyStaticAtomSet>::hash_str(sample), atom.get_hash());
++            assert_eq!(
++                Atom::<EmptyStaticAtomSet>::precomputed_hash_str(sample),
++                atom.precomputed_hash()
++            );
++        }
++    }
++}

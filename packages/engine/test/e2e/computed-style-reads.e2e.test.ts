@@ -163,3 +163,29 @@ test("cousin styles stay distinct under cache pressure and ancestor mutation", a
   });
   expect(await read()).toEqual(expectedStyles(true));
 });
+
+test("display:none getComputedStyle does not reuse styles across freed unshareable ancestors", async ({
+  page,
+}) => {
+  const buildCopies = (parentStyle: string) =>
+    `<style>.x{font-weight:400}</style>` +
+    Array.from(
+      { length: 20 },
+      (_, i) =>
+        `<div style="display:none"><p style="${parentStyle}"><span class="x"><b style="color:red"><span class="x" id="t${i}">t</span></b></span></p></div>`,
+    ).join("");
+
+  for (const parentStyle of [
+    "color:blue; width:calc(sibling-index() * 1px)",
+    "color:blue; width:10cqw",
+  ]) {
+    await setContent(page, buildCopies(parentStyle));
+    const colors = await page.evaluate(() =>
+      Array.from(
+        { length: 20 },
+        (_, i) => getComputedStyle(document.getElementById(`t${i}`)!).color,
+      ),
+    );
+    expect(colors, parentStyle).toEqual(Array(20).fill("rgb(255, 0, 0)"));
+  }
+});
