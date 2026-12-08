@@ -31,8 +31,10 @@ export type { CommittedOrigin } from "./frame-origin.ts";
 
 /** The font faces a document's source wants before its first layout. */
 export interface SourceFontScan {
-  /** A `<canvas>`, or `<svg>` with `<text>`, which paints glyph outlines. */
+  /** A real `<canvas>`, or an inline `<svg>` with `<text>`, which paints glyph outlines. */
   outline: boolean;
+  /** Whether outlines must cover non-Latin, symbol, math, CJK, and emoji glyphs. */
+  outlineNonLatin: boolean;
   symbols: boolean;
   symbols2: boolean;
   /** Math-only symbol text, which neither symbol face nor a UA face covers. */

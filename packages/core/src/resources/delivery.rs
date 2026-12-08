@@ -57,6 +57,13 @@ impl DomHandle {
             .map_or(0, |d| d.as_ref().non_latin_text_writes())
     }
 
+    #[wasm_bindgen(js_name = "svgNonLatinTextWrites")]
+    pub fn svg_non_latin_text_writes(&self) -> u32 {
+        self.doc
+            .try_borrow()
+            .map_or(0, |d| d.as_ref().svg_non_latin_text_writes())
+    }
+
     #[wasm_bindgen(js_name = "textUsesCodepoints")]
     pub fn text_uses_codepoints(&self, ranges: Vec<u32>) -> bool {
         let pairs: Vec<(u32, u32)> = ranges

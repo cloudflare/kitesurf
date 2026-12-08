@@ -3055,26 +3055,113 @@ mod tests {
             .collect()
     }
 
-    /// The codepoints of the first `/[…]/` character class after `marker` in `src`.
-    fn class_codepoints(src: &str, marker: &str) -> std::collections::BTreeSet<u32> {
+    /// Inclusive `(start, end)` ranges of the first `/[…]/` class after `marker` in `src`.
+    fn class_ranges(src: &str, marker: &str) -> Vec<(u32, u32)> {
         let rest = src
             .split(marker)
             .nth(1)
             .unwrap_or_else(|| panic!("{marker} not found"));
         let class = &rest[rest.find("/[").expect("class") + 2..rest.find("]/").expect("class end")];
-        let mut out = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
         let mut start: Option<u32> = None;
         for part in class.split("\\u").skip(1) {
-            let cp = u32::from_str_radix(&part[..4], 16).expect("hex escape");
+            let (hex, tail) = if let Some(inner) = part.strip_prefix('{') {
+                let end = inner.find('}').expect("braced hex escape");
+                (&inner[..end], &inner[end + 1..])
+            } else {
+                (&part[..4], &part[4..])
+            };
+            let cp = u32::from_str_radix(hex, 16).expect("hex escape");
             match start.take() {
-                Some(from) => out.extend(from..=cp),
-                None if part.ends_with('-') => start = Some(cp),
-                None => {
-                    out.insert(cp);
-                }
+                Some(from) => out.push((from, cp)),
+                None if tail.ends_with('-') => start = Some(cp),
+                None => out.push((cp, cp)),
             }
         }
         out
+    }
+
+    /// The codepoints of the first `/[…]/` character class after `marker` in `src`.
+    fn class_codepoints(src: &str, marker: &str) -> std::collections::BTreeSet<u32> {
+        class_ranges(src, marker)
+            .into_iter()
+            .flat_map(|(from, to)| from..=to)
+            .collect()
+    }
+
+    /// Every printable codepoint mapped by any non-UA `.shaping.otf` face outside the UA profiles'
+    /// guaranteed sans coverage must match `NON_LATIN_SVG`, so static `<svg><text>` never keeps an
+    /// upgradeable lazy face (CJK, script, symbol, math) on its outline-free shaping file.
+    /// (Emoji stays shaping-only in `registerEmojiIfNeeded` by design.)
+    #[test]
+    fn non_latin_svg_covers_every_lazily_fetched_face() {
+        use skrifa::{FontRef, MetadataProvider};
+        use std::collections::BTreeSet;
+
+        let full_coverage = |name: &str| -> BTreeSet<u32> {
+            let bytes = read_asset(name);
+            let font = FontRef::new(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            font.charmap()
+                .mappings()
+                .filter(|(_, gid)| gid.to_u32() != 0)
+                .map(|(cp, _)| cp)
+                .collect()
+        };
+        let mut ua_shaping: BTreeSet<String> = ["NotoSansMono.shaping.otf".to_string()].into();
+        for profile in UA_FONT_PROFILES {
+            for path in profile.paths() {
+                if !path.is_empty() {
+                    ua_shaping.insert(
+                        path.trim_start_matches("/fonts/")
+                            .replace(".ttf", ".shaping.otf"),
+                    );
+                }
+            }
+        }
+        let mut ua_sans: Option<BTreeSet<u32>> = None;
+        for profile in UA_FONT_PROFILES {
+            let sans = full_coverage(profile.sans[0].trim_start_matches("/fonts/"));
+            ua_sans = Some(match ua_sans {
+                Some(acc) => &acc & &sans,
+                None => sans,
+            });
+        }
+        let ua_sans = ua_sans.expect("at least one UA profile");
+        let ranges = class_ranges(
+            include_str!("../../../page-script/src/source-scan.ts"),
+            "export const NON_LATIN_SVG =",
+        );
+        let in_non_latin = |cp: u32| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp));
+
+        let fonts_dir = crate::test_assets::engine_dir().join("public/fonts");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&fonts_dir).expect("read fonts dir") {
+            let name = entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            if !name.ends_with(".shaping.otf") || ua_shaping.contains(&name) {
+                continue;
+            }
+            checked += 1;
+            let missing: Vec<String> = full_coverage(&name)
+                .into_iter()
+                .filter(|&cp| {
+                    cp >= 0x20 && cp != 0x7F && !ua_sans.contains(&cp) && !in_non_latin(cp)
+                })
+                .take(12)
+                .map(|cp| format!("U+{cp:04X}"))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "NON_LATIN_SVG misses glyphs in lazy face {name}: {missing:?}"
+            );
+        }
+        assert!(
+            checked >= 20,
+            "expected >= 20 lazy shaping faces, checked {checked}"
+        );
     }
 
     /// page-script fetches Noto Sans Math only for MATH_EXCLUSIVE codepoints, so the set must
