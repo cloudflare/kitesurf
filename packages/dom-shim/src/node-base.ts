@@ -945,7 +945,14 @@ function safeReferenceId(parentId: number, referenceId: number) {
   }
 }
 
-function assertCanHaveChildren(self: NodeBase, op: string): void {
+function assertCanHaveChildren(
+  self: {
+    nodeType?: number;
+    nodeName?: string;
+    _info?: { nodeType?: number; nodeName?: string } | null;
+  },
+  op: string,
+): void {
   let t;
   try {
     t = self.nodeType;

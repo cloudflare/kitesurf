@@ -78,3 +78,55 @@ test("a rejected appendChild leaves the parsed document unchanged", async ({ pag
     leftAfterDoc: '<div id="a"><p>x</p></div>',
   });
 });
+
+test("DOMParser leaf appendChild and insertBefore throw HierarchyRequestError without orphaning", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  await setContent(page, "<p>host</p>");
+
+  const result = await page.evaluate(() => {
+    const doc = new DOMParser().parseFromString("<p>hi</p><!--c--><b>x</b>", "text/html");
+    const text = doc.body.firstChild!.firstChild!;
+    const comment = doc.body.childNodes[1]!;
+    const bold = doc.body.lastChild!;
+    const tryOp = (fn: () => void) => {
+      try {
+        fn();
+        return "ok";
+      } catch (e) {
+        return (e as Error).name;
+      }
+    };
+    const textAppendErr = tryOp(() => text.appendChild(bold));
+    const textInsertErr = tryOp(() => text.insertBefore(bold, null));
+    const commentAppendErr = tryOp(() => comment.appendChild(bold));
+    const parentAfterReject = bold.parentNode === doc.body;
+    const foundAfterReject = doc.querySelector("b") === bold;
+
+    // Negative control: appending into a parsed Element still reparents normally.
+    const para = doc.body.firstElementChild!;
+    para.appendChild(bold);
+    return {
+      textAppendErr,
+      textInsertErr,
+      commentAppendErr,
+      parentAfterReject,
+      foundAfterReject,
+      movedHtml: para.outerHTML,
+    };
+  });
+
+  expect(errors).toEqual([]);
+  expect(result).toEqual({
+    textAppendErr: "HierarchyRequestError",
+    textInsertErr: "HierarchyRequestError",
+    commentAppendErr: "HierarchyRequestError",
+    parentAfterReject: true,
+    foundAfterReject: true,
+    movedHtml: "<p>hi<b>x</b></p>",
+  });
+});
