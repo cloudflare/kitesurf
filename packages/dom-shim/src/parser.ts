@@ -44,6 +44,7 @@ import {
 import { RangeImpl } from "./range.js";
 import {
   adoptIntoDom,
+  assertCanHaveChildren,
   parsedAttrs,
   type AdoptableNode,
   type NodeBase,
@@ -571,6 +572,7 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("appendChild on DOMParser result (read-only)");
     }
+    assertCanHaveChildren(this, "appendChild");
     const candidate = child;
     if (!candidate) throw notSupported("appendChild: null/undefined child");
     const handle = requireParsedHandle(this);
@@ -614,6 +616,7 @@ class ParsedElement {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
       throw notSupported("insertBefore on DOMParser result (read-only)");
     }
+    assertCanHaveChildren(this, "insertBefore");
     if (refChild == null) return this.appendChild(newChild);
     throw notSupported(
       "insertBefore with non-null refChild on iframe doc " +

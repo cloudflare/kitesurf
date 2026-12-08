@@ -1857,9 +1857,11 @@ async function navigatePage(
       let html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
-      const sniffHead = html.replace(/^\uFEFF?\s*/, "");
-      if (ct.includes("application/xhtml") && needsXhtmlXmlProlog(sniffHead)) {
-        html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
+      if (ct.includes("application/xhtml")) {
+        const sniffHead = html.replace(/^\uFEFF?\s*/, "");
+        if (needsXhtmlXmlProlog(sniffHead)) {
+          html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
+        }
       }
       target.html = html;
       target.fallbackHtmlReleased = false;
