@@ -53,9 +53,10 @@ impl XmlDocument {
         let doctype = leading_doctype(&text);
         let (handle, exact_names) = match parse_tree(&text, doctype.as_ref())? {
             Parsed::Tree(tree) => {
-                let handle = DomHandle::build_with(base_url, false, 1280, 720, |config| {
-                    build_document(&tree, config)
-                });
+                let handle =
+                    DomHandle::build_with(text.len(), base_url, false, 1280, 720, |config| {
+                        build_document(&tree, config)
+                    });
                 (handle, true)
             }
             Parsed::Unchecked => (DomHandle::new(&text, base_url), false),

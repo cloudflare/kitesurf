@@ -745,15 +745,20 @@ impl DomHandle {
         viewport_w: u32,
         viewport_h: u32,
     ) -> DomHandle {
-        let _ks_span =
-            tracing::info_span!("wasm.parse_document", html_bytes = html.len()).entered();
-        Self::build_with(base_url, scripting, viewport_w, viewport_h, |config| {
-            parse_html_document(html, config, scripting)
-        })
+        Self::build_with(
+            html.len(),
+            base_url,
+            scripting,
+            viewport_w,
+            viewport_h,
+            |config| parse_html_document(html, config, scripting),
+        )
     }
 
-    /// A handle for the document `parse` builds from the handle's configuration.
+    /// A handle for the document `parse` builds from the handle's configuration, out of a
+    /// source of `source_len` bytes.
     pub(crate) fn build_with(
+        source_len: usize,
         base_url: &str,
         scripting: bool,
         viewport_w: u32,
@@ -761,6 +766,8 @@ impl DomHandle {
         parse: impl FnOnce(DocumentConfig) -> HtmlDocument,
     ) -> DomHandle {
         use blitz_traits::shell::Viewport;
+        let _ks_span =
+            tracing::info_span!("wasm.parse_document", html_bytes = source_len).entered();
         let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
 
         let resolved_base = match url::Url::parse(base_url) {
