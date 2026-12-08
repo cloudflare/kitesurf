@@ -472,8 +472,12 @@ function withDeadline(label, ms, work) {
 }
 
 // This executor follows only the first reference link; nested reftest chains are not traversed.
-async function detectReftest(page) {
+async function detectReftest(page, expectedUrlLocation) {
   return await page.evaluate(`(() => {
+    const liveLocation = globalThis.location
+      ? globalThis.location.pathname + globalThis.location.search
+      : "";
+    if (liveLocation && liveLocation !== ${JSON.stringify(expectedUrlLocation)}) return null;
     const sel = '[rel="match"], [rel="mismatch"]';
     let links = document.querySelectorAll('link[rel="match"], link[rel="mismatch"]');
     if (links.length === 0) links = document.querySelectorAll(sel);
@@ -835,8 +839,24 @@ async function runOne(page, testPath, expected, perTestTimeoutMs, bridge, profSe
       try {
         bridge?.reset();
       } catch {}
-      await page.goto(url, { timeout: timeoutMs }).catch(() => {});
+      let gotoError = null;
+      await page.goto(url, { timeout: timeoutMs }).catch((err) => {
+        gotoError = err;
+      });
       lap("gotoMs");
+      if (gotoError) {
+        let liveLocation = null;
+        try {
+          liveLocation = await page.evaluate(`location.pathname + location.search`);
+        } catch {}
+        // A failed goto on a reused page leaves the previous test's DOM in place.
+        if (liveLocation && liveLocation !== expectedUrlLocation) {
+          return {
+            payload: null,
+            errInfo: `navigation failed (page stayed at ${liveLocation}): ${gotoError.message || gotoError}`,
+          };
+        }
+      }
       if (prof && profSession) {
         try {
           const r = await profSession.send("Kitesurf.getNavigatePhases", {});
@@ -854,7 +874,7 @@ async function runOne(page, testPath, expected, perTestTimeoutMs, bridge, profSe
 
       let reftest = null;
       try {
-        reftest = await detectReftest(page);
+        reftest = await detectReftest(page, expectedUrlLocation);
       } catch {}
       lap("detectMs");
       if (reftest) {

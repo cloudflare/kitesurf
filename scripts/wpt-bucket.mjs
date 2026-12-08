@@ -8,10 +8,12 @@ import { spawn } from "node:child_process";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -22,12 +24,42 @@ import { resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { STOP_GRACE_MS, stopProcessGroup } from "./process-group.mjs";
 
+import { isMain } from "./wpt-shared.mjs";
+
 const ROOT = resolve(import.meta.dirname, "..");
 const USAGE =
   "usage: node scripts/wpt-bucket.mjs --tests <json> --expectations <json> --dist <engine dist> --out-dir <dir> [--wpt-dir <dir>] [-j <engines>] [--draw]";
-const WPT_PORTS = [8000, 8443];
+// Fixed non-ephemeral ports avoid wpt serve's undeduplicated get_port("") races on Linux.
+export const WPT_SERVE_CONFIG = Object.freeze({
+  ports: Object.freeze({
+    http: [8000, 8001],
+    "http-local": [8002],
+    "http-public": [8003],
+    https: [8443, 8444],
+    "https-local": [8445],
+    "https-public": [8446],
+    h2: [9000],
+    ws: [9001],
+    wss: [9002],
+    "webtransport-h3": [9003],
+    "websocket-h3": [9004],
+  }),
+});
+// Only the 11 servers wpt serve binds by default; H3 servers stay disabled.
+export const WPT_PORTS = Object.freeze([
+  ...WPT_SERVE_CONFIG.ports.http,
+  ...WPT_SERVE_CONFIG.ports["http-local"],
+  ...WPT_SERVE_CONFIG.ports["http-public"],
+  ...WPT_SERVE_CONFIG.ports.https,
+  ...WPT_SERVE_CONFIG.ports["https-local"],
+  ...WPT_SERVE_CONFIG.ports["https-public"],
+  ...WPT_SERVE_CONFIG.ports.h2,
+  ...WPT_SERVE_CONFIG.ports.ws,
+  ...WPT_SERVE_CONFIG.ports.wss,
+]);
 const EXIT_GRACE_MS = 30_000;
 const PORT_RELEASE_MS = 15_000;
+const LOG_TAIL_BYTES = 64 * 1024;
 
 function parseArgs(argv) {
   const options = { engines: 2, port: 18787, attemptMs: 180_000, maxWallMs: 600_000 };
@@ -77,22 +109,40 @@ function stopChildren() {
   return Promise.all(Array.from(children, stopGroup));
 }
 
-process.on("exit", () => void stopChildren());
-for (const [signal, code] of [
-  ["SIGINT", 130],
-  ["SIGTERM", 143],
-  ["SIGHUP", 129],
-]) {
-  process.once(signal, async () => {
-    await stopChildren();
-    process.exit(code);
-  });
+function installSignalHandlers() {
+  process.on("exit", () => void stopChildren());
+  for (const [signal, code] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ]) {
+    process.once(signal, async () => {
+      await stopChildren();
+      process.exit(code);
+    });
+  }
+}
+
+function printLogTail(log, maxLines = 40) {
+  if (!log || !existsSync(log)) return;
+  let fd;
+  try {
+    fd = openSync(log, "r");
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, LOG_TAIL_BYTES);
+    const buffer = Buffer.allocUnsafe(length);
+    const bytesRead = readSync(fd, buffer, 0, length, size - length);
+    console.error(buffer.toString("utf8", 0, bytesRead).split("\n").slice(-maxLines).join("\n"));
+  } catch {
+    // Ignore log read errors on teardown paths.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 function fail(message, log) {
   console.error(`[wpt-bucket] ${message}`);
-  if (log && existsSync(log))
-    console.error(readFileSync(log, "utf8").split("\n").slice(-40).join("\n"));
+  printLogTail(log);
   if (drawOut) {
     mkdirSync(resolve(drawOut, "logs"), { recursive: true });
     writeFileSync(resolve(drawOut, "results.json"), JSON.stringify({ byFile: {} }) + "\n");
@@ -169,37 +219,98 @@ async function waitPortsFree(ports, label, stop = () => {}) {
   }
 }
 
+function isProcessAlive(child) {
+  return child.exitCode === null && child.signalCode === null;
+}
+
 // The batched runner's engines are process groups of their own, which only the runner stops; a
 // SIGKILL to the runner leaves them running. The grace covers the runner's own engine stop.
 function stopGroup(child) {
-  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child?.pid || !isProcessAlive(child)) return;
   return stopProcessGroup(child.pid, 2 * STOP_GRACE_MS);
+}
+
+function terminateChild(child) {
+  if (!child?.pid || !isProcessAlive(child)) return undefined;
+  // Send SIGTERM first so wpt-batched tears down detached Miniflare engine groups.
+  try {
+    process.kill(child.pid, "SIGTERM");
+  } catch {}
+  return setTimeout(() => stopGroup(child), 10_000).unref();
+}
+
+function formatExit(child) {
+  return child.signalCode ? `signal ${child.signalCode}` : `code ${child.exitCode}`;
+}
+
+/** @param {import("node:child_process").ChildProcess} serve
+ * @param {(code: number | null, signal: string | null) => void} onExit
+ * @returns {{ hasExited: () => boolean, detach: () => void }} */
+export function watchServeExit(serve, onExit) {
+  let exited = false;
+  const trigger = (code, signal) => {
+    if (exited) return;
+    exited = true;
+    onExit(code, signal);
+  };
+  if (!isProcessAlive(serve)) {
+    trigger(serve.exitCode, serve.signalCode);
+    return {
+      hasExited: () => true,
+      detach: () => {},
+    };
+  }
+  serve.once("exit", trigger);
+  return {
+    hasExited: () => exited || !isProcessAlive(serve),
+    detach: () => serve.off("exit", trigger),
+  };
 }
 
 async function startWptServe(options, env, scratch) {
   await waitPortsFree(WPT_PORTS, "wpt serve");
+
+  const configPath = resolve(scratch, "wpt-serve-config.json");
+  writeFileSync(configPath, JSON.stringify(WPT_SERVE_CONFIG) + "\n");
+
   const log = resolve(options.outDir, "logs/wpt-serve.log");
   const fd = openSync(log, "w");
   const child = track(
-    spawn("python3", ["wpt", "--venv", resolve(scratch, "venv"), "--skip-venv-setup", "serve"], {
-      cwd: options.wptDir,
-      env,
-      stdio: ["ignore", fd, fd],
-      detached: true,
-    }),
+    spawn(
+      "python3",
+      [
+        "wpt",
+        "--venv",
+        resolve(scratch, "venv"),
+        "--skip-venv-setup",
+        "serve",
+        "--config",
+        configPath,
+      ],
+      {
+        cwd: options.wptDir,
+        env,
+        stdio: ["ignore", fd, fd],
+        detached: true,
+      },
+    ),
   );
   closeSync(fd);
+
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
-    if ((await Promise.all(WPT_PORTS.map(probeTcp))).every(Boolean)) return child;
-    if (child.exitCode !== null) fail(`wpt serve exited with ${child.exitCode}`, log);
+    if (!isProcessAlive(child)) fail(`wpt serve exited with ${formatExit(child)}`, log);
+    if ((await Promise.all(WPT_PORTS.map(probeTcp))).every(Boolean)) {
+      if (!isProcessAlive(child)) fail(`wpt serve exited with ${formatExit(child)}`, log);
+      return { child, log };
+    }
     await sleep(250);
   }
   await stopGroup(child);
-  fail("wpt serve did not bind ports 8000/8443 within 60 seconds", log);
+  fail(`wpt serve did not bind ports ${WPT_PORTS.join("/")} within 60 seconds`, log);
 }
 
-function runBatched(options, env, limitMs) {
+function runBatched(options, env, limitMs, serve, serveLog) {
   const args = [
     resolve(ROOT, "scripts/wpt-batched.mjs"),
     "--tests-file",
@@ -226,6 +337,15 @@ function runBatched(options, env, limitMs) {
     resolve(options.outDir, "full.json"),
   ];
   return new Promise((done) => {
+    if (!isProcessAlive(serve)) {
+      console.error(
+        `[wpt-bucket] wpt serve exited before bucket started (${formatExit(serve)}); aborting`,
+      );
+      printLogTail(serveLog);
+      done(bucketOutcome({ code: 2, signal: null, finished: false, serveFailed: true }));
+      return;
+    }
+
     const child = track(
       spawn(process.execPath, args, {
         cwd: ROOT,
@@ -234,14 +354,19 @@ function runBatched(options, env, limitMs) {
         detached: true,
       }),
     );
+
     let finished = false;
     let grace;
+    let killFallback;
+    const serveGuard = watchServeExit(serve, (code, signal) => {
+      const reason = signal ? `signal ${signal}` : `code ${code}`;
+      console.error(`[wpt-bucket] wpt serve exited during bucket (${reason}); stopping the bucket`);
+      printLogTail(serveLog);
+      killFallback ??= terminateChild(child);
+    });
     const watchdog = setTimeout(() => {
       console.error(`[wpt-bucket] watchdog: no result after ${limitMs} ms; stopping the bucket`);
-      try {
-        process.kill(child.pid, "SIGTERM");
-      } catch {}
-      setTimeout(() => stopGroup(child), 10_000).unref();
+      killFallback ??= terminateChild(child);
     }, limitMs);
     const poll = setInterval(() => {
       if (!existsSync(resolve(options.outDir, "full.json"))) return;
@@ -251,78 +376,125 @@ function runBatched(options, env, limitMs) {
         stopGroup(child);
       }, EXIT_GRACE_MS).unref();
     }, 500);
+
     child.on("exit", (code, signal) => {
+      serveGuard.detach();
       clearTimeout(watchdog);
       clearTimeout(grace);
+      clearTimeout(killFallback);
       clearInterval(poll);
-      done({ code: signal ? 2 : (code ?? 2), finished });
+      done(bucketOutcome({ code, signal, finished, serveFailed: serveGuard.hasExited() }));
     });
   });
 }
 
-function complete(options, code, finished) {
+/** @param {{ code: number | null, signal: string | null, finished: boolean,
+ * serveFailed: boolean }} args
+ * @returns {{ code: number, finished: boolean, serveFailed: boolean }} */
+export function bucketOutcome({ code, signal, finished, serveFailed }) {
+  return {
+    code: serveFailed || signal ? 2 : (code ?? 2),
+    finished: !serveFailed && finished,
+    serveFailed,
+  };
+}
+
+/** @param {{ listed: string[], received: Record<string, unknown>, code: number | null,
+ * finished: boolean, serveFailed?: boolean }} args @returns {boolean} */
+export function isBucketComplete({ listed, received, code, finished, serveFailed = false }) {
+  if (serveFailed) return false;
+  const missing = listed.filter((test) => !Object.hasOwn(received, test));
+  return (code === 0 || code === 1 || finished) && missing.length === 0;
+}
+
+function readReceivedResults(resultPath) {
+  if (!existsSync(resultPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
+    if (parsed && typeof parsed.byFile === "object" && parsed.byFile !== null) {
+      return parsed.byFile;
+    }
+  } catch (error) {
+    console.error(`[wpt-bucket] could not parse ${resultPath}: ${error.message}`);
+  }
+  return {};
+}
+
+/** @param {{ tests: string, outDir: string }} options
+ * @param {{ code: number, finished: boolean, serveFailed?: boolean }} result
+ * @returns {boolean} */
+export function isAttemptComplete(options, result) {
+  if (result.serveFailed) return false;
   const listed = JSON.parse(readFileSync(options.tests, "utf8"));
-  const resultPath = resolve(options.outDir, "results.json");
-  const received = existsSync(resultPath)
-    ? JSON.parse(readFileSync(resultPath, "utf8")).byFile
-    : {};
-  const missing = listed.filter((test) => !(test in received));
+  const received = readReceivedResults(resolve(options.outDir, "results.json"));
+  const missing = listed.filter((test) => !Object.hasOwn(received, test));
   if (missing.length)
     console.error(
       `[wpt-bucket] ${missing.length} of ${listed.length} tests have no result, e.g. ${missing[0]}`,
     );
-  return (code === 0 || code === 1 || finished) && missing.length === 0;
+  return isBucketComplete({
+    listed,
+    received,
+    code: result.code,
+    finished: result.finished,
+    serveFailed: false,
+  });
 }
 
 async function attempt(options, env, scratch, limitMs) {
   for (const file of ["results.json", "full.json"])
     rmSync(resolve(options.outDir, file), { force: true });
-  const serve = await startWptServe(options, env, scratch);
+  const { child: serve, log: serveLog } = await startWptServe(options, env, scratch);
   try {
     const ports = Array.from({ length: 2 * options.engines }, (_, index) => options.port + index);
     await waitPortsFree(ports, "engines", () => stopGroup(serve));
-    const result = await runBatched(options, env, limitMs);
-    return { code: result.code, completed: complete(options, result.code, result.finished) };
+    const result = await runBatched(options, env, limitMs, serve, serveLog);
+    return { code: result.code, completed: isAttemptComplete(options, result) };
   } finally {
     await stopGroup(serve);
   }
 }
 
-const options = parseArgs(process.argv.slice(2));
-if (options.draw) drawOut = options.outDir;
-checkRevision(options);
-mkdirSync(resolve(options.outDir, "logs"), { recursive: true });
-const scratch = mkdtempSync(resolve(os.tmpdir(), "wpt-bucket-"));
-const env = childEnv(options);
-const started = Date.now();
-let result;
-try {
-  result = await attempt(options, env, scratch, Math.min(options.attemptMs, options.maxWallMs));
-  const remaining = options.maxWallMs - (Date.now() - started);
-  if (!result.completed && remaining >= 60_000) {
-    console.error(
-      `[wpt-bucket] attempt one incomplete after ${Date.now() - started} ms; retrying once`,
-    );
-    const logs = resolve(options.outDir, "logs");
-    const previous = resolve(options.outDir, "attempt-1-logs");
-    renameSync(logs, previous);
-    mkdirSync(logs, { recursive: true });
-    renameSync(previous, resolve(logs, "attempt-1"));
-    result = { ...(await attempt(options, env, scratch, remaining)), retried: true };
+async function main(argv) {
+  installSignalHandlers();
+  const options = parseArgs(argv);
+  if (options.draw) drawOut = options.outDir;
+  checkRevision(options);
+  mkdirSync(resolve(options.outDir, "logs"), { recursive: true });
+  const scratch = mkdtempSync(resolve(os.tmpdir(), "wpt-bucket-"));
+  const env = childEnv(options);
+  const started = Date.now();
+  let result;
+  try {
+    result = await attempt(options, env, scratch, Math.min(options.attemptMs, options.maxWallMs));
+    const remaining = options.maxWallMs - (Date.now() - started);
+    if (!result.completed && remaining >= 60_000) {
+      console.error(
+        `[wpt-bucket] attempt one incomplete after ${Date.now() - started} ms; retrying once`,
+      );
+      const logs = resolve(options.outDir, "logs");
+      const previous = resolve(options.outDir, "attempt-1-logs");
+      renameSync(logs, previous);
+      mkdirSync(logs, { recursive: true });
+      renameSync(previous, resolve(logs, "attempt-1"));
+      result = { ...(await attempt(options, env, scratch, remaining)), retried: true };
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
-} finally {
-  rmSync(scratch, { recursive: true, force: true });
+  const summary = {
+    exit: result.code,
+    completed: result.completed,
+    retried: !!result.retried,
+    wallMs: Date.now() - started,
+  };
+  writeFileSync(resolve(options.outDir, "run.json"), JSON.stringify(summary) + "\n");
+  console.log(
+    `[wpt-bucket] ${summary.completed ? "completed" : "failed"}: batched exit ${result.code} in ${summary.wallMs} ms${summary.retried ? " (retried)" : ""}`,
+  );
+  if (options.draw && !summary.completed)
+    writeFileSync(resolve(options.outDir, "results.json"), JSON.stringify({ byFile: {} }) + "\n");
+  process.exit(summary.completed || options.draw ? 0 : 2);
 }
-const summary = {
-  exit: result.code,
-  completed: result.completed,
-  retried: !!result.retried,
-  wallMs: Date.now() - started,
-};
-writeFileSync(resolve(options.outDir, "run.json"), JSON.stringify(summary) + "\n");
-console.log(
-  `[wpt-bucket] ${summary.completed ? "completed" : "failed"}: batched exit ${result.code} in ${summary.wallMs} ms${summary.retried ? " (retried)" : ""}`,
-);
-if (options.draw && !summary.completed)
-  writeFileSync(resolve(options.outDir, "results.json"), JSON.stringify({ byFile: {} }) + "\n");
-process.exit(summary.completed || options.draw ? 0 : 2);
+
+if (isMain(import.meta.url)) await main(process.argv.slice(2));
