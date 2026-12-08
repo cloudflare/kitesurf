@@ -513,3 +513,37 @@ fn appending_to_a_text_node_that_set_node_text_dropped_returns_false() {
     assert!(dom.set_node_text(style, "b{}"));
     assert!(!dom.append_node_text(text, "c{}"));
 }
+
+#[test]
+fn leaf_parent_mutations_return_false_without_panicking_or_orphaning() {
+    let dom = DomHandle::new(
+        "<p id=p>hi</p><!--c--><b id=b>x</b>",
+        "https://example.test/",
+    );
+    let body = dom.query_selector("body").expect("body") as u32;
+    let p = dom.query_selector("#p").expect("p") as u32;
+    let text = dom.child_id_at(p, 0) as u32;
+    let comment = dom.child_id_at(body, 1) as u32;
+    let bold = dom.query_selector("#b").expect("b") as u32;
+
+    assert!(!dom.append_child_node(text, bold));
+    assert!(!dom.insert_before_node(text, bold, 0));
+    assert!(!dom.append_child_node(comment, bold));
+    assert_eq!(dom.parent_id(bold), body as i32);
+    assert_eq!(dom.query_selector("#b").unwrap(), bold as i32);
+
+    // Direct DocumentMutator leaf-parent calls must also be no-ops without detaching children.
+    let text_id = dom.resolve_node_id(text).expect("text");
+    let bold_id = dom.resolve_node_id(bold).expect("bold");
+    let body_id = dom.resolve_node_id(body).expect("body");
+    {
+        let mut doc = dom.doc.borrow_mut();
+        let mut mutr = doc.mutate();
+        mutr.append_children(text_id, &[bold_id]);
+        mutr.prepend_nodes(text_id, &[bold_id]);
+        mutr.replace_children(text_id, &[bold_id]);
+        mutr.reparent_children(body_id, text_id);
+    }
+    assert_eq!(dom.parent_id(bold), body as i32);
+    assert_eq!(dom.query_selector("#b").unwrap(), bold as i32);
+}

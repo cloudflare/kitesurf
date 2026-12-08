@@ -279,9 +279,9 @@
     "//bazel/rust:crates.bzl%cargo_workspaces": {
       "general": {
         "bzlTransitiveDigest": "Azt4Ub+gfepkRli3W2Ekw9F1bhXQ2J4Sc24M58PeNEs=",
-        "usagesDigest": "98i5S1zUfa62uJIlEPsUKPaZuGDi+cQy45QxLU4mwWo=",
+        "usagesDigest": "PSMVKJbwfKZw4HoHikP2kNErxTmkY8BdeJhc1iycwKE=",
         "recordedInputs": [
-          "FILE:@@//Cargo.toml 24e754d2a2c34e251eb43c0591de8b36aa05b1f5182238dd6fd980dbf44cbbec"
+          "FILE:@@//Cargo.toml bcbd2ba3baff2f7e2e8024a28b98e23ce373736e5cf6041133bb5066c04e7513"
         ],
         "generatedRepoSpecs": {
           "patched_vello_cpu-0.4.0": {
@@ -401,6 +401,15 @@
               "patches_marker": "@@//scripts:patches/README.md"
             }
           },
+          "patched_string_cache-0.11.0": {
+            "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
+            "attributes": {
+              "crate": "string_cache",
+              "version": "0.11.0",
+              "sha256": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
+              "patches_marker": "@@//scripts:patches/README.md"
+            }
+          },
           "patched_selectors-0.43.0": {
             "repoRuleId": "@@//bazel/rust:crates.bzl%_patched_crate",
             "attributes": {
@@ -510,6 +519,7 @@
                 "taffy-0.16.0": "@@+cargo_workspaces+patched_taffy-0.16.0//:BUILD.bazel",
                 "stylo_taffy-0.3.0-beta.5": "@@+cargo_workspaces+patched_stylo_taffy-0.3.0-beta.5//:BUILD.bazel",
                 "stylo-0.24.0": "@@+cargo_workspaces+patched_stylo-0.24.0//:BUILD.bazel",
+                "string_cache-0.11.0": "@@+cargo_workspaces+patched_string_cache-0.11.0//:BUILD.bazel",
                 "selectors-0.43.0": "@@+cargo_workspaces+patched_selectors-0.43.0//:BUILD.bazel",
                 "boa_ast-0.22.0": "@@+cargo_workspaces+patched_boa_ast-0.22.0//:BUILD.bazel",
                 "boa_interner-0.22.0": "@@+cargo_workspaces+patched_boa_interner-0.22.0//:BUILD.bazel",
@@ -544,6 +554,7 @@
                 "taffy": "taffy-0.16.0",
                 "stylo_taffy": "stylo_taffy-0.3.0-beta.5",
                 "stylo": "stylo-0.24.0",
+                "string_cache": "string_cache-0.11.0",
                 "selectors": "selectors-0.43.0",
                 "boa_ast": "boa_ast-0.22.0",
                 "boa_interner": "boa_interner-0.22.0",
@@ -568,6 +579,7 @@
                 "taffy": "@@+cargo_workspaces+patched_taffy-0.16.0//:BUILD.bazel",
                 "stylo_taffy": "@@+cargo_workspaces+patched_stylo_taffy-0.3.0-beta.5//:BUILD.bazel",
                 "stylo": "@@+cargo_workspaces+patched_stylo-0.24.0//:BUILD.bazel",
+                "string_cache": "@@+cargo_workspaces+patched_string_cache-0.11.0//:BUILD.bazel",
                 "selectors": "@@+cargo_workspaces+patched_selectors-0.43.0//:BUILD.bazel",
                 "boa_ast": "@@+cargo_workspaces+patched_boa_ast-0.22.0//:BUILD.bazel",
                 "boa_interner": "@@+cargo_workspaces+patched_boa_interner-0.22.0//:BUILD.bazel",
@@ -596,6 +608,7 @@
                 "parley_engine-0.13.0": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
+                "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
                 "stylo-0.24.0": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
                 "stylo_taffy-0.3.0-beta.5": "5ad348de489201b4faeb6dd8c865103e70ba8684fee81658bd95eb093db34fb0",
                 "taffy-0.16.0": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",
@@ -627,6 +640,7 @@
                 "taffy": "taffy-0.16.0",
                 "stylo_taffy": "stylo_taffy-0.3.0-beta.5",
                 "stylo": "stylo-0.24.0",
+                "string_cache": "string_cache-0.11.0",
                 "selectors": "selectors-0.43.0",
                 "boa_ast": "boa_ast-0.22.0",
                 "boa_interner": "boa_interner-0.22.0",
@@ -651,6 +665,7 @@
                 "taffy": "@@+cargo_workspaces+patched_taffy-0.16.0//:BUILD.bazel",
                 "stylo_taffy": "@@+cargo_workspaces+patched_stylo_taffy-0.3.0-beta.5//:BUILD.bazel",
                 "stylo": "@@+cargo_workspaces+patched_stylo-0.24.0//:BUILD.bazel",
+                "string_cache": "@@+cargo_workspaces+patched_string_cache-0.11.0//:BUILD.bazel",
                 "selectors": "@@+cargo_workspaces+patched_selectors-0.43.0//:BUILD.bazel",
                 "boa_ast": "@@+cargo_workspaces+patched_boa_ast-0.22.0//:BUILD.bazel",
                 "boa_interner": "@@+cargo_workspaces+patched_boa_interner-0.22.0//:BUILD.bazel",
@@ -679,6 +694,7 @@
                 "parley_engine-0.13.0": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
+                "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
                 "stylo-0.24.0": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
                 "stylo_taffy-0.3.0-beta.5": "5ad348de489201b4faeb6dd8c865103e70ba8684fee81658bd95eb093db34fb0",
                 "taffy-0.16.0": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",
@@ -710,6 +726,7 @@
                 "taffy": "taffy-0.16.0",
                 "stylo_taffy": "stylo_taffy-0.3.0-beta.5",
                 "stylo": "stylo-0.24.0",
+                "string_cache": "string_cache-0.11.0",
                 "selectors": "selectors-0.43.0",
                 "boa_ast": "boa_ast-0.22.0",
                 "boa_interner": "boa_interner-0.22.0",
@@ -734,6 +751,7 @@
                 "taffy": "@@+cargo_workspaces+patched_taffy-0.16.0//:BUILD.bazel",
                 "stylo_taffy": "@@+cargo_workspaces+patched_stylo_taffy-0.3.0-beta.5//:BUILD.bazel",
                 "stylo": "@@+cargo_workspaces+patched_stylo-0.24.0//:BUILD.bazel",
+                "string_cache": "@@+cargo_workspaces+patched_string_cache-0.11.0//:BUILD.bazel",
                 "selectors": "@@+cargo_workspaces+patched_selectors-0.43.0//:BUILD.bazel",
                 "boa_ast": "@@+cargo_workspaces+patched_boa_ast-0.22.0//:BUILD.bazel",
                 "boa_interner": "@@+cargo_workspaces+patched_boa_interner-0.22.0//:BUILD.bazel",
@@ -762,6 +780,7 @@
                 "parley_engine-0.13.0": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
                 "ratatui-image-8.1.1": "3ecc67e9f7d0ac69e0f712f58b1a9d5a04d8daeeb3628f4d6b67580abb88b7cb",
                 "selectors-0.43.0": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
+                "string_cache-0.11.0": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
                 "stylo-0.24.0": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
                 "stylo_taffy-0.3.0-beta.5": "5ad348de489201b4faeb6dd8c865103e70ba8684fee81658bd95eb093db34fb0",
                 "taffy-0.16.0": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",
@@ -1108,15 +1127,15 @@
           "REPO_MAPPING:rules_rust+,bazel_skylib bazel_skylib+",
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 146b344438f083eea88ad5043149903a1218b163d9b423c0e681c86223d41f40",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml be92be8712f82fdcbcdd3cf9ad818b929069022a54d97326b272b627a1cdfeb1",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 431a93eea3f2e479dcb59bc0f6b8dc50b3443f759405f8046450a57faec4abdc",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 3016afd70c71d7d8f46e1c436a048c7d6542a196d257c9e1dfa3e8997793e949",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 896d6e33051350fbe27c6fffa99413c1a60b155ffa36a9bed547c383fd428a48",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 431a93eea3f2e479dcb59bc0f6b8dc50b3443f759405f8046450a57faec4abdc",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock c307938dacbf708918bc3a7e6274a1632e7c1901413e6db8734f96a6605ffe11",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 02cacef49b0b89efc5d9fd3de34ac42875ccb54628670e455dcf9b35e7a66a6b",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 431a93eea3f2e479dcb59bc0f6b8dc50b3443f759405f8046450a57faec4abdc",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 75eca98b26fc2e6b63e0f8fee772bb2dfaa913cb1177b1705fab83558f1d0b06",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml d7dadc1f3c49c8576970336b0a212ffb569be95fafc0fec5febc0dae7e037fee",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 24478de4afe20efc25cb291eaa76a1d971198549d648dc3d9e118cb60e81efc1",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock ba91193152335add0c228fb2f5e8039e37ef3241aed78d2e0660cba0e0d544b7",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 840bb02db2e4f6f4a0fd564510e4077ad09d4376f370329ca45ed5d3e1c05c98",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 24478de4afe20efc25cb291eaa76a1d971198549d648dc3d9e118cb60e81efc1",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 5b68f7ff695a90bae1615bfff30e5032133a1cba2970d2961dd43ac729a24e94",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 7a57b71999b6077011f44676f3545f15846bb8c51750f3333c5775dd90245e66",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 24478de4afe20efc25cb291eaa76a1d971198549d648dc3d9e118cb60e81efc1",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1683,7 +1702,9 @@
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0161-Keep-flex-grid-and-OOF-layout-out-of-the-recursive-b.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0162-Use-inline-root-writing-mode-and-direction-for-inlin.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0163-Map-the-new-text-keyword-variants.patch",
-                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0164-Map-the-new-word-break-manual-keyword-to-normal.patch"
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0164-Map-the-new-word-break-manual-keyword-to-normal.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0165-Pass-encoded-raster-bytes-directly-to-usvg-and-share.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0166-Compact-DOM-layout-storage-deduplicate-strings-and-e.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
@@ -4136,7 +4157,8 @@
                 "@@//scripts:patches/parley-0.13.0/0012-Skip-the-root-strut-in-quirks-mode.patch",
                 "@@//scripts:patches/parley-0.13.0/0013-Give-a-fit-decision-a-sub-pixel-of-slack.patch",
                 "@@//scripts:patches/parley-0.13.0/0014-Do-not-let-quirks-mode-inline-object-placeholders-re.patch",
-                "@@//scripts:patches/parley-0.13.0/0015-Refuse-to-summarize-quirks-mode-layouts.patch"
+                "@@//scripts:patches/parley-0.13.0/0015-Refuse-to-summarize-quirks-mode-layouts.patch",
+                "@@//scripts:patches/parley-0.13.0/0016-Summarize-in-flow-inline-boxes-elide-prose-flags-and.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -4184,7 +4206,8 @@
                 "@@//scripts:patches/parley_engine-0.13.0/0001-Add-per-paragraph-auto-base-direction-and-first-stro.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0002-Expand-horizontal-tabs-to-CSS-tab-size-stops.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0003-Compact-retained-shaped-text.patch",
-                "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch"
+                "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch",
+                "@@//scripts:patches/parley_engine-0.13.0/0005-Add-Shaper-release_scratch-to-drop-word_cache-and-sc.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
@@ -5238,6 +5261,12 @@
           "crates__string_cache-0.11.0": {
             "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
             "attributes": {
+              "patch_args": [
+                "-p1"
+              ],
+              "patches": [
+                "@@//scripts:patches/string_cache-0.11.0/0001-Add-Atom-hash_str-and-precomputed_hash_str-without-d.patch"
+              ],
               "remote_patch_strip": 1,
               "sha256": "ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6",
               "type": "tar.gz",
@@ -5374,7 +5403,10 @@
                 "@@//scripts:patches/stylo-0.24.0/0039-counter-styles-accept-speak-as-spell-out.patch",
                 "@@//scripts:patches/stylo-0.24.0/0040-rhythm-implement-the-block-step-family.patch",
                 "@@//scripts:patches/stylo-0.24.0/0041-borders-add-the-side-border-radius-shorthands.patch",
-                "@@//scripts:patches/stylo-0.24.0/0042-borders-add-the-box-shadow-longhands.patch"
+                "@@//scripts:patches/stylo-0.24.0/0042-borders-add-the-box-shadow-longhands.patch",
+                "@@//scripts:patches/stylo-0.24.0/0043-Add-bounded-O-1-cross-depth-rule-node-style-cache-fo.patch",
+                "@@//scripts:patches/stylo-0.24.0/0044-Avoid-interning-DOM-id-attributes-during-Stylo-match.patch",
+                "@@//scripts:patches/stylo-0.24.0/0045-Shrink-ServoRestyleDamage-to-u8-so-style-data-Elemen.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
@@ -5600,7 +5632,8 @@
                 "@@//scripts:patches/taffy-0.16.0/0022-Wave-10-quirks-mode-html-body-viewport-fill-and-perc.patch",
                 "@@//scripts:patches/taffy-0.16.0/0023-Document-why-an-orthogonal-grid-item-synthesizes-its.patch",
                 "@@//scripts:patches/taffy-0.16.0/0024-Adopt-the-parent-grid-s-resolved-tracks-and-gutters-.patch",
-                "@@//scripts:patches/taffy-0.16.0/0025-Let-grid-content-grow-an-aspect-ratio-derived-block-.patch"
+                "@@//scripts:patches/taffy-0.16.0/0025-Let-grid-content-grow-an-aspect-ratio-derived-block-.patch",
+                "@@//scripts:patches/taffy-0.16.0/0026-Compact-CacheInner-to-56-B-with-20-B-CachedLayoutRar.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",
