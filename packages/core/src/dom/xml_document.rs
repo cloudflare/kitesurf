@@ -202,18 +202,27 @@ pub(crate) fn parse_tree<'input>(
 /// 1536 and 1792 levels, so this keeps room for the JS frames below the call.
 pub(crate) const MAX_NESTING: usize = 512;
 
+/// The entity expansions roxmltree nests before it reports a reference loop.
+pub(crate) const ENTITY_DEPTH_LIMIT: usize = 10;
+
 /// An upper bound on how deep roxmltree nests for `text`: the open elements in the body, plus
-/// every `<` in a literal of the internal subset, since an entity's replacement text nests
-/// where it is referenced. Comments, CDATA and processing instructions are skipped.
+/// the deepest literal of the internal subset once per entity expansion, since an entity's
+/// replacement text nests where it is referenced, and itself or another entity in it.
 pub(crate) fn nesting_bound(text: &str) -> usize {
-    let bytes = text.as_bytes();
+    let (deepest, literal_depth) = markup_depth(text.as_bytes());
+    deepest + ENTITY_DEPTH_LIMIT * literal_depth
+}
+
+/// The deepest element nesting in `bytes`, and the deepest in any quoted literal of a `<!…>`
+/// declaration among them. Comments, CDATA and processing instructions are skipped.
+fn markup_depth(bytes: &[u8]) -> (usize, usize) {
     let skip_past = |from: usize, end: &[u8]| {
         bytes[from..]
             .windows(end.len())
             .position(|w| w == end)
             .map_or(bytes.len(), |at| from + at + end.len())
     };
-    let (mut depth, mut deepest, mut in_literals) = (0usize, 0usize, 0usize);
+    let (mut depth, mut deepest, mut literal_depth) = (0usize, 0usize, 0usize);
     let mut i = 0;
     while let Some(at) = bytes[i..].iter().position(|&b| b == b'<') {
         i += at;
@@ -225,8 +234,8 @@ pub(crate) fn nesting_bound(text: &str) -> usize {
         } else if rest.starts_with(b"<?") {
             i = skip_past(i + 2, b"?>");
         } else if rest.starts_with(b"<!") {
-            let (end, literal_tags) = doctype_extent(bytes, i);
-            in_literals += literal_tags;
+            let (end, deepest_literal) = doctype_extent(bytes, i);
+            literal_depth = literal_depth.max(deepest_literal);
             i = end;
         } else if rest.starts_with(b"</") {
             depth = depth.saturating_sub(1);
@@ -240,7 +249,7 @@ pub(crate) fn nesting_bound(text: &str) -> usize {
             i = end;
         }
     }
-    deepest + in_literals
+    (deepest, literal_depth)
 }
 
 /// The end of the start tag at `start`, past its `>`, and whether it closes itself. Quoted
@@ -259,17 +268,21 @@ fn start_tag_extent(bytes: &[u8], start: usize) -> (usize, bool) {
     (bytes.len(), false)
 }
 
-/// The end of the `<!…>` declaration at `start`, past its `>`, and the number of `<` in its
-/// quoted literals. Comments and processing instructions in an internal subset are skipped, so
-/// a quote in them does not open a literal.
+/// The end of the `<!…>` declaration at `start`, past its `>`, and the deepest element nesting
+/// in its quoted literals. Comments and processing instructions in an internal subset are
+/// skipped, so a quote in them does not open a literal.
 fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
-    let (mut quote, mut brackets, mut tags) = (None, 0usize, 0usize);
+    let (mut quote, mut brackets, mut deepest) = (None, 0usize, 0usize);
+    let mut literal_start = 0;
     let mut i = start + 2;
     while i < bytes.len() {
         let b = bytes[i];
         match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => tags += usize::from(b == b'<'),
+            Some(q) if b == q => {
+                quote = None;
+                deepest = deepest.max(markup_depth(&bytes[literal_start..i]).0);
+            }
+            Some(_) => {}
             None if bytes[i..].starts_with(b"<!--") || bytes[i..].starts_with(b"<?") => {
                 let end: &[u8] = if bytes[i + 1] == b'!' { b"-->" } else { b"?>" };
                 i = bytes[i + 2..]
@@ -278,15 +291,18 @@ fn doctype_extent(bytes: &[u8], start: usize) -> (usize, usize) {
                     .map_or(bytes.len(), |at| i + 2 + at + end.len());
                 continue;
             }
-            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'"' || b == b'\'' => {
+                quote = Some(b);
+                literal_start = i + 1;
+            }
             None if b == b'[' => brackets += 1,
             None if b == b']' => brackets = brackets.saturating_sub(1),
-            None if b == b'>' && brackets == 0 => return (i + 1, tags),
+            None if b == b'>' && brackets == 0 => return (i + 1, deepest),
             None => {}
         }
         i += 1;
     }
-    (bytes.len(), tags)
+    (bytes.len(), deepest)
 }
 
 /// Copies roxmltree's tree into a new document. Processing instructions are dropped: Blitz
