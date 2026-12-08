@@ -525,7 +525,11 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(parent_id).is_none() || doc.get_node(child_id).is_none() {
+        if !doc
+            .get_node(parent_id)
+            .is_some_and(|n| n.can_have_children())
+            || doc.get_node(child_id).is_none()
+        {
             return false;
         }
         let mut mutr = doc.mutate();
@@ -550,7 +554,9 @@ impl DomHandle {
             Ok(d) => d,
             Err(_) => return false,
         };
-        if doc.get_node(parent_id).is_none()
+        if !doc
+            .get_node(parent_id)
+            .is_some_and(|n| n.can_have_children())
             || doc.get_node(new_child_id).is_none()
             || (ref_child_id != 0 && ref_node_id.is_none_or(|id| doc.get_node(id).is_none()))
         {
