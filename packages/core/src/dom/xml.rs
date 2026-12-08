@@ -17,8 +17,8 @@ use crate::dom::tree::{serialized_children, TemplateContents};
 use crate::DomHandle;
 
 const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
-const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
-const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+pub(crate) const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+pub(crate) const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
 // Chrome closes an empty HTML element of these names with " />" and writes every other empty
 // HTML element with an end tag; the list is wider than the HTML serializer's void elements.

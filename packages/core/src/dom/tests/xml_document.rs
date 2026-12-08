@@ -281,6 +281,15 @@ fn the_nesting_bound_counts_the_deepest_literal_once_per_expansion() {
 }
 
 #[test]
+fn an_xml_prefix_declaration_keeps_its_namespace() {
+    let dom = parse("<r xmlns:xml='http://www.w3.org/XML/1998/namespace'/>");
+    assert_eq!(
+        serialized(&dom),
+        [r#"<r xmlns:xml="http://www.w3.org/XML/1998/namespace"/>"#]
+    );
+}
+
+#[test]
 fn import_subtree_keeps_names_and_lists_the_copied_elements() {
     let source = parse("<r xmlns:p='urn:p'><p:x xml:id='a'>t<y/></p:x></r>");
     let root = source.child_ids(0)[0];
