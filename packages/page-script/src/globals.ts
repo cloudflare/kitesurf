@@ -3080,17 +3080,112 @@ export function installGlobals(
       class MediaQueryList extends EventTargetBase {
         #media: string;
         #matches: boolean;
+        #changeListeners: Array<{
+          listener: EventListenerOrEventListenerObject;
+          registered: EventListenerOrEventListenerObject;
+          capture: boolean;
+          detachAbort?: () => void;
+        }> = [];
         constructor(media: string) {
           super();
           this.#media = String(media);
           this.#matches = evalQueryList(this.#media);
-          mediaQueryLists.add(this);
         }
         get media() {
           return this.#media;
         }
         get matches() {
           return evalQueryList(this.#media);
+        }
+        #trackChangeListener(
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | { capture?: boolean; once?: boolean; signal?: AbortSignal },
+        ): EventListenerOrEventListenerObject | null {
+          if (
+            listener == null ||
+            (typeof listener !== "function" && typeof listener !== "object")
+          ) {
+            return listener;
+          }
+          const capture =
+            typeof options === "object" && options !== null
+              ? Boolean(options.capture)
+              : Boolean(options);
+          const once =
+            typeof options === "object" && options !== null ? Boolean(options.once) : false;
+          const signal =
+            typeof options === "object" && options !== null ? options.signal : undefined;
+          if (signal?.aborted) return listener;
+          const existing = this.#changeListeners.find(
+            (entry) => entry.listener === listener && entry.capture === capture,
+          );
+          if (existing) return existing.registered;
+          // Wrap { once: true } so untracking runs only when the listener is actually invoked
+          // (listeners skipped by stopImmediatePropagation stay registered and tracked).
+          const registered: EventListenerOrEventListenerObject = once
+            ? (event: Event) => {
+                this.#untrackChangeListener(listener, capture);
+                if (typeof listener === "function") listener.call(this, event);
+                else if (typeof listener.handleEvent === "function") listener.handleEvent(event);
+              }
+            : listener;
+          const entry: {
+            listener: EventListenerOrEventListenerObject;
+            registered: EventListenerOrEventListenerObject;
+            capture: boolean;
+            detachAbort?: () => void;
+          } = { listener, registered, capture };
+          if (signal && typeof signal.addEventListener === "function") {
+            const onAbort = () => this.#untrackChangeListener(listener, capture);
+            signal.addEventListener("abort", onAbort, { once: true });
+            entry.detachAbort = () => signal.removeEventListener("abort", onAbort);
+          }
+          if (this.#changeListeners.length === 0) {
+            this.#matches = evalQueryList(this.#media);
+            mediaQueryLists.add(this);
+          }
+          this.#changeListeners.push(entry);
+          return registered;
+        }
+        #untrackChangeListener(
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | { capture?: boolean },
+        ): EventListenerOrEventListenerObject | null {
+          if (listener == null) return listener;
+          const capture =
+            typeof options === "object" && options !== null
+              ? Boolean(options.capture)
+              : Boolean(options);
+          const index = this.#changeListeners.findIndex(
+            (entry) => entry.listener === listener && entry.capture === capture,
+          );
+          if (index === -1) return listener;
+          const [removed] = this.#changeListeners.splice(index, 1);
+          removed?.detachAbort?.();
+          if (this.#changeListeners.length === 0) mediaQueryLists.delete(this);
+          return removed?.registered ?? listener;
+        }
+        override addEventListener(
+          type: string,
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | { capture?: boolean; once?: boolean; signal?: AbortSignal },
+        ) {
+          const registered =
+            String(type) === "change" ? this.#trackChangeListener(listener, options) : listener;
+          super.addEventListener(type, registered as EventListenerOrEventListenerObject, options);
+        }
+        override removeEventListener(
+          type: string,
+          listener: EventListenerOrEventListenerObject | null,
+          options?: boolean | { capture?: boolean },
+        ) {
+          const registered =
+            String(type) === "change" ? this.#untrackChangeListener(listener, options) : listener;
+          super.removeEventListener(
+            type,
+            registered as EventListenerOrEventListenerObject,
+            options,
+          );
         }
         addListener(callback: EventListener | null) {
           if (typeof callback === "function") this.addEventListener("change", callback);
@@ -3129,7 +3224,7 @@ export function installGlobals(
       }
       ksGlobal.MediaQueryList = MediaQueryList;
       ksInternals.notifyMediaQueryLists = () => {
-        for (const mediaQueryList of mediaQueryLists) {
+        for (const mediaQueryList of [...mediaQueryLists]) {
           try {
             mediaQueryList.notify();
           } catch {}
