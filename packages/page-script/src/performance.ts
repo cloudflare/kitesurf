@@ -355,6 +355,9 @@ export function installPerformanceTimeline(
     }
   }
 
+  // Resource Timing Level 2 §4.5 recommends at least 250 entries by default.
+  const DEFAULT_RESOURCE_TIMING_BUFFER_SIZE = 250;
+
   // Each Performance instance owns a timeline: the main document and every child frame keep
   // separate entries. Marks and measures append here; observers read the main document's
   // timeline for buffered delivery.
@@ -364,12 +367,18 @@ export function installPerformanceTimeline(
     sorted: PerformanceEntry[] | null;
     /** startTime of the last entry in `sorted`, or -Infinity while `sorted` is null. */
     sortedMaxStartTime: number;
+    resourceCount: number;
+    resourceBufferMaxSize: number;
+    resourceBufferFullDispatching: boolean;
   };
 
   const createTimeline = (): PerformanceTimeline => ({
     entries: [],
     sorted: [],
     sortedMaxStartTime: -Infinity,
+    resourceCount: 0,
+    resourceBufferMaxSize: DEFAULT_RESOURCE_TIMING_BUFFER_SIZE,
+    resourceBufferFullDispatching: false,
   });
 
   const byStartTime = (a: PerformanceEntry, b: PerformanceEntry): number =>
@@ -387,6 +396,33 @@ export function installPerformanceTimeline(
     }
     timeline.sorted = null;
     timeline.sortedMaxStartTime = -Infinity;
+  };
+
+  // Dispatches resourcetimingbufferfull synchronously when an entry overflows the buffer (instead
+  // of queueing a secondary-buffer task), so handlers that clear or resize take effect immediately.
+  const appendResourceEntry = (
+    timeline: PerformanceTimeline,
+    entry: PerformanceResourceTiming,
+    target: EventTarget | null,
+  ): void => {
+    if (timeline.resourceCount >= timeline.resourceBufferMaxSize) {
+      if (!timeline.resourceBufferFullDispatching && target) {
+        timeline.resourceBufferFullDispatching = true;
+        try {
+          const rawEvent = Reflect.get(pageGlobal, "Event");
+          const EventCtor =
+            typeof rawEvent === "function" ? (rawEvent as new (type: string) => Event) : Event;
+          target.dispatchEvent(new EventCtor("resourcetimingbufferfull"));
+        } catch {
+        } finally {
+          timeline.resourceBufferFullDispatching = false;
+        }
+      }
+      // Drop entries past the limit unless the buffer-full handler cleared or grew the buffer.
+      if (timeline.resourceCount >= timeline.resourceBufferMaxSize) return;
+    }
+    appendEntry(timeline, entry);
+    timeline.resourceCount++;
   };
 
   /** The cached sorted view. Callers must not mutate it; getEntries() copies before returning. */
@@ -892,14 +928,18 @@ export function installPerformanceTimeline(
       clearEntries(performanceState(this).timeline, "measure", name);
     }
     clearResourceTimings(): void {
-      clearEntries(performanceState(this).timeline, "resource", undefined);
+      const timeline = performanceState(this).timeline;
+      clearEntries(timeline, "resource", undefined);
+      timeline.resourceCount = 0;
     }
-    setResourceTimingBufferSize(_size: unknown): void {
+    setResourceTimingBufferSize(maxSize: unknown): void {
+      const timeline = performanceState(this).timeline;
       if (arguments.length < 1) {
         throw new TypeError(
           "Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.",
         );
       }
+      timeline.resourceBufferMaxSize = Number(maxSize) >>> 0;
     }
     get timing(): Readonly<Record<string, number>> {
       return performanceState(this).timing;
@@ -945,12 +985,46 @@ export function installPerformanceTimeline(
     "measure",
     "clearMeasures",
     "clearResourceTimings",
+    "setResourceTimingBufferSize",
   ]) {
     const descriptor = Object.getOwnPropertyDescriptor(Performance.prototype, name);
     if (descriptor?.configurable) {
       Object.defineProperty(Performance.prototype, name, { ...descriptor, enumerable: true });
     }
   }
+  const bufferFullHandlers = new WeakMap<
+    object,
+    { fn: unknown; wrapper: (event: Event) => void }
+  >();
+  Object.defineProperty(Performance.prototype, "onresourcetimingbufferfull", {
+    configurable: true,
+    enumerable: true,
+    get(this: Performance): unknown {
+      performanceState(this);
+      return bufferFullHandlers.get(this)?.fn ?? null;
+    },
+    set(this: Performance, value: unknown): void {
+      performanceState(this);
+      const existing = bufferFullHandlers.get(this);
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        if (existing) {
+          bufferFullHandlers.delete(this);
+          this.removeEventListener("resourcetimingbufferfull", existing.wrapper);
+        }
+        return;
+      }
+      if (existing) {
+        existing.fn = value;
+        return;
+      }
+      const wrapper = (event: Event): void => {
+        const fn = bufferFullHandlers.get(this)?.fn;
+        if (typeof fn === "function") fn.call(this, event);
+      };
+      bufferFullHandlers.set(this, { fn: value, wrapper });
+      this.addEventListener("resourcetimingbufferfull", wrapper);
+    },
+  });
   const timeOriginDescriptor = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin");
   if (timeOriginDescriptor?.configurable) {
     Object.defineProperty(Performance.prototype, "timeOrigin", {
@@ -1031,7 +1105,7 @@ export function installPerformanceTimeline(
         ? resourceTiming.duration
         : 0;
     try {
-      appendEntry(
+      appendResourceEntry(
         pageTimeline,
         new PerformanceResourceTiming(
           RESOURCE_TIMING_TOKEN,
@@ -1040,6 +1114,7 @@ export function installPerformanceTimeline(
           duration,
           resourceTiming.initiatorType || "script",
         ),
+        null,
       );
     } catch {}
   }
@@ -1105,7 +1180,7 @@ export function installPerformanceTimeline(
           duration,
           init.initiatorType || "fetch",
         );
-        appendEntry(pageTimeline, entry);
+        appendResourceEntry(pageTimeline, entry, performance);
         notifyObservers(entry);
       } catch {}
     },
