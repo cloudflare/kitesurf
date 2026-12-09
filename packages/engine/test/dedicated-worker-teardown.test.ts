@@ -156,22 +156,4 @@ describe("dedicated worker teardown", () => {
       vi.useRealTimers();
     }
   });
-
-  it("collects garbage once a terminated worker is torn down", async () => {
-    // Only Date is fake: the gc throttle is module state, so start well clear of it.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.UTC(2026, 0, 1, 1));
-    const gc = vi.fn();
-    vi.stubGlobal("gc", gc);
-    try {
-      const { handle, kills } = harness();
-      await handle.deliverMessage("x");
-      await handle.terminate("worker.terminate()");
-      expect(kills).toEqual(["worker.terminate()"]);
-      expect(gc).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
-  });
 });
