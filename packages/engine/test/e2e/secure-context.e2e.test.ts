@@ -127,3 +127,19 @@ test("sandboxed https iframe is insecure under http parent", async ({ page, cdpS
   const result = await readSandboxedChildSecureContext(page, cdpSession, "http://example.test");
   expect(result).toEqual({ origin: "null", isSecureContext: false });
 }, 120_000);
+
+test("protocol handler methods are exposed only in secure contexts", async ({ page }) => {
+  await page.goto(`https://ks.invalid${FIXTURE_PATH}`, { waitUntil: "load" });
+  const secure = await page.evaluate(() => ({
+    register: "registerProtocolHandler" in navigator,
+    unregister: "unregisterProtocolHandler" in navigator,
+  }));
+  expect(secure).toEqual({ register: true, unregister: true });
+
+  await page.goto(`http://example.test${FIXTURE_PATH}`, { waitUntil: "load" });
+  const insecure = await page.evaluate(() => ({
+    register: "registerProtocolHandler" in navigator,
+    unregister: "unregisterProtocolHandler" in navigator,
+  }));
+  expect(insecure).toEqual({ register: false, unregister: false });
+}, 120_000);

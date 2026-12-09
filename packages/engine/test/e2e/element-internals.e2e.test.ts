@@ -2,9 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// ElementInternals is a real interface: attachInternals() returns one, ARIA reflects onto the
-// element, and states is a CustomStateSet with the setlike iterator. Before this it was an
-// anonymous object whose states was a plain Set.
+// ElementInternals is a real interface: attachInternals() returns one, ARIA values live on the
+// internals object without mutating host attributes, and states is a CustomStateSet.
 
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
@@ -27,10 +26,11 @@ declare global {
       validityAfterReset: { valueMissing: boolean; valid: boolean; message: string };
       states: string[];
       stateSize: number;
-      invalidStateError: string;
       role: string | null;
+      roleAttribute: string | null;
       ariaLabel: string | null;
       ariaLabelAttribute: string | null;
+      ariaLabelAfterReset: string | null;
     };
   }
 }
@@ -58,14 +58,11 @@ test("ElementInternals is a real interface with ARIA and a CustomStateSet", asyn
     const states = asStateSet(internals.states);
     states.add("--open");
     states.add("--busy");
-    let invalidStateError = "";
-    try {
-      states.add("open");
-    } catch (error) {
-      invalidStateError = (error as Error).name;
-    }
+    states.add("open");
     internals.role = "button";
     internals.ariaLabel = "probe";
+    const ariaLabel = internals.ariaLabel;
+    internals.ariaLabel = null;
     return {
       isInternals: internals instanceof ElementInternals,
       tag: Object.prototype.toString.call(internals),
@@ -82,10 +79,11 @@ test("ElementInternals is a real interface with ARIA and a CustomStateSet", asyn
       validityAfterReset,
       states: [...states],
       stateSize: states.size,
-      invalidStateError,
       role: internals.role,
-      ariaLabel: internals.ariaLabel,
+      roleAttribute: host.getAttribute("role"),
+      ariaLabel,
       ariaLabelAttribute: host.getAttribute("aria-label"),
+      ariaLabelAfterReset: internals.ariaLabel,
     };
   });
   expect(result).toEqual({
@@ -102,12 +100,13 @@ test("ElementInternals is a real interface with ARIA and a CustomStateSet", asyn
     reportValidity: true,
     validityAfterSet: { valueMissing: true, valid: false, message: "Please choose one." },
     validityAfterReset: { valueMissing: false, valid: true, message: "" },
-    states: ["--open", "--busy"],
-    stateSize: 2,
-    invalidStateError: "SyntaxError",
+    states: ["--open", "--busy", "open"],
+    stateSize: 3,
     role: "button",
+    roleAttribute: null,
     ariaLabel: "probe",
-    ariaLabelAttribute: "probe",
+    ariaLabelAttribute: null,
+    ariaLabelAfterReset: null,
   });
 });
 
@@ -232,10 +231,11 @@ test("a page script sees the same internals interface", async ({ page }) => {
         validityAfterReset,
         states: [...states],
         stateSize: states.size,
-        invalidStateError: "",
         role: internals.role,
+        roleAttribute: host.getAttribute("role"),
         ariaLabel: internals.ariaLabel,
         ariaLabelAttribute: host.getAttribute("aria-label"),
+        ariaLabelAfterReset: null,
       };
     </script>`,
     { waitUntil: "domcontentloaded" },
@@ -257,9 +257,10 @@ test("a page script sees the same internals interface", async ({ page }) => {
     validityAfterReset: { valueMissing: false, valid: true, message: "" },
     states: ["--ready"],
     stateSize: 1,
-    invalidStateError: "",
     role: "button",
+    roleAttribute: null,
     ariaLabel: "probe",
-    ariaLabelAttribute: "probe",
+    ariaLabelAttribute: null,
+    ariaLabelAfterReset: null,
   });
 });

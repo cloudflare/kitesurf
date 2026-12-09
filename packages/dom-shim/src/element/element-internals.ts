@@ -2,9 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// ElementInternals and CustomStateSet. A custom element's internals reflect ARIA onto the
-// element; form association is not implemented, so form is null. shadowRoot reads the host's
-// root by id, so a closed root is visible to internals as the spec says.
+// ElementInternals and CustomStateSet. A custom element's internals store default ARIA values
+// without mutating the host element's content attributes; form association is not implemented, so
+// form is null. shadowRoot reads the host's root by id, so a closed root is visible to internals.
 
 import type * as Idl from "../idl/types.generated.js";
 import type { Element } from "./element.js";
@@ -13,20 +13,14 @@ import { dom, makeNodeList, shadowRootFor } from "../state.js";
 
 const internalsElements = new WeakMap<object, Element>();
 const internalsByElement = new WeakMap<object, ElementInternalsImpl>();
+const internalsAria = new WeakMap<object, Map<string, string>>();
 
 // https://html.spec.whatwg.org/#customstateset
 class CustomStateSet implements Idl.CustomStateSet {
   readonly #states = new Set<string>();
 
   add(state: string): void {
-    const value = String(state);
-    if (!value.startsWith("--")) {
-      throw new DOMException(
-        `The provided value '${value}' is not a valid custom element state.`,
-        "SyntaxError",
-      );
-    }
-    this.#states.add(value);
+    this.#states.add(String(state));
   }
 
   delete(state: string): boolean {
@@ -186,18 +180,26 @@ class ElementInternalsImpl {
 
 const ElementInternalsToken = Symbol("kitesurfElementInternals");
 
-// ARIA on internals reflects onto the element's attributes through Element's own accessors.
+// ARIA on internals holds default accessibility values without mutating host attributes.
 for (const name of ARIA_REFLECTION_NAMES) {
   Object.defineProperty(ElementInternalsImpl.prototype, name, {
     configurable: true,
     enumerable: true,
     get(this: ElementInternalsImpl) {
-      const element = internalsElements.get(this);
-      return element ? Reflect.get(element, name) : null;
+      return internalsAria.get(this)?.get(name) ?? null;
     },
     set(this: ElementInternalsImpl, value: unknown) {
-      const element = internalsElements.get(this);
-      if (element) Reflect.set(element, name, value);
+      if (!internalsElements.has(this)) return;
+      let values = internalsAria.get(this);
+      if (value === null || value === undefined) {
+        values?.delete(name);
+        return;
+      }
+      if (!values) {
+        values = new Map();
+        internalsAria.set(this, values);
+      }
+      values.set(name, String(value));
     },
   });
 }

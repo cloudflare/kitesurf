@@ -52,7 +52,8 @@ const NAVIGATOR_MEMBERS = [
 ];
 
 test("navigator is a Navigator with prototype IDL members", async ({ page }) => {
-  await setContent(page, "<p>navigator</p>");
+  // Use a secure origin so [SecureContext] protocol-handler methods exist on Navigator.prototype.
+  await page.goto("https://ks.invalid/__fixtures/accessibility.html", { waitUntil: "load" });
   const result = await page.evaluate((members) => {
     // oscpu and taintEnabled are in the pinned IDL but not in TypeScript's lib.dom.
     const nav = navigator as Navigator & { oscpu: string; taintEnabled(): boolean };
@@ -148,8 +149,8 @@ test("navigator is a Navigator with prototype IDL members", async ({ page }) => 
   expect(result.registerError).toBe("SecurityError");
 });
 
-// Negative control: the page-script additions (userAgentData, webdriver, storage) still land on
-// the instance and the UA Client Hints gate still keeps userAgentData absent for Kitesurf's UA.
+// Negative control: page-script additions (userAgentData, webdriver, storage) still land on the
+// instance, UA Client Hints keeps userAgentData absent, and data: hides [SecureContext] methods.
 test("page additions still work on the Navigator instance", async ({ page }) => {
   await setContent(page, "<p>navigator</p>");
   const result = await page.evaluate(() => ({
@@ -157,12 +158,16 @@ test("page additions still work on the Navigator instance", async ({ page }) => 
     webdriver: navigator.webdriver,
     hasStorage: typeof navigator.storage?.estimate === "function",
     languagesSame: navigator.languages === navigator.languages,
+    hasRegisterProtocolHandler: "registerProtocolHandler" in navigator,
+    hasUnregisterProtocolHandler: "unregisterProtocolHandler" in navigator,
   }));
   expect(result).toEqual({
     userAgentData: undefined,
     webdriver: true,
     hasStorage: true,
     languagesSame: true,
+    hasRegisterProtocolHandler: false,
+    hasUnregisterProtocolHandler: false,
   });
 });
 

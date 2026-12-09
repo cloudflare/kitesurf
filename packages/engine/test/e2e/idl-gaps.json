@@ -322,6 +322,8 @@
   "NavigationTransition.prototype.from: missing attribute",
   "NavigationTransition.prototype.navigationType: missing attribute",
   "NavigationTransition.prototype.to: missing attribute",
+  "Navigator.prototype.registerProtocolHandler(): missing operation",
+  "Navigator.prototype.unregisterProtocolHandler(): missing operation",
   "Navigator.prototype.userActivation: missing attribute",
   "NodeRange: missing interface",
   "NotRestoredReasonDetails.prototype.reason: missing attribute",
