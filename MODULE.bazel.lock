@@ -231,8 +231,8 @@
   "moduleExtensions": {
     "//bazel:executor_profiles.bzl%executor_profiles": {
       "general": {
-        "bzlTransitiveDigest": "koALcERVkPHDgiJPBz/pGwIxSCh+eCiJtoBROuu2zmU=",
-        "usagesDigest": "BtbccU+mPzenOWAYTvSId3E67It38IKakmRc1w6e9Qg=",
+        "bzlTransitiveDigest": "5Gu58vPdpdh9ajbbiJ3hYeh5dC8Ax6y3/GATgKuAFtw=",
+        "usagesDigest": "olwzknBPVUCUolTpD/rMOhLdZCClmwCV0ie/PYHgA1U=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "kitesurf_executor_profiles": {
@@ -243,6 +243,12 @@
                 "instance": "standard-4",
                 "max-vcpu": "400",
                 "slots": "2"
+              },
+              "rust_lto": {
+                "idle-ms": "120000",
+                "instance": "standard-4",
+                "max-vcpu": "400",
+                "slots": "1"
               },
               "e2e": {
                 "idle-ms": "60000",
