@@ -15,9 +15,6 @@ common --repo_env=PATH=/usr/bin:/bin
 # Remote execution on bazelflare, a Remote Execution API server on Cloudflare Containers. CI's jobs
 # send their GitHub OIDC token, people their Access login (bazel/bazelflare/credential-helper).
 common:bazelflare --remote_executor=grpcs://bazelflare.kitesurf.dev:8980
-# Cloudflare's Origin ECC root, which signs the certificate bazelflare's front door presents; it
-# expires on 2029-08-15, before that certificate, so replace it by then.
-common:bazelflare --tls_certificate=bazel/bazelflare/tls.pem
 common:bazelflare --credential_helper=bazelflare.kitesurf.dev=%workspace%/bazel/bazelflare/credential-helper
 common:bazelflare --credential_helper_timeout=30s
 # Only bazelflare's executors write its action cache. Main's CI builds in the instance every other
