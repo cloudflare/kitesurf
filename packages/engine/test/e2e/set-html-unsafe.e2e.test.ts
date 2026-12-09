@@ -21,10 +21,12 @@ test("setHTMLUnsafe converts open, closed and nested declarative roots", async (
       setUnsafe(div, html);
       return div;
     };
+    const declaredHost = (innerHtml: string) => host(`<div>${innerHtml}</div>`).firstElementChild!;
 
     const plain = host("<b>hi</b>");
-    const open = host("<template shadowrootmode=open><i>x</i></template>");
-    const closed = host("<template shadowrootmode=closed><i>secret</i></template>");
+    const topLevel = host("<template shadowrootmode=open><i>top</i></template>");
+    const open = declaredHost("<template shadowrootmode=open><i>x</i></template>");
+    const closed = declaredHost("<template shadowrootmode=closed><i>secret</i></template>");
     let closedReattach = "ok";
     try {
       // A root exists even though shadowRoot hides a closed one, so a second attach is refused.
@@ -32,7 +34,7 @@ test("setHTMLUnsafe converts open, closed and nested declarative roots", async (
     } catch (e) {
       closedReattach = (e as DOMException).name;
     }
-    const nested = host(
+    const nested = declaredHost(
       "<template shadowrootmode=open><div id=inner><template shadowrootmode=open><i>deep</i></template></div></template>",
     );
     const inner = nested.shadowRoot!.getElementById("inner")!;
@@ -46,6 +48,8 @@ test("setHTMLUnsafe converts open, closed and nested declarative roots", async (
 
     return {
       plain: plain.innerHTML,
+      topLevelRoot: topLevel.shadowRoot,
+      topLevelTemplate: topLevel.querySelector("template") !== null,
       openRoot: open.shadowRoot !== null,
       openHTML: open.shadowRoot!.innerHTML,
       openTemplate: open.querySelector("template"),
@@ -64,6 +68,8 @@ test("setHTMLUnsafe converts open, closed and nested declarative roots", async (
   });
   expect(got).toEqual({
     plain: "<b>hi</b>",
+    topLevelRoot: null,
+    topLevelTemplate: true,
     openRoot: true,
     openHTML: "<i>x</i>",
     openTemplate: null,

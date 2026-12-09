@@ -18,7 +18,6 @@ import {
   listenerRegistry,
 } from "../state.js";
 import type { ListenerEntry } from "../state.js";
-import { ksInternals } from "../internals.js";
 import type * as Idl from "../idl/types.generated.js";
 import { activationListenerIds, liveWrapper } from "../registries.js";
 import { hostIdToDoc } from "../registries.js";

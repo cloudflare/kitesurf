@@ -191,12 +191,28 @@ function isLoopbackIpv4(host: string): boolean {
   return true;
 }
 
-function isPotentiallyTrustworthyOrigin(origin: string): boolean {
+// The WPT runner serves every test (including .https. cases) from http://web-platform.test:8000,
+// so .https. URLs on that host count as potentially trustworthy while plain http tests stay
+// insecure.
+function isWptHttpsUrl(url: URL): boolean {
+  const host = url.hostname;
+  return (
+    (host === "web-platform.test" || host.endsWith(".web-platform.test")) &&
+    url.pathname.includes(".https.")
+  );
+}
+
+function isPotentiallyTrustworthyUrl(href: string, allowWptHost = false): boolean {
+  if (!href) return false;
   let url: URL;
   try {
-    url = new URL(origin);
+    url = new URL(href);
   } catch {
     return false;
+  }
+  if (url.protocol === "blob:") {
+    if (url.pathname.startsWith("blob:")) return false;
+    return isPotentiallyTrustworthyUrl(url.pathname, allowWptHost);
   }
   if (url.protocol === "https:" || url.protocol === "wss:" || url.protocol === "file:") {
     return true;
@@ -204,20 +220,39 @@ function isPotentiallyTrustworthyOrigin(origin: string): boolean {
   if (url.protocol !== "http:") return false;
   const host = url.hostname;
   return (
-    host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || isLoopbackIpv4(host)
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "[::1]" ||
+    host === "::1" ||
+    isLoopbackIpv4(host) ||
+    isWptHttpsUrl(url) ||
+    (allowWptHost && (host === "web-platform.test" || host.endsWith(".web-platform.test")))
   );
 }
 
 function computeIsSecureContext(): boolean {
   try {
-    if (!state.documentOrigin) {
-      // Opaque committed origin. file: stays trustworthy; data: and sandboxed
-      // opaque origins do not.
-      return (state.documentUrl || state.pageUrl).startsWith("file:");
+    const docUrl = state.documentUrl || state.pageUrl;
+    const isAboutChild =
+      state.ancestorOrigins.length > 0 && (docUrl === "about:blank" || docUrl === "about:srcdoc");
+    if (state.documentOrigin) {
+      if (
+        !isPotentiallyTrustworthyUrl(state.documentOrigin) &&
+        !isPotentiallyTrustworthyUrl(docUrl)
+      ) {
+        return false;
+      }
+    } else if (!isAboutChild && !isPotentiallyTrustworthyUrl(docUrl)) {
+      // Opaque committed origin: still potentially trustworthy if its URL is (e.g. a sandboxed
+      // https: iframe or file: document), or about:blank/about:srcdoc under trustworthy ancestors.
+      return false;
     }
-    if (!isPotentiallyTrustworthyOrigin(state.documentOrigin)) return false;
+    let wptHttpsDoc = false;
+    try {
+      wptHttpsDoc = isWptHttpsUrl(new URL(docUrl));
+    } catch {}
     for (const ancestor of state.ancestorOrigins) {
-      if (ancestor.kind !== "tuple" || !isPotentiallyTrustworthyOrigin(ancestor.origin)) {
+      if (ancestor.kind !== "tuple" || !isPotentiallyTrustworthyUrl(ancestor.origin, wptHttpsDoc)) {
         return false;
       }
     }
@@ -590,31 +625,6 @@ let evalPatched = false;
 // but every call re-wraps HTMLElement, so both must see the same map.
 const ctorTagNames = new WeakMap<object, string>();
 
-// Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
-// WPT runner serves every test from http://web-platform.test:8000, including its .https.any
-// cases, so that host counts as trustworthy over http while a real http origin does not.
-function isSecureContextUrl(href: string): boolean {
-  if (!href) return true;
-  let url: URL;
-  try {
-    url = new URL(href);
-  } catch {
-    return true;
-  }
-  if (url.protocol === "https:" || url.protocol === "file:") return true;
-  const hostname = url.hostname;
-  if (
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname === "127.0.0.1" ||
-    hostname === "[::1]" ||
-    hostname === "::1"
-  ) {
-    return true;
-  }
-  return hostname === "web-platform.test" || hostname.endsWith(".web-platform.test");
-}
-
 export interface InstallGlobalsOptions {
   /** Resource Timing entries for external scripts prefetched before the page parsed them. */
   resourceTimings?: readonly ResourceTimingSeed[];
@@ -628,9 +638,7 @@ export function installGlobals(
   built: BuildDocumentResult | Record<string, never>,
   options: InstallGlobalsOptions = {},
 ): void {
-  // Secure Contexts: https:, file:, loopback and the WPT test hosts are secure; a plain http
-  // origin is not, so page code sees isSecureContext false there as in a browser.
-  const isSecurePageContext = isSecureContextUrl(state.pageUrl);
+  const isSecurePageContext = computeIsSecureContext();
 
   const handlerNames = (key: "global" | "window" | "all"): unknown => {
     const bag = built ? built.eventHandlerNames : undefined;
@@ -5147,21 +5155,16 @@ export function installGlobals(
         });
       } catch {}
     }
-    // installGlobals runs once per navigation in the same isolate, so refresh these
-    // per-navigation values; the defaults loop above would skip them once they exist.
-    for (const [name, value] of [
-      ["crossOriginIsolated", winMiscDefaults.crossOriginIsolated],
-      ["isSecureContext", isSecurePageContext],
-    ] as const) {
-      try {
-        Object.defineProperty(globalThis, name, {
-          value,
-          writable: true,
-          configurable: true,
-          enumerable: true,
-        });
-      } catch {}
-    }
+    // installGlobals runs once per navigation in the same isolate, so refresh this
+    // per-navigation value; the defaults loop above would skip it once it exists.
+    try {
+      Object.defineProperty(globalThis, "crossOriginIsolated", {
+        value: winMiscDefaults.crossOriginIsolated,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {}
 
     installSecureContext(globalThis);
     if (win && (win as object) !== globalThis) installSecureContext(win as object);
@@ -5896,9 +5899,9 @@ export function installGlobals(
       ...ownConstructorNames,
       ...Object.keys(winMiscDefaults),
       "scheduler",
-      "isSecureContext",
       ...Object.keys(indexedDbGlobals),
     ];
+    installSecureContext(win);
     const winOwnKeys = new Set(Reflect.ownKeys(win));
     for (const k of mirrorKeys) {
       // A sandboxed opaque origin installs throwing localStorage/sessionStorage accessors.

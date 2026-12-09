@@ -574,8 +574,6 @@ let __shadowRootAllowConstruct = false;
 const shadowStyleSheets = new WeakMap<ShadowRootImpl, EmptyStyleSheetList>();
 const shadowAdoptedStyleSheets = new WeakMap<ShadowRootImpl, AdoptedStyleSheets>();
 class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
-  // Installed on the prototype by element/shadow.ts after the class is defined.
-  declare setHTMLUnsafe: Idl.ShadowRoot["setHTMLUnsafe"];
   constructor(nodeId: number, info: WrapperInfo) {
     if (!__shadowRootAllowConstruct) {
       throw new TypeError("Illegal constructor");
