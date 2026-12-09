@@ -424,9 +424,21 @@ test("media mutators ignore an argument with more than one query", async ({ page
     r[1].media.appendMedium("all, print");
     const kept = [r[0].media.mediaText, r[1].media.mediaText];
     r[1].media.appendMedium("x{");
-    return { kept, appended: r[1].media.mediaText };
+    // One query that is not in the list throws, and the list stays as it is.
+    let missing = "";
+    try {
+      r[1].media.deleteMedium("nope");
+    } catch (e) {
+      missing = e.name;
+    }
+    return { kept, appended: r[1].media.mediaText, missing, length: r[1].media.length };
   })()`);
-  expect(result).toEqual({ kept: ["not all", "print"], appended: "print, not all" });
+  expect(result).toEqual({
+    kept: ["not all", "print"],
+    appended: "print, not all",
+    missing: "NotFoundError",
+    length: 2,
+  });
 }, 60_000);
 
 // A comment right after a hex escape still separates two tokens: the escape's terminator is
