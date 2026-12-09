@@ -26,6 +26,7 @@ import {
   DOCUMENT_FRAGMENT_NODE,
   DOCUMENT_NODE,
   ELEMENT_NODE,
+  MAX_NODE_ANCESTOR_HOPS,
   PROCESSING_INSTRUCTION_NODE,
   TEXT_NODE,
 } from "./constants.js";
@@ -37,7 +38,7 @@ import type {
   NodeBase,
   TextNode,
 } from "./node-base.js";
-import { fragmentIds, resetRegistries } from "./registries.js";
+import { fragmentIds, hostIdToDoc, nodeOwnerDoc, resetRegistries } from "./registries.js";
 import type { ShimGlobal } from "./global-scope.js";
 
 type DomHandle = WasmDomHandle;
@@ -59,7 +60,7 @@ export type DomOperation =
   | { kind: "setAttribute"; node: number; name: string; value: string }
   | { kind: "removeAttribute"; node: number; name: string }
   | { kind: "setNodeText"; node: number; text: string }
-  | { kind: "setInnerHtml"; node: number; html: string }
+  | { kind: "setInnerHtml"; node: number; html: string; scriptingOff?: true }
   | { kind: "appendChildHtml"; parent: number; html: string };
 
 export interface AuthRectSnapshot {
@@ -94,6 +95,8 @@ export interface AuthOffsetMetricsSnapshot {
   parent: number;
   top: number;
   left: number;
+  width: number;
+  height: number;
 }
 
 export interface ListenerEntry {
@@ -101,6 +104,8 @@ export interface ListenerEntry {
   capture: boolean;
   once: boolean;
   passive: boolean;
+  internal?: boolean;
+  detachAbort?: () => void;
 }
 
 export interface BuildDocumentOpts {
@@ -113,6 +118,12 @@ export interface BuildDocumentOpts {
   /** The document may navigate the top-level frame, because its sandbox allows it. */
   topNavigationAllowed?: boolean;
   doctypeMarker?: string | null;
+  /** The response media type without parameters, or "text/html" when unknown. */
+  contentType?: string;
+  /** The parser's mode for the source: quirks only without a doctype in HTML. */
+  compatMode?: "CSS1Compat" | "BackCompat";
+  /** The source's leading doctype, or null when it has none. */
+  doctypeInfo?: { name: string; publicId: string; systemId: string } | null;
   userAgent?: string | null;
   referrer?: string;
   getCurrentUrl?: () => string;
@@ -164,6 +175,27 @@ export interface BuildDocumentOpts {
 }
 
 export let dom!: DomHandle;
+
+// A document with no browsing context (createHTMLDocument, new Document) has scripting off, so
+// its <noscript> is markup. A parsed-in node has no owner entry: its host tells whose it is.
+export function inScriptlessDocument(node: { _id: number }): boolean {
+  const owner = nodeOwnerDoc.get(node);
+  if (owner) return Reflect.get(owner, "defaultView") == null;
+  if (hostIdToDoc.size === 0) return false;
+  let id = node._id;
+  for (let hops = 0; hops < MAX_NODE_ANCESTOR_HOPS; hops++) {
+    if (hostIdToDoc.has(id)) return true;
+    let parent: number;
+    try {
+      parent = dom.parentId(id);
+    } catch {
+      return false;
+    }
+    if (parent < 0 || parent === id) return false;
+    id = parent;
+  }
+  return false;
+}
 export let pageUrl: string = "";
 export let initialCookieString: string = "";
 export let opts: BuildDocumentOpts | undefined = undefined;
@@ -285,6 +317,22 @@ export function setDocumentId(id: number): void {
 }
 
 export const shadowRootModes: Map<number, "open" | "closed"> = new Map();
+
+// The ShadowRootInit options of each shadow root, by root id, for its getters and getHTML.
+export interface ShadowRootOptions {
+  delegatesFocus: boolean;
+  serializable: boolean;
+  clonable: boolean;
+}
+export const shadowRootOptions: Map<number, ShadowRootOptions> = new Map();
+
+// The `is` option a custom element was created with (document.createElement(tag, { is })).
+// attachShadow() reads it to look up a customized built-in's disabledFeatures.
+export const customElementIsValue: WeakMap<NodeBase, string> = new WeakMap();
+
+// Shadow roots that came from a `<template shadowrootmode>`, by root id. The DOM spec lets
+// one later attachShadow() call with the same mode take such a root over instead of throwing.
+export const declarativeShadowRoots: Set<number> = new Set();
 
 let synthIdCounter: number = -2;
 export function nextSyntheticId(): number {
@@ -525,6 +573,7 @@ type ParseFragmentInContext = (
   ns: string | null,
   localName: string,
   html: string,
+  scriptingOff?: boolean,
 ) => void;
 let parseFragmentInContextFn: ParseFragmentInContext | null = null;
 export function setParseFragmentInContext(fn: ParseFragmentInContext): void {
@@ -575,6 +624,14 @@ export function setCollectionsClasses(
   if (ownerSym) OPTIONS_OWNER_SYM = ownerSym;
 }
 
+// Module state that describes the current document but lives in a module that imports this one
+// registers its reset here. Importing those modules from this file would close the cycle they
+// already depend on, so the reset is pushed instead of called through a direct import.
+const documentResetHooks: Array<() => void> = [];
+export function registerDocumentResetHook(reset: () => void): void {
+  documentResetHooks.push(reset);
+}
+
 export function initState(d: DomHandle, url: string, cookies: string, o?: BuildDocumentOpts): void {
   dom = d;
   pageUrl = url;
@@ -620,12 +677,22 @@ export function initState(d: DomHandle, url: string, cookies: string, o?: BuildD
   activeElement = null;
   cookieString = typeof cookies === "string" ? cookies : "";
   listenerRegistry.clear();
+  shadowRootModes.clear();
+  shadowRootOptions.clear();
+  declarativeShadowRoots.clear();
 
   documentImpl = null;
   windowObj = null;
   windowProxy = null;
 
   resetRegistries();
+  // A new document reuses node ids, so state kept beside the old tree (an iframe already given a
+  // browsing context, for example) must not answer for the new one.
+  for (const reset of documentResetHooks) {
+    try {
+      reset();
+    } catch {}
+  }
 }
 
 // globalThis with the keys this package and page-script add to it (see global-scope.ts).

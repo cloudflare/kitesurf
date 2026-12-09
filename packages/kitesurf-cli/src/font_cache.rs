@@ -4,7 +4,7 @@
 
 //! Fetches built-in fonts from the engine origin and caches verified font bytes locally.
 
-use crate::{cache_directory, Diagnostics, PlaybackResult, Result};
+use crate::{Diagnostics, PlaybackResult, Result};
 use reqwest::{
     header::{ETAG, IF_NONE_MATCH},
     Client, StatusCode, Url,
@@ -56,11 +56,8 @@ struct Entry {
 }
 
 impl FontCache {
-    pub(crate) fn new(source: FontSource) -> Result<Self> {
-        Ok(Self {
-            source,
-            directory: cache_directory()?.join("fonts"),
-        })
+    pub(crate) fn new(source: FontSource, directory: PathBuf) -> Self {
+        Self { source, directory }
     }
 
     pub(crate) async fn get(&self, path: &str, diagnostics: &mut Diagnostics) -> Result<Vec<u8>> {

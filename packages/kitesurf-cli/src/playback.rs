@@ -46,7 +46,7 @@ const MEMORY_INTERVAL: Duration = Duration::from_secs(10);
 // before deadlines are checked, so slow work does not turn queued heartbeats into stalls.
 const SCENE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) fn cache_directory() -> Result<PathBuf> {
+fn cache_directory() -> Result<PathBuf> {
     Ok(var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
@@ -1151,9 +1151,20 @@ fn scene_version(scene: &[u8]) -> Option<u32> {
 /// Run a browser session in the terminal using a browser-level CDP WebSocket.
 /// Takes ownership of `ws`; connection, font-fetch, Wasm, and terminal errors are returned.
 pub async fn play(
+    ws: CdpSocket,
+    opts: PlaybackOptions,
+    font_source: FontSource,
+) -> PlaybackResult<()> {
+    play_in(ws, opts, font_source, &cache_directory()?).await
+}
+
+// The verified scene host and the built-in fonts live under `cache`, which tests point at a
+// directory of their own.
+async fn play_in(
     mut ws: CdpSocket,
     opts: PlaybackOptions,
     font_source: FontSource,
+    cache: &Path,
 ) -> PlaybackResult<()> {
     let PlaybackOptions {
         url: target,
@@ -1164,27 +1175,30 @@ pub async fn play(
         fps,
     } = opts;
     let mut diagnostics = Diagnostics::new(verbose);
-    let font_cache = FontCache::new(font_source)?;
+    let font_cache = FontCache::new(font_source, cache.join("fonts"));
     diagnostics.log("CDP WebSocket connected");
     let mut next_id = 0;
     let mut queued = VecDeque::new();
     let (manifest, bytes) =
-        scene_host::artifact(&mut ws, &mut next_id, &mut queued, &mut diagnostics).await?;
-    let compile_start = Instant::now();
+        scene_host::artifact_in(&mut ws, &mut next_id, &mut queued, cache, &mut diagnostics)
+            .await?;
     diagnostics.log(format!(
         "compiling scene rasterizer ({} Wasm bytes)",
         bytes.len()
     ));
-    let mut raster = Raster::new(&bytes)?;
+    // Compiling takes as long as the engine's own start of the navigation, so it runs on a
+    // blocking thread while the page target is set up and navigated, and joins before replay.
+    let compiling = tokio::task::spawn_blocking(move || {
+        let compile_start = Instant::now();
+        let mut raster = Raster::new(&bytes).map_err(|error| error.to_string())?;
+        if mode == Mode::Ansi {
+            raster
+                .run(OP_ENABLE_ANSI, &[])
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>((raster, compile_start.elapsed()))
+    });
     let partial_scenes = mode == Mode::Kitty && manifest.retained_frames;
-    if mode == Mode::Ansi {
-        raster.run(OP_ENABLE_ANSI, &[])?;
-    }
-    diagnostics.log(format!(
-        "scene rasterizer ready ({}) in {:.1}s",
-        mode.slug(),
-        compile_start.elapsed().as_secs_f64()
-    ));
     let mut display_size = display.then(DisplaySize::new);
     let fallback_size = DisplaySize {
         cell_w: f64::from(ANSI_DEFAULT_CELL_WIDTH_PX),
@@ -1264,15 +1278,24 @@ pub async fn play(
     )
     .await?;
     diagnostics.log(format!("navigating to {target}"));
-    cdp_call(
-        &mut ws,
-        &mut next_id,
-        "Page.navigate",
-        serde_json::json!({"url": target}),
-        Some(&session),
-        &mut queued,
-    )
-    .await?;
+    // The engine streams a document's first scene while its scripts still hold the navigation
+    // back, so replay starts now and the reply is checked whenever it arrives.
+    let mut navigation = Some(
+        cdp_send(
+            &mut ws,
+            &mut next_id,
+            "Page.navigate",
+            serde_json::json!({"url": target}),
+            Some(&session),
+        )
+        .await?,
+    );
+    let (mut raster, compile_time) = compiling.await??;
+    diagnostics.log(format!(
+        "scene rasterizer ready ({}) in {:.1}s",
+        mode.slug(),
+        compile_time.as_secs_f64()
+    ));
     let _terminal = if display {
         Some(Terminal::enter()?)
     } else {
@@ -1430,6 +1453,14 @@ pub async fn play(
                 replay.wire_bytes += text.len() as u64;
                 let event: serde_json::Value = serde_json::from_str(&text)?;
                 acknowledge_probe(&event, &mut pending_probe)?;
+                if navigation.is_some_and(|id| event["id"].as_u64() == Some(id)) {
+                    navigation = None;
+                    if !event["error"].is_null() {
+                        return Err(format!("Page.navigate: {}", event["error"]).into());
+                    }
+                    diagnostics.log("Page.navigate returned");
+                    continue;
+                }
                 if pending_memory.is_some_and(|(id, _)| event["id"].as_u64() == Some(id)) {
                     pending_memory = None;
                     replay.debug.accounted_bytes = event["result"]["total"]["bytes"].as_u64();
@@ -2584,5 +2615,100 @@ mod tests {
         assert!(elapsed >= CLOSE_HANDSHAKE_TIMEOUT - Duration::from_millis(100));
         assert!(elapsed < CLOSE_HANDSHAKE_TIMEOUT + Duration::from_secs(2));
         peer.abort();
+    }
+
+    // The engine holds the Page.navigate reply until the document's scripts have run, and streams
+    // the document's first scene before that; the CLI must paint it without waiting for the reply.
+    #[tokio::test]
+    async fn a_scene_streamed_before_the_navigate_reply_is_painted() {
+        let rbi = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/public/rbi");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(format!("{rbi}/scene_host.json")).unwrap()).unwrap();
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let cache =
+            std::env::temp_dir().join(format!("kitesurf-play-{}", u64::from_le_bytes(random)));
+        fs::create_dir_all(&cache).unwrap();
+        fs::copy(
+            format!("{rbi}/scene_host.wasm"),
+            cache.join(format!("{}.wasm", manifest["sha256"].as_str().unwrap())),
+        )
+        .unwrap();
+        let mut frame = vec![SCENE_MESSAGE, 2, 0];
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&800u16.to_le_bytes());
+        frame.extend_from_slice(&600u16.to_le_bytes());
+        frame.extend_from_slice(&wasm::test_scene(800, 600, [0, 0, 255, 255]));
+        let frame = base64::engine::general_purpose::STANDARD.encode(frame);
+        let (client, mut server) = loopback_ws_pair().await;
+        let engine = tokio::spawn(async move {
+            let mut navigate = None;
+            while let Some(Ok(message)) = server.next().await {
+                let Message::Text(text) = message else { break };
+                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "Kitesurf.getSceneHostManifest" => manifest.clone(),
+                    "Target.getTargets" => {
+                        serde_json::json!({"targetInfos": [{"targetId": "page", "type": "page"}]})
+                    }
+                    "Target.attachToTarget" => serde_json::json!({"sessionId": "session"}),
+                    "Kitesurf.startSceneStream" => serde_json::json!({"heartbeatMs": 1000}),
+                    "Page.navigate" => {
+                        navigate = Some(request["id"].clone());
+                        let event = serde_json::json!({"method": "Kitesurf.sceneFrame",
+                            "params": {"data": frame}, "sessionId": "session"});
+                        server
+                            .send(Message::Text(event.to_string().into()))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    "Kitesurf.sceneFrameAck" => {
+                        assert_eq!(
+                            request["params"],
+                            serde_json::json!({"seq": 1, "painted": true})
+                        );
+                        let id = navigate.take().expect("the scene is acknowledged once");
+                        let reply = serde_json::json!({"id": id, "result": {"frameId": "page"}});
+                        server
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let reply = serde_json::json!({"id": request["id"], "result": result});
+                server
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            navigate.is_none()
+        });
+        let opts = PlaybackOptions::new(
+            "https://example.com/",
+            Mode::Kitty,
+            Some(Duration::from_millis(500)),
+            false,
+            false,
+            60,
+        )
+        .unwrap();
+        let fonts = FontSource::new(
+            reqwest::Url::parse("http://127.0.0.1:9/").unwrap(),
+            crate::tls::client_builder().build().unwrap(),
+        )
+        .unwrap();
+        let played =
+            tokio::time::timeout(CDP_REPLY_TIMEOUT * 2, play_in(client, opts, fonts, &cache)).await;
+        let _ = fs::remove_dir_all(&cache);
+        played
+            .expect("replay must not wait for the navigate reply")
+            .unwrap();
+        assert!(
+            engine.await.unwrap(),
+            "the navigation was answered after the paint"
+        );
     }
 }

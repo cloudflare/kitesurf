@@ -242,11 +242,11 @@ export interface QueryDomMethods {
   };
   querySelector: {
     args: { selector: string };
-    result: Partial<Protocol.DOM.QuerySelectorResponse> & { error?: string };
+    result: Protocol.DOM.QuerySelectorResponse & { error?: string };
   };
   querySelectorAll: {
     args: { selector: string };
-    result: Partial<Protocol.DOM.QuerySelectorAllResponse> & { error?: string };
+    result: Protocol.DOM.QuerySelectorAllResponse & { error?: string };
   };
   getOuterHTML: {
     // `snapshot` serializes the whole output before streaming it, instead of as it is read.
@@ -258,11 +258,13 @@ export interface QueryDomMethods {
   };
   describeNode: {
     args: { nodeId?: number; objectId?: string };
-    result: Partial<Protocol.DOM.DescribeNodeResponse> & { budgetError?: SubtreeBudgetError };
+    result:
+      | (Protocol.DOM.DescribeNodeResponse & { budgetError?: undefined })
+      | { node?: undefined; budgetError: SubtreeBudgetError };
   };
   getAttributes: {
     args: { nodeId?: number };
-    result: Partial<Protocol.DOM.GetAttributesResponse>;
+    result: Protocol.DOM.GetAttributesResponse;
   };
   resolveNode: {
     args: { nodeId: number };
@@ -354,7 +356,7 @@ export interface QueryDomMethods {
     result: { sheets?: EnumeratedStyleSheet[]; error?: string };
   };
   setViewport: {
-    args: { width: number | null; height: number | null };
+    args: { width: number | null; height: number | null; mobile?: boolean };
     result: {
       ok?: boolean;
       width?: number;
@@ -365,8 +367,12 @@ export interface QueryDomMethods {
     };
   };
   setMediaType: {
-    args: { media: string; quiet?: boolean };
+    args: { media: string; quiet?: boolean; darkColorScheme?: boolean };
     result: { ok?: boolean; media?: "screen" | "print"; changed?: boolean; error?: string };
+  };
+  setScriptExecutionDisabled: {
+    args: { disabled: boolean };
+    result: { ok?: boolean; disabled?: boolean };
   };
   setLayoutMode: {
     args: { mode: string };
@@ -545,6 +551,7 @@ export interface QueryDomMethods {
       error?: string;
       threw?: unknown;
       notFound?: unknown;
+      canceled?: unknown;
       rawOutput?: unknown;
       output?: unknown;
     };

@@ -8,7 +8,7 @@ import type { DomHandle, KsNodeIdentity } from "../../core/pkg/kitesurf_core";
 import type { BuildDocumentOpts } from "./state.js";
 
 import { getInternalState } from "./internal-state.js";
-import { createModelContext, acquireModelContext, ModelContext } from "./model-context.js";
+import { createModelContext, acquireModelContext, ModelContext, Tool } from "./model-context.js";
 import {
   ELEMENT_NODE,
   TEXT_NODE,
@@ -111,7 +111,7 @@ import {
   DOMRectReadOnly,
   DOMRectList,
 } from "./element/index.js";
-import { activateLabel } from "./element/element.js";
+import { activateLabel, fireChangeOnFocusLoss } from "./element/element.js";
 import {
   AbstractRangeImpl,
   RangeImpl,
@@ -120,7 +120,8 @@ import {
   getSelection,
 } from "./range.js";
 import { DocumentImpl, DOMImplementationCls, DetachedDocument, XMLDocument } from "./document.js";
-import { DOMParser, ParsedDocument } from "./parser.js";
+import { DOMParser, ParsedDocument, ParsedElement, ParsedFragment } from "./parser.js";
+import { XMLSerializer } from "./xml-serializer.js";
 import { NodeFilter, TreeWalker, NodeIterator } from "./traversal.js";
 import { XPathEvaluator, XPathExpression, XPathResult } from "./xpath.js";
 import { FormData } from "./form-data.js";
@@ -167,6 +168,8 @@ import {
   KsDragEvent,
   KsMessageEvent,
   KsStorageEvent,
+  KsToolActivatedEvent,
+  KsToolCancelEvent,
   KsTextEvent,
   KsTouchEvent,
   KsErrorEvent,
@@ -200,6 +203,12 @@ import {
   registerFormProxy,
 } from "./registries.js";
 import { installDetachedWrapperHooks } from "./detached-wrappers.js";
+import {
+  Observable,
+  Subscriber,
+  finalizeObservableInterfaces,
+  installEventTargetWhen,
+} from "./observable.js";
 
 function ksState() {
   return getInternalState();
@@ -664,7 +673,10 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   }
 
   const BRANDED_NODE = { brandOps: true, brandDuck: true, brandAttrs: true };
+  installEventTargetWhen(KsEventTarget.prototype);
+  installEventTargetWhen(Window.prototype);
   finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
+  finalizeObservableInterfaces();
   finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
   finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
   finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
@@ -689,12 +701,13 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     ModelContext,
     idlInterfaceMeta("ModelContext", {
       parent: KsEventTarget,
-      methodLengths: { getTools: 0, executeTool: 1 },
+      methodLengths: { getTools: 0, executeTool: 1, waitForToolsUntil: 1 },
       brandOps: true,
       brandAttrs: true,
       promiseOps: ["getTools", "executeTool"],
     }),
   );
+  finalizeInterface(Tool, idlInterfaceMeta("Tool", { brandAttrs: true }));
   finalizeInterface(
     CharacterDataNode,
     idlInterfaceMeta("CharacterData", {
@@ -760,6 +773,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   finalizeInterface(MutationObserverImpl, idlInterfaceMeta("MutationObserver", { brandOps: true }));
   finalizeInterface(MutationRecord, idlInterfaceMeta("MutationRecord", { brandAttrs: true }));
   finalizeInterface(DOMParser, idlInterfaceMeta("DOMParser", { brandOps: true }));
+  finalizeInterface(XMLSerializer, idlInterfaceMeta("XMLSerializer", { brandOps: true }));
   finalizeInterface(ValidityStateImpl, idlInterfaceMeta("ValidityState", { brandAttrs: true }));
   finalizeInterface(
     DOMRectReadOnly,
@@ -846,6 +860,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     DragEvent: KsDragEvent,
     MessageEvent: KsMessageEvent,
     StorageEvent: KsStorageEvent,
+    ToolActivatedEvent: KsToolActivatedEvent,
+    ToolCancelEvent: KsToolCancelEvent,
     TextEvent: KsTextEvent,
     TouchEvent: KsTouchEvent,
     Element,
@@ -854,6 +870,8 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     htmlElementInterfaces: HTML_ELEMENT_INTERFACES,
     Node: NodeBase,
     EventTarget: KsEventTarget,
+    Observable,
+    Subscriber,
     Text: TextNode,
     Comment: CommentNode,
     CharacterData: CharacterDataNode,
@@ -873,9 +891,11 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     DOMTokenList: DOMTokenListCls,
     NamedNodeMap: NamedNodeMapCls,
     ModelContext,
+    Tool,
     MutationObserver: MutationObserverImpl,
     MutationRecord,
     DOMParser,
+    XMLSerializer,
     CSSStyleSheet: CSSStyleSheetCtor,
     CSSRule: CSSRuleInterface,
     ...(CSSOM_GLOBALS as Omit<typeof CSSOM_GLOBALS, "CSSStyleSheet" | "CSSRule">),
@@ -927,6 +947,9 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
     __ks_dispatchTrustedEvent: dispatchTrustedEvent,
     __ks_activateLabel: activateLabel,
+    __ks_commitTextChange: (target: unknown) => {
+      if (target instanceof Element) fireChangeOnFocusLoss(target);
+    },
     applyDeclarativeShadowRoots: () => applyDeclarativeShadowRoots(document),
   };
 
@@ -939,9 +962,32 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   }
 
   installFastpath(document);
+  // DocumentImpl inherits a hasInstance that accepts any node, so page guards
+  // like `span instanceof document.constructor` misfired. Point the constructor
+  // at the Document interface; an own property fails webidl.ts's brand check.
+  // https://html.spec.whatwg.org/multipage/dom.html#the-document-object
+  Object.defineProperty(DocumentImpl.prototype, "constructor", {
+    value: DetachedDocument,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
 
   return bag;
 };
+
+/** True for real DOM node instances from this shim, never plain duck-typed objects. */
+export function isDomNode(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  return (
+    NodeBase.prototype.isPrototypeOf(value) ||
+    AttrCls.prototype.isPrototypeOf(value) ||
+    DetachedDocument.prototype.isPrototypeOf(value) ||
+    ParsedElement.prototype.isPrototypeOf(value) ||
+    ParsedFragment.prototype.isPrototypeOf(value) ||
+    ParsedDocument.prototype.isPrototypeOf(value)
+  );
+}
 
 /** Builds the per-navigation DOM globals and PageScript hooks over the supplied wasm DOM. */
 export const buildDocument: (
@@ -958,6 +1004,7 @@ export {
 } from "./model-context.js";
 export { setControlValueAsUser } from "./user-control.js";
 export { decodeHtmlBytes } from "./html-encoding.js";
+export { xmlDocumentFromHandle } from "./parser.js";
 export { parseUrlForNode } from "./text-encoding.js";
 export {
   detachedWrapperStats,
@@ -965,4 +1012,9 @@ export {
   sweepDetachedWrappers,
 } from "./detached-wrappers.js";
 export { setAnimationTaskScheduler } from "./animations.js";
-export { setInlineHandlerGate } from "./element/event-handlers.js";
+export { resetInlineHandlerHydration, setInlineHandlerGate } from "./element/event-handlers.js";
+export {
+  ACTIVATION_EVENT_TYPES,
+  activationListenerNodeIds,
+  setEventListenerGate,
+} from "./events/dispatch.js";

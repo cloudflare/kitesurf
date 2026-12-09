@@ -53,6 +53,7 @@ type ObserverInstance = {
   _thresholds: readonly number[];
   _delay: number;
   _trackVisibility: boolean;
+  _createdWhileDisabled: boolean;
   _check: (target: any, resolve: boolean) => void;
   _checkAll: (resolve: boolean) => void;
   takeRecords: () => any[];
@@ -300,15 +301,6 @@ function reportCallbackError(win: any, thrown: unknown): void {
         }),
       );
     }
-    const winHandler = win && win.onerror;
-    const globalHandler = ksGlobal.onerror;
-    const handler =
-      typeof winHandler === "function"
-        ? winHandler
-        : typeof globalHandler === "function"
-          ? globalHandler
-          : null;
-    if (handler) handler.call(win, message, "", 0, 0, thrown);
   } catch {}
   try {
     console.error("[kitesurf] IntersectionObserver callback threw:", thrown);
@@ -340,13 +332,26 @@ function queueTask(callback: () => void): void {
   }
 }
 
+function observerAllowed(observer: ObserverInstance): boolean {
+  return !state.scriptExecutionDisabled || observer._createdWhileDisabled;
+}
+
+function hasExemptActiveObservers(): boolean {
+  for (const observer of active) {
+    if (observer._createdWhileDisabled) return true;
+  }
+  return false;
+}
+
 function poll(resetGate = true): void {
   const schedule = setTask;
   if (timer !== null || active.size === 0 || !schedule) return;
   const tick = () => {
     timer = null;
     if (active.size === 0) return;
-    recheckIntersectionObservers("poll");
+    if (!state.scriptExecutionDisabled || hasExemptActiveObservers()) {
+      recheckIntersectionObservers("poll");
+    }
     timer = schedule(tick, POLL_INTERVAL_MS);
   };
   if (resetGate) gate = gateValue(installedWindow);
@@ -440,6 +445,7 @@ function crossed(
 export function runIntersectionObservers(resolve: boolean): void {
   if (active.size === 0) return;
   for (const observer of active) {
+    if (!observerAllowed(observer)) continue;
     observer._checkAll(resolve);
   }
 }
@@ -547,6 +553,10 @@ export function installIntersectionObserver(
       _thresholds: { configurable: true, value: thresholdValues },
       _delay: { configurable: true, value: delay },
       _trackVisibility: { configurable: true, value: trackVisibility },
+      _createdWhileDisabled: {
+        configurable: true,
+        value: state.scriptExecutionDisabled,
+      },
     });
   } as any;
 
@@ -630,6 +640,7 @@ export function installIntersectionObserver(
         this._delivery = true;
         queueTask(() => {
           this._delivery = null;
+          if (!observerAllowed(this)) return;
           const records = this.takeRecords();
           if (records.length === 0) return;
           try {

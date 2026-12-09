@@ -38,6 +38,9 @@ export interface PageScriptState {
   /** The committed document's active iframe sandbox restrictions. */
   sandbox: SandboxRestrictions;
 
+  /** Whether page script execution is disabled via Emulation.setScriptExecutionDisabled. */
+  scriptExecutionDisabled: boolean;
+
   /** The committed origins of this document's ancestors, nearest first. */
   ancestorOrigins: CommittedOrigin[];
 
@@ -55,6 +58,7 @@ export interface PageScriptState {
   // The browser context's localStorage area for this document's origin, set by navigate()
   // (web-storage.ts sharedArea). Null keeps localStorage in memory for this document only.
   localStorageSeed: Array<[string, string]> | null;
+  sessionStorageSeed: Array<[string, string]> | null; // the tab's area, set with localStorageSeed
 
   document: ShimDocument | null;
   window: ShimWindow | null;
@@ -90,6 +94,7 @@ export interface PageScriptState {
   loadCompletion: Promise<LoadCompletion> | null;
 
   navigateStarted: boolean;
+  loadEventFired: boolean;
 
   loadCompletionArmed: Promise<void>;
   settleLoadCompletionArmed: () => void;
@@ -97,10 +102,6 @@ export interface PageScriptState {
   // The navigate's emulated color scheme, mirrored for the shim's matchMedia so it agrees with
   // the cascade.
   darkColorScheme: boolean;
-
-  // Runs queued custom-element upgrades. installGlobals sets it; module imports and inbound calls
-  // drain in handler scope, where callbacks may do I/O.
-  drainCustomElementUpgrades: (() => void) | null;
 }
 
 // globalThis with the keys page-script and dom-shim add to it (PageScriptGlobals in types.ts).
@@ -110,9 +111,8 @@ export const ksGlobal = globalThis as ShimGlobal;
 // so reads are `unknown` and need narrowing.
 export const ksGlobalByKey: Record<PropertyKey, unknown> = globalThis;
 
-// A local workerd with V8's --expose-gc gives every isolate gc() for the engine's sake
-// (engine/src/eval/retired-worker-gc.ts). workerd makes it non-configurable, so pages and their
-// workers get it as undefined instead.
+// A workerd started with V8's --expose-gc, which MINIFLARE_WORKERD_V8_FLAGS can still pass, gives
+// every isolate gc(). workerd makes it non-configurable, so pages and their workers get undefined.
 if (Object.getOwnPropertyDescriptor(globalThis, "gc")?.writable)
   Reflect.set(globalThis, "gc", undefined);
 
@@ -144,6 +144,7 @@ export const state: PageScriptState = {
   documentUrl: "",
   documentOrigin: "",
   sandbox: SANDBOX_ALLOW_ALL,
+  scriptExecutionDisabled: false,
   ancestorOrigins: [],
   opaqueOriginId: "",
   sourceDoctype: null,
@@ -151,6 +152,7 @@ export const state: PageScriptState = {
   mainFrameId: "",
   cookieKey: "",
   localStorageSeed: null,
+  sessionStorageSeed: null,
   document: null,
   window: null,
   lastRecordScrollX: 0,
@@ -182,9 +184,9 @@ export const state: PageScriptState = {
   loadCompletion: null,
 
   navigateStarted: false,
+  loadEventFired: false,
   loadCompletionArmed: armedDeferred,
   settleLoadCompletionArmed: () => settleArmed(),
 
   darkColorScheme: false,
-  drainCustomElementUpgrades: null,
 };

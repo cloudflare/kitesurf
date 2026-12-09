@@ -51,10 +51,6 @@
     "expected": "FAIL",
     "reason": "auto: expect(received).toBe(expected) // Object.is equality / Expected: {\"_frameManager\": {\"_frameTree\": {}}, \"_hasStartedLoading\": true, \"_id\": \"9afd64947a148a1db0549b609a3e2ca6\", \"_lifecycleEvents\": Set …"
   },
-  "[elementhandle.test] ElementHandle specs ElementHandle.hover should work": {
-    "expected": "FAIL",
-    "reason": "auto: TypeError: cannot read properties of null (reading 'id') (unknown at :2:67) / <main> (unknown at :2:67) / __wbg_new_358857d90afd5a2d (file:///bundle/wasm-glue.js:6379:25)"
-  },
   "[elementhandle.test] ElementHandle specs ElementHandle.isIntersectingViewport should work": {
     "expected": "FAIL",
     "reason": "auto: expect(received).toBe(expected) // Object.is equality / Expected: false / Received: true"
@@ -251,10 +247,6 @@
     "expected": "SKIP",
     "reason": "auto: TIMEOUT after 15.0s"
   },
-  "[navigation.test] navigation Page.goto should send referer policy": {
-    "expected": "FAIL",
-    "reason": "auto: expect(received).toBeUndefined() / Received: \"http://localhost:53378/\""
-  },
   "[navigation.test] navigation Page.waitForNavigation should work when subframe issues window.stop()": {
     "expected": "SKIP",
     "reason": "auto: TIMEOUT after 15.0s"
@@ -283,10 +275,6 @@
     "expected": "SKIP",
     "reason": "auto: FAIL after 14.3s: Waiting for selector `[[[{\"name\":\"aria\",\"value\":\"world\"}]]]` failed"
   },
-  "[queryhandler.test] Query handler tests P selectors should work with :hover": {
-    "expected": "FAIL",
-    "reason": "auto: Could not find element"
-  },
   "[waittask.test] waittask specs Frame.waitForSelector Page.waitForSelector is shortcut for main frame": {
     "expected": "SKIP",
     "reason": "auto: TIMEOUT after 15.0s"
@@ -298,10 +286,6 @@
   "[waittask.test] waittask specs Frame.waitForSelector should wait for element to be hidden (bounding box)": {
     "expected": "SKIP",
     "reason": "auto: FAIL after 14.2s: expect(received).resolves.toBeTruthy() / Received promise rejected instead of resolved / Rejected to value: [Error: Waiting for selector `div` failed]"
-  },
-  "[waittask.test] waittask specs Frame.waitForSelector should wait for element to be visible (bounding box)": {
-    "expected": "FAIL",
-    "reason": "auto: expect(received).resolves.toBeFalsy() / Received: {\"handle\": {}, \"isolatedHandle\": undefined, Symbol(_isElementHandle): true}"
   },
   "[waittask.test] waittask specs Frame.waitForSelector xpath should run in specified frame": {
     "expected": "SKIP",

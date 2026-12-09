@@ -48,11 +48,13 @@ import {
   removeListener,
   dispatchOnKey,
   dispatchTrustedOnKey,
+  callbackRealmOf,
+  tagCallbackRealm,
 } from "./events/dispatch.js";
 import { scrollOffset, setScrollOffset } from "./layout/scroll.js";
 import { getSelection as selectionSingleton } from "./range.js";
 import { getInternalState } from "./internal-state.js";
-import { KsPopStateEvent, postMessageEvent } from "./events/event.js";
+import { KsErrorEvent, KsPopStateEvent, postMessageEvent } from "./events/event.js";
 import type * as Idl from "./idl/types.generated.js";
 import type { DocumentImpl } from "./document.js";
 import { sendUpstreamEvent } from "./internal-state.js";
@@ -366,10 +368,21 @@ export function installWindow(document: DocumentImpl): ReturnType<typeof buildWi
 }
 
 function buildWindow(document: DocumentImpl) {
-  type HistoryEntry = { url: string; state: unknown };
+  type HistoryEntry = {
+    url: string;
+    state: unknown;
+    scrollX: number;
+    scrollY: number;
+  };
 
-  const historyStack: HistoryEntry[] = [{ url: getCurrentUrl() || "", state: null }];
+  const historyStack: HistoryEntry[] = [
+    { url: getCurrentUrl() || "", state: null, scrollX: 0, scrollY: 0 },
+  ];
   let historyIndex = 0;
+  // scrollRestoration belongs to the History object, not to an entry, so traversing between
+  // same-document entries must not change it.
+  // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
+  let scrollRestoration: "auto" | "manual" = "auto";
 
   const resolveHistoryUrl = (
     rawUrl: string | null | undefined,
@@ -427,17 +440,41 @@ function buildWindow(document: DocumentImpl) {
     get length() {
       return historyStack.length;
     },
-    scrollRestoration: "auto" as "auto" | "manual",
+    get scrollRestoration(): "auto" | "manual" {
+      return scrollRestoration;
+    },
+    set scrollRestoration(value: unknown) {
+      // Enum setter: ignore values outside "auto" | "manual".
+      // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-scrollrestoration
+      if (value !== "auto" && value !== "manual") return;
+      scrollRestoration = value;
+    },
     pushState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "pushState");
+      const current = historyStack[historyIndex];
+      if (current) {
+        current.scrollX = windowObj.scrollX;
+        current.scrollY = windowObj.scrollY;
+      }
       historyStack.length = historyIndex + 1;
-      historyStack.push({ url: target, state: state ?? null });
+      historyStack.push({
+        url: target,
+        state: state ?? null,
+        scrollX: 0,
+        scrollY: 0,
+      });
       historyIndex = historyStack.length - 1;
       if (setCurrentUrl) setCurrentUrl(target, "pushState");
     },
     replaceState(state: unknown, _title: string, url?: string | null) {
       const target = resolveHistoryUrl(url, "replaceState");
-      historyStack[historyIndex] = { url: target, state: state ?? null };
+      const current = historyStack[historyIndex];
+      historyStack[historyIndex] = {
+        url: target,
+        state: state ?? null,
+        scrollX: current?.scrollX ?? 0,
+        scrollY: current?.scrollY ?? 0,
+      };
       if (setCurrentUrl) setCurrentUrl(target, "replaceState");
     },
     go(n?: number) {
@@ -446,6 +483,10 @@ function buildWindow(document: DocumentImpl) {
       const target = historyIndex + delta;
       if (target < 0 || target >= historyStack.length) return;
       const prevEntry = historyStack[historyIndex];
+      if (prevEntry) {
+        prevEntry.scrollX = windowObj.scrollX;
+        prevEntry.scrollY = windowObj.scrollY;
+      }
       const prevUrl = prevEntry?.url ?? "";
       historyIndex = target;
       const nextEntry = historyStack[historyIndex];
@@ -453,6 +494,9 @@ function buildWindow(document: DocumentImpl) {
       const sameDoc = prevUrl.split("#")[0] === nextUrl.split("#")[0];
       if (setCurrentUrl) {
         setCurrentUrl(nextUrl, sameDoc ? "hash" : "historyApi");
+      }
+      if (nextEntry && scrollRestoration !== "manual") {
+        windowObj.scrollTo(nextEntry.scrollX, nextEntry.scrollY);
       }
       const stateForPopstate = nextEntry?.state ?? null;
       const queuePopstate = (cb: () => void) => {
@@ -991,9 +1035,28 @@ function buildWindow(document: DocumentImpl) {
       const wrapper = function (this: unknown, event: unknown) {
         const fn = winHandlerSlots.get(eventType)?.fn;
         if (typeof fn !== "function") return undefined;
-        return fn.call(this, event);
+        // HTML's special error event handling: onerror on a global takes the ErrorEvent's fields,
+        // and returning true cancels the event.
+        if (eventType === "error" && event instanceof KsErrorEvent) {
+          const { message, filename, lineno, colno, error } = event;
+          const result: unknown = fn.call(this, message, filename, lineno, colno, error);
+          if (result === true) event.preventDefault();
+          return result;
+        }
+        const result = fn.call(this, event);
+        // HTML's event handler processing algorithm coerces an
+        // OnBeforeUnloadEventHandler's return value to a string while
+        // `window.event` still names the event, so a `toString()` sees it.
+        if (eventType === "beforeunload" && result !== null && result !== undefined) {
+          return String(result);
+        }
+        return result;
       };
       winHandlerSlots.set(eventType, { fn: value, wrapper });
+      // The wrapper runs in this realm, but the handler body's realm decides which
+      // window.event its code sees and where a throw is reported.
+      const realm = callbackRealmOf(value);
+      if (realm) tagCallbackRealm(wrapper, realm);
       windowObj.addEventListener(eventType, wrapper, false);
     }, "set " + propName);
     Object.defineProperty(windowObj, propName, {
@@ -1215,6 +1278,62 @@ function buildWindow(document: DocumentImpl) {
   });
 
   const pageDefinedGetters = new Set<string | symbol>();
+  // These setters stand in for writable data members and assign the page global itself, so an
+  // heir's write must not reach them: it lands on the heir, as a data member's would.
+  const globalSetters = new WeakSet<object>();
+  for (const name of ["requestAnimationFrame", "cancelAnimationFrame"]) {
+    const set = Reflect.getOwnPropertyDescriptor(windowObj, name)?.set;
+    if (set) globalSetters.add(set);
+  }
+  // A transparent Proxy over the window is no heir: its writes still land on the window itself.
+  // The walk is bounded because a prototype chain through a Proxy can be cyclic.
+  const inheritsFromWindow = (receiver: unknown): receiver is object => {
+    if (receiver === null || (typeof receiver !== "object" && typeof receiver !== "function")) {
+      return false;
+    }
+    try {
+      let proto = Reflect.getPrototypeOf(receiver);
+      for (let depth = 0; proto !== null && depth < 64; depth++) {
+        if (proto === window) return true;
+        proto = Reflect.getPrototypeOf(proto);
+      }
+    } catch {}
+    return false;
+  };
+  // OrdinarySet for an object that inherits from the window: the write lands on that object, as
+  // it does for a real global's heirs, so a library's private scope cannot replace page globals.
+  const setOnHeir = (
+    guard: PropertyDescriptor | undefined,
+    prop: string | symbol,
+    value: unknown,
+    heir: object,
+  ): boolean => {
+    if (guard?.set && !globalSetters.has(guard.set)) {
+      Reflect.apply(guard.set, heir, [value]);
+      return true;
+    }
+    if (guard?.get) {
+      // A configurable engine getter stands in for a writable member such as fetch, while an
+      // unforgeable or page-defined getter has no setter, so the write fails as on a real global.
+      if (guard.configurable === false || pageDefinedGetters.has(prop)) return false;
+    } else {
+      const data = guard ?? Reflect.getOwnPropertyDescriptor(ksGlobal, prop);
+      // An accessor with neither half has no writable field: as for a read-only member, the
+      // Proxy invariant forbids reporting a write to it as done.
+      if (data && !data.get && !data.set && data.writable !== true) return false;
+    }
+    const existing = Reflect.getOwnPropertyDescriptor(heir, prop);
+    if (existing) {
+      if (existing.get || existing.set || !existing.writable) return false;
+      return Reflect.defineProperty(heir, prop, { value });
+    }
+    return Reflect.defineProperty(heir, prop, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  };
   // Preserve target descriptors before global fallback to satisfy Window's Proxy invariants.
   const window: WindowObj = new Proxy(windowObj, {
     has(_t, prop) {
@@ -1268,8 +1387,11 @@ function buildWindow(document: DocumentImpl) {
       }
       return undefined;
     },
-    set(_t, prop, value) {
+    set(_t, prop, value, receiver) {
       const guard = Reflect.getOwnPropertyDescriptor(windowObj, prop);
+      if (receiver !== window && inheritsFromWindow(receiver)) {
+        return setOnHeir(guard, prop, value, receiver);
+      }
       if (guard) {
         const isAccessor = guard.get !== undefined || guard.set !== undefined;
         if (

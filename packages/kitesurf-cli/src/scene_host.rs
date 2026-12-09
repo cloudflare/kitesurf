@@ -4,7 +4,7 @@
 
 //! Downloads, verifies, and caches the scene-host Wasm artifact through the engine's CDP API.
 
-use crate::{cache_directory, cdp_call, CdpSocket, Diagnostics, Message, Result};
+use crate::{cdp_call, CdpSocket, Diagnostics, Message, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -57,17 +57,7 @@ impl Manifest {
     }
 }
 
-pub(crate) async fn artifact(
-    ws: &mut CdpSocket,
-    next_id: &mut u64,
-    queued: &mut VecDeque<Message>,
-    diagnostics: &mut Diagnostics,
-) -> Result<(Manifest, Vec<u8>)> {
-    let cache = cache_directory()?;
-    artifact_in(ws, next_id, queued, &cache, diagnostics).await
-}
-
-async fn artifact_in(
+pub(crate) async fn artifact_in(
     ws: &mut CdpSocket,
     next_id: &mut u64,
     queued: &mut VecDeque<Message>,

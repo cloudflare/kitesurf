@@ -4,22 +4,28 @@
 
 // Implements CDP Fetch interception commands for pausing and resuming requests.
 
-import type { CdpRequest } from "./types.ts";
 import type { DispatchCtx } from "./dispatch.ts";
+import { defineDomain, stub } from "./domain.ts";
 import {
+  endSessionInterception,
   ensureInterception,
   getInterception,
+  INTERCEPT_SCOPE_CONNECTION,
+  INTERCEPT_SCOPE_FRAME,
+  INTERCEPT_SCOPE_NONE,
+  INTERCEPT_SCOPE_TARGET,
   MAX_GLOB_PATTERN_CHARS,
   MAX_GLOB_PATTERNS,
-  releaseAllParked,
   resolveParked,
+  type AttachOrder,
   type InterceptAction,
+  type InterceptScope,
 } from "./fetch-interception.ts";
+import { findSessionOwner } from "./target.ts";
 
-export async function handleFetch(ctx: DispatchCtx, req: CdpRequest): Promise<unknown> {
-  switch (req.method) {
-    case "Fetch.enable": {
-      const st = ensureInterception(ctx.connectionId);
+export const fetchDomain = defineDomain("Fetch", {
+  methods: {
+    "Fetch.enable": (ctx, req) => {
       const raw = req.params?.patterns ?? [{ urlPattern: "*" }];
       const active = raw.filter((p) => (p.requestStage ?? "Request") === "Request");
       if (active.length > MAX_GLOB_PATTERNS) {
@@ -36,26 +42,23 @@ export async function handleFetch(ctx: DispatchCtx, req: CdpRequest): Promise<un
           );
         }
       }
+      const sessionId = req.sessionId;
+      const { scope, attachOrder } = sessionPlacement(ctx, sessionId);
+      const st = ensureInterception(ctx.connectionId, sessionId, scope, attachOrder);
       st.patterns = active.map((p) => ({
         pattern: p.urlPattern ?? "*",
         resourceType: p.resourceType,
       }));
-      const sessionId = req.sessionId;
       st.emit = (params) => ctx.emit({ method: "Fetch.requestPaused", params, sessionId });
       return {};
-    }
+    },
 
-    case "Fetch.disable": {
-      const st = getInterception(ctx.connectionId);
-      if (st) {
-        releaseAllParked(st);
-        st.patterns = [];
-        st.pendingEmits = [];
-      }
+    "Fetch.disable": (ctx, req) => {
+      endSessionInterception(ctx.connectionId, req.sessionId);
       return {};
-    }
+    },
 
-    case "Fetch.continueRequest": {
+    "Fetch.continueRequest": (ctx, req) => {
       const p = req.params!;
       const action: InterceptAction = {
         kind: "continue",
@@ -64,41 +67,82 @@ export async function handleFetch(ctx: DispatchCtx, req: CdpRequest): Promise<un
         headers: p.headers,
         postData: p.postData,
       };
-      resolveOrThrow(ctx, p.requestId, action);
+      resolveOrThrow(ctx, req.sessionId, p.requestId, action);
       return {};
-    }
+    },
 
-    case "Fetch.fulfillRequest": {
+    "Fetch.fulfillRequest": (ctx, req) => {
       const p = req.params!;
-      resolveOrThrow(ctx, p.requestId, {
+      // Chrome rejects a phrase that is not a valid HTTP reason-phrase; Response would throw later.
+      if (p.responsePhrase !== undefined && !/^[\t\x20-\x7e\x80-\xff]*$/.test(p.responsePhrase)) {
+        throw new Error("Invalid http status code or phrase");
+      }
+      resolveOrThrow(ctx, req.sessionId, p.requestId, {
         kind: "fulfill",
         responseCode: p.responseCode,
+        responsePhrase: p.responsePhrase,
         responseHeaders: p.responseHeaders,
         body: p.body,
       });
       return {};
-    }
+    },
 
-    case "Fetch.failRequest": {
+    "Fetch.failRequest": (ctx, req) => {
       const p = req.params!;
-      resolveOrThrow(ctx, p.requestId, {
+      resolveOrThrow(ctx, req.sessionId, p.requestId, {
         kind: "fail",
         errorReason: p.errorReason,
       });
       return {};
-    }
+    },
 
-    case "Fetch.continueWithAuth":
-      return {};
+    "Fetch.continueWithAuth": stub,
+  },
+});
 
-    default:
-      return {};
+// The requests a session's Fetch.enable can pause: the root and browser-target sessions cover
+// the connection, a page session its target's frames, a frame session its frame. An unknown
+// session fails, as in Chrome, so it leaves no state that nothing would remove.
+function sessionPlacement(
+  ctx: DispatchCtx,
+  sessionId: string | undefined,
+): { scope: InterceptScope; attachOrder: AttachOrder } {
+  if (!sessionId) return { scope: () => INTERCEPT_SCOPE_CONNECTION, attachOrder: () => -1 };
+  const owner = findSessionOwner(ctx, sessionId);
+  if (!owner) throw new Error("Session with given id not found.");
+  const { target, frame } = owner;
+  const sessions = frame?.sessions ?? target.sessions;
+  const attachOrder = () => indexOfSession(sessions, sessionId);
+  if (target.type === "browser") return { scope: () => INTERCEPT_SCOPE_CONNECTION, attachOrder };
+  if (frame) {
+    const frameId = frame.frameId;
+    const scope = (id: string) => (id === frameId ? INTERCEPT_SCOPE_FRAME : INTERCEPT_SCOPE_NONE);
+    return { scope, attachOrder };
   }
+  const scope = (id: string) =>
+    id === target.frameId || target.frames.has(id) ? INTERCEPT_SCOPE_TARGET : INTERCEPT_SCOPE_NONE;
+  return { scope, attachOrder };
 }
 
-function resolveOrThrow(ctx: DispatchCtx, interceptionId: string, action: InterceptAction): void {
-  const st = ensureInterception(ctx.connectionId);
-  if (!resolveParked(st, interceptionId, action)) {
+// A session Set keeps attach order.
+function indexOfSession(sessions: ReadonlySet<string>, sessionId: string): number {
+  let i = 0;
+  for (const s of sessions) {
+    if (s === sessionId) return i;
+    i++;
+  }
+  return -1;
+}
+
+// Only the session that paused a request can answer it; any other id is unknown to it.
+function resolveOrThrow(
+  ctx: DispatchCtx,
+  sessionId: string | undefined,
+  interceptionId: string,
+  action: InterceptAction,
+): void {
+  const st = getInterception(ctx.connectionId, sessionId);
+  if (!st || !resolveParked(st, interceptionId, action)) {
     throw new Error("Invalid InterceptionId.");
   }
 }

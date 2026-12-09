@@ -4,7 +4,10 @@
 
 //! DOM writes: batched ops, node creation, and attribute and text edits.
 
+use std::sync::Arc;
+
 use blitz_dom::{local_name, ns, Attribute, BaseDocument, LocalName, Namespace, NodeData, QualName};
+use blitz_html::HtmlProvider;
 use blitz_traits::NodeId;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
@@ -30,8 +33,15 @@ enum Op {
     #[serde(rename = "setNodeText")]
     SetNodeText { node: u32, text: String },
 
+    // `scriptingOff` marks a node of a document with no browsing context, such as one from
+    // createHTMLDocument: its markup parses with scripting off even in a scripted handle.
     #[serde(rename = "setInnerHtml")]
-    SetInnerHtml { node: u32, html: String },
+    SetInnerHtml {
+        node: u32,
+        html: String,
+        #[serde(default, rename = "scriptingOff")]
+        scripting_off: bool,
+    },
 
     #[serde(rename = "appendChildHtml")]
     AppendChildHtml { parent: u32, html: String },
@@ -71,8 +81,20 @@ fn apply_one(
             mutr.set_node_text(node_handles.resolve(node).unwrap(), &text);
             Ok(())
         }
-        Op::SetInnerHtml { node, html } => {
-            mutr.set_inner_html(node_handles.resolve(node).unwrap(), &html);
+        Op::SetInnerHtml {
+            node,
+            html,
+            scripting_off,
+        } => {
+            let node_id = node_handles.resolve(node).unwrap();
+            if scripting_off {
+                let own =
+                    std::mem::replace(&mut mutr.doc.html_parser_provider, Arc::new(HtmlProvider));
+                mutr.set_inner_html(node_id, &html);
+                mutr.doc.html_parser_provider = own;
+            } else {
+                mutr.set_inner_html(node_id, &html);
+            }
             Ok(())
         }
         Op::AppendChildHtml { parent, html } => {
@@ -125,6 +147,41 @@ fn check_op_targets(
 
 fn attr_qname(name: &str) -> QualName {
     QualName::new(None, Namespace::from(""), LocalName::from(name))
+}
+
+/// Map a namespace URI to the atom the DOM uses. Kept in one place so element
+/// creation and namespaced attribute writes agree on HTML, SVG, MathML, XML,
+/// and XMLNS.
+fn namespace_atom(namespace_uri: &str) -> Namespace {
+    if namespace_uri.is_empty() {
+        ns!()
+    } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
+        ns!(html)
+    } else if namespace_uri == "http://www.w3.org/2000/svg" {
+        ns!(svg)
+    } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
+        ns!(mathml)
+    } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
+        ns!(xml)
+    } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
+        ns!(xmlns)
+    } else {
+        Namespace::from(namespace_uri)
+    }
+}
+
+/// Split a qualified name into its prefix and local name, keeping the
+/// namespace the caller supplied.
+fn qual_name_for(namespace_uri: &str, qualified_name: &str) -> QualName {
+    let (prefix, local) = match qualified_name.split_once(':') {
+        Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
+        _ => (None, qualified_name),
+    };
+    QualName::new(
+        prefix,
+        namespace_atom(namespace_uri),
+        LocalName::from(local),
+    )
 }
 
 /// Match shim keys against stored qualified names (`prefix:local` or `local`).
@@ -205,6 +262,36 @@ impl DomHandle {
             return false;
         }
         let qname = attr_name_for_key(&doc, node_id, name);
+        let mut mutr = doc.mutate();
+        mutr.set_attribute(node_id, qname, value);
+        drop(mutr);
+        self.layout_dirty.set(true);
+        true
+    }
+
+    /// Write an attribute with its real namespace. The shim calls this for
+    /// `setAttributeNS`, which otherwise reaches the tree as a literal qualified
+    /// name: `setAttributeNS(XML, "xml:lang", ...)` would be indistinguishable
+    /// from an HTML `xml:lang` attribute that `:lang()` must ignore.
+    #[wasm_bindgen(js_name = "setAttributeNS")]
+    pub fn set_attribute_ns(
+        &self,
+        node_id: u32,
+        namespace_uri: &str,
+        qualified_name: &str,
+        value: &str,
+    ) -> bool {
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        if doc.get_node(node_id).is_none() {
+            return false;
+        }
+        let qname = qual_name_for(namespace_uri, qualified_name);
         let mut mutr = doc.mutate();
         mutr.set_attribute(node_id, qname, value);
         drop(mutr);
@@ -297,27 +384,7 @@ impl DomHandle {
 
     #[wasm_bindgen(js_name = "createElementNS")]
     pub fn create_element_ns(&self, namespace_uri: &str, qualified_name: &str) -> u32 {
-        let ns_atom: Namespace = if namespace_uri.is_empty() {
-            ns!()
-        } else if namespace_uri == "http://www.w3.org/1999/xhtml" {
-            ns!(html)
-        } else if namespace_uri == "http://www.w3.org/2000/svg" {
-            ns!(svg)
-        } else if namespace_uri == "http://www.w3.org/1998/Math/MathML" {
-            ns!(mathml)
-        } else if namespace_uri == "http://www.w3.org/XML/1998/namespace" {
-            ns!(xml)
-        } else if namespace_uri == "http://www.w3.org/2000/xmlns/" {
-            ns!(xmlns)
-        } else {
-            Namespace::from(namespace_uri)
-        };
-
-        let (prefix, local) = match qualified_name.split_once(':') {
-            Some((p, l)) if !p.is_empty() && !l.is_empty() => (Some(blitz_dom::Prefix::from(p)), l),
-            _ => (None, qualified_name),
-        };
-        let qname = QualName::new(prefix, ns_atom, LocalName::from(local));
+        let qname = qual_name_for(namespace_uri, qualified_name);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(d) => d,
             Err(_) => return 0,
@@ -383,6 +450,60 @@ impl DomHandle {
             Some(NodeData::Comment { contents }) => String::clone(contents),
             _ => String::new(),
         }
+    }
+
+    /// Copies the subtree at `source_id` in `source` into this document, unattached, with every
+    /// element and attribute name's namespace and prefix. Returns the copies' element ids, the
+    /// root's first, or nothing when the node is missing or not an element.
+    #[wasm_bindgen(js_name = "importSubtree")]
+    pub fn import_subtree(&self, source: &DomHandle, source_id: u32) -> Vec<u32> {
+        let Some(source_root) = source.resolve_node_id(source_id) else {
+            return Vec::new();
+        };
+        let (Ok(from), Ok(mut to)) = (source.doc.try_borrow(), self.doc.try_borrow_mut()) else {
+            return Vec::new();
+        };
+        if !matches!(
+            from.get_node(source_root).map(|n| &n.data),
+            Some(NodeData::Element(_))
+        ) {
+            return Vec::new();
+        }
+        let mut mutr = to.mutate();
+        let mut elements = Vec::new();
+        // An explicit stack, so a deeply nested subtree cannot overflow the wasm stack.
+        let mut pending: Vec<(NodeId, Option<NodeId>)> = vec![(source_root, None)];
+        while let Some((from_id, parent)) = pending.pop() {
+            let Some(node) = from.get_node(from_id) else {
+                continue;
+            };
+            let id = match &node.data {
+                NodeData::Element(data) => {
+                    let name = QualName::new(
+                        data.prefix().cloned(),
+                        data.namespace().clone(),
+                        data.name.local.clone(),
+                    );
+                    let id = mutr.create_element(name, data.attrs().to_vec());
+                    elements.push(id);
+                    id
+                }
+                NodeData::Text(text) => mutr.create_text_node(&text.content),
+                NodeData::Comment { contents } => mutr.create_comment_node(contents),
+                _ => continue,
+            };
+            if let Some(parent) = parent {
+                mutr.append_children(parent, &[id]);
+            }
+            pending.extend(node.children().iter().rev().map(|child| (child, Some(id))));
+        }
+        drop(mutr);
+        drop(to);
+        drop(from);
+        elements
+            .into_iter()
+            .map(|id| self.external_node_id(id))
+            .collect()
     }
 
     #[wasm_bindgen(js_name = "deepCloneNode")]
@@ -457,6 +578,22 @@ impl DomHandle {
         true
     }
 
+    /// Records that `contents_id` holds the content of the template `template_id`, which the
+    /// caller moved there. Serialization then writes that content inside the template.
+    #[wasm_bindgen(js_name = "setTemplateContents")]
+    pub fn set_template_contents(&self, template_id: u32, contents_id: u32) -> bool {
+        let (Some(template), Some(contents)) = (
+            self.resolve_node_id(template_id),
+            self.resolve_node_id(contents_id),
+        ) else {
+            return false;
+        };
+        self.template_contents
+            .borrow_mut()
+            .insert(template, contents);
+        true
+    }
+
     #[wasm_bindgen(js_name = "removeNode")]
     pub fn remove_node(&self, node_id: u32) -> bool {
         let Some(node_id) = self.resolve_node_id(node_id) else {
@@ -492,9 +629,11 @@ impl DomHandle {
             return false;
         }
         let mut node_handles = self.node_handles.borrow_mut();
+        let mut template_contents = self.template_contents.borrow_mut();
         let mut mutr = doc.mutate();
         mutr.remove_and_drop_node_with(node_id, &mut |dropped| {
             node_handles.retire(dropped);
+            template_contents.remove(&dropped);
         });
         drop(mutr);
         self.layout_dirty.set(true);
@@ -553,7 +692,52 @@ impl DomHandle {
             mutr.append_children(nid, &[tid]);
         }
         drop(mutr);
+        self.forget_dropped_templates(&doc);
         self.layout_dirty.set(true);
         true
+    }
+
+    #[wasm_bindgen(js_name = "appendNodeText")]
+    pub fn append_node_text(&self, node_id: u32, text: &str) -> bool {
+        let Some(nid) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        // A text node that `set_node_text` dropped keeps its handle, so resolve
+        // can still return an id that Blitz no longer holds; check before mutate.
+        if doc.get_node(nid).is_none() {
+            return false;
+        }
+        let mut mutr = doc.mutate();
+        let ok = mutr.append_text_to_node(nid, text).is_ok();
+        drop(mutr);
+        if ok {
+            self.layout_dirty.set(true);
+        }
+        ok
+    }
+
+    #[wasm_bindgen(js_name = "styleTextEpoch")]
+    pub fn style_text_epoch(&self) -> u32 {
+        self.doc
+            .try_borrow()
+            .map(|doc| doc.style_text_epoch)
+            .unwrap_or(0)
+    }
+}
+
+impl DomHandle {
+    // Dropping an element's children for its text reports none of the nodes, so a template among
+    // them leaves its entry behind; drop the entries whose template or content no longer exists.
+    fn forget_dropped_templates(&self, doc: &blitz_dom::BaseDocument) {
+        let mut template_contents = self.template_contents.borrow_mut();
+        if !template_contents.is_empty() {
+            template_contents.retain(|&template, &mut contents| {
+                doc.get_node(template).is_some() && doc.get_node(contents).is_some()
+            });
+        }
     }
 }

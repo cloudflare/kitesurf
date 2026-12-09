@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-import { readdirSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
+import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
@@ -119,9 +119,6 @@ export interface EngineE2EOptions {
 }
 
 export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defineConfig> {
-  // Match `pnpm run dev`: Miniflare passes these to workerd, so the engine collects retired page
-  // isolates (src/eval/retired-worker-gc.ts) and tests see that pages do not get gc().
-  process.env.MINIFLARE_WORKERD_V8_FLAGS ??= "--expose-gc";
   process.env.KS_E2E_WRANGLER_CONFIG = opts.wranglerConfig;
   process.env.KS_E2E_ENGINE_DIST = opts.engineDist;
   process.env.KS_E2E_FIXTURE_WORKER_BUILDS = JSON.stringify(
@@ -168,6 +165,7 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
     outboundService: string,
     bindings: Record<string, unknown> = engineBindings,
     compatibilityFlags = wo.compatibilityFlags,
+    entry?: string,
   ) {
     return {
       ...wo,
@@ -178,7 +176,12 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
       script: undefined,
       modulesRules: undefined,
       get modules() {
-        return distModules(opts.engineDist, "index.js", ENGINE_RULES);
+        const dist = distModules(opts.engineDist, "index.js", ENGINE_RULES);
+        if (entry === undefined) return dist;
+        // An embedder's entry module, named as if it sat in the dist so that `./index.js` is the
+        // engine; it loads first, as the worker's main module.
+        const path = resolve(opts.engineDist, basename(entry));
+        return [{ type: "ESModule", path, contents: readFileSync(entry, "utf8") }, ...dist];
       },
       outboundService,
     };
@@ -220,6 +223,22 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
     [...new Set([...((wo.compatibilityFlags as string[] | undefined) ?? []), "experimental"])],
   );
 
+  // The same dist under an embedder's host, whose command extension opens tabs on the asking
+  // connection. An action that runs one other file (KS_E2E_FILE) does not boot it.
+  const only = process.env.KS_E2E_FILE;
+  const commandExtensionEngineWorkers =
+    only === undefined || only.endsWith("/command-extension-dispatch.e2e.test.ts")
+      ? [
+          engineWorkerOptions(
+            "kitesurf-engine-command-extension",
+            "kitesurf-engine-command-extension",
+            engineBindings,
+            wo.compatibilityFlags,
+            resolve(HERE, "test/e2e/command-extension-engine.mjs"),
+          ),
+        ]
+      : [];
+
   const extraEngineWorkers = (opts.extraEngines ?? []).map((engine) =>
     engineWorkerOptions(engine.name, engine.outboundService, {
       ...engineBindings,
@@ -238,6 +257,9 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
             ENGINE_NO_INSPECTOR: "kitesurf-engine-no-inspector",
             ENGINE_SAME_ORIGIN_INSPECTOR: "kitesurf-engine-same-origin-inspector",
             ENGINE_NATIVE_EVAL: "kitesurf-engine-native-eval",
+            ...(commandExtensionEngineWorkers.length > 0
+              ? { ENGINE_COMMAND_EXTENSION: "kitesurf-engine-command-extension" }
+              : {}),
             ...opts.serviceBindings,
             OTLP_CAPTURE: "kitesurf-otlp-capture",
             CORE_WASM: "kitesurf-core-wasm",
@@ -248,6 +270,7 @@ export function engineE2EConfig(opts: EngineE2EOptions): ReturnType<typeof defin
             noInspectorEngineWorker as never,
             sameOriginInspectorEngineWorker as never,
             nativeEvalEngineWorker as never,
+            ...(commandExtensionEngineWorkers as never[]),
             ...(extraEngineWorkers as never[]),
             fixturesWorker as never,
             ...((opts.workers ?? []).concat(fixtureWorkers) as never[]),

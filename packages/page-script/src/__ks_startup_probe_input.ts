@@ -24,6 +24,7 @@ export declare const referrer: string;
 export declare const referrerPolicy: string;
 // Manifest of which user-script buckets were baked into the
 // modules-map; navigate() uses these to gate dynamic-imports.
+export declare const hasPreNav: boolean;
 export declare const hasClassicRegular: boolean;
 export declare const hasClassicAsync: boolean;
 export declare const moduleScriptCount: number;

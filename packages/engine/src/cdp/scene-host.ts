@@ -6,7 +6,7 @@
 
 import type { Protocol } from "devtools-protocol";
 import { z } from "zod";
-import type { CdpRequest } from "./types.ts";
+import type { CdpRequest, CdpRequestOf } from "./types.ts";
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MANIFEST_BYTES = 16 * 1024;
@@ -76,12 +76,24 @@ type SceneHostRequest = Extract<
   { method: "Kitesurf.getSceneHostManifest" | "Kitesurf.readSceneHost" }
 >;
 
+export function sceneHostCommand(
+  assets: Pick<Fetcher, "fetch">,
+  req: CdpRequestOf<"Kitesurf.getSceneHostManifest">,
+  session: object,
+): Promise<Protocol.Kitesurf.SceneHostManifest>;
+export function sceneHostCommand(
+  assets: Pick<Fetcher, "fetch">,
+  req: CdpRequestOf<"Kitesurf.readSceneHost">,
+  session: object,
+): Promise<Protocol.Kitesurf.ReadSceneHostResponse>;
 export async function sceneHostCommand(
   assets: Pick<Fetcher, "fetch">,
   req: SceneHostRequest,
   session: object,
 ): Promise<Protocol.Kitesurf.SceneHostManifest | Protocol.Kitesurf.ReadSceneHostResponse> {
-  if (req.method === "Kitesurf.getSceneHostManifest") return manifest(assets, session);
+  if (req.method === "Kitesurf.getSceneHostManifest") {
+    return manifest(assets, session) satisfies Promise<Protocol.Kitesurf.SceneHostManifest>;
+  }
   const parsed = ReadParams.safeParse(req.params);
   if (!parsed.success) throw new Error("invalid scene-host chunk parameters");
   const { sha256, offset, length } = parsed.data;
@@ -118,5 +130,5 @@ export async function sceneHostCommand(
     offset,
     totalBytes: info.bytes,
     dataB64: bytes.toBase64(),
-  };
+  } satisfies Protocol.Kitesurf.ReadSceneHostResponse;
 }

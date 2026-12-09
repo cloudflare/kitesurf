@@ -8,6 +8,7 @@ import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
 import {
   parsedHandle,
+  parsedHandleExactNames,
   parsedHandleXml,
   registerFinalizationHeld,
   registerParsedHandle,
@@ -32,6 +33,7 @@ import { ksSpan } from "./otel.js";
 import { validateXMLName, validateAndExtract, XML_NS, XMLNS_NS } from "./util/validation.js";
 import { camelToDash } from "./util/strings.js";
 import { DOMImplementationCls } from "./document.js";
+import { inlineStyleOf } from "./element/element.js";
 import type { DetachedDocument, DocumentImpl } from "./document.js";
 import {
   NodeListCls,
@@ -59,7 +61,8 @@ type ParsedOwnerDocument = (DocumentImpl | DetachedDocument | ParsedDocument) & 
 type ParsedOwnerDocumentValue = ParsedOwnerDocument | null;
 
 function DomHandleCtor(html: string, baseUrl: string): DomHandle {
-  // The wasm instance constructor creates an independent parser handle.
+  // The wasm instance constructor creates an independent parser handle. Its scripting flag stays
+  // off: a parsed document has no browsing context, so its <noscript> content is live markup.
   return new (dom.constructor as typeof DomHandle)(html, baseUrl);
 }
 
@@ -244,7 +247,18 @@ class ParsedElement {
       this.tagName = this.localName;
     }
     this.ownerDocument = ownerDoc || null;
-    if (this.nodeType !== ELEMENT_NODE) {
+    this.prefix = null;
+    const exact =
+      this.nodeType === ELEMENT_NODE && weakSetContains(parsedHandleExactNames, handle)
+        ? handle.elementName(id)
+        : undefined;
+    if (exact) {
+      const [ns, prefix, local] = exact;
+      this.namespaceURI = ns || null;
+      this.prefix = prefix || null;
+      this.localName = local;
+      this.nodeName = this.tagName = prefix ? prefix + ":" + local : local;
+    } else if (this.nodeType !== ELEMENT_NODE) {
       this.namespaceURI = null;
     } else if (weakSetContains(parsedHandleXml, handle)) {
       const xmlnsAttr = (() => {
@@ -258,7 +272,6 @@ class ParsedElement {
     } else {
       this.namespaceURI = HTML_NS;
     }
-    this.prefix = null;
   }
   get textContent(): string {
     try {
@@ -609,6 +622,12 @@ class ParsedElement {
   }
   replaceChild(): never {
     throw notSupported("replaceChild on DOMParser result (read-only)");
+  }
+  // Frame documents build their elements here rather than as Elements, but the
+  // inline style declaration only reads and writes the style attribute.
+  // https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
+  get style(): ReturnType<typeof inlineStyleOf> {
+    return inlineStyleOf(this);
   }
   setAttribute(name: string, value: string | Idl.TrustedType): void {
     if (!this.ownerDocument || !this.ownerDocument._mutable) {
@@ -1012,6 +1031,16 @@ class ParsedDocument {
       );
     }
     return this._doctypeNode;
+  }
+  // Blitz drops the doctype node during parse; the engine passes an XML child's
+  // doctype back so isEqualNode compares the same DocumentType. page-script sends
+  // the identifiers, so store them as the document's leading doctype.
+  __ksSetDoctype(info: DoctypeInfo | string | null): void {
+    if (info !== null && typeof info === "object" && !this._isXml) {
+      info = { ...info, name: info.name.toLowerCase() };
+    }
+    this._doctypeInfo = typeof info === "string" ? leadingDoctype(info.trim(), !this._isXml) : info;
+    this._doctypeNode = undefined;
   }
   // Parsed sheets are a snapshot of inline text; later edits are not reflected.
   get styleSheets(): Array<InstanceType<typeof CSSStyleSheetCtor>> {
@@ -1427,10 +1456,30 @@ class DOMParser implements Idl.DOMParser {
   }
 }
 
+// Wraps the handle of an XML document parsed outside DOMParser, such as an XMLHttpRequest
+// response, as an XML document at `url`. With `exactNames`, its elements carry the namespaces
+// and prefixes the markup gives them.
+function xmlDocumentFromHandle(
+  handle: DomHandle,
+  url: string,
+  contentType: string,
+  characterSet: string,
+  doctype: DoctypeInfo | null,
+  exactNames: boolean,
+): ParsedDocument {
+  weakSetInsert(parsedHandleXml, handle);
+  if (exactNames) weakSetInsert(parsedHandleExactNames, handle);
+  const doc = new ParsedDocument(handle, url, contentType, "CSS1Compat");
+  doc._characterSet = characterSet;
+  doc._doctypeInfo = doctype;
+  return doc;
+}
+
 Object.assign(ParsedElement.prototype, { __ks_isParsedElement: true });
 
 export {
   DOMParser,
+  xmlDocumentFromHandle,
   ParsedElement,
   ParsedFragment,
   ParsedDocument,

@@ -340,6 +340,7 @@ fn accessibility_full_uses_live_state_labels_and_document_base() {
     assert_eq!(
         find(option_b)["properties"],
         serde_json::json!([
+            {"name":"focusable","value":{"type":"booleanOrUndefined","value":true}},
             {"name":"selected","value":{"type":"boolean","value":true}}
         ])
     );
@@ -350,6 +351,49 @@ fn accessibility_full_uses_live_state_labels_and_document_base() {
     assert_eq!(find(hidden)["ignoredReasons"][0]["name"], "notRendered");
     assert!(find(hidden).get("childIds").is_none());
     assert!(!nodes.iter().any(|node| node["name"]["value"] == "pruned"));
+}
+
+#[test]
+fn accessibility_option_focusable_follows_select_and_disabled_state() {
+    let dom = DomHandle::new(
+        "<select><option id='enabled'>A</option><option id='disabled' disabled>B</option>\
+         <option id='tabbed' disabled tabindex='0'>C</option>\
+         <optgroup label='on'><option id='grouped'>D</option></optgroup>\
+         <optgroup label='off' disabled><option id='group_off'>E</option>\
+         <option id='group_tabbed' tabindex='0'>J</option></optgroup></select>\
+         <select disabled><option id='select_off'>F</option></select>\
+         <select multiple><option id='multiple'>G</option></select>\
+         <select size='3'><option id='sized'>H</option></select>\
+         <input list='dl'><datalist id='dl'><option id='listed' value='I'></datalist>",
+        "https://example.test/",
+    );
+    let result: serde_json::Value =
+        serde_json::from_str(&build_json(&dom, r#"{"method":"full"}"#).unwrap()).unwrap();
+    let nodes = result["nodes"].as_array().unwrap();
+    let focusable = |selector: &str| {
+        let id = node_id(&dom, selector);
+        let node = nodes
+            .iter()
+            .find(|node| node["backendDOMNodeId"] == id)
+            .unwrap_or_else(|| panic!("no AX node for {selector}"));
+        node["properties"]
+            .as_array()
+            .is_some_and(|properties| properties.iter().any(|p| p["name"] == "focusable"))
+    };
+    for (selector, expected) in [
+        ("#enabled", true),
+        ("#disabled", false),
+        ("#tabbed", false),
+        ("#grouped", true),
+        ("#group_off", false),
+        ("#group_tabbed", false),
+        ("#select_off", true),
+        ("#multiple", true),
+        ("#sized", true),
+        ("#listed", false),
+    ] {
+        assert_eq!(focusable(selector), expected, "{selector}");
+    }
 }
 
 #[test]
@@ -754,4 +798,267 @@ fn a_label_outside_a_shadow_root_does_not_name_a_control_inside_it() {
         .find(|node| node["role"]["value"] == "textbox")
         .expect("textbox");
     assert_eq!(textbox["name"]["value"], "you@x");
+}
+
+// The page's own modal pattern: an app root its modal manager marks aria-hidden, a dialog
+// inside it that holds focus, and a skip link that is itself marked and can take focus.
+const ARIA_HIDDEN_FOCUS: &str = "<div id='app' aria-hidden='true'>\
+     <button>Outside</button>\
+     <div id='dialog' role='dialog' aria-label='Compose'>\
+     <div id='trap' tabindex='-1'><input aria-label='To'>\
+     <button>Send<span id='icon' aria-hidden='true'>decorative icon</span></button></div>\
+     </div></div>\
+     <button id='elsewhere'>Elsewhere</button>\
+     <button id='skip' aria-hidden='true'>Skip</button>";
+
+fn ax_with_focus(dom: &DomHandle, focused: &[&str]) -> Vec<serde_json::Value> {
+    let mut path: Vec<u32> = focused.iter().map(|s| node_id(dom, s)).collect();
+    path.extend(["body", "html"].iter().map(|s| node_id(dom, s)));
+    let request = serde_json::json!({"method": "full", "frameId": "F", "focusPath": path});
+    let reply: serde_json::Value =
+        serde_json::from_str(&build_json(dom, &request.to_string()).unwrap()).unwrap();
+    reply["nodes"].as_array().unwrap().clone()
+}
+
+fn exposed_controls(nodes: &[serde_json::Value]) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| n["ignored"] == false)
+        .filter(|n| {
+            ["button", "textbox", "dialog"].contains(&n["role"]["value"].as_str().unwrap_or(""))
+        })
+        .map(|n| {
+            format!(
+                "{}:{}",
+                n["role"]["value"].as_str().unwrap(),
+                n["name"]["value"].as_str().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+fn ignored_reasons(nodes: &[serde_json::Value], id: u32) -> Vec<String> {
+    let node = nodes.iter().find(|n| n["backendDOMNodeId"] == id).unwrap();
+    node["ignoredReasons"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|x| x["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn accessibility_aria_hidden_hides_a_subtree_that_does_not_hold_focus() {
+    let dom = DomHandle::new(ARIA_HIDDEN_FOCUS, "https://example.test/");
+    let nodes = ax_with_focus(&dom, &["#elsewhere"]);
+    assert_eq!(exposed_controls(&nodes), ["button:Elsewhere"]);
+    assert_eq!(
+        ignored_reasons(&nodes, node_id(&dom, "#app")),
+        ["ariaHiddenElement"]
+    );
+    assert_eq!(
+        ignored_reasons(&nodes, node_id(&dom, "#dialog")),
+        ["ariaHiddenSubtree"]
+    );
+}
+
+#[test]
+fn accessibility_aria_hidden_on_the_focus_path_is_dropped() {
+    let dom = DomHandle::new(ARIA_HIDDEN_FOCUS, "https://example.test/");
+    let nodes = ax_with_focus(&dom, &["#trap", "#dialog", "#app"]);
+    assert_eq!(
+        exposed_controls(&nodes),
+        [
+            "button:Outside",
+            "dialog:Compose",
+            "textbox:To",
+            "button:Send",
+            "button:Elsewhere"
+        ]
+    );
+    assert!(ignored_reasons(&nodes, node_id(&dom, "#app")).is_empty());
+    assert_eq!(
+        ignored_reasons(&nodes, node_id(&dom, "#icon")),
+        ["ariaHiddenElement"]
+    );
+
+    let skip = DomHandle::new(ARIA_HIDDEN_FOCUS, "https://example.test/");
+    let nodes = ax_with_focus(&skip, &["#skip"]);
+    assert_eq!(
+        exposed_controls(&nodes),
+        ["button:Elsewhere", "button:Skip"]
+    );
+    assert_eq!(
+        ignored_reasons(&nodes, node_id(&skip, "#app")),
+        ["ariaHiddenElement"]
+    );
+}
+
+// Chrome discards the mark for good, so the tree does not flip back when focus moves on; the
+// ids it remembers are the document's, and a mark set again afterwards counts anew.
+#[test]
+fn accessibility_aria_hidden_stays_dropped_after_focus_leaves_until_marked_again() {
+    let dom = DomHandle::new(ARIA_HIDDEN_FOCUS, "https://example.test/");
+    let app = node_id(&dom, "#app");
+    assert!(ignored_reasons(&ax_with_focus(&dom, &["#trap", "#dialog", "#app"]), app).is_empty());
+    let after = ax_with_focus(&dom, &["#elsewhere"]);
+    assert!(ignored_reasons(&after, app).is_empty());
+    assert_eq!(
+        ignored_reasons(&after, node_id(&dom, "#skip")),
+        ["ariaHiddenElement"]
+    );
+
+    assert!(dom.remove_attribute(app, "aria-hidden"));
+    ax_with_focus(&dom, &["#elsewhere"]);
+    assert!(dom.set_attribute(app, "aria-hidden", "true"));
+    assert_eq!(
+        ignored_reasons(&ax_with_focus(&dom, &["#elsewhere"]), app),
+        ["ariaHiddenElement"]
+    );
+
+    let next_document = DomHandle::new(ARIA_HIDDEN_FOCUS, "https://example.test/");
+    let app = node_id(&next_document, "#app");
+    assert_eq!(
+        ignored_reasons(&ax_with_focus(&next_document, &["#elsewhere"]), app),
+        ["ariaHiddenElement"]
+    );
+}
+
+#[test]
+fn accessibility_flags_the_elements_it_is_told_handle_clicks_except_html_and_body() {
+    let dom = DomHandle::new(
+        "<div id='root'><div id='row'>Row</div><span id='plain'>Plain</span></div>",
+        "https://example.test/",
+    );
+    let ids: Vec<u32> = ["html", "body", "#root", "#row"]
+        .iter()
+        .map(|s| node_id(&dom, s))
+        .collect();
+    let request = serde_json::json!({"method": "full", "frameId": "F", "clickable": ids});
+    let reply: serde_json::Value =
+        serde_json::from_str(&build_json(&dom, &request.to_string()).unwrap()).unwrap();
+    let nodes = reply["nodes"].as_array().unwrap();
+    let clickable = |selector: &str| {
+        let id = node_id(&dom, selector);
+        nodes
+            .iter()
+            .find(|n| n["backendDOMNodeId"] == id)
+            .and_then(|n| n["properties"].as_array())
+            .is_some_and(|props| {
+                props.iter().any(|p| {
+                    p["name"] == "clickable"
+                        && p["value"] == serde_json::json!({"type": "boolean", "value": true})
+                })
+            })
+    };
+    assert!(clickable("#root"));
+    assert!(clickable("#row"));
+    assert!(!clickable("#plain"));
+    assert!(!clickable("html"));
+    assert!(!clickable("body"));
+}
+
+// Chrome sends one entry per property name, and the state it computed, not the ARIA attribute the
+// markup contradicts: measured against Chrome 158 on this markup.
+#[test]
+fn accessibility_properties_keep_one_entry_per_name() {
+    let dom = DomHandle::new(
+        "<input id='k1' type='checkbox' aria-checked='true'>\
+         <input id='k2' type='checkbox' checked aria-checked='false'>\
+         <input id='k8' type='radio' aria-checked='mixed'>\
+         <button id='k3' disabled aria-disabled='false'>k3</button>\
+         <input id='k6' required aria-required='false'>\
+         <input id='k10' readonly aria-readonly='false'>\
+         <details id='k7' open aria-expanded='false'><summary>s</summary>body</details>\
+         <h3 id='k9' aria-level='5'>k9</h3>\
+         <input id='k12' type='range' min='0' max='100' aria-valuemin='10' aria-valuemax='90'>\
+         <input id='k14' type='range' min='0' max='100'>\
+         <select><option id='k13' selected aria-selected='false'>A</option></select>",
+        "https://example.test/",
+    );
+    let request = serde_json::json!({"method": "full", "frameId": "F"});
+    let reply: serde_json::Value =
+        serde_json::from_str(&build_json(&dom, &request.to_string()).unwrap()).unwrap();
+    let nodes = reply["nodes"].as_array().unwrap().clone();
+    let properties = |selector: &str, want: &str| -> Vec<String> {
+        let id = node_id(&dom, selector);
+        let node = nodes
+            .iter()
+            .find(|n| n["backendDOMNodeId"] == id)
+            .unwrap_or_else(|| panic!("{selector} is in the tree"));
+        node["properties"]
+            .as_array()
+            .map(|all| {
+                all.iter()
+                    .filter(|p| p["name"] == want)
+                    .map(|p| p["value"]["value"].to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(properties("#k1", "checked"), ["\"false\""]);
+    assert_eq!(properties("#k2", "checked"), ["\"true\""]);
+    assert_eq!(properties("#k8", "checked"), ["\"false\""]);
+    assert_eq!(properties("#k3", "disabled"), ["true"]);
+    assert_eq!(properties("#k6", "required"), ["true"]);
+    assert_eq!(properties("#k10", "readonly"), ["true"]);
+    assert_eq!(properties("#k7", "expanded"), ["true"]);
+    assert_eq!(properties("#k9", "level"), ["5"]);
+    // Core-AAM keeps the ARIA value where HTML-AAM declares no conflict, and Chrome 158 agrees.
+    assert_eq!(properties("#k12", "valuemin"), ["10"]);
+    assert_eq!(properties("#k12", "valuemax"), ["90"]);
+    assert_eq!(properties("#k13", "selected"), ["false"]);
+    assert_eq!(properties("#k14", "valuemin"), ["0"]);
+}
+
+// A disabling container marks what it holds, measured against Chrome 158: a disabled fieldset
+// takes focus too, aria-disabled and a disabled select leave it, and the first legend escapes.
+#[test]
+fn accessibility_marks_the_controls_a_container_disables() {
+    let dom = DomHandle::new(
+        "<fieldset id='fs' disabled>\
+           <legend><button id='in-first-legend'>a</button></legend>\
+           <legend><button id='in-second-legend'>b</button></legend>\
+           <input id='in-fieldset'>\
+           <fieldset><input id='in-nested-fieldset'></fieldset>\
+         </fieldset>\
+         <fieldset><input id='in-enabled-fieldset'></fieldset>\
+         <div aria-disabled='true'><div><button id='under-aria'>c</button></div></div>\
+         <div aria-disabled='false'><button id='under-aria-false'>d</button></div>\
+         <select id='sel'><option id='option-plain'>A</option>\
+           <option id='option-disabled' disabled>B</option>\
+           <optgroup disabled><option id='option-in-group'>C</option></optgroup></select>\
+         <select disabled><option id='option-in-select'>D</option></select>",
+        "https://example.test/",
+    );
+    let request = serde_json::json!({"method": "full", "frameId": "F"});
+    let reply: serde_json::Value =
+        serde_json::from_str(&build_json(&dom, &request.to_string()).unwrap()).unwrap();
+    let nodes = reply["nodes"].as_array().unwrap().clone();
+    let state = |selector: &str| -> (bool, bool) {
+        let id = node_id(&dom, selector);
+        let node = nodes
+            .iter()
+            .find(|n| n["backendDOMNodeId"] == id)
+            .unwrap_or_else(|| panic!("{selector} is in the tree"));
+        let has = |want: &str| {
+            node["properties"]
+                .as_array()
+                .is_some_and(|all| all.iter().any(|p| p["name"] == want))
+        };
+        (has("disabled"), has("focusable"))
+    };
+    assert_eq!(state("#in-first-legend"), (false, true));
+    assert_eq!(state("#in-second-legend"), (true, false));
+    assert_eq!(state("#in-fieldset"), (true, false));
+    assert_eq!(state("#in-nested-fieldset"), (true, false));
+    assert_eq!(state("#in-enabled-fieldset"), (false, true));
+    assert_eq!(state("#under-aria"), (true, true));
+    assert_eq!(state("#under-aria-false"), (false, true));
+    assert_eq!(state("#option-plain"), (false, true));
+    assert_eq!(state("#option-disabled"), (true, false));
+    assert_eq!(state("#option-in-group"), (true, false));
+    assert_eq!(state("#option-in-select"), (true, true));
 }

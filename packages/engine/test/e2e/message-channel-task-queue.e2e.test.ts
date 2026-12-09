@@ -30,3 +30,26 @@ test("a posted message does not wait behind overdue timers", async ({ page }) =>
   expect(order.indexOf("m")).toBeLessThan(order.lastIndexOf("t"));
   expect(order).toContain("mmicro");
 });
+
+// React's scheduler keeps only the receiving port and sets onmessage on the other. That port must
+// stay alive so the peer link (a WeakRef) keeps resolving and messages are not dropped.
+test("a port with a message listener keeps its peer reachable after the channel is dropped", async ({
+  page,
+}) => {
+  await setContent(page, "<p>ports</p>");
+  const received = (await page.evaluate(async () => {
+    let channel: MessageChannel | null = new MessageChannel();
+    const port = channel.port2;
+    let count = 0;
+    channel.port1.onmessage = () => {
+      count++;
+    };
+    port.postMessage(1);
+    channel = null;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    port.postMessage(2);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return count;
+  })) as number;
+  expect(received).toBe(2);
+});

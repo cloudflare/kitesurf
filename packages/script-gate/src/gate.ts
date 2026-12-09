@@ -18,6 +18,7 @@ import { digestBase64, integrityMatches, parseIntegrity, type SriAlgorithm } fro
 export type ScriptBlockReason =
   | "csp"
   | "sandbox"
+  | "disabled"
   | "mime"
   | "mixed-content"
   | "nosniff"
@@ -42,6 +43,9 @@ export interface ScriptGateContext {
   policies: CspPolicy[];
   reportOnlyPolicies: CspPolicy[];
   upgradeInsecureRequests: boolean;
+  /** The check is for a script the page will insert itself, ahead of the insertion: a nonce
+   *  source counts as met and the script as runtime-inserted. Hosts and 'none' still bind. */
+  aheadOfInsertion?: boolean;
 }
 
 export interface ScriptGateSources {
@@ -173,7 +177,8 @@ export async function checkScriptBeforeFetch(
       url,
       documentUrl: ctx.documentUrl,
       nonce: request.nonce ?? null,
-      runtimeInserted: request.runtimeInserted === true,
+      nonceAssumed: ctx.aheadOfInsertion === true,
+      runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
     },
     inlineHashes,
   );
@@ -210,7 +215,8 @@ export async function checkScriptBeforeFetch(
         url,
         documentUrl: ctx.documentUrl,
         nonce: request.nonce ?? null,
-        runtimeInserted: request.runtimeInserted === true,
+        nonceAssumed: ctx.aheadOfInsertion === true,
+        runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
       },
       reportOnlyHashes,
     );
@@ -259,7 +265,8 @@ export function checkScriptRedirect(
     url,
     documentUrl: ctx.documentUrl,
     nonce: request.nonce ?? null,
-    runtimeInserted: request.runtimeInserted === true,
+    nonceAssumed: ctx.aheadOfInsertion === true,
+    runtimeInserted: request.runtimeInserted === true || ctx.aheadOfInsertion === true,
     redirected: true,
   });
   if (verdict.allowed)
@@ -291,6 +298,12 @@ export interface ScriptResponseFacts {
   opaque?: boolean;
 }
 
+function moduleTypeLabel(type: ModuleType): string {
+  if (type === "json") return "JSON";
+  if (type === "text") return "text";
+  return "JavaScript";
+}
+
 /** Checks response MIME, nosniff, and SRI after fetch.
  * Opaque or unavailable bytes block execution when integrity metadata is present.
  * Successful module checks include the selected `moduleType`.
@@ -301,23 +314,28 @@ export async function checkScriptResponse(
 ): Promise<ScriptGateDecision> {
   const url = request.url ?? "";
   const moduleType: ModuleType =
-    request.module === true && isModuleMime("json", response.contentType) ? "json" : "javascript";
+    request.expectedModuleType === "text"
+      ? "text"
+      : request.module === true && isModuleMime("json", response.contentType)
+        ? "json"
+        : "javascript";
 
   // A dynamic import's requested type must match the response, before any body is used: a JSON
-  // request must never receive a JavaScript module.
+  // request must never receive a JavaScript module. A text request accepts any Content-Type.
   if (request.expectedModuleType !== undefined && request.expectedModuleType !== moduleType) {
     return {
       allowed: false,
       reason: "mime",
       message:
         `Failed to load module script: expected a ` +
-        `${request.expectedModuleType === "json" ? "JSON" : "JavaScript"} module script but the ` +
+        `${moduleTypeLabel(request.expectedModuleType)} module script but the ` +
         `server responded with a MIME type of "${mimeEssence(response.contentType)}" for '${url}'.`,
     };
   }
 
-  // A script destination never executes image, audio, video or CSV data, nosniff or not.
-  if (blockedScriptMime(response.contentType)) {
+  // A script destination never executes image, audio, video or CSV data, nosniff or not. A text
+  // module ignores its Content-Type, so this refusal does not apply to it.
+  if (moduleType !== "text" && blockedScriptMime(response.contentType)) {
     return {
       allowed: false,
       reason: "mime",

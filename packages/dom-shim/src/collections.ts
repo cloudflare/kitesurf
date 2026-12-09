@@ -21,6 +21,7 @@ import {
   elementDocument,
   setCollectionsClasses,
   shadowRootModes,
+  shadowRootOptions,
   DOCUMENT_ID,
   getExternalSheetRules,
   opts,
@@ -39,8 +40,10 @@ import {
   htmlCollectionGetters,
   sheetCache,
   hasLiveWrapper,
+  nodeOwnerDoc,
+  type NodeOwnerDocument,
 } from "./registries.js";
-import { getInternalState } from "./internal-state.js";
+import { getInternalState, getInternals } from "./internal-state.js";
 import { ATTRIBUTE_NODE, ELEMENT_NODE, DOCUMENT_FRAGMENT_NODE, HTML_NS } from "./constants.js";
 import {
   cssPropCamelToKebab,
@@ -49,10 +52,11 @@ import {
   parseCssTextInto,
   serializeStyleData,
   cssEscape,
+  cssString,
 } from "./util/strings.js";
 import { bumpMutationSeq } from "./mutations/seq.js";
 import { recordAttributeMutation } from "./mutations/observer.js";
-import { Element, HTMLInputElement } from "./element/index.js";
+import { Element, getHTMLOf, HTMLInputElement, setHTMLUnsafeOn } from "./element/index.js";
 import type {
   HTMLOptGroupElement,
   HTMLOptionElement,
@@ -61,8 +65,13 @@ import type {
 import type { HTMLElement } from "./element/html-element.js";
 import type { NodeBase, WrapperInfo } from "./node-base.js";
 import type { ParsedElement } from "./parser.js";
-import { cloneWrapper, dropUnwrappedSubtrees } from "./node-base.js";
+import { cloneWrapper, dropUnwrappedSubtrees, stampOwnerDocument } from "./node-base.js";
 import { makeStylePropertyMap } from "./css-typed-om.js";
+
+// Captured once so a page that replaces Object.create/Object.assign cannot change how the
+// Proxy handlers below are built.
+const objCreate = Object.create;
+const objAssign = Object.assign;
 
 function ksState() {
   return getInternalState();
@@ -170,6 +179,11 @@ class AttrCls implements Idl.Attr {
     // is unreachable from page code; it answers what the document would.
     return pageUrl;
   }
+  get ownerDocument(): NodeOwnerDocument | null {
+    const owner = this._ownerElement;
+    if (owner) return owner.ownerDocument;
+    return nodeOwnerDoc.get(this) ?? liveDocument();
+  }
   cloneNode(_deep?: boolean): AttrCls {
     const a: AttrCls = Object.create(AttrCls.prototype);
     a._name = this._name;
@@ -180,6 +194,7 @@ class AttrCls implements Idl.Attr {
     a._prefix = this._prefix;
     a._localName = this._localName;
     a._ownerElement = null;
+    stampOwnerDocument(a, this.ownerDocument);
     return a;
   }
   lookupNamespaceURI(prefix: string | null) {
@@ -421,6 +436,12 @@ Object.defineProperty(DocumentFragmentImpl.prototype, "tagName", {
   enumerable: false,
   configurable: true,
 });
+Object.defineProperty(DocumentFragmentImpl.prototype, "attachShadow", {
+  value: undefined,
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
 
 // A shadow root backed by the wasm ShadowRoot node (attachShadow). It
 // extends the fragment class so nodeType, nodeName and the queries fit.
@@ -456,19 +477,25 @@ class ShadowRootImpl extends DocumentFragmentImpl implements Idl.ShadowRoot {
   cloneNode(_deep?: boolean): never {
     throw new DOMException("ShadowRoot nodes are not clonable", "NotSupportedError");
   }
-  // Only named slot assignment is implemented; the other options report
-  // their defaults.
+  // Only named slot assignment is implemented. clonable is reported, but cloning a host does
+  // not clone its shadow root yet.
   get delegatesFocus() {
-    return false;
+    return shadowRootOptions.get(this._id)?.delegatesFocus ?? false;
   }
   get slotAssignment(): Idl.SlotAssignmentMode {
     return "named";
   }
   get clonable() {
-    return false;
+    return shadowRootOptions.get(this._id)?.clonable ?? false;
   }
   get serializable() {
-    return false;
+    return shadowRootOptions.get(this._id)?.serializable ?? false;
+  }
+  getHTML(options: unknown = undefined): string {
+    return getHTMLOf(this, options);
+  }
+  setHTMLUnsafe(html: unknown): void {
+    setHTMLUnsafeOn(this, html);
   }
   // Focus inside shadow trees is not modelled.
   get activeElement() {
@@ -1258,6 +1285,8 @@ interface RuleState {
   serializeForCascade?(): string;
   selectorText?: string;
   conditionText?: string;
+  containerName?: string;
+  containerQuery?: string;
   name?: string;
   keyText?: string;
   href?: string;
@@ -1459,6 +1488,10 @@ function normalizeMedium(text: string): string {
   const closers = preludeClosers(m, false);
   return closers === null || closers.includes("]") ? "not all" : m + closers;
 }
+// A sheet reflects its owner's `media` attribute lazily; that refresh must not
+// write the attribute back, so it resets the text through this registry instead
+// of the public setter, which notifies onMutate.
+const mediaListResync = new WeakMap<MediaListCls, (text: unknown) => void>();
 class MediaListCls implements Idl.MediaList {
   readonly [index: number]: string;
   #media: string[] = [];
@@ -1466,6 +1499,7 @@ class MediaListCls implements Idl.MediaList {
   constructor(token?: symbol, initialText?: unknown, onMutate: (() => void) | null = null) {
     if (token !== MEDIA_LIST_TOKEN) throw new TypeError("Illegal constructor");
     this.#onMutate = onMutate;
+    mediaListResync.set(this, (text) => this.#setText(text));
     if (initialText) this.#setText(initialText);
   }
   #setText(text: unknown) {
@@ -1508,15 +1542,21 @@ class MediaListCls implements Idl.MediaList {
     }
   }
   deleteMedium(medium: string) {
+    // An argument holding more than one query parses to no single medium: Chrome ignores it.
     const parts = splitCssList(String(medium));
     if (parts.length !== 1) return;
-    const i = this.#media.indexOf(normalizeMedium(parts[0]));
-    if (i >= 0) {
-      const old = this.#media.length;
-      this.#media.splice(i, 1);
-      this.#sync(old);
-      this.#notify();
+    const target = normalizeMedium(parts[0]);
+    const i = this.#media.indexOf(target);
+    if (i < 0) {
+      throw new DOMException(
+        "Failed to execute 'deleteMedium': '" + target + "' is not in the media list",
+        "NotFoundError",
+      );
     }
+    const old = this.#media.length;
+    this.#media.splice(i, 1);
+    this.#sync(old);
+    this.#notify();
   }
   toString() {
     return this.mediaText;
@@ -1614,6 +1654,14 @@ class CSSMediaRuleCls extends CSSConditionRuleCls {
   }
 }
 class CSSSupportsRuleCls extends CSSConditionRuleCls {}
+class CSSContainerRuleCls extends CSSConditionRuleCls {
+  get containerName(): string {
+    return rs(this).containerName || "";
+  }
+  get containerQuery(): string {
+    return rs(this).containerQuery || "";
+  }
+}
 class CSSLayerBlockRuleCls extends CSSGroupingRuleCls {
   get name(): string {
     return rs(this).name || "";
@@ -1948,8 +1996,15 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
   }
   appendRule(text: string) {
     const s = rs<"childRules">(this);
-    const parsed = parseSingleRuleOrThrow(text);
+    const split = splitStylesheetRules(String(text == null ? "" : text));
+    // A keyframe block is `<keyframe-selector> { declarations }`, not a style
+    // rule, so it must bypass selector canonicalization. Invalid text is
+    // ignored, as CSSOM specifies.
+    if (split.unbalanced || split.length !== 1 || split.trailingGarbage) return;
+    const parsed = split[0];
+    if (!parsed.selectorText) return;
     s.childRules.push(constructKeyframe(parsed, s.parentSheet, this, s.onMutate));
+    syncKeyframeIndexes(this, s.childRules);
     if (s.onMutate) s.onMutate();
   }
   deleteRule(select: string) {
@@ -1957,6 +2012,7 @@ class CSSKeyframesRuleCls extends CSSRuleInterface implements Idl.CSSKeyframesRu
     const i = findKeyframeIndex(s.childRules, select);
     if (i >= 0) {
       s.childRules.splice(i, 1);
+      syncKeyframeIndexes(this, s.childRules);
       if (s.onMutate) s.onMutate();
     }
   }
@@ -1973,6 +2029,25 @@ function findKeyframeIndex(rules: AnyCssRule[], select: unknown): number {
     if (String(rules[i].keyText).replace(/\s+/g, "") === want) return i;
   }
   return -1;
+}
+
+// CSSKeyframesRule has an indexed getter over cssRules. The instances are
+// plain objects, so the indexes are own getters kept in step with the list.
+const keyframeIndexCounts = new WeakMap<object, number>();
+
+function syncKeyframeIndexes(rule: CSSKeyframesRuleCls, rules: AnyCssRule[]): void {
+  const previous = keyframeIndexCounts.get(rule) ?? 0;
+  for (let i = rules.length; i < previous; i++) Reflect.deleteProperty(rule, String(i));
+  // Existing getters read `rules[i]` on access, so appends only need getters
+  // for the new indexes.
+  for (let i = previous; i < rules.length; i++) {
+    Object.defineProperty(rule, String(i), {
+      get: () => rules[i],
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  keyframeIndexCounts.set(rule, rules.length);
 }
 class CSSUnknownRuleCls extends CSSRuleInterface {}
 
@@ -2844,7 +2919,6 @@ const KNOWN_AT_RULES = new Set([
   "-webkit-keyframes",
   "page",
   "charset",
-  "container",
   "scope",
   "property",
   "counter-style",
@@ -2887,6 +2961,8 @@ function classifyRuleKind(parsed: ParsedRuleChunk): string {
       return "charset";
     case "counter-style":
       return "counter-style";
+    case "container":
+      return "container";
     default:
       return KNOWN_AT_RULES.has(name) ? "unknown" : "invalid";
   }
@@ -2926,12 +3002,129 @@ function isConstructibleRuleKind(kind: string): boolean {
 }
 
 function ruleStyleBaseUrl(parentSheet: CSSStyleSheetCtor | null): string {
+  // A constructed sheet's own base URL wins over its (null) href.
+  const baseUrl = parentSheet ? sheetRecords.get(parentSheet)?.fields.baseUrl : null;
+  if (baseUrl) return baseUrl;
   const href = parentSheet && (parentSheet as { href?: unknown }).href;
   if (typeof href === "string" && href) return href;
+  return documentBaseUrl() || "about:blank";
+}
+
+function documentBaseUrl(): string | undefined {
   const documentBase = ksGlobal.document && ksGlobal.document.baseURI;
-  return typeof documentBase === "string" && documentBase
-    ? documentBase
-    : opts?.pageUrl || "about:blank";
+  if (typeof documentBase === "string" && documentBase) return documentBase;
+  return opts?.pageUrl || undefined;
+}
+
+// CSSStyleSheetInit.baseURL is parsed against the constructor document's
+// base URL; a failure is a NotAllowedError, not a TypeError.
+function resolveConstructedBaseUrl(raw: unknown): string | null {
+  if (raw == null) return null;
+  try {
+    return new URL(String(raw), documentBaseUrl()).href;
+  } catch {
+    throw new DOMException(
+      "Failed to construct 'CSSStyleSheet': the base URL is invalid",
+      "NotAllowedError",
+    );
+  }
+}
+
+const CSS_WHITESPACE = /[ \t\n\r\f]/;
+
+// The index just past the CSS string that starts at `start`.
+function cssStringEnd(text: string, start: number): number {
+  const quote = text[start];
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (text[i] === quote) return i + 1;
+    i++;
+  }
+  return text.length;
+}
+
+// The index of the `)` that closes a url( token whose argument starts at
+// `start`, or null when the token is malformed.
+function cssUrlTokenEnd(text: string, start: number): number | null {
+  let i = start;
+  while (i < text.length && CSS_WHITESPACE.test(text[i])) i++;
+  const quote = text[i];
+  if (quote === '"' || quote === "'") {
+    const end = cssStringEnd(text, i);
+    if (text[end - 1] !== quote) return null;
+    let j = end;
+    while (j < text.length && CSS_WHITESPACE.test(text[j])) j++;
+    return text[j] === ")" ? j : null;
+  }
+  const close = text.indexOf(")", i);
+  return close < 0 ? null : close;
+}
+
+// The absolute URL for a url() argument, or null when it is already absolute,
+// is a same-document reference, or cannot be resolved (the author text stays).
+function resolveCssUrl(argument: string, baseUrl: string): string | null {
+  let value = argument.trim();
+  const quote = value[0];
+  if (quote === '"' || quote === "'") {
+    if (value.length < 2 || value[value.length - 1] !== quote) return null;
+    value = value.slice(1, -1);
+  }
+  // An escape can hide characters, so leave that value to the parser.
+  if (value === "" || value.includes("\\") || value.startsWith("#")) return null;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(value) || value.startsWith("//")) return null;
+  try {
+    return new URL(value, baseUrl).href;
+  } catch {
+    return null;
+  }
+}
+
+// CSSOM keeps a relative url() in cssText as authored, but the cascade resolves
+// it against the sheet's base URL. A constructed sheet reaches the cascade as
+// the text of a hidden <style>, which the engine parses against the document's
+// base URL, so the sheet's own baseURL has to be applied to that text here.
+function cssTextWithResolvedUrls(cssText: string, baseUrl: string): string {
+  let out = "";
+  let i = 0;
+  while (i < cssText.length) {
+    const ch = cssText[i];
+    // Strings and comments keep their text verbatim, including any url( inside.
+    if (ch === '"' || ch === "'") {
+      const end = cssStringEnd(cssText, i);
+      out += cssText.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === "/" && cssText[i + 1] === "*") {
+      const close = cssText.indexOf("*/", i + 2);
+      const end = close < 0 ? cssText.length : close + 2;
+      out += cssText.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (
+      (ch === "u" || ch === "U") &&
+      cssText.slice(i, i + 4).toLowerCase() === "url(" &&
+      !/[\w-]/.test(i > 0 ? cssText[i - 1] : "")
+    ) {
+      const end = cssUrlTokenEnd(cssText, i + 4);
+      if (end !== null) {
+        const resolved = resolveCssUrl(cssText.slice(i + 4, end), baseUrl);
+        if (resolved !== null) {
+          out += 'url("' + resolved.replace(/["\\\n\r\f]/g, (c) => "\\" + c) + '")';
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 function constructKeyframe(
@@ -3025,6 +3218,22 @@ const FEATURE_TYPES = [
   "styleset",
 ];
 
+// A keyframes name that is a CSS-wide keyword (or a reserved animation name)
+// must serialize as a quoted string.
+const RESERVED_KEYFRAMES_NAMES = new Set([
+  "initial",
+  "inherit",
+  "unset",
+  "revert",
+  "revert-layer",
+  "default",
+  "none",
+]);
+
+function serializeKeyframesName(name: string): string {
+  return RESERVED_KEYFRAMES_NAMES.has(name.toLowerCase()) ? cssString(name) : name;
+}
+
 function constructRule(
   parsed: ParsedRuleChunk,
   parentSheet: CSSStyleSheetCtor | null,
@@ -3095,6 +3304,34 @@ function constructRule(
     return rule;
   }
 
+  if (kind === "container") {
+    const rule = mk(CSSContainerRuleCls);
+    const prelude = sel.replace(/^@container/i, "").trim();
+    // An optional container name precedes the query, which starts with "(".
+    const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
+    const containerName = named ? named[1] : "";
+    const containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
+    const st: RuleState = {
+      ...base,
+      typeNum: 0,
+      conditionText: prelude,
+      containerName,
+      containerQuery,
+      childRules: undefined,
+      serialize() {
+        return "@container" + (prelude ? " " + prelude : "") + serializeChildBlock(st.childRules);
+      },
+      serializeForCascade() {
+        return (
+          "@container" + (prelude ? " " + prelude : "") + serializeChildBlock(st.childRules, true)
+        );
+      },
+    };
+    ruleState.set(rule, st);
+    st.childRules = parseChildRules(parsed.declText, parentSheet, rule, onMutate);
+    return rule;
+  }
+
   if (kind === "layer-block") {
     const rule = mk(CSSLayerBlockRuleCls);
     const st: RuleState = {
@@ -3147,13 +3384,16 @@ function constructRule(
     const st = sup.supportsText;
     if (st != null && (st === "" || !isClosedPrelude("(" + st + ")"))) return null;
     if (m) {
-      const rule = mk(CSSImportRuleCls);
       const href =
         m[1] ?? m[2] ?? (m[3] !== undefined ? m[3].trim() : undefined) ?? m[4] ?? m[5] ?? "";
       const layerName = m[6] ? (m[7] !== undefined ? m[7].trim() : "") : null;
       const supportsText = sup.supportsText ?? (m[8] !== undefined ? m[8].trim() : null);
       const media = makeMediaList((m[9] || "").trim(), onMutate);
-      const importedSheet = new CSSStyleSheetCtor();
+      const rule = mk(CSSImportRuleCls);
+      // An @import rule's styleSheet is not constructable: replace() and
+      // replaceSync() must reject with NotAllowedError even though the sheet
+      // can still be inspected and mutated through insertRule.
+      const importedSheet = makeImportedSheet(parentSheet, href, rule);
       const st: RuleState = {
         ...base,
         typeNum: 3,
@@ -3163,7 +3403,7 @@ function constructRule(
         media,
         styleSheet: importedSheet,
         serialize() {
-          let out = '@import url("' + href + '")';
+          let out = "@import url(" + cssString(href) + ")";
           if (st.layerName !== null)
             out += st.layerName === "" ? " layer" : " layer(" + st.layerName + ")";
           if (st.supportsText !== null) out += " supports(" + st.supportsText + ")";
@@ -3173,10 +3413,6 @@ function constructRule(
         },
       };
       ruleState.set(rule, st);
-      const imported = styleSheetFields(importedSheet);
-      imported.ownerRule = rule;
-      imported.href = href;
-      imported.parentStyleSheet = parentSheet || null;
       return rule;
     }
   }
@@ -3336,10 +3572,16 @@ function constructRule(
       name: trimCss(sel.replace(/^@(-webkit-)?keyframes/i, "")),
       childRules: makeRuleList([]),
       serialize() {
-        return "@keyframes " + st.name + serializeChildBlock(st.childRules);
+        return (
+          "@keyframes " + serializeKeyframesName(st.name || "") + serializeChildBlock(st.childRules)
+        );
       },
       serializeForCascade() {
-        return "@keyframes " + st.name + serializeChildBlock(st.childRules, true);
+        return (
+          "@keyframes " +
+          serializeKeyframesName(st.name || "") +
+          serializeChildBlock(st.childRules, true)
+        );
       },
     };
     ruleState.set(rule, st);
@@ -3347,6 +3589,7 @@ function constructRule(
       if (!p.selectorText) continue;
       st.childRules.push(constructKeyframe(p, parentSheet, rule, onMutate));
     }
+    syncKeyframeIndexes(rule, st.childRules);
     return rule;
   }
 
@@ -3428,16 +3671,88 @@ function constructRule(
 function makeMediaList(initialText?: unknown, onMutate?: (() => void) | null): MediaListCls {
   return new MediaListCls(MEDIA_LIST_TOKEN, initialText, onMutate ?? null);
 }
-function makeEmptyMediaList() {
-  return makeMediaList("");
-}
-
 function securityError(message: string): Error {
   try {
     return new ksGlobal.DOMException(message, "SecurityError");
   } catch {
     return Object.assign(new Error(message), { name: "SecurityError" });
   }
+}
+
+// Returns the first rule kind before `end` that forbids inserting `kind`
+// there, or null when the position is valid.
+function ruleKindBefore(rules: AnyCssRule[], end: number, kind: string): string | null {
+  for (let j = 0; j < end; j++) {
+    const k = ruleState.get(rules[j])?.kind;
+    if (!k) continue;
+    if (kind === "import" && (k === "import" || k === "charset" || k === "layer-statement")) {
+      continue;
+    }
+    if (
+      kind === "namespace" &&
+      (k === "import" || k === "charset" || k === "layer-statement" || k === "namespace")
+    ) {
+      continue;
+    }
+    return k;
+  }
+  return null;
+}
+
+// CSSOM "insert a CSS rule": @import must precede every rule except @charset
+// and @layer statements; @namespace must precede every rule except those and
+// other @namespace rules.
+// https://drafts.csswg.org/cssom/#insert-a-css-rule
+function assertRuleOrder(
+  rules: AnyCssRule[],
+  i: number,
+  kind: string,
+  rejectImport: boolean,
+): void {
+  // An imported sheet has no document of its own, so it cannot import another.
+  if (rejectImport && kind === "import") {
+    throw new DOMException(
+      "@import rules are not allowed inside an imported sheet",
+      "HierarchyRequestError",
+    );
+  }
+  if ((kind === "import" || kind === "namespace") && ruleKindBefore(rules, i, kind)) {
+    throw new DOMException(
+      "@" + kind + " rules must precede other rules in the sheet",
+      "HierarchyRequestError",
+    );
+  }
+}
+
+function insertSheetRule(
+  rules: AnyCssRule[],
+  sheet: CSSStyleSheetCtor,
+  text: unknown,
+  index: unknown,
+  rejectImport: boolean,
+  onMutate: (() => void) | null,
+): number {
+  // index defaults to 0, not the length.
+  const i = index === undefined ? 0 : Number(index) >>> 0;
+  if (i > rules.length) {
+    throw new DOMException("Index out of bounds", "IndexSizeError");
+  }
+  const parsed = parseSingleRuleOrThrow(text);
+  assertRuleOrder(rules, i, classifyRuleKind(parsed), rejectImport);
+  const rule = constructRule(parsed, sheet, null, onMutate);
+  if (!rule) throw ruleSyntaxError(text);
+  rules.splice(i, 0, rule);
+  if (onMutate) onMutate();
+  return i;
+}
+
+function deleteSheetRule(rules: AnyCssRule[], index: unknown, onMutate: (() => void) | null): void {
+  const i = Number(index) >>> 0;
+  if (i >= rules.length) {
+    throw new DOMException("Index out of bounds", "IndexSizeError");
+  }
+  rules.splice(i, 1);
+  if (onMutate) onMutate();
 }
 
 function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyleSheetCtor {
@@ -3449,6 +3764,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   const isStyleEl = !!(ownerNode && ownerNode.tagName === "STYLE");
   const isLinkEl = !!(ownerNode && ownerNode.tagName === "LINK");
   const rules: AnyCssRule[] = [];
+  const ruleTexts: string[] = [];
   Object.defineProperty(rules, "item", {
     value: function item(index: unknown) {
       const i = typeof index === "number" ? index : 0;
@@ -3462,7 +3778,11 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   const cssRules = rules as RuleList;
 
   let lastParsedText: string | null = null;
+  let lastStyleEpoch = -1;
   let mirrorTextId = -1;
+  function readStyleEpoch() {
+    return typeof dom.styleTextEpoch === "function" ? dom.styleTextEpoch() : -1;
+  }
   function readNodeText() {
     if (!isStyleEl || id < 0) return "";
     try {
@@ -3472,14 +3792,23 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
     }
   }
   // Stylo reads <style> text, so CSSOM edits must be mirrored into the wasm child.
-  function remirror() {
+  function mirrorRuleTexts() {
     if (!(isStyleEl && id >= 0)) return;
     try {
-      const joined = rules.map(ruleTextForCascade).join("\n");
+      const joined = ruleTexts.join("\n");
       writeMirrorText(joined);
       lastParsedText = joined;
+      lastStyleEpoch = readStyleEpoch();
       bumpMutationSeq();
     } catch {}
+  }
+  function remirror() {
+    if (!(isStyleEl && id >= 0)) return;
+    for (let idx = 0; idx < rules.length; idx++) {
+      ruleTexts[idx] = ruleTextForCascade(rules[idx]);
+    }
+    ruleTexts.length = rules.length;
+    mirrorRuleTexts();
   }
   function writeMirrorText(text: string) {
     // Reuse the unwrapped mirror node to avoid leaving detached nodes in Blitz's slab.
@@ -3509,10 +3838,15 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   }
   function reparseFromText(text: string) {
     rules.length = 0;
+    ruleTexts.length = 0;
+    mirrorTextId = -1;
     for (const p of splitStylesheetRules(text)) {
       if (!isConstructibleRuleKind(classifyRuleKind(p))) continue;
       const rule = constructRule(p, sheet, null, remirror);
-      if (rule) rules.push(rule);
+      if (rule) {
+        rules.push(rule);
+        ruleTexts.push(ruleTextForCascade(rule));
+      }
     }
     lastParsedText = text;
   }
@@ -3542,8 +3876,16 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
   function syncFromDom(strict = false) {
     if (isLinkEl) return syncFromLink(strict);
     if (!isStyleEl) return;
+    const epoch = readStyleEpoch();
+    if (lastStyleEpoch >= 0 && epoch === lastStyleEpoch) return;
     const cur = readNodeText();
-    if (cur !== lastParsedText) reparseFromText(cur);
+    const expected = lastParsedText ?? ruleTexts.join("\n");
+    if (cur !== expected) {
+      reparseFromText(cur);
+    } else {
+      lastParsedText = cur;
+    }
+    lastStyleEpoch = readStyleEpoch();
   }
   // href is the <link>'s resolved URL, or the raw attribute when it doesn't
   // resolve; an inline <style> has none.
@@ -3568,9 +3910,7 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
       return cssRules;
     },
     insertRule(text, index) {
-      // Check bounds before parsing, then insert exactly one rule and refresh the DOM mirror.
       // Synchronizing first also preserves SecurityError for opaque linked sheets.
-      // https://drafts.csswg.org/cssom/#insert-a-css-rule
       syncFromDom(true);
       // index defaults to 0, not the length.
       const i = index === undefined ? 0 : Number(index) >>> 0;
@@ -3578,10 +3918,32 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         throw new DOMException("Index out of bounds", "IndexSizeError");
       }
       const parsed = parseSingleRuleOrThrow(text);
+      assertRuleOrder(rules, i, classifyRuleKind(parsed), false);
       const rule = constructRule(parsed, sheet, null, remirror);
       if (!rule) throw ruleSyntaxError(text);
+      const serialized = ruleTextForCascade(rule);
+      const isAppend = i === rules.length;
       rules.splice(i, 0, rule);
-      remirror();
+      ruleTexts.splice(i, 0, serialized);
+      if (
+        isAppend &&
+        isStyleEl &&
+        id >= 0 &&
+        mirrorTextId >= 0 &&
+        !hasLiveWrapper(mirrorTextId) &&
+        typeof dom.appendNodeText === "function"
+      ) {
+        try {
+          const suffix = rules.length > 1 ? "\n" + serialized : serialized;
+          if (dom.appendNodeText(mirrorTextId, suffix)) {
+            lastParsedText = null;
+            lastStyleEpoch = readStyleEpoch();
+            bumpMutationSeq();
+            return i;
+          }
+        } catch {}
+      }
+      mirrorRuleTexts();
       return i;
     },
     deleteRule(index) {
@@ -3591,28 +3953,46 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         throw new DOMException("Index out of bounds", "IndexSizeError");
       }
       rules.splice(i, 1);
-      remirror();
+      ruleTexts.splice(i, 1);
+      mirrorRuleTexts();
     },
-    replaceSync(text) {
-      syncFromDom(true);
-      const t = String(text == null ? "" : text);
-      reparseFromText(t);
-      if (isStyleEl && id >= 0) {
-        try {
-          writeMirrorText(t);
-          lastParsedText = t;
-          bumpMutationSeq();
-        } catch {}
-      }
+    // CSSOM: replaceSync() and replace() are only allowed on constructed stylesheets.
+    // https://drafts.csswg.org/cssom/#dom-cssstylesheet-replacesync
+    replaceSync(_text) {
+      throw new DOMException(
+        "Failed to execute 'replaceSync' on 'CSSStyleSheet': Can't call replaceSync on non-constructed CSSStyleSheets.",
+        "NotAllowedError",
+      );
     },
-    // A document sheet's replace() resolves even when the replacement
-    // fails.
-    replace(text) {
-      try {
-        backend.replaceSync(text);
-      } catch {}
-      return Promise.resolve(sheet);
+    replace(_text) {
+      return Promise.reject(
+        new DOMException(
+          "Failed to execute 'replace' on 'CSSStyleSheet': Can't call replace on non-constructed CSSStyleSheets.",
+          "NotAllowedError",
+        ),
+      );
     },
+  };
+  // The sheet's media list starts from the owner's `media` attribute and
+  // writes mutations back to it. Attribute writes made elsewhere are picked up
+  // lazily by `sheet.media`, so the attribute and MediaList stay live both ways.
+  const readMediaAttr = () =>
+    ownerNode && typeof ownerNode.getAttribute === "function"
+      ? ownerNode.getAttribute("media") || ""
+      : "";
+  let lastMediaAttr = readMediaAttr();
+  const media = makeMediaList(lastMediaAttr, () => {
+    if (!ownerNode || typeof ownerNode.setAttribute !== "function") return;
+    try {
+      lastMediaAttr = media.mediaText;
+      ownerNode.setAttribute("media", media.mediaText);
+    } catch {}
+  });
+  const syncMedia = () => {
+    const next = readMediaAttr();
+    if (next === lastMediaAttr) return;
+    lastMediaAttr = next;
+    mediaListResync.get(media)?.(next);
   };
   // The backing state is in sheetRecords; this stub uses the public prototype.
   const sheet = Object.create(CSSStyleSheetCtor.prototype) as CSSStyleSheetCtor;
@@ -3624,12 +4004,14 @@ function makeStyleSheetStub(ownerNode: Element | ParsedElement | null): CSSStyle
         ownerNode && typeof ownerNode.getAttribute === "function"
           ? ownerNode.getAttribute("title") || null
           : null,
-      media: makeEmptyMediaList(),
+      media,
       disabled: false,
       ownerRule: null,
       parentStyleSheet: null,
+      baseUrl: null,
     },
     backend,
+    syncMedia,
   });
   if (ownerNode && id >= 0) sheetCache.set(ownerNode, sheet);
   return sheet;
@@ -3646,6 +4028,8 @@ interface StyleSheetFields {
   disabled: boolean;
   ownerRule: CSSRuleInterface | null;
   parentStyleSheet: CSSStyleSheetCtor | null;
+  // The base URL for a constructed sheet's relative URLs; null for document sheets.
+  baseUrl: string | null;
 }
 // Where a CSSStyleSheet's rule operations go: a document sheet mirrors
 // its rules into the owning <style>, a constructed sheet into the hidden
@@ -3663,6 +4047,9 @@ interface CSSStyleSheetBackend {
 interface SheetRecord {
   fields: StyleSheetFields;
   backend: CSSStyleSheetBackend;
+  // Re-reads the owner element's `media` attribute before `sheet.media` is read,
+  // so an attribute write shows up without recreating the sheet.
+  syncMedia?: () => void;
 }
 const sheetRecords = new WeakMap<object, SheetRecord>();
 
@@ -3676,28 +4063,44 @@ function styleSheetFields(sheet: object): StyleSheetFields {
   return sheetRecord(sheet).fields;
 }
 
+// A <link disabled> keeps its sheet object but is no longer associated with
+// the document, so StyleSheet.ownerNode reports null until it is re-enabled.
+interface DisabledLinkOwner {
+  tagName: string;
+  hasAttribute(name: string): boolean;
+}
+function isDisabledLinkOwner(owner: unknown): boolean {
+  if (!owner || typeof owner !== "object") return false;
+  const el = owner as Partial<DisabledLinkOwner>;
+  return (
+    el.tagName === "LINK" && typeof el.hasAttribute === "function" && el.hasAttribute("disabled")
+  );
+}
+
 // The adoptedStyleSheets binding mirrors a constructed sheet's rules into a
 // hidden <style> per adopting document or shadow root.
 // https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets
 // Only constructed sheets can be adopted; each is checked before any is set.
+function assertAdoptableSheet(value: unknown): asserts value is Idl.CSSStyleSheet {
+  const record = value && typeof value === "object" ? sheetRecords.get(value) : undefined;
+  if (!record) {
+    throw new TypeError("Failed to set 'adoptedStyleSheets': an entry is not a CSSStyleSheet");
+  }
+  if (!record.backend.attachMirror) {
+    throw new DOMException(
+      "Failed to set 'adoptedStyleSheets': can't adopt a non-constructed stylesheet",
+      "NotAllowedError",
+    );
+  }
+}
+
 export function toAdoptedSheets(value: unknown): Idl.CSSStyleSheet[] {
   if (value == null || typeof (value as Iterable<unknown>)[Symbol.iterator] !== "function") {
     throw new TypeError("Failed to set 'adoptedStyleSheets': the value is not iterable");
   }
   const sheets = Array.from(value as Iterable<unknown>);
-  for (const sheet of sheets) {
-    const record = sheet && typeof sheet === "object" ? sheetRecords.get(sheet) : undefined;
-    if (!record) {
-      throw new TypeError("Failed to set 'adoptedStyleSheets': an entry is not a CSSStyleSheet");
-    }
-    if (!record.backend.attachMirror) {
-      throw new DOMException(
-        "Failed to set 'adoptedStyleSheets': can't adopt a non-constructed stylesheet",
-        "NotAllowedError",
-      );
-    }
-  }
-  // SAFETY: every entry has a sheet record, which only CSSStyleSheet instances get.
+  for (const sheet of sheets) assertAdoptableSheet(sheet);
+  // SAFETY: assertAdoptableSheet narrows every entry to a CSSStyleSheet.
   return sheets as Idl.CSSStyleSheet[];
 }
 
@@ -3722,7 +4125,8 @@ class StyleSheetCls implements Idl.StyleSheet {
     return styleSheetFields(this).href;
   }
   get ownerNode(): StyleSheetFields["ownerNode"] {
-    return styleSheetFields(this).ownerNode;
+    const owner = styleSheetFields(this).ownerNode;
+    return isDisabledLinkOwner(owner) ? null : owner;
   }
   get parentStyleSheet() {
     return styleSheetFields(this).parentStyleSheet;
@@ -3731,7 +4135,9 @@ class StyleSheetCls implements Idl.StyleSheet {
     return styleSheetFields(this).title;
   }
   get media() {
-    return styleSheetFields(this).media;
+    const record = sheetRecord(this);
+    record.syncMedia?.();
+    return record.fields.media;
   }
   // [PutForwards=mediaText]
   set media(v: Idl.MediaList) {
@@ -3749,30 +4155,55 @@ class StyleSheetCls implements Idl.StyleSheet {
 }
 
 // Constructed sheets have no owner; adoption mirrors them into hidden
-// `<style>` elements. `replace()` drops `@import`, and baseURL/media are ignored.
+// `<style>` elements. `replace()` drops `@import`. The mirror's `media`
+// attribute carries the sheet's MediaList so the cascade gates it, and
+// relative `url()` tokens resolve against `baseURL`.
 class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
   constructor(options?: Idl.CSSStyleSheetInit) {
     super(STYLE_SHEET_TOKEN);
     const rules = makeRuleList([]);
+    const ruleTexts: string[] = [];
     const mirrors = new Set<Element>();
     const fields: StyleSheetFields = {
       ownerNode: null,
       href: null,
       title: null,
-      media: makeEmptyMediaList(),
+      // A media mutation re-gates every adopting mirror. The callback runs only
+      // from the public MediaList mutators, never from the initial parse.
+      media: makeMediaList(options && options.media != null ? String(options.media) : "", () =>
+        syncMirrors(),
+      ),
       disabled: !!(options && options.disabled),
       ownerRule: null,
       parentStyleSheet: null,
+      baseUrl: resolveConstructedBaseUrl(options && options.baseURL),
     };
     // A disabled sheet stays adopted but leaves the cascade, so its mirrors hold no rules.
-    const mirrorText = () => (fields.disabled ? "" : rules.map((r) => r.cssText).join("\n"));
-    const rerender = () => {
+    // Relative url() tokens are made absolute against the sheet's baseURL because
+    // the mirror is parsed against the document base URL.
+    const mirrorText = () =>
+      fields.disabled
+        ? ""
+        : fields.baseUrl
+          ? cssTextWithResolvedUrls(ruleTexts.join("\n"), fields.baseUrl)
+          : ruleTexts.join("\n");
+    const syncMirrors = () => {
       const text = mirrorText();
+      const mediaText = fields.media.mediaText;
       for (const styleEl of mirrors) {
         try {
           styleEl.textContent = text;
+          if (mediaText) styleEl.setAttribute("media", mediaText);
+          else styleEl.removeAttribute("media");
         } catch {}
       }
+    };
+    const rerender = () => {
+      for (let idx = 0; idx < rules.length; idx++) {
+        ruleTexts[idx] = rules[idx].cssText;
+      }
+      ruleTexts.length = rules.length;
+      syncMirrors();
     };
     const backend: CSSStyleSheetBackend = {
       cssRules: () => rules,
@@ -3792,7 +4223,8 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
         const rule = constructRule(parsed, this, null, rerender);
         if (!rule) throw ruleSyntaxError(text);
         rules.splice(i, 0, rule);
-        rerender();
+        ruleTexts.splice(i, 0, rule.cssText);
+        syncMirrors();
         return i;
       },
       deleteRule: (index) => {
@@ -3801,19 +4233,24 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
           throw new DOMException("Index out of bounds", "IndexSizeError");
         }
         rules.splice(i, 1);
-        rerender();
+        ruleTexts.splice(i, 1);
+        syncMirrors();
       },
       replaceSync: (text) => {
         rules.length = 0;
+        ruleTexts.length = 0;
         for (const p of splitStylesheetRules(String(text == null ? "" : text))) {
           const k = classifyRuleKind(p);
           // @import is disallowed in constructed sheets; drop it (and
           // non-rules) during replace instead of throwing mid-way.
           if (k === "import" || !isConstructibleRuleKind(k)) continue;
           const rule = constructRule(p, this, null, rerender);
-          if (rule) rules.push(rule);
+          if (rule) {
+            rules.push(rule);
+            ruleTexts.push(rule.cssText);
+          }
         }
-        rerender();
+        syncMirrors();
       },
       replace: (text) => {
         try {
@@ -3825,9 +4262,13 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
       },
       attachMirror(styleEl) {
         mirrors.add(styleEl);
-        // Push the current rules now so the cascade sees them on the next paint.
+        // Push the current rules now so the cascade sees them on the next paint,
+        // gated by the sheet's media list.
         try {
           styleEl.textContent = mirrorText();
+          const mediaText = fields.media.mediaText;
+          if (mediaText) styleEl.setAttribute("media", mediaText);
+          else styleEl.removeAttribute("media");
         } catch {}
       },
       detachMirror(styleEl) {
@@ -3874,12 +4315,60 @@ class CSSStyleSheetCtor extends StyleSheetCls implements Idl.CSSStyleSheet {
   }
 }
 
+// The styleSheet of an @import rule is a normal, non-constructed sheet. It has
+// no owner node, but it is associated with the importing document, so the
+// constructable-sheet-only replace()/replaceSync() reject it.
+function makeImportedSheet(
+  parentSheet: CSSStyleSheetCtor | null,
+  href: string,
+  ownerRule: CSSRuleInterface,
+): CSSStyleSheetCtor {
+  const rules = makeRuleList([]);
+  const fields: StyleSheetFields = {
+    ownerNode: null,
+    href,
+    title: null,
+    media: makeMediaList(""),
+    disabled: false,
+    ownerRule,
+    parentStyleSheet: parentSheet || null,
+    baseUrl: null,
+  };
+  const sheet = Object.create(CSSStyleSheetCtor.prototype) as CSSStyleSheetCtor;
+  const backend: CSSStyleSheetBackend = {
+    cssRules: () => rules,
+    insertRule(text, index) {
+      return insertSheetRule(rules, sheet, text, index, true, null);
+    },
+    deleteRule(index) {
+      deleteSheetRule(rules, index, null);
+    },
+    replaceSync() {
+      throw new DOMException(
+        "Failed to execute 'replaceSync' on 'CSSStyleSheet': Can't call replaceSync on non-constructed CSSStyleSheets.",
+        "NotAllowedError",
+      );
+    },
+    replace() {
+      return Promise.reject(
+        new DOMException(
+          "Failed to execute 'replace' on 'CSSStyleSheet': Can't call replace on non-constructed CSSStyleSheets.",
+          "NotAllowedError",
+        ),
+      );
+    },
+  };
+  sheetRecords.set(sheet, { fields, backend });
+  return sheet;
+}
+
 const CSSOM_GLOBALS = {
   CSSRule: CSSRuleInterface,
   CSSGroupingRule: CSSGroupingRuleCls,
   CSSConditionRule: CSSConditionRuleCls,
   CSSMediaRule: CSSMediaRuleCls,
   CSSSupportsRule: CSSSupportsRuleCls,
+  CSSContainerRule: CSSContainerRuleCls,
   CSSStyleRule: CSSStyleRuleCls,
   CSSImportRule: CSSImportRuleCls,
   CSSFontFaceRule: CSSFontFaceRuleCls,
@@ -3910,6 +4399,8 @@ for (const [n, C] of Object.entries(CSSOM_GLOBALS) as Array<[string, { prototype
 
 interface AdoptedStyleSheets {
   sheets: Idl.CSSStyleSheet[];
+  hasSheets(): boolean;
+  isMirror(node: unknown): boolean;
   // Put every mirror back at the end of its root, in array order.
   reattach(): void;
 }
@@ -3921,44 +4412,66 @@ interface AdoptedStyleSheets {
 function makeAdoptedStyleSheets(root?: ShadowRootImpl): AdoptedStyleSheets {
   const arr: Idl.CSSStyleSheet[] = [];
   const mirrors = new WeakMap<object, Element>();
+  const mirrorNodes = new WeakSet<object>();
+  let reattaching = false;
   function mirrorParent(): NodeBase | null {
     if (root) return root;
     const doc = liveDocument();
-    return doc.head || doc.documentElement;
+    // The document's mirrors sit at the end of <body> so adopted sheets come
+    // after regular <style>/<link> sheets in cascade order.
+    return doc.body || doc.documentElement;
   }
   function ensureMirror(sheet: Idl.CSSStyleSheet) {
     if (!sheet || typeof sheet !== "object") return;
     if (mirrors.has(sheet)) return;
+    const wasReattaching = reattaching;
+    reattaching = true;
     try {
       const styleEl = createElementInternal("style");
       styleEl.setAttribute("data-ks-adopted", "");
+      mirrorNodes.add(styleEl);
+      mirrors.set(sheet, styleEl);
       const parent = mirrorParent();
       if (parent) parent.appendChild(styleEl);
-      mirrors.set(sheet, styleEl);
       attachSheetMirror(sheet, styleEl);
-    } catch {}
+    } catch {
+    } finally {
+      reattaching = wasReattaching;
+    }
   }
   // A child-list replacement (innerHTML, textContent, replaceChildren) on the
   // root removes its mirrors; a removed one is replaced by a fresh mirror. The
   // mirrors are real children, visible in childNodes, until blitz-dom can feed
   // a shadow root's cascade without a node.
   function reattach() {
+    if (arr.length === 0 || reattaching) return;
     const parent = mirrorParent();
     if (!parent) return;
-    const ordered = new Set<Element>();
-    for (const sheet of arr) {
-      if (mirrors.get(sheet)?.parentNode !== parent) {
-        dropMirror(sheet);
-        ensureMirror(sheet);
-      }
-      const styleEl = mirrors.get(sheet);
-      if (styleEl) ordered.add(styleEl);
-    }
-    // Moving a <style> reparses its sheet, so only move when the order is wrong.
-    if (endsWith(parent, ordered)) return;
+    reattaching = true;
     try {
-      for (const styleEl of ordered) parent.appendChild(styleEl);
-    } catch {}
+      const orderedSheets = new Set<Idl.CSSStyleSheet>();
+      const ordered = new Set<Element>();
+      for (const sheet of arr) {
+        if (mirrors.get(sheet)?.parentNode !== parent) {
+          dropMirror(sheet);
+          ensureMirror(sheet);
+        }
+        // Duplicate entries take their last position in the adoptedStyleSheets cascade.
+        orderedSheets.delete(sheet);
+        orderedSheets.add(sheet);
+        const styleEl = mirrors.get(sheet);
+        if (styleEl) {
+          ordered.delete(styleEl);
+          ordered.add(styleEl);
+        }
+      }
+      // Recreate mirrors on reorder so core registers stylesheets in cascade order.
+      if (endsWith(parent, ordered)) return;
+      for (const sheet of orderedSheets) dropMirror(sheet);
+      for (const sheet of orderedSheets) ensureMirror(sheet);
+    } finally {
+      reattaching = false;
+    }
   }
   function dropMirror(sheet: Idl.CSSStyleSheet) {
     const styleEl = mirrors.get(sheet);
@@ -3979,45 +4492,108 @@ function makeAdoptedStyleSheets(root?: ShadowRootImpl): AdoptedStyleSheets {
     for (const x of a) if (x != null) s.add(x);
     return s;
   }
-  const proxy = new Proxy(arr, {
-    get(t, prop, recv) {
-      const mut = [
-        "push",
-        "pop",
-        "shift",
-        "unshift",
-        "splice",
-        "reverse",
-        "sort",
-        "fill",
-        "copyWithin",
-      ];
-      if (typeof prop === "string" && mut.indexOf(prop) >= 0) {
-        return function (...args: unknown[]) {
-          const prev = snapshotSet(t);
-          // SAFETY: the allowlist above restricts this lookup to Array mutators.
-          const mutator = Reflect.get(Array.prototype, prop) as Function;
-          const out: unknown = mutator.apply(t, args);
+  // ObservableArray elements are own data properties of the backing array:
+  // writes never go through [[Set]], so an Array.prototype numeric accessor
+  // installed by the page is never invoked (WebIDL observable array).
+  function copyOwnElements(target: Idl.CSSStyleSheet[], source: readonly Idl.CSSStyleSheet[]) {
+    target.length = 0;
+    for (let i = 0; i < source.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(source, i);
+      if (!desc || !("value" in desc)) continue;
+      Object.defineProperty(target, i, {
+        value: desc.value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    target.length = source.length;
+  }
+  function ownCopy(a: readonly Idl.CSSStyleSheet[]): Idl.CSSStyleSheet[] {
+    const copy: Idl.CSSStyleSheet[] = [];
+    copyOwnElements(copy, a);
+    return copy;
+  }
+  function assertAdoptableEntries(a: readonly Idl.CSSStyleSheet[]) {
+    for (let i = 0; i < a.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(a, i);
+      if (desc && "value" in desc) assertAdoptableSheet(desc.value);
+    }
+  }
+  // Hoisted so the mutators below can return the observable proxy itself, which
+  // is the receiver the page sees, instead of the raw backing array.
+  let proxy: Idl.CSSStyleSheet[];
+  proxy = new Proxy(
+    arr,
+    objAssign(objCreate(null), {
+      get(t, prop, recv) {
+        const mut = [
+          "push",
+          "pop",
+          "shift",
+          "unshift",
+          "splice",
+          "reverse",
+          "sort",
+          "fill",
+          "copyWithin",
+        ];
+        if (typeof prop === "string" && mut.indexOf(prop) >= 0) {
+          return function (...args: unknown[]) {
+            const prev = snapshotSet(t);
+            // The mutator runs on a prototype-less copy: applying it to `t`
+            // would write indexes through [[Set]] and could run an
+            // Array.prototype setter instead of defining an element.
+            const next = ownCopy(t);
+            Object.setPrototypeOf(next, null);
+            // SAFETY: the allowlist above restricts this lookup to Array mutators.
+            const mutator = Reflect.get(Array.prototype, prop) as Function;
+            const out: unknown = mutator.apply(next, args);
+            // In-place mutation still has to reject non-constructed sheets; the
+            // backing array stays untouched when it does.
+            assertAdoptableEntries(next);
+            copyOwnElements(t, next);
+            reconcile(prev, snapshotSet(t));
+            // reverse/sort/fill/copyWithin return their receiver: hand back the
+            // proxy, not the prototype-less copy or the raw backing array.
+            return out === next ? proxy : out;
+          };
+        }
+        return Reflect.get(t, prop, recv);
+      },
+      set(t, prop, value, recv) {
+        const prev = snapshotSet(t);
+        if (isIndexKey(prop)) {
+          assertAdoptableSheet(value);
+          // Define the element rather than assign it, so Array.prototype's
+          // numeric setters are bypassed.
+          Object.defineProperty(t, prop, {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
           reconcile(prev, snapshotSet(t));
-          return out;
-        };
-      }
-      return Reflect.get(t, prop, recv);
-    },
-    set(t, prop, value, recv) {
-      const prev = snapshotSet(t);
-      const ok = Reflect.set(t, prop, value, recv);
-      if (ok) reconcile(prev, snapshotSet(t));
-      return ok;
-    },
-    deleteProperty(t, prop) {
-      const prev = snapshotSet(t);
-      const ok = Reflect.deleteProperty(t, prop);
-      if (ok) reconcile(prev, snapshotSet(t));
-      return ok;
-    },
-  });
-  return { sheets: proxy, reattach };
+          return true;
+        }
+        const ok = Reflect.set(t, prop, value, recv);
+        if (ok) reconcile(prev, snapshotSet(t));
+        return ok;
+      },
+      deleteProperty(t, prop) {
+        const prev = snapshotSet(t);
+        const ok = Reflect.deleteProperty(t, prop);
+        if (ok) reconcile(prev, snapshotSet(t));
+        return ok;
+      },
+    } satisfies ProxyHandler<Idl.CSSStyleSheet[]>),
+  );
+  return {
+    sheets: proxy,
+    hasSheets: () => arr.length > 0,
+    isMirror: (node: unknown) => typeof node === "object" && node !== null && mirrorNodes.has(node),
+    reattach,
+  };
 }
 
 function endsWith(parent: NodeBase, tail: Set<Element>): boolean {
@@ -4029,33 +4605,111 @@ function endsWith(parent: NodeBase, tail: Set<Element>): boolean {
   }
   return true;
 }
-export const adoptedStyleSheets = makeAdoptedStyleSheets().sheets;
+const documentAdoptedStyleSheets = makeAdoptedStyleSheets();
+export const adoptedStyleSheets = documentAdoptedStyleSheets.sheets;
+// The document's mirrors are real children of <body> (or the root), so a child-list replacement
+// there removes them. Rebuild them after the replacement that removed them.
+getInternals().documentChildrenReplaced = (node) => {
+  if (!documentAdoptedStyleSheets.hasSheets()) return;
+  const doc = liveDocument();
+  if (node === doc.body || node === doc.documentElement) {
+    documentAdoptedStyleSheets.reattach();
+  }
+};
+// Replacing or removing <body> on documentElement drops the mirrors that lived inside it.
+getInternals().documentRootChildrenChanged = (node, removed) => {
+  if (!documentAdoptedStyleSheets.hasSheets()) return;
+  if (documentAdoptedStyleSheets.isMirror(removed)) return;
+  const target = node as NodeBase;
+  if (target.nodeType === 1 && target.parentNode === liveDocument()) {
+    documentAdoptedStyleSheets.reattach();
+  }
+};
 
+// A live list, as browsers return: a reference taken before a sheet is inserted sees it, so a
+// loader polling a saved `document.styleSheets` for its link ends. Contents refresh per mutation.
 function makeStyleSheetList(): ItemList<CSSStyleSheetCtor> {
+  let cached: CSSStyleSheetCtor[] | null = null;
+  let cachedSeq = -1;
+  const current = (): CSSStyleSheetCtor[] => {
+    const seq = ksState().mutationSeq | 0;
+    if (cached === null || cachedSeq !== seq) {
+      cached = collectStyleSheets();
+      cachedSeq = seq;
+    }
+    return cached;
+  };
+  const target: CSSStyleSheetCtor[] = [];
+  Object.defineProperty(target, "item", {
+    value: function item(index: unknown) {
+      const i = typeof index === "number" ? index : 0;
+      return current()[i] || null;
+    },
+    configurable: true,
+    enumerable: false,
+    writable: true,
+  });
+  const proxy = new Proxy(target, {
+    get(t, prop, receiver) {
+      if (prop === "length") return current().length;
+      if (typeof prop === "string" && /^\d+$/.test(prop)) return current()[+prop];
+      return Reflect.get(t, prop, receiver);
+    },
+    has(t, prop) {
+      if (typeof prop === "string" && /^\d+$/.test(prop)) return +prop < current().length;
+      return Reflect.has(t, prop);
+    },
+    set(t, prop, value, receiver) {
+      if (prop === "length" || (typeof prop === "string" && /^\d+$/.test(prop))) return false;
+      return Reflect.set(t, prop, value, receiver);
+    },
+    ownKeys(t) {
+      return Array.from(new Set([...current().map((_, i) => String(i)), ...Reflect.ownKeys(t)]));
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (typeof prop === "string" && /^\d+$/.test(prop)) {
+        const sheet = current()[+prop];
+        return sheet === undefined
+          ? undefined
+          : { value: sheet, writable: false, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+  });
+  // SAFETY: item is installed on the proxied Array. Verified by cssom-rule-interfaces.e2e.test.ts.
+  return proxy as ItemList<CSSStyleSheetCtor>;
+}
+
+function collectStyleSheets(): CSSStyleSheetCtor[] {
   const list: CSSStyleSheetCtor[] = [];
   try {
     const ids = Array.from(dom.querySelectorAll("style, link"));
     for (const nid of ids) {
       const node = elementFor(nid);
       if (!node) continue;
-      if (node.tagName === "LINK") {
-        const rel = (node.getAttribute("rel") || "").toLowerCase();
-        if (!rel.split(/\s+/).includes("stylesheet")) continue;
-      }
-      list.push(makeStyleSheetStub(node));
+      // styleSheetOfNode omits adopted-sheet mirrors, which are real <style>
+      // children exposed only through adoptedStyleSheets.
+      const sheet = styleSheetOfNode(node);
+      if (sheet) list.push(sheet);
     }
   } catch {}
-  Object.defineProperty(list, "item", {
-    value: function item(index: unknown) {
-      const i = typeof index === "number" ? index : 0;
-      return list[i] || null;
-    },
-    configurable: true,
-    enumerable: false,
-    writable: true,
-  });
-  // SAFETY: item is installed on this same Array. Verified by cssom-rule-interfaces.e2e.test.ts.
-  return list as ItemList<CSSStyleSheetCtor>;
+  return list;
+}
+
+// A <style>, or a <link> whose rel tokens include stylesheet. Adopted-sheet
+// mirrors are real <style> children of the root but are not its own sheets.
+function styleSheetOfNode(node: Element): CSSStyleSheetCtor | null {
+  if (node.tagName === "STYLE") {
+    return node.hasAttribute("data-ks-adopted") ? null : makeStyleSheetStub(node);
+  }
+  if (node.tagName === "LINK") {
+    const rel = (node.getAttribute("rel") || "").toLowerCase();
+    if (!rel.split(/\s+/).includes("stylesheet")) return null;
+    // A disabled link's sheet is not associated with the document, so it is
+    // absent from styleSheets until the attribute is removed again.
+    return node.hasAttribute("disabled") ? null : makeStyleSheetStub(node);
+  }
+  return null;
 }
 
 function validateToken(token: unknown, fnName: string): string {
@@ -4481,6 +5135,7 @@ export {
   DOMTokenListCls,
   CSSRuleInterface,
   CSSStyleSheetCtor,
+  CSSContainerRuleCls,
   styleSheetFields,
   CSSOM_GLOBALS,
   NamedNodeMapCls,

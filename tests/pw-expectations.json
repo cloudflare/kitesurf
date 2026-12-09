@@ -36,8 +36,8 @@
     "reason": "Error: expect(received).toContain(expected) // indexOf"
   },
   "elementhandle-click.spec.ts::should work for Shadow DOM v1": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-click.spec.ts::should work for TextNodes": {
     "expected": "SKIP",
@@ -47,17 +47,13 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "elementhandle-convenience.spec.ts::textContent should work on ShadowRoot": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "elementhandle-misc.spec.ts::should hover": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-misc.spec.ts::should hover when Node is removed": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-misc.spec.ts::should select single option": {
     "expected": "FAIL",
@@ -128,20 +124,19 @@
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "elementhandle-select-text.spec.ts::should select input": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS"
   },
   "elementhandle-select-text.spec.ts::should select textarea": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "elementhandle-type.spec.ts::should work with number input": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "elementhandle-wait-for-element-state.spec.ts::should wait for stable position": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "eval-on-selector-all.spec.ts::should support * capture": {
     "expected": "FAIL",
@@ -380,12 +375,12 @@
     "reason": "times out"
   },
   "locator-misc-1.spec.ts::should hover @smoke": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "locator-misc-1.spec.ts::should hover when Node is removed": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "locator-misc-1.spec.ts::should select single option": {
     "expected": "FAIL",
@@ -408,8 +403,8 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "locator-misc-2.spec.ts::should select textarea": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "locator-misc-2.spec.ts::should take screenshot": {
     "expected": "SKIP",
@@ -436,16 +431,16 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-add-init-script.spec.ts::should remove init script after dispose": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-add-locator-handler.spec.ts::should work when owner frame detaches": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-add-locator-handler.spec.ts::should work with locator.hover()": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-add-locator-handler.spec.ts::should work with toHaveScreenshot": {
     "expected": "SKIP",
@@ -567,10 +562,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-basic.spec.ts::page.press should work for Enter": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'text')"
-  },
   "page-basic.spec.ts::should have sane user agent": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -602,10 +593,6 @@
   "page-click-scroll.spec.ts::should scroll into view element in iframe": {
     "expected": "FAIL",
     "reason": "TimeoutError: locator.click: Timeout 5000ms exceeded."
-  },
-  "page-click-timeout-4.spec.ts::should timeout waiting for stable position": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
   },
   "page-click.spec.ts::ensure events are dispatched in the individual tasks": {
     "expected": "SKIP",
@@ -696,8 +683,8 @@
     "reason": "Error: frame.goto: Frame was detached"
   },
   "page-click.spec.ts::should not wait with noAutoWaiting 2": {
-    "expected": "FAIL",
-    "reason": "TypeError: Cannot read properties of undefined (reading 'message')"
+    "expected": "PASS",
+    "reason": null
   },
   "page-click.spec.ts::should report nice error when element is detached and force-clicked": {
     "expected": "FAIL",
@@ -836,16 +823,16 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-emulate-media.spec.ts::should change the actual colors in css": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-emulate-media.spec.ts::should default to light": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-emulate-media.spec.ts::should emulate colorScheme should work @smoke": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-emulate-media.spec.ts::should emulate contrast ": {
     "expected": "FAIL",
@@ -868,8 +855,8 @@
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
   "page-emulate-media.spec.ts::should work during navigation": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
+    "expected": "PASS",
+    "reason": null
   },
   "page-evaluate-callback.spec.ts::should work in a child frame": {
     "expected": "FAIL",
@@ -899,14 +886,6 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-evaluate.spec.ts::should not throw an error when evaluation does a synchronous navigation and returns an object": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Execution context was destroyed, most likely because of a navigation."
-  },
-  "page-evaluate.spec.ts::should not throw an error when evaluation does a synchronous navigation and returns undefined": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Execution context was destroyed, most likely because of a navigation."
-  },
   "page-evaluate.spec.ts::should not use Array.prototype.toJSON when evaluating": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
@@ -914,10 +893,6 @@
   "page-evaluate.spec.ts::should simulate a user gesture": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-evaluate.spec.ts::should throw a nice error after a navigation": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Execution context was destroyed, most likely because of a navigation."
   },
   "page-evaluate.spec.ts::should throw for too deep reference chain": {
     "expected": "FAIL",
@@ -1275,10 +1250,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-history.spec.ts::page.reload should work with data url": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
-  },
   "page-history.spec.ts::regression test for issue 20791": {
     "expected": "SKIP",
     "reason": "fails slowly (11s): Error: expect(received).toEqual(expected) // deep equality"
@@ -1287,19 +1258,11 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-keyboard.spec.ts::insertText should only emit input event": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
   "page-keyboard.spec.ts::should close dialog on Escape key press in contenteditable": {
     "expected": "FAIL",
     "reason": "Error: locator.evaluate: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
   },
   "page-keyboard.spec.ts::should dispatch key events in separate tasks": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "page-keyboard.spec.ts::should emit keydown, keypress, textInput and input when typing a character": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },
@@ -1323,45 +1286,9 @@
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
-  "page-keyboard.spec.ts::should press Enter": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should press plus": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should press shift plus": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should report shiftKey": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should send a character with insertText": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should send proper codes while typing": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should send proper codes while typing with shift": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-keyboard.spec.ts::should shift raw codes": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-keyboard.spec.ts::should support MacOS shortcuts": {
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
-  },
-  "page-keyboard.spec.ts::should support plus-separated modifiers": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-keyboard.spec.ts::should support simple copy-pasting": {
     "expected": "FAIL",
@@ -1374,10 +1301,6 @@
   "page-keyboard.spec.ts::should support undo-redo": {
     "expected": "SKIP",
     "reason": "fails slowly (11s): Error: expect(locator).toHaveText(expected) failed"
-  },
-  "page-keyboard.spec.ts::should type all kinds of characters": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "page-keyboard.spec.ts::should type emoji into an iframe": {
     "expected": "SKIP",
@@ -1412,16 +1335,16 @@
     "reason": "times out"
   },
   "page-mouse.spec.ts::should trigger hover state": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "page-mouse.spec.ts::should trigger hover state on disabled button": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "page-mouse.spec.ts::should trigger hover state with removed window.Node": {
-    "expected": "FAIL",
-    "reason": "Error: page.evaluate: Error: TypeError: cannot read properties of null (reading 'id') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "page-mouse.spec.ts::should tween mouse movement": {
     "expected": "FAIL",
@@ -1695,10 +1618,6 @@
     "expected": "FAIL",
     "reason": "SyntaxError: Unexpected token '<', \"<!doctype \"... is not valid JSON"
   },
-  "page-request-fulfill.spec.ts::should fulfill with unuassigned status codes": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
   "page-request-fulfill.spec.ts::should not modify the headers sent to the server": {
     "expected": "FAIL",
     "reason": "Error: page.evaluate: TypeError: Failed to fetch"
@@ -1719,10 +1638,6 @@
     "expected": "SKIP",
     "reason": "skipped upstream for chromium"
   },
-  "page-request-intercept.spec.ts::should not follow redirects when maxRedirects is set to 0 in route.fetch": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
-  },
   "page-route.spec.ts::should be abortable": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
@@ -1742,10 +1657,6 @@
   "page-route.spec.ts::should not override cookie header": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
-  },
-  "page-route.spec.ts::should not support ? in glob pattern": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
   },
   "page-route.spec.ts::should not throw \"Invalid Interception Id\" if the request was cancelled": {
     "expected": "SKIP",
@@ -2000,8 +1911,7 @@
     "reason": "Error: page.selectOption: Error: TypeError: not a constructor"
   },
   "page-set-content.spec.ts::content() should throw nice error during navigation": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
+    "expected": "PASS"
   },
   "page-set-content.spec.ts::should handle timeout properly": {
     "expected": "FAIL",
@@ -2012,24 +1922,19 @@
     "reason": "times out"
   },
   "page-set-content.spec.ts::should work @smoke": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with commit": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
-  },
-  "page-set-content.spec.ts::should work with doctype": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with domcontentloaded": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "page-set-content.spec.ts::should work with HTML 4 doctype": {
-    "expected": "FAIL",
-    "reason": "Error: page.content: Error: TypeError: not a callable function (callee=undefined, in fn '') (unknown at :1:52)"
+    "expected": "PASS"
   },
   "page-set-input-files.spec.ts::should detect mime type": {
     "expected": "FAIL",
@@ -2155,10 +2060,6 @@
     "expected": "SKIP",
     "reason": "times out"
   },
-  "page-wait-for-selector-2.spec.ts::should not consider visible when zero-sized": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toContain(expected) // indexOf"
-  },
   "page-wait-for-selector-2.spec.ts::should run in specified frame xpath": {
     "expected": "SKIP",
     "reason": "times out"
@@ -2204,8 +2105,8 @@
     "reason": "Error: locator.isEditable: Error: Error: strict mode violation: locator('div') resolved to 2 elements:"
   },
   "retarget.spec.ts::should check the box outside shadow dom label": {
-    "expected": "FAIL",
-    "reason": "Error: page.check: Error: Error: Not a checkbox or radio button (unknown at :1:52)"
+    "expected": "PASS",
+    "reason": null
   },
   "retarget.spec.ts::should not retarget anchor into parent label": {
     "expected": "FAIL",
@@ -2308,12 +2209,12 @@
     "reason": "fails slowly (30s): Error: expect(locator).toHaveAttribute(expected) failed"
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and for": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByLabel should work with ancestor label and multiple controls": {
-    "expected": "FAIL",
-    "reason": "Error: locator.evaluate: Error: Error: strict mode violation: getByLabel('Name') resolved to 2 elements:"
+    "expected": "PASS",
+    "reason": null
   },
   "selectors-get-by.spec.ts::getByText should work": {
     "expected": "FAIL",
@@ -2332,10 +2233,6 @@
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
   },
   "selectors-role.spec.ts::should filter hidden, unless explicitly asked for": {
-    "expected": "FAIL",
-    "reason": "Error: expect(received).toEqual(expected) // deep equality"
-  },
-  "selectors-role.spec.ts::should support checked": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toEqual(expected) // deep equality"
   },

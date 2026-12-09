@@ -16,9 +16,16 @@ import {
 import { activateFormButton, resolveFormOwner } from "./listed.js";
 import { installValidityMixin, type ValidityMember } from "./validity.js";
 import { labelsForControl } from "./labelable.js";
-import { activationBehavior } from "../element.js";
+import { elementWithIdInTree } from "../html-tag.js";
+import { activationBehavior, Element } from "../element.js";
+import {
+  clearExplicitElement,
+  getExplicitElement,
+  setExplicitElement,
+} from "../explicit-elements.js";
 import { HTMLElement } from "../html-element.js";
 import { HTMLInputElement } from "./input.js";
+import { HTMLSelectElement } from "./select.js";
 import type { HTMLFormElement } from "./form.js";
 
 const BUTTON_TYPES = new Set(["submit", "reset", "button"]);
@@ -40,9 +47,13 @@ class HTMLButtonElement extends HTMLElement implements Idl.HTMLButtonElement {
   get type() {
     const raw = (this.getAttribute("type") || "").toLowerCase();
     if (BUTTON_TYPES.has(raw)) return raw;
+    // The Auto state is a submit button only without command or commandfor and outside <select>.
+    // https://html.spec.whatwg.org/#dom-button-type
     if (this.hasAttribute("command") || this.hasAttribute("commandfor")) {
       return "button";
     }
+    const parent = this.parentNode;
+    if (parent instanceof HTMLSelectElement) return "button";
     return "submit";
   }
   set type(v) {
@@ -127,15 +138,53 @@ class HTMLButtonElement extends HTMLElement implements Idl.HTMLButtonElement {
 }
 installValidityMixin(HTMLButtonElement);
 
-const popoverTargets = new WeakMap<object, Idl.Element | null>();
+// The content attribute is the source of truth: setting the IDL attribute stores the target and
+// writes an empty attribute, and any later attribute mutation replaces it.
+// https://html.spec.whatwg.org/multipage/common-dom-interfaces.html
+// #reflecting-content-attributes-in-idl-attributes:element
+function popoverTargetFromAttribute(el: Idl.Element): Idl.Element | null {
+  const explicit = getExplicitElement(el, "popovertarget");
+  if (explicit) {
+    // Element's attribute steps clear the reference, so a non-empty attribute here came
+    // through a path they do not cover, such as an Attr node write.
+    if (el.getAttribute("popovertarget") === "") return explicit;
+    clearExplicitElement(el, "popovertarget");
+  }
+  let raw: string | null;
+  try {
+    raw = el.getAttribute("popovertarget");
+  } catch {
+    return null;
+  }
+  if (raw == null || raw === "") return null;
+  const found = elementWithIdInTree(el, raw);
+  return found && found.nodeType === ELEMENT_NODE ? found : null;
+}
+
 for (const cls of [HTMLInputElement, HTMLButtonElement]) {
   defineAttribute(cls.prototype, "popoverTargetElement", {
     get() {
-      return popoverTargets.get(this) ?? null;
+      return popoverTargetFromAttribute(this);
     },
     // The value is not checked to be an Element, only to have nodeType 1.
     set(v) {
-      popoverTargets.set(this, v && v.nodeType === ELEMENT_NODE ? v : null);
+      if (v == null || v.nodeType !== ELEMENT_NODE) {
+        clearExplicitElement(this, "popovertarget");
+        this.removeAttribute("popovertarget");
+        return;
+      }
+      if (v instanceof Element) {
+        // Write the attribute first: Element's attribute steps clear the explicit reference.
+        this.setAttribute("popovertarget", "");
+        setExplicitElement(this, "popovertarget", v);
+        return;
+      }
+      // A wrapper that is not an Element still resolves through its ID.
+      let id = "";
+      try {
+        id = v.getAttribute("id") || "";
+      } catch {}
+      this.setAttribute("popovertarget", id);
     },
   });
   defineReflectedEnumWithDefaults(

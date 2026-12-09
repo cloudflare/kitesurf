@@ -36,12 +36,6 @@ export function enterMethodScope(meta: ReceivedMeta): void {
     set_ks_trace_parent(traceParent);
   } catch {}
   updateClockFloor(meta.t);
-
-  // Upgrade callbacks before parked I/O; connected callbacks can start requests.
-  try {
-    state.drainCustomElementUpgrades?.();
-  } catch {}
-
   drainDeferParked();
 }
 
@@ -51,6 +45,7 @@ export const PAGE_SCRIPT_METHODS: PageScriptArgBuilders = {
   unload: (): MethodArguments<"unload"> => [],
   drainConsole: (): MethodArguments<"drainConsole"> => [],
   syncCookies: (params): MethodArguments<"syncCookies"> => [params.cookies],
+  webStorage: (params): MethodArguments<"webStorage"> => [params],
   installBindings: (params): MethodArguments<"installBindings"> => [params.names],
   installIframeContent: (params): MethodArguments<"installIframeContent"> => [params],
   iframeInstallsSettled: (): MethodArguments<"iframeInstallsSettled"> => [],
@@ -81,6 +76,7 @@ export const PAGE_SCRIPT_METHODS: PageScriptArgBuilders = {
     params.type,
     params.init ?? {},
   ],
+  insertText: (params): MethodArguments<"insertText"> => [params.text],
 };
 
 export async function invokeSessionMethod<M extends PageScriptMethod>(

@@ -10,8 +10,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyrender::{Glyph as AnyGlyph, NormalizedCoord, PaintRef, RenderContext};
-use kurbo::{Affine, PathEl, Rect, Shape, Stroke};
+use anyrender::{
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, MaskMode, NonUniformRoundedRect,
+    NormalizedCoord, Paint, PaintRef, RenderContext,
+};
+use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Compose, Fill as PenikoFill, Mix, StyleRef};
 
 use krilla::blend::BlendMode as KrillaBlendMode;
@@ -38,14 +41,27 @@ pub struct KrillaPaintScene<'a, 'b> {
     surface: &'a mut Surface<'b>,
     font_cache: HashMap<FontKey, CachedFont>,
     layer_pops: Vec<u32>,
+    /// One entry per open layer: whether it is a mask layer. PDF cannot mask what is already
+    /// on the page, so a mask layer's content is dropped and the masked content prints unmasked.
+    mask_layers: Vec<bool>,
+    mask_depth: u32,
+    pending_text: String,
+    pending_text_ranges: Vec<std::ops::Range<usize>>,
+    /// The page stripe in scene space, so pattern fallbacks skip tiles the page clips away.
+    cull_rect: Option<kurbo::Rect>,
 }
 
 impl<'a, 'b> KrillaPaintScene<'a, 'b> {
-    pub fn new(surface: &'a mut Surface<'b>) -> Self {
+    pub fn new(surface: &'a mut Surface<'b>, cull_rect: Option<kurbo::Rect>) -> Self {
         Self {
             surface,
             font_cache: HashMap::new(),
             layer_pops: Vec::with_capacity(16),
+            mask_layers: Vec::with_capacity(16),
+            mask_depth: 0,
+            pending_text: String::new(),
+            pending_text_ranges: Vec::new(),
+            cull_rect,
         }
     }
 
@@ -66,7 +82,7 @@ impl<'a, 'b> KrillaPaintScene<'a, 'b> {
 
 struct CachedFont {
     font: KrillaFont,
-    gid_to_char: HashMap<u32, char>,
+    gid_to_char: std::rc::Rc<HashMap<u32, char>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -93,6 +109,25 @@ impl RenderContext for KrillaPaintScene<'_, '_> {}
 impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
     fn reset(&mut self) {}
 
+    fn wants_glyph_text(&self) -> bool {
+        true
+    }
+
+    // Krilla writes ToUnicode entries, `/ActualText` and `/ReversedChars` from these ranges.
+    // A run without them falls back to the font's reverse cmap, which loses shaped forms.
+    fn glyph_text(&mut self, text: &str, glyph_ranges: &[std::ops::Range<usize>]) {
+        self.pending_text.clear();
+        self.pending_text_ranges.clear();
+        if glyph_ranges.iter().all(|r| text.get(r.clone()).is_some()) {
+            self.pending_text.push_str(text);
+            self.pending_text_ranges.extend(
+                glyph_ranges
+                    .iter()
+                    .map(|r| trim_bidi_controls(text, r.clone())),
+            );
+        }
+    }
+
     fn push_layer(
         &mut self,
         fill: PenikoFill,
@@ -117,6 +152,7 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         }
         pops += self.push_clip(fill, _transform, clip);
         self.layer_pops.push(pops);
+        self.mask_layers.push(false);
     }
 
     fn push_clip_layer(&mut self, fill: PenikoFill, transform: Affine, clip: &impl Shape) {
@@ -124,9 +160,25 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         // makes rounded `<img>` boxes square in PDFs while raster keeps the corners.
         let pops = self.push_clip(fill, transform, clip);
         self.layer_pops.push(pops);
+        self.mask_layers.push(false);
+    }
+
+    fn push_mask_layer(
+        &mut self,
+        _fill: PenikoFill,
+        _mode: MaskMode,
+        _transform: Affine,
+        _clip: &impl Shape,
+    ) {
+        self.layer_pops.push(0);
+        self.mask_layers.push(true);
+        self.mask_depth += 1;
     }
 
     fn pop_layer(&mut self) {
+        if self.mask_layers.pop() == Some(true) {
+            self.mask_depth -= 1;
+        }
         let n = self.layer_pops.pop().unwrap_or(0);
         for _ in 0..n {
             self.surface.pop();
@@ -138,10 +190,27 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         style: &Stroke,
         transform: Affine,
         brush: impl Into<PaintRef<'p>>,
-        _brush_transform: Option<Affine>,
+        brush_transform: Option<Affine>,
         shape: &impl Shape,
+        _anti_aliasing: AntiAliasing,
     ) {
+        if self.mask_depth > 0 {
+            return;
+        }
         let paint_ref: PaintRef<'p> = brush.into();
+        if let Paint::Pattern(pattern) = paint_ref {
+            let cull_rect = self.cull_rect;
+            anyrender::stroke_pattern_tiles(
+                self,
+                pattern,
+                style,
+                transform,
+                brush_transform,
+                shape,
+                cull_rect,
+            );
+            return;
+        }
         let color = paint_ref_to_solid_color(&paint_ref);
 
         let pushed_transform = if !affine_is_identity(transform) {
@@ -178,10 +247,27 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         style: PenikoFill,
         transform: Affine,
         brush: impl Into<PaintRef<'p>>,
-        _brush_transform: Option<Affine>,
+        brush_transform: Option<Affine>,
         shape: &impl Shape,
+        _anti_aliasing: AntiAliasing,
     ) {
+        if self.mask_depth > 0 {
+            return;
+        }
         let paint_ref: PaintRef<'p> = brush.into();
+        if let Paint::Pattern(pattern) = paint_ref {
+            let cull_rect = self.cull_rect;
+            anyrender::fill_pattern_tiles(
+                self,
+                pattern,
+                style,
+                transform,
+                brush_transform,
+                shape,
+                cull_rect,
+            );
+            return;
+        }
 
         let pushed_transform = if !affine_is_identity(transform) {
             self.surface.push_transform(&affine_to_krilla(transform));
@@ -235,23 +321,49 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         &'s mut self,
         font: &'p peniko::FontData,
         font_size: f32,
-        _hint: bool,
+        hint: bool,
         normalized_coords: &'p [NormalizedCoord],
-        _embolden: kurbo::Vec2,
-        _style: impl Into<StyleRef<'p>>,
+        embolden: kurbo::Vec2,
+        style: impl Into<StyleRef<'p>>,
         brush: impl Into<PaintRef<'p>>,
         brush_alpha: f32,
         transform: Affine,
         glyph_transform: Option<Affine>,
         glyphs: impl Iterator<Item = AnyGlyph> + Clone,
+        _anti_aliasing: AntiAliasing,
     ) {
+        // Text given for this run applies to it alone.
+        let source_text = std::mem::take(&mut self.pending_text);
+        let mut source_ranges = std::mem::take(&mut self.pending_text_ranges);
+        if self.mask_depth > 0 {
+            return;
+        }
+        let paint_ref: PaintRef<'p> = brush.into();
+        if let Paint::Pattern(pattern) = paint_ref {
+            let cull_rect = self.cull_rect;
+            anyrender::draw_glyphs_pattern_tiles(
+                self,
+                pattern,
+                font,
+                font_size,
+                hint,
+                normalized_coords,
+                embolden,
+                style,
+                brush_alpha,
+                transform,
+                glyph_transform,
+                glyphs,
+                cull_rect,
+            );
+            return;
+        }
         let (krilla_font, gid_to_char) =
             match get_or_register_font(&mut self.font_cache, font, normalized_coords) {
                 Some(c) => (c.font.clone(), c.gid_to_char.clone()),
                 None => return,
             };
 
-        let paint_ref: PaintRef<'p> = brush.into();
         let mut color = paint_ref_to_solid_color(&paint_ref);
         color.a = ((color.a as f32) * brush_alpha.clamp(0.0, 1.0)).round() as u8;
 
@@ -283,7 +395,18 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         let n = collected.len();
         let mut krilla_glyphs: Vec<KrillaGlyph> = Vec::with_capacity(n);
 
-        let mut text_buf = String::with_capacity(n);
+        let has_source = source_ranges.len() == n;
+        if has_source {
+            let gids: Vec<u32> = collected.iter().map(|g| g.id).collect();
+            map_clusters_to_widest_glyph(&mut source_ranges, &gids, |gids| {
+                glyph_advances(font, normalized_coords, gids)
+            });
+        }
+        let mut text_buf = if has_source {
+            source_text
+        } else {
+            String::with_capacity(n)
+        };
 
         for i in 0..n {
             let g = &collected[i];
@@ -294,7 +417,9 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             } else {
                 (0.0, 0.0)
             };
-            let text_range = if let Some(ch) = gid_to_char.get(&g.id) {
+            let text_range = if has_source {
+                source_ranges[i].clone()
+            } else if let Some(ch) = gid_to_char.get(&g.id) {
                 let start = text_buf.len();
                 text_buf.push(*ch);
                 start..text_buf.len()
@@ -333,12 +458,112 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
     fn draw_box_shadow(
         &mut self,
         _transform: Affine,
-        _rect: Rect,
-        _brush: Color,
-        _radius: f64,
+        _box_shape: &NonUniformRoundedRect,
+        _offset: Vec2,
+        _spread: f64,
         _std_dev: f64,
+        _color: Color,
+        _kind: BoxShadowKind,
     ) {
     }
+}
+
+/// Gives a multi-glyph cluster's text to its widest glyph and an empty range to the rest, as
+/// Chrome does, so Krilla needs no `/ActualText` span that drops `/ReversedChars` from an RTL
+/// run (an Arabic ب is a dot and a base). Mapping the base leaves no gap for extractors that
+/// place text by glyph geometry.
+fn map_clusters_to_widest_glyph(
+    ranges: &mut [std::ops::Range<usize>],
+    gids: &[u32],
+    advances: impl FnOnce(&[u32]) -> Vec<f32>,
+) {
+    let has_cluster = ranges.windows(2).any(|w| w[0] == w[1] && !w[0].is_empty());
+    if !has_cluster {
+        return;
+    }
+    let advances = advances(gids);
+    let rtl = ranges[0].start > ranges[ranges.len() - 1].start;
+    let mut split: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < ranges.len() {
+        let cluster = ranges[i].clone();
+        let mut end = i + 1;
+        while end < ranges.len() && ranges[end] == cluster {
+            end += 1;
+        }
+        if end - i > 1 && !cluster.is_empty() {
+            let mut carrier = i;
+            for j in i + 1..end {
+                if advances.get(j) > advances.get(carrier) {
+                    carrier = j;
+                }
+            }
+            // Empty ranges sit on the side that keeps the run's ranges monotonic, so an RTL
+            // run still reads as reversed.
+            split.clear();
+            split.extend((i..end).map(|j| {
+                if j == carrier {
+                    return cluster.clone();
+                }
+                let edge = if (j < carrier) == rtl {
+                    cluster.end
+                } else {
+                    cluster.start
+                };
+                edge..edge
+            }));
+            // Krilla spans adjacent glyphs with equal ranges, empty ones included, so keep the
+            // cluster whole (one span with its text) when the split would put two side by side.
+            let left = i.checked_sub(1).map(|j| &ranges[j]);
+            let right = ranges.get(end);
+            let side_by_side = left
+                .into_iter()
+                .chain(split.iter())
+                .chain(right)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|w| w[0].is_empty() && w[0] == w[1]);
+            if !side_by_side {
+                ranges[i..end].clone_from_slice(&split);
+            }
+        }
+        i = end;
+    }
+}
+
+/// The font's advance width of each glyph, in font units, at the given variation coordinates.
+fn glyph_advances(font: &peniko::FontData, coords: &[NormalizedCoord], gids: &[u32]) -> Vec<f32> {
+    let Ok(font_ref) = FontRef::from_index(font.data.data(), font.index) else {
+        return vec![0.0; gids.len()];
+    };
+    let coords: Vec<skrifa::instance::NormalizedCoord> = coords
+        .iter()
+        .map(|c| skrifa::instance::NormalizedCoord::from_bits(*c))
+        .collect();
+    let metrics = font_ref.glyph_metrics(
+        skrifa::instance::Size::unscaled(),
+        skrifa::instance::LocationRef::new(&coords),
+    );
+    gids.iter()
+        .map(|&gid| {
+            metrics
+                .advance_width(skrifa::GlyphId::new(gid))
+                .unwrap_or(0.0)
+        })
+        .collect()
+}
+
+/// Narrows `range` past the bidi controls at its ends. Layout inserts them for `dir` and
+/// `unicode-bidi`; they are not page text, so their glyphs map to nothing.
+fn trim_bidi_controls(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let is_control = |c: char| {
+        matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}')
+            || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    let slice = &text[range.clone()];
+    let start = range.start + (slice.len() - slice.trim_start_matches(is_control).len());
+    let end = range.end - (slice.len() - slice.trim_end_matches(is_control).len());
+    start..end.max(start)
 }
 
 fn affine_is_identity(a: Affine) -> bool {
@@ -510,7 +735,7 @@ fn get_or_register_font<'c>(
             key.clone(),
             CachedFont {
                 font: kfont,
-                gid_to_char,
+                gid_to_char: std::rc::Rc::new(gid_to_char),
             },
         );
     }
@@ -559,23 +784,6 @@ pub(crate) fn push_page_clip(surface: &mut Surface<'_>, width: f32, stripe_heigh
     if let Some(path) = pb.finish() {
         surface.push_clip_path(&path, &KrillaFillRule::NonZero);
     }
-}
-
-pub(crate) fn content_box(
-    paper_width: u32,
-    paper_height: u32,
-    margin_top: u32,
-    margin_right: u32,
-    margin_bottom: u32,
-    margin_left: u32,
-) -> (u32, u32, u32, u32) {
-    let ml = margin_left.min(paper_width.saturating_sub(1));
-    let mr = margin_right.min(paper_width.saturating_sub(ml).saturating_sub(1));
-    let mt = margin_top.min(paper_height.saturating_sub(1));
-    let mb = margin_bottom.min(paper_height.saturating_sub(mt).saturating_sub(1));
-    let width = paper_width.saturating_sub(ml).saturating_sub(mr).max(1);
-    let height = paper_height.saturating_sub(mt).saturating_sub(mb).max(1);
-    (ml, mt, width, height)
 }
 
 pub(crate) fn paint_white_background(

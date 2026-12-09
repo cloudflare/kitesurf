@@ -416,6 +416,14 @@ struct Request {
     checked: Vec<(u32, bool)>,
     #[serde(default)]
     selected: Vec<(u32, bool)>,
+    /// The focused element and its ancestors, innermost first, as external node ids: Chrome
+    /// ignores aria-hidden on each of them.
+    #[serde(default)]
+    focus_path: Vec<u32>,
+    /// Elements with their own listener or handler attribute for an event a click fires, which
+    /// the tree marks clickable.
+    #[serde(default)]
+    clickable: Vec<u32>,
 }
 
 fn default_fetch_relatives() -> bool {
@@ -456,6 +464,13 @@ struct Inherited {
     text_hidden: bool,
     layout_table: bool,
     list_depth: usize,
+    /// Enclosing `<fieldset disabled>` elements that disable this node, counted so the first
+    /// `<legend>` of one escapes only that fieldset, as HTML's disabled-ancestor rule says.
+    disabled_fieldsets: u32,
+    /// A `<select disabled>` or `<optgroup disabled>` holding this node: its options read as
+    /// disabled but stay focusable, which is what Chrome reports.
+    disabled_choice: bool,
+    aria_disabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -485,6 +500,8 @@ struct AxIndex {
     values: HashMap<u32, FormValue>,
     checked: HashMap<u32, bool>,
     selected: HashMap<u32, bool>,
+    focus_path: HashSet<u32>,
+    clickable: HashSet<u32>,
     base_url: String,
     root_ax: Option<NodeId>,
 }
@@ -494,6 +511,9 @@ struct Context<'a> {
     req: &'a Request,
     handles: RefCell<&'a mut NodeHandleMap>,
     index: &'a AxIndex,
+    /// The document's dropped aria-hidden marks (`DomHandle::ax_discarded_aria_hidden`), which
+    /// outlive this tree so that a mark stays dropped once focus moves on.
+    discarded_aria_hidden: &'a RefCell<HashSet<u32>>,
 }
 
 fn tag(node: &Node) -> String {
@@ -554,6 +574,8 @@ impl AxIndex {
                 .collect(),
             checked: req.checked.iter().copied().collect(),
             selected: req.selected.iter().copied().collect(),
+            focus_path: req.focus_path.iter().copied().collect(),
+            clickable: req.clickable.iter().copied().collect(),
             base_url: req.url.clone(),
             root_ax: None,
         };
@@ -645,12 +667,14 @@ impl<'a> Context<'a> {
         req: &'a Request,
         handles: &'a mut NodeHandleMap,
         index: &'a AxIndex,
+        discarded_aria_hidden: &'a RefCell<HashSet<u32>>,
     ) -> Self {
         Self {
             doc,
             req,
             handles: RefCell::new(handles),
             index,
+            discarded_aria_hidden,
         }
     }
 
@@ -744,7 +768,13 @@ pub(crate) fn build_json(dom: &DomHandle, request_json: &str) -> Result<String, 
         visibility.display_none.into_iter().collect(),
         visibility.invisible.into_iter().collect(),
     );
-    let context = Context::new(doc.as_ref(), &request, &mut handles, &index);
+    let context = Context::new(
+        doc.as_ref(),
+        &request,
+        &mut handles,
+        &index,
+        &dom.ax_discarded_aria_hidden,
+    );
     let mut count = ByteCount::default();
     context.write_reply(&mut count);
     let mut result = String::with_capacity(count.0);
@@ -869,7 +899,13 @@ impl AxJsonStream {
             return false;
         };
         let mut handles = dom.node_handles.borrow_mut();
-        let context = Context::new(doc.as_ref(), &self.request, &mut handles, &self.index);
+        let context = Context::new(
+            doc.as_ref(),
+            &self.request,
+            &mut handles,
+            &self.index,
+            &dom.ax_discarded_aria_hidden,
+        );
         self.traversal.fill(&context, &mut self.sink, want, last)
     }
 
@@ -1211,7 +1247,13 @@ pub(crate) fn start_accessibility_with_budget(
         visibility.invisible.into_iter().collect(),
     );
     let mut handles = dom.node_handles.borrow_mut();
-    let context = Context::new(doc.as_ref(), &request, &mut handles, &index);
+    let context = Context::new(
+        doc.as_ref(),
+        &request,
+        &mut handles,
+        &index,
+        &dom.ax_discarded_aria_hidden,
+    );
     let mut measure = MeasureSink::new(key, budget);
     context.write_reply(&mut measure);
     if measure.bytes > budget {
@@ -1357,6 +1399,24 @@ struct Property {
 impl Property {
     fn new(name: &'static str, value: Value) -> Self {
         Self { name, value }
+    }
+}
+
+/// Chrome sends one entry per property name, and each site above pushes the winner last: the
+/// native state after `aria-*` for checked, disabled, required and readonly, `aria-level` after
+/// the tag's own level, and the ARIA value where Core-AAM keeps it (valuemin, valuemax, selected).
+fn keep_last_of_each(properties: &mut Vec<Property>) {
+    let mut index = 0;
+    while index < properties.len() {
+        let name = properties[index].name;
+        if properties[index + 1..]
+            .iter()
+            .any(|later| later.name == name)
+        {
+            properties.remove(index);
+        } else {
+            index += 1;
+        }
     }
 }
 
@@ -1521,6 +1581,15 @@ fn implicit_role(node: &Node, name: &str) -> &'static str {
         "tr" => "row",
         _ => "generic",
     }
+}
+
+// Only form controls carry a disabled state; a disabling ancestor says nothing about the text and
+// generic boxes between them, which Chrome leaves unmarked.
+fn takes_disabled(name: &str) -> bool {
+    matches!(
+        name,
+        "input" | "textarea" | "select" | "button" | "option" | "optgroup" | "fieldset"
+    )
 }
 
 fn focusable(node: &Node, name: &str) -> bool {
@@ -1919,11 +1988,18 @@ impl Context<'_> {
             .map(|v| string_value("string", v))
     }
 
-    fn properties(&self, node: &Node, name: &str, role: &str, depth: usize) -> Vec<Property> {
+    fn properties(
+        &self,
+        node: &Node,
+        name: &str,
+        role: &str,
+        inherited: Inherited,
+    ) -> Vec<Property> {
         let mut properties = Vec::new();
-        self.identity_properties(&mut properties, node, name, role, depth);
-        self.state_properties(&mut properties, node, name);
+        self.identity_properties(&mut properties, node, name, role, inherited);
+        self.state_properties(&mut properties, node, name, inherited);
         self.value_properties(&mut properties, node, name);
+        keep_last_of_each(&mut properties);
         properties
     }
 
@@ -1934,8 +2010,9 @@ impl Context<'_> {
         node: &Node,
         name: &str,
         role: &str,
-        depth: usize,
+        inherited: Inherited,
     ) {
+        let depth = inherited.list_depth;
         if name.len() == 2 && name.starts_with('h') {
             if let Some(level @ b'1'..=b'6') = name.as_bytes().get(1).copied() {
                 out.push(Property::new(
@@ -1970,11 +2047,22 @@ impl Context<'_> {
             out.push(Property::new("url", string_value("string", url)));
         }
 
-        if focusable(node, name) {
+        // A disabled fieldset takes focus from its descendants; aria-disabled does not, and an
+        // option keeps the focusability its own select decides (option_focusable).
+        let is_focusable = match name {
+            "option" => self.option_focusable(node),
+            _ => inherited.disabled_fieldsets == 0 && focusable(node, name),
+        };
+        if is_focusable {
             out.push(Property::new(
                 "focusable",
                 bool_value("booleanOrUndefined", true),
             ));
+        }
+        // html and body are skipped: pages hang delegated listeners there, and a clickable root
+        // claims every click. A framework's root container (React's div#root) is still flagged.
+        if !matches!(name, "html" | "body") && self.index.clickable.contains(&self.id(node.id())) {
+            out.push(Property::new("clickable", bool_value("boolean", true)));
         }
 
         if let Some(key) = attr(node, "accesskey").filter(|value| !value.is_empty()) {
@@ -1988,7 +2076,13 @@ impl Context<'_> {
     }
 
     /// ARIA and HTML state flags, in the order the protocol serializes them.
-    fn state_properties(&self, out: &mut Vec<Property>, node: &Node, name: &str) {
+    fn state_properties(
+        &self,
+        out: &mut Vec<Property>,
+        node: &Node,
+        name: &str,
+        inherited: Inherited,
+    ) {
         for (property, aria) in [
             ("expanded", "aria-expanded"),
             ("disabled", "aria-disabled"),
@@ -2020,6 +2114,17 @@ impl Context<'_> {
                 }
             }
         }
+        // Chrome reports the state the element is in, not only the attribute it carries: a
+        // disabled fieldset, select or optgroup disables what it holds, and so does aria-disabled.
+        let inherited_disabled = inherited.disabled_fieldsets > 0
+            || (inherited.disabled_choice && matches!(name, "option" | "optgroup"))
+            || inherited.aria_disabled;
+        if inherited_disabled && attr(node, "disabled").is_none() && takes_disabled(name) {
+            out.push(Property::new("disabled", bool_value("boolean", true)));
+        }
+        if name == "option" && attr(node, "disabled").is_some() {
+            out.push(Property::new("disabled", bool_value("boolean", true)));
+        }
         if name == "input" && matches!(input_type(node).as_str(), "checkbox" | "radio") {
             let checked = self.index.checked.get(&self.id(node.id())).copied();
             let checked = checked.unwrap_or_else(|| attr(node, "checked").is_some());
@@ -2028,7 +2133,10 @@ impl Context<'_> {
                 string_value("tristate", if checked { "true" } else { "false" }),
             ));
         }
-        if name == "option" && self.option_is_selected(node) {
+        if name == "option"
+            && attr(node, "aria-selected").is_none()
+            && self.option_is_selected(node)
+        {
             out.push(Property::new("selected", bool_value("boolean", true)));
         }
         if name == "details" && attr(node, "open").is_some() {
@@ -2083,11 +2191,16 @@ impl Context<'_> {
         }
 
         if name == "input" && matches!(input_type(node).as_str(), "range" | "number") {
-            for (property, attribute) in [
-                ("valuemin", "min"),
-                ("valuemax", "max"),
-                ("valuenow", "value"),
+            // HTML-AAM declares no conflict for these, so Core-AAM keeps the ARIA value: Chrome
+            // reports aria-valuemin over min, where native checked wins over aria-checked.
+            for (property, attribute, aria) in [
+                ("valuemin", "min", "aria-valuemin"),
+                ("valuemax", "max", "aria-valuemax"),
+                ("valuenow", "value", ""),
             ] {
+                if !aria.is_empty() && attr(node, aria).is_some() {
+                    continue;
+                }
                 if let Some(value) = attr(node, attribute)
                     .map(js_number)
                     .filter(|value| value.is_finite())
@@ -2104,6 +2217,18 @@ impl Context<'_> {
             .get(&self.id(node.id()))
             .copied()
             .unwrap_or_else(|| attr(node, "selected").is_some())
+    }
+
+    /// An option of a select is focusable in the tree though the DOM never focuses it. A disabled
+    /// option or optgroup takes that away, even with a tabindex; a disabled select does not.
+    fn option_focusable(&self, node: &Node) -> bool {
+        let parent = self.parent(node.id()).and_then(|id| self.doc.get_node(id));
+        let group_disabled = parent
+            .is_some_and(|group| tag(group) == "optgroup" && attr(group, "disabled").is_some());
+        if group_disabled || attr(node, "disabled").is_some() {
+            return false;
+        }
+        self.in_select(node.id()) || focusable(node, "option")
     }
 }
 
@@ -2145,11 +2270,27 @@ fn marks_data_table(node: &Node, name: &str) -> bool {
 }
 
 impl Context<'_> {
+    // True for an element on the focus path, and for one that was on it when an earlier tree of
+    // this document was built: the mark is discarded once, not for as long as focus stays.
+    fn drops_aria_hidden(&self, id: u32) -> bool {
+        let mut discarded = self.discarded_aria_hidden.borrow_mut();
+        if self.index.focus_path.contains(&id) {
+            discarded.insert(id);
+        }
+        discarded.contains(&id)
+    }
+
     fn element_status<'a>(&self, node: &'a Node, inherited: Inherited) -> ElementStatus<'a> {
         let id = self.id(node.id());
         let name = tag(node);
 
-        let self_aria = attr(node, "aria-hidden") == Some("true");
+        // Chrome drops aria-hidden on the focused element and its ancestors for good: a modal
+        // inside an app root its modal manager marks aria-hidden stays exposed from then on.
+        let marked = attr(node, "aria-hidden") == Some("true");
+        let self_aria = marked && !self.drops_aria_hidden(id);
+        if !marked {
+            self.discarded_aria_hidden.borrow_mut().remove(&id); // a later mark counts anew
+        }
         let aria_hidden = inherited.aria_hidden || self_aria;
         let no_box = self.has_no_box(node, &name, id);
         let subtree_hidden = inherited.hidden || aria_hidden || no_box;
@@ -2193,6 +2334,17 @@ impl Context<'_> {
             next.layout_table = layout_table;
         }
         next.list_depth += usize::from(name == "ul" || name == "ol");
+        let self_disabled = attr(node, "disabled").is_some();
+        next.disabled_fieldsets += u32::from(name == "fieldset" && self_disabled);
+        if name == "legend" && self.escapes_disabled_fieldset(node) {
+            next.disabled_fieldsets = next.disabled_fieldsets.saturating_sub(1);
+        }
+        next.disabled_choice |= matches!(name.as_str(), "select" | "optgroup") && self_disabled;
+        match attr(node, "aria-disabled") {
+            Some("true") => next.aria_disabled = true,
+            Some("false") => next.aria_disabled = false,
+            _ => {}
+        }
 
         ElementStatus {
             tag_name: name,
@@ -2202,6 +2354,22 @@ impl Context<'_> {
             no_box,
             next,
         }
+    }
+
+    /// HTML disables a `<fieldset disabled>`'s descendants except those in its first `<legend>`.
+    fn escapes_disabled_fieldset(&self, node: &Node) -> bool {
+        let Some(parent) = node.parent_id().and_then(|id| self.doc.get_node(id)) else {
+            return false;
+        };
+        if tag(parent).as_str() != "fieldset" || attr(parent, "disabled").is_none() {
+            return false;
+        }
+        parent
+            .children()
+            .iter()
+            .filter_map(|id| self.doc.get_node(id))
+            .find(|child| tag(child).as_str() == "legend")
+            .is_some_and(|first| first.id() == node.id())
     }
 
     /// Whether the element lays out no box of its own.
@@ -2618,7 +2786,7 @@ impl Context<'_> {
         }
 
         let status = self.element_status(node, inherited);
-        self.write_element_node(out, node, parent, id, &status, inherited.list_depth);
+        self.write_element_node(out, node, parent, id, &status, inherited);
         let has_children = self.write_child_ids(out, node, status.no_box);
         if self.index.root_ax == Some(node.id()) {
             self.write_parent(out, node.id(), parent);
@@ -2669,7 +2837,7 @@ impl Context<'_> {
         parent: Option<NodeId>,
         id: u32,
         status: &ElementStatus<'_>,
-        list_depth: usize,
+        inherited: Inherited,
     ) {
         out.push_str(if status.reason.is_some() {
             ",\"ignored\":true"
@@ -2682,7 +2850,7 @@ impl Context<'_> {
         write_string(out, &self.req.frame_id);
         match status.reason {
             Some(reason) => self.write_ignored(out, reason),
-            None => self.write_element_ax(out, node, status, list_depth),
+            None => self.write_element_ax(out, node, status, inherited),
         }
         if self.index.root_ax != Some(node.id()) {
             self.write_parent(out, node.id(), parent);
@@ -2695,7 +2863,7 @@ impl Context<'_> {
         out: &mut S,
         node: &Node,
         status: &ElementStatus<'_>,
-        list_depth: usize,
+        inherited: Inherited,
     ) {
         let role_kind = if status.explicit.is_empty() {
             "internalRole"
@@ -2720,7 +2888,7 @@ impl Context<'_> {
             write_value(out, &value);
         }
 
-        let properties = self.properties(node, &status.tag_name, status.role, list_depth);
+        let properties = self.properties(node, &status.tag_name, status.role, inherited);
         if !properties.is_empty() {
             out.push_str(",\"properties\":[");
             for (index, property) in properties.iter().enumerate() {

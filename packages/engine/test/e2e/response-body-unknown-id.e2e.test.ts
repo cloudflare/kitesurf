@@ -36,3 +36,30 @@ test("Network.getResponseBody still answers a request the engine issued", async 
   const kept = await cdp.send("Network.getResponseBody", { requestId: documentId });
   expect(kept.body).toContain("<p>kept</p>");
 });
+
+test("Network.getResponseBody answers only the request's own page sessions", async ({
+  browser,
+}) => {
+  const a = await browser.newPage();
+  const b = await browser.newPage();
+  const cdpA = await a.createCDPSession();
+  const cdpAQuiet = await a.createCDPSession();
+  const cdpB = await b.createCDPSession();
+  await cdpA.send("Network.enable");
+  await cdpB.send("Network.enable");
+  let documentId = "";
+  cdpA.on("Network.responseReceived", (e) => {
+    if (e.type === "Document") documentId = e.requestId;
+  });
+  await setContent(a, "<p>page a only</p>");
+  expect(documentId).not.toBe("");
+
+  // Neither another page's session nor a session of the same page without Network knows the id.
+  for (const other of [cdpB, cdpAQuiet]) {
+    await expect(other.send("Network.getResponseBody", { requestId: documentId })).rejects.toThrow(
+      "No resource with given identifier found",
+    );
+  }
+  const own = await cdpA.send("Network.getResponseBody", { requestId: documentId });
+  expect(own.body).toContain("<p>page a only</p>");
+});

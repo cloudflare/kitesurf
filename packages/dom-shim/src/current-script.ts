@@ -53,12 +53,19 @@ export function getOrMakeSyntheticScript(src: string, rawSrc?: string): Record<s
 export function installCurrentScriptHook(): void {
   const cs = getInternalState();
   if (typeof cs.setCurrentScript === "function") return;
-  cs.setCurrentScript = (src: unknown, domIndex?: unknown, bodyKey?: unknown, rawSrc?: unknown) => {
+  cs.setCurrentScript = (
+    src: unknown,
+    domIndex?: unknown,
+    bodyKey?: unknown,
+    rawSrc?: unknown,
+    nodeId?: unknown,
+  ) => {
     if (src === null || src === undefined) {
       cs.currentScriptSrc = undefined;
       cs.currentScriptDomIndex = undefined;
       cs.currentScriptBodyKey = undefined;
       cs.currentScriptRawSrc = undefined;
+      cs.currentScriptNodeId = undefined;
     } else {
       cs.currentScriptSrc = String(src);
       cs.currentScriptDomIndex =
@@ -67,6 +74,7 @@ export function installCurrentScriptHook(): void {
         typeof bodyKey === "string" && bodyKey.length > 0 ? bodyKey : undefined;
       cs.currentScriptRawSrc =
         typeof rawSrc === "string" && rawSrc.length > 0 ? String(rawSrc) : undefined;
+      cs.currentScriptNodeId = typeof nodeId === "number" && nodeId >= 0 ? nodeId : undefined;
     }
   };
 }

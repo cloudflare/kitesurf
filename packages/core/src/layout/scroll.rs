@@ -4,10 +4,12 @@
 
 //! Scroll containers, scroll offsets, and sticky positioning.
 
+use blitz_dom::CopyStyleGetters as _;
 use std::panic;
 
-use blitz_dom::{local_name, Node};
+use blitz_dom::{BaseDocument, Node, local_name};
 use blitz_traits::NodeId;
+use kurbo::{Affine, Rect};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -31,6 +33,213 @@ pub(crate) fn is_scroll_container(node: &Node) -> bool {
             .iter()
             .any(|o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto))
     })
+}
+
+fn is_fixed_position(node: &Node) -> bool {
+    use ::style::computed_values::position::T as Position;
+    node.primary_styles()
+        .is_some_and(|styles| styles.clone_position() == Position::Fixed)
+}
+
+fn collect_overflow_children(node: &Node, out: &mut Vec<NodeId>) {
+    if let Some(children) = node.layout_children().as_ref() {
+        for &child_id in children.iter() {
+            if !node.with(child_id).is_out_of_flow() {
+                out.push(child_id);
+            }
+        }
+    }
+    if let Some(hoisted) = node.hoisted_children().as_ref() {
+        for &child_id in hoisted.iter() {
+            if !is_fixed_position(node.with(child_id)) {
+                out.push(child_id);
+            }
+        }
+    }
+    for pseudo in [node.before(), node.after()].into_iter().flatten() {
+        if !node.with(pseudo).is_out_of_flow() {
+            out.push(pseudo);
+        }
+    }
+}
+
+fn effective_overflow_clips(doc: &BaseDocument, node: &Node) -> (bool, bool) {
+    // CSS Overflow 3 §3.3: when <body>'s overflow propagates to the viewport,
+    // <body> itself does not establish a scroll container or clip document scroll.
+    if doc.propagates_overflow_to_viewport(node.id()) {
+        return (false, false);
+    }
+    // CSS Contain 2: layout or paint containment confines a box's scrollable
+    // overflow to its border box, which is how Taffy scores its contribution.
+    use ::style::values::computed::Contain;
+    if node.primary_styles().is_some_and(|styles| {
+        styles
+            .clone_contain()
+            .intersects(Contain::LAYOUT | Contain::PAINT)
+    }) {
+        return (true, true);
+    }
+    overflow_clips(node)
+}
+
+fn is_rtl(node: &Node) -> bool {
+    use ::style::properties::generated::longhands::direction::computed_value::T as Direction;
+    node.primary_styles()
+        .is_some_and(|styles| styles.clone_direction() == Direction::Rtl)
+}
+
+fn subtree_has_unclipped_transform(doc: &BaseDocument, node_id: NodeId) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    let mut children = Vec::new();
+    collect_overflow_children(node, &mut children);
+    for child_id in children {
+        let Some(child) = doc.get_node(child_id) else {
+            continue;
+        };
+        if child.transform().is_some() {
+            return true;
+        }
+        let (clip_x, clip_y) = effective_overflow_clips(doc, child);
+        if (!clip_x || !clip_y) && subtree_has_unclipped_transform(doc, child_id) {
+            return true;
+        }
+    }
+    false
+}
+
+// Compute a child's transformed scrollable overflow end in its parent's
+// padding-box logical space (inline mirrored for RTL, block), matching Taffy's
+// scrollable overflow rectangle.
+// https://drafts.csswg.org/css-overflow-3/#scrollable
+fn transformed_child_overflow_end(
+    doc: &BaseDocument,
+    parent: &Node,
+    child: &Node,
+    scale: f64,
+) -> (f32, f32) {
+    let layout = child.final_layout();
+    let (clip_x, clip_y) = effective_overflow_clips(doc, child);
+    // Taffy ends a contribution at `max(border-box size, scrollable overflow)`;
+    // a clipped axis contributes only the border box.
+    let (mut own_right, mut own_bottom) = (layout.size.width, layout.size.height);
+    if !(clip_x && clip_y) {
+        let (overflow_right, overflow_bottom) = if subtree_has_unclipped_transform(doc, child.id())
+        {
+            transformed_overflow_extent(doc, child.id(), scale)
+        } else {
+            (
+                layout.scrollable_overflow_rect.right(),
+                layout.scrollable_overflow_rect.bottom(),
+            )
+        };
+        if !clip_x {
+            own_right = own_right.max(overflow_right);
+        }
+        if !clip_y {
+            own_bottom = own_bottom.max(overflow_bottom);
+        }
+    }
+    // The extent runs from the child's inline-start border edge: physically the
+    // left edge for RTL.
+    let local_left = if is_rtl(child) {
+        layout.size.width - own_right
+    } else {
+        0.0
+    };
+    let local = Rect::new(
+        local_left as f64 * scale,
+        0.0,
+        (local_left + own_right) as f64 * scale,
+        own_bottom as f64 * scale,
+    );
+    let translate = Affine::translate((
+        layout.location.x as f64 * scale,
+        layout.location.y as f64 * scale,
+    ));
+    let full = match child.transform() {
+        Some(t) => translate * t,
+        None => translate,
+    };
+    let bbox = full.transform_rect_bbox(local);
+    let parent_layout = parent.final_layout();
+    let (right, bottom) = if is_rtl(parent) {
+        (
+            parent_layout.size.width as f64 * scale
+                - bbox.x0
+                - parent_layout.border.right as f64 * scale,
+            bbox.y1 - parent_layout.border.top as f64 * scale,
+        )
+    } else {
+        (
+            bbox.x1 - parent_layout.border.left as f64 * scale,
+            bbox.y1 - parent_layout.border.top as f64 * scale,
+        )
+    };
+    ((right / scale) as f32, (bottom / scale) as f32)
+}
+
+fn transformed_overflow_extent(doc: &BaseDocument, node_id: NodeId, scale: f64) -> (f32, f32) {
+    let Some(node) = doc.get_node(node_id) else {
+        return (0.0, 0.0);
+    };
+    let layout = node.final_layout();
+    let scroll_container = is_scroll_container(node);
+    // An inline root's text extent is absent from `layout_children` (which holds
+    // only atomic inline boxes), so seed from Taffy's unclipped extent for inline
+    // roots. Block containers rebuild from their transformed children because a
+    // transform can move a child back inside the scroll origin.
+    let (mut max_right, mut max_bottom) = if node.flags.is_inline_root() {
+        (
+            layout.scrollable_overflow_rect.right(),
+            layout.scrollable_overflow_rect.bottom(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let mut children = Vec::new();
+    collect_overflow_children(node, &mut children);
+    for child_id in children {
+        let Some(child) = doc.get_node(child_id) else {
+            continue;
+        };
+        let (right, bottom) = transformed_child_overflow_end(doc, node, child, scale);
+        max_right = max_right.max(right);
+        max_bottom = max_bottom.max(bottom);
+    }
+    // A scroll container's own end padding is part of its scrollable overflow
+    // region; an inline root's extent already includes its padding.
+    if scroll_container && !node.flags.is_inline_root() {
+        max_right += if is_rtl(node) {
+            layout.padding.left
+        } else {
+            layout.padding.right
+        };
+        max_bottom += layout.padding.bottom;
+    }
+    (max_right, max_bottom)
+}
+
+fn node_scroll_excess(doc: &BaseDocument, node: &Node, scale: f64) -> (f32, f32) {
+    let layout = node.final_layout();
+    if !subtree_has_unclipped_transform(doc, node.id()) {
+        return (layout.scroll_width(), layout.scroll_height());
+    }
+    // The same reachable extent Taffy derives from `scrollable_overflow_rect`,
+    // over the transform-aware overflow rectangle.
+    let (right, bottom) = transformed_overflow_extent(doc, node.id(), scale);
+    let scrollbar = layout.scrollbar_size;
+    (
+        (right + scrollbar.width.min(layout.size.width) - layout.size.width
+            + layout.border.left
+            + layout.border.right)
+            .max(0.0),
+        (bottom + scrollbar.height.min(layout.size.height) - layout.size.height
+            + layout.border.top
+            + layout.border.bottom)
+            .max(0.0),
+    )
 }
 
 // The TypeScript shapes of ScrollInfo and ScrollOffset.
@@ -66,7 +275,7 @@ export interface KsScrollOffset {
 pub(crate) struct ScrollInfo {
     scroll_top: f64,
     scroll_left: f64,
-    scroll_width: f64,
+    pub(crate) scroll_width: f64,
     pub(crate) scroll_height: f64,
     client_width: f64,
     client_height: f64,
@@ -144,7 +353,7 @@ impl DomHandle {
         use ::style::properties::generated::longhands::position::computed_value::T as Position;
         let sticky = node
             .primary_styles()
-            .is_some_and(|s| s.clone_position() == Position::Sticky);
+            .is_some_and(|s| *s.get_box().get_position() == Position::Sticky);
         if !sticky {
             return vec![0.0, 0.0];
         }
@@ -205,8 +414,8 @@ impl DomHandle {
                 .map(|styles| {
                     let ox = styles.clone_overflow_x();
                     let oy = styles.clone_overflow_y();
-                    let overscroll_x = styles.clone_overscroll_behavior_x();
-                    let overscroll_y = styles.clone_overscroll_behavior_y();
+                    let overscroll_x = *styles.get_overscroll_behavior_x();
+                    let overscroll_y = *styles.get_overscroll_behavior_y();
                     (
                         matches!(ox, Overflow::Scroll | Overflow::Auto | Overflow::Hidden),
                         matches!(oy, Overflow::Scroll | Overflow::Auto | Overflow::Hidden),
@@ -224,8 +433,8 @@ impl DomHandle {
                 })
                 .unwrap_or((false, false, false, false, false, false));
             let has_box = generates_box(&doc, node);
-            let mut scroll_width = layout.scroll_width();
-            let mut scroll_height = layout.scroll_height();
+            let scale = doc.viewport().scale_f64();
+            let (mut scroll_width, mut scroll_height) = node_scroll_excess(&doc, node, scale);
             if node.id() == doc.root_element().id() {
                 scroll_width = 0.0;
                 scroll_height = 0.0;
@@ -233,23 +442,19 @@ impl DomHandle {
                     (layout.size.width - layout.border.left - layout.border.right).max(0.0);
                 let root_client_height =
                     (layout.size.height - layout.border.top - layout.border.bottom).max(0.0);
-                let body_layout = doc.root_element().children().iter().find_map(|child_id| {
+                let body_node = doc.root_element().children().iter().find_map(|child_id| {
                     let child = doc.get_node(child_id)?;
                     (child
                         .element_data()
                         .is_some_and(|element| element.name.local == local_name!("body"))
-                        && child
-                            .primary_styles()
-                            .is_none_or(|styles| styles.clone_position() != Position::Fixed))
-                    .then(|| child.final_layout())
+                        && child.primary_styles().is_none_or(|styles| {
+                            *styles.get_box().get_position() != Position::Fixed
+                        }))
+                    .then_some(child)
                 });
-                if let Some(body_layout) = body_layout {
-                    let body_bottom = body_layout.location.y
-                        + body_layout.size.height
-                        + body_layout.scroll_height();
-                    let body_right = body_layout.location.x
-                        + body_layout.size.width
-                        + body_layout.scroll_width();
+                if let Some(body) = body_node {
+                    let (body_right, body_bottom) =
+                        transformed_child_overflow_end(&doc, node, body, scale);
                     scroll_width = (body_right - root_client_width).max(0.0);
                     scroll_height = (body_bottom - root_client_height).max(0.0);
                 }
@@ -264,17 +469,12 @@ impl DomHandle {
                 for child in root_children.filter_map(|id| doc.get_node(*id)) {
                     if child
                         .primary_styles()
-                        .is_some_and(|styles| styles.clone_position() == Position::Fixed)
+                        .is_some_and(|styles| *styles.get_box().get_position() == Position::Fixed)
                     {
                         continue;
                     }
-                    let child_layout = child.final_layout();
-                    let child_right = child_layout.location.x
-                        + child_layout.size.width
-                        + child_layout.scroll_width();
-                    let child_bottom = child_layout.location.y
-                        + child_layout.size.height
-                        + child_layout.scroll_height();
+                    let (child_right, child_bottom) =
+                        transformed_child_overflow_end(&doc, node, child, scale);
                     scroll_width = scroll_width.max(child_right - root_client_width);
                     scroll_height = scroll_height.max(child_bottom - root_client_height);
                 }
@@ -367,7 +567,7 @@ impl DomHandle {
             Err(_) => return false,
         };
         let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            doc.scroll_node_by_has_changed(node_id, -dx, -dy, |_event| {})
+            doc.scroll_node_by_has_changed(node_id, -dx, -dy)
         }));
         drop(doc);
         let scrolled = res.unwrap_or(false);

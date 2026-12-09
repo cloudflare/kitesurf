@@ -22,6 +22,8 @@ const echoOrigin = createMiddleware(async (c, next) => {
 });
 
 cors.use("/cors-sheet-acao.css", anyOrigin);
+// A font a page loads from another origin, as a font CDN serves one.
+cors.use("/bungee.woff2", anyOrigin);
 cors.use("/cors-sheet-echo-origin.css", echoOrigin);
 cors.use("/tracked.css", anyOrigin);
 cors.use("/module-registry-lib.js", echoOrigin);
@@ -51,6 +53,25 @@ cors.all("/worker-hop/:file{[\\w-]+\\.js}", (c) => {
     "access-control-allow-origin": c.req.header("origin") ?? "*",
   });
 });
+
+// A script a worker imports from another origin. It sends no CORS headers, so only a no-cors
+// fetch loads it; "broken" fails to parse.
+cors.all("/worker-import-nocors/:file{[\\w-]+\\.js}", (c) => {
+  const name = c.req.param("file").slice(0, -".js".length);
+  const source = name === "broken" ? "var = ;" : `self.noCors = ${JSON.stringify(name)};`;
+  return c.body(source, 200, { "content-type": "text/javascript; charset=utf-8" });
+});
+
+// A worker one directory down that imports its neighbour by a relative URL, so a test reaching
+// it through a redirect can tell the final URL from the requested one.
+cors.all("/worker-imports-dir/main.js", (c) =>
+  c.body('importScripts("dep.js"); postMessage(self.depValue);', 200, {
+    "content-type": "text/javascript; charset=utf-8",
+  }),
+);
+cors.all("/worker-imports-dir/dep.js", (c) =>
+  c.body('self.depValue = "dir";', 200, { "content-type": "text/javascript; charset=utf-8" }),
+);
 
 cors.all("/worker-hop-hits/:key{[\\w-]+}", (c) =>
   c.json({ hits: workerHopHits.get(c.req.param("key")) ?? 0 }, 200, {
@@ -112,6 +133,16 @@ cors.all("/echo-headers.json", (c) => {
   };
   if (origin) headers["access-control-allow-credentials"] = "true";
   return c.body(JSON.stringify(requestHeaders(c.req.raw)), 200, headers);
+});
+
+// echo-request.json: the method, header map and body text the request arrived with, so a test
+// can check what a script's request carried on the wire.
+cors.all("/echo-request.json", async (c) => {
+  let body = "";
+  try {
+    body = await c.req.text();
+  } catch {}
+  return c.json({ method: c.req.method, headers: requestHeaders(c.req.raw), body });
 });
 
 // echo-headers-frame.html: the same header map as a document, for

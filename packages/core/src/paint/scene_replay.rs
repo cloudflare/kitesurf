@@ -6,27 +6,41 @@
 //! Each rasterizer instance owns its resource cache and retained-frame state.
 
 use std::borrow::Cow;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use std::panic::{self, RefUnwindSafe};
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use std::sync::Arc;
 
-use anyrender::{Glyph as AnyGlyph, ImageRenderer as _, PaintScene};
-use kurbo::{Affine, BezPath, Point, Shape, Vec2};
-use peniko::{
-    BlendMode, Blob, Color, Fill, FontData, ImageAlphaType, ImageBrush, ImageData, ImageSampler,
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use anyrender::{
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, ImageRenderer as _, MaskMode,
+    NonUniformRoundedRect, NonUniformRoundedRectRadii, PaintScene,
 };
-#[cfg(not(feature = "native-host"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use kurbo::{Affine, BezPath, Point, Shape, Vec2};
+use peniko::{Blob, Color, FontData, ImageAlphaType, ImageData};
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use peniko::{BlendMode, Fill, ImageBrush, ImageSampler};
+#[cfg(feature = "scene-rasterizer-wasm")]
 use wasm_bindgen::prelude::*;
 
+use crate::paint::scene_decode::{self, DecodedResources, ResourceKind};
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_decode::{
-    self, DecodedCap, DecodedFillRule, DecodedJoin, DecodedPaint, DecodedPathEl, DecodedResources,
-    DecodedTransform, ResourceKind, SceneVisitor,
+    DecodedBoxShadow, DecodedBoxShadowKind, DecodedCap, DecodedFillRule, DecodedJoin,
+    DecodedMaskMode, DecodedPaint, DecodedPathEl, DecodedTransform, SceneVisitor,
 };
 use crate::paint::scene_record::{
-    font_data_key, fx_hash_u64, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
+    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
     RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
 };
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use crate::paint::scene_record::fx_hash_u64;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::screenshot::{
     encode_jpeg, encode_jpeg_retained, encode_png, encode_webp, ImageFormat, JpegRowCache,
 };
@@ -266,6 +280,7 @@ impl ResourceStore {
         }
     }
 
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     fn put_font_asset(&mut self, path: &str, bytes: &[u8]) -> u32 {
         let processed = normalize_font_container(bytes);
         let keys: Vec<u64> = self
@@ -587,6 +602,7 @@ fn opaque_solid_color(img: &ImageData) -> Option<Color> {
     Some(solid(first[0], first[1], first[2], 255))
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ReplayContext<'a> {
     store: &'a ResourceStore,
     inline_images: HashMap<u64, ImageData>,
@@ -595,6 +611,7 @@ struct ReplayContext<'a> {
     image_scale: HashMap<u64, Affine>,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a> ReplayContext<'a> {
     fn new(store: &'a ResourceStore, resources: &mut DecodedResources) -> Self {
         let inline_images = decode_inline_images(resources);
@@ -655,18 +672,35 @@ impl<'a> ReplayContext<'a> {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ReplayVisitor<'a, 'b, S: PaintScene> {
     scene: &'a mut S,
     ctx: &'a ReplayContext<'b>,
     missing_fonts: u32,
     missing_images: u32,
     text_runs: u32,
-    clip_paths: bool,
+    /// Per clip layer in push order, whether it must stay a layer (see `LayerComposeScan`).
+    clip_needs_layer: Vec<bool>,
+    next_clip: usize,
     open_clip_paths: Vec<bool>,
+    /// The scene holds text from `on_glyph_text` that the next glyph run must consume.
+    glyph_text_pending: bool,
+    /// `on_aliased` turned off anti-aliasing for the next fill or stroke.
+    aliased: bool,
+    /// `on_rect_clip` marked the next clip or mask layer's clip as a rectangle.
+    rect_clip: bool,
+    /// The scene carries a CSS filter; rect clips stay layers so filter outputs stay clipped.
+    has_filter: bool,
+    /// CSS filter chain from `on_layer_filter` for the next `on_push_layer`.
+    pending_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
+    /// CSS backdrop-filter chain from `on_backdrop_filter` for the next `on_push_layer`.
+    pending_backdrop_filter: Option<Vec<scene_decode::DecodedFilterEffect>>,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PIXEL_EDGE_EPSILON: f64 = 1e-3;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn is_whole_pixel_rect(transform: DecodedTransform, clip_path: &[DecodedPathEl]) -> bool {
     let t = affine(transform);
     let c = t.as_coeffs();
@@ -706,15 +740,31 @@ fn is_whole_pixel_rect(transform: DecodedTransform, clip_path: &[DecodedPathEl])
 }
 
 #[derive(Default)]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct LayerComposeScan {
     non_source_over: bool,
+    /// Per clip layer in push order: whether a non-SourceOver layer or a mask layer opens inside
+    /// it. Clipping each draw is only equivalent to a clip layer when every draw composites
+    /// SourceOver, so only such clips must stay layers.
+    clip_needs_layer: Vec<bool>,
+    /// One entry per open layer: its index in `clip_needs_layer` if it is a clip layer.
+    open_clips: Vec<Option<usize>>,
+    /// The scene carries a CSS filter chain; a composited filter output must stay clipped.
+    has_filter: bool,
     dimensions: (u32, u32),
     depth: u32,
     unbalanced: bool,
     opaque_background: bool,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneVisitor for LayerComposeScan {
+    fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+        self.has_filter = true;
+    }
+    fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+        self.has_filter = true;
+    }
     fn on_push_layer(
         &mut self,
         _: u8,
@@ -723,15 +773,27 @@ impl SceneVisitor for LayerComposeScan {
         _: DecodedTransform,
         _: &[DecodedPathEl],
     ) {
-        self.non_source_over |= compose_from_u8(compose) != peniko::Compose::SrcOver;
+        if compose_from_u8(compose) != peniko::Compose::SrcOver {
+            self.mark_non_source_over();
+        }
+        self.open_clips.push(None);
         self.depth += 1;
     }
     fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
+        self.open_clips.push(Some(self.clip_needs_layer.len()));
+        self.clip_needs_layer.push(false);
+        self.depth += 1;
+    }
+    // Backends composite a mask layer with DestIn.
+    fn on_push_mask_layer(&mut self, _: DecodedMaskMode, _: DecodedTransform, _: &[DecodedPathEl]) {
+        self.mark_non_source_over();
+        self.open_clips.push(None);
         self.depth += 1;
     }
     fn on_pop_layer(&mut self) {
         self.unbalanced |= self.depth == 0;
         self.depth = self.depth.saturating_sub(1);
+        self.open_clips.pop();
     }
     fn on_fill(
         &mut self,
@@ -782,24 +844,19 @@ impl SceneVisitor for LayerComposeScan {
         _: &[(u32, f32, f32)],
     ) {
     }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "LayerComposeScan implements the ordered KSC0 box-shadow callback."
-    )]
-    fn on_box_shadow(
-        &mut self,
-        _: DecodedTransform,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: f32,
-        _: (u8, u8, u8, u8),
-        _: f32,
-        _: f32,
-    ) {
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl LayerComposeScan {
+    fn mark_non_source_over(&mut self) {
+        self.non_source_over = true;
+        for index in self.open_clips.iter().flatten() {
+            self.clip_needs_layer[*index] = true;
+        }
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerComposeScan {
     let mut scan = LayerComposeScan {
         dimensions,
@@ -807,10 +864,17 @@ fn scan_layer_composition(scene_bytes: &[u8], dimensions: (u32, u32)) -> LayerCo
     };
     if scene_decode::decode(scene_bytes, &mut scan).is_err() {
         scan.non_source_over = true;
+        scan.clip_needs_layer.fill(true);
+    }
+    // A filtered scene composites the filter output, so clipping each draw would bypass the
+    // clip; every clip layer must stay a layer.
+    if scan.has_filter {
+        scan.clip_needs_layer.fill(true);
     }
     scan
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn affine(t: DecodedTransform) -> Affine {
     let c = t.0;
     Affine::new([
@@ -823,6 +887,7 @@ fn affine(t: DecodedTransform) -> Affine {
     ])
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn bez_path(els: &[DecodedPathEl]) -> BezPath {
     let mut p = BezPath::new();
     for el in els {
@@ -851,6 +916,7 @@ fn bez_path(els: &[DecodedPathEl]) -> BezPath {
     p
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn mix_from_u8(v: u8) -> peniko::Mix {
     use peniko::Mix::*;
     match v {
@@ -873,6 +939,7 @@ fn mix_from_u8(v: u8) -> peniko::Mix {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn compose_from_u8(v: u8) -> peniko::Compose {
     use peniko::Compose::*;
     match v {
@@ -897,6 +964,7 @@ fn solid(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn image_sampler() -> ImageSampler {
     ImageSampler {
         x_extend: peniko::Extend::Repeat,
@@ -906,7 +974,16 @@ fn image_sampler() -> ImageSampler {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
+    fn take_anti_aliasing(&mut self) -> AntiAliasing {
+        if std::mem::take(&mut self.aliased) {
+            AntiAliasing::Disabled
+        } else {
+            AntiAliasing::Enabled
+        }
+    }
+
     fn fill_with_paint(
         &mut self,
         rule: Fill,
@@ -914,25 +991,27 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         brush_transform: Option<Affine>,
         paint: &DecodedPaint,
         path: &BezPath,
+        aa: AntiAliasing,
     ) {
         match paint {
             DecodedPaint::Solid { r, g, b, a } => {
-                self.scene.fill(rule, t, solid(*r, *g, *b, *a), None, path);
+                self.scene
+                    .fill(rule, t, solid(*r, *g, *b, *a), None, path, aa);
             }
             DecodedPaint::Gradient(g) => {
                 let pg = g.to_peniko_gradient();
-                self.scene.fill(rule, t, &pg, brush_transform, path);
+                self.scene.fill(rule, t, &pg, brush_transform, path, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(color) = self.ctx.solid_image(*content_hash) {
-                    self.scene.fill(rule, t, color, None, path);
+                    self.scene.fill(rule, t, color, None, path, aa);
                 } else if let Some(img) = self.ctx.image(*content_hash) {
                     let bt = self.ctx.image_brush_transform(*content_hash);
                     let brush = ImageBrush {
                         image: img.clone(),
                         sampler: image_sampler(),
                     };
-                    self.scene.fill(rule, t, brush.as_ref(), bt, path);
+                    self.scene.fill(rule, t, brush.as_ref(), bt, path, aa);
                 } else {
                     self.missing_images += 1;
                 }
@@ -941,7 +1020,76 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn rebuild_filter(
+    effects: &[scene_decode::DecodedFilterEffect],
+    bounds: kurbo::Rect,
+) -> Option<anyrender::Filter> {
+    use anyrender::filters::{EdgeMode, FilterEffect};
+    if effects.is_empty() {
+        return None;
+    }
+    let decode_edge = |mode: u8| -> EdgeMode {
+        match mode {
+            1 => EdgeMode::Wrap,
+            2 => EdgeMode::Mirror,
+            3 => EdgeMode::None,
+            _ => EdgeMode::Duplicate,
+        }
+    };
+    Some(anyrender::Filter::linear_list(
+        effects.iter().map(|effect| match *effect {
+            scene_decode::DecodedFilterEffect::GaussianBlur {
+                std_deviation,
+                edge_mode,
+            } => {
+                let mut e = FilterEffect::blur(std_deviation);
+                if let FilterEffect::GaussianBlur(ref mut b) = e {
+                    b.edge_mode = decode_edge(edge_mode);
+                }
+                e
+            }
+            scene_decode::DecodedFilterEffect::ColorMatrix { matrix } => {
+                let mut e = FilterEffect::opacity(1.0);
+                if let FilterEffect::ColorMatrix(ref mut cm) = e {
+                    cm.0 = matrix;
+                }
+                e
+            }
+            scene_decode::DecodedFilterEffect::DropShadow {
+                dx,
+                dy,
+                std_deviation,
+                rgba,
+                edge_mode,
+            } => {
+                let color = peniko::Color::from_rgba8(
+                    (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                );
+                let mut e = FilterEffect::drop_shadow(dx, dy, std_deviation, color);
+                if let FilterEffect::DropShadow(ref mut s) = e {
+                    s.edge_mode = decode_edge(edge_mode);
+                }
+                e
+            }
+        }),
+        bounds,
+    ))
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
+    fn on_layer_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
+        self.pending_filter = Some(effects.to_vec());
+    }
+
+    fn on_backdrop_filter(&mut self, effects: &[scene_decode::DecodedFilterEffect]) {
+        self.pending_backdrop_filter = Some(effects.to_vec());
+    }
+
     fn on_push_layer(
         &mut self,
         blend_mix: u8,
@@ -951,21 +1099,49 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         clip_path: &[DecodedPathEl],
     ) {
         let blend = BlendMode::new(mix_from_u8(blend_mix), compose_from_u8(blend_compose));
+        let clip = bez_path(clip_path);
+        // anyrender's filter graph needs the painted content's bounds to size
+        // its filter region; the layer's clip is the content the filter sees.
+        let filter_bounds = clip.bounding_box();
+        let filter = self
+            .pending_filter
+            .take()
+            .and_then(|effects| rebuild_filter(&effects, filter_bounds))
+            .map(Arc::new);
+        let backdrop_filter = self
+            .pending_backdrop_filter
+            .take()
+            .and_then(|effects| rebuild_filter(&effects, filter_bounds))
+            .map(Arc::new);
         // The wire carries no clip fill rule (see RecordingScene::push_layer).
         self.scene.push_layer(
             Fill::NonZero,
             blend,
             alpha,
             affine(transform),
-            &bez_path(clip_path),
-            None,
-            None,
+            &clip,
+            filter,
+            backdrop_filter,
         );
         self.open_clip_paths.push(false);
     }
 
     fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
-        let as_path = self.clip_paths && is_whole_pixel_rect(transform, clip_path);
+        let clip = self.next_clip;
+        self.next_clip += 1;
+        // A clip the scan did not see (it stopped at a decode error) stays a layer.
+        let needs_layer = self.clip_needs_layer.get(clip).copied().unwrap_or(true);
+        // A rect reaches the backend as a rect, which anyrender_vello_cpu clips without a
+        // layer, as it does when blitz-paint draws into it directly. Skip that fast path
+        // for filtered scenes so composited filter outputs stay clipped.
+        if std::mem::take(&mut self.rect_clip) && !self.has_filter {
+            let rect = bez_path(clip_path).bounding_box();
+            self.scene
+                .push_clip_layer(Fill::NonZero, affine(transform), &rect);
+            self.open_clip_paths.push(false);
+            return;
+        }
+        let as_path = !needs_layer && is_whole_pixel_rect(transform, clip_path);
         if as_path {
             self.scene
                 .push_clip_path(Fill::NonZero, affine(transform), &bez_path(clip_path));
@@ -974,6 +1150,39 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                 .push_clip_layer(Fill::NonZero, affine(transform), &bez_path(clip_path));
         }
         self.open_clip_paths.push(as_path);
+    }
+
+    fn on_push_mask_layer(
+        &mut self,
+        mode: DecodedMaskMode,
+        transform: DecodedTransform,
+        clip_path: &[DecodedPathEl],
+    ) {
+        let mode = match mode {
+            DecodedMaskMode::Alpha => MaskMode::Alpha,
+            DecodedMaskMode::Luminance => MaskMode::Luminance,
+        };
+        if std::mem::take(&mut self.rect_clip) {
+            let rect = bez_path(clip_path).bounding_box();
+            self.scene
+                .push_mask_layer(Fill::NonZero, mode, affine(transform), &rect);
+        } else {
+            self.scene.push_mask_layer(
+                Fill::NonZero,
+                mode,
+                affine(transform),
+                &bez_path(clip_path),
+            );
+        }
+        self.open_clip_paths.push(false);
+    }
+
+    fn on_aliased(&mut self) {
+        self.aliased = true;
+    }
+
+    fn on_rect_clip(&mut self) {
+        self.rect_clip = true;
     }
 
     fn on_pop_layer(&mut self) {
@@ -998,7 +1207,8 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         };
         let p = bez_path(path);
         let bt = brush_transform.map(affine);
-        self.fill_with_paint(rule, affine(transform), bt, &paint, &p);
+        let aa = self.take_anti_aliasing();
+        self.fill_with_paint(rule, affine(transform), bt, &paint, &p, aa);
     }
 
     #[allow(
@@ -1038,14 +1248,15 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         let t = affine(transform);
         let bt_wire = brush_transform.map(affine);
         let p = bez_path(path);
+        let aa = self.take_anti_aliasing();
         match &paint {
             DecodedPaint::Solid { r, g, b, a } => {
                 self.scene
-                    .stroke(&style, t, solid(*r, *g, *b, *a), None, &p);
+                    .stroke(&style, t, solid(*r, *g, *b, *a), None, &p, aa);
             }
             DecodedPaint::Gradient(g) => {
                 let pg = g.to_peniko_gradient();
-                self.scene.stroke(&style, t, &pg, bt_wire, &p);
+                self.scene.stroke(&style, t, &pg, bt_wire, &p, aa);
             }
             DecodedPaint::Image { content_hash } => {
                 if let Some(img) = self.ctx.image(*content_hash) {
@@ -1054,7 +1265,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                         image: img.clone(),
                         sampler: image_sampler(),
                     };
-                    self.scene.stroke(&style, t, brush.as_ref(), bt, &p);
+                    self.scene.stroke(&style, t, brush.as_ref(), bt, &p, aa);
                 } else {
                     self.missing_images += 1;
                 }
@@ -1071,7 +1282,17 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         paint: DecodedPaint,
         glyphs: &[(u32, f32, f32)],
     ) {
-        let Some(Some(font)) = self.ctx.fonts_by_id.get(&font_id) else {
+        let glyph_text_pending = std::mem::take(&mut self.glyph_text_pending);
+        let drawable = match &paint {
+            DecodedPaint::Image { content_hash } => self.ctx.image(*content_hash).is_some(),
+            _ => true,
+        };
+        let font = self.ctx.fonts_by_id.get(&font_id);
+        if glyph_text_pending && !(drawable && matches!(font, Some(Some(_)))) {
+            // Nothing is drawn, so drop the text rather than let a later run take it.
+            self.scene.glyph_text("", &[]);
+        }
+        let Some(Some(font)) = font else {
             self.missing_fonts += 1;
             return;
         };
@@ -1095,6 +1316,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     t,
                     None,
                     glyph_iter,
+                    AntiAliasing::Enabled,
                 );
             }
             DecodedPaint::Gradient(g) => {
@@ -1111,6 +1333,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     t,
                     None,
                     glyph_iter,
+                    AntiAliasing::Enabled,
                 );
             }
             DecodedPaint::Image { content_hash } => {
@@ -1131,6 +1354,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                         t,
                         None,
                         glyph_iter,
+                        AntiAliasing::Enabled,
                     );
                 } else {
                     self.missing_images += 1;
@@ -1139,32 +1363,36 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "ReplayVisitor consumes the ordered KSC0 box-shadow callback fields."
-    )]
-    fn on_box_shadow(
-        &mut self,
-        transform: DecodedTransform,
-        rect_x0: f32,
-        rect_y0: f32,
-        rect_x1: f32,
-        rect_y1: f32,
-        rgba: (u8, u8, u8, u8),
-        radius: f32,
-        std_dev: f32,
-    ) {
+    fn on_glyph_text(&mut self, text: &str, glyph_ranges: &[std::ops::Range<usize>]) {
+        self.scene.glyph_text(text, glyph_ranges);
+        self.glyph_text_pending = true;
+    }
+
+    fn on_box_shadow(&mut self, transform: DecodedTransform, shadow: &DecodedBoxShadow) {
+        let [x0, y0, x1, y1] = shadow.rect.map(f64::from);
+        let r = shadow.radii.map(f64::from);
+        let box_shape = NonUniformRoundedRect::new(
+            kurbo::Rect::new(x0, y0, x1, y1),
+            NonUniformRoundedRectRadii {
+                top_left: Vec2::new(r[0], r[1]),
+                top_right: Vec2::new(r[2], r[3]),
+                bottom_right: Vec2::new(r[4], r[5]),
+                bottom_left: Vec2::new(r[6], r[7]),
+            },
+        );
+        let (cr, cg, cb, ca) = shadow.rgba;
         self.scene.draw_box_shadow(
             affine(transform),
-            kurbo::Rect::new(
-                rect_x0 as f64,
-                rect_y0 as f64,
-                rect_x1 as f64,
-                rect_y1 as f64,
-            ),
-            solid(rgba.0, rgba.1, rgba.2, rgba.3),
-            radius as f64,
-            std_dev as f64,
+            &box_shape,
+            Vec2::new(f64::from(shadow.offset.0), f64::from(shadow.offset.1)),
+            f64::from(shadow.spread),
+            f64::from(shadow.std_dev),
+            solid(cr, cg, cb, ca),
+            match shadow.kind {
+                DecodedBoxShadowKind::Outset => BoxShadowKind::Outset,
+                DecodedBoxShadowKind::OutsetUnclipped => BoxShadowKind::OutsetUnclipped,
+                DecodedBoxShadowKind::Inset => BoxShadowKind::Inset,
+            },
         );
     }
 
@@ -1189,6 +1417,7 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ReplayStats {
     pub missing_fonts: u32,
@@ -1197,6 +1426,7 @@ pub(crate) struct ReplayStats {
     pub opaque: bool,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn replay_into<S: PaintScene>(
     scene_bytes: &[u8],
     store: &ResourceStore,
@@ -1206,15 +1436,22 @@ pub(crate) fn replay_into<S: PaintScene>(
     let mut resources =
         scene_decode::parse_resources(scene_bytes, &header).map_err(|e| e.to_string())?;
     let ctx = ReplayContext::new(store, &mut resources);
-    let composition = scan_layer_composition(scene_bytes, raster_dimensions(&header));
+    let mut composition = scan_layer_composition(scene_bytes, raster_dimensions(&header));
     let mut vis = ReplayVisitor {
         scene: target,
         ctx: &ctx,
         missing_fonts: 0,
         missing_images: 0,
         text_runs: 0,
-        clip_paths: !composition.non_source_over,
+        clip_needs_layer: std::mem::take(&mut composition.clip_needs_layer),
+        next_clip: 0,
         open_clip_paths: Vec::new(),
+        glyph_text_pending: false,
+        aliased: false,
+        rect_clip: false,
+        has_filter: composition.has_filter,
+        pending_filter: None,
+        pending_backdrop_filter: None,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -1236,12 +1473,17 @@ pub(crate) fn replay_to_rgba(
     replay_to_rgba_with(scene_bytes, store, &mut None, Vec::new())
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RENDERER_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RENDERER_IMAGE_CACHE_PRUNE_FRAMES: u64 = 1;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RASTER_BAND_ROWS: u16 = 128;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_BANDED_SCENE_DIMENSION: u32 = u16::MAX as u32;
 
 /// A recorded scene whose pixels are produced a bounded band at a time.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct SceneRasterBands {
     render: vello_cpu::PreparedRender,
     width: u16,
@@ -1249,6 +1491,7 @@ struct SceneRasterBands {
     next_row: u16,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneRasterBands {
     /// Render the next band, or return an empty buffer after the final band.
     fn next_band(&mut self) -> Vec<u8> {
@@ -1263,7 +1506,7 @@ impl SceneRasterBands {
         self.render.render_with(
             target,
             vello_cpu::RasterizerSettings {
-                source_y: self.next_row,
+                offset: (0, -i32::from(self.next_row)),
                 ..Default::default()
             },
         );
@@ -1272,9 +1515,11 @@ impl SceneRasterBands {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[derive(Clone, Default)]
 struct PngOutput(std::rc::Rc<RefCell<Vec<u8>>>);
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl std::io::Write for PngOutput {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.borrow_mut().extend_from_slice(bytes);
@@ -1287,8 +1532,10 @@ impl std::io::Write for PngOutput {
 }
 
 /// PNG filter type 4 (Paeth), the filter the full-frame encoder emits.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PNG_FILTER_PAETH: u8 = 4;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn filter_png_row(previous: &[u8], row: &[u8], filtered: &mut [u8]) {
     filtered[0] = PNG_FILTER_PAETH;
     for i in 0..row.len() {
@@ -1317,6 +1564,7 @@ fn filter_png_row(previous: &[u8], row: &[u8], filtered: &mut [u8]) {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(kind);
@@ -1327,9 +1575,12 @@ fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.finalize().to_be_bytes());
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PNG_IDAT_LENGTH_OFFSET: usize = 33;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const PNG_FIXED_BYTES: usize = 57;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn patch_png_idat_length(bytes: &mut [u8]) -> Result<usize, String> {
     let data_len = bytes
         .len()
@@ -1343,6 +1594,7 @@ fn patch_png_idat_length(bytes: &mut [u8]) -> Result<usize, String> {
     Ok(data_len)
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct StoredPng {
     remaining: usize,
     block_remaining: usize,
@@ -1351,8 +1603,10 @@ struct StoredPng {
 }
 
 /// Longest run between adler32 reductions (zlib's NMAX), so the running sums stay in `u32`.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const ADLER_CHUNK: usize = 5552;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl StoredPng {
     fn write(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         while !data.is_empty() {
@@ -1379,12 +1633,14 @@ impl StoredPng {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 enum PngCompressor {
     Fast(Option<fdeflate::Compressor<PngOutput>>),
     Stored(StoredPng),
 }
 
 /// PNG encoder that emits the same IDAT stream as the full-frame encoder.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ScenePngStream {
     bands: SceneRasterBands,
     compressor: PngCompressor,
@@ -1398,8 +1654,10 @@ struct ScenePngStream {
 }
 
 // Each mutable operation marks the stream poisoned until it completes successfully.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl std::panic::RefUnwindSafe for ScenePngStream {}
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl ScenePngStream {
     /// Encode the next band, returning empty bytes after the final chunk.
     fn next_chunk(&mut self) -> Result<Vec<u8>, String> {
@@ -1491,7 +1749,8 @@ impl ScenePngStream {
 }
 
 /// JPEG encoder that consumes the recorded scene in MCU-aligned bands.
-#[cfg_attr(not(feature = "native-host"), wasm_bindgen)]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen)]
 pub struct SceneJpegStream {
     bands: SceneRasterBands,
     quality: u8,
@@ -1501,12 +1760,14 @@ pub struct SceneJpegStream {
 }
 
 // A failed or unwound operation leaves the stream poisoned, so it cannot be reused.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl std::panic::RefUnwindSafe for SceneJpegStream {}
 
-#[cfg_attr(not(feature = "native-host"), wasm_bindgen)]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen)]
 impl SceneJpegStream {
     /// Encode the next band, returning empty bytes only after the final chunk.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "nextChunk"))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "nextChunk"))]
     pub fn next_chunk(&mut self) -> Result<Vec<u8>, String> {
         if self.poisoned {
             return Err("JPEG stream failed and cannot be reused".to_string());
@@ -1520,6 +1781,7 @@ impl SceneJpegStream {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneJpegStream {
     fn next_chunk_inner(&mut self) -> Result<Vec<u8>, String> {
         if self.done {
@@ -1556,10 +1818,12 @@ impl SceneJpegStream {
 }
 
 /// JPEG restart markers cycle FF D0 to FF D7 between the rows of a streamed image.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn jpeg_restart_marker(row_count: usize) -> [u8; 2] {
     [0xff, 0xd0 + ((row_count - 1) % 8) as u8]
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn set_jpeg_height(header: &mut [u8], height: u16) -> Result<(), String> {
     let mut pos = 2;
     while let Some(segment) = header.get(pos..pos + 4) {
@@ -1583,6 +1847,7 @@ fn set_jpeg_height(header: &mut [u8], height: u16) -> Result<(), String> {
     Err("missing JPEG frame header".to_string())
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) struct CachedRenderer {
     w: u32,
     h: u32,
@@ -1591,9 +1856,11 @@ pub(crate) struct CachedRenderer {
 
 /// The single-pass rasterizer's per-side cap. A frame above it must take the banded path, or the
 /// replay silently clamps it.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_SINGLE_PASS_DIMENSION: u32 = 4096;
 
 /// A framed scene's rendered size in pixels.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn frame_dimensions(scene: &[u8]) -> Result<(u32, u32), String> {
     let header = scene_decode::parse_header(scene).map_err(|e| e.to_string())?;
     let height = if header.render_h > 0 {
@@ -1606,12 +1873,14 @@ fn frame_dimensions(scene: &[u8]) -> Result<(u32, u32), String> {
 
 /// Whether a frame must be rasterized in bands: one side above the single-pass cap, or an area
 /// too large to retain whole.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn needs_banded_raster(width: u32, height: u32) -> bool {
     width > MAX_SINGLE_PASS_DIMENSION
         || height > MAX_SINGLE_PASS_DIMENSION
         || (width as usize) * (height as usize) > MAX_RETAINED_PIXELS
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn raster_dimensions(header: &scene_decode::SceneHeader) -> (u32, u32) {
     const MAX_DIM: u32 = MAX_SINGLE_PASS_DIMENSION;
     let h = if header.render_h > 0 {
@@ -1622,6 +1891,7 @@ fn raster_dimensions(header: &scene_decode::SceneHeader) -> (u32, u32) {
     (header.viewport_w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM))
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn replay_to_rgba_with(
     scene_bytes: &[u8],
     store: &ResourceStore,
@@ -1662,7 +1932,10 @@ pub(crate) fn replay_to_rgba_with(
     Ok((buffer, w, h, stats))
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
 fn split_pdf_envelope(envelope: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     if envelope.len() < PDF_ENVELOPE_U32_BYTES {
@@ -1685,7 +1958,10 @@ fn split_pdf_envelope(envelope: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
 #[derive(Clone, Copy)]
 struct PdfRenderOptions {
     paper_width: u32,
@@ -1697,8 +1973,11 @@ struct PdfRenderOptions {
     margin_left: u32,
 }
 
-#[cfg(feature = "pdf")]
-#[cfg_attr(not(feature = "native-host"), wasm_bindgen)]
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
+#[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen)]
 pub struct StreamingPdf {
     document: Option<krilla::Document>,
     options: PdfRenderOptions,
@@ -1706,10 +1985,34 @@ pub struct StreamingPdf {
 }
 
 // Replay takes the document out before catching a panic, so it cannot be reused after unwinding.
-#[cfg(feature = "pdf")]
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
 impl std::panic::RefUnwindSafe for StreamingPdf {}
 
-#[cfg(feature = "pdf")]
+/// Printable content rectangle `(left, top, width, height)` in CSS pixels.
+pub(crate) fn content_box(
+    paper_width: u32,
+    paper_height: u32,
+    margin_top: u32,
+    margin_right: u32,
+    margin_bottom: u32,
+    margin_left: u32,
+) -> (u32, u32, u32, u32) {
+    let ml = margin_left.min(paper_width.saturating_sub(1));
+    let mr = margin_right.min(paper_width.saturating_sub(ml).saturating_sub(1));
+    let mt = margin_top.min(paper_height.saturating_sub(1));
+    let mb = margin_bottom.min(paper_height.saturating_sub(mt).saturating_sub(1));
+    let width = paper_width.saturating_sub(ml).saturating_sub(mr).max(1);
+    let height = paper_height.saturating_sub(mt).saturating_sub(mb).max(1);
+    (ml, mt, width, height)
+}
+
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
 fn render_pdf_impl(
     store: &ResourceStore,
     envelope: &[u8],
@@ -1728,7 +2031,10 @@ fn render_pdf_impl(
         .map_err(|e| format!("krilla finish: {:?}", e))
 }
 
-#[cfg(feature = "pdf")]
+#[cfg(all(
+    feature = "pdf",
+    any(feature = "scene-rasterizer-wasm", feature = "native-host", test)
+))]
 fn replay_pdf_page(
     pdf_doc: &mut krilla::Document,
     store: &ResourceStore,
@@ -1736,7 +2042,7 @@ fn replay_pdf_page(
     options: PdfRenderOptions,
 ) -> Result<(), String> {
     use crate::paint::pdf_paint::{
-        content_box, paint_white_background, push_page_clip, push_px_to_pt_scale, KrillaPaintScene,
+        paint_white_background, push_page_clip, push_px_to_pt_scale, KrillaPaintScene,
     };
     use krilla::page::PageSettings;
     let PdfRenderOptions {
@@ -1781,7 +2087,8 @@ fn replay_pdf_page(
     }
     push_page_clip(&mut surface, content_w as f32, stripe_h as f32);
     {
-        let mut kps = KrillaPaintScene::new(&mut surface);
+        let stripe = kurbo::Rect::new(0.0, 0.0, content_w.into(), stripe_h.into());
+        let mut kps = KrillaPaintScene::new(&mut surface, Some(stripe));
         replay_into(scene_bytes, store, &mut kps)?;
     }
     surface.pop();
@@ -1804,8 +2111,10 @@ fn u64_le(b: &[u8]) -> u64 {
     u64::from_le_bytes(buf)
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_RETAINED_PIXELS: usize = 2560 * 1440;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct RetainedFrame {
     key: String,
     buf: Vec<u8>,
@@ -1817,8 +2126,10 @@ struct RetainedFrame {
     history: Vec<JpegRowCache>,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const JPEG_ROW_HISTORY: usize = 4;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl RetainedFrame {
     fn encode(
         &mut self,
@@ -1922,6 +2233,7 @@ impl RetainedFrame {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[inline]
 fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1953,6 +2265,7 @@ fn same_rgba_row(left: &[u8], right: &[u8]) -> bool {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn changed_rows(old: &[u8], new: &[u8], w: u32) -> (u32, u32) {
     let stride = w as usize * 4;
     let rows = || old.chunks_exact(stride).zip(new.chunks_exact(stride));
@@ -1965,6 +2278,7 @@ fn changed_rows(old: &[u8], new: &[u8], w: u32) -> (u32, u32) {
     (top as u32, bottom as u32 + 1)
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn blit_rgba(
     dst: &mut [u8],
     dst_size: (u32, u32),
@@ -1991,6 +2305,7 @@ fn blit_rgba(
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn encode_rgba_frame_owned(
     fmt: ImageFormat,
     mut buffer: Vec<u8>,
@@ -2004,6 +2319,7 @@ fn encode_rgba_frame_owned(
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn encode_rgba_frame(
     fmt: ImageFormat,
     buffer: &mut [u8],
@@ -2028,7 +2344,8 @@ fn encode_rgba_frame(
 
 /// Wasm replay interface with one session resource cache per instance.
 /// Raster and PDF failures return empty bytes; diagnostics are available via `lastRasterizeInfo`.
-#[cfg_attr(not(feature = "native-host"), wasm_bindgen)]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen)]
 #[derive(Default)]
 pub struct SceneRasterizer {
     store: RefCell<ResourceStore>,
@@ -2041,8 +2358,10 @@ pub struct SceneRasterizer {
 
 // Manual RefUnwindSafe is valid in single-threaded Wasm: unwinding drops
 // RefCell guards. A raster panic discards renderer state but keeps resources.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl RefUnwindSafe for SceneRasterizer {}
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl SceneRasterizer {
     /// Record a scene once and retain its resources until its bands are dropped.
     fn start_bands(&self, scene: &[u8]) -> Result<SceneRasterBands, String> {
@@ -2132,6 +2451,7 @@ impl SceneRasterizer {
 }
 
 /// The stored (uncompressed) PNG's encoded length, and the compressed length it must beat.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn stored_png_sizes(width: u16, height: u16) -> Result<(usize, usize), String> {
     let raw_len = (usize::from(width) * 4 + 1)
         .checked_mul(usize::from(height))
@@ -2152,6 +2472,7 @@ fn stored_png_sizes(width: u16, height: u16) -> Result<(usize, usize), String> {
     Ok((png_len, threshold))
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn collect_png_stream(
     mut stream: ScenePngStream,
     encoded_limit: Option<usize>,
@@ -2169,12 +2490,14 @@ fn collect_png_stream(
     Ok((bytes, data_len))
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn encoded_limit_error(width: u16, height: u16, size: usize, limit: usize) -> String {
     format!(
         "encoded-limit: screenshot {width}x{height} encoded {size} bytes, exceeding limit {limit} bytes; use a clip, JPEG, or lower quality"
     )
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn append_encoded_chunk(
     bytes: &mut Vec<u8>,
     chunk: Vec<u8>,
@@ -2195,16 +2518,17 @@ fn append_encoded_chunk(
     Ok(())
 }
 
-#[cfg_attr(not(feature = "native-host"), wasm_bindgen)]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen)]
 impl SceneRasterizer {
     /// Create a rasterizer with an empty resource store and no retained frame.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(constructor))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(constructor))]
     pub fn new() -> SceneRasterizer {
         SceneRasterizer::default()
     }
 
     /// Start a JPEG capture without retaining a full-frame pixel buffer.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "startJpeg"))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "startJpeg"))]
     pub fn start_jpeg(&self, scene: &[u8], quality: u8) -> Result<SceneJpegStream, String> {
         Ok(SceneJpegStream {
             bands: self.start_bands(scene)?,
@@ -2266,8 +2590,9 @@ impl SceneRasterizer {
 
     /// Scan a framed scene for resources the store can't satisfy.
     /// Returns [count u32] + count × { kind u8, hash u64 (LE) }.
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host"))]
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "missingResources")
     )]
     pub fn missing_resources(&self, scene: &[u8]) -> Vec<u8> {
@@ -2280,14 +2605,20 @@ impl SceneRasterizer {
     /// Ingest a PageScript render_rbi_resources reply. Returns the
     /// number of entries stored; asset-refs land in the pending
     /// list instead (see pendingFontAssets).
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "putResources"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "putResources")
+    )]
     pub fn put_resources(&self, batch: &[u8]) -> u32 {
         self.store.borrow_mut().put_batch(batch)
     }
 
     /// Drop every cached font and image. Batch entries are stored under the hash the page
     /// reports, so the host calls this when the document that supplies them changes.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "resetResources"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "resetResources")
+    )]
     pub fn reset_resources(&self) {
         *self.store.borrow_mut() = ResourceStore::default();
     }
@@ -2295,7 +2626,10 @@ impl SceneRasterizer {
     /// Engine-store image keys awaiting putImageBytes, as decimal
     /// strings (a u64 doesn't survive a JS number). Format-3 refs
     /// land here instead of being stored — see IMAGE_FORMAT_ENGINE_REF.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "pendingImages"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "pendingImages")
+    )]
     pub fn pending_images(&self) -> Vec<String> {
         self.store
             .borrow()
@@ -2307,7 +2641,10 @@ impl SceneRasterizer {
 
     /// Retire an engine-store image key whose payload is no longer available.
     /// Later missing-resource scans skip it; absent images paint as a no-op.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "abandonImage"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "abandonImage")
+    )]
     pub fn abandon_image(&self, key: &str) -> u32 {
         let Ok(parsed) = key.parse::<u64>() else {
             return 0;
@@ -2324,7 +2661,10 @@ impl SceneRasterizer {
 
     /// Supply the payload for one engine-store image ref. Returns 1 on
     /// a successful decode, 0 for an unknown key or undecodable bytes.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "putImageBytes"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "putImageBytes")
+    )]
     pub fn put_image_bytes(&self, key: &str, bytes: &[u8]) -> u32 {
         let Ok(parsed) = key.parse::<u64>() else {
             return 0;
@@ -2335,7 +2675,7 @@ impl SceneRasterizer {
     /// JSON array of { hash: "<u64 as decimal string>", path }
     /// entries for font asset-refs awaiting putFontAsset.
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "pendingFontAssets")
     )]
     pub fn pending_font_assets(&self) -> String {
@@ -2357,7 +2697,11 @@ impl SceneRasterizer {
     /// Register a fetched font asset file (post-fetch bytes; woff2
     /// is decompressed here). `path` matches pending asset-refs —
     /// see ResourceStore::put_font_asset for why path, not hash.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "putFontAsset"))]
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "putFontAsset")
+    )]
     pub fn put_font_asset(&self, path: &str, bytes: &[u8]) -> u32 {
         self.store.borrow_mut().put_font_asset(path, bytes)
     }
@@ -2365,7 +2709,7 @@ impl SceneRasterizer {
     /// Rasterize a framed scene to an encoded image. Empty Vec on
     /// failure — read lastError for the reason. Format string and
     /// quality clamp semantics match screenshot.rs encoders.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "rasterize"))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "rasterize"))]
     pub fn rasterize(
         &self,
         scene: &[u8],
@@ -2378,7 +2722,7 @@ impl SceneRasterizer {
 
     /// Rasterize PNG or JPEG with a limit on encoded output bytes.
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "rasterizeLimited")
     )]
     pub fn rasterize_limited(
@@ -2402,7 +2746,7 @@ impl SceneRasterizer {
     /// Rasterize a full frame and retain its RGBA under `key` for later partial updates.
     /// Only one base is kept per instance; oversized frames are returned but not retained.
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "rasterizeAndRetain")
     )]
     pub fn rasterize_and_retain(
@@ -2550,7 +2894,7 @@ impl SceneRasterizer {
     /// Requires a retained frame with the same `key`.
     /// Failures return empty bytes and set `lastRasterizeInfo`.
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "rasterizePartial")
     )]
     pub fn rasterize_partial(
@@ -2578,7 +2922,10 @@ impl SceneRasterizer {
     /// without encoding. The caller patches the exposed band with
     /// `blitPartial`, then ships the frame with `encodeRetained`.
     /// Returns `false` when `key` does not identify the retained frame.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "shiftRetained"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "shiftRetained")
+    )]
     pub fn shift_retained(&self, key: &str, dx: i32, dy: i32) -> bool {
         self.with_retained(key, "shiftRetained", |frame| frame.shift(dx, dy))
             .is_some()
@@ -2586,7 +2933,10 @@ impl SceneRasterizer {
 
     /// Apply `scene` at viewport-space `(dst_x, dst_y)` without encoding.
     /// Returns `false` if `key` does not match the base or the scene cannot be replayed.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "blitPartial"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "blitPartial")
+    )]
     pub fn blit_partial(&self, scene: &[u8], dst_x: i32, dst_y: i32, key: &str) -> bool {
         self.with_retained(key, "blitPartial", |frame| {
             self.blit_patch(frame, scene, dst_x, dst_y)
@@ -2597,7 +2947,10 @@ impl SceneRasterizer {
     /// Encode the retained frame, re-encoding only rows changed since its
     /// last encode.
     /// Returns empty bytes when `key` is not the retained base or encoding fails.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "encodeRetained"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "encodeRetained")
+    )]
     pub fn encode_retained(&self, format: &str, quality: u8, key: &str) -> Vec<u8> {
         let fmt = ImageFormat::from_str(format);
         self.with_retained(key, "encodeRetained", |frame| {
@@ -2676,7 +3029,10 @@ impl SceneRasterizer {
 
     /// Reserve scratch-buffer capacity for a `w`-by-`h` frame before rasterizing.
     /// This does not create or replace a retained frame.
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "reserveFrame"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "reserveFrame")
+    )]
     pub fn reserve_frame(&self, w: u32, h: u32) {
         let px = (w as usize) * (h as usize);
         if px == 0 || px > MAX_RETAINED_PIXELS {
@@ -2690,7 +3046,7 @@ impl SceneRasterizer {
     /// Key of the currently retained base frame ("" = none). The JS
     /// side gates its baseSeq handshake on this before opting in.
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "retainedFrameKey")
     )]
     pub fn retained_frame_key(&self) -> String {
@@ -2707,7 +3063,7 @@ impl SceneRasterizer {
     /// missingResources so the manager's split/fetch loop is shared.
     #[cfg(feature = "pdf")]
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "missingResourcesPdf")
     )]
     pub fn missing_resources_pdf(&self, envelope: &[u8]) -> Vec<u8> {
@@ -2737,7 +3093,7 @@ impl SceneRasterizer {
     }
 
     #[cfg(feature = "pdf")]
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "beginPdf"))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "beginPdf"))]
     #[allow(clippy::too_many_arguments)]
     pub fn begin_pdf(
         &self,
@@ -2765,7 +3121,10 @@ impl SceneRasterizer {
     }
 
     #[cfg(feature = "pdf")]
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "appendPdfPage"))]
+    #[cfg_attr(
+        feature = "scene-rasterizer-wasm",
+        wasm_bindgen(js_name = "appendPdfPage")
+    )]
     pub fn append_pdf_page(&self, pdf: &mut StreamingPdf, scene: &[u8]) -> bool {
         let Some(mut document) = pdf.document.take() else {
             *self.last_error.borrow_mut() = "PDF session already closed".to_string();
@@ -2794,7 +3153,7 @@ impl SceneRasterizer {
     }
 
     #[cfg(feature = "pdf")]
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "finishPdf"))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "finishPdf"))]
     pub fn finish_pdf(&self, pdf: &mut StreamingPdf) -> Vec<u8> {
         let Some(document) = pdf.document.take().filter(|_| pdf.pages > 0) else {
             *self.last_error.borrow_mut() = "empty or closed PDF session".to_string();
@@ -2821,7 +3180,7 @@ impl SceneRasterizer {
     /// Margins and `render_h` set paint bounds. Failures return empty bytes; read
     /// `lastRasterizeInfo` for diagnostics.
     #[cfg(feature = "pdf")]
-    #[cfg_attr(not(feature = "native-host"), wasm_bindgen(js_name = "renderPdf"))]
+    #[cfg_attr(feature = "scene-rasterizer-wasm", wasm_bindgen(js_name = "renderPdf"))]
     #[allow(
         clippy::too_many_arguments,
         reason = "This wasm-bindgen export preserves the existing PageRenderer PDF ABI."
@@ -2872,7 +3231,7 @@ impl SceneRasterizer {
     /// Diagnostics for the last rasterize call: JSON with the
     /// error string (empty = ok) + degraded-frame counters.
     #[cfg_attr(
-        not(feature = "native-host"),
+        feature = "scene-rasterizer-wasm",
         wasm_bindgen(js_name = "lastRasterizeInfo")
     )]
     pub fn last_rasterize_info(&self) -> String {
@@ -2904,6 +3263,7 @@ mod tests {
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, W as f64, H as f64),
+            AntiAliasing::Enabled,
         );
         scene.fill(
             Fill::NonZero,
@@ -2911,6 +3271,7 @@ mod tests {
             Color::from_rgba8(200, 30, 30, 255),
             None,
             &Rect::new(0.0, 0.0, 60.0, 40.0),
+            AntiAliasing::Enabled,
         );
         let grad = peniko::Gradient::new_linear((80.0, 10.0), (140.0, 50.0)).with_stops([
             Color::from_rgba8(0, 0, 255, 255),
@@ -2922,6 +3283,7 @@ mod tests {
             &grad,
             None,
             &Rect::new(80.0, 10.0, 140.0, 50.0),
+            AntiAliasing::Enabled,
         );
         scene.stroke(
             &kurbo::Stroke::new(3.0).with_caps(kurbo::Cap::Round),
@@ -2929,6 +3291,7 @@ mod tests {
             Color::from_rgba8(10, 10, 10, 255),
             None,
             &kurbo::Line::new((10.0, 60.0), (150.0, 70.0)),
+            AntiAliasing::Enabled,
         );
         scene.push_clip_layer(
             Fill::NonZero,
@@ -2941,14 +3304,17 @@ mod tests {
             Color::from_rgba8(255, 160, 0, 255),
             None,
             &kurbo::Circle::new((55.0, 92.0), 30.0),
+            AntiAliasing::Enabled,
         );
         scene.pop_layer();
         scene.draw_box_shadow(
             Affine::IDENTITY,
-            Rect::new(100.0, 80.0, 140.0, 105.0),
-            Color::from_rgba8(0, 0, 0, 128),
-            4.0,
+            &kurbo::RoundedRect::from_rect(Rect::new(100.0, 80.0, 140.0, 105.0), 4.0).into(),
+            Vec2::ZERO,
+            0.0,
             3.0,
+            Color::from_rgba8(0, 0, 0, 128),
+            BoxShadowKind::OutsetUnclipped,
         );
         if let Some(font) = font {
             let glyphs = [
@@ -2980,6 +3346,7 @@ mod tests {
                 Affine::IDENTITY,
                 None,
                 glyphs.iter().copied(),
+                AntiAliasing::Enabled,
             );
         }
         if let Some(img) = img {
@@ -2993,6 +3360,7 @@ mod tests {
                 brush.as_ref(),
                 None,
                 &Rect::new(0.0, 0.0, img.width as f64, img.height as f64),
+                AntiAliasing::Enabled,
             );
         }
     }
@@ -3130,6 +3498,7 @@ mod tests {
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, width as f64, height as f64),
+            AntiAliasing::Enabled,
         );
         for y in [128.0, 2048.0, 3840.0] {
             scene.fill(
@@ -3138,6 +3507,7 @@ mod tests {
                 Color::from_rgba8(40, 150, 240, 180),
                 None,
                 &Rect::new(4.3, y - 11.2, 1200.7, y + 19.8),
+                AntiAliasing::Enabled,
             );
             scene.draw_glyphs(
                 &font,
@@ -3156,6 +3526,7 @@ mod tests {
                     y: y as f32 + 5.0,
                 }]
                 .into_iter(),
+                AntiAliasing::Enabled,
             );
         }
         let fonts = scene.drain_font_bytes();
@@ -3183,6 +3554,7 @@ mod tests {
             Color::from_rgba8(40, 150, 240, 255),
             None,
             &Rect::new(0.0, 0.0, width as f64, height as f64),
+            AntiAliasing::Enabled,
         );
         let raster = SceneRasterizer::new();
         let bytes = raster.rasterize(&scene.finish_framed(), "png", 80, false);
@@ -3225,6 +3597,7 @@ mod tests {
             Color::from_rgba8(40, 150, 240, 180),
             None,
             &Rect::new(4.3, 119.2, 135.7, 251.8),
+            AntiAliasing::Enabled,
         );
         scene.draw_glyphs(
             &font,
@@ -3243,6 +3616,7 @@ mod tests {
                 y: 135.0,
             }]
             .into_iter(),
+            AntiAliasing::Enabled,
         );
         let images = scene.drain_rbi_images();
         let fonts = scene.drain_font_bytes();
@@ -3312,6 +3686,7 @@ mod tests {
             brush.as_ref(),
             None,
             &Rect::new(0.0, 0.0, width as f64, height as f64),
+            AntiAliasing::Enabled,
         );
         let images = scene.drain_rbi_images();
         let scene = scene.finish_framed();
@@ -3332,6 +3707,7 @@ mod tests {
             Color::from_rgba8(30, 160, 220, 127),
             None,
             &Rect::new(2.3, 119.2, 17.8, 252.8),
+            AntiAliasing::Enabled,
         );
         let scene = scene.finish_framed();
         let raster = SceneRasterizer::new();
@@ -3359,6 +3735,7 @@ mod tests {
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, 4.0, 3855.0),
+            AntiAliasing::Enabled,
         );
         let scene = scene.finish_framed();
         let raster = SceneRasterizer::new();
@@ -3408,6 +3785,7 @@ mod tests {
                 Color::from_rgba8(40, 120, 210, 180),
                 None,
                 &Rect::new(1.0, 39_900.0, 7.0, 40_000.0),
+                AntiAliasing::Enabled,
             );
         };
         let mut direct = vec![0; width as usize * height as usize * 4];
@@ -3420,6 +3798,7 @@ mod tests {
             Color::from_rgba8(40, 120, 210, 180),
             None,
             &Rect::new(1.0, 39_900.0, 7.0, 40_000.0),
+            AntiAliasing::Enabled,
         );
         let raster = SceneRasterizer::new();
         let mut bands = raster.start_bands(&scene.finish_framed()).unwrap();
@@ -3465,6 +3844,190 @@ mod tests {
         assert!(text.contains("/Count 2"), "expected 2-page PDF");
     }
 
+    /// Every stream of `pdf`, inflated where it is Flate-compressed, joined as Latin-1.
+    fn inflated_pdf_streams(pdf: &[u8]) -> String {
+        use std::io::Read;
+        let mut out = String::new();
+        let mut rest = pdf;
+        while let Some(start) = rest.windows(7).position(|w| w == b"stream\n") {
+            let body = &rest[start + 7..];
+            let Some(end) = body.windows(9).position(|w| w == b"endstream") else {
+                break;
+            };
+            let mut inflated = Vec::new();
+            let raw = &body[..end];
+            if flate2::read::ZlibDecoder::new(raw)
+                .read_to_end(&mut inflated)
+                .is_err()
+            {
+                inflated = raw.to_vec();
+            }
+            out.extend(inflated.iter().map(|&b| b as char));
+            out.push('\n');
+            rest = &body[end + 9..];
+        }
+        out
+    }
+
+    #[test]
+    #[allow(
+        clippy::single_range_in_vec_init,
+        reason = "Each slice holds one range per glyph, and some runs have one glyph."
+    )]
+    fn pdf_text_layer_comes_from_glyph_text_not_the_reverse_cmap() {
+        use skrifa::MetadataProvider;
+        let font = test_font();
+        let charmap = skrifa::FontRef::new(font.data.data()).unwrap().charmap();
+        let gid = |c: char| charmap.map(c).unwrap().to_u32();
+        let draw = |rec: &mut RecordingScene, glyphs: &[(char, f32)]| {
+            rec.draw_glyphs(
+                &font,
+                16.0,
+                true,
+                &[],
+                Vec2::ZERO,
+                Fill::NonZero,
+                Color::BLACK,
+                1.0,
+                Affine::IDENTITY,
+                None,
+                glyphs.iter().map(|&(c, x)| AnyGlyph {
+                    id: gid(c),
+                    x,
+                    y: 30.0,
+                }),
+                AntiAliasing::Enabled,
+            );
+        };
+        let mut rec = RecordingScene::for_pdf();
+        rec.set_viewport(W, H, 0, 0);
+        // One glyph shows two characters, like a ligature; the text outside its range is dropped.
+        rec.glyph_text("[fi]", &[1..3]);
+        draw(&mut rec, &[('Q', 10.0)]);
+        // Right-to-left: drawn left to right, so the text ranges decrease.
+        rec.glyph_text("XY", &[1..2, 0..1]);
+        draw(&mut rec, &[('Y', 10.0), ('X', 20.0)]);
+        // An RTL cluster of two glyphs, a narrow mark (drawn as I) then its base (T), maps
+        // through the wider base alone.
+        rec.glyph_text("STU", &[2..3, 1..2, 1..2, 0..1]);
+        draw(
+            &mut rec,
+            &[('U', 10.0), ('I', 20.0), ('T', 20.0), ('S', 30.0)],
+        );
+        // Three glyphs with the base in the middle: the marks get distinct empty ranges.
+        rec.glyph_text("def", &[2..3, 1..2, 1..2, 1..2, 0..1]);
+        draw(
+            &mut rec,
+            &[
+                ('f', 10.0),
+                ('j', 20.0),
+                ('w', 20.0),
+                ('r', 20.0),
+                ('d', 30.0),
+            ],
+        );
+        // Three glyphs with the base first: both marks would get the same empty range, which
+        // Krilla spans, so the cluster stays whole and its span carries the text.
+        rec.glyph_text("abc", &[2..3, 1..2, 1..2, 1..2, 0..1]);
+        draw(
+            &mut rec,
+            &[
+                ('c', 10.0),
+                ('m', 20.0),
+                ('l', 20.0),
+                ('i', 20.0),
+                ('a', 30.0),
+            ],
+        );
+        // Two clusters whose marks would meet with the same empty range: the first splits and
+        // the second stays whole.
+        rec.glyph_text("gh", &[1..2, 1..2, 0..1, 0..1]);
+        draw(
+            &mut rec,
+            &[('o', 10.0), ('.', 10.0), (',', 20.0), ('p', 20.0)],
+        );
+        // Text for a different glyph count is ignored; the reverse cmap maps this one.
+        rec.glyph_text("ZZ", &[0..1]);
+        draw(&mut rec, &[('W', 10.0), ('V', 20.0)]);
+        let scene = rec.finish_framed();
+
+        let mut replay_only = RecordingScene::for_replay();
+        assert!(!replay_only.wants_glyph_text());
+        replay_only.set_viewport(W, H, 0, 0);
+        replay_only.glyph_text("[fi]", &[1..3]);
+        draw(&mut replay_only, &[('Q', 10.0)]);
+        assert!(!replay_only.finish_framed().windows(2).any(|w| w == b"fi"));
+
+        let mut store = ResourceStore::default();
+        let key = font_data_key(crate::paint::scene_record::fx_hash_u64(font.data.data()), 0);
+        store.insert_font(key, font.clone());
+        let mut envelope = 1u32.to_le_bytes().to_vec();
+        envelope.extend_from_slice(&(scene.len() as u32).to_le_bytes());
+        envelope.extend_from_slice(&scene);
+        let options = PdfRenderOptions {
+            paper_width: W,
+            paper_height: H,
+            omit_background: true,
+            margin_top: 0,
+            margin_right: 0,
+            margin_bottom: 0,
+            margin_left: 0,
+        };
+        let streams = inflated_pdf_streams(&render_pdf_impl(&store, &envelope, options).unwrap());
+        assert!(
+            streams.contains("<00660069>"),
+            "the Q glyph maps to \"fi\":\n{streams}"
+        );
+        assert!(
+            streams.contains("/ReversedChars"),
+            "RTL runs are marked:\n{streams}"
+        );
+        for (c, hex) in [('X', "0058"), ('Y', "0059"), ('W', "0057"), ('V', "0056")] {
+            assert!(
+                streams.contains(&format!("<{hex}>")),
+                "{c} maps to itself:\n{streams}"
+            );
+        }
+        assert!(
+            !streams.contains("<005A>"),
+            "mismatched text is unused:\n{streams}"
+        );
+        for hex in ["0053", "0054", "0055"] {
+            assert!(
+                streams.contains(&format!("<{hex}>")),
+                "{hex} is mapped:\n{streams}"
+            );
+        }
+        for (mark, hex) in [('I', "0049"), ('j', "006A"), ('r', "0072"), ('.', "002E")] {
+            assert!(
+                !streams.contains(&format!("<{hex}>")),
+                "the mark {mark} maps to nothing:\n{streams}"
+            );
+        }
+        for (base, hex) in [('w', "0065"), ('o', "0068")] {
+            assert!(
+                streams.contains(&format!("<{hex}>")),
+                "{base} carries its cluster's text:\n{streams}"
+            );
+        }
+        assert_eq!(
+            streams.matches("/ReversedChars").count(),
+            3,
+            "the RTL runs with split clusters stay marked reversed:\n{streams}"
+        );
+        assert_eq!(
+            streams.matches("/ActualText").count(),
+            2,
+            "only the clusters kept whole are spanned:\n{streams}"
+        );
+        for text in ["(b)", "(g)"] {
+            assert!(
+                streams.contains(&format!("/ActualText{text}")),
+                "a whole cluster's span carries its text {text}:\n{streams}"
+            );
+        }
+    }
+
     fn solid_scene(w: u32, h: u32, color: Color) -> Vec<u8> {
         let mut rec = RecordingScene::for_replay();
         rec.set_viewport(w, h, 0, 0);
@@ -3474,6 +4037,7 @@ mod tests {
             color,
             None,
             &Rect::new(0.0, 0.0, w as f64, h as f64),
+            AntiAliasing::Enabled,
         );
         rec.finish_framed()
     }
@@ -3578,7 +4142,14 @@ mod tests {
         let mut rec = RecordingScene::for_replay();
         rec.set_viewport(W, H, 0, 0);
         let fill = |rec: &mut RecordingScene, color, rect: Rect| {
-            rec.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect)
+            rec.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                color,
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            )
         };
         fill(
             &mut rec,
@@ -3604,6 +4175,7 @@ mod tests {
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, W as f64, H as f64),
+            AntiAliasing::Enabled,
         );
         let base = r.rasterize_and_retain(
             &rec.finish_framed(),
@@ -3628,6 +4200,7 @@ mod tests {
             Color::from_rgba8(0, 200, 0, 128),
             None,
             &Rect::new(0.0, 0.0, 16.0, 16.0),
+            AntiAliasing::Enabled,
         );
         for y in 8..24usize {
             for x in 8..24usize {
@@ -3651,7 +4224,14 @@ mod tests {
             rec.set_viewport(W, H, 0, 0);
             let bounds = Rect::new(0.0, 0.0, W as f64, H as f64);
             if erase {
-                rec.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &bounds);
+                rec.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::WHITE,
+                    None,
+                    &bounds,
+                    AntiAliasing::Enabled,
+                );
             }
             rec.push_layer(
                 Fill::NonZero,
@@ -3675,6 +4255,7 @@ mod tests {
                 Color::from_rgba8(255, 0, 0, 255),
                 None,
                 &bounds,
+                AntiAliasing::Enabled,
             );
             rec.pop_layer();
             let r = SceneRasterizer::new();
@@ -3722,7 +4303,14 @@ mod tests {
                     Color::from_rgba8((row * 37 % 256) as u8, (col * 53 % 256) as u8, 128, 255);
                 let (cx, cy) = ((col * CELL - x) as f64, (row * CELL - y) as f64);
                 let cell = Rect::new(cx, cy, cx + CELL as f64, cy + CELL as f64);
-                rec.fill(Fill::NonZero, Affine::IDENTITY, color, None, &cell);
+                rec.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    color,
+                    None,
+                    &cell,
+                    AntiAliasing::Enabled,
+                );
             }
         }
         rec.finish_framed()
@@ -3857,6 +4445,7 @@ mod tests {
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, W as f64, H as f64),
+            AntiAliasing::Enabled,
         );
         scene.push_clip_layer(
             Fill::NonZero,
@@ -3874,6 +4463,7 @@ mod tests {
                 Color::from_rgba8(r, g, b, a),
                 None,
                 &rect,
+                AntiAliasing::Enabled,
             );
         }
         scene.pop_layer();
@@ -3886,6 +4476,7 @@ mod tests {
             Color::WHITE,
             None,
             &Rect::new(0.0, 0.0, W as f64, H as f64),
+            AntiAliasing::Enabled,
         );
         scene.push_clip_layer(
             Fill::NonZero,
@@ -3898,6 +4489,7 @@ mod tests {
             Color::from_rgba8(255, 0, 0, 255),
             None,
             &Rect::new(10.0, 10.0, 110.0, 90.0),
+            AntiAliasing::Enabled,
         );
         let hole = Rect::new(40.0, 30.0, 80.0, 60.0);
         scene.push_layer(
@@ -3909,7 +4501,14 @@ mod tests {
             None,
             None,
         );
-        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::BLACK, None, &hole);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &hole,
+            AntiAliasing::Enabled,
+        );
         scene.pop_layer();
         scene.pop_layer();
     }
@@ -3953,6 +4552,66 @@ mod tests {
         assert!(worst <= CLIP_ROUNDING, "replay is off by {worst}");
     }
 
+    // Two whole-pixel path clips, as CSS `clip-path` on a sharp box records them; only the
+    // first holds a mask layer.
+    fn mask_in_one_of_two_path_clips<S: PaintScene>(scene: &mut S) {
+        let clip = |x: f64| Rect::new(x, 20.0, x + 60.0, 80.0).to_path(0.1);
+        let aa = AntiAliasing::Enabled;
+        let white = Rect::new(0.0, 0.0, W as f64, H as f64);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &white,
+            aa,
+        );
+        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip(10.0));
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, red, None, &white, aa);
+        let hole = Rect::new(30.0, 40.0, 50.0, 60.0).to_path(0.1);
+        scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &hole);
+        scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &white,
+            aa,
+        );
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip(90.0));
+        let translucent = Color::from_rgba8(0, 0, 255, 128);
+        for dx in [0.0, 15.0] {
+            let overlap = Rect::new(95.0 + dx, 25.0, 130.0 + dx, 75.0);
+            scene.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                translucent,
+                None,
+                &overlap,
+                aa,
+            );
+        }
+        scene.pop_layer();
+    }
+
+    #[test]
+    fn a_mask_keeps_only_its_own_clip_a_layer() {
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(W, H, 0, 0);
+        mask_in_one_of_two_path_clips(&mut rec);
+        let scan = scan_layer_composition(&rec.finish_framed(), (W, H));
+        assert_eq!(scan.clip_needs_layer, vec![true, false]);
+
+        let worst = replay_diff_from_clip_layers(
+            mask_in_one_of_two_path_clips,
+            mask_in_one_of_two_path_clips,
+        );
+        assert!(worst <= CLIP_ROUNDING, "replay is off by {worst}");
+    }
+
     #[test]
     fn replay_matches_direct_render_with_font_and_inline_image() {
         let font = test_font();
@@ -3990,6 +4649,7 @@ mod tests {
             brush.as_ref(),
             None,
             &Rect::new(0.0, 0.0, img.width as f64, img.height as f64),
+            AntiAliasing::Enabled,
         );
     }
 
@@ -4053,6 +4713,7 @@ mod tests {
             Affine::IDENTITY,
             skew,
             glyphs.iter().copied(),
+            AntiAliasing::Enabled,
         );
     }
 
@@ -4481,6 +5142,7 @@ mod tests {
             brush.as_ref(),
             None,
             &Rect::new(0.0, 0.0, w as f64, h as f64),
+            AntiAliasing::Enabled,
         );
         let images = rec.drain_rbi_images();
         let framed = rec.finish_framed();
@@ -4538,6 +5200,7 @@ mod tests {
                 brush.as_ref(),
                 None,
                 &Rect::new(0.0, 0.0, w as f64, h as f64),
+                AntiAliasing::Enabled,
             );
             let images = rec.drain_rbi_images();
             (rec.finish_framed(), images)
@@ -4579,6 +5242,7 @@ mod tests {
             brush.as_ref(),
             None,
             &Rect::new(0.0, 0.0, 1.0, 1.0),
+            AntiAliasing::Enabled,
         );
         let images = rec.drain_rbi_images();
         let framed = rec.finish_framed();
@@ -4656,6 +5320,7 @@ mod tests {
             brush.as_ref(),
             None,
             &Rect::new(0.0, 0.0, w as f64, h as f64),
+            AntiAliasing::Enabled,
         );
         let images = rec.drain_rbi_images();
         let framed = rec.finish_framed();
@@ -4716,6 +5381,7 @@ mod tests {
             brush.as_ref(),
             None,
             &Rect::new(0.0, 0.0, enc.width as f64, enc.height as f64),
+            AntiAliasing::Enabled,
         );
         let images = rec.drain_rbi_images();
         let (hash, info) = &images[0];

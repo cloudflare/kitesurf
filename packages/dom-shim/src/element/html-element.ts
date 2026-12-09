@@ -6,17 +6,18 @@
 
 import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
-import { elementDocument } from "../state.js";
+import { elementDocument, liveDocument } from "../state.js";
 import { MATHML_NS, SVG_NS, TEXT_NODE } from "../constants.js";
 import {
+  defineAttribute,
   defineReflectedString,
   defineReflectedEnum,
   defineReflectedBoolean,
   defineReflectedLong,
-  defineReflectedEnumWithDefaults,
+  defineReflectedNullableEnum,
   asciiLowercaseFast,
 } from "./reflect.js";
-import { Element, renderedTextFragmentNodes } from "./element.js";
+import { Element, elementAttributes, renderedTextFragmentNodes } from "./element.js";
 import type { NodeBase } from "../node-base.js";
 
 type InstalledHTMLElementMembers = Pick<
@@ -42,11 +43,10 @@ type InstalledHTMLElementMembers = Pick<
   | "hidePopover"
   | "togglePopover"
 >;
-// The DOM puts slot and attachShadow on Element (idl-gaps.json lists them
-// missing there); the shim installs them on HTMLElement only.
+// The DOM puts slot on Element (idl-gaps.json lists it missing there); the shim
+// installs it on HTMLElement only.
 interface HTMLElement extends InstalledHTMLElementMembers {
   slot: string;
-  attachShadow(init: Idl.ShadowRootInit): Idl.ShadowRoot;
 }
 
 const nonceSlots = new WeakMap<object, string>();
@@ -177,7 +177,17 @@ defineReflectedEnum(HTMLElementProto, "enterKeyHint", "enterkeyhint", [
   "search",
   "send",
 ]);
-defineReflectedBoolean(HTMLElementProto, "hidden", "hidden");
+// hidden's IDL type also admits "until-found" and the values that clear it. The shim has no
+// hidden-until-found state, so it reflects hidden as a boolean, with a truthy value setting it.
+defineAttribute(HTMLElementProto, "hidden", {
+  get() {
+    return elementAttributes.has.call(this, "hidden");
+  },
+  set(value) {
+    if (value) elementAttributes.set.call(this, "hidden", "");
+    else elementAttributes.remove.call(this, "hidden");
+  },
+});
 defineReflectedBoolean(HTMLElementProto, "inert", "inert");
 defineReflectedBoolean(HTMLElementProto, "autofocus", "autofocus");
 defineReflectedLong(HTMLElementProto, "tabIndex", "tabindex", -1);
@@ -193,6 +203,75 @@ function checkInternalConstruct(token: unknown, name: string): void {
   }
 }
 
+// PageScript's registry does not expose the constructor-to-name mapping that a customized
+// built-in's HTML constructor needs, so record define() calls as the registry is installed.
+interface CustomizedBuiltinDefinition {
+  readonly name: string;
+  readonly extendsTag: string;
+}
+const customizedBuiltinDefinitions = new WeakMap<object, CustomizedBuiltinDefinition>();
+let customElementsRegistry: unknown;
+
+function wrapCustomElementRegistry(registry: unknown): unknown {
+  if (registry === null || typeof registry !== "object") return registry;
+  const define = Reflect.get(registry, "define");
+  if (typeof define !== "function") return registry;
+  const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+    const result = Reflect.apply(define, this, args);
+    try {
+      const [tagName, constructor, options] = args;
+      const extendsTag =
+        options !== null && typeof options === "object"
+          ? Reflect.get(options, "extends")
+          : undefined;
+      if (typeof constructor === "function" && typeof extendsTag === "string") {
+        customizedBuiltinDefinitions.set(constructor, { name: String(tagName), extendsTag });
+      }
+    } catch {}
+    return result;
+  };
+  Object.defineProperty(wrapped, "name", { value: "define", configurable: true });
+  Object.defineProperty(wrapped, "length", { value: 2, configurable: true });
+  Reflect.set(registry, "define", wrapped);
+  return registry;
+}
+
+if (Object.getOwnPropertyDescriptor(globalThis, "customElements") === undefined) {
+  try {
+    Object.defineProperty(globalThis, "customElements", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return customElementsRegistry;
+      },
+      set(value) {
+        customElementsRegistry = wrapCustomElementRegistry(value);
+      },
+    });
+  } catch {}
+}
+
+// A subclass of an HTML interface is constructible only when define() registered it as a
+// customized built-in whose extends tag names that same interface.
+function customizedBuiltinElement(
+  interfaceCtor: { readonly prototype: object },
+  newTarget: Function,
+): HTMLElement | null {
+  const definition = customizedBuiltinDefinitions.get(newTarget);
+  if (!definition) return null;
+  try {
+    const element = liveDocument().createElement(definition.extendsTag, {
+      is: definition.name,
+    }) as HTMLElement;
+    if (!interfaceCtor.prototype.isPrototypeOf(element)) return null;
+    element.setAttribute("is", definition.name);
+    Object.setPrototypeOf(element, newTarget.prototype);
+    return element;
+  } catch {
+    return null;
+  }
+}
+
 // The members an HTML interface adds to HTMLElement.
 type IdlOwnMembers<I> = Omit<I, keyof Idl.HTMLElement>;
 
@@ -203,14 +282,24 @@ type HTMLElementClass<I extends HTMLElement> = Omit<typeof HTMLElement, "prototy
   readonly prototype: I;
 };
 
+// The IDL interfaces that are HTML elements, by name.
+type HTMLInterfaceName = {
+  [N in keyof Idl.InterfaceMap]: Idl.InterfaceMap[N] extends Idl.HTMLElement ? N : never;
+}[keyof Idl.InterfaceMap];
+
 // Use for interfaces whose IDL members callers install later through reflection or
-// Object.defineProperty. Classes with their own behavior use a real subclass.
-function defineHTMLClass<I extends Idl.HTMLElement>(
-  name: string,
-): HTMLElementClass<HTMLElement & IdlOwnMembers<I>> {
+// Object.defineProperty. Classes with their own behavior use a real subclass. The name selects
+// the interface; Extras adds members the shim installs although the pinned IDL lacks them.
+function defineHTMLClass<N extends HTMLInterfaceName, Extras extends object = Record<never, never>>(
+  name: N,
+): HTMLElementClass<HTMLElement & IdlOwnMembers<Idl.InterfaceMap[N] & Extras>> {
   const cls = {
     [name]: class extends HTMLElement {
       constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
+        if (token !== InternalElementCtorToken && new.target !== cls) {
+          const element = customizedBuiltinElement(cls, new.target);
+          if (element) return element;
+        }
         super(nodeId, info);
         checkInternalConstruct(token, name);
       }
@@ -219,7 +308,7 @@ function defineHTMLClass<I extends Idl.HTMLElement>(
   // codex-ignore: RFC-009. Callers install these members on the prototype.
   // TypeScript cannot check the cast; idl-conformance verifies installed IDL
   // members and rejects gaps recorded in idl-gaps.json.
-  return cls as HTMLElementClass<HTMLElement & IdlOwnMembers<I>>;
+  return cls as HTMLElementClass<HTMLElement & IdlOwnMembers<Idl.InterfaceMap[N] & Extras>>;
 }
 
 defineReflectedLong(HTMLElement.prototype, "headingOffset", "headingoffset", 0);
@@ -263,12 +352,14 @@ HTMLElement.prototype.togglePopover = function (_force) {
   return false;
 };
 
-defineReflectedEnumWithDefaults(
+// The empty string takes the empty value default, the auto state.
+// https://html.spec.whatwg.org/#attr-popover
+defineReflectedNullableEnum(
   HTMLElement.prototype,
   "popover",
   "popover",
   ["auto", "manual", "hint"],
-  "",
+  "auto",
   "manual",
 );
 

@@ -10,6 +10,7 @@ import {
   register_ua_fonts,
   register_emoji_font,
   register_symbol_fonts,
+  register_math_font,
   register_cjk_font,
   register_cjk_region_font,
   register_script_font,
@@ -21,10 +22,24 @@ import {
 } from "./wasm-glue.js";
 import { NativePromise } from "./native-scheduling.ts";
 import { startupFontDefer, startupFontProfile, startupPixelFree } from "./startup-probe.ts";
-import { CJK_REGION_SCANS, CJK_SCAN, EMOJI_BMP_SCAN, SCRIPT_RANGES } from "./source-scan.ts";
+import {
+  CJK_REGION_SCANS,
+  CJK_SCAN,
+  EMOJI_BMP_SCAN,
+  MATH_EXCLUSIVE,
+  SCRIPT_RANGES,
+  SYMBOLS2_EXCLUSIVE,
+  SYMBOL_SCAN,
+} from "./source-scan.ts";
 import type { SourceFontScan } from "@kitesurf/jsrpc-types/page-script";
 
 let pending: Promise<void> | null = null;
+
+// Navigation fetches its other faces beside the UA core, but they register into the context
+// the core's registration creates.
+async function uaFacesRegistered(): Promise<void> {
+  await pending;
+}
 
 let emojiPending: Promise<void> | null = null;
 
@@ -104,6 +119,8 @@ function registerUaFaces(faces: Uint8Array[], mono: Uint8Array): boolean {
 
 const SYMBOL_FONT_PATHS = ["/fonts/NotoSansSymbols.ttf", "/fonts/NotoSansSymbols2.ttf"];
 
+const MATH_FONT_PATH = "/fonts/NotoSansMath.ttf";
+
 const EMOJI_FONT_PATH = "/fonts/noto-color-emoji.woff2";
 
 const CJK_FONT_PATH = "/fonts/NotoSansCJKsc-Regular.woff2";
@@ -131,6 +148,85 @@ const CJK_REGION_FONTS: CjkRegionFont[] = CJK_REGION_SCANS.map(({ region, range 
 });
 
 let symbolPending: Promise<void> | null = null;
+let symbols2Pending: Promise<void> | null = null;
+let mathPending: Promise<void> | null = null;
+
+let symbols2Demanded = false;
+
+// The deferred stash fetches and registers the faces the scan wanted without the pending
+// promises, so the script-text probe leaves those to it instead of fetching them twice.
+function stashOwns(face: "symbols" | "symbols2" | "math"): boolean {
+  return deferWants?.[face] === true;
+}
+
+function registerSymbolsIfNeeded(wantSymbols2: boolean): Promise<void> {
+  if (symbolPending) return symbolPending;
+  if (wantSymbols2) symbols2Demanded = true;
+  symbolPending = (async () => {
+    try {
+      const fontFetches = [fetchFaceBytes(SYMBOL_FONT_PATHS[0])];
+      if (wantSymbols2) fontFetches.push(fetchFaceBytes(SYMBOL_FONT_PATHS[1]));
+      const fetchedFonts = await Promise.all(fontFetches);
+      await uaFacesRegistered();
+      const symbols = fetchedFonts[0];
+      const symbols2 = wantSymbols2 ? fetchedFonts[1] : new Uint8Array(0);
+      register_symbol_fonts(symbols, symbols2);
+      console.log(
+        `[kitesurf-fonts] registered ${wantSymbols2 ? 2 : 1} symbol font(s) (${symbols.byteLength + symbols2.byteLength} bytes)`,
+      );
+    } catch (e) {
+      console.warn("[kitesurf-fonts] symbol registration failed:", String(e));
+      symbolPending = null;
+      throw e;
+    }
+  })();
+  return symbolPending;
+}
+
+// Symbols 2 can arrive after Symbols: text that needs only the first face registers it, and
+// a later write of Symbols-2-only text adds the second face beside it.
+function registerSymbols2IfNeeded(): Promise<void> {
+  if (symbols2Pending) return symbols2Pending;
+  symbols2Pending = (async () => {
+    try {
+      if (symbolPending) await symbolPending.catch(() => {});
+      const symbols2 = await fetchFaceBytes(SYMBOL_FONT_PATHS[1]);
+      register_symbol_fonts(new Uint8Array(0), symbols2);
+      console.log(`[kitesurf-fonts] registered Symbols 2 (${symbols2.byteLength} bytes)`);
+    } catch (e) {
+      console.warn("[kitesurf-fonts] Symbols 2 registration failed:", String(e));
+      symbols2Pending = null;
+      throw e;
+    }
+  })();
+  return symbols2Pending;
+}
+
+function registerMathIfNeeded(): Promise<void> {
+  if (mathPending) return mathPending;
+  mathPending = (async () => {
+    try {
+      const math = await fetchFaceBytes(MATH_FONT_PATH);
+      await uaFacesRegistered();
+      register_math_font(math);
+      console.log(`[kitesurf-fonts] registered math face (${math.byteLength} bytes)`);
+    } catch (e) {
+      console.warn("[kitesurf-fonts] math registration failed:", String(e));
+      mathPending = null;
+      throw e;
+    }
+  })();
+  return mathPending;
+}
+
+/** In-flight or settled symbol-tier registrations, for callers that drain fonts. */
+export function symbolPendingPromises(): Promise<void>[] {
+  const pending: Promise<void>[] = [];
+  if (symbolPending) pending.push(symbolPending);
+  if (symbols2Pending) pending.push(symbols2Pending);
+  if (mathPending) pending.push(mathPending);
+  return pending;
+}
 
 interface ScriptFont {
   tag: string;
@@ -178,6 +274,7 @@ function registerScriptIfNeeded(scriptFont: ScriptFont): Promise<void> {
   const registrationPromise = (async () => {
     try {
       const bytes = await fetchFaceBytes(scriptFont.path);
+      await uaFacesRegistered();
       register_script_font(bytes, scriptFont.tag);
       console.log(`[kitesurf-fonts] registered ${scriptFont.tag} (${bytes.byteLength} bytes)`);
     } catch (e) {
@@ -316,28 +413,6 @@ export function upgradeToFullFonts(): Promise<void> | null {
   return upgradePending;
 }
 
-function registerSymbolsIfNeeded(wantSymbols2: boolean): Promise<void> {
-  if (symbolPending) return symbolPending;
-  symbolPending = (async () => {
-    try {
-      const fontFetches = [fetchFaceBytes(SYMBOL_FONT_PATHS[0])];
-      if (wantSymbols2) fontFetches.push(fetchFaceBytes(SYMBOL_FONT_PATHS[1]));
-      const fetchedFonts = await Promise.all(fontFetches);
-      const symbols = fetchedFonts[0];
-      const symbols2 = wantSymbols2 ? fetchedFonts[1] : new Uint8Array(0);
-      register_symbol_fonts(symbols, symbols2);
-      console.log(
-        `[kitesurf-fonts] registered ${wantSymbols2 ? 2 : 1} symbol font(s) (${symbols.byteLength + symbols2.byteLength} bytes)`,
-      );
-    } catch (e) {
-      console.warn("[kitesurf-fonts] symbol registration failed:", String(e));
-      symbolPending = null;
-      throw e;
-    }
-  })();
-  return symbolPending;
-}
-
 function registerCjkIfNeeded(): Promise<void> {
   if (cjkPending) return cjkPending;
   cjkPending = (async () => {
@@ -345,6 +420,7 @@ function registerCjkIfNeeded(): Promise<void> {
       const startedAt =
         typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       const bytes = await fetchCjkFace(CJK_FONT_PATH, CJK_SHAPING_PATH);
+      await uaFacesRegistered();
       // Core declines while the UA faces, and with them the context, are still deferred.
       if (!register_cjk_font(bytes) && fontsDeferredUnregistered()) {
         cjkPending = null;
@@ -372,6 +448,7 @@ function registerCjkRegionIfNeeded(font: CjkRegionFont): Promise<void> {
   const registrationPromise = (async () => {
     try {
       const bytes = await fetchCjkFace(font.path, font.shapingPath);
+      await uaFacesRegistered();
       if (!register_cjk_region_font(bytes, font.region) && fontsDeferredUnregistered()) {
         cjkRegionPending.delete(font.region);
         return;
@@ -394,6 +471,7 @@ function registerEmojiIfNeeded(): Promise<void> {
   emojiPending = (async () => {
     try {
       const emoji = await fetchBytes(EMOJI_SHAPING_PATH).catch(() => fetchBytes(EMOJI_FONT_PATH));
+      await uaFacesRegistered();
       register_emoji_font(emoji);
       console.log(`[kitesurf-fonts] registered color emoji (${emoji.byteLength} bytes)`);
     } catch (e) {
@@ -424,6 +502,13 @@ interface ScriptTextProbe {
 
 let nonLatinWritesSeen = 0;
 
+// Set from the navigation's scan: the source names text by reference the scan cannot decode.
+let probeParsedText = false;
+
+function noteScan(scan: SourceFontScan | undefined): void {
+  probeParsedText = !!scan?.namedRefs;
+}
+
 function classRanges(unicodeRange: RegExp): Uint32Array {
   const out: number[] = [];
   for (const match of unicodeRange.source.matchAll(/\\u([0-9A-F]{4})(?:-\\u([0-9A-F]{4}))?/gi)) {
@@ -437,13 +522,18 @@ const CJK_REGION_RANGES = CJK_REGION_FONTS.flatMap((font) =>
   font.range ? [{ font, ranges: classRanges(font.range) }] : [],
 );
 const EMOJI_RANGES = Uint32Array.from([...classRanges(EMOJI_BMP_SCAN), 0x1f000, 0x1ffff]);
+const SYMBOL_RANGES = classRanges(SYMBOL_SCAN);
+const SYMBOLS2_RANGES = classRanges(SYMBOLS2_EXCLUSIVE);
+const MATH_RANGES = classRanges(MATH_EXCLUSIVE);
 const SCRIPT_FACE_RANGES = SCRIPT_FONTS.map((scriptFont) => ({
   scriptFont,
   ranges: classRanges(scriptFont.range),
 }));
 
+// Parsed text normally counts as seen, since the source scan already chose its faces. Text
+// written as named references is the exception: the next paint probes it.
 export function noteNavigateText(dom: ScriptTextProbe): void {
-  nonLatinWritesSeen = dom.nonLatinTextWrites?.() ?? 0;
+  nonLatinWritesSeen = probeParsedText ? -1 : (dom.nonLatinTextWrites?.() ?? 0);
 }
 
 export function demandFacesForScriptText(dom: ScriptTextProbe): void {
@@ -472,6 +562,21 @@ export function demandFacesForScriptText(dom: ScriptTextProbe): void {
       tasks.push(registerScriptIfNeeded(scriptFont));
     }
   }
+  // The symbol tier: the source scan misses text written as named references or built by
+  // scripts, so the probe demands the faces from the document's own codepoints.
+  if (!symbolPending && !stashOwns("symbols") && dom.textUsesCodepoints(SYMBOL_RANGES)) {
+    tasks.push(registerSymbolsIfNeeded(dom.textUsesCodepoints(SYMBOLS2_RANGES)));
+  } else if (
+    !symbols2Demanded &&
+    !symbols2Pending &&
+    !stashOwns("symbols2") &&
+    dom.textUsesCodepoints(SYMBOLS2_RANGES)
+  ) {
+    tasks.push(registerSymbols2IfNeeded());
+  }
+  if (!mathPending && !stashOwns("math") && dom.textUsesCodepoints(MATH_RANGES)) {
+    tasks.push(registerMathIfNeeded());
+  }
   if (tasks.length === 0) return;
   void NativePromise.all(tasks.map((task) => task.catch(() => {}))).then(() => onUpgraded?.());
 }
@@ -485,6 +590,7 @@ export function forceMonoFace(): void {
 function computeFontWants(scan?: SourceFontScan): {
   symbols: boolean;
   symbols2: boolean;
+  math: boolean;
   emoji: boolean;
   cjk: boolean;
   cjkRegions: CjkRegionFont[];
@@ -495,6 +601,7 @@ function computeFontWants(scan?: SourceFontScan): {
   return {
     symbols: !!scan?.symbols,
     symbols2: !!scan?.symbols2,
+    math: !!scan?.math,
     emoji: !!scan?.emoji,
     cjk: !!scan?.cjk,
     cjkRegions: scan
@@ -508,11 +615,17 @@ function computeFontWants(scan?: SourceFontScan): {
   };
 }
 
+// The faces the scan wants beyond the UA core. Parsing needs none, so each registers when it lands
+// after the core, before or after the DomHandle exists; their settling reshapes the document.
+let scanFaces: Promise<void> | null = null;
+
 export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void> {
   decideFontMode(scan);
+  noteScan(scan);
   const wants = computeFontWants(scan);
   const wantSymbols = wants.symbols;
   const wantSymbols2 = wants.symbols2;
+  const wantMath = wants.math;
   const wantEmoji = wants.emoji;
   const wantCjk = wants.cjk;
   const wantMono = wants.mono;
@@ -556,14 +669,11 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
     })();
   }
 
-  try {
-    await pending;
-  } catch {
-    return;
-  }
-
+  // Issued after the core's fetches, so they queue behind them, and sent with them when the
+  // core is awaited; workerd sends no request until the page yields.
   const tasks: Promise<void>[] = [];
   if (wantSymbols) tasks.push(registerSymbolsIfNeeded(wantSymbols2).catch(() => {}));
+  if (wantMath) tasks.push(registerMathIfNeeded().catch(() => {}));
   if (wantEmoji) tasks.push(registerEmojiIfNeeded().catch(() => {}));
   if (wantCjk) tasks.push(registerCjkIfNeeded().catch(() => {}));
   for (const font of wants.cjkRegions) {
@@ -572,7 +682,16 @@ export async function ensureFontsRegistered(scan?: SourceFontScan): Promise<void
   for (const scriptFont of wants.scripts) {
     tasks.push(registerScriptIfNeeded(scriptFont).catch(() => {}));
   }
-  if (tasks.length) await Promise.all(tasks);
+  scanFaces = tasks.length ? NativePromise.all(tasks).then(() => onUpgraded?.()) : null;
+  try {
+    await pending;
+  } catch {}
+}
+
+// Navigation holds its first script and its first layout on these, so both still see every
+// face the scan asked for, as they did when parsing waited for them.
+export function scanFacesPending(): Promise<void> | null {
+  return scanFaces;
 }
 
 let deferStarted = false;
@@ -589,6 +708,7 @@ const deferStash: {
   mono: Uint8Array | null;
   symbols: Uint8Array | null;
   symbols2: Uint8Array | null;
+  math: Uint8Array | null;
   emoji: Uint8Array | null;
   cjk: Uint8Array | null;
   cjkRegions: Map<CjkRegionFont["region"], Uint8Array>;
@@ -598,6 +718,7 @@ const deferStash: {
   mono: null,
   symbols: null,
   symbols2: null,
+  math: null,
   emoji: null,
   cjk: null,
   cjkRegions: new Map(),
@@ -656,13 +777,18 @@ function tryRegisterDeferred(): boolean {
       console.warn(`[kitesurf-fonts] deferred ${name} registration failed:`, String(e));
     }
   };
-  const { symbols, symbols2, emoji, cjk } = deferStash;
+  const { symbols, symbols2, math, emoji, cjk } = deferStash;
   if (wants.symbols && symbols && (!wants.symbols2 || symbols2)) {
     group("symbols", () => {
       if (register_symbol_fonts(symbols, symbols2 ?? new Uint8Array(0))) {
         deferStash.symbols = null;
         deferStash.symbols2 = null;
       }
+    });
+  }
+  if (wants.math && math) {
+    group("math", () => {
+      if (register_math_font(math)) deferStash.math = null;
     });
   }
   if (wants.emoji && emoji) {
@@ -692,6 +818,7 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
   if (deferStarted) return;
   deferStarted = true;
   decideFontMode(scan);
+  noteScan(scan);
   const wants = computeFontWants(scan);
   deferWants = wants;
   const all: Promise<void>[] = [];
@@ -746,6 +873,9 @@ export function startFontPrefetch(scan?: SourceFontScan): void {
       "extra",
       "symbols2",
     );
+  }
+  if (wants.math) {
+    kick(fetchFaceBytes(MATH_FONT_PATH), (bytes) => (deferStash.math = bytes), "extra", "math");
   }
   if (wants.emoji) {
     kick(

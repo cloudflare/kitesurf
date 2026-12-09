@@ -6,6 +6,7 @@
 
 import type {
   WorkerEventParams,
+  WorkerImportedScript,
   WorkerNavigatorInfo,
   WorkerUpstreamMessage,
 } from "@kitesurf/jsrpc-types/dedicated-worker";
@@ -25,6 +26,16 @@ import { effectiveExtraHeaders } from "./network.ts";
 
 const WORKER_TARGET_ID_LABEL_CHARS = 8;
 const MAX_WORKER_URL_PREVIEW_CHARS = 80;
+export const MAX_PENDING_WORKER_MESSAGES = 256;
+// One worker that already holds an isolate slot may buffer past the per-worker
+// cap because it drains on the next turn, so the connection-wide cap has to sit
+// above a single worker's allowance and only bound the case of many queued
+// workers buffering at once.
+export const MAX_TOTAL_PENDING_WORKER_MESSAGES = MAX_PENDING_WORKER_MESSAGES * 4;
+// A worker that holds an isolate slot drains on its next turn, so it keeps a larger allowance
+// than a queued worker. The spawn window is still bounded: a page can flush its whole message
+// queue before the worker reports started.
+export const MAX_LEASED_PENDING_WORKER_MESSAGES = MAX_TOTAL_PENDING_WORKER_MESSAGES * 4;
 
 export interface WorkerOwner {
   target: TargetState;
@@ -44,12 +55,28 @@ interface WorkerEntry {
   label: string;
   workerId: number;
   owner: WorkerOwner;
-  lease: WorkerLease;
+  lease: WorkerLease | null;
+  cancelWait: (() => void) | null;
   handle: DedicatedWorkerHandle | null;
   started: boolean;
   pending: unknown[];
+  // How many of `pending` the connection-wide cap counted; only unleased messages do.
+  countedPending: number;
   dead: boolean;
   wallTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** What a worker needs once the budget grants it a lease. */
+interface WorkerStart {
+  url: string;
+  source: string;
+  importBase: string;
+  imports: WorkerImportedScript[];
+  name: string;
+  origin: string;
+  baseUrl: string;
+  navigator: unknown;
+  lease: WorkerLease;
 }
 
 let nextDocumentSerial = 1;
@@ -75,6 +102,19 @@ function protocolOf(url: string): string {
   }
 }
 
+function readImports(raw: unknown): WorkerImportedScript[] {
+  if (!Array.isArray(raw)) return [];
+  const imports: WorkerImportedScript[] = [];
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const url: unknown = Reflect.get(item, "url");
+    const source: unknown = Reflect.get(item, "source");
+    const muted = Reflect.get(item, "muted") === true;
+    if (typeof url === "string" && typeof source === "string") imports.push({ url, source, muted });
+  }
+  return imports;
+}
+
 function readNavigator(raw: unknown): WorkerNavigatorInfo {
   const field = (key: string): unknown =>
     typeof raw === "object" && raw !== null ? Reflect.get(raw, key) : undefined;
@@ -94,6 +134,8 @@ export class DedicatedWorkers {
   private workers = new Map<string, WorkerEntry>();
   private targetEpochs = new Map<string, number>();
   private frameEpochs = new Map<string, number>();
+  // Buffered messages across every unstarted worker on this connection.
+  private totalPendingMessages = 0;
 
   constructor(
     private readonly budget: DynamicWorkerBudget,
@@ -147,6 +189,22 @@ export class DedicatedWorkers {
     }
     if (event === "kitesurf.workerPostMessage") {
       if (!entry.started) {
+        // Only a worker still waiting for a slot counts against the caps. One that holds a lease
+        // drains on its next turn, so it keeps its unbounded allowance until it starts.
+        if (entry.lease === null) {
+          if (
+            entry.pending.length >= MAX_PENDING_WORKER_MESSAGES ||
+            this.totalPendingMessages >= MAX_TOTAL_PENDING_WORKER_MESSAGES
+          ) {
+            this.kill(entry, "", "Worker message queue limit exceeded before startup");
+            return;
+          }
+          this.totalPendingMessages += 1;
+          entry.countedPending += 1;
+        } else if (entry.pending.length >= MAX_LEASED_PENDING_WORKER_MESSAGES) {
+          this.kill(entry, "", "Worker message queue limit exceeded before startup");
+          return;
+        }
         entry.pending.push(params.data);
         return;
       }
@@ -198,6 +256,8 @@ export class DedicatedWorkers {
       return;
     }
     const source = typeof params.source === "string" ? params.source : "";
+    const imports = readImports(params.imports);
+    const importBase = typeof params.importBase === "string" ? params.importBase : "";
     const name = typeof params.name === "string" ? params.name : "";
     const protocol = protocolOf(url);
     let origin: string;
@@ -219,17 +279,6 @@ export class DedicatedWorkers {
       this.fail(owner, workerId, url, "unsupported worker URL scheme");
       return;
     }
-    const lease = this.budget.acquire("worker");
-    if (!lease) {
-      console.warn(
-        `[kitesurf-worker] connection ${ctx.connectionId}: budget full, ` +
-          `new Worker(${url.slice(0, MAX_WORKER_URL_PREVIEW_CHARS)}) fails ` +
-          `(${this.budget.describe()})`,
-      );
-      this.fail(owner, workerId, url, "no isolate slot is free for this worker");
-      return;
-    }
-    const target = owner.target;
     const label = workerLabel(owner, workerId);
     const entry: WorkerEntry = {
       key,
@@ -237,14 +286,72 @@ export class DedicatedWorkers {
       label,
       workerId,
       owner,
-      lease,
+      lease: null,
+      cancelWait: null,
       handle: null,
       started: false,
       pending: [],
+      countedPending: 0,
       dead: false,
       wallTimer: null,
     };
     this.workers.set(key, entry);
+    const admission = this.budget.admitWorker(
+      (lease) => {
+        entry.cancelWait = null;
+        if (entry.dead || !this.ownerAlive(ctx, owner)) {
+          lease.release();
+          if (!entry.dead)
+            this.kill(entry, url, "Failed to start worker: the creating document is gone", true);
+          return;
+        }
+        entry.lease = lease;
+        this.startWorker(ctx, entry, {
+          url,
+          source,
+          importBase,
+          imports,
+          name,
+          origin,
+          baseUrl,
+          navigator: params.navigator,
+          lease,
+        });
+      },
+      () => {
+        entry.cancelWait = null;
+        if (entry.dead) return;
+        this.kill(entry, url, "Failed to start worker: no isolate slot is free for this worker");
+      },
+    );
+    if (admission.status === "queued") {
+      entry.cancelWait = admission.cancel;
+    } else if (admission.status === "full") {
+      this.workers.delete(key);
+      entry.dead = true;
+      console.warn(
+        `[kitesurf-worker] connection ${ctx.connectionId}: budget full, ` +
+          `new Worker(${url.slice(0, MAX_WORKER_URL_PREVIEW_CHARS)}) fails ` +
+          `(${this.budget.describe()})`,
+      );
+      this.fail(owner, workerId, url, "no isolate slot is free for this worker");
+    }
+  }
+
+  /** Starts a worker that holds a lease, whether granted now or queued. */
+  private startWorker(ctx: DispatchCtx, entry: WorkerEntry, start: WorkerStart): void {
+    const {
+      url,
+      source,
+      importBase,
+      imports,
+      name,
+      origin,
+      baseUrl,
+      navigator: navigatorInfo,
+    } = start;
+    const { owner, workerId, label } = entry;
+    const target = owner.target;
     const caps = pageIsolateCaps(ctx.env, ctx.browser.isolateCapOverrides);
     if (caps.wallMs > 0) {
       entry.wallTimer = setTimeout(() => {
@@ -270,7 +377,7 @@ export class DedicatedWorkers {
       this.kill(entry, url, `Kitesurf: worker exceeded its ${what} and was terminated.`, gone);
     });
     const cookieKey = cookieKeyFor(ctx.connectionId, target.browserContextId);
-    const navigator = readNavigator(params.navigator);
+    const navigator = readNavigator(navigatorInfo);
     const timeOrigin = Date.now();
     void (async () => {
       try {
@@ -287,6 +394,7 @@ export class DedicatedWorkers {
           extraHeaders: effectiveExtraHeaders(target),
           cpuMs: caps.cpuMs,
           source,
+          imports,
           sandboxOutbound: ctx.browser.sandboxOutbound,
           onUpstream: (message) => this.fromWorker(entry, message),
         });
@@ -300,6 +408,8 @@ export class DedicatedWorkers {
           frameId: owner.frameId,
           cookieKey,
           timeOrigin,
+          importBase,
+          imports: imports.map(({ url: importUrl, muted }) => ({ url: importUrl, muted })),
         });
         if (entry.dead) return;
         if (reply.parseError) {
@@ -313,6 +423,8 @@ export class DedicatedWorkers {
         }
         const pending = entry.pending;
         entry.pending = [];
+        this.totalPendingMessages -= entry.countedPending;
+        entry.countedPending = 0;
         for (const data of pending) this.deliver(entry, data);
       } catch (err) {
         if (entry.dead) return;
@@ -397,12 +509,16 @@ export class DedicatedWorkers {
   private retire(entry: WorkerEntry, reason: string, gone = false): void {
     if (entry.dead) return;
     entry.dead = true;
+    this.totalPendingMessages -= entry.countedPending;
+    entry.countedPending = 0;
     entry.pending = [];
+    entry.cancelWait?.();
+    entry.cancelWait = null;
     if (entry.wallTimer) clearTimeout(entry.wallTimer);
     entry.wallTimer = null;
     unregisterIsolateLimitListener(entry.label);
     this.workers.delete(entry.key);
-    entry.lease.release();
+    entry.lease?.release();
     const handle = entry.handle;
     if (!handle) return;
     this.waitUntil(handle.terminate(reason, { gone }).then(() => this.budget.noteIsolateKilled()));

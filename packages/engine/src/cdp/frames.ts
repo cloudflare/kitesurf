@@ -32,6 +32,15 @@ export function matchesAboutBlank(url: string): boolean {
   }
 }
 
+export function isSrcdocUrl(url: string): boolean {
+  return /^about:srcdoc([?#]|$)/.test(url);
+}
+
+/** about:blank and about:srcdoc documents take their embedder's origin. */
+export function resolvesToEmbedderOrigin(url: string): boolean {
+  return matchesAboutBlank(url) || isSrcdocUrl(url);
+}
+
 export function originOf(url: string): string {
   try {
     const u = new URL(url);
@@ -178,7 +187,11 @@ interface FrameContext {
 
 // Every value depends on the chain: about:blank and srcdoc inherit their parent's origin, and an
 // insecure ancestor or a cross-origin step (by default policy) carries to every frame below it.
-function frameContextOf(frame: FrameState, frames: ReadonlyMap<string, FrameState>): FrameContext {
+function frameContextOf(
+  frame: FrameState,
+  frames: ReadonlyMap<string, FrameState>,
+  crossOriginIsolated = false,
+): FrameContext {
   const chain: FrameState[] = [];
   for (
     let current: FrameState | undefined = frame;
@@ -218,21 +231,29 @@ function frameContextOf(frame: FrameState, frames: ReadonlyMap<string, FrameStat
     context.secureContextType = type;
     ancestorsSecure &&= type === "Secure" || type === "SecureLocalhost";
   });
-  context.crossOriginIsolatedContextType = isolationAllowed
-    ? "NotIsolated"
-    : "NotIsolatedFeatureDisabled";
+  const secure =
+    context.secureContextType === "Secure" || context.secureContextType === "SecureLocalhost";
+  // Only the root document's COOP/COEP headers are tracked, so a child frame cannot inherit
+  // isolation through the top document.
+  context.crossOriginIsolatedContextType =
+    !frame.parentFrameId && isolationAllowed && crossOriginIsolated && secure
+      ? "Isolated"
+      : isolationAllowed
+        ? "NotIsolated"
+        : "NotIsolatedFeatureDisabled";
   return context;
 }
 
 export function makeFrameInfo(
   frame: FrameState,
   frames: ReadonlyMap<string, FrameState>,
+  crossOriginIsolated = false,
 ): Protocol.Page.Frame {
   const href = frame.url || "about:blank";
   const hash = href.indexOf("#");
   const url = hash < 0 ? href : href.slice(0, hash);
   const origin = frameOriginOf(frame);
-  const context = frameContextOf(frame, frames);
+  const context = frameContextOf(frame, frames, crossOriginIsolated);
   const info: Protocol.Page.Frame = {
     id: frame.frameId,
     loaderId: frame.loaderId,
@@ -293,7 +314,9 @@ export function buildFrameTree(target: TargetState, root?: FrameState): Protocol
 
   function buildSubtree(frame: FrameState): Protocol.Page.FrameTree {
     const kids = childrenByParent.get(frame.frameId) ?? [];
-    const node: Protocol.Page.FrameTree = { frame: makeFrameInfo(frame, frames) };
+    const node: Protocol.Page.FrameTree = {
+      frame: makeFrameInfo(frame, frames, target.crossOriginIsolated === true),
+    };
     if (kids.length > 0) {
       node.childFrames = kids.map(buildSubtree);
     }

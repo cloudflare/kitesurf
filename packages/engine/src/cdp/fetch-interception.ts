@@ -17,6 +17,7 @@ export type InterceptAction =
   | {
       kind: "fulfill";
       responseCode: number;
+      responsePhrase?: string;
       responseHeaders?: HeaderEntry[];
       body?: string;
     }
@@ -29,44 +30,151 @@ interface CompiledPattern {
 
 export interface ParkedRequest {
   interceptionId: string;
+  frameId: string;
   verdict?: InterceptAction;
 }
 
+/**
+ * How closely a session covers a request's frame. A request pauses only in the closest session
+ * whose patterns match it, so a sibling target's session never sees or answers it.
+ */
+export const INTERCEPT_SCOPE_NONE = 0;
+export const INTERCEPT_SCOPE_CONNECTION = 1;
+export const INTERCEPT_SCOPE_TARGET = 2;
+export const INTERCEPT_SCOPE_FRAME = 3;
+
+export type InterceptScope = (frameId: string) => number;
+
+/**
+ * Where a session stands among its owner's sessions, read when a request arrives. Between two
+ * sessions with the same scope, the later attached one pauses the request, as in Chrome.
+ */
+export type AttachOrder = () => number;
+
+const coversEveryFrame: InterceptScope = () => INTERCEPT_SCOPE_CONNECTION;
+const attachedFirst: AttachOrder = () => -1;
+
+// One budget for the connection's paused requests, in park order, so more sessions do not
+// raise the cap.
+interface SharedParking {
+  nextId: number;
+  parked: Map<string, { st: FetchInterceptionState; entry: ParkedRequest }>;
+}
+
+/** One CDP session's Fetch interception, as Chrome keeps it per session. */
 export interface FetchInterceptionState {
   patterns: CompiledPattern[];
   emit: (params: Protocol.Fetch.RequestPausedEvent) => void;
   parked: Map<string, ParkedRequest>;
-  nextId: number;
   pendingEmits: Protocol.Fetch.RequestPausedEvent[];
+  scope: InterceptScope;
+  attachOrder: AttachOrder;
+  // Shared by the connection's sessions, so an interception id names one request.
+  shared: SharedParking;
 }
 
-const registry = new Map<string, FetchInterceptionState>();
+interface ConnectionInterception {
+  sessions: Map<string, FetchInterceptionState>;
+  shared: SharedParking;
+}
 
-const MAX_PARKED = 500;
+const registry = new Map<string, ConnectionInterception>();
+
+/** Most requests one connection keeps paused, across all of its sessions. */
+export const MAX_PARKED = 500;
 
 const MAX_PENDING_EMITS = 200;
 
 const PARK_TIMEOUT_MS = 5_000;
 const VERDICT_POLL_INTERVAL_MS = 20;
 
-export function ensureInterception(connectionId: string): FetchInterceptionState {
-  let st = registry.get(connectionId);
+// The root session of a connection has no id.
+function sessionKey(sessionId: string | undefined): string {
+  return sessionId ?? "";
+}
+
+export function ensureInterception(
+  connectionId: string,
+  sessionId?: string,
+  scope: InterceptScope = coversEveryFrame,
+  attachOrder: AttachOrder = attachedFirst,
+): FetchInterceptionState {
+  let conn = registry.get(connectionId);
+  if (!conn) {
+    conn = { sessions: new Map(), shared: { nextId: 1, parked: new Map() } };
+    registry.set(connectionId, conn);
+  }
+  const key = sessionKey(sessionId);
+  let st = conn.sessions.get(key);
   if (!st) {
     st = {
       patterns: [],
       emit: () => {},
       parked: new Map(),
-      nextId: 1,
       pendingEmits: [],
+      scope,
+      attachOrder,
+      shared: conn.shared,
     };
-    registry.set(connectionId, st);
+    conn.sessions.set(key, st);
   }
+  st.scope = scope;
+  st.attachOrder = attachOrder;
   return st;
 }
 
-export function getInterception(connectionId: string): FetchInterceptionState | undefined {
-  const st = registry.get(connectionId);
-  return st && st.patterns.length > 0 ? st : undefined;
+/** The interception a session's Fetch.enable started, until Fetch.disable or detach ends it. */
+export function getInterception(
+  connectionId: string,
+  sessionId?: string,
+): FetchInterceptionState | undefined {
+  return registry.get(connectionId)?.sessions.get(sessionKey(sessionId));
+}
+
+/**
+ * The interception that pauses a request of `frameId`: the closest session that matches it, and
+ * of those the last attached.
+ */
+export function selectInterception(
+  connectionId: string,
+  frameId: string,
+  url: string,
+  resourceType: string,
+): FetchInterceptionState | undefined {
+  const conn = registry.get(connectionId);
+  if (!conn) return undefined;
+  let best: FetchInterceptionState | undefined;
+  let bestScope = INTERCEPT_SCOPE_NONE;
+  let bestOrder = -Infinity;
+  for (const st of conn.sessions.values()) {
+    if (st.patterns.length === 0) continue;
+    const scope = st.scope(frameId);
+    if (scope < bestScope || scope === INTERCEPT_SCOPE_NONE) continue;
+    const order = st.attachOrder();
+    if (scope === bestScope && order <= bestOrder) continue;
+    if (!interceptionMatches(st, url, resourceType)) continue;
+    best = st;
+    bestScope = scope;
+    bestOrder = order;
+  }
+  return best;
+}
+
+/**
+ * Whether any session on the connection could pause this URL. Prefetch and cache paths that know
+ * no frame use it to stay off the network, so it errs toward true.
+ */
+export function anyInterceptionMatches(
+  connectionId: string,
+  url: string,
+  resourceType: string,
+): boolean {
+  const conn = registry.get(connectionId);
+  if (!conn) return false;
+  for (const st of conn.sessions.values()) {
+    if (interceptionMatches(st, url, resourceType)) return true;
+  }
+  return false;
 }
 
 export function releaseAllParked(st: FetchInterceptionState): void {
@@ -75,14 +183,34 @@ export function releaseAllParked(st: FetchInterceptionState): void {
   }
 }
 
-export function releaseParkedForConnection(connectionId: string): void {
-  const st = registry.get(connectionId);
-  if (st) releaseAllParked(st);
+/** Continues every request a closed target left paused, in whichever session paused it. */
+export function releaseParkedForFrames(connectionId: string, frameIds: ReadonlySet<string>): void {
+  const conn = registry.get(connectionId);
+  if (!conn) return;
+  for (const st of conn.sessions.values()) {
+    for (const p of st.parked.values()) {
+      if (frameIds.has(p.frameId)) p.verdict ??= { kind: "continue" };
+    }
+  }
+}
+
+// Like Chrome, interception ends with Fetch.disable or with the session that enabled it;
+// otherwise every later request parks for a verdict nobody can send.
+export function endSessionInterception(connectionId: string, sessionId: string | undefined): void {
+  const conn = registry.get(connectionId);
+  const key = sessionKey(sessionId);
+  const st = conn?.sessions.get(key);
+  if (!conn || !st) return;
+  releaseAllParked(st);
+  st.patterns = [];
+  st.pendingEmits = [];
+  st.emit = () => {};
+  conn.sessions.delete(key);
 }
 
 export function unregisterInterception(connectionId: string): void {
-  const st = registry.get(connectionId);
-  if (st) releaseAllParked(st);
+  const conn = registry.get(connectionId);
+  if (conn) for (const st of conn.sessions.values()) releaseAllParked(st);
   registry.delete(connectionId);
 }
 
@@ -90,7 +218,7 @@ export function unregisterInterception(connectionId: string): void {
 export const MAX_GLOB_PATTERN_CHARS = 1024;
 
 /**
- * Most request-stage patterns Fetch.enable retains for one connection. Chrome has no cap and
+ * Most request-stage patterns Fetch.enable retains for one session. Chrome has no cap and
  * clients register one pattern per route, so this stays well above real use.
  */
 export const MAX_GLOB_PATTERNS = 1024;
@@ -161,19 +289,21 @@ export function registerParked(
     networkId: string;
   },
 ): ParkedRequest {
-  const interceptionId = `interception-job-${st.nextId++}`;
-  if (st.parked.size >= MAX_PARKED) {
-    const oldest = st.parked.values().next().value as ParkedRequest | undefined;
+  const shared = st.shared;
+  const interceptionId = `interception-job-${shared.nextId++}`;
+  if (shared.parked.size >= MAX_PARKED) {
+    const oldest = shared.parked.values().next().value;
     if (oldest) {
       // Awaiters keep this object, so resolve it before evicting the map entry.
-      oldest.verdict ??= { kind: "continue" };
-      st.parked.delete(oldest.interceptionId);
-      const evictedId = oldest.interceptionId;
-      st.pendingEmits = st.pendingEmits.filter((e) => e.requestId !== evictedId);
+      oldest.entry.verdict ??= { kind: "continue" };
+      const evictedId = oldest.entry.interceptionId;
+      forgetParked(oldest.st, evictedId);
+      oldest.st.pendingEmits = oldest.st.pendingEmits.filter((e) => e.requestId !== evictedId);
     }
   }
-  const entry: ParkedRequest = { interceptionId };
+  const entry: ParkedRequest = { interceptionId, frameId: info.frameId };
   st.parked.set(interceptionId, entry);
+  shared.parked.set(interceptionId, { st, entry });
   st.pendingEmits.push({
     requestId: interceptionId,
     request: {
@@ -194,16 +324,24 @@ export function registerParked(
   return entry;
 }
 
+function forgetParked(st: FetchInterceptionState, interceptionId: string): void {
+  st.parked.delete(interceptionId);
+  st.shared.parked.delete(interceptionId);
+}
+
 export function drainInterception(connectionId: string): void {
-  const st = registry.get(connectionId);
-  if (!st || st.pendingEmits.length === 0) return;
-  const batch = st.pendingEmits;
-  st.pendingEmits = [];
-  for (const ev of batch) {
-    try {
-      st.emit(ev);
-    } catch {
-      return;
+  const conn = registry.get(connectionId);
+  if (!conn) return;
+  for (const st of conn.sessions.values()) {
+    if (st.pendingEmits.length === 0) continue;
+    const batch = st.pendingEmits;
+    st.pendingEmits = [];
+    for (const ev of batch) {
+      try {
+        st.emit(ev);
+      } catch {
+        return;
+      }
     }
   }
 }
@@ -216,12 +354,12 @@ export async function awaitVerdict(
   for (;;) {
     const v = entry.verdict;
     if (v) {
-      st.parked.delete(entry.interceptionId);
+      forgetParked(st, entry.interceptionId);
       return v;
     }
     if (Date.now() > deadline) {
       // A missing verdict continues so interception cannot hold egress indefinitely.
-      st.parked.delete(entry.interceptionId);
+      forgetParked(st, entry.interceptionId);
       return { kind: "continue" };
     }
     await new Promise((r) => setTimeout(r, VERDICT_POLL_INTERVAL_MS));

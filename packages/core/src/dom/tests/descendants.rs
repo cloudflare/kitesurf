@@ -48,3 +48,71 @@ fn lists_descendants_in_document_order() {
         .collect();
     assert_eq!(dom.descendants_of(id(&dom, "body")), expected);
 }
+
+#[test]
+fn lists_custom_element_candidates_in_shadow_including_order() {
+    let dom = DomHandle::new(
+        "<body><x-a id=one></x-a><div id=host><x-a id=three></x-a></div>\
+         <template><x-a id=tpl></x-a></template><svg><x-a id=svg></x-a></svg>\
+         <x-a id=four></x-a><x-b id=other></x-b></body>",
+        "https://example.test/",
+    );
+    let root = dom.attach_shadow(id(&dom, "#host"), "closed");
+    let two = dom.create_element("x-a");
+    assert!(dom.append_child_node(u32::try_from(root).expect("shadow root"), two));
+    let body = id(&dom, "body");
+    let [one, three, four, other] = ["#one", "#three", "#four", "#other"].map(|s| id(&dom, s));
+
+    assert_eq!(
+        dom.custom_element_candidates(body, false, "x-a"),
+        [one, two, three, four]
+    );
+    assert_eq!(
+        dom.custom_element_candidates(body, false, ""),
+        [one, two, three, four, other]
+    );
+    assert_eq!(dom.custom_element_candidates(one, true, ""), [one]);
+    assert!(dom.custom_element_candidates(one, false, "").is_empty());
+}
+
+#[test]
+fn lists_custom_element_candidates_deeper_than_the_call_stack() {
+    let html = format!(
+        "{}<x-leaf></x-leaf>{}",
+        "<div>".repeat(DEEP_NESTING),
+        "</div>".repeat(DEEP_NESTING)
+    );
+    let count = std::thread::Builder::new()
+        .stack_size(SMALL_STACK_BYTES)
+        .spawn(move || {
+            let dom = DomHandle::new(&html, "https://example.test/");
+            dom.custom_element_candidates(id(&dom, "body"), false, "")
+                .len()
+        })
+        .expect("spawn walker thread")
+        .join()
+        .expect("walker thread");
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn lists_connected_resources_in_shadow_including_order() {
+    let dom = DomHandle::new(
+        "<body><div id=host><script id=light></script></div>\
+         <template><script id=inert></script></template><link id=last></body>",
+        "https://example.test/",
+    );
+    let host = id(&dom, "#host");
+    let shadow = u32::try_from(dom.attach_shadow(host, "closed")).expect("shadow root");
+    let track = dom.create_element("track");
+    assert!(dom.append_child_node(shadow, track));
+    let body = id(&dom, "body");
+    assert_eq!(
+        dom.inserted_resource_descendants(body),
+        [track, 3, id(&dom, "#light"), 1, id(&dom, "#last"), 2]
+    );
+    let detached = dom.create_element("div");
+    let script = dom.create_element("script");
+    assert!(dom.append_child_node(detached, script));
+    assert!(dom.inserted_resource_descendants(detached).is_empty());
+}

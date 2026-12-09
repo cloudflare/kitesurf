@@ -31,6 +31,7 @@ vi.mock("../../page-script/src/wasm-glue.js", () => ({
   register_ua_fonts: () => {},
   register_emoji_font: () => {},
   register_symbol_fonts: () => {},
+  register_math_font: () => {},
   register_cjk_font: () => {},
   register_script_font: () => {},
   setFontShapingLazy: () => {},
@@ -59,6 +60,8 @@ let state: any;
 const realFetch = globalThis.fetch;
 const realWarn = console.warn;
 
+// These imports transform much of page-script and dom-shim, which takes over the default 10 s
+// hook timeout on a loaded CI shard.
 beforeAll(async () => {
   scripts = await vi.importActual("../../page-script/src/scripts.ts");
   inserted = await vi.importActual("../../page-script/src/inserted-scripts.ts");
@@ -66,7 +69,7 @@ beforeAll(async () => {
   stateModule = await vi.importActual("../../page-script/src/state.ts");
   trusted = await vi.importActual("../../page-script/src/trusted-fetch.ts");
   state = stateModule.state;
-});
+}, 30_000);
 
 beforeEach(() => {
   hoisted.importImpl = null;

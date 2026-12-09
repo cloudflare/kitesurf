@@ -10,14 +10,14 @@ import {
   CONNECTION_ID_HEADER,
   FRAME_ID_HEADER,
   getTracker,
+  type NetworkEventTracker,
 } from "../cdp/network-events-registry.ts";
 import { getCookieJar } from "../cdp/cookie-jar-registry.ts";
 import { siteKey } from "../public-suffix.ts";
 import { traceSpan, type Tracer } from "../tracing.ts";
 import { LocalTracer } from "../tracing-local.ts";
 import {
-  getInterception,
-  interceptionMatches,
+  selectInterception,
   registerParked,
   awaitVerdict,
   errorReasonToNet,
@@ -35,6 +35,7 @@ import {
   isSafelistedMethod,
   needsPreflight,
   preflightCacheLookup,
+  clearPreflightCacheEntries,
 } from "./cors.ts";
 import { wbaHeadersFor, type WbaEnv } from "./web-bot-auth.ts";
 import { directExternalFetch, type ExternalOutbound } from "./external-outbound.ts";
@@ -49,6 +50,7 @@ import {
 } from "@kitesurf/script-gate/gateway-headers";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
 import { hasNosniff, mimeEssence } from "@kitesurf/script-gate/mime";
+import { takesFetchMetadata } from "../fetch-metadata.ts";
 import { isForbiddenRequestHeader } from "./forbidden-headers.ts";
 import { privateNetworkRefusal } from "./private-network.ts";
 
@@ -203,8 +205,15 @@ export interface SandboxOutboundOverride {
   readonly external: boolean;
   parent(props: CallerOutboundProps): Fetcher;
   loaded(props: CallerOutboundProps): Fetcher;
-  session(props: CallerOutboundProps): SessionOutbound;
+  session(props: CallerOutboundProps): SessionOutboundHandle;
   final(request: Request): Promise<Response>;
+}
+
+/** A page session's outbound callback and the bodies it is still streaming into that page. */
+export interface SessionOutboundHandle {
+  outbound: SessionOutbound;
+  /** Ends every body this handle handed out and fails later requests; the page is retiring. */
+  cancelBodies(reason?: string): void;
 }
 
 function sessionRequest(req: SessionOutboundRequest): Request {
@@ -275,6 +284,71 @@ export function outboundPolicyRefusal(
   return verdict ? { kind: "blocker", reason: verdict.reason, matched: verdict.matched } : null;
 }
 
+interface SessionBody {
+  reader: ReadableStreamDefaultReader<Uint8Array>;
+  controller: ReadableStreamDefaultController<Uint8Array>;
+}
+
+const SESSION_BODY_ABORT_MESSAGE = "The operation was aborted.";
+
+// A body streaming into a retired page keeps that page's isolate alive, and the page may be
+// killed before its own cancel arrives, so the engine ends the bodies it handed out when it
+// retires the page, as a browser cancels a document's loads.
+function createSessionOutboundHandle(send: SessionOutbound): SessionOutboundHandle {
+  const liveBodies = new Set<SessionBody>();
+  let retiredWith: DOMException | null = null;
+
+  const abortError = (reason: string): DOMException => new DOMException(reason, "AbortError");
+
+  const ownBody = (response: Response): Response => {
+    const source = response.body;
+    if (source === null) return response;
+    const reader = source.getReader();
+    let body: SessionBody | null = null;
+    const forget = (): void => {
+      if (body !== null) liveBodies.delete(body);
+    };
+    const wrapped = new ReadableStream<Uint8Array>({
+      start(controller) {
+        body = { reader, controller };
+        liveBodies.add(body);
+      },
+      pull: (controller) => forwardChunks(reader, controller, forget),
+      cancel(reason) {
+        forget();
+        return reader.cancel(reason);
+      },
+    });
+    return new Response(wrapped, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
+
+  return {
+    async outbound(request) {
+      const response = await send(request);
+      if (retiredWith !== null) {
+        void response.body?.cancel(retiredWith).catch(() => {});
+        throw new TypeError("Failed to fetch");
+      }
+      return ownBody(response);
+    },
+    cancelBodies(reason = SESSION_BODY_ABORT_MESSAGE) {
+      const abort = abortError(reason);
+      retiredWith = abort;
+      for (const body of [...liveBodies]) {
+        try {
+          body.controller.error(abort);
+        } catch {}
+        void body.reader.cancel(abort).catch(() => {});
+      }
+      liveBodies.clear();
+    },
+  };
+}
+
 export function createSandboxOutboundOverride(
   exports: SandboxOutboundExports,
   env: SandboxOutboundEnv,
@@ -300,8 +374,9 @@ export function createSandboxOutboundOverride(
     },
     session(props) {
       const sealed = { ...seal(props), pageRealm: true };
-      return async (req) =>
-        rpcSafeResponse(await SandboxOutbound.handle(env, sealed, sessionRequest(req)));
+      return createSessionOutboundHandle(async (req) =>
+        rpcSafeResponse(await SandboxOutbound.handle(env, sealed, sessionRequest(req))),
+      );
     },
     final(request) {
       return directExternalFetch(externalOutbound ?? egress, request);
@@ -743,8 +818,12 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     const interceptConn = sealed
       ? props.interceptConnectionId || connectionId
       : (request.headers.get("x-kitesurf-intercept-connection") ?? connectionId);
-    const interception = interceptConn ? getInterception(interceptConn) : undefined;
-    if (interception && interceptionMatches(interception, forwardRequest.url, resourceType)) {
+    // The sealed frame id names the request's target, so only that target's sessions (or the
+    // connection's root session) can pause it.
+    const interception = interceptConn
+      ? selectInterception(interceptConn, requestFrameId, forwardRequest.url, resourceType)
+      : undefined;
+    if (interception) {
       // Only the engine's own document walk carries an id header; a page's request is named by
       // the Network request the tracker just started.
       const networkId =
@@ -783,7 +862,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           tracker.completeRequest(requestId, {
             url: forwardRequest.url,
             status: action.responseCode,
-            statusText: "",
+            statusText: action.responsePhrase ?? "",
             headers: headersToRecord(fulfillHeaders),
             mimeType:
               (fulfillHeaders.get("content-type")?.split(";")[0] ?? "").trim() || "text/plain",
@@ -795,6 +874,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
         const noBody = [101, 204, 205, 304].includes(action.responseCode);
         const fulfilled = new Response(noBody ? null : bodyBytes, {
           status: action.responseCode,
+          statusText: action.responsePhrase ?? "",
           headers: fulfillHeaders,
         });
         if (needsCorsCheck && fulfilled.headers.has("access-control-allow-origin")) {
@@ -875,6 +955,12 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       }
     }
 
+    // Main fetch clears the URL's preflight grants when a request that needed one fails.
+    const clearPreflightGrants = (): void => {
+      if (!wantsPreflight || hostEgress || cookieKey === "") return;
+      clearPreflightCacheEntries(cookieKey, pageOrigin || "null", forwardRequest.url);
+    };
+
     if (wantsPreflight) {
       // Grants from a host egress hook are session-scoped (that hook answered them), so
       // they never enter the shared cache, and a host-egress session never trusts one from it.
@@ -926,6 +1012,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           clearTimeout(pfTimer);
         }
         if (verdict.reason) {
+          clearPreflightGrants();
           if (requestId && tracker) tracker.failRequest(requestId, verdict.reason);
           return blockedForClient(
             verdict.reason,
@@ -969,6 +1056,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       }
     } catch (err) {
       clearTimeout(egressAbortTimer);
+      clearPreflightGrants();
       if (requestId && tracker) {
         tracker.failRequest(requestId, err instanceof Error ? err.message : String(err));
       }
@@ -1019,6 +1107,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           }
         } catch {}
         if (corpBlocked) {
+          clearPreflightGrants();
           if (requestId && tracker) {
             tracker.failRequest(requestId, "corp-blocked");
           }
@@ -1034,6 +1123,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     if (needsCorsCheck) {
       const corsFailure = checkCorsResponse(resp, pageOrigin, target, credentialsInclude);
       if (corsFailure) {
+        clearPreflightGrants();
         if (requestId && tracker) {
           tracker.failRequest(requestId, corsFailure.reason);
         }
@@ -1076,6 +1166,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
           hasUserinfo = next.username !== "" || next.password !== "";
         } catch {}
         if (hasUserinfo) {
+          clearPreflightGrants();
           if (requestId && tracker) {
             tracker.failRequest(requestId, "cors-redirect-userinfo");
           }
@@ -1156,11 +1247,20 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       const bytes = new Uint8Array(body);
       const dims = sniffImageDims(bytes);
       if (!dims) {
-        if (!looksLikeSvg(bytes)) {
-          console.warn(
-            `[ks-outbound] resource-type Image on a non-image body: ${forwardRequest.url}`,
-          );
+        if (looksLikeSvg(bytes)) {
+          // An SVG has no raster dimensions to publish, so hand the body to the
+          // engine, which parses it with usvg for its intrinsic size. Failing it
+          // here made every cross-origin SVG icon zero-sized and a load error.
+          // https://html.spec.whatwg.org/multipage/images.html#sourcing-out-of-band-images
+          return new Response(body, {
+            status: out.status,
+            statusText: out.statusText,
+            headers: scrubKitesurfNamespace(exposeHeaders(out.headers)),
+          });
         }
+        console.warn(
+          `[ks-outbound] resource-type Image on a non-image body: ${forwardRequest.url}`,
+        );
         return shell(false);
       }
       const key = putOpaqueImage(bytes, connectionId, props?.mainFrameId ?? "");
@@ -1245,27 +1345,46 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
       const mimeType = resp.headers.get("content-type") ?? "";
       const contentLength = Number(resp.headers.get("content-length") ?? "0") || 0;
       const trimmedMime = (mimeType.split(";")[0] ?? "").trim() || "application/octet-stream";
+      const record: CapturedTextRecord = {
+        url: request.url,
+        status: resp.status,
+        statusText: resp.statusText,
+        headers: headersToRecord(resp.headers),
+        mimeType: trimmedMime,
+        contentLength,
+      };
+      const complete = (bodyLength: number, body?: string): void => {
+        tracker.completeRequest(requestId, {
+          ...record,
+          bodyLength,
+          body,
+          bodyBase64Encoded: false,
+        });
+      };
+      // withholdImage and interceptFont read the bytes; the opaque and redirect shells drop them
+      // but stay on this path, which keeps its single buffered behaviour.
+      const needsBufferedBody = reduceToOpaque || withholdImage || interceptFont || shellRedirect;
       // An event stream ends when the page closes it, so capturing one would wait for an EOF
       // that never comes and starve the page's EventSource. Chrome reports no body for it either;
       // the response is completed at headers like any other unbuffered body.
       const eventStream =
         resourceType === "EventSource" || mimeEssence(mimeType) === "text/event-stream";
-      if (!eventStream && isTextLikeMime(mimeType) && resp.body && tracker.retainsBodies()) {
+      const textBody =
+        !eventStream && isTextLikeMime(mimeType) && resp.body !== null && tracker.retainsBodies()
+          ? resp.body
+          : null;
+      // Buffer error-status and redirect text bodies before returning so Network.responseReceived
+      // is emitted immediately even when the caller never reads the body. A redirect walker cancels
+      // each hop's body, and a streaming body reports that cancel as net::ERR_ABORTED.
+      if (textBody && !needsBufferedBody && resp.status < 300) {
+        resp = new Response(streamCapturedTextBody(textBody, tracker, requestId, record), resp);
+      } else if (textBody) {
         try {
-          const capped = await readCapped(resp.body, RESPONSE_BODY_BUFFER_CAP);
+          const capped = await readCapped(textBody, RESPONSE_BODY_BUFFER_CAP);
           if (capped.bytes) {
             const buf = capped.bytes.buffer;
             const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(buf);
-            tracker.completeRequest(requestId, {
-              url: request.url,
-              status: resp.status,
-              statusText: resp.statusText,
-              headers: headersToRecord(resp.headers),
-              mimeType: trimmedMime,
-              bodyLength: contentLength || buf.byteLength,
-              body: text,
-              bodyBase64Encoded: false,
-            });
+            complete(contentLength || buf.byteLength, text);
             const capturedResponse = responseForCapturedBody(resp, buf);
             return capturedResponse instanceof Response ? capturedResponse : await capturedResponse;
           }
@@ -1274,34 +1393,13 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
             statusText: resp.statusText,
             headers: resp.headers,
           });
-          tracker.completeRequest(requestId, {
-            url: request.url,
-            status: resp.status,
-            statusText: resp.statusText,
-            headers: headersToRecord(resp.headers),
-            mimeType: trimmedMime,
-            bodyLength: contentLength,
-          });
+          complete(contentLength);
           resp = replay;
         } catch {
-          tracker.completeRequest(requestId, {
-            url: request.url,
-            status: resp.status,
-            statusText: resp.statusText,
-            headers: headersToRecord(resp.headers),
-            mimeType: trimmedMime,
-            bodyLength: contentLength,
-          });
+          complete(contentLength);
         }
       } else {
-        tracker.completeRequest(requestId, {
-          url: request.url,
-          status: resp.status,
-          statusText: resp.statusText,
-          headers: headersToRecord(resp.headers),
-          mimeType: trimmedMime,
-          bodyLength: contentLength,
-        });
+        complete(contentLength);
       }
     }
 
@@ -1350,6 +1448,106 @@ export function corsFilteredResponse(
 }
 
 const RESPONSE_BODY_BUFFER_CAP = 256 * 1024;
+
+interface CapturedTextRecord {
+  url: string;
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  mimeType: string;
+  contentLength: number;
+}
+
+// The page gets the response on headers, like a browser; the Network copy is taken from a tee of
+// the body, so a long-lived stream cannot hold the fetch, or the page isolate, open. The capture
+// stops at the cap and is cancelled, after which only the page branch pulls.
+function streamCapturedTextBody(
+  body: ReadableStream<Uint8Array>,
+  tracker: NetworkEventTracker,
+  requestId: string,
+  record: CapturedTextRecord,
+): ReadableStream<Uint8Array> {
+  const [pageBranch, captureBranch] = body.tee();
+  const pageReader = pageBranch.getReader();
+  const captureReader = captureBranch.getReader();
+  let recorded = false;
+
+  const complete = (bodyLength: number, body?: string): void => {
+    if (recorded) return;
+    recorded = true;
+    tracker.completeRequest(requestId, { ...record, bodyLength, body, bodyBase64Encoded: false });
+  };
+  const fail = (reason: string): void => {
+    if (recorded) return;
+    recorded = true;
+    tracker.failRequest(requestId, reason);
+  };
+
+  // readCapped locks the stream it reads, so it reads this feed; the page's cancel ends the feed.
+  const captureFeed = new ReadableStream<Uint8Array>({
+    pull: (controller) => forwardChunks(captureReader, controller),
+    cancel(reason) {
+      return captureReader.cancel(reason).catch(() => {});
+    },
+  });
+
+  const captureDone = readCapped(captureFeed, RESPONSE_BODY_BUFFER_CAP)
+    .then((capped) => {
+      if (capped.bytes === null) {
+        void capped.rest.cancel().catch(() => {});
+        if (capped.failure === "error") {
+          fail("net::ERR_FAILED");
+        } else {
+          complete(record.contentLength);
+        }
+        return;
+      }
+      const buf = capped.bytes.buffer;
+      const text = new TextDecoder("utf-8", { fatal: false, ignoreBOM: false }).decode(buf);
+      complete(record.contentLength || buf.byteLength, text);
+    })
+    .catch(() => complete(record.contentLength));
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await pageReader.read();
+        if (done) {
+          // Ensure the capture branch finishes recording the body before the page's read resolves.
+          await captureDone;
+          controller.close();
+        } else if (value) {
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      // Chrome reports a load the page aborted as loadingFailed, not loadingFinished.
+      fail("net::ERR_ABORTED");
+      void captureReader.cancel(reason).catch(() => {});
+      return pageReader.cancel(reason);
+    },
+  });
+}
+
+async function forwardChunks(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  onEnd?: () => void,
+): Promise<void> {
+  try {
+    const { done, value } = await reader.read();
+    if (done) {
+      controller.close();
+      onEnd?.();
+    } else if (value) controller.enqueue(value);
+  } catch (error) {
+    controller.error(error);
+    onEnd?.();
+  }
+}
 
 function redirectShell(resp: Response): Response {
   const headers = new Headers();
@@ -1535,6 +1733,13 @@ interface BuildForwardRequestOptions {
   suppressOpaqueDefaultOrigin?: boolean;
 }
 
+const FETCH_METADATA_HEADERS = [
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-site",
+  "sec-fetch-user",
+];
+
 export function buildForwardRequest({
   original,
   resourceType,
@@ -1553,6 +1758,11 @@ export function buildForwardRequest({
     if (lower.startsWith("x-kitesurf-")) continue;
     if (pageRealm && isForbiddenRequestHeader(lower, v)) continue;
     headers.set(k, v);
+  }
+  // Fetch Metadata is for potentially trustworthy URLs only, and a caller sets it once for a
+  // whole redirect chain, so a plain-http hop of that chain goes out without it.
+  if (!takesFetchMetadata(original.url)) {
+    for (const name of FETCH_METADATA_HEADERS) headers.delete(name);
   }
   if (!headers.has("user-agent")) headers.set("user-agent", BROWSER_UA);
   if (!headers.has("accept")) headers.set("accept", defaultAcceptFor(resourceType));

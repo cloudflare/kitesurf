@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use linebender_resource_handle::Blob;
@@ -28,6 +28,10 @@ thread_local! {
 
     static SYMBOL_FONTS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 
+    static SYMBOLS2_FONTS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+
+    static SYMBOL_MATH_REGISTERED: Cell<bool> = const { Cell::new(false) };
+
     static CJK_FONT_REGISTERED: Cell<bool> = const { Cell::new(false) };
 
     static SCRIPT_FONTS_REGISTERED: RefCell<std::collections::HashSet<String>> =
@@ -37,6 +41,9 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static SYMBOL_IDS: RefCell<Vec<FamilyId>> =
         const { RefCell::new(Vec::new()) };
+    // Per `SymbolFace` slot; SYMBOL_IDS is their concatenation in slot order.
+    static SYMBOL_FACE_IDS: RefCell<[Vec<FamilyId>; 3]> =
+        const { RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
     static EMOJI_IDS: RefCell<Vec<FamilyId>> =
         const { RefCell::new(Vec::new()) };
     static CJK_IDS: RefCell<Vec<FamilyId>> =
@@ -52,7 +59,16 @@ thread_local! {
 
     static FONT_ASSET_HASHES: RefCell<HashMap<u64, &'static str>> =
         RefCell::new(HashMap::new());
+
+    // Dedupe author FontFace registrations across repeated load() calls so
+    // identical faces do not accumulate duplicate blobs in the shared collection.
+    static AUTHOR_FACE_KEYS: RefCell<HashSet<(String, u32, u8, u64)>> =
+        RefCell::new(HashSet::new());
 }
+
+/// Upper bound on distinct author `FontFace` registrations per isolate. A page that keeps
+/// registering new faces must not grow `AUTHOR_FACE_KEYS` or the collection without limit.
+const MAX_AUTHOR_FACES: usize = 256;
 
 const SFNT_HEADER_BYTES: usize = 12;
 const SFNT_TABLE_RECORD_BYTES: usize = 16;
@@ -413,6 +429,64 @@ pub fn upgrade_author_font_face(url: String, full_bytes: Vec<u8>) -> bool {
     })
 }
 
+/// JS-callable: register a face a page built with `new FontFace(...)`.
+/// Decompresses the container and registers the bytes under the CSS family
+/// name, so layout shapes with it on the next pass.
+/// https://drafts.csswg.org/css-font-loading/#fontface-interface
+pub(crate) fn register_author_face(family: &str, weight: f32, style: &str, bytes: Vec<u8>) -> bool {
+    // Page-supplied bytes and their inflated form share one cap, so neither a raw font nor a
+    // compressed container that expands past it reaches the collection.
+    let cap = MAX_DECOMPRESSED_FONT_BYTES as usize;
+    if bytes.len() > cap {
+        return false;
+    }
+    let processed = strip_woff_container(bytes);
+    if processed.len() > cap {
+        return false;
+    }
+    if processed.is_empty() || !has_outline_tables(&processed) {
+        return false;
+    }
+    let (style, style_tag) = match style {
+        "italic" => (parley::fontique::FontStyle::Italic, 1u8),
+        "oblique" => (parley::fontique::FontStyle::Oblique(None), 2u8),
+        _ => (parley::fontique::FontStyle::Normal, 0u8),
+    };
+    let dedupe_key = (
+        family.to_ascii_lowercase(),
+        weight.to_bits(),
+        style_tag,
+        fx_hash_u64(&processed),
+    );
+    if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().contains(&dedupe_key)) {
+        return true;
+    }
+    if AUTHOR_FACE_KEYS.with(|keys| keys.borrow().len() >= MAX_AUTHOR_FACES) {
+        return false;
+    }
+    let ok = SHARED_FONT_CONTEXT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(font_ctx) = borrow.as_mut() else {
+            return false;
+        };
+        let blob = Blob::from(processed);
+        let info = parley::fontique::FontInfoOverride {
+            family_name: Some(family),
+            weight: Some(parley::fontique::FontWeight::new(weight)),
+            style: Some(style),
+            ..Default::default()
+        };
+        let registered = font_ctx.collection.register_fonts(blob, Some(info));
+        registered.iter().any(|(_, faces)| !faces.is_empty())
+    });
+    if ok {
+        AUTHOR_FACE_KEYS.with(|keys| {
+            keys.borrow_mut().insert(dedupe_key);
+        });
+    }
+    ok
+}
+
 fn is_plain_sfnt(bytes: &[u8]) -> bool {
     bytes.len() >= SFNT_HEADER_BYTES
         && (bytes[0..4] == [0x00, 0x01, 0x00, 0x00] || &bytes[0..4] == b"OTTO")
@@ -710,8 +784,10 @@ fn rebuild_common_fallbacks(font_ctx: &mut FontContext) {
     let mut chain: Vec<FamilyId> = Vec::new();
     BASE_COMMON_IDS.with(|c| chain.extend(c.borrow().iter().copied()));
     LATIN_FALLBACK_IDS.with(|c| chain.extend(c.borrow().iter().copied()));
-    EMOJI_IDS.with(|c| chain.extend(c.borrow().iter().copied()));
+    // Text-presentation clusters take this chain, so text faces come before the color emoji
+    // face. Emoji-presentation clusters ask parley's generic `emoji` family first instead.
     SYMBOL_IDS.with(|c| chain.extend(c.borrow().iter().copied()));
+    EMOJI_IDS.with(|c| chain.extend(c.borrow().iter().copied()));
     // Fullwidth punctuation after Latin text, or with no script around it, lands here. fontique
     // keys this chain by script alone, so it cannot honour `lang`; SC stays its only CJK face.
     // Punctuation after Han or kana takes that script and its locale-aware chain instead.
@@ -789,6 +865,13 @@ pub fn register_emoji_font(bytes: &[u8]) -> bool {
             c.borrow_mut().clear();
             c.borrow_mut().extend(registered_family_ids.iter().copied());
         });
+        // parley appends the generic to an emoji-presentation cluster's families, so that
+        // cluster finds the color face before the fallback chain, where text faces come first.
+        if !registered_family_ids.is_empty() {
+            font_ctx
+                .collection
+                .set_generic_families(GenericFamily::Emoji, registered_family_ids.iter().copied());
+        }
         rebuild_common_fallbacks(font_ctx);
     });
 
@@ -1206,8 +1289,10 @@ impl UaFontProfile {
 
 const MONO_PATH: &str = "/fonts/NotoSansMono.ttf";
 
-/// `noto`, the default: Noto Sans behind every sans generic, Noto Serif for pages that name a
-/// serif family, and no platform family names.
+/// `noto`, the default: Noto Sans behind every sans generic, Noto Serif behind every serif
+/// generic, and no platform family names. Serif registers eagerly because the CSS initial
+/// `font-family` is `serif`: deferring it would flip default-styled text between sans and serif
+/// depending on whether another page in the isolate happened to name a serif family.
 const NOTO_PROFILE: UaFontProfile = UaFontProfile {
     name: "noto",
     sans: ["/fonts/NotoSans.ttf", "/fonts/NotoSans-Italic.ttf"],
@@ -1218,7 +1303,7 @@ const NOTO_PROFILE: UaFontProfile = UaFontProfile {
     system_aliases: &[],
     serif_aliases: &[],
     georgia_aliases: &[],
-    serif_on_demand: true,
+    serif_on_demand: false,
     latin_fallback: false,
 };
 
@@ -1391,6 +1476,8 @@ fn populate_ua_fonts(font_ctx: &mut FontContext, profile: &UaFontProfile, faces:
     let system_family = or_sans(&system);
     let serif_family = or_sans(&serif);
     let mono_family = or_sans(&mono);
+    // The emoji face may register before the UA faces; keep it behind the generic.
+    let emoji_family = or_sans(&EMOJI_IDS.with(|c| c.borrow().clone()));
 
     // ui-sans-serif and ui-rounded are SF on macOS, so they follow system-ui.
     for (generic, ids) in [
@@ -1406,7 +1493,7 @@ fn populate_ua_fonts(font_ctx: &mut FontContext, profile: &UaFontProfile, faces:
         (GenericFamily::Cursive, &sans),
         (GenericFamily::Fantasy, &sans),
         (GenericFamily::Math, &sans),
-        (GenericFamily::Emoji, &sans),
+        (GenericFamily::Emoji, &emoji_family),
     ] {
         c.set_generic_families(generic, ids.iter().copied());
     }
@@ -1424,28 +1511,59 @@ fn populate_ua_fonts(font_ctx: &mut FontContext, profile: &UaFontProfile, faces:
     rebuild_common_fallbacks(font_ctx);
 }
 
-fn add_symbol_fonts(font_ctx: &mut FontContext, symbols_bytes: Vec<u8>, symbols2_bytes: Vec<u8>) {
-    let mut blobs = vec![(symbols_bytes, "/fonts/NotoSansSymbols.ttf")];
-    if !symbols2_bytes.is_empty() {
-        blobs.push((symbols2_bytes, "/fonts/NotoSansSymbols2.ttf"));
-    }
-    let mut ids: Vec<FamilyId> = Vec::new();
-    for (bytes, path) in blobs {
-        let result = font_ctx.collection.register_fonts(Blob::from(bytes), None);
-        record_lazy_registration(path, None, None, &result);
-        for (id, _) in result {
-            ids.push(id);
+/// Register one symbol-tier face in the Common chain, after the faces already in it.
+/// The symbol-tier faces in chain order. The faces overlap (Math also maps ✓ and ▾), and the
+/// first face that covers a cluster draws it, so the order must not follow fetch timing.
+#[derive(Clone, Copy)]
+enum SymbolFace {
+    Symbols = 0,
+    Symbols2 = 1,
+    Math = 2,
+}
+
+impl SymbolFace {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Symbols => "/fonts/NotoSansSymbols.ttf",
+            Self::Symbols2 => "/fonts/NotoSansSymbols2.ttf",
+            Self::Math => "/fonts/NotoSansMath.ttf",
         }
     }
-    SYMBOL_IDS.with(|c| {
-        c.borrow_mut().clear();
-        c.borrow_mut().extend(ids.iter().copied());
-    });
+}
+
+fn add_symbol_face(font_ctx: &mut FontContext, bytes: Vec<u8>, face: SymbolFace) {
+    let result = font_ctx.collection.register_fonts(Blob::from(bytes), None);
+    record_lazy_registration(face.path(), None, None, &result);
+    SYMBOL_FACE_IDS
+        .with(|c| c.borrow_mut()[face as usize] = result.iter().map(|(id, _)| *id).collect());
+    let ordered: Vec<FamilyId> = SYMBOL_FACE_IDS.with(|c| c.borrow().concat());
+    SYMBOL_IDS.with(|c| *c.borrow_mut() = ordered);
     rebuild_common_fallbacks(font_ctx);
 }
 
-/// Lazily register symbol fallback faces. Symbols bytes are required; Symbols 2
-/// is optional. Later calls return false.
+/// Register the test context's symbol faces from a fresh chain.
+#[cfg(test)]
+fn add_symbol_fonts(font_ctx: &mut FontContext, symbols_bytes: Vec<u8>, symbols2_bytes: Vec<u8>) {
+    SYMBOL_FACE_IDS.with(|c| *c.borrow_mut() = Default::default());
+    add_symbol_face(font_ctx, symbols_bytes, SymbolFace::Symbols);
+    if !symbols2_bytes.is_empty() {
+        add_symbol_face(font_ctx, symbols2_bytes, SymbolFace::Symbols2);
+    }
+}
+
+fn register_symbol_face(bytes: Vec<u8>, face: SymbolFace) {
+    let bytes = maybe_strip_for_session(bytes);
+    note_font_asset(&bytes, face.path());
+    SHARED_FONT_CONTEXT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let font_ctx = borrow.get_or_insert_with(make_empty_font_context);
+        add_symbol_face(font_ctx, bytes, face);
+    });
+}
+
+/// Lazily register the symbol fallback faces. Symbols bytes register the first face; Symbols 2
+/// bytes may come in the same call, or alone once script text demands it. A call with nothing
+/// left to register returns false.
 #[wasm_bindgen]
 pub fn register_symbol_fonts(symbols_bytes: Vec<u8>, symbols2_bytes: Vec<u8>) -> bool {
     let _ks_span = tracing::info_span!(
@@ -1454,27 +1572,33 @@ pub fn register_symbol_fonts(symbols_bytes: Vec<u8>, symbols2_bytes: Vec<u8>) ->
         bytes = symbols_bytes.len() + symbols2_bytes.len()
     )
     .entered();
-    if SYMBOL_FONTS_REGISTERED.with(|c| c.get()) {
+    let first = !SYMBOL_FONTS_REGISTERED.with(|c| c.get()) && !symbols_bytes.is_empty();
+    let second = !SYMBOLS2_FONTS_REGISTERED.with(|c| c.get()) && !symbols2_bytes.is_empty();
+    if !first && !second {
         return false;
     }
-    if symbols_bytes.is_empty() {
+    if first {
+        register_symbol_face(symbols_bytes, SymbolFace::Symbols);
+    }
+    if second {
+        register_symbol_face(symbols2_bytes, SymbolFace::Symbols2);
+    }
+    SYMBOL_FONTS_REGISTERED.with(|c| c.set(first || c.get()));
+    SYMBOLS2_FONTS_REGISTERED.with(|c| c.set(second || c.get()));
+    true
+}
+
+/// Lazily register Noto Sans Math, the symbol-tier face for codepoints only it covers, after
+/// the other symbol faces. Later calls return false.
+#[wasm_bindgen]
+pub fn register_math_font(bytes: Vec<u8>) -> bool {
+    let _ks_span =
+        tracing::info_span!("wasm.font_register", kind = "math", bytes = bytes.len()).entered();
+    if SYMBOL_MATH_REGISTERED.with(|c| c.get()) || bytes.is_empty() {
         return false;
     }
-    let symbols_bytes = maybe_strip_for_session(symbols_bytes);
-    let symbols2_bytes = maybe_strip_for_session(symbols2_bytes);
-    note_font_asset(&symbols_bytes, "/fonts/NotoSansSymbols.ttf");
-    if !symbols2_bytes.is_empty() {
-        note_font_asset(&symbols2_bytes, "/fonts/NotoSansSymbols2.ttf");
-    }
-    SHARED_FONT_CONTEXT.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if borrow.is_none() {
-            *borrow = Some(make_empty_font_context());
-        }
-        let font_ctx = borrow.as_mut().unwrap();
-        add_symbol_fonts(font_ctx, symbols_bytes, symbols2_bytes);
-    });
-    SYMBOL_FONTS_REGISTERED.with(|c| c.set(true));
+    register_symbol_face(bytes, SymbolFace::Math);
+    SYMBOL_MATH_REGISTERED.with(|c| c.set(true));
     true
 }
 
@@ -1873,6 +1997,7 @@ mod tests {
         "NotoSansMono",
         "NotoSansSymbols",
         "NotoSansSymbols2",
+        "NotoSansMath",
         "NotoSansArabic",
         "NotoSansHebrew",
         "NotoSansDevanagari",
@@ -2423,6 +2548,41 @@ mod tests {
     }
 
     #[test]
+    fn noto_profile_always_registers_noto_serif() {
+        // The CSS initial `font-family` is `serif`, so deferring the serif faces would make
+        // default-styled text render in Noto Sans or Noto Serif depending on whether an earlier
+        // page in the isolate named a serif family.
+        const { assert!(!NOTO_PROFILE.serif_on_demand) };
+        let json: serde_json::Value =
+            serde_json::from_str(&ua_font_profile_json("noto")).expect("json");
+        assert_eq!(json["serifOnDemand"], serde_json::json!(false));
+
+        let mut ctx = make_empty_font_context();
+        populate_ua_fonts(&mut ctx, &NOTO_PROFILE, profile_bytes(&NOTO_PROFILE));
+        let serif = ctx
+            .collection
+            .family_by_name("Noto Serif")
+            .expect("noto serif")
+            .id();
+        let sans = ctx
+            .collection
+            .family_by_name("Noto Sans")
+            .expect("noto sans")
+            .id();
+        let serif_ids: Vec<_> = ctx
+            .collection
+            .generic_families(GenericFamily::Serif)
+            .collect();
+        assert_eq!(serif_ids, vec![serif], "serif resolves to Noto Serif");
+        // Negative control: sans-serif must keep resolving to Noto Sans.
+        let sans_ids: Vec<_> = ctx
+            .collection
+            .generic_families(GenericFamily::SansSerif)
+            .collect();
+        assert_eq!(sans_ids, vec![sans], "sans-serif stays Noto Sans");
+    }
+
+    #[test]
     fn lazy_upgrade_swaps_every_alias_of_a_path() {
         set_font_mode(FontMode::Lazy);
         let sans_full = read_asset("Arimo.ttf");
@@ -2518,6 +2678,29 @@ mod tests {
         let author = Blob::from(NOTO_SANS_TEST_BYTES.to_vec());
         assert!(register_author_face(&mut ctx.collection, "Georgia", author));
         assert_eq!(gelasio(&mut ctx), 1);
+    }
+
+    #[test]
+    fn oversized_author_face_is_refused_without_registering() {
+        let family = "Oversized Author Face";
+        let oversized = vec![0u8; MAX_DECOMPRESSED_FONT_BYTES as usize + 1];
+        assert!(!super::register_author_face(
+            family, 400.0, "normal", oversized
+        ));
+        let key = family.to_ascii_lowercase();
+        assert!(
+            AUTHOR_FACE_KEYS.with(|keys| keys.borrow().iter().all(|record| record.0 != key)),
+            "the refused face must not be recorded"
+        );
+        let _ = get_or_init_font_context();
+        SHARED_FONT_CONTEXT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let ctx = borrow.as_mut().expect("shared context");
+            assert!(
+                ctx.collection.family_by_name(family).is_none(),
+                "the refused face must not reach the collection"
+            );
+        });
     }
 
     #[test]
@@ -2714,6 +2897,261 @@ mod tests {
         assert!(upgraded, "the JP aliases carry the full file's outlines");
         assert!(!has_pending_lazy_faces());
         set_font_mode(FontMode::Full);
+    }
+
+    /// The family whose face drew each glyph run of `text`, set in sans-serif.
+    fn run_families(ctx: &mut FontContext, text: &str) -> Vec<String> {
+        use parley::layout::PositionedLayoutItem;
+        use parley::style::{FontFamily, TextStyle};
+        let blob_family: Vec<(u64, String)> = ctx
+            .collection
+            .family_names()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|name| {
+                let fam = ctx.collection.family_by_name(&name)?;
+                let ids = fam
+                    .fonts()
+                    .iter()
+                    .filter_map(|font| match &font.source().kind {
+                        parley::fontique::SourceKind::Memory(blob) => Some(blob.id()),
+                        _ => None,
+                    });
+                Some(ids.map(|id| (id, name.clone())).collect::<Vec<_>>())
+            })
+            .flatten()
+            .collect();
+        let mut lcx: parley::LayoutContext<u32> = parley::LayoutContext::new();
+        let style = TextStyle::<'_, '_, u32> {
+            font_family: FontFamily::Single(GenericFamily::SansSerif.into()),
+            font_size: 16.0,
+            ..Default::default()
+        };
+        let mut builder = lcx.tree_builder(ctx, 1.0, true, &style);
+        builder.push_text(text);
+        let (mut layout, _) = builder.build();
+        layout.break_all_lines(None);
+        let mut families = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(run) = item {
+                    let id = run.run().font().data.id();
+                    // Aliases share a blob; the internal chain name identifies the UA face.
+                    let names = || {
+                        blob_family
+                            .iter()
+                            .filter(move |(blob, _)| *blob == id)
+                            .map(|(_, name)| name.as_str())
+                    };
+                    let name = names()
+                        .find(|name| name.starts_with("Kitesurf"))
+                        .or_else(|| names().find(|name| name.starts_with("Noto")))
+                        .unwrap_or("?");
+                    families.push(name.to_string());
+                }
+            }
+        }
+        families
+    }
+
+    /// Text-default arrows take a text face (whichever text face the chain reaches first),
+    /// VS16 and emoji-default codepoints the color face.
+    fn assert_emoji_presentation(ctx: &mut FontContext) {
+        for (text, want_color) in [
+            ("\u{2194}", false),
+            ("\u{2194}\u{FE0E}", false),
+            ("\u{21A9}", false),
+            ("\u{2194}\u{FE0F}", true),
+            ("\u{21A9}\u{FE0F}", true),
+            ("\u{231A}", true),
+            ("\u{2615}", true),
+        ] {
+            let families = run_families(ctx, text);
+            assert_eq!(
+                families.len(),
+                1,
+                "{text:?} shapes as one run: {families:?}"
+            );
+            let color = families[0] == "Kitesurf Emoji";
+            assert!(families[0] != "?", "{text:?} drew in an unknown face");
+            assert_eq!(color, want_color, "{text:?} drew in {}", families[0]);
+        }
+    }
+
+    #[test]
+    fn text_presentation_prefers_text_faces_over_color_emoji() {
+        let _ = get_or_init_font_context();
+        assert!(register_math_font(read_asset("NotoSansMath.ttf")));
+        assert!(register_emoji_font(&read_asset(
+            "noto-color-emoji.shaping.otf"
+        )));
+        let mut ctx = get_or_init_font_context();
+        assert_emoji_presentation(&mut ctx);
+    }
+
+    #[test]
+    fn emoji_registered_before_the_ua_faces_still_backs_the_generic() {
+        assert!(register_emoji_font(&read_asset(
+            "noto-color-emoji.shaping.otf"
+        )));
+        SHARED_FONT_CONTEXT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let ctx = borrow.as_mut().expect("shared context");
+            populate_ua_fonts(ctx, &NOTO_PROFILE, profile_bytes(&NOTO_PROFILE));
+            add_symbol_fonts(
+                ctx,
+                NOTO_SANS_SYMBOLS_TEST_BYTES.to_vec(),
+                NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec(),
+            );
+        });
+        assert!(register_math_font(read_asset("NotoSansMath.ttf")));
+        let mut ctx = get_or_init_font_context();
+        assert_emoji_presentation(&mut ctx);
+    }
+
+    #[test]
+    fn symbols2_registers_after_the_first_symbol_face() {
+        // A fresh thread has no shared context; the registration creates one.
+        assert!(register_symbol_fonts(
+            NOTO_SANS_SYMBOLS_TEST_BYTES.to_vec(),
+            Vec::new()
+        ));
+        // Nothing new: an empty call, and repeats of what is already registered.
+        assert!(!register_symbol_fonts(Vec::new(), Vec::new()));
+        assert!(!register_symbol_fonts(
+            NOTO_SANS_SYMBOLS_TEST_BYTES.to_vec(),
+            Vec::new()
+        ));
+        assert!(register_symbol_fonts(
+            Vec::new(),
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        assert!(!register_symbol_fonts(
+            Vec::new(),
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        SHARED_FONT_CONTEXT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let ctx = borrow.as_mut().expect("shared context");
+            let mut id = |name: &str| ctx.collection.family_by_name(name).expect(name).id();
+            assert_eq!(
+                SYMBOL_IDS.with(|c| c.borrow().clone()),
+                vec![id("Noto Sans Symbols"), id("Noto Sans Symbols 2")],
+                "the chain keeps registration order"
+            );
+        });
+    }
+
+    /// The U+2100-U+2BFF codepoints the asset `name` maps to a real glyph.
+    fn symbol_range_coverage(name: &str) -> std::collections::BTreeSet<u32> {
+        use skrifa::{FontRef, MetadataProvider};
+        let bytes = read_asset(name);
+        let font = FontRef::new(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        font.charmap()
+            .mappings()
+            .filter(|(cp, gid)| (0x2100..=0x2BFF).contains(cp) && gid.to_u32() != 0)
+            .map(|(cp, _)| cp)
+            .collect()
+    }
+
+    /// The codepoints of the first `/[…]/` character class after `marker` in `src`.
+    fn class_codepoints(src: &str, marker: &str) -> std::collections::BTreeSet<u32> {
+        let rest = src
+            .split(marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("{marker} not found"));
+        let class = &rest[rest.find("/[").expect("class") + 2..rest.find("]/").expect("class end")];
+        let mut out = std::collections::BTreeSet::new();
+        let mut start: Option<u32> = None;
+        for part in class.split("\\u").skip(1) {
+            let cp = u32::from_str_radix(&part[..4], 16).expect("hex escape");
+            match start.take() {
+                Some(from) => out.extend(from..=cp),
+                None if part.ends_with('-') => start = Some(cp),
+                None => {
+                    out.insert(cp);
+                }
+            }
+        }
+        out
+    }
+
+    /// page-script fetches Noto Sans Math only for MATH_EXCLUSIVE codepoints, so the set must
+    /// hold every codepoint Math maps that no face a page always has maps: the symbol faces
+    /// and the faces every profile registers before layout. On-demand faces must not count.
+    #[test]
+    fn math_exclusive_matches_the_shipped_faces() {
+        use std::collections::BTreeSet;
+        let profile_always = |p: &UaFontProfile| -> BTreeSet<u32> {
+            let mut set = BTreeSet::new();
+            for (i, path) in p.paths().iter().enumerate() {
+                // page-script fetches the serif trio (slots 4-6) only for pages that name serif.
+                if path.is_empty() || (p.serif_on_demand && (4..7).contains(&i)) {
+                    continue;
+                }
+                set.extend(symbol_range_coverage(path.trim_start_matches("/fonts/")));
+            }
+            set
+        };
+        let mut ua = UA_FONT_PROFILES.iter().map(|p| profile_always(p));
+        let first = ua.next().expect("a profile");
+        let mut always: BTreeSet<u32> = ua.fold(first, |acc, s| &acc & &s);
+        always.extend(symbol_range_coverage("NotoSansSymbols.ttf"));
+        always.extend(symbol_range_coverage("NotoSansSymbols2.ttf"));
+        let want: BTreeSet<u32> = &symbol_range_coverage("NotoSansMath.ttf") - &always;
+        let got = class_codepoints(
+            include_str!("../../../page-script/src/source-scan.ts"),
+            "export const MATH_EXCLUSIVE =",
+        );
+        let hex = |s: BTreeSet<u32>| {
+            s.iter()
+                .take(12)
+                .map(|c| format!("{c:04X}"))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            got == want,
+            "MATH_EXCLUSIVE drifted: missing {:?}, extra {:?}",
+            hex(&want - &got),
+            hex(&got - &want)
+        );
+    }
+
+    #[test]
+    fn math_registers_behind_the_symbol_faces_in_the_common_chain() {
+        // Fetches land in any order; Math overlaps Symbols 2, so it must still come last.
+        assert!(register_math_font(read_asset("NotoSansMath.ttf")));
+        assert!(register_symbol_fonts(
+            Vec::new(),
+            NOTO_SANS_SYMBOLS2_TEST_BYTES.to_vec()
+        ));
+        assert!(register_symbol_fonts(
+            NOTO_SANS_SYMBOLS_TEST_BYTES.to_vec(),
+            Vec::new()
+        ));
+        assert!(!register_math_font(read_asset("NotoSansMath.ttf")));
+        assert!(!register_math_font(Vec::new()));
+        SHARED_FONT_CONTEXT.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let ctx = borrow.as_mut().expect("shared context");
+            let mut id = |name: &str| ctx.collection.family_by_name(name).expect(name).id();
+            let expected = vec![
+                id("Noto Sans Symbols"),
+                id("Noto Sans Symbols 2"),
+                id("Noto Sans Math"),
+            ];
+            assert_eq!(SYMBOL_IDS.with(|c| c.borrow().clone()), expected);
+            // No UA face is registered in this context, so Common holds the symbol tier alone.
+            let chain: Vec<_> = ctx
+                .collection
+                .fallback_families(parley::fontique::FallbackKey::new(Script::COMMON, None))
+                .collect();
+            assert_eq!(
+                chain, expected,
+                "math trails the faces that can take a cluster first"
+            );
+        });
     }
 
     #[test]

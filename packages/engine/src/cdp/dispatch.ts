@@ -7,33 +7,36 @@
 import type {
   BrowserState,
   CdpClientState,
+  CdpReplyBody,
   CdpRequest,
   CdpResponse,
   EventEmitter,
   TargetState,
 } from "./types.ts";
 import type { RequestBlocker } from "../request-blocker.ts";
+import { CdpMethodNotFound, defineDomain, type CdpDomain } from "./domain.ts";
 import { CDP_COMMAND_UNHANDLED } from "./types.ts";
 import {
-  handleTarget,
-  handleRendererSession,
-  handleEngineSession,
-  handleOopifSession,
+  targetDomain,
+  rendererSession,
+  engineSession,
+  oopifSession,
   findOopifFrameBySession,
 } from "./target.ts";
-import { handlePage } from "./page.ts";
-import { handleRuntime } from "./runtime.ts";
-import { handleDom } from "./dom.ts";
-import { handleNetwork } from "./network.ts";
-import { handleLog } from "./log.ts";
-import { handleFetch } from "./fetch.ts";
-import { handleInput } from "./input.ts";
-import { handleKitesurf } from "./kitesurf.ts";
-import { handleWebMcp } from "./webmcp.ts";
-import { handleDebugger } from "./debugger.ts";
-import { handleCss } from "./css.ts";
-import { handleAccessibility } from "./accessibility.ts";
-import { sessionOf } from "./page-session.ts";
+import { pageDomain } from "./page.ts";
+import { runtimeDomain } from "./runtime.ts";
+import { domDomain } from "./dom.ts";
+import { networkDomain, storageDomain } from "./network.ts";
+import { logDomain } from "./log.ts";
+import { fetchDomain } from "./fetch.ts";
+import { inputDomain } from "./input.ts";
+import { kitesurfDomain } from "./kitesurf.ts";
+import { webMcpDomain } from "./webmcp.ts";
+import { domStorageDomain } from "./dom-storage.ts";
+import { debuggerDomain } from "./debugger.ts";
+import { cssDomain } from "./css.ts";
+import { accessibilityDomain } from "./accessibility.ts";
+import { sessionOf, stubQueryDom } from "./page-session.ts";
 import { clampViewport } from "./viewport.ts";
 import type { KitesurfAnalytics } from "../observability.ts";
 import type { Tracer } from "../tracing.ts";
@@ -85,11 +88,22 @@ export interface DispatchCtx {
   // The client this context acts for. Background work that captured the context keeps acting
   // for that client, even after it leaves.
   client: CdpClientState;
+  /** Runs `req` on this connection as if its client had sent it, Browser.close included; the reply
+   *  returns here and its events reach the client. Only client messages renew the idle deadline. */
+  dispatch: (req: EngineCdpCommandRequest) => Promise<CdpResponse>;
 }
 
-const STORAGE_CLEAR_METHODS = new Set([
+// These act on the browser context of a frame session's page, so they skip the OOPIF split
+// (network.ts storageSessionTarget, dom-storage.ts).
+const CONTEXT_STORAGE_METHODS = new Set([
   "Storage.clearDataForOrigin",
   "Storage.clearDataForStorageKey",
+  "DOMStorage.enable",
+  "DOMStorage.disable",
+  "DOMStorage.getDOMStorageItems",
+  "DOMStorage.setDOMStorageItem",
+  "DOMStorage.removeDOMStorageItem",
+  "DOMStorage.clear",
 ]);
 
 export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpResponse> {
@@ -108,25 +122,24 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
           userAgent:
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36",
           jsVersion: "12.0.0",
-        },
+        } satisfies CdpReplyBody<"Browser.getVersion">,
         sessionId: req.sessionId,
       };
     }
     if (req.sessionId && req.sessionId === ctx.browser.rendererSessionId) {
-      const result = await handleRendererSession(ctx, req);
+      const result = await runDomain(ctx, req, rendererSession);
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
     }
     if (req.sessionId && req.sessionId === ctx.browser.engineSessionId) {
-      const result = await handleEngineSession(ctx, req);
+      const result = await runDomain(ctx, req, engineSession);
       ctx.browser.networkEvents.drain();
       return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
     }
-    // A frame session clears its page's browser context (network.ts storageSessionTarget).
-    if (req.sessionId && !STORAGE_CLEAR_METHODS.has(req.method)) {
+    if (req.sessionId && !CONTEXT_STORAGE_METHODS.has(req.method)) {
       const oopif = findOopifFrameBySession(ctx, req.sessionId);
       if (oopif) {
-        const result = await handleOopifSession(ctx, req, oopif.target, oopif.frame);
+        const result = await runDomain(ctx, req, oopifSession, oopif.target, oopif.frame);
         ctx.browser.networkEvents.drain();
         return { id: req.id, result: result ?? {}, sessionId: req.sessionId };
       }
@@ -134,62 +147,57 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
     let result: unknown;
     switch (domain) {
       case "Target":
-        result = await handleTarget(ctx, req);
+        result = await runDomain(ctx, req, targetDomain);
         break;
       case "Page":
-        result = await handlePage(ctx, req);
+        result = await runDomain(ctx, req, pageDomain);
         break;
       case "Runtime":
-        result = await handleRuntime(ctx, req);
+        result = await runDomain(ctx, req, runtimeDomain);
         break;
       case "DOM":
-        result = await handleDom(ctx, req);
+        result = await runDomain(ctx, req, domDomain);
         break;
       case "Network":
+        result = await runDomain(ctx, req, networkDomain);
+        break;
       case "Storage":
-        result = await handleNetwork(ctx, req);
+        result = await runDomain(ctx, req, storageDomain);
         break;
       case "Log":
-        result = await handleLog(ctx, req);
+        result = await runDomain(ctx, req, logDomain);
         break;
       case "Fetch":
-        result = await handleFetch(ctx, req);
+        result = await runDomain(ctx, req, fetchDomain);
         break;
       case "Input":
-        result = await handleInput(ctx, req, undefined, { replyOnDispatch: true });
+        result = await runDomain(ctx, req, inputDomain, undefined, { replyOnDispatch: true });
         break;
-      case "Kitesurf": {
-        result = await handleKitesurf(ctx, req);
-        if (result === CDP_COMMAND_UNHANDLED) {
-          // Public handlers win; the host only sees commands they decline.
-          const extension = ctx.commandExtension;
-          if (!extension) {
-            ctx.browser.networkEvents.drain();
-            return methodNotFound(req);
-          }
-          const extended = await extension(ctx, req);
-          if (!extended.handled) {
-            ctx.browser.networkEvents.drain();
-            return methodNotFound(req);
-          }
-          result = extended.result;
+      case "Kitesurf":
+        result = await runDomain(ctx, req, kitesurfDomain);
+        break;
+      case "DOMStorage":
+        // Chrome has DOMStorage on page and frame sessions only. A page-mode client has no ids.
+        if (!req.sessionId && ctx.client.connectionMode !== "page") {
+          ctx.browser.networkEvents.drain();
+          return methodNotFound(req);
         }
+        result = await runDomain(ctx, req, domStorageDomain);
         break;
-      }
       case "WebMCP":
-        result = await handleWebMcp(ctx, req);
+        result = await runDomain(ctx, req, webMcpDomain);
         break;
       case "Debugger":
-        result = await handleDebugger(ctx, req);
+        result = await runDomain(ctx, req, debuggerDomain);
         break;
       case "CSS":
-        result = await handleCss(ctx, req);
+        result = await runDomain(ctx, req, cssDomain);
         break;
       case "Accessibility":
-        result = await handleAccessibility(ctx, req);
+        result = await runDomain(ctx, req, accessibilityDomain);
         break;
       case "Emulation":
-        result = await handleEmulation(ctx, req);
+        result = await runDomain(ctx, req, emulationDomain);
         break;
       // These domains remain unsupported; clients probe them during attach.
       case "Animation":
@@ -203,7 +211,6 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
       case "DeviceOrientation":
       case "DOMDebugger":
       case "DOMSnapshot":
-      case "DOMStorage":
       case "FedCm":
       case "Headless":
       case "HeapProfiler":
@@ -241,6 +248,7 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
     };
   } catch (err) {
     ctx.browser.networkEvents.drain();
+    if (err instanceof CdpMethodNotFound) return methodNotFound(req);
     const message = err instanceof Error ? err.message : String(err);
     return {
       id: req.id,
@@ -248,6 +256,36 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
       sessionId: req.sessionId,
     };
   }
+}
+
+// A switch handler answered {} for a method it had no case for. A domain without its own fallback
+// does the same, and logs the method so it can be defined.
+async function runDomain<A extends unknown[]>(
+  ctx: DispatchCtx,
+  req: CdpRequest,
+  domain: CdpDomain<A>,
+  ...args: A
+): Promise<unknown> {
+  const result = await domain.run(ctx, req, ...args);
+  if (result !== CDP_COMMAND_UNHANDLED) return result;
+  warnUndefinedMethod(ctx.browser, req.method);
+  return {};
+}
+
+// The client names the method, so the log is capped per connection and each name is cut short.
+const MAX_UNDEFINED_METHOD_WARNINGS = 32;
+const undefinedMethodWarnings = new WeakMap<BrowserState, Set<string>>();
+
+function warnUndefinedMethod(browser: BrowserState, method: string): void {
+  let warned = undefinedMethodWarnings.get(browser);
+  if (!warned) {
+    warned = new Set();
+    undefinedMethodWarnings.set(browser, warned);
+  }
+  const name = method.slice(0, 128);
+  if (warned.has(name) || warned.size >= MAX_UNDEFINED_METHOD_WARNINGS) return;
+  warned.add(name);
+  console.warn(`[kitesurf-cdp] ${JSON.stringify(name)} is not defined; answering {}`);
 }
 
 function methodNotFound(req: CdpRequest): CdpResponse {
@@ -258,62 +296,95 @@ function methodNotFound(req: CdpRequest): CdpResponse {
   };
 }
 
-async function handleEmulation(
-  ctx: DispatchCtx,
-  req: CdpRequest,
-): Promise<Record<string, unknown>> {
-  let target: TargetState | null = null;
-  if (req.sessionId) {
+function emulationTarget(ctx: DispatchCtx, sessionId: string | undefined): TargetState | null {
+  if (sessionId) {
     for (const t of ctx.browser.targets.values()) {
-      if (t.sessions.has(req.sessionId)) {
-        target = t;
-        break;
-      }
+      if (t.sessions.has(sessionId)) return t;
     }
   }
-  if (!target) {
-    for (const t of ctx.browser.targets.values()) {
-      if (t.type === "page") {
-        target = t;
-        break;
-      }
-    }
+  for (const t of ctx.browser.targets.values()) {
+    if (t.type === "page") return t;
   }
-  if (!target) return {};
-
-  if (req.method === "Emulation.setDeviceMetricsOverride") {
-    const width = typeof req.params?.width === "number" ? req.params.width : NaN;
-    const height = typeof req.params?.height === "number" ? req.params.height : NaN;
-    if (!Number.isFinite(width) || !Number.isFinite(height)) {
-      return {};
-    }
-    const vp = clampViewport(width, height);
-    target.viewportWidth = vp.width;
-    target.viewportHeight = vp.height;
-    const scale = req.params?.deviceScaleFactor;
-    target.deviceScaleFactor = typeof scale === "number" && scale > 0 ? scale : 1;
-    await sessionOf(ctx, target).callIfLive.setViewport({
-      width: target.viewportWidth,
-      height: target.viewportHeight,
-    });
-    return {};
-  }
-
-  if (req.method === "Emulation.setEmulatedMedia") {
-    const media = typeof req.params?.media === "string" ? req.params.media : "";
-    const normalised = media === "print" ? "print" : "screen";
-    target.emulatedMedia = normalised;
-    await sessionOf(ctx, target).callIfLive.setMediaType({
-      media: normalised,
-    });
-    return {};
-  }
-
-  if (req.method === "Emulation.setUserAgentOverride") {
-    target.userAgentOverride =
-      typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
-    return {};
-  }
-
-  return {};
+  return null;
 }
+
+const emulationDomain = defineDomain("Emulation", {
+  context: (ctx, req) => ({ ctx, target: emulationTarget(ctx, req.sessionId) }),
+  methods: {
+    "Emulation.setDeviceMetricsOverride": async ({ ctx, target }, req) => {
+      if (!target) return {};
+      const width = typeof req.params?.width === "number" ? req.params.width : NaN;
+      const height = typeof req.params?.height === "number" ? req.params.height : NaN;
+      if (!Number.isFinite(width) || !Number.isFinite(height)) {
+        return {};
+      }
+      const vp = clampViewport(width, height);
+      target.viewportWidth = vp.width;
+      target.viewportHeight = vp.height;
+      target.viewportMobile = req.params?.mobile === true;
+      const scale = req.params?.deviceScaleFactor;
+      target.deviceScaleFactor = typeof scale === "number" && scale > 0 ? scale : 1;
+      await sessionOf(ctx, target).callIfLive.setViewport({
+        width: target.viewportWidth,
+        height: target.viewportHeight,
+        mobile: target.viewportMobile,
+      });
+      return {};
+    },
+
+    "Emulation.setEmulatedMedia": async ({ ctx, target }, req) => {
+      if (!target) return {};
+      // Chrome's setEmulatedMedia treats an absent (or empty) media type as "screen", so a
+      // client that changes only features, such as Puppeteer's emulateMediaFeatures after an
+      // emulateMediaType("print"), must not leave the previous type applied.
+      const normalised = req.params?.media === "print" ? "print" : "screen";
+      target.emulatedMedia = normalised;
+      // An omitted features list leaves the color-scheme override alone so
+      // emulateMediaType and emulateMediaFeatures stay independent of each other.
+      let darkColorScheme = target.emulatedDarkColorScheme;
+      if (Array.isArray(req.params?.features)) {
+        const schemeFeature = (
+          req.params.features as Array<{ name?: unknown; value?: unknown }>
+        ).find((feature) => feature?.name === "prefers-color-scheme");
+        if (schemeFeature) {
+          darkColorScheme = schemeFeature.value === "dark";
+          target.emulatedDarkColorScheme = darkColorScheme;
+        } else {
+          darkColorScheme = ctx.browser.darkColorScheme ?? false;
+          target.emulatedDarkColorScheme = undefined;
+        }
+      }
+      await sessionOf(ctx, target).callIfLive.setMediaType({
+        media: normalised,
+        ...(darkColorScheme !== undefined ? { darkColorScheme } : {}),
+      });
+      return {};
+    },
+
+    "Emulation.setUserAgentOverride": ({ target }, req) => {
+      if (!target) return {};
+      target.userAgentOverride =
+        typeof req.params?.userAgent === "string" ? req.params.userAgent : "";
+      return {};
+    },
+
+    "Emulation.setScriptExecutionDisabled": async ({ ctx, target }, req) => {
+      if (!target) return {};
+      const disabled = req.params?.value === true;
+      target.scriptExecutionDisabled = disabled;
+      await sessionOf(ctx, target).callIfLive.setScriptExecutionDisabled({ disabled });
+      const childUpdates: Array<Promise<unknown>> = [];
+      for (const frame of target.frames.values()) {
+        if (frame.pageScript && !frame.detached) {
+          childUpdates.push(
+            stubQueryDom(frame.pageScript, "setScriptExecutionDisabled", { disabled }).catch(
+              () => {},
+            ),
+          );
+        }
+      }
+      if (childUpdates.length > 0) await Promise.allSettled(childUpdates);
+      return {};
+    },
+  },
+});

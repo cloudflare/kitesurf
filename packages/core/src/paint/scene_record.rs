@@ -10,8 +10,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyrender::{Glyph as AnyGlyph, NormalizedCoord, Paint, PaintRef, RenderContext};
-use kurbo::{Affine, PathEl, Rect, Shape, Stroke};
+use anyrender::{
+    AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, MaskMode, NonUniformRoundedRect,
+    NormalizedCoord, Paint, PaintRef, RenderContext,
+};
+use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
 use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef};
 
 const OP_PUSH_LAYER: usize = 0;
@@ -29,13 +32,16 @@ const MIN_WEBP_IMAGE_BYTES: usize = 4096;
 
 pub const HEADER_MAGIC: [u8; 4] = *b"KSC0";
 /// Bump on any wire change; the decoder and the CLI's rasterizer manifest require an exact match.
-pub const WIRE_VERSION: u32 = 16;
+pub const WIRE_VERSION: u32 = 18;
 /// u32 fields after magic: version, viewport w/h, scroll x/y, op count (informational, excludes
-/// `Part`), resource offset (0 = none, else ends the op stream), render-band top y and height.
+/// `Part` and `GlyphText`), resource offset (0 = none, else ends the op stream), render-band
+/// top y and height.
 pub const HEADER_SIZE: usize = 40;
 
 // Op tags. Each op lists its fields in the order `write_*` emits them; `Part` brackets
 // semantic boxes (node ID u64, part code u8) for hit testing and is omitted in replay mode.
+// `GlyphText` precedes a glyph run only in PDF scenes: text length u32, UTF-8 text, glyph
+// count u32, then per glyph a [start u32][end u32] byte range of that text.
 pub(crate) const TAG_PUSH_LAYER: u8 = 0x01;
 pub(crate) const TAG_PUSH_CLIP_LAYER: u8 = 0x02;
 pub(crate) const TAG_POP_LAYER: u8 = 0x03;
@@ -45,6 +51,20 @@ pub(crate) const TAG_GLYPH_RUN: u8 = 0x06;
 pub(crate) const TAG_BOX_SHADOW: u8 = 0x07;
 pub(crate) const TAG_TEXT_RUN: u8 = 0x08;
 pub(crate) const TAG_PART: u8 = 0x09;
+pub(crate) const TAG_GLYPH_TEXT: u8 = 0x0a;
+pub(crate) const TAG_PUSH_MASK_LAYER: u8 = 0x0b;
+/// No payload: the fill or stroke that follows is drawn without anti-aliasing.
+pub(crate) const TAG_ALIASED: u8 = 0x0c;
+/// No payload: the next clip or mask layer clips to a rectangle, which backends clip without
+/// isolating a layer.
+pub(crate) const TAG_RECT_CLIP: u8 = 0x0d;
+pub(crate) const TAG_LAYER_FILTER: u8 = 0x0e;
+pub(crate) const TAG_BACKDROP_FILTER: u8 = 0x0f;
+pub(crate) const GLYPH_TEXT_RANGE_BYTES: usize = 8;
+
+pub(crate) const FILTER_GAUSSIAN_BLUR: u8 = 0x00;
+pub(crate) const FILTER_COLOR_MATRIX: u8 = 0x01;
+pub(crate) const FILTER_DROP_SHADOW: u8 = 0x02;
 
 // Paint tags: solid is RGBA8, image is a content hash u64, gradient has kind, extend, color
 // space, hue and alpha bytes, geometry, then u16 stops of 21 bytes. Unknown enums decode to
@@ -177,6 +197,10 @@ pub struct RecordingScene {
     emit_text_runs: bool,
     extract_glyph_outlines: bool,
     emit_parts: bool,
+    emit_glyph_text: bool,
+    /// The next glyph run's text from `glyph_text`, rebased to `pending_text`.
+    pending_text: String,
+    pending_text_ranges: Vec<(u32, u32)>,
     pub(crate) raw_images: bool,
     raw_image_bytes: usize,
 }
@@ -217,6 +241,9 @@ impl RecordingScene {
             emit_text_runs: true,
             extract_glyph_outlines: true,
             emit_parts: true,
+            emit_glyph_text: false,
+            pending_text: String::new(),
+            pending_text_ranges: Vec::new(),
             raw_images: false,
             raw_image_bytes: 0,
         }
@@ -230,6 +257,13 @@ impl RecordingScene {
         s
     }
 
+    /// A replay scene that also records each glyph run's source text for a PDF text layer.
+    pub fn for_pdf() -> Self {
+        let mut s = Self::for_replay();
+        s.emit_glyph_text = true;
+        s
+    }
+
     pub fn set_viewport(&mut self, w: u32, h: u32, scroll_x: u32, scroll_y: u32) {
         self.viewport_w = w;
         self.viewport_h = h;
@@ -239,6 +273,14 @@ impl RecordingScene {
             self.render_top_y = scroll_y;
             self.render_h = h;
         }
+    }
+
+    /// The area that can show, in recording space: `paint_scene` scrolls the render region to
+    /// the origin, and a full-page capture's viewport is the page. Pattern fallbacks skip tiles
+    /// outside it; with no viewport set, they tile the shape's whole bounding box.
+    fn cull_rect(&self) -> Option<kurbo::Rect> {
+        (self.viewport_w > 0 && self.render_h > 0)
+            .then(|| kurbo::Rect::new(0.0, 0.0, self.viewport_w.into(), self.render_h.into()))
     }
 
     pub fn set_render_region(&mut self, render_top_y: u32, render_h: u32) {
@@ -591,6 +633,66 @@ impl RecordingScene {
     #[inline]
     fn w_rgba8(&mut self, c: Rgba8) {
         self.buf.extend_from_slice(&[c.r, c.g, c.b, c.a]);
+    }
+
+    fn w_layer_filter(&mut self, tag: u8, filter: &anyrender::Filter) {
+        use anyrender::filters::{EdgeMode, FilterEffect};
+        let encode_edge = |mode: EdgeMode| -> u8 {
+            match mode {
+                EdgeMode::Duplicate => 0,
+                EdgeMode::Wrap => 1,
+                EdgeMode::Mirror => 2,
+                EdgeMode::None => 3,
+            }
+        };
+        let mut supported = Vec::new();
+        for node in filter.nodes() {
+            match &node.effect {
+                FilterEffect::GaussianBlur(_)
+                | FilterEffect::ColorMatrix(_)
+                | FilterEffect::DropShadow(_) => supported.push(&node.effect),
+                // Do not silently drop primitives from a multi-node filter graph
+                // (e.g. an SVG `<filter>` with feFlood/feOffset/feDisplacementMap)
+                // and run only the remaining subset.
+                _ => return,
+            }
+        }
+        let Ok(count) = u8::try_from(supported.len()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        self.tag_untracked(tag);
+        self.w_u8(count);
+        for effect in supported {
+            match effect {
+                FilterEffect::GaussianBlur(blur) => {
+                    self.w_u8(FILTER_GAUSSIAN_BLUR);
+                    self.w_f32(blur.std_deviation_x);
+                    self.w_u8(encode_edge(blur.edge_mode));
+                }
+                FilterEffect::ColorMatrix(matrix) => {
+                    self.w_u8(FILTER_COLOR_MATRIX);
+                    for v in matrix.0 {
+                        self.w_f32(v);
+                    }
+                }
+                FilterEffect::DropShadow(shadow) => {
+                    self.w_u8(FILTER_DROP_SHADOW);
+                    self.w_f32(shadow.dx);
+                    self.w_f32(shadow.dy);
+                    self.w_f32(shadow.std_deviation_x);
+                    let [r, g, b, a] = shadow.color.components;
+                    self.w_f32(r);
+                    self.w_f32(g);
+                    self.w_f32(b);
+                    self.w_f32(a);
+                    self.w_u8(encode_edge(shadow.edge_mode));
+                }
+                _ => {}
+            }
+        }
     }
 
     fn w_transform(&mut self, a: Affine) {
@@ -1235,6 +1337,32 @@ impl anyrender::PaintScene for RecordingScene {
         self.w_u8(0);
     }
 
+    fn wants_glyph_text(&self) -> bool {
+        self.emit_glyph_text
+    }
+
+    fn glyph_text(&mut self, text: &str, glyph_ranges: &[std::ops::Range<usize>]) {
+        self.pending_text.clear();
+        self.pending_text_ranges.clear();
+        if !self.emit_glyph_text {
+            return;
+        }
+        let lo = glyph_ranges.iter().map(|r| r.start).min().unwrap_or(0);
+        let hi = glyph_ranges.iter().map(|r| r.end).max().unwrap_or(0);
+        let Some(slice) = text.get(lo..hi) else {
+            return;
+        };
+        if u32::try_from(slice.len()).is_err() {
+            return;
+        }
+        self.pending_text.push_str(slice);
+        self.pending_text_ranges.extend(
+            glyph_ranges
+                .iter()
+                .map(|r| ((r.start - lo) as u32, (r.end - lo) as u32)),
+        );
+    }
+
     fn reset(&mut self) {
         self.buf.clear();
         self.op_count = 0;
@@ -1244,6 +1372,8 @@ impl anyrender::PaintScene for RecordingScene {
         self.depth = 0;
         self.max_depth = 0;
         self.dropped_paths = 0;
+        self.pending_text.clear();
+        self.pending_text_ranges.clear();
     }
 
     // The wire carries no clip fill rule, so clips replay non-zero.
@@ -1257,9 +1387,15 @@ impl anyrender::PaintScene for RecordingScene {
         alpha: f32,
         transform: Affine,
         clip: &impl Shape,
-        _filter: Option<Arc<anyrender::Filter>>,
-        _backdrop_filter: Option<Arc<anyrender::Filter>>,
+        filter: Option<Arc<anyrender::Filter>>,
+        backdrop_filter: Option<Arc<anyrender::Filter>>,
     ) {
+        if let Some(ref f) = filter {
+            self.w_layer_filter(TAG_LAYER_FILTER, f);
+        }
+        if let Some(ref bf) = backdrop_filter {
+            self.w_layer_filter(TAG_BACKDROP_FILTER, bf);
+        }
         self.tag(TAG_PUSH_LAYER, OP_PUSH_LAYER);
         let bm: BlendMode = blend.into();
         let mix_byte = bm.mix as u8 as u16;
@@ -1277,7 +1413,36 @@ impl anyrender::PaintScene for RecordingScene {
     }
 
     fn push_clip_layer(&mut self, _fill: PenikoFill, transform: Affine, clip: &impl Shape) {
+        if clip.as_rect().is_some() {
+            self.tag_untracked(TAG_RECT_CLIP);
+        }
         self.tag(TAG_PUSH_CLIP_LAYER, OP_PUSH_CLIP_LAYER);
+        self.w_transform(transform);
+        if !self.w_path(clip) {
+            self.dropped_paths += 1;
+        }
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            self.max_depth = self.depth;
+        }
+    }
+
+    // Counted with the compositing layers: a mask layer is one in every backend.
+    fn push_mask_layer(
+        &mut self,
+        _fill: PenikoFill,
+        mode: MaskMode,
+        transform: Affine,
+        clip: &impl Shape,
+    ) {
+        if clip.as_rect().is_some() {
+            self.tag_untracked(TAG_RECT_CLIP);
+        }
+        self.tag(TAG_PUSH_MASK_LAYER, OP_PUSH_LAYER);
+        self.w_u8(match mode {
+            MaskMode::Alpha => 0,
+            MaskMode::Luminance => 1,
+        });
         self.w_transform(transform);
         if !self.w_path(clip) {
             self.dropped_paths += 1;
@@ -1300,7 +1465,25 @@ impl anyrender::PaintScene for RecordingScene {
         brush: impl Into<PaintRef<'p>>,
         brush_transform: Option<Affine>,
         shape: &impl Shape,
+        anti_aliasing: AntiAliasing,
     ) {
+        let paint_ref: PaintRef<'p> = brush.into();
+        if let Paint::Pattern(pattern) = paint_ref {
+            let cull_rect = self.cull_rect();
+            anyrender::stroke_pattern_tiles(
+                self,
+                pattern,
+                style,
+                transform,
+                brush_transform,
+                shape,
+                cull_rect,
+            );
+            return;
+        }
+        if !anti_aliasing.is_enabled() {
+            self.tag_untracked(TAG_ALIASED);
+        }
         self.tag(TAG_STROKE, OP_STROKE);
         self.w_f32(style.width as f32);
         self.w_f32(style.miter_limit as f32);
@@ -1327,7 +1510,6 @@ impl anyrender::PaintScene for RecordingScene {
         }
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        let paint_ref: PaintRef<'p> = brush.into();
         self.w_paint(&paint_ref, affine_scale(transform));
         if !self.w_path(shape) {
             self.dropped_paths += 1;
@@ -1341,7 +1523,25 @@ impl anyrender::PaintScene for RecordingScene {
         brush: impl Into<PaintRef<'p>>,
         brush_transform: Option<Affine>,
         shape: &impl Shape,
+        anti_aliasing: AntiAliasing,
     ) {
+        let paint_ref: PaintRef<'p> = brush.into();
+        if let Paint::Pattern(pattern) = paint_ref {
+            let cull_rect = self.cull_rect();
+            anyrender::fill_pattern_tiles(
+                self,
+                pattern,
+                style,
+                transform,
+                brush_transform,
+                shape,
+                cull_rect,
+            );
+            return;
+        }
+        if !anti_aliasing.is_enabled() {
+            self.tag_untracked(TAG_ALIASED);
+        }
         self.tag(TAG_FILL, OP_FILL);
         self.w_u8(match style {
             PenikoFill::NonZero => 0,
@@ -1349,33 +1549,59 @@ impl anyrender::PaintScene for RecordingScene {
         });
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        let paint_ref: PaintRef<'p> = brush.into();
         self.w_paint(&paint_ref, affine_scale(transform));
         if !self.w_path(shape) {
             self.dropped_paths += 1;
         }
     }
 
+    // Glyph runs always replay anti-aliased: only SVG shapes turn it off.
     fn draw_glyphs<'p, 's: 'p>(
         &'s mut self,
         font: &'p peniko::FontData,
         font_size: f32,
-        _hint: bool,
+        hint: bool,
         normalized_coords: &'p [NormalizedCoord],
-        _embolden: kurbo::Vec2,
-        _style: impl Into<StyleRef<'p>>,
+        embolden: kurbo::Vec2,
+        style: impl Into<StyleRef<'p>>,
         brush: impl Into<PaintRef<'p>>,
         brush_alpha: f32,
         transform: Affine,
         glyph_transform: Option<Affine>,
         glyphs: impl Iterator<Item = AnyGlyph> + Clone,
+        _anti_aliasing: AntiAliasing,
     ) {
+        let paint_ref: PaintRef<'p> = brush.into();
+        if let Paint::Pattern(pattern) = paint_ref {
+            let cull_rect = self.cull_rect();
+            anyrender::draw_glyphs_pattern_tiles(
+                self,
+                pattern,
+                font,
+                font_size,
+                hint,
+                normalized_coords,
+                embolden,
+                style,
+                brush_alpha,
+                transform,
+                glyph_transform,
+                glyphs,
+                cull_rect,
+            );
+            return;
+        }
         let font_id = self.record_font(font, normalized_coords);
         let mut collected = std::mem::take(&mut self.glyph_scratch);
         collected.clear();
         collected.extend(glyphs);
+        // Text given for this run applies to it alone.
+        let mut text_ranges = std::mem::take(&mut self.pending_text_ranges);
+        let has_text = !text_ranges.is_empty() && text_ranges.len() == collected.len();
         if collected.is_empty() {
             self.glyph_scratch = collected;
+            text_ranges.clear();
+            self.pending_text_ranges = text_ranges;
             return;
         }
         if self.extract_glyph_outlines {
@@ -1404,7 +1630,6 @@ impl anyrender::PaintScene for RecordingScene {
             trip_test_paint_panic("after_mark");
         }
 
-        let paint_ref: PaintRef<'p> = brush.into();
         let synthetic_italic = glyph_transform.is_some_and(is_pure_skew);
         let text_run_emitted =
             if self.emit_text_runs && (glyph_transform.is_none() || synthetic_italic) {
@@ -1434,6 +1659,21 @@ impl anyrender::PaintScene for RecordingScene {
             self.glyph_scratch = collected;
             return;
         }
+
+        if has_text {
+            self.tag_untracked(TAG_GLYPH_TEXT);
+            let text = std::mem::take(&mut self.pending_text);
+            self.w_u32(text.len() as u32);
+            self.buf.extend_from_slice(text.as_bytes());
+            self.pending_text = text;
+            self.w_u32(text_ranges.len() as u32);
+            for &(start, end) in &text_ranges {
+                self.w_u32(start);
+                self.w_u32(end);
+            }
+        }
+        text_ranges.clear();
+        self.pending_text_ranges = text_ranges;
 
         self.tag(TAG_GLYPH_RUN, OP_GLYPH_RUN);
         self.w_u32(font_id);
@@ -1485,20 +1725,39 @@ impl anyrender::PaintScene for RecordingScene {
     fn draw_box_shadow(
         &mut self,
         transform: Affine,
-        rect: Rect,
-        brush: Color,
-        radius: f64,
+        box_shape: &NonUniformRoundedRect,
+        offset: Vec2,
+        spread: f64,
         std_dev: f64,
+        color: Color,
+        kind: BoxShadowKind,
     ) {
         self.tag(TAG_BOX_SHADOW, OP_BOX_SHADOW);
         self.w_transform(transform);
-        self.w_f32(rect.x0 as f32);
-        self.w_f32(rect.y0 as f32);
-        self.w_f32(rect.x1 as f32);
-        self.w_f32(rect.y1 as f32);
-        self.w_rgba8(brush.to_rgba8());
-        self.w_f32(radius as f32);
+        let r = box_shape.rect;
+        for v in [r.x0, r.y0, r.x1, r.y1] {
+            self.w_f32(v as f32);
+        }
+        let radii = box_shape.radii;
+        for v in [
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+        ] {
+            self.w_f32(v.x as f32);
+            self.w_f32(v.y as f32);
+        }
+        self.w_f32(offset.x as f32);
+        self.w_f32(offset.y as f32);
+        self.w_f32(spread as f32);
         self.w_f32(std_dev as f32);
+        self.w_rgba8(color.to_rgba8());
+        self.w_u8(match kind {
+            BoxShadowKind::Outset => 0,
+            BoxShadowKind::OutsetUnclipped => 1,
+            BoxShadowKind::Inset => 2,
+        });
     }
 }
 
@@ -1792,6 +2051,41 @@ pub(crate) fn image_hash_u64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use anyrender::PaintScene as _;
+    use kurbo::Rect;
+
+    #[test]
+    fn pattern_fills_tile_only_the_visible_area() {
+        let mut tile_scene = anyrender::recording::Scene::new();
+        tile_scene.fill(
+            PenikoFill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &Rect::new(0.0, 0.0, 5.0, 5.0),
+            AntiAliasing::Enabled,
+        );
+        let pattern = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let fill_tall_box = |scene: &mut RecordingScene| {
+            let tall = Rect::new(0.0, 0.0, 1280.0, 20_000.0);
+            let aa = AntiAliasing::Enabled;
+            scene.fill(
+                PenikoFill::NonZero,
+                Affine::IDENTITY,
+                &pattern,
+                None,
+                &tall,
+                aa,
+            );
+            scene.op_count()
+        };
+        let mut culled = RecordingScene::new();
+        culled.set_viewport(1280, 720, 0, 0);
+        let mut unbounded = RecordingScene::new();
+        // 128 by 72 tiles of the 1280 by 720 viewport, against 128 by 2000 for the whole box.
+        let (culled, unbounded) = (fill_tall_box(&mut culled), fill_tall_box(&mut unbounded));
+        assert!(culled < 40_000, "{culled} ops");
+        assert!(unbounded > 200_000, "{unbounded} ops");
+    }
 
     #[test]
     fn image_hash_separates_bytes_lengths_and_lanes() {
@@ -1835,6 +2129,7 @@ mod tests {
                     brush.as_ref(),
                     None,
                     &Rect::new(0.0, 0.0, 64.0, 64.0),
+                    AntiAliasing::Enabled,
                 );
             }
             let encoded = scene.drain_rbi_images();

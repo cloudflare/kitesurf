@@ -4,8 +4,8 @@
 
 // Where localStorage and sessionStorage keep their data. localStorage is shared by every page of
 // the browser context, so no one isolate can hold it: the engine keeps each origin's area (engine
-// state/local-storage.ts), hands the page a copy at navigation, and takes the changes back.
-// sessionStorage and an unseeded localStorage stay in memory for the isolate's one document.
+// state/local-storage.ts), hands the page a copy at navigation, and sends other sources' changes.
+// It keeps a tab's sessionStorage the same way; an unseeded area stays in the one document.
 
 import type { LocalStorageOp } from "@kitesurf/jsrpc-types/page-script";
 import { sendUpstreamEvent } from "./internal-state.js";
@@ -25,18 +25,7 @@ export interface StorageArea {
 const QUOTA_UNITS = 5 * 1024 * 1024;
 
 export function memoryArea(): StorageArea {
-  const data = new Map<string, string>();
-  return {
-    get: (k) => data.get(k) ?? null,
-    set: (k, v) => {
-      data.set(k, v);
-    },
-    remove: (k) => {
-      data.delete(k);
-    },
-    clear: () => data.clear(),
-    keys: () => Array.from(data.keys()),
-  };
+  return mapArea(new Map());
 }
 
 const areas = new WeakMap<object, StorageArea>();
@@ -104,35 +93,44 @@ export function storageObject(area: StorageArea): object {
   const target: object = Object.create(StorageInterface.prototype);
   const visible = (p: string | symbol): p is string =>
     typeof p === "string" && !(p in target) && area.get(p) !== null;
-  const storage: object = new Proxy(target, {
-    get: (t, p, receiver) => (visible(p) ? area.get(p) : Reflect.get(t, p, receiver)),
-    // The named setter runs for any string, even one the prototype has, as in browsers.
-    set: (t, p, value, receiver) => {
-      if (typeof p !== "string" || receiver !== storage) return Reflect.set(t, p, value, receiver);
-      area.set(p, String(value));
-      return true;
-    },
-    has: (t, p) => visible(p) || Reflect.has(t, p),
-    deleteProperty: (t, p) => {
-      if (!visible(p)) return Reflect.deleteProperty(t, p);
-      area.remove(p);
-      return true;
-    },
-    ownKeys: (t) => [...area.keys().filter((k) => !(k in t)), ...Reflect.ownKeys(t)],
-    getOwnPropertyDescriptor: (t, p) =>
-      visible(p)
-        ? { value: area.get(p), writable: true, enumerable: true, configurable: true }
-        : Reflect.getOwnPropertyDescriptor(t, p),
-    defineProperty: (t, p, desc) => {
-      if (typeof p !== "string" || Object.prototype.hasOwnProperty.call(t, p)) {
-        return Reflect.defineProperty(t, p, desc);
-      }
-      if (!("value" in desc) && !("writable" in desc)) return false;
-      area.set(p, String(desc.value));
-      return true;
-    },
-    preventExtensions: () => false,
-  });
+  const storage: object = new Proxy(
+    target,
+    // A null prototype keeps a poisoned Object.prototype trap getter from answering for the
+    // handler and leaking the target.
+    Object.assign(Object.create(null), {
+      get: (t, p, receiver) => (visible(p) ? area.get(p) : Reflect.get(t, p, receiver)),
+      // The named setter runs for any string, even one the prototype has, as in browsers.
+      set: (t, p, value, receiver) => {
+        if (typeof p !== "string" || receiver !== storage)
+          return Reflect.set(t, p, value, receiver);
+        area.set(p, String(value));
+        return true;
+      },
+      has: (t, p) => visible(p) || Reflect.has(t, p),
+      deleteProperty: (t, p) => {
+        if (!visible(p)) return Reflect.deleteProperty(t, p);
+        area.remove(p);
+        return true;
+      },
+      ownKeys: (t) => [...area.keys().filter((k) => !(k in t)), ...Reflect.ownKeys(t)],
+      getOwnPropertyDescriptor: (t, p) =>
+        visible(p)
+          ? { value: area.get(p), writable: true, enumerable: true, configurable: true }
+          : Reflect.getOwnPropertyDescriptor(t, p),
+      defineProperty: (t, p, desc) => {
+        if (typeof p !== "string" || Object.prototype.hasOwnProperty.call(t, p)) {
+          return Reflect.defineProperty(t, p, desc);
+        }
+        if (!("value" in desc) && !("writable" in desc)) return false;
+        // A Proxy may not report a non-configurable property its target lacks, so the call throws
+        // whatever this returns: refuse before storing, not after.
+        if (desc.configurable === false) return false;
+        area.set(p, String(desc.value));
+        return true;
+      },
+      preventExtensions: () => false,
+    } satisfies ProxyHandler<object>),
+  );
   areas.set(storage, area);
   return storage;
 }
@@ -150,30 +148,102 @@ function quotaExceeded(key: string): DOMException {
 const BATCH_UNITS = 2 * QUOTA_UNITS;
 const OP_UNITS = 16;
 
-// localStorage on a page the engine seeded: a copy of the browser context's area for this origin,
-// with every change also sent to the engine, batched per microtask. remove and clear are sent even
-// when this copy has nothing to drop: the engine's area can hold keys another page wrote since.
+// A page may replace Promise.prototype.then or Reflect.apply: looked up at flush time, one that
+// never calls back would leave the batch open and drop every later write of the document.
+const settled = NativePromise.resolve();
+const nativeThen = NativePromise.prototype.then;
+const nativeApply = Reflect.apply;
+
+/** A change as a `storage` event reports it. A null key is a clear. */
+export interface StorageChange {
+  key: string | null;
+  oldValue: string | null;
+  newValue: string | null;
+}
+
+// Applies `ops` to `data` and returns what changed: a set to the same value, a remove of a missing
+// key and a clear of an empty area change nothing, as for the Web Storage methods.
+function applyOps(data: Map<string, string>, ops: readonly LocalStorageOp[]): StorageChange[] {
+  const changes: StorageChange[] = [];
+  for (const op of ops) {
+    if (op.op === "clear") {
+      if (data.size > 0) changes.push({ key: null, oldValue: null, newValue: null });
+      data.clear();
+      continue;
+    }
+    const oldValue = data.get(op.key) ?? null;
+    const newValue = op.op === "set" ? op.value : null;
+    if (oldValue === newValue) continue;
+    if (newValue === null) data.delete(op.key);
+    else data.set(op.key, newValue);
+    changes.push({ key: op.key, oldValue, newValue });
+  }
+  return changes;
+}
+
+/** An area the engine can also change: another page's or a CDP client's writes. */
+export interface RemoteArea extends StorageArea {
+  /** `seq` is this copy's last batch the engine applied before `ops`. */
+  applyRemote(ops: readonly LocalStorageOp[], seq: number): StorageChange[];
+}
+
+export function sessionArea(): RemoteArea {
+  const data = new Map<string, string>();
+  return { ...mapArea(data), applyRemote: (ops) => applyOps(data, ops) };
+}
+
+function mapArea(data: Map<string, string>): StorageArea {
+  return {
+    get: (k) => data.get(k) ?? null,
+    set: (k, v) => {
+      data.set(k, v);
+    },
+    remove: (k) => {
+      data.delete(k);
+    },
+    clear: () => data.clear(),
+    keys: () => Array.from(data.keys()),
+  };
+}
+
+export interface SharedArea extends RemoteArea {
+  /** Send the unsent changes now. Returns the number of the last batch sent. */
+  flush(): number;
+}
+
+// Storage on a page the engine seeded: a copy of the engine's area for this origin, with every
+// change also sent to the engine, batched per microtask. remove and clear are sent even when this
+// copy has nothing to drop: the engine's area can hold keys another page wrote since.
 export function sharedArea(
   seed: ReadonlyArray<readonly [string, string]>,
-  send: (ops: LocalStorageOp[]) => void = (ops) =>
-    sendUpstreamEvent({ event: "kitesurf.localStorage", params: { ops } }),
-): StorageArea {
+  send: (ops: LocalStorageOp[], seq: number) => void = (ops, seq) =>
+    sendUpstreamEvent({ event: "kitesurf.localStorage", params: { ops, seq } }),
+): SharedArea {
   const data = new Map<string, string>();
   let used = 0;
   for (const [k, v] of seed) {
     if (typeof k !== "string" || typeof v !== "string") continue;
     data.set(k, v);
   }
-  for (const [k, v] of data) used += k.length + v.length;
+  const recount = () => {
+    used = 0;
+    for (const [k, v] of data) used += k.length + v.length;
+  };
+  recount();
   let pending: LocalStorageOp[] = [];
   let pendingUnits = 0;
   let scheduled = false;
-  const flush = () => {
-    if (pending.length === 0) return;
+  let seq = 0;
+  // Sent batches until the engine acks them: a change it applied before one replays it on top.
+  let unacked: Array<{ seq: number; ops: LocalStorageOp[] }> = [];
+  const flush = (): number => {
+    if (pending.length === 0) return seq;
     const ops = pending;
     pending = [];
     pendingUnits = 0;
-    send(ops);
+    unacked.push({ seq: ++seq, ops });
+    send(ops, seq);
+    return seq;
   };
   const queue = (op: LocalStorageOp) => {
     const units =
@@ -189,12 +259,27 @@ export function sharedArea(
     pendingUnits += units;
     if (scheduled) return;
     scheduled = true;
-    void NativePromise.resolve().then(() => {
-      scheduled = false;
-      flush();
-    });
+    void nativeApply(nativeThen, settled, [
+      () => {
+        scheduled = false;
+        flush();
+      },
+    ]);
   };
   return {
+    flush,
+    // The engine applied `ops` before this copy's unacked and unsent changes, which replay on top.
+    applyRemote(ops, acked) {
+      unacked = unacked.filter((batch) => batch.seq > acked);
+      const changes = applyOps(data, ops);
+      const unsent = [...unacked.flatMap((batch) => batch.ops), ...pending];
+      applyOps(data, unsent);
+      recount();
+      // A change this copy's unsent ones replace never shows, so it fires no event.
+      if (unsent.some((op) => op.op === "clear")) return [];
+      const replaced = new Set(unsent.flatMap((op) => (op.op === "clear" ? [] : [op.key])));
+      return changes.filter((c) => c.key === null || !replaced.has(c.key));
+    },
     get: (k) => data.get(k) ?? null,
     set(k, v) {
       const old = data.get(k);

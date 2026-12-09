@@ -429,7 +429,7 @@ fn annotated_page() -> String {
         .replace(
             "</style>",
             ".rel { position: relative; }\n\
-             .anno { position: absolute; display: block; right: 0.3em; }\n\
+             .anno { position: absolute; display: block; right: 0.3em; top: 0.2em; }\n\
              .self { position: absolute; top: 0; left: -2.5em; }\n\
              .pin { position: absolute; right: 4px; top: auto; width: 3px; height: 3px; }\n</style>",
         )
@@ -440,7 +440,7 @@ fn annotated_page() -> String {
 }
 
 /// Roots holding absolutely positioned boxes whose static position needs
-/// only their line (block-level, or with a horizontal inset) are evicted and
+/// only their line (inline-level, or with a block-axis inset) are evicted and
 /// laid out from their summaries, placing the boxes as a live layout does.
 #[test]
 fn width_changes_place_absolute_boxes_of_evicted_roots() {
@@ -464,6 +464,25 @@ fn width_changes_place_absolute_boxes_of_evicted_roots() {
             "boxes differ at {width}px"
         );
     }
+    let height = page_height(&keep);
+    assert_eq!(
+        keep.render_scene(0, height - 600, 0, 0, false, true),
+        evict.render_scene(0, height - 600, 0, 0, false, true),
+        "scene differs at the bottom"
+    );
+}
+
+/// A block-level absolutely positioned box with only a horizontal inset takes its static y
+/// from the line it follows, which a summary does not keep, so its root stays shaped and the
+/// box lands where a live layout puts it.
+#[test]
+fn block_level_absolute_box_without_block_inset_keeps_its_root() {
+    let html = annotated_page().replace("right: 0.3em; top: 0.2em;", "right: 0.3em;");
+    let (keep, evict) = with_and_without_eviction(&html);
+    assert!(
+        !is_evicted(&evict, "o39"),
+        "a root whose box needs its line evicted"
+    );
     let height = page_height(&keep);
     assert_eq!(
         keep.render_scene(0, height - 600, 0, 0, false, true),
@@ -652,6 +671,37 @@ fn editing_an_evicted_paragraph_lays_out_the_new_text() {
     assert_eq!(
         geometry(keep.doc.borrow().as_ref()),
         geometry(evict.doc.borrow().as_ref())
+    );
+}
+
+/// An evicted inline root with horizontal inline margins rebuilds the exact same
+/// margin offsets and span rect as a non-evicted root.
+#[test]
+fn evicted_inline_margin_offsets_match_without_eviction() {
+    let html = r#"<!DOCTYPE html><html><head><style>
+      body { margin: 0; font: 16px monospace; }
+      #spacer { height: 5000px; }
+      #s { margin-left: 50px; }
+    </style></head><body>
+      <div id="spacer"></div>
+      <p id="far">xx<span id="s">yy</span> zz</p>
+    </body></html>"#;
+    let (keep, evict) = with_and_without_eviction(html);
+    assert!(
+        is_evicted(&evict, "far"),
+        "precondition: #far below 5000px spacer must be evicted"
+    );
+    let s_keep = keep.query_selector("#s").unwrap() as u32;
+    let s_evict = evict.query_selector("#s").unwrap() as u32;
+    let rect_keep = keep.test_get_inline_aware_rect(s_keep);
+    let rect_evict = evict.test_get_inline_aware_rect(s_evict);
+    assert!(
+        rect_keep.0 >= 50.0,
+        "precondition: margin-left must shift #s: {rect_keep:?}"
+    );
+    assert_eq!(
+        rect_keep, rect_evict,
+        "evicted inline margin rect must match non-evicted rect"
     );
 }
 

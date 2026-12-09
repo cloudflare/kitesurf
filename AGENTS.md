@@ -49,9 +49,9 @@ A pnpm monorepo. One line per package; read the code for details.
 - `packages/engine-server/`: serves the built `:dist` on Miniflare without `wrangler dev`, for the
   WPT, Playwright and Puppeteer runners (`scripts/wpt-engine.mjs serve`).
 - `docker/`: the Docker image (`Dockerfile`, built from the repository root), which runs the
-  engine on workerd alone behind `front.js` with the config from `scripts/workerd-config.mjs`,
-  and the Jaeger compose file for `pnpm dev:tracing`. `.github/workflows/docker.yml` publishes
-  the image on tags.
+  engine on workerd alone, behind workerd's assets service, with the config from
+  `scripts/workerd-config.mjs`, and the Jaeger compose file for `pnpm dev:tracing`.
+  `.github/workflows/docker.yml` publishes the image on tags.
 - `packages/engine/test/fixtures-worker/`: the fixtures Worker that serves `/__fixtures/*` in dev
   and tests only.
 - `scripts/`: development and CI tooling, including the WPT runners, the lint rules and the
@@ -77,9 +77,9 @@ Engine-wide invariants. The owning code carries the detail; keep these in sync w
 - Wasm panics unwind (`packages/core/.cargo/config.toml`, symlinked into `renderer-core`), so the
   live DOM survives a panic. `scene-host-wasm` stays `abort`.
 - The DevTools frontend is optional: `--config=devtools` stages Chrome's prebuilt one at
-  `/inspector/`, deploys always include it, and `wrangler dev` falls back to Chrome's hosted one
-  without it (`resolveInspectorBaseUrl`, README). Always send `devtoolsFrontendUrl`, or Chrome's
-  **inspect** link does nothing.
+  `/inspector/`. Deploys always include it and the Docker image does by default; without it,
+  `wrangler dev` and the image fall back to Chrome's hosted one (`resolveInspectorBaseUrl`,
+  README). Always send `devtoolsFrontendUrl`, or Chrome's **inspect** link does nothing.
 - `/devtools/page/<id>` selects page mode, which never announces the page as a child target;
   Puppeteer must use `/devtools/browser`.
 - CDP types come from `devtools-protocol`. Declare `Kitesurf.*` methods and extra fields in
@@ -171,7 +171,9 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
   It refuses to start if a port in its range is taken. `-j N` runs N engines and uses ports
   `port` to `port+2N-1`. It fails on any deviation from `tests/wpt-expectations.json`, including
   unexpected passes; rebaseline with `--update-expectations` in a separate commit. Tests with
-  variants are enrolled once per variant.
+  variants are enrolled once per variant. The gate ignores an entry's `reclassified` marker, which
+  serves tools that diff raw outcomes across runs; a rebaseline that moves a marked pin must
+  update or drop it (`reclassifiedErrors` in `scripts/wpt-shared.mjs`).
 - **testdriver:** `test_driver.click`, `send_keys` and `Actions().send()` dispatch real CDP input.
   Other actions keep upstream's "not implemented" error, and `in_automation` stays `false`.
 
@@ -210,10 +212,10 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
 ### Tests
 
 - Never run a full suite unless asked; the runners are slow and memory-hungry. CI runs the
-  e2e suite (`//tests/e2e:gate`, one bazelflare action per file), the Playwright lane and the WPT
-  gate (`scripts/wpt-ci.sh`); a fork's pull request skips all three, and main runs them once it
-  merges. Before reporting work complete, run `pnpm run check` and the smallest relevant e2e
-  subset. Uncaught workerd errors fail a run even if assertions pass.
+  e2e suite (`//tests/e2e:gate`, one bazelflare action per file), the Playwright and Puppeteer
+  lanes and the WPT gate (`scripts/wpt-ci.sh`); a fork's pull request skips all four, and main
+  runs them once it merges. Before reporting work complete, run `pnpm run check` and the smallest
+  relevant e2e subset. Uncaught workerd errors fail a run even if assertions pass.
 - Do not put `--` before test arguments; pnpm forwards it and the runners misread it.
 - Prefer a hermetic e2e test (`packages/engine/test/e2e/**.e2e.test.ts`) over a script or demo.
   They boot the engine in-process with `@cloudflare/vitest-plugin` and drive it over CDP. Give each
@@ -226,7 +228,8 @@ Use an explicit `KITESURF_PORT` or `--port` when other engines may be running, a
 
 - Running iframe JS in the parent isolate. Iframes render, and script-free same-origin
   `contentDocument` supports a partial mutation subset.
-- Service and shared workers. Dedicated workers work, except module workers and `importScripts`.
+- Service and shared workers. Dedicated workers work, except module workers and `importScripts`
+  with a computed URL, because only string-literal URLs are prefetched.
 - A live SVG DOM. Inline `<svg>` is painted from a usvg snapshot that DOM mutations refresh;
   SVG-specific interfaces are `Element` aliases.
 - Synchronous XHR. workerd has no way to block the JS thread on network I/O.

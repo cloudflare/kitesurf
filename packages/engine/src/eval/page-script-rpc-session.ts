@@ -16,14 +16,16 @@ import type {
   RetainedPageScriptSession,
   RetainedPageScriptSessionStub,
   SessionOutbound,
+  WebStorageParams,
+  WebStorageReply,
   WireMeta,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
 import type { RenderPortStub } from "@kitesurf/jsrpc-types/page-renderer";
 import type { PageScriptStub, UpstreamEventHandler } from "./page-script.ts";
 import { releaseNavigateSource } from "@kitesurf/page-script/source-scan";
+import { noteIsolateKillRequested } from "./isolate-kill-registry.ts";
 import { isIsolateGoneError, notifyIsolateLimit } from "./limit-registry.ts";
-import { collectRetiredWorkers } from "./retired-worker-gc.ts";
 
 export type RpcSessionCallable = Pick<RetainedPageScriptSessionStub, "close"> &
   Pick<RetainedPageScriptSession, "call"> & {
@@ -34,11 +36,15 @@ export type RpcSessionCallable = Pick<RetainedPageScriptSessionStub, "close"> &
 export interface RpcSessionEntrypoint {
   openSession(init: OpenSessionInit): Promise<RpcSessionCallable>;
   killIsolate?(reason?: string): Promise<unknown>;
+  /** Releases the entrypoint stub once teardown finishes; a host request ends with it. */
+  [Symbol.dispose]?: () => void;
 }
 
 export interface PageScriptRpcSessionOptions {
   defaultTimeoutMs?: number;
   outbound?: SessionOutbound;
+  /** Ends the response bodies this session's outbound is still streaming into the page. */
+  cancelOutboundBodies?: (reason?: string) => void;
   wrapOpen?: (open: () => Promise<RpcSessionCallable>) => Promise<RpcSessionCallable>;
   getTraceParent?: () => string | null;
   now?: () => number;
@@ -90,18 +96,22 @@ export class PageScriptRpcSession implements PageScriptStub {
   // kill is sent at most once and never after the isolate is known to be gone.
   private isolateGone = false;
   private killing: Promise<void> | null = null;
+  private entrypointReleased = false;
   private wallCapTimer: ReturnType<typeof setTimeout> | null = null;
   private closeReady: Promise<void> | null = null;
   private scriptName: string | null = null;
   private defaultTimeoutMs: number;
   private now: () => number;
   private getTraceParent?: () => string | null;
+  private cancelOutboundBodies?: (reason?: string) => void;
+  private outboundBodiesCancelled = false;
   private upstreamHandler: UpstreamEventHandler | null = null;
 
   constructor(entrypoint: RpcSessionEntrypoint, opts: PageScriptRpcSessionOptions = {}) {
     this.entrypoint = entrypoint;
     this.defaultTimeoutMs = opts.defaultTimeoutMs ?? 60_000;
     this.getTraceParent = opts.getTraceParent;
+    this.cancelOutboundBodies = opts.cancelOutboundBodies;
     this.now = opts.now ?? (() => Date.now());
     this.scriptName = opts.scriptName ?? null;
     const wallCapMs = opts.wallCapMs ?? 0;
@@ -323,6 +333,8 @@ export class PageScriptRpcSession implements PageScriptStub {
 
   killIsolate(reason = "generation retired", opts: { atOnce?: boolean } = {}): Promise<void> {
     if (this.killing) return this.killing;
+    // The page cannot end these itself once its isolate is killed, so teardown does it first.
+    this.endOutboundBodies(reason);
     const ep = this.entrypoint;
     if (typeof ep.killIsolate !== "function") return Promise.resolve();
     // Give the retained close one grace window before the entrypoint kill, unless nothing waits on
@@ -332,12 +344,27 @@ export class PageScriptRpcSession implements PageScriptStub {
       .then(() => {
         if (this.isolateGone) return;
         this.isolateGone = true;
+        if (this.scriptName) noteIsolateKillRequested(this.scriptName);
         try {
           return settleTeardownWithin(Promise.resolve(ep.killIsolate?.(reason)));
         } catch {}
       })
-      .finally(collectRetiredWorkers);
+      .then(() => this.releaseEntrypoint());
     return this.killing;
+  }
+
+  // The entrypoint stub owns the page isolate: releasing it once teardown is done lets the host
+  // request end, which frees the isolate's heap and wasm memory before the connection closes.
+  private releaseEntrypoint(): void {
+    if (this.entrypointReleased) return;
+    this.entrypointReleased = true;
+    disposeStub(this.entrypoint);
+  }
+
+  private endOutboundBodies(reason: string): void {
+    if (this.outboundBodiesCancelled) return;
+    this.outboundBodiesCancelled = true;
+    this.cancelOutboundBodies?.(reason);
   }
 
   close(reason = "session close"): void {
@@ -347,10 +374,12 @@ export class PageScriptRpcSession implements PageScriptStub {
       const dispose = () => disposeStub(session);
       if (typeof session.close === "function") {
         try {
-          return Promise.resolve(session.close()).then(dispose, (err: unknown) => {
+          const closing = Promise.resolve(session.close()).catch((err: unknown) => {
             this.noteTransportDeath((err as Error)?.message ?? String(err));
-            dispose();
           });
+          // The session stub also keeps the host request open. Release it after the grace
+          // even if close never replies.
+          return settleTeardownWithin(closing).then(dispose);
         } catch {
           dispose();
           return Promise.resolve();
@@ -362,7 +391,13 @@ export class PageScriptRpcSession implements PageScriptStub {
     this.closeReady = this.session
       ? closeSession(this.session)
       : this.sessionReady.then(closeSession, () => {});
+    this.endOutboundBodies(reason);
     this.markDead(reason);
+    // A kill requested for this generation releases the entrypoint; this path does it when the
+    // close ends teardown with no kill behind it.
+    void settleTeardownWithin(this.closeReady).then(() => {
+      if (!this.killing) this.releaseEntrypoint();
+    });
   }
 
   setUpstreamEventHandler(handler: UpstreamEventHandler | null): void {
@@ -409,6 +444,10 @@ export class PageScriptRpcSession implements PageScriptStub {
 
   syncCookies(cookies: string): Promise<{ ok: true }> {
     return this.call("syncCookies", { cookies });
+  }
+
+  webStorage(params: WebStorageParams): Promise<WebStorageReply> {
+    return this.call("webStorage", params, 5_000);
   }
 
   installBindings(names: string[]): Promise<{ ok: true }> {
@@ -510,6 +549,10 @@ export class PageScriptRpcSession implements PageScriptStub {
     init: KeyEventInit,
   ): ReturnType<PageScriptStub["dispatchKeyEvent"]> {
     return this.call("dispatchKeyEvent", { type, init });
+  }
+
+  insertText(text: string): ReturnType<PageScriptStub["insertText"]> {
+    return this.call("insertText", { text });
   }
 }
 

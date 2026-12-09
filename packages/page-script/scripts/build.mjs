@@ -181,6 +181,7 @@ async function run() {
       "./internal-state.js",
       "./__ks_startup_probe_input.js",
       "./__ks_import_map.js",
+      "./__ks_user_pre_nav.js",
       "./__ks_user_classic_regular.js",
       "./__ks_user_classic_async.js",
       "./__ks_wasm_registry.js",

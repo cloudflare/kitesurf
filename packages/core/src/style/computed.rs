@@ -4,6 +4,7 @@
 
 //! Computed and resolved style values for `getComputedStyle` and CDP.
 
+use blitz_dom::CopyStyleGetters as _;
 use std::panic;
 
 use blitz_dom::BaseDocument;
@@ -13,6 +14,7 @@ use ::style::properties::{property_counts, LonghandId, NonCustomPropertyId, Shor
 use taffy::CoreStyle;
 use wasm_bindgen::prelude::*;
 
+use crate::style::cssom::cssom_property_name;
 use crate::{DomHandle, LayoutMode};
 
 /// The style traversal culls `display: none` subtrees, so their elements store no styles;
@@ -21,11 +23,32 @@ fn element_styles(
     doc: &BaseDocument,
     node: &blitz_dom::Node,
 ) -> Option<::style::servo_arc::Arc<::style::properties::ComputedValues>> {
+    // A node outside the document tree has no computed style, even if it kept
+    // styles from before it was removed.
+    if !connected_to_document(doc, node) {
+        return None;
+    }
     match node.primary_styles() {
         Some(styles) => Some(::style::servo_arc::Arc::clone(&styles)),
         None if in_undisplayed_subtree(doc, node) => doc.resolve_undisplayed_style(node.id()),
         None => None,
     }
+}
+
+/// Whether the node's flat-tree parent chain reaches the document root.
+fn connected_to_document(doc: &BaseDocument, node: &blitz_dom::Node) -> bool {
+    let root_id = doc.root_node().id();
+    let mut current = Some(node.id());
+    for _ in 0..4096 {
+        let Some(id) = current else {
+            return false;
+        };
+        if id == root_id {
+            return true;
+        }
+        current = doc.get_node(id).and_then(flat_tree_parent);
+    }
+    false
 }
 
 /// Whether an unstyled element's nearest styled ancestor is `display: none`. Otherwise it is
@@ -38,7 +61,7 @@ fn in_undisplayed_subtree(doc: &BaseDocument, node: &blitz_dom::Node) -> bool {
             return false;
         };
         if let Some(styles) = ancestor.primary_styles() {
-            return styles.get_box().clone_display().is_none();
+            return styles.get_box().get_display().is_none();
         }
         cur = flat_tree_parent(ancestor);
     }
@@ -105,9 +128,24 @@ impl LonghandContext {
 /// Whether the element generates a box at all: `display: none` and `contents` do not.
 fn has_own_box(styles: &::style::properties::ComputedValues) -> bool {
     use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-    let display = styles.get_box().clone_display();
+    let display = *styles.get_box().get_display();
     !(display.outside() == DisplayOutside::None && display.inside() == DisplayInside::None)
         && display.inside() != DisplayInside::Contents
+}
+
+/// Whether the element is replaced because of its `content` value: an image
+/// item in `content` replaces the element's contents, so its descendants are
+/// not laid out and have no used box metrics.
+/// <https://drafts.csswg.org/css-content-3/#content-property>
+fn content_replaces_element(styles: &::style::properties::ComputedValues) -> bool {
+    use ::style::values::computed::{Content, ContentItem};
+    match styles.get_counters().content {
+        Content::Items(ref items) => items
+            .items
+            .iter()
+            .any(|item| matches!(*item, ContentItem::Image(..))),
+        _ => false,
+    }
 }
 
 /// Whether the element has a layout box connected to the document, not only a computed display.
@@ -134,9 +172,18 @@ fn rendered_layout_box(
         let Some(parent) = doc.get_node(pid) else {
             break;
         };
-        if parent.is_element() && no_box(parent.display_constructed_as()) {
-            has_box = false;
-            break;
+        if parent.is_element() {
+            if no_box(parent.display_constructed_as()) {
+                has_box = false;
+                break;
+            }
+            if parent
+                .primary_styles()
+                .is_some_and(|styles| content_replaces_element(&styles))
+            {
+                has_box = false;
+                break;
+            }
         }
         if pid == root_id {
             connected = true;
@@ -195,16 +242,6 @@ impl CdpComputedProp {
             unresolved,
         }
     }
-}
-
-/// Preserve CSSOM's `-webkit-line-clamp` name for Stylo's disabled longhand.
-fn computed_prop_name(id: LonghandId) -> &'static str {
-    if id == LonghandId::LineClamp
-        && !::style::properties::PropertyId::NonCustom(id.into()).enabled_for_all_content()
-    {
-        return "-webkit-line-clamp";
-    }
-    NonCustomPropertyId::from(id).name()
 }
 
 /// Whether Typed OM may need the plain computed serialization in addition to
@@ -362,18 +399,29 @@ pub(crate) fn css_number_g6(v: f64) -> String {
 impl DomHandle {
     #[wasm_bindgen(js_name = "computedStylePseudo")]
     pub fn computed_style_pseudo(&self, node_id: u32, pseudo: &str) -> Result<JsValue, JsError> {
+        match self.computed_pseudo_props(node_id, pseudo) {
+            Some(props) => {
+                serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
+            }
+            None => Ok(JsValue::NULL),
+        }
+    }
+
+    /// The pseudo-element's longhands, or an empty list when the pseudo does not
+    /// exist. `None` while the document is borrowed.
+    pub(crate) fn computed_pseudo_props(
+        &self,
+        node_id: u32,
+        pseudo: &str,
+    ) -> Option<Vec<CdpComputedProp>> {
         use ::style::selector_parser::PseudoElement as P;
         use ::style::stylist::RuleInclusion;
         if self.layout_mode.get() == LayoutMode::Off {
-            return serde_wasm_bindgen::to_value(&Vec::<CdpComputedProp>::new())
-                .map_err(|e| JsError::new(&e.to_string()));
+            return Some(Vec::new());
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = match self.doc.try_borrow() {
-            Ok(d) => d,
-            Err(_) => return Ok(JsValue::NULL),
-        };
+        let doc = self.doc.try_borrow().ok()?;
         let normalized = pseudo.trim().trim_start_matches(':').to_ascii_lowercase();
         let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
             let Some(node) = internal_id.and_then(|id| doc.get_node(id)) else {
@@ -397,7 +445,7 @@ impl DomHandle {
                 let guards = ::style::shared_lock::StylesheetGuards::same(&guard);
                 doc.stylist.lazily_compute_pseudo_element_style(
                     &guards,
-                    node,
+                    blitz_dom::BlitzNode(node),
                     &pseudo_enum,
                     RuleInclusion::All,
                     &primary,
@@ -447,7 +495,7 @@ impl DomHandle {
                 {
                     continue;
                 }
-                let name = computed_prop_name(id);
+                let name = cssom_property_name(id);
                 out.push(CdpComputedProp {
                     name: name.to_string(),
                     computed: computed.filter(|computed| computed != &value),
@@ -457,13 +505,7 @@ impl DomHandle {
             }
             out
         }));
-        match result {
-            Ok(props) => {
-                serde_wasm_bindgen::to_value(&props).map_err(|e| JsError::new(&e.to_string()))
-            }
-            Err(_) => serde_wasm_bindgen::to_value(&Vec::<CdpComputedProp>::new())
-                .map_err(|e| JsError::new(&e.to_string())),
-        }
+        Some(result.unwrap_or_default())
     }
 
     #[wasm_bindgen(js_name = "computedStyle")]
@@ -538,7 +580,7 @@ impl DomHandle {
 
         let unresolved = unresolved_alternative(styles, id, &value);
         Some(CdpComputedProp::resolved(
-            computed_prop_name(id),
+            cssom_property_name(id),
             value,
             computed,
             unresolved,
@@ -558,7 +600,7 @@ impl DomHandle {
         }
         use ::style::logical_geometry::{LogicalSide, PhysicalSide, WritingMode};
         use ::style::properties::generated::longhands::position::computed_value::T as Position;
-        if styles.clone_position() != Position::Sticky {
+        if *styles.get_box().get_position() != Position::Sticky {
             return None;
         }
         let insets = self.sticky_resolved_insets(node.id())?;
@@ -598,8 +640,23 @@ impl DomHandle {
             use style_traits::ToCss as _;
             let styles = element_styles(&doc, doc.get_node(internal_id)?)?;
             let atom = ::stylo_atoms::Atom::from(name);
-            let value = styles.custom_properties().get_for_cssom(&atom);
-            Some(value.map(|v| v.to_css_string()).unwrap_or_default())
+            Some(match styles.custom_properties().get_for_cssom(&atom) {
+                // An unset, guaranteed-invalid (`initial`) or cyclic property
+                // serializes as the empty string.
+                None => String::new(),
+                Some(value) => {
+                    let css = value.to_css_string();
+                    if css.trim().eq_ignore_ascii_case("initial") {
+                        String::new()
+                    } else if css.is_empty() {
+                        // A set property whose value is only whitespace keeps
+                        // one space, as getComputedStyle reports it.
+                        " ".to_string()
+                    } else {
+                        css
+                    }
+                }
+            })
         }))
         .ok()
         .flatten()
@@ -695,7 +752,7 @@ fn own_value_longhand(
 /// Blink's resolved `transform`: `none` without a box, else the matrix of the used size.
 fn transform_value(node: &blitz_dom::Node, styles: &::style::properties::ComputedValues) -> String {
     use ::style::values::specified::box_::{DisplayInside, DisplayOutside};
-    let display = styles.get_box().clone_display();
+    let display = *styles.get_box().get_display();
     let boxless = (display.outside() == DisplayOutside::None
         && display.inside() == DisplayInside::None)
         || display.inside() == DisplayInside::Contents;
@@ -703,7 +760,7 @@ fn transform_value(node: &blitz_dom::Node, styles: &::style::properties::Compute
         return "none".to_string();
     }
     let size = node.final_layout().size;
-    resolved_transform(&styles.get_box().clone_transform(), size.width, size.height)
+    resolved_transform(styles.get_box().get_transform(), size.width, size.height)
 }
 
 /// `transform-origin` or `perspective-origin` resolved against the used border box.
@@ -718,7 +775,7 @@ fn origin_value(
     let box_style = styles.get_box();
     let px = |l: CLen| l.to_css_string();
     if id == LonghandId::TransformOrigin {
-        let origin = box_style.clone_transform_origin();
+        let origin = box_style.get_transform_origin().clone();
         let x = origin.horizontal.resolve(CLen::new(size.width));
         let y = origin.vertical.resolve(CLen::new(size.height));
         return if origin.depth.px() == 0.0 {
@@ -727,7 +784,7 @@ fn origin_value(
             format!("{} {} {}", px(x), px(y), px(origin.depth))
         };
     }
-    let origin = box_style.clone_perspective_origin();
+    let origin = box_style.get_perspective_origin().clone();
     let x = origin.horizontal.resolve(CLen::new(size.width));
     let y = origin.vertical.resolve(CLen::new(size.height));
     format!("{} {}", px(x), px(y))
@@ -800,7 +857,13 @@ fn used_box_metric(
             | LonghandId::MarginInlineStart
             | LonghandId::MarginInlineEnd
     );
-    if !(is_size || value.contains('%')) || (is_margin && !cx.layout_margin_available) {
+    // CSSOM §4.2: margins resolve to their used value whenever the element has a
+    // layout box, including `auto` margins (e.g. `margin: 0 auto` centering).
+    // https://drafts.csswg.org/cssom/#resolved-value
+    let is_auto_margin = is_margin && value == "auto";
+    if !(is_size || is_auto_margin || value.contains('%'))
+        || (is_margin && !cx.layout_margin_available)
+    {
         return None;
     }
 
@@ -900,7 +963,7 @@ fn min_size_used_value(
         .and_then(|p| p.primary_styles())
         .is_some_and(|s| {
             matches!(
-                s.get_box().clone_display().inside(),
+                s.get_box().get_display().inside(),
                 DisplayInside::Flex | DisplayInside::Grid
             )
         });

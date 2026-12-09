@@ -42,6 +42,8 @@ interface RequestRecord {
   loaderId: Protocol.Network.LoaderId;
   frameId: Protocol.Page.FrameId;
   sessionIds: Array<string | undefined>;
+  // The sessions with Network enabled when the request started: the ones that know its id.
+  readerSessionIds: ReadonlySet<string>;
   body?: string;
   bodyBase64Encoded?: boolean;
   bodyBytes?: number;
@@ -270,12 +272,16 @@ export class NetworkEventTracker {
       ? [...opts.sessionIds]
       : [...(this.targetAttributions.get(opts.frameId)?.sessionIds ?? [])];
 
+    const readerSessionIds = new Set<string>();
+    for (const sid of sessionIds)
+      if (sid !== undefined && this.isEnabled(sid)) readerSessionIds.add(sid);
     this.records.set(requestId, {
       url: opts.url,
       type: opts.type,
       loaderId: opts.loaderId,
       frameId: opts.frameId,
       sessionIds,
+      readerSessionIds,
     });
     this.order.push(requestId);
     // Lifecycle networkIdle uses this count even when no session subscribes to Network.
@@ -605,6 +611,14 @@ export class NetworkEventTracker {
 
   knowsRequest(requestId: Protocol.Network.RequestId): boolean {
     return this.records.has(requestId);
+  }
+
+  // The root session may read any request. A target or frame session reads only the requests
+  // whose events went to it, as in Chrome: a session without Network when one started cannot.
+  requestVisibleTo(requestId: Protocol.Network.RequestId, sessionId: string | undefined): boolean {
+    const rec = this.records.get(requestId);
+    if (!rec) return false;
+    return sessionId === undefined || rec.readerSessionIds.has(sessionId);
   }
 
   getResponseBody(

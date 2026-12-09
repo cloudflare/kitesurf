@@ -4,6 +4,7 @@
 
 #![cfg(test)]
 
+use blitz_dom::CopyStyleGetters as _;
 use crate::DomHandle;
 use blitz_dom::NodeId;
 
@@ -71,6 +72,31 @@ fn shadow_content_is_hidden_from_light_tree_walks() {
     assert!(
         dom.outer_html(root).contains("shadowed"),
         "serializing the shadow root itself walks its children"
+    );
+}
+
+#[test]
+fn shadow_root_text_content_is_its_descendants_text() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let root = dom.attach_shadow(host, "open") as u32;
+
+    let span = dom.create_element("span");
+    let inner = dom.create_text_node("in ");
+    assert!(dom.append_child_node(span, inner));
+    assert!(dom.append_child_node(root, span));
+    let tail = dom.create_text_node("shadow");
+    assert!(dom.append_child_node(root, tail));
+
+    assert_eq!(
+        dom.text_content(root),
+        "in shadow",
+        "a root reads like a fragment"
+    );
+    assert_eq!(
+        dom.text_content(host),
+        "",
+        "the host's text is its light tree only"
     );
 }
 
@@ -874,4 +900,42 @@ fn restyled_nested_shadow_style_elements_cascade_in_tree_order() {
         dom.computed_style_value(span, "color"),
         Some(format!("rgb({}, 0, 0)", STYLES - 1))
     );
+}
+
+#[test]
+fn shadow_roots_in_lists_nested_roots_under_the_node_only() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let sibling = dom.query_selector("#sibling").expect("query ok") as u32;
+    let outer = u32::try_from(dom.attach_shadow(host, "open")).expect("outer root");
+    let nested_host = dom.create_element("div");
+    assert!(dom.append_child_node(outer, nested_host));
+    let nested = u32::try_from(dom.attach_shadow(nested_host, "closed")).expect("nested root");
+    let elsewhere = u32::try_from(dom.attach_shadow(sibling, "open")).expect("sibling root");
+
+    let mut found = dom.shadow_roots_in(host);
+    found.sort_unstable();
+    let mut expected = vec![outer, nested];
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    assert!(!dom.shadow_roots_in(host).contains(&elsewhere));
+    assert_eq!(dom.shadow_roots_in(outer), vec![nested]);
+}
+
+#[test]
+fn shadow_roots_in_follows_materialized_template_contents() {
+    let dom = DomHandle::new(HTML, "https://test.example/");
+    let host = host_id(&dom);
+    let template = dom.create_element("template");
+    assert!(dom.append_child_node(host, template));
+    let inner_host = dom.create_element("div");
+    assert!(dom.append_child_node(template, inner_host));
+    let root = u32::try_from(dom.attach_shadow(inner_host, "open")).expect("root");
+    // What the DOM shim does when a script first reads template.content.
+    let contents = dom.create_element("#document-fragment");
+    assert!(dom.remove_node(inner_host));
+    assert!(dom.append_child_node(contents, inner_host));
+    assert!(dom.set_template_contents(template, contents));
+
+    assert_eq!(dom.shadow_roots_in(host), vec![root]);
 }

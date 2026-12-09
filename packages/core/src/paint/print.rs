@@ -12,7 +12,7 @@ use crate::{emulated_color_scheme, DomHandle, LayoutMode};
 use crate::paint::pdf::{
     compute_page_bands, evict_recorded_page_layouts, max_printed_height, record_doc_pdf_page,
 };
-use crate::paint::pdf_paint::content_box;
+use crate::paint::scene_replay::content_box;
 
 #[wasm_bindgen]
 pub struct PdfSceneStream {
@@ -291,6 +291,35 @@ impl DomHandle {
         self.layout_dirty.set(true);
     }
 
+    // Update the live document's prefers-color-scheme media feature and mark
+    // layout dirty so @media (prefers-color-scheme: ...) rules re-evaluate.
+    // https://drafts.csswg.org/mediaqueries-5/#prefers-color-scheme
+    #[wasm_bindgen(js_name = "setColorScheme")]
+    pub fn set_color_scheme(&self, dark: bool) {
+        use blitz_traits::shell::{ColorScheme, Viewport};
+        let scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let current = doc.viewport();
+        if current.color_scheme == scheme {
+            return;
+        }
+        let next = Viewport::new(
+            current.window_size.0,
+            current.window_size.1,
+            current.hidpi_scale,
+            scheme,
+        );
+        doc.set_viewport(next);
+        self.layout_dirty.set(true);
+    }
+
     #[wasm_bindgen(js_name = "pageBoxJson")]
     pub fn page_box_json(&self) -> String {
         let computed = panic::catch_unwind(panic::AssertUnwindSafe(|| self.compute_page_box()));
@@ -314,6 +343,9 @@ impl DomHandle {
         use ::style::values::specified::length::{Length, LengthPercentage, NoCalcLength};
         use ::style::values::specified::page::PaperSize;
 
+        // @page descriptors live in the CascadeData, which only a resolve rebuilds, so a <style>
+        // edit or media change since the last one is not visible until layout is flushed.
+        self.ensure_layout();
         let doc = self
             .doc
             .try_borrow()

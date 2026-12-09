@@ -4,7 +4,7 @@
 
 // Finds labelable controls and creates their live associated-label lists.
 
-import { elementDocument, makeNodeList } from "../../state.js";
+import { makeNodeList } from "../../state.js";
 import type { NodeListCls } from "../../collections.js";
 import { inputTypeOf } from "./input-state.js";
 import { htmlTagOf, isHtmlTag } from "../html-tag.js";
@@ -22,33 +22,28 @@ function isLabelable(el: unknown): el is HTMLElement {
 
 const labelsNodeListCache = new WeakMap<Element, NodeListCls>();
 
+interface QueryRoot {
+  querySelectorAll(selector: string): Iterable<Element>;
+}
+
+// A document, detached document, shadow root, fragment or element root queries its own subtree.
+function isQueryRoot(root: object): root is QueryRoot {
+  return typeof Reflect.get(root, "querySelectorAll") === "function";
+}
+
+// https://html.spec.whatwg.org/#dom-lfe-labels: the labels are the HTML label elements in the
+// control's tree whose labelled control is the control, in tree order.
 function computeLabelsForControl(control: Element): Element[] {
-  if (inputTypeOf(control) === "hidden") return [];
-  const seen = new Set<Element>();
-  const out: Element[] = [];
-  let p = control.parentNode;
-  while (p) {
-    if (isHtmlTag(p, "label")) {
-      if (!seen.has(p)) {
-        seen.add(p);
-        out.push(p);
-      }
-    }
-    p = p.parentNode;
+  if (!isLabelable(control)) return [];
+  const root = control.getRootNode();
+  if (!isQueryRoot(root)) return [];
+  const labels: Element[] = [];
+  // The query skips the root itself, which can be a label in a detached tree.
+  if (isHtmlTag(root, "label") && root.control === control) labels.push(root);
+  for (const label of root.querySelectorAll("label")) {
+    if (isHtmlTag(label, "label") && label.control === control) labels.push(label);
   }
-  if (control.id) {
-    const doc = elementDocument(control);
-    try {
-      const all = doc.querySelectorAll("label[for]");
-      for (const l of all) {
-        if (l.getAttribute("for") === control.id && !seen.has(l)) {
-          seen.add(l);
-          out.push(l);
-        }
-      }
-    } catch {}
-  }
-  return out;
+  return labels;
 }
 
 function labelsForControl(control: Element): NodeListCls {

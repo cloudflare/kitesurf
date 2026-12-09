@@ -22,6 +22,7 @@ use boa_engine::{
     js_string,
     module::{ModuleLoader, ModuleRequest, Referrer, SyntheticModuleInitializer},
     object::{builtins::JsPromise, FunctionObjectBuilder, JsObject},
+    optimizer::OptimizerOptions,
     property::Attribute,
     realm::Realm,
     Context, JsArgs, JsNativeError, JsResult, JsString, JsValue as BoaValue, Module,
@@ -34,6 +35,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::js::boa_bridge::{context_ptr, with_context};
+use crate::js::boa_rejections::RejectionTracker;
 use crate::js::dom_fastpath::arm_v8_ran;
 use crate::js::internals::get;
 
@@ -514,9 +516,13 @@ const ENVELOPE_BUILDER: &str = r#"(function(){
   if (t === "symbol") return JSON.stringify({k:"sym",d:(""+v)});
   if (t === "bigint") return JSON.stringify({k:"big",v:(""+v)});
   if (t === "undefined") return '{"k":"undef"}';
-  var vj; try { vj = JSON.stringify(v); } catch(e){ return JSON.stringify({k:"obj",d:(""+v).slice(0,300)}); }
+  var vj, vt; try {
+    vj = JSON.stringify(v);
+    if (typeof v === "object" && v !== null && Object.prototype.toString.call(v) === "[object String]") vt = "stringobject";
+    else if (t === "string") vt = "string";
+  } catch(e){ return JSON.stringify({k:"obj",d:(""+v).slice(0,300)}); }
   if (vj === undefined) return '{"k":"undef"}';
-  return JSON.stringify({k:"val",j:vj});
+  return JSON.stringify({k:"val",j:vj,t:vt});
 })()"#;
 
 fn throw_env(message: &str, name: &str) -> String {
@@ -533,6 +539,8 @@ async fn eval_to_envelope(src: &str, await_promise: bool) -> String {
         Ok(c) => c,
         Err(e) => return throw_env(&format!("context build: {e}"), "Error"),
     };
+    // Skip AST constant folding: page scripts execute once and folding adds parse-time walks.
+    context.set_optimizer_options(OptimizerOptions::empty());
 
     crate::js::boa_bridge::install_global_bridge(&mut context);
     // Publish the Context so V8-to-Boa trampolines can re-enter
@@ -690,18 +698,27 @@ fn ensure_persistent() -> bool {
         PERSIST_QUEUE.with(|q| *q.borrow_mut() = Some(queue.clone()));
         let loader = Rc::new(KsModuleLoader::default());
         PERSIST_MODULES.with(|m| *m.borrow_mut() = Some(Rc::clone(&loader.cache)));
+        let rejections = Rc::new(RejectionTracker::default());
+        crate::js::boa_rejections::install(Rc::clone(&rejections));
         let Ok(ctx) = ContextBuilder::new()
             .job_executor(queue.clone())
             .module_loader(loader)
+            .host_hooks(rejections)
             .build()
         else {
             return false;
         };
         let mut boxed = Box::new(ctx);
-        boxed.runtime_limits_mut().set_recursion_limit(256);
-        boxed
-            .runtime_limits_mut()
-            .set_loop_iteration_limit(50_000_000);
+        // A JS-to-JS call only grows boa's heap stacks, so the frame limit is near V8's and
+        // React's deep commit traversal fits. Runs nested on the machine stack (an accessor, a
+        // callback, a V8 re-entry, a generator resume) keep the old limit of 256 and its count.
+        let limits = boxed.runtime_limits_mut();
+        limits.set_recursion_limit(10_000);
+        limits.set_native_recursion_limit(256);
+        limits.set_stack_size_limit(1 << 18);
+        limits.set_loop_iteration_limit(50_000_000);
+        // Skip AST constant folding: page scripts execute once and folding adds parse-time walks.
+        boxed.set_optimizer_options(OptimizerOptions::empty());
         crate::js::boa_bridge::install_global_bridge(&mut boxed);
         PERSIST_CP.with(|c| *c.borrow_mut() = Some(boxed.interner().checkpoint()));
         PERSIST_CP_LEN.with(|l| l.set(boxed.interner().dynamic_len()));
@@ -722,18 +739,36 @@ fn ensure_persistent() -> bool {
 
 #[wasm_bindgen]
 pub fn ks_eval_page(src: &str) -> Result<JsValue, JsValue> {
+    eval_page(src, None)
+}
+
+// The path names the script's frames in boa stack traces, and it is the base URL its dynamic
+// import() resolves against, as for an external classic script.
+#[wasm_bindgen]
+pub fn ks_eval_page_at(src: &str, url: &str) -> Result<JsValue, JsValue> {
+    eval_page(src, Some(url))
+}
+
+fn eval_page(src: &str, url: Option<&str>) -> Result<JsValue, JsValue> {
+    let source = Source::from_bytes(src.as_bytes());
+    let source = match url {
+        Some(url) => source.with_path(std::path::Path::new(url)),
+        None => source,
+    };
     arm_v8_ran();
     if !ensure_persistent() {
         return Err(JsValue::from_str("kitesurf boa: context init failed"));
     }
-    with_context(|ctx| match ctx.eval(Source::from_bytes(src.as_bytes())) {
+    with_context(|ctx| match ctx.eval(source) {
         Ok(v) => {
             let _ = ctx.run_jobs();
             let out = crate::js::boa_bridge::boa_to_v8(&v, ctx);
             maybe_truncate_interner(ctx);
             Ok(out)
         }
-        Err(e) => Err(JsValue::from_str(&format!("{e}"))),
+        // Hand back a real JS error, not its formatted string: a bridged V8 throw keeps its
+        // class and stack, and a native Boa error becomes an Error object the page can inspect.
+        Err(e) => Err(cdp_throw(&e, ctx)),
     })
     .unwrap_or_else(|| Err(JsValue::from_str("kitesurf boa: context unavailable")))
 }
@@ -950,6 +985,11 @@ fn drain_ready_bounded(queue: &WasmJobQueue, ctx: &mut Context) -> usize {
         }
     }
     maybe_truncate_interner(ctx);
+    // An empty queue is a microtask checkpoint, where HTML reports the rejections no reaction
+    // handled; boa's own promises get no other report.
+    if queue.promise_jobs.borrow().is_empty() {
+        crate::js::boa_rejections::notify_persistent(ctx);
+    }
     n
 }
 
@@ -1046,26 +1086,58 @@ async fn bg_drain_once() -> bool {
     did
 }
 
-fn describe_rejection(v: &BoaValue, ctx: &mut Context) -> String {
-    let Some(obj) = v.as_object() else {
-        return v.display().to_string();
-    };
+// The V8 error class for a Boa error name, so a bridged throw keeps its `instanceof`
+// identity (`import("<invalid>")` must reject with a TypeError). Unknown names return
+// None and stay on the caller's fallback.
+fn new_v8_error(name: &str, message: &str) -> Option<JsValue> {
+    Some(match name {
+        "TypeError" => js_sys::TypeError::new(message).into(),
+        "SyntaxError" => js_sys::SyntaxError::new(message).into(),
+        "RangeError" => js_sys::RangeError::new(message).into(),
+        "ReferenceError" => js_sys::ReferenceError::new(message).into(),
+        "URIError" => js_sys::UriError::new(message).into(),
+        "EvalError" => js_sys::EvalError::new(message).into(),
+        "Error" => js_sys::Error::new(message).into(),
+        _ => return None,
+    })
+}
+
+// Give the constructed V8 error the Boa frames, which lead with the error's own
+// "Name: message" line. Without them V8 would show the bridge call site instead.
+fn set_v8_error_stack(error: &JsValue, stack: Option<&str>) {
+    if let Some(stack) = stack.filter(|stack| !stack.is_empty()) {
+        let _ = Reflect::set(
+            error,
+            &JsValue::from_str("stack"),
+            &JsValue::from_str(stack),
+        );
+    }
+}
+
+// Read an error object's class, message and stack and build the matching V8 error.
+// Returns None when the object's `name` is not a built-in error class.
+fn object_error_to_v8(obj: JsObject, ctx: &mut Context) -> Option<JsValue> {
     let get = |key: &str, ctx: &mut Context| -> Option<String> {
         obj.get(JsString::from(key), ctx)
             .ok()
-            .filter(|p| !p.is_undefined() && !p.is_null())
-            .and_then(|p| p.as_string().map(|s| s.to_std_string_escaped()))
-            .filter(|s| !s.is_empty())
+            .and_then(|v| v.as_string().map(|s| s.to_std_string_escaped()))
     };
-    if let Some(stack) = get("stack", ctx) {
-        return stack;
-    }
-    match (get("name", ctx), get("message", ctx)) {
-        (Some(name), Some(msg)) => format!("{name}: {msg}"),
-        (Some(name), None) => name,
-        (None, Some(msg)) => msg,
-        (None, None) => v.display().to_string(),
-    }
+    let name = get("name", ctx)?;
+    let message = get("message", ctx).unwrap_or_default();
+    let error = new_v8_error(&name, &message)?;
+    let stack = get("stack", ctx);
+    set_v8_error_stack(&error, stack.as_deref());
+    Some(error)
+}
+
+// Hand V8 an error of the same class as the Boa rejection, so page code can
+// match it with `instanceof`. Values that are not Error-like Boa objects pass
+// through the bridge unchanged.
+fn rejection_to_v8(thrown: &BoaValue, ctx: &mut Context) -> JsValue {
+    thrown
+        .as_object()
+        .and_then(|obj| object_error_to_v8(obj, ctx))
+        .unwrap_or_else(|| crate::js::boa_bridge::boa_to_v8(thrown, ctx))
 }
 
 #[wasm_bindgen]
@@ -1099,7 +1171,10 @@ pub fn ks_import(specifier: String, referrer_url: String, module_type: Option<St
                 Err(e) => return Err(JsValue::from_str(&format!("import eval: {e}"))),
             };
             match promise_val.as_promise() {
-                Some(p) => p,
+                Some(p) => {
+                    crate::js::boa_rejections::consume(&p);
+                    p
+                }
                 None => return Err(JsValue::from_str("import() did not return a promise")),
             }
         };
@@ -1109,12 +1184,7 @@ pub fn ks_import(specifier: String, referrer_url: String, module_type: Option<St
         let ctx: &mut Context = unsafe { &mut *ptr };
         match promise.state() {
             PromiseState::Fulfilled(ns) => Ok(crate::js::boa_bridge::boa_to_v8(&ns, ctx)),
-            PromiseState::Rejected(e) => {
-                let detail = describe_rejection(&e, ctx);
-                Err(JsValue::from_str(&format!(
-                    "import({specifier}) rejected: {detail}"
-                )))
-            }
+            PromiseState::Rejected(e) => Err(rejection_to_v8(&e, ctx)),
             PromiseState::Pending => Err(JsValue::from_str(&format!(
                 "import({specifier}) still pending"
             ))),
@@ -1179,6 +1249,14 @@ const AWAITED_TIMER_PUMP_MAX_TURNS: u32 = 64;
 
 // Settle and marshal without holding Context across V8 yields; host callbacks
 // can re-enter Boa.
+// The pump below reaches a microtask checkpoint, where a promise that is already rejected would
+// be reported: one the client awaits is its to handle, so it leaves the report first.
+fn consume_awaited(value: &BoaValue, await_promise: bool) {
+    if let Some(promise) = value.as_promise().filter(|_| await_promise) {
+        crate::js::boa_rejections::consume(&promise);
+    }
+}
+
 async fn drive_cdp(
     value: BoaValue,
     await_promise: bool,
@@ -1194,6 +1272,7 @@ async fn drive_cdp(
         let _g = acquire_boa_lock().await;
         return Ok(marshal_cdp(value, return_by_value, unsafe { &mut *ptr }));
     };
+    crate::js::boa_rejections::consume(&promise);
     {
         let _g = acquire_boa_lock().await;
         let ctx = unsafe { &mut *ptr };
@@ -1259,9 +1338,32 @@ fn bridged_v8_throw(thrown: &BoaValue, ctx: &mut Context) -> Option<JsValue> {
 }
 
 fn cdp_throw(e: &boa_engine::JsError, ctx: &mut Context) -> JsValue {
-    e.as_opaque()
-        .and_then(|thrown| bridged_v8_throw(thrown, ctx))
-        .unwrap_or_else(|| js_sys::Error::new(&format!("{e}")).into())
+    if let Some(thrown) = e.as_opaque() {
+        if let Some(original) = bridged_v8_throw(thrown, ctx) {
+            return original;
+        }
+        // A page-thrown object carries its class, message and stack as properties; an
+        // unrecognised class still becomes a generic Error for the CDP exception.
+        let mapped = thrown
+            .as_object()
+            .and_then(|obj| object_error_to_v8(obj, ctx));
+        return mapped.unwrap_or_else(|| js_sys::Error::new(&format!("{e}")).into());
+    }
+    let Some(native) = e.as_native() else {
+        return js_sys::Error::new(&format!("{e}")).into();
+    };
+    let name = native.kind().to_string();
+    let message = native.message();
+    // A native error has no `stack` property of its own; its opaque form holds the
+    // backtrace Boa recorded for it, when there is one.
+    let stack = e.clone().into_opaque(ctx).ok().and_then(|value| {
+        let obj = value.as_object()?;
+        let stack = obj.get(js_string!("stack"), ctx).ok()?;
+        stack.as_string().map(|s| s.to_std_string_escaped())
+    });
+    let error = new_v8_error(&name, message).unwrap_or_else(|| js_sys::Error::new(message).into());
+    set_v8_error_stack(&error, stack.as_deref());
+    error
 }
 
 fn build_envelope(value: BoaValue, ctx: &mut Context) -> String {
@@ -1423,6 +1525,7 @@ fn eval_cdp_impl(
                     };
                     (ptr, value)
                 };
+                consume_awaited(&value, await_promise);
                 pump(ptr, || true).await;
                 drive_cdp(value, await_promise, return_by_value, ptr).await
             },
@@ -1505,6 +1608,7 @@ fn call_cdp_impl(
                     };
                     (ptr, value)
                 };
+                consume_awaited(&value, await_promise);
                 pump(ptr, || true).await;
                 drive_cdp(value, await_promise, return_by_value, ptr).await
             },
@@ -1564,6 +1668,8 @@ async fn boa_spike_await_impl(js_promise: Promise) -> Result<JsValue, JsValue> {
         .job_executor(queue.clone())
         .build()
         .map_err(|e| JsValue::from_str(&format!("ctx build: {e}")))?;
+    // Skip AST constant folding: page scripts execute once and folding adds parse-time walks.
+    context.set_optimizer_options(OptimizerOptions::empty());
 
     let (bridge, resolvers) = JsPromise::new_pending(&mut context);
     let bridge_job = NativeAsyncJob::new(async move |ctx: &RefCell<&mut Context>| {

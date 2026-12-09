@@ -8,7 +8,9 @@ const HOST = "https://ks.invalid/__fixtures/lifecycle.html";
 const SECRET = "kitesurf-cross-origin-secret";
 const LOUD = "https://ks-other.invalid/__fixtures/loud-redirect";
 
-test("a cross-origin redirect hands back only status and Location", async ({ page }) => {
+test("a cross-origin no-cors manual redirect rejects while follow still walks", async ({
+  page,
+}) => {
   await page.goto(HOST, { waitUntil: "domcontentloaded" });
 
   const out = (await page.evaluate(
@@ -17,20 +19,11 @@ test("a cross-origin redirect hands back only status and Location", async ({ pag
         encodeURIComponent("/__fixtures/status-204");
       const seen = { manual: null, followed: null };
 
-      // redirect: "manual" is the only way page JS can hold a 3xx.
-      // Spec says opaqueredirect: no headers, no body.
+      // Fetch §4.1 and WPT redirect-mode.any.js: a cross-origin no-cors request only follows
+      // redirects, so redirect: "manual" is a network error before the 3xx is exposed.
       try {
-        const r = await fetch(url, { mode: "no-cors", redirect: "manual" });
-        const names = [];
-        r.headers.forEach((_v, k) => names.push(k));
-        seen.manual = {
-          type: r.type,
-          headerNames: names.sort(),
-          body: await r.text(),
-          secretHeader: r.headers.get("x-secret-hop-header"),
-          setCookie: r.headers.get("set-cookie"),
-          location: r.headers.get("location"),
-        };
+        await fetch(url, { mode: "no-cors", redirect: "manual" });
+        seen.manual = { resolved: true };
       } catch (e) { seen.manual = { threw: String(e) }; }
 
       // The chain must still WALK — the shell keeps Location, so a
@@ -46,25 +39,15 @@ test("a cross-origin redirect hands back only status and Location", async ({ pag
 
   const seen = JSON.parse(out) as {
     manual: {
-      type?: string;
-      headerNames?: string[];
-      body?: string;
-      secretHeader?: string | null;
-      setCookie?: string | null;
-      location?: string | null;
+      resolved?: boolean;
       threw?: string;
     };
     followed: { type?: string; status?: number; ok?: boolean; threw?: string };
   };
 
-  expect(seen.manual.threw).toBeUndefined();
-  expect(seen.manual.body).toBe("");
-  expect(seen.manual.secretHeader).toBeNull();
-  expect(seen.manual.setCookie).toBeNull();
+  expect(seen.manual.resolved).toBeUndefined();
+  expect(seen.manual.threw).toContain("TypeError");
   expect(JSON.stringify(seen.manual)).not.toContain(SECRET);
-
-  expect(seen.manual.type).toBe("opaqueredirect");
-  expect(seen.manual.headerNames).toEqual([]);
 
   expect(seen.followed.threw).toBeUndefined();
   expect(seen.followed.ok).toBe(true);
@@ -176,8 +159,8 @@ test("page hooks never observe a cross-origin redirect target", async ({ page })
   expect(seen.counts.status).toBeGreaterThan(0);
   expect(seen.counts.text).toBeGreaterThan(0);
   expect(seen.counts.console).toBeGreaterThan(0);
-  expect(seen.probes.manual?.type).toBe("opaqueredirect");
-  expect(seen.probes.manual?.location).toBeNull();
+  expect(seen.probes.manual?.threw).toContain("TypeError");
+  expect(seen.probes.manual?.location).toBeUndefined();
   expect(JSON.stringify(seen.probes.follow)).toContain("Failed to fetch");
   expect(seen.seen).toEqual([]);
 });

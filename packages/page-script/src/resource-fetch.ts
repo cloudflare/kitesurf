@@ -10,6 +10,7 @@ import {
   KITESURF_NOSNIFF_HEADER,
   responseIsOpaque,
 } from "@kitesurf/script-gate/gateway-headers";
+import { encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
 import { __setBridgeFetchResource, DomHandle } from "./wasm-glue.js";
 import {
   CLASS_IMAGE_VIEWPORT,
@@ -35,6 +36,7 @@ import {
 } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
+import { extractMimeType } from "./mime-type.ts";
 import {
   fontDeferActive,
   fontDemandFired,
@@ -111,44 +113,20 @@ export const stylesheetCors = new Map<string, "clean" | "opaque">();
 export function externalSheetRulesForNode(
   nodeId: number,
 ): { state: "clean"; text: string } | { state: "denied" } | { state: "pending" } {
-  const dom = state.dom as {
-    nodeInfo?: (id: number) => { attributes?: unknown[] } | null;
-    baseURL?: () => string;
-  } | null;
-  if (!dom?.nodeInfo) return { state: "pending" };
-
-  let href = "";
+  const dom = state.dom as { linkedStylesheetURL?: (id: number) => string | undefined } | null;
+  // The caches are keyed by the URL Rust requested, which a later <base href> write must not move.
+  let requested: string | undefined;
   try {
-    const attrs = dom.nodeInfo(nodeId)?.attributes;
-    if (Array.isArray(attrs)) {
-      for (
-        let i = 0;
-        i + NODE_ATTRIBUTE_VALUE_OFFSET < attrs.length;
-        i += NODE_ATTRIBUTE_PAIR_WIDTH
-      ) {
-        if (String(attrs[i] ?? "").toLowerCase() === "href") {
-          href = String(attrs[i + NODE_ATTRIBUTE_VALUE_OFFSET] ?? "");
-          break;
-        }
-      }
-    }
+    requested = dom?.linkedStylesheetURL?.(nodeId);
   } catch {
     return { state: "pending" };
   }
-  if (!href) return { state: "pending" };
+  if (!requested) return { state: "pending" };
 
-  let resolved = "";
-  try {
-    const base = (dom.baseURL && dom.baseURL()) || "about:blank";
-    resolved = new URL(href, base).href;
-  } catch {
-    return { state: "pending" };
-  }
-
-  const verdict = stylesheetCors.get(resolved);
+  const verdict = stylesheetCors.get(requested);
   if (verdict === undefined) return { state: "pending" };
   if (verdict !== "clean") return { state: "denied" };
-  const text = resourceCacheStyles.get(resolved);
+  const text = resourceCacheStyles.get(requested);
   if (text === undefined) return { state: "pending" };
   return { state: "clean", text };
 }
@@ -186,6 +164,12 @@ export function nextResourceSettle(): Promise<void> {
   });
 }
 
+function settleResourceWaiters(): void {
+  const settledWaiters = resourceSettleWaiters;
+  resourceSettleWaiters = [];
+  for (const resolveWaiter of settledWaiters) resolveWaiter();
+}
+
 export const resourceInflight = new InflightSet();
 const inflightRefcount = new Map<string, number>();
 
@@ -217,12 +201,12 @@ export function imageInflightUrls(): string[] {
   return Array.from(imageInflightRefcount.keys());
 }
 
-function addFontInflight(url: string): void {
+export function addFontInflight(url: string): void {
   const refCount = (fontInflightRefcount.get(url) ?? 0) + 1;
   fontInflightRefcount.set(url, refCount);
 }
 
-function removeFontInflight(url: string): void {
+export function removeFontInflight(url: string): void {
   const remaining = (fontInflightRefcount.get(url) ?? 1) - 1;
   if (remaining > 0) {
     fontInflightRefcount.set(url, remaining);
@@ -390,12 +374,32 @@ function collectImageHints(url: string): Array<{ priority: string; lazy: boolean
 function reevaluateDeferred(url: string): void {
   if (!deferredUrls.has(url)) return;
   const hints = collectImageHints(url);
-  if (hints !== null && !allHintsLazy(hints)) {
+  // Only promote back to load-blocking when a live non-lazy <img> references the URL;
+  // an empty list means the pending nodes already detached or settled.
+  if (hints !== null && hints.length > 0 && !allHintsLazy(hints)) {
     deferredUrls.delete(url);
   }
 }
 
+// Re-reading deferred URLs' DOM attributes helps only after a mutation. The load drain calls
+// this on every poll (up to 400), which cost 15-20 s of drain on image-heavy pages. Those
+// pages mutate on almost every poll, so the mutation sequence is not enough and the pass also
+// has a time floor.
+const DEFERRED_REEVALUATE_MIN_INTERVAL_MS = 250;
+let reevaluateDeferredSeq = -1;
+let reevaluateDeferredAt = -Infinity;
+
+export function invalidateDeferredReevaluation(): void {
+  reevaluateDeferredSeq = -1;
+}
+
 export function reevaluateDeferredUrls(): void {
+  const seq = getInternalState().mutationSeq | 0;
+  if (seq === reevaluateDeferredSeq) return;
+  const now = Date.now();
+  if (now - reevaluateDeferredAt < DEFERRED_REEVALUATE_MIN_INTERVAL_MS) return;
+  reevaluateDeferredSeq = seq;
+  reevaluateDeferredAt = now;
   for (const url of Array.from(deferredUrls)) {
     reevaluateDeferred(url);
   }
@@ -410,6 +414,7 @@ function iframeDocumentHint(url: string): { lazy: boolean; crossOrigin: boolean 
     querySelectorAll?: (selector: string) => ArrayLike<number>;
     nodeInfo?: (id: number) => { attributes?: unknown[] } | null;
     baseURL?: () => string;
+    documentBaseURL?: () => string;
   } | null;
   if (!dom?.querySelectorAll || !dom.nodeInfo) return null;
   const seq = getInternalState().mutationSeq | 0;
@@ -418,8 +423,9 @@ function iframeDocumentHint(url: string): { lazy: boolean; crossOrigin: boolean 
   }
   const hints = new Map<string, { lazy: boolean; crossOrigin: boolean }>();
   try {
-    const base = dom.baseURL?.() || "about:blank";
-    const baseOrigin = new URL(base).origin;
+    // An iframe src resolves against the base URL; cross-origin means the document's origin.
+    const base = dom.documentBaseURL?.() || dom.baseURL?.() || "about:blank";
+    const baseOrigin = new URL(dom.baseURL?.() || "about:blank").origin;
     for (const id of Array.from(dom.querySelectorAll("iframe"))) {
       const attrs = dom.nodeInfo(id)?.attributes;
       if (!Array.isArray(attrs)) continue;
@@ -469,6 +475,9 @@ async function acquireFetchSlot(url: string, kind: string): Promise<void> {
       resourceClass = classForImageHints(hints);
       if (allHintsLazy(hints)) {
         deferredUrls.add(url);
+        // A URL can join the deferred set without a mutation, so make the next
+        // drain pass re-read the hints instead of trusting the cached seq.
+        invalidateDeferredReevaluation();
         if (blockingInflightCount() === 0) notifyInflightZero();
       }
     }
@@ -618,8 +627,10 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
       fetchPhaseStats.errors++;
       return { ok: false };
     }
+    // A data: URL is CORS-same-origin by definition, but the fetch shim builds that response
+    // itself and cannot carry the engine's marker, so it must not be recorded as opaque.
     const cors =
-      responseHeaderGet(response, "x-kitesurf-cors") === "clean"
+      url.startsWith("data:") || responseHeaderGet(response, "x-kitesurf-cors") === "clean"
         ? ("clean" as const)
         : ("opaque" as const);
     const bytes = new NativeUint8Array(await responseArrayBuffer(response));
@@ -649,6 +660,13 @@ async function doRealFetch(url: string, kind: string, corsMode: string = ""): Pr
   } finally {
     release();
   }
+}
+
+// A classic script element decodes with its response MIME type's charset parameter, defaulting to
+// UTF-8. Module and worker sources stay on UTF-8, so they keep fetchInsertedScript's decode.
+export function decodeClassicScriptSource(bytes: Uint8Array, contentType: string | null): string {
+  const encoding = encodingFromContentType(extractMimeType(contentType)) ?? "utf-8";
+  return new TextDecoder(encoding).decode(bytes);
 }
 
 export async function fetchInsertedScript(
@@ -755,20 +773,35 @@ function releaseParkedFontFetches(): void {
 }
 setParkedFontReleaseHook(releaseParkedFontFetches);
 
+// Match HTML §4.8.4.3.5 ("await a stable state"): wait one microtask so synchronous
+// mutations (loading="lazy" or appending <img> into <picture>) settle before opening a socket.
+async function settleImageFetchBeforeOpen(url: string): Promise<void> {
+  await NativePromise.resolve();
+  const hints = collectImageHints(url);
+  if (hints !== null && allHintsLazy(hints)) {
+    deferredUrls.add(url);
+    invalidateDeferredReevaluation();
+    if (blockingInflightCount() === 0) notifyInflightZero();
+  }
+}
+
+/** Fetches one subresource and delivers it to `id`; true when the fetch succeeded. */
 export async function fetchResource(
   id: number,
   url: string,
   kind: string,
   corsMode: string = "",
-): Promise<void> {
+  blocksLoadOverride?: boolean,
+): Promise<boolean> {
+  let fetched = false;
   if (kind === "Font" && fontDeferActive() && !fontDemandFired()) {
     parkedFonts.push({ id, url, corsMode });
     try {
       console.warn(`[ks-fonts] @font-face parked: ${url}`);
     } catch {}
-    return;
+    return false;
   }
-  let blocksLoad = true;
+  let blocksLoad = blocksLoadOverride ?? true;
   if (kind === "Document") {
     await NativePromise.resolve();
     const hint = iframeDocumentHint(url);
@@ -778,7 +811,7 @@ export async function fetchResource(
         const pending = runPageTaskWhenUnpaused(() => dom?.deliverResourceError?.(id));
         if (pending) await pending;
       } catch {}
-      return;
+      return false;
     }
     blocksLoad = !hint.lazy;
   }
@@ -824,6 +857,9 @@ export async function fetchResource(
   };
 
   try {
+    if (kind === "Image") {
+      await settleImageFetchBeforeOpen(url);
+    }
     // CORS mode stays in the key so callers never share a differently entitled response.
     const coalesceKey = `${corsMode}\n${url}`;
     let shared = mapGet(inflightFetches, coalesceKey);
@@ -861,9 +897,10 @@ export async function fetchResource(
       }
       const pending = runPageTaskWhenUnpaused(reportError);
       if (pending) await pending;
-      return;
+      return false;
     }
     const bytes = result.bytes;
+    fetched = true;
     if (kind === "Font") {
       try {
         console.warn(`[ks-fonts] @font-face fetched ${bytes.length} bytes: ${url}`);
@@ -950,9 +987,26 @@ export async function fetchResource(
     if (kind === "Font") removeFontInflight(url);
     if (kind === "Image") removeImageInflight(url);
     fetchSlots.poke();
-    const settledWaiters = resourceSettleWaiters;
-    resourceSettleWaiters = [];
-    for (const resolveWaiter of settledWaiters) resolveWaiter();
+    settleResourceWaiters();
+  }
+  return fetched;
+}
+
+/**
+ * Fetches a text subresource through the same trusted path as images and stylesheets.
+ * Returns null when the fetch fails or the response is not readable.
+ */
+export async function fetchTextResource(url: string, kind: string): Promise<string | null> {
+  addInflight(url);
+  try {
+    const result = await doRealFetch(url, kind);
+    return result.ok ? new TextDecoder("utf-8").decode(result.bytes) : null;
+  } catch {
+    return null;
+  } finally {
+    removeInflight(url);
+    fetchSlots.poke();
+    settleResourceWaiters();
   }
 }
 

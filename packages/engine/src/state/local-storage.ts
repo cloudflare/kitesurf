@@ -4,12 +4,12 @@
 
 // A browser context's localStorage. It is per origin and shared by every page of the context,
 // but each document runs in its own isolate, so the engine keeps each origin's area here. A
-// navigation hands the page a copy, and the page sends each change back (page-script
-// web-storage.ts). Pages of one origin see each other's writes from their next navigation on.
+// navigation hands the page a copy, the page sends each change back (page-script web-storage.ts),
+// and the engine sends it on to the other open copies (cdp/storage-copies.ts).
 
 // Tables: `localStorage` indexes the default context's origins, and `localStorage|<origin>`
 // holds one origin's keys. A browser context's tables carry its id: `localStorage:<id>` and
-// `localStorage:<id>|<origin>`.
+// `localStorage:<id>|<origin>`. A tab's sessionStorage uses `sessionStorage:<targetId>`.
 
 import type { LocalStorageOp } from "@kitesurf/jsrpc-types/page-script";
 import { isStoredString, type SessionStore, type StoreGuard } from "./session-store.ts";
@@ -30,23 +30,48 @@ export const LOCAL_STORAGE_AREA_LIMIT_UNITS = 2 * LOCAL_STORAGE_QUOTA_UNITS;
 // blank page. Those documents have opaque origins, so they must not share an area under it.
 const SYNTHETIC_ORIGIN = "https://kitesurf.local";
 
+/** A change to an area, with the value it replaced, as DOMStorage events report it. */
+export type LocalStorageChange =
+  | { op: "set"; key: string; value: string; oldValue: string | null }
+  | { op: "remove"; key: string; oldValue: string }
+  | { op: "clear" };
+
+export interface LocalStorageApplied {
+  applied: LocalStorageOp[];
+  changes: LocalStorageChange[];
+}
+
 const isIndexed: StoreGuard<true> = (v): v is true => v === true;
 
 export class LocalStorage {
   readonly #store: SessionStore;
   readonly #prefix: string;
+  // Which Web Storage area this is, named as page-script's webStorage calls name it, so a copy
+  // of it knows which of the page's areas to seed and update.
+  readonly area: "local" | "session";
   // Code units per origin, counted on first use so a store that outlives this object stays right.
   readonly #units = new Map<string, number>();
   #disposed = false;
 
-  constructor(store: SessionStore, contextId?: string) {
+  constructor(
+    store: SessionStore,
+    contextId?: string,
+    kind: "localStorage" | "sessionStorage" = "localStorage",
+  ) {
     this.#store = store;
-    this.#prefix = contextId ? `localStorage:${contextId}` : "localStorage";
+    this.#prefix = contextId ? `${kind}:${contextId}` : kind;
+    this.area = kind === "localStorage" ? "local" : "session";
   }
 
   /** The localStorage of browser context `contextId`, in the same store. */
   forContext(contextId: string): LocalStorage {
     return new LocalStorage(this.#store, contextId);
+  }
+
+  // The sessionStorage of tab `targetId`, in the same store: kept per origin like localStorage,
+  // but the tab's alone, so a navigation within the tab keeps it and another tab does not see it.
+  forTab(targetId: string): LocalStorage {
+    return new LocalStorage(this.#store, targetId, "sessionStorage");
   }
 
   #index() {
@@ -69,31 +94,48 @@ export class LocalStorage {
     return Array.from(this.#area(origin).entries());
   }
 
-  /** Apply a page's changes. A set that would pass LOCAL_STORAGE_AREA_LIMIT_UNITS is dropped. */
-  apply(origin: string, ops: readonly LocalStorageOp[]): void {
+  /**
+   * Apply changes; a set past `limit` units is dropped. Returns the ops applied and what changed:
+   * a set to the same value or a remove of a missing key changes nothing.
+   */
+  apply(
+    origin: string,
+    ops: readonly LocalStorageOp[],
+    limit = LOCAL_STORAGE_AREA_LIMIT_UNITS,
+  ): LocalStorageApplied {
+    const out: LocalStorageApplied = { applied: [], changes: [] };
     // A page's last writes can land after its browser context is gone.
-    if (this.#disposed || ops.length === 0) return;
+    if (this.#disposed || ops.length === 0) return out;
     const area = this.#area(origin);
     let units = this.#units.get(origin) ?? this.#count(origin);
     for (const op of ops) {
+      if (op.op === "clear") {
+        if (area.size > 0) out.changes.push({ op: "clear" });
+        area.clear();
+        units = 0;
+        out.applied.push(op);
+        continue;
+      }
+      const old = area.get(op.key);
+      const freed = old === undefined ? 0 : op.key.length + old.length;
       if (op.op === "set") {
-        const old = area.get(op.key);
-        const freed = old === undefined ? 0 : op.key.length + old.length;
         const next = units - freed + op.key.length + op.value.length;
-        if (next > LOCAL_STORAGE_AREA_LIMIT_UNITS) {
-          console.warn(`[kitesurf-local-storage] ${origin}: dropped a set past the area limit`);
+        if (next > limit) {
+          // A caller with a stricter limit reports the refusal itself.
+          if (limit === LOCAL_STORAGE_AREA_LIMIT_UNITS) {
+            console.warn(`[kitesurf-local-storage] ${origin}: dropped a set past the area limit`);
+          }
           continue;
         }
         area.set(op.key, op.value);
         units = next;
-      } else if (op.op === "remove") {
-        const old = area.get(op.key);
-        if (old !== undefined) units -= op.key.length + old.length;
-        area.delete(op.key);
+        if (old !== op.value) out.changes.push({ ...op, oldValue: old ?? null });
       } else {
-        area.clear();
-        units = 0;
+        units -= freed;
+        area.delete(op.key);
+        if (old !== undefined) out.changes.push({ ...op, oldValue: old });
       }
+      out.applied.push(op);
     }
     if (area.size > 0) {
       this.#index().set(origin, true);
@@ -101,6 +143,7 @@ export class LocalStorage {
     } else {
       this.#drop(origin);
     }
+    return out;
   }
 
   /** Drop every origin's area. */

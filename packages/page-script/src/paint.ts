@@ -10,7 +10,7 @@ import {
   fontsDeferredUnregistered,
   demandFacesForScriptText,
 } from "./font-loader.ts";
-import { getInternalState } from "./internal-state.js";
+import { getInternalState, type FontLoadRequest } from "./internal-state.js";
 import { noteSyncOp } from "./lag-monitor.ts";
 import { state } from "./state.ts";
 import type { DomHandle } from "./types.ts";
@@ -131,10 +131,42 @@ export function takePaintPrep(): { paint: DomHandle | null; fresh: boolean } {
   return { paint, fresh };
 }
 
+// The document handle for geometry queries: `ensurePaintDom` without `prepareForPaint`. Rect,
+// scroll, offset and sticky reads need layout, not a paint tree, which cost hundreds of
+// preparations per load on large documents. Hit testing reads the paint tree, so it keeps
+// `ensurePaintDom`.
+export function geometryDom(): DomHandle | null {
+  const dom = state.dom;
+  if (!dom) return null;
+  if (fontsDeferredUnregistered() && !demandDeferredFonts()) return null;
+  demandFacesForScriptText(dom);
+  // A print stream leaves the wasm viewport at the paper content box. Geometry reads report the
+  // screen layout, so put it back here; a paint would do it, and a read may come first.
+  if (state.paintViewportW > 0 && state.paintViewportH > 0) {
+    try {
+      const size = dom.viewportSize();
+      if (size[0] !== state.paintViewportW || size[1] !== state.paintViewportH) {
+        dom.setViewport(state.paintViewportW, state.paintViewportH);
+        invalidatePaintDom();
+      }
+    } catch {}
+  }
+  return dom;
+}
+
 /** Restyles, which starts fetching the web fonts the styles use, without laying out. */
 export function discoverFontFaces(): void {
   try {
     ensurePaintDom()?.flushStyles();
+  } catch {
+    invalidatePaintDom();
+  }
+}
+
+/** `document.fonts.load(font, text)`: fetch the pending faces matching the request. */
+export function loadFontFaces(request: FontLoadRequest): void {
+  try {
+    ensurePaintDom()?.loadFontFaces(request.families, request.italic, request.weight, request.text);
   } catch {
     invalidatePaintDom();
   }

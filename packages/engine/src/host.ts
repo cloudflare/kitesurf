@@ -49,10 +49,8 @@ export interface EngineHost {
    * A non-empty value enables `AttributionTail` on the session's workers.
    */
   attributionHeaders?: readonly string[];
-  /**
-   * Creates one handler per connection for unhandled Kitesurf methods.
-   * The handler returns `{ handled: false }` for method-not-found; its errors become CDP errors.
-   */
+  /** One handler per connection for unhandled Kitesurf methods; `ctx.dispatch` sends CDP on that
+   *  connection. `{ handled: false }` means method-not-found, and its errors become CDP errors. */
   createCdpCommandExtension?(env: Env): EngineCdpCommandExtension;
   /**
    * Blocks matching subresources and child frames before egress or OOPIF spawn.

@@ -183,6 +183,100 @@ KITESURF_SERVER=http://127.0.0.1:8799 kitesurf https://example.com/
 Running `kitesurf` without a URL shows command-line help. Local Kitty mode
 needs a Kitty-graphics terminal such as Ghostty; ANSI mode works without one.
 
+## Use as an MCP server
+
+`kitesurf mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io/)
+server over stdin and stdout. It knows no tools itself: it opens one
+browser-level CDP connection to the same endpoint as `kitesurf URL` (Browser
+Run by default, `--playground`, or `KITESURF_SERVER`), answers `tools/list`
+with the endpoint's `Kitesurf.listTools` and forwards a `tools/call` for one of
+its tools to `Kitesurf.callTool`. The results, including `isError` and `_meta`,
+pass through unchanged, and the endpoint's instructions become the server's
+`instructions`.
+Cloudflare's hosted Kitesurf serves the Agent.do tools through these methods.
+An endpoint without them serves no tools, and the server's instructions say so.
+
+Sign in once with `kitesurf login` first, or set `KITESURF_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID`. When the saved login is missing, cannot be refreshed,
+or is rejected, a client that supports URL-mode elicitation (MCP 2025-11-25)
+can sign you in instead: once it has initialized, the server asks it to show you
+Cloudflare's sign-in link, waits up to five minutes for you to finish in the
+browser, and saves the login as `kitesurf login` does. With several accounts it
+takes `CLOUDFLARE_ACCOUNT_ID`, or asks you to choose in a form if the client
+supports form-mode elicitation. Until then the server lists no tools; afterwards
+it tells the client to list them again, but its `instructions` stay the
+sign-in placeholder for that session. The server never opens a browser itself.
+Any other client gets an `initialize` error that says to run `kitesurf login`.
+
+Add it to your MCP client's configuration. Most clients accept this shape:
+
+```json
+{
+  "mcpServers": {
+    "kitesurf": {
+      "command": "kitesurf",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Use `"args": ["mcp", "--playground"]` for the public playground, or set the
+endpoint in the server's environment for a local engine:
+
+```json
+{
+  "mcpServers": {
+    "kitesurf": {
+      "command": "kitesurf",
+      "args": ["mcp"],
+      "env": { "KITESURF_SERVER": "http://127.0.0.1:8799" }
+    }
+  }
+}
+```
+
+Codex takes the server in `~/.codex/config.toml`, with two settings of its own:
+
+```toml
+[mcp_servers.kitesurf]
+command = "kitesurf"
+args = ["mcp"]
+env_vars = ["DBUS_SESSION_BUS_ADDRESS"]
+default_tools_approval_mode = "approve"
+```
+
+Codex starts MCP servers with a reduced environment, so on Linux `env_vars`
+passes on the D-Bus session address the OS keyring needs; without it the server
+cannot read the saved login. Codex asks before each of this server's tool calls,
+and `codex exec`, which cannot ask, cancels them.
+`default_tools_approval_mode = "approve"` approves every tool of this server
+without asking; leave it out to be asked.
+
+Pages that tools open live on the server's connection, so they persist from one
+call to the next and close when the client stops the server. While idle, the
+server sends `Browser.getVersion` every minute, so the engine does not close the
+connection as idle after ten minutes. The engine still ends every session after
+one hour, and its pages close with it. When the endpoint closes the connection,
+the server answers pending calls with an error and exits; restart it from your
+client to reconnect. A request the endpoint leaves unanswered gets an error
+after 30 seconds, or after 15 minutes for a tool call.
+
+A page can also offer tools through
+[WebMCP](https://github.com/webmachinelearning/webmcp). The server lists the
+tools of every tab on its connection, the tabs the endpoint's tools open
+included, after the endpoint's own, as `page_` and the page's name for the
+tool, numbered as in `page_search_2` when another tool already holds that name.
+They come and go with the page: the server sends
+`notifications/tools/list_changed` when they change, and a call to one the page
+no longer offers returns an error that says to list the tools again. Each
+description starts by naming the page.
+
+Page tools are always on and cannot be turned off. A page writes their names,
+descriptions and schemas, so treat them as untrusted page content and point the
+server only at pages you trust. The server lists at most 256 of them and cuts
+each description at 1,024 characters.
+
 ## Options
 
 | Option                     | Description                                                                                                                                                                                  |

@@ -4,7 +4,8 @@
 
 // Installs the page WebSocket facade over workerd's WebSocket-upgrade fetch.
 
-import { ksGlobal, ksGlobalByKey, shimEventCtor } from "./state.ts";
+import { ksGlobal, ksGlobalByKey, shimEventCtor, state } from "./state.ts";
+import { markTrustedWebSocketUpgrade } from "./fetch-shim.ts";
 
 type AnyFn = (...args: unknown[]) => unknown;
 
@@ -93,9 +94,11 @@ export function installWebSocketFacade(): void {
       try {
         const headers: Record<string, string> = { Upgrade: "websocket" };
         if (protoList) headers["Sec-WebSocket-Protocol"] = protoList;
+        // The facade's handshake needs the two headers the fetch shim strips from page requests.
+        const init = markTrustedWebSocketUpgrade({ headers });
         const resp: Response | null | undefined = await (ksGlobal.fetch as typeof globalThis.fetch)(
           fetchUrl,
-          { headers },
+          init,
         );
         const socket = resp?.webSocket ?? null;
         if (!socket) {
@@ -178,6 +181,7 @@ export function installWebSocketFacade(): void {
     }
 
     private _emit(type: string, event: any): void {
+      if (state.scriptExecutionDisabled) return;
       try {
         event.target = event.currentTarget = this;
       } catch {}

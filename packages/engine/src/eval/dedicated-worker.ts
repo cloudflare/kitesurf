@@ -13,6 +13,7 @@ import {
 import type {
   DedicatedWorkerEntrypointStub,
   OpenWorkerSessionInit,
+  WorkerImportedScript,
   WorkerStartParams,
   WorkerStartReply,
   WorkerUpstreamEventName,
@@ -27,7 +28,7 @@ import {
 } from "./page-script.ts";
 import { localTraceParentProps } from "../tracing-local.ts";
 import { isIsolateGoneError } from "./limit-registry.ts";
-import { collectRetiredWorkers } from "./retired-worker-gc.ts";
+import type { PageIsolateHostExport, WorkerIsolateCallable } from "./page-isolate-host.ts";
 
 const TEARDOWN_GRACE_MS = 1_000;
 
@@ -60,6 +61,7 @@ export interface SpawnDedicatedWorkerOptions {
   // background work, and must not be a way around a deployment cap.
   cpuMs: number;
   source: string;
+  imports: WorkerImportedScript[];
   sandboxOutbound: SandboxOutboundOverride;
   onUpstream: WorkerUpstreamHandler;
 }
@@ -74,7 +76,9 @@ export interface DedicatedWorkerHandle {
 
 export const WORKER_SCRIPT_LINE_OFFSET = 3;
 
-export function buildWorkerScriptModule(source: string): string {
+// importScripts runs an imported script synchronously, so its module exports a plain function; the
+// worker's own script may await.
+export function buildWorkerScriptModule(source: string, imported = false): string {
   const scan = extractTopLevelDecls(source);
   const blocked = new Set(["module", "exports", "require"]);
   let body = source;
@@ -94,10 +98,20 @@ export function buildWorkerScriptModule(source: string): string {
     .filter((n) => !varSet.has(n) && !blocked.has(n))
     .map((n) => `try { if (typeof ${n} !== "undefined") globalThis.${n} = ${n}; } catch (e) {}`)
     .join("\n");
+  // A classic script's function declarations exist before it runs, so a script it imports can
+  // call one declared later. Promote them first; the rest are promoted after the body, and
+  // lexical names too, since each script is compiled on its own and that is how the next sees them.
+  const hoisted = scan.unreliable
+    ? ""
+    : scan.functionNames
+        .filter((n) => !blocked.has(n))
+        .map((n) => ` try { globalThis.${n} = ${n}; } catch (e) {}`)
+        .join("");
   const strict = hasUseStrictDirective(source) ? '"use strict"; ' : "";
+  // The body starts on line WORKER_SCRIPT_LINE_OFFSET + 1, so the promotions share a line.
   return (
-    `module.exports.run = async function () { ${strict}\n` +
-    "var module=undefined,exports=undefined,require=undefined;\n" +
+    `module.exports.run = ${imported ? "" : "async "}function () { ${strict}\n` +
+    `var module=undefined,exports=undefined,require=undefined;${hoisted}\n` +
     `${predeclareVarsHead(varNames, "globalThis")}\n` +
     `${body}\n${promote}\n};\n`
   );
@@ -119,13 +133,38 @@ function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-function disposeStub(stub: unknown): void {
-  if (typeof stub !== "object" || stub === null || !(Symbol.dispose in stub)) return;
-  const dispose = stub[Symbol.dispose];
-  if (typeof dispose !== "function") return;
+function disposeStub(stub: Disposable): void {
   try {
-    dispose.call(stub);
+    stub[Symbol.dispose]();
   } catch {}
+}
+
+type CtxWithHost = SessionContext & {
+  exports: { PageIsolateHost?: Pick<PageIsolateHostExport, "openWorker"> };
+};
+
+// A Fetcher has no dispose, so a worker loaded from the connection's request lives until GC.
+// PageIsolateHost's request ends when the handle is disposed, which releases the worker at once.
+function loadWorkerIsolate(
+  env: { LOADER: WorkerLoader },
+  ctx: SessionContext,
+  code: WorkerLoaderWorkerCode,
+  props: Record<string, unknown>,
+): WorkerIsolateCallable {
+  const host = (ctx as CtxWithHost).exports.PageIsolateHost;
+  if (!host) {
+    return env.LOADER.load(code).getEntrypoint<DedicatedWorkerEntrypointStub>("DedicatedWorker", {
+      props,
+    });
+  }
+  const handle = host.openWorker({ code, props });
+  return {
+    openSession: (init) => handle.openSession(init),
+    killIsolate: (reason) => handle.killIsolate(reason),
+    [Symbol.dispose]: () => {
+      handle.then(disposeStub, () => {});
+    },
+  };
 }
 
 export function spawnDedicatedWorker(
@@ -144,13 +183,19 @@ export function spawnDedicatedWorker(
     cookieKey: opts.cookieKey,
   };
   const tailToken = crypto.randomUUID();
-  const stub = env.LOADER.load({
+  const code: WorkerLoaderWorkerCode = {
     compatibilityDate: PAGE_SCRIPT_COMPAT_DATE,
     ...pageScriptCompatOptions(env),
     mainModule: "worker.js",
     modules: {
       "worker.js": WORKER_SCRIPT_SOURCE,
       "__ks_worker_script.js": { cjs: buildWorkerScriptModule(opts.source) },
+      ...Object.fromEntries(
+        opts.imports.map((script, index) => [
+          `__ks_import_${index}.js`,
+          { cjs: buildWorkerScriptModule(script.source, true) },
+        ]),
+      ),
     },
     globalOutbound: opts.sandboxOutbound.loaded(outboundProps),
     tails: [
@@ -159,13 +204,12 @@ export function spawnDedicatedWorker(
       }),
     ],
     limits: { cpuMs: opts.cpuMs, subRequests: PAGE_SCRIPT_SUBREQUEST_CAP },
-  });
+  };
   // The worker script can import its env, so the tail token travels in props.
-  const entrypoint = stub.getEntrypoint<DedicatedWorkerEntrypointStub>("DedicatedWorker", {
-    props: { KS_TAIL_TOKEN: tailToken },
-  });
+  const entrypoint = loadWorkerIsolate(env, ctx, code, { KS_TAIL_TOKEN: tailToken });
+  const outboundHandle = opts.sandboxOutbound.session(outboundProps);
   const init: OpenWorkerSessionInit = {
-    outbound: opts.sandboxOutbound.session(outboundProps),
+    outbound: outboundHandle.outbound,
     upstream: (message: unknown) => {
       if (!isWorkerUpstreamMessage(message)) {
         console.warn(
@@ -213,15 +257,17 @@ export function spawnDedicatedWorker(
       if (opts.gone) gone = true;
       if (terminated) return terminated;
       terminated = (async () => {
+        outboundHandle.cancelBodies(reason);
         await settleWithin(
           sessionReady.then(async (session) => {
-            try {
-              await session.close();
-            } catch (err) {
-              noteFailure(err);
-            } finally {
-              disposeStub(session);
-            }
+            // The session stub holds the host request open, so dispose it even if close hangs.
+            await settleWithin(
+              Promise.resolve()
+                .then(() => session.close())
+                .catch(noteFailure),
+              TEARDOWN_GRACE_MS,
+            );
+            disposeStub(session);
           }),
           TEARDOWN_GRACE_MS,
         );
@@ -231,8 +277,7 @@ export function spawnDedicatedWorker(
             TEARDOWN_GRACE_MS,
           );
         }
-        disposeStub(entrypoint);
-        collectRetiredWorkers();
+        entrypoint[Symbol.dispose]?.();
       })();
       return terminated;
     },

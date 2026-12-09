@@ -14,6 +14,7 @@ export type { DomShimGlobals } from "./global-scope.js";
 export type { ScrollIntoViewOptions } from "./idl/types.generated.js";
 export {
   buildDocument,
+  isDomNode,
   listModelContextTools,
   stopModelContextToolWatch,
   callModelContextTool,
@@ -21,11 +22,16 @@ export {
   setModelContextTaskScheduler,
   setControlValueAsUser,
   decodeHtmlBytes,
+  xmlDocumentFromHandle,
   parseUrlForNode,
   setWrapperSweepScheduler,
   setAnimationTaskScheduler,
+  resetInlineHandlerHydration,
   setInlineHandlerGate,
   detachedWrapperStats,
+  ACTIVATION_EVENT_TYPES,
+  activationListenerNodeIds,
+  setEventListenerGate,
   armKsOtel,
   ksSpan,
 } from "./index.js";

@@ -27,6 +27,7 @@ function fixture(t, failures) {
     `import { existsSync, readFileSync, writeFileSync } from "node:fs";
 const runs = existsSync("runs.txt") ? Number(readFileSync("runs.txt", "utf8")) + 1 : 1;
 writeFileSync("runs.txt", String(runs));
+writeFileSync("file-env.txt", process.env.KS_E2E_FILE ?? "");
 const failed = runs <= ${failures};
 const output = process.argv.find((arg) => arg.startsWith("--outputFile.json="));
 writeFileSync(output.slice("--outputFile.json=".length), JSON.stringify({
@@ -56,12 +57,13 @@ process.exit(failed ? 1 : 0);
     ],
     { cwd: root, encoding: "utf8", env: { ...process.env, BAZEL_BINDIR: "bazel-out/bin" } },
   );
-  return { result, out };
+  return { result, out, engine };
 }
 
 test("e2e files resolve Vitest and tests from the external engine directory", (t) => {
-  const { result, out } = fixture(t, 0);
+  const { result, out, engine } = fixture(t, 0);
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(engine, "file-env.txt"), "utf8"), TEST_FILE);
   const summary = JSON.parse(readFileSync(join(out, "file.json"), "utf8"));
   assert.equal(summary.file, TEST_FILE);
   assert.equal(summary.attempts, 1);

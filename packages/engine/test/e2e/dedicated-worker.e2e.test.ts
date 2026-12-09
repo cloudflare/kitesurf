@@ -73,7 +73,7 @@ test("a blob worker answers messages and sees a worker global", async ({ page })
   ]);
 });
 
-test("a data: worker runs, and importScripts throws", async ({ page }) => {
+test("a data: worker runs, and a relative importScripts URL is invalid there", async ({ page }) => {
   await setContent(page, "<p>x</p>");
   const reply = await page.evaluate(async () => {
     const source =
@@ -85,7 +85,153 @@ test("a data: worker runs, and importScripts throws", async ({ page }) => {
     worker.terminate();
     return data;
   });
-  expect(reply).toEqual([42, "NetworkError"]);
+  expect(reply).toEqual([42, "SyntaxError"]);
+});
+
+test("importScripts runs prefetched scripts in order, each time it is called", async ({ page }) => {
+  await setContent(page, "<p>x</p>");
+  const reply = await page.evaluate(async () => {
+    const blobUrl = (text: string) => URL.createObjectURL(new Blob([text]));
+    const a = blobUrl("var log = (self.log || []).concat('a'); function fromA() { return 'A'; }");
+    const b = blobUrl("log.push('b');");
+    const broken = blobUrl("var = ;");
+    const unnamed = blobUrl("log.push('unnamed');");
+    // nested calls late(), which its importer declares after the importScripts call.
+    const nested = blobUrl("self.fromNested = late();");
+    const importer = blobUrl(
+      `importScripts(${JSON.stringify(nested)}); function late() { return 'L'; }`,
+    );
+    const revoked = blobUrl("log.push('revoked');");
+    URL.revokeObjectURL(revoked);
+    const source = `
+      importScripts(${JSON.stringify(a)}, ${JSON.stringify(b)});
+      importScripts(${JSON.stringify(a)});
+      var errors = [];
+      try { importScripts(${JSON.stringify(broken)}); } catch (e) { errors.push(e.name); }
+      // A computed URL is never prefetched, so it fails like a script that did not load.
+      try { importScripts(${JSON.stringify(unnamed)} + ""); } catch (e) { errors.push(e.name); }
+      try { importScripts("http://[bad"); } catch (e) { errors.push(e.name); }
+      // A blob: URL cannot be a base, so a relative URL does not parse.
+      try { importScripts("lib.js"); } catch (e) { errors.push(e.name); }
+      // b runs before the script that failed to load stops the call.
+      try { importScripts(${JSON.stringify(b)}, ${JSON.stringify(revoked)}); } catch (e) { errors.push(e.name); }
+      importScripts(${JSON.stringify(importer)});
+      postMessage({ log: log, fromA: fromA(), fromNested: self.fromNested, errors: errors });`;
+    const worker = new Worker(blobUrl(source));
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({
+    log: ["a", "b", "a", "b"],
+    fromA: "A",
+    fromNested: "L",
+    errors: ["SyntaxError", "NetworkError", "SyntaxError", "SyntaxError", "NetworkError"],
+  });
+});
+
+test("only real importScripts calls are prefetched, and a deep script leaves the page", async ({
+  page,
+}) => {
+  await setContent(page, "<p id=x>alive</p>");
+  const reply = await page.evaluate(async () => {
+    const blobUrl = (text: string) => URL.createObjectURL(new Blob([text]));
+    const run = (source: string) =>
+      new Promise((resolve) => {
+        const worker = new Worker(blobUrl(source));
+        worker.onmessage = (e) => {
+          worker.terminate();
+          resolve(e.data);
+        };
+        worker.onerror = (e) => {
+          worker.terminate();
+          resolve(`error: ${e.message}`);
+        };
+      });
+    // A computed call loads only a script the scan prefetched, which shows what the scan found.
+    const urls = ["comment", "string", "regex"].map((name) => blobUrl(`log.push('${name}');`));
+    const mentions = `
+      // importScripts(${JSON.stringify(urls[0])})
+      var s = 'importScripts(${JSON.stringify(urls[1])})';
+      var re = /importScripts(${JSON.stringify(urls[2]).replace(/\//g, "\\/")})/;
+      var log = [];
+      var urls = ${JSON.stringify(urls)};
+      for (var i = 0; i < urls.length; i++) {
+        try { importScripts(urls[i] + ""); } catch (e) { log.push(e.name); }
+      }
+      postMessage(log);`;
+    const lib = blobUrl("self.lib = 1;");
+    // Deeper than Boa parses within its stack budget, within what V8 in the worker parses.
+    const depth = 500;
+    const deep = `
+      var nested = ${"(".repeat(depth)}1${")".repeat(depth)};
+      try { importScripts(${JSON.stringify(lib)}); postMessage([nested, self.lib]); }
+      catch (e) { postMessage([nested, e.name]); }`;
+    return { mentions: await run(mentions), deep: await run(deep) };
+  });
+  expect(reply).toEqual({
+    mentions: ["NetworkError", "NetworkError", "NetworkError"],
+    deep: [1, "NetworkError"],
+  });
+  expect(await page.evaluate(() => document.getElementById("x")?.textContent)).toBe("alive");
+});
+
+test("importScripts loads a cross-origin script no-cors and mutes its errors", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const base = "https://ks-alt.invalid/__fixtures/worker-import-nocors/";
+    const source = `
+      var reply = {};
+      importScripts(${JSON.stringify(base + "lib.js")});
+      reply.lib = self.noCors;
+      try { importScripts(${JSON.stringify(base + "broken.js")}); } catch (e) { reply.broken = e.name; }
+      postMessage(reply);`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({ lib: "lib", broken: "NetworkError" });
+});
+
+test("a redirected worker imports relative to its final URL", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const worker = new Worker(
+      "/__fixtures/cors-redirect?to=" +
+        encodeURIComponent("/__fixtures/worker-imports-dir/main.js"),
+    );
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+      worker.onerror = () => resolve("error");
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual("dir");
+});
+
+test("an http worker imports scripts relative to its own URL", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/worker-host.html", {
+    waitUntil: "domcontentloaded",
+  });
+  const reply = await page.evaluate(async () => {
+    const worker = new Worker("/__fixtures/worker-imports.js");
+    const data = await new Promise((resolve) => {
+      worker.onmessage = (e) => resolve(e.data);
+    });
+    worker.terminate();
+    return data;
+  });
+  expect(reply).toEqual({ lib: 42, nested: "boolean", order: ["lib", "nested"] });
 });
 
 test("an http worker loads from the page origin and fetches through the gateway", async ({
@@ -267,9 +413,10 @@ test("terminate and self.close free the slot for the next worker", async ({ page
       });
     const a = new Worker(blob("postMessage('a')"));
     const aSaid = await firstReply(a);
+    a.terminate();
     const b = new Worker(blob("postMessage('b')"));
     const bSaid = await firstReply(b);
-    a.terminate();
+    b.terminate();
     const c = new Worker(
       blob(
         "postMessage('c'); close(); postMessage('same task'); setTimeout(function () { postMessage('later task'); }, 0)",
@@ -285,7 +432,7 @@ test("terminate and self.close free the slot for the next worker", async ({ page
     d.terminate();
     return { aSaid, bSaid, cSaid, dSaid };
   });
-  expect(out).toEqual({ aSaid: "a", bSaid: "error", cSaid: ["c", "same task"], dSaid: "d" });
+  expect(out).toEqual({ aSaid: "a", bSaid: "b", cSaid: ["c", "same task"], dSaid: "d" });
 });
 
 test("uncaught worker errors fire error on the Worker unless the worker handles them", async ({
@@ -537,3 +684,106 @@ test("a worker created in an OOPIF reports to that frame", async ({ page }) => {
     message: "Failed to start worker: no isolate slot is free for this worker",
   });
 });
+
+test("workers past the budget wait for a slot and then run", async ({ page }) => {
+  await setContent(page, "<p>x</p>");
+  const result = await page.evaluate(async () => {
+    // Keep each worker alive via `onmessage` until explicitly terminated so the
+    // budget saturates and exercises the FIFO queue.
+    const source = "onmessage = () => {}; postMessage('up')";
+    const url = "data:text/javascript," + encodeURIComponent(source);
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const workers: Worker[] = [];
+    const replied = new Set<number>();
+    const errored = new Set<number>();
+    for (let index = 0; index < 4; index++) {
+      const worker = new Worker(url);
+      worker.onmessage = () => replied.add(index);
+      worker.onerror = () => errored.add(index);
+      workers.push(worker);
+    }
+    await wait(800);
+    const startedAtOnce = replied.size;
+    // Free a slot whenever a worker has answered, so the queued starts run.
+    for (let round = 0; round < 10 && replied.size < workers.length; round++) {
+      for (const [index, worker] of workers.entries()) {
+        if (replied.has(index)) worker.terminate();
+      }
+      await wait(600);
+    }
+    const total = replied.size;
+    for (const worker of workers) worker.terminate();
+    return { startedAtOnce, total, errored: errored.size };
+  });
+  // The platform allows four dynamic workers, so the reserves leave fewer than
+  // four for the page: the extras wait instead of failing.
+  expect(result.errored).toBe(0);
+  expect(result.startedAtOnce).toBeGreaterThan(0);
+  expect(result.startedAtOnce).toBeLessThan(4);
+  expect(result.total).toBe(4);
+}, 120_000);
+
+test("a queued worker receives buffered postMessage once a slot frees and times out if blocked", async ({
+  page,
+}) => {
+  await setContent(page, "<p>x</p>");
+  const result = await page.evaluate(async () => {
+    const aliveUrl =
+      "data:text/javascript," + encodeURIComponent("onmessage = () => {}; postMessage('up')");
+    const echoUrl =
+      "data:text/javascript," +
+      encodeURIComponent("onmessage = (e) => postMessage('echo:' + e.data);");
+    const a = new Worker(aliveUrl);
+    await new Promise<void>((resolve) => {
+      a.onmessage = () => resolve();
+    });
+    const queued = new Worker(echoUrl);
+    const echoed = new Promise<string>((resolve) => {
+      queued.onmessage = (e) => resolve(String(e.data));
+    });
+    queued.postMessage("ping");
+    a.terminate();
+    const gotEcho = await echoed;
+
+    // Now keep `queued` alive and ensure a new worker past the deadline errors cleanly.
+    const blocked = new Worker(aliveUrl);
+    const blockedErr = await new Promise<string>((resolve) => {
+      blocked.onerror = (e) => resolve(e.message || "error");
+      blocked.onmessage = () => resolve("started");
+    });
+    queued.terminate();
+    blocked.terminate();
+    return { gotEcho, blockedErr };
+  });
+  expect(result.gotEcho).toBe("echo:ping");
+  expect(result.blockedErr).toContain("no isolate slot is free");
+}, 60_000);
+
+test("idle reclaim waits until a worker finishes reading a fetch body", async ({ page }) => {
+  await page.goto("http://127.0.0.1:8787/__fixtures/policy-doc.html", {
+    waitUntil: "domcontentloaded",
+    timeout: 30_000,
+  });
+  const results = await page.evaluate(async () => {
+    const runWorker = (code: string) =>
+      new Promise<number>((resolve, reject) => {
+        const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+        const w = new Worker(url);
+        w.onmessage = (e) => resolve(Number(e.data));
+        w.onerror = (e) => reject(new Error(e.message));
+        setTimeout(
+          () => reject(new Error("worker closed before posting fetch body length")),
+          10_000,
+        );
+      });
+    const arrayBufferLen = await runWorker(
+      `fetch('/__fixtures/slow-red.png?ms=400').then(r => r.arrayBuffer()).then(b => postMessage(b.byteLength));`,
+    );
+    const pipeLen = await runWorker(
+      `fetch('/__fixtures/slow-red.png?ms=400').then(r => { let n = 0; return r.body.pipeTo(new WritableStream({ write(c) { n += c.byteLength; } })).then(() => postMessage(n)); });`,
+    );
+    return { arrayBufferLen, pipeLen };
+  });
+  expect(results.arrayBufferLen).toBeGreaterThan(0);
+  expect(results.pipeLen).toBe(results.arrayBufferLen);
+}, 60_000);

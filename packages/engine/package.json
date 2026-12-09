@@ -11,9 +11,9 @@
   },
   "scripts": {
     "prebuild": "bazel run //packages/engine:dev_build",
-    "dev": "pnpm run prebuild && MINIFLARE_WORKERD_V8_FLAGS=${MINIFLARE_WORKERD_V8_FLAGS:---expose-gc} wrangler dev --env local -c wrangler.jsonc -c test/fixtures-worker/wrangler.jsonc --port ${KITESURF_PORT:-8787} --inspector-port ${KITESURF_INSPECTOR_PORT:-9229}",
-    "dev:wpt": "pnpm run prebuild && MINIFLARE_WORKERD_V8_FLAGS=${MINIFLARE_WORKERD_V8_FLAGS:---expose-gc} wrangler dev --env local -c wrangler.jsonc -c test/fixtures-worker/wrangler.jsonc --port ${KITESURF_PORT:-8787} --inspector-port ${KITESURF_INSPECTOR_PORT:-9229}",
-    "dev:memprof": "pnpm --dir ../.. run build:wasm:memprof && MINIFLARE_WORKERD_V8_FLAGS=${MINIFLARE_WORKERD_V8_FLAGS:---expose-gc} wrangler dev --env local -c wrangler.jsonc -c test/fixtures-worker/wrangler.jsonc --port ${KITESURF_PORT:-8787} --inspector-port ${KITESURF_INSPECTOR_PORT:-9229}",
+    "dev": "pnpm run prebuild && MINIFLARE_WORKERD_V8_FLAGS=${MINIFLARE_WORKERD_V8_FLAGS:---no-flush-liftoff-code} wrangler dev --env local -c wrangler.jsonc -c test/fixtures-worker/wrangler.jsonc --port ${KITESURF_PORT:-8787} --inspector-port ${KITESURF_INSPECTOR_PORT:-9229}",
+    "dev:wpt": "pnpm run prebuild && MINIFLARE_WORKERD_V8_FLAGS=${MINIFLARE_WORKERD_V8_FLAGS:---no-flush-liftoff-code} wrangler dev --env local -c wrangler.jsonc -c test/fixtures-worker/wrangler.jsonc --port ${KITESURF_PORT:-8787} --inspector-port ${KITESURF_INSPECTOR_PORT:-9229}",
+    "dev:memprof": "pnpm --dir ../.. run build:wasm:memprof && MINIFLARE_WORKERD_V8_FLAGS=${MINIFLARE_WORKERD_V8_FLAGS:---no-flush-liftoff-code} wrangler dev --env local -c wrangler.jsonc -c test/fixtures-worker/wrangler.jsonc --port ${KITESURF_PORT:-8787} --inspector-port ${KITESURF_INSPECTOR_PORT:-9229}",
     "build": "pnpm run prebuild",
     "cf-typegen": "wrangler types -c wrangler.jsonc --include-runtime --no-strict-vars && wrangler types -c test/fixtures-worker/wrangler.jsonc --include-runtime --no-strict-vars test/fixtures-worker/worker-configuration.d.ts",
     "types": "pnpm run cf-typegen && tsc --noEmit && tsc --noEmit -p test/e2e/tsconfig.json && tsc --noEmit -p test/e2e/demos/tsconfig.json && tsc --noEmit -p test/fixtures-worker/tsconfig.json",
@@ -37,12 +37,12 @@
   },
   "devDependencies": {
     "@cloudflare/puppeteer": "1.1.0",
-    "@cloudflare/vitest-plugin": "^1.1.9",
+    "@cloudflare/vitest-plugin": "^1.9.2",
     "@types/node": "^25.6.2",
     "devtools-protocol": "^0.0.1669207",
-    "miniflare": "5.20260911.1-alpha",
+    "miniflare": "5.20261123.1-beta",
     "typescript": "^5.6.0",
     "vitest": "^4.1.12",
-    "wrangler": "^4.131.2"
+    "wrangler": "^4.168.0"
   }
 }

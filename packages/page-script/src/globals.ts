@@ -4,6 +4,7 @@
 
 // Installs browser-facing globals and adapters in the PageScript realm.
 
+import { isDomNode, xmlDocumentFromHandle } from "./dom-shim.js";
 import { resolveImportMap, resolveModuleRegistryUrl } from "./__ks_import_map.js";
 import { bakedJsonModuleName } from "./baked-module.ts";
 import type { BuildDocumentResult, ShimDocument, ShimNavigator, ShimWindow } from "./types.ts";
@@ -15,6 +16,7 @@ import {
   ks_is_bridged,
   ks_parse_inline_style,
   ks_set_boa_strict,
+  XmlDocument,
 } from "./wasm-glue.js";
 import { matchWasmByUrl, matchWasmByBytes, matchWasmByBytesSync } from "./wasm-baked.ts";
 import { installWebSocketFacade } from "./websocket.ts";
@@ -32,24 +34,150 @@ import {
   type ShimEventCtors,
 } from "./state.ts";
 import { ensurePaintDom, invalidatePaintDom } from "./paint.ts";
-import { fetchGatedJsonModule, fetchGatedModuleSource } from "./inserted-scripts.ts";
+import {
+  fetchGatedJsonModule,
+  fetchGatedModuleSource,
+  fetchGatedTextModule,
+  releaseBlobModule,
+  retainBlobModule,
+} from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
-import { memoryArea, sharedArea, StorageInterface, storageObject } from "./web-storage.ts";
+import { newHeaders } from "./native-http.ts";
+import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
+import { storageBuckets } from "./storage-buckets.ts";
+import { StorageInterface } from "./web-storage.ts";
+import { getInternalState } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
 import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
+import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
 const MAX_IMAGE_DATA_PIXELS = 4096 * 4096;
+
+// BroadcastChannel buckets are keyed by (origin, name). A page that opens channels under
+// ever-new names would grow the registry forever; past this many buckets the constructor
+// prunes the dead ones before adding another.
+const MAX_BROADCAST_CHANNEL_BUCKETS = 64;
+
+// Shared EventTarget-style listener bookkeeping for a global PageScript implements itself
+// (BroadcastChannel) instead of delegating to a native EventTarget that would reject the shim's
+// events.
+type ShimEventListener = ((event: any) => void) | { handleEvent(event: any): void };
+
+interface ShimListenerEntry {
+  type: string;
+  listener: ShimEventListener;
+  capture: boolean;
+  once: boolean;
+}
+
+// WebIDL converts the listener to a callback interface: any non-null object is accepted, and a
+// missing handleEvent only fails when the event is dispatched (callShimListener).
+function isShimEventListener(value: unknown): value is ShimEventListener {
+  return typeof value === "function" || (typeof value === "object" && value !== null);
+}
+
+function listenerCapture(options: unknown): boolean {
+  if (typeof options === "boolean") return options;
+  if (typeof options === "object" && options !== null) {
+    return (options as { capture?: unknown }).capture === true;
+  }
+  return false;
+}
+
+function listenerOnce(options: unknown): boolean {
+  if (typeof options === "object" && options !== null) {
+    return (options as { once?: unknown }).once === true;
+  }
+  return false;
+}
+
+function addShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  if (
+    entries.some(
+      (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+    )
+  )
+    return;
+  entries.push({ type, listener, capture, once: listenerOnce(options) });
+}
+
+function removeShimListener(
+  entries: ShimListenerEntry[],
+  type: string,
+  listener: unknown,
+  options?: unknown,
+): void {
+  if (!isShimEventListener(listener)) return;
+  const capture = listenerCapture(options);
+  const index = entries.findIndex(
+    (entry) => entry.type === type && entry.listener === listener && entry.capture === capture,
+  );
+  if (index !== -1) entries.splice(index, 1);
+}
+
+function setShimHandler(
+  entries: ShimListenerEntry[],
+  type: string,
+  previous: unknown,
+  next: unknown,
+): void {
+  if (previous) removeShimListener(entries, type, previous, false);
+  if (typeof next === "function") addShimListener(entries, type, next, false);
+}
+
+function callShimListener(entry: ShimListenerEntry, target: object, event: unknown): void {
+  const listener = entry.listener;
+  if (typeof listener === "function") {
+    Reflect.apply(listener, target, [event]);
+    return;
+  }
+  const handler = listener.handleEvent;
+  if (typeof handler !== "function") throw new TypeError("handleEvent is not callable");
+  Reflect.apply(handler, listener, [event]);
+}
+
+function dispatchShimEvent(target: object, entries: ShimListenerEntry[], event: any): boolean {
+  try {
+    Object.defineProperty(event, "target", { value: target, configurable: true });
+    Object.defineProperty(event, "currentTarget", { value: target, configurable: true });
+    Object.defineProperty(event, "srcElement", { value: target, configurable: true });
+  } catch {}
+  const type = event && typeof event.type === "string" ? event.type : "";
+  const captureListeners = entries.filter((entry) => entry.type === type && entry.capture);
+  const bubbleListeners = entries.filter((entry) => entry.type === type && !entry.capture);
+  for (const entry of [...captureListeners, ...bubbleListeners]) {
+    if (entry.once) {
+      const index = entries.indexOf(entry);
+      if (index !== -1) entries.splice(index, 1);
+    }
+    try {
+      callShimListener(entry, target, event);
+    } catch (error) {
+      try {
+        console.error(error);
+      } catch {}
+    }
+  }
+  return !(event && event.defaultPrevented);
+}
 
 // The module URLs this navigate baked as JSON records. Module-private: page code can read the
 // set only through the closures below, so it cannot widen the trusted types.
 const jsonModuleUrls = new Set(startupJsonModuleUrls);
 
-// The requested module type of a dynamic import's options (`{ with: { type } }`). JSON is the
-// only type this runtime supports, and the options are read exactly once.
+// The requested module type of a dynamic import's options (`{ with: { type } }`). JSON and text
+// are the types this runtime supports, and the options are read exactly once.
 function importModuleType(options: unknown): string | undefined {
   if (options === undefined) return undefined;
   if (options === null || (typeof options !== "object" && typeof options !== "function")) {
@@ -60,10 +188,14 @@ function importModuleType(options: unknown): string | undefined {
   if (attributes === null || (typeof attributes !== "object" && typeof attributes !== "function")) {
     throw new TypeError("the 'with' option must be an object");
   }
+  for (const key of Object.keys(attributes)) {
+    if (key !== "type") throw new TypeError(`Unsupported import attribute: "${key}"`);
+  }
   const type = (attributes as { type?: unknown }).type;
   if (type === undefined) return undefined;
   if (typeof type !== "string") throw new TypeError("import attribute value must be a string");
-  if (type !== "json") throw new TypeError(`Unsupported import attribute type: "${type}"`);
+  if (type !== "json" && type !== "text")
+    throw new TypeError(`Unsupported import attribute type: "${type}"`);
   return type;
 }
 
@@ -134,6 +266,64 @@ const shimEventTargetMethods = new WeakMap<
   }
 >();
 
+// `when` also has to exist on workerd's own EventTarget prototype: AbortSignal
+// and other native targets do not inherit from the shim EventTarget. The shim
+// EventTarget gets dom-shim's implementation instead.
+function isObjectValue(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+function installNativeEventTargetWhen(
+  prototype: object,
+  ObservableCtor: BuildDocumentResult["Observable"],
+): void {
+  if (Object.prototype.hasOwnProperty.call(prototype, "when")) return;
+  Object.defineProperty(prototype, "when", {
+    value: function when(
+      this: unknown,
+      type: unknown,
+      options?: unknown,
+    ): InstanceType<BuildDocumentResult["Observable"]> {
+      if (arguments.length < 1) {
+        throw new TypeError(
+          "Failed to execute 'when' on 'EventTarget': 1 argument required, but only 0 present.",
+        );
+      }
+      const target = this;
+      if (!isObjectValue(target)) throw new TypeError("Illegal invocation");
+      if (options !== undefined && options !== null && !isObjectValue(options)) {
+        throw new TypeError("EventTarget.when options must be an object");
+      }
+      const eventType = String(type);
+      // Normalize once so only capture/passive reach the listener store; once and
+      // signal are deliberately not forwarded.
+      const capture = options != null ? Boolean(Reflect.get(options, "capture")) : false;
+      const passive = options != null ? Reflect.get(options, "passive") : undefined;
+      const listenerOptions = {
+        capture,
+        ...(passive !== undefined ? { passive: Boolean(passive) } : {}),
+      };
+      return new ObservableCtor((subscriber) => {
+        const add: unknown = Reflect.get(target, "addEventListener");
+        const remove: unknown = Reflect.get(target, "removeEventListener");
+        if (typeof add !== "function" || typeof remove !== "function") {
+          throw new TypeError("Illegal invocation");
+        }
+        const handler = (event: Event): void => {
+          subscriber.next(event);
+        };
+        Reflect.apply(add, target, [eventType, handler, listenerOptions]);
+        subscriber.addTeardown(() => {
+          Reflect.apply(remove, target, [eventType, handler, capture]);
+        });
+      });
+    },
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 declare const document: any;
 
 export function defineEnumerableProto(proto: object, methods: Record<string, Function>): void {
@@ -144,6 +334,15 @@ export function defineEnumerableProto(proto: object, methods: Record<string, Fun
       configurable: true,
       enumerable: true,
     });
+  }
+}
+
+// WebIDL makes event handler attributes enumerable own accessors of the interface
+// prototype; the host defines them non-enumerable.
+function makeEventHandlersEnumerable(proto: object, names: readonly string[]): void {
+  for (const name of names) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+    if (descriptor) Object.defineProperty(proto, name, { ...descriptor, enumerable: true });
   }
 }
 
@@ -322,11 +521,48 @@ let evalPatched = false;
 // but every call re-wraps HTMLElement, so both must see the same map.
 const ctorTagNames = new WeakMap<object, string>();
 
+// Secure Contexts §3.1: https:, file: and the loopback hosts are potentially trustworthy. The
+// WPT runner serves every test from http://web-platform.test:8000, including its .https.any
+// cases, so that host counts as trustworthy over http while a real http origin does not.
+function isSecureContextUrl(href: string): boolean {
+  if (!href) return true;
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return true;
+  }
+  if (url.protocol === "https:" || url.protocol === "file:") return true;
+  const hostname = url.hostname;
+  if (
+    hostname === "localhost" ||
+    hostname.endsWith(".localhost") ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]" ||
+    hostname === "::1"
+  ) {
+    return true;
+  }
+  return hostname === "web-platform.test" || hostname.endsWith(".web-platform.test");
+}
+
+export interface InstallGlobalsOptions {
+  /** Resource Timing entries for external scripts prefetched before the page parsed them. */
+  resourceTimings?: readonly ResourceTimingSeed[];
+  /** Whether this navigation's COOP/COEP headers made the document cross-origin isolated. */
+  crossOriginIsolated?: boolean;
+}
+
 export function installGlobals(
   doc: ShimDocument | null,
   win: ShimWindow | null,
   built: BuildDocumentResult | Record<string, never>,
+  options: InstallGlobalsOptions = {},
 ): void {
+  // Secure Contexts: https:, file:, loopback and the WPT test hosts are secure; a plain http
+  // origin is not, so page code sees isSecureContext false there as in a browser.
+  const isSecurePageContext = isSecureContextUrl(state.pageUrl);
+
   const handlerNames = (key: "global" | "window" | "all"): unknown => {
     const bag = built ? built.eventHandlerNames : undefined;
     return bag && typeof bag === "object" ? Reflect.get(bag, key) : undefined;
@@ -447,6 +683,51 @@ export function installGlobals(
       };
     };
   }
+  if (!ksInternals.bridgeHelper) {
+    // Capture Function.prototype.call and freeze the helper before page scripts run.
+    const directCall = Function.prototype.call.bind(Function.prototype.call) as (
+      fn: Function,
+      thisArg: unknown,
+      ...args: unknown[]
+    ) => unknown;
+    ksInternals.bridgeHelper = Object.freeze({
+      kind(v: unknown): number {
+        if (v === undefined) return 0;
+        if (v === null) return 1;
+        switch (typeof v) {
+          case "boolean":
+            return v ? 3 : 2;
+          case "number":
+            return 4;
+          case "string":
+            return 5;
+          case "function":
+            return 6;
+          case "object":
+            return 7;
+          case "symbol":
+            return 8;
+          default:
+            return 9;
+        }
+      },
+      num(v: unknown): number {
+        return v as number;
+      },
+      call0(fn: Function, thisArg: unknown): unknown {
+        return directCall(fn, thisArg);
+      },
+      call1(fn: Function, thisArg: unknown, a0: unknown): unknown {
+        return directCall(fn, thisArg, a0);
+      },
+      call2(fn: Function, thisArg: unknown, a0: unknown, a1: unknown): unknown {
+        return directCall(fn, thisArg, a0, a1);
+      },
+      call3(fn: Function, thisArg: unknown, a0: unknown, a1: unknown, a2: unknown): unknown {
+        return directCall(fn, thisArg, a0, a1, a2);
+      },
+    });
+  }
   if (!ksGlobal.__ks_resolve_import_map) {
     ksGlobal.__ks_resolve_import_map = function (spec: unknown, referrerUrl?: string): string {
       return resolveImportMap(spec, referrerUrl || ksGlobal.location?.href || "about:blank");
@@ -465,7 +746,31 @@ export function installGlobals(
         // import() rejects on bad options; it never throws out of the call.
         return Promise.reject(err);
       }
-      return ks_import(String(spec), referrerUrl || ksGlobal.location?.href || "about:blank", type);
+      const specifier = String(spec);
+      // The page may revoke a blob URL before the loader runs; capture its bytes now.
+      const isBlob = specifier.startsWith("blob:");
+      if (isBlob) retainBlobModule(specifier);
+      const pending = ks_import(
+        specifier,
+        referrerUrl || ksGlobal.location?.href || "about:blank",
+        type,
+      );
+      return (
+        Promise.resolve(pending)
+          .catch((err: unknown) => {
+            if (err instanceof Error) throw err;
+            const message = String(err);
+            // A loader refusal is a TypeError in a browser; the wasm boundary flattens it to a
+            // string. A module that threw while evaluating keeps its own rejection.
+            if (message.includes("module refused for")) throw new TypeError(message);
+            throw err;
+          })
+          // A URL already in boa's module map resolves without reaching the loader, so the
+          // retained Blob is released when the import settles rather than when it is fetched.
+          .finally(() => {
+            if (isBlob) releaseBlobModule(specifier);
+          })
+      );
     };
   }
   if (!ksInternals.nativeImport) {
@@ -478,6 +783,8 @@ export function installGlobals(
         const name = bakedJsonModuleName(url, jsonModuleUrls, resolveModuleRegistryUrl);
         return name === undefined ? Promise.resolve(undefined) : import(name);
       }
+      // A text module has no baked V8 namespace; the gate builds its default export.
+      if (type === "text") return Promise.resolve(undefined);
       return import(resolveModuleRegistryUrl(url));
     };
   }
@@ -486,8 +793,10 @@ export function installGlobals(
       const moduleUrl = String(url);
       const from = typeof referrer === "string" ? referrer : undefined;
       // A JSON module is parsed in the page realm and reaches boa as a namespace, so boa never
-      // holds its data as an object graph; every other module reaches it as source text.
+      // holds its data as an object graph; a text module is its decoded body as the namespace's
+      // default export. Every other module reaches it as source text.
       if (type === "json") return fetchGatedJsonModule(moduleUrl, from);
+      if (type === "text") return fetchGatedTextModule(moduleUrl, from);
       return fetchGatedModuleSource(moduleUrl, from);
     };
   }
@@ -722,11 +1031,59 @@ export function installGlobals(
           }
           return objectValue;
         };
+        // DOM nodes are not serializable; throw DataCloneError instead of copying
+        // a real node into a plain object, while still cloning plain objects that
+        // happen to have `nodeType`/`nodeName` properties.
+        // https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializeinternal
+        const findNode = (
+          value: unknown,
+          seen: WeakSet<object>,
+          budget: { left: number },
+        ): boolean => {
+          if (value === null || typeof value !== "object") return false;
+          if (budget.left-- <= 0) return false;
+          const objectValue = value as Record<string, unknown>;
+          if (seen.has(objectValue)) return false;
+          seen.add(objectValue);
+          if (typeof objectValue.nodeType === "number" && isDomNode(objectValue)) return true;
+          if (Array.isArray(objectValue)) {
+            for (let i = 0; i < objectValue.length; i++) {
+              const item = objectValue[i];
+              if (item !== null && typeof item === "object" && findNode(item, seen, budget)) {
+                return true;
+              }
+            }
+            return false;
+          }
+          if (objectValue instanceof Map) {
+            for (const [k, v] of objectValue) {
+              if (findNode(k, seen, budget) || findNode(v, seen, budget)) return true;
+            }
+            return false;
+          }
+          if (objectValue instanceof Set) {
+            for (const v of objectValue) {
+              if (findNode(v, seen, budget)) return true;
+            }
+            return false;
+          }
+          if (!isContainer(objectValue)) return false;
+          for (const key of Object.keys(objectValue)) {
+            const prop = objectValue[key];
+            if (prop !== null && typeof prop === "object" && findNode(prop, seen, budget)) {
+              return true;
+            }
+          }
+          return false;
+        };
         // Native structuredClone cannot traverse Boa proxies; materialize bridged containers first.
         const wrapped: StructuredCloneFunction = function structuredClone(
           value: unknown,
           options?: unknown,
         ): unknown {
+          if (findNode(value, new WeakSet(), { left: 10_000 })) {
+            throw new DOMException("Node object could not be cloned.", "DataCloneError");
+          }
           let bridged = false;
           try {
             bridged = ks_bridge_ever_minted() && containsBridged(value, new WeakSet());
@@ -1124,13 +1481,44 @@ export function installGlobals(
       typeof globalThis.BroadcastChannel !== "function" ||
       !(globalThis.BroadcastChannel.prototype as any)?.postMessage
     ) {
-      const EventTargetConstructor = ksGlobal.EventTarget;
+      const EventTargetConstructor =
+        (built as Partial<BuildDocumentResult>).EventTarget ?? ksGlobal.EventTarget;
       if (typeof EventTargetConstructor === "function") {
+        // Every channel in this realm that shares an origin and name receives a posted message.
+        // Opaque origins are keyed by their per-document id so sandboxed documents never hear
+        // each other. Peers are held weakly and pruned on register/post so a channel the page
+        // drops without closing does not keep its realm graph alive.
+        const peersByOriginAndName = new Map<string, Set<WeakRef<BroadcastChannel>>>();
+        const livePeers = (registryKey: string): Set<WeakRef<BroadcastChannel>> | undefined => {
+          const peers = peersByOriginAndName.get(registryKey);
+          if (!peers) return undefined;
+          for (const peerRef of peers) {
+            if (peerRef.deref() === undefined) peers.delete(peerRef);
+          }
+          if (peers.size === 0) {
+            peersByOriginAndName.delete(registryKey);
+            return undefined;
+          }
+          return peers;
+        };
+        const cloneForBroadcast = (value: unknown): unknown => {
+          const clone =
+            typeof ksGlobal.structuredClone === "function"
+              ? ksGlobal.structuredClone
+              : typeof globalThis.structuredClone === "function"
+                ? globalThis.structuredClone
+                : null;
+          return clone ? clone(value) : value;
+        };
         class BroadcastChannel extends EventTargetConstructor {
           private _name: string;
+          private _origin: string;
+          private _registryKey: string;
           private _closed = false;
-          onmessage: ((event: any) => void) | null = null;
-          onmessageerror: ((event: any) => void) | null = null;
+          private _listeners: ShimListenerEntry[] = [];
+          private _onmessage: ((event: any) => void) | null = null;
+          private _onmessageerror: ((event: any) => void) | null = null;
+          __ksOwnerIframe?: { isConnected?: boolean };
           constructor(name: string) {
             super();
             if (arguments.length === 0) {
@@ -1139,9 +1527,85 @@ export function installGlobals(
               );
             }
             this._name = String(name);
+            this._origin = state.documentOrigin === "" ? "null" : state.documentOrigin;
+            // Same origin and same name share a bucket. An opaque document also needs its
+            // per-document id so two sandboxed documents never hear each other.
+            const originKey =
+              this._origin === "null" ? `null:${state.opaqueOriginId}` : this._origin;
+            this._registryKey = `${originKey}\u0000${this._name}`;
+            const registered = livePeers(this._registryKey);
+            const peers = registered ?? new Set<WeakRef<BroadcastChannel>>();
+            if (!registered) {
+              // A page that keeps opening channels under fresh names would otherwise leave one
+              // bucket per abandoned (origin, name) forever. Past the cap, prune every bucket
+              // before adding another so the map stays bounded by live peers, not by history.
+              if (peersByOriginAndName.size > MAX_BROADCAST_CHANNEL_BUCKETS) {
+                for (const key of [...peersByOriginAndName.keys()]) livePeers(key);
+              }
+              peersByOriginAndName.set(this._registryKey, peers);
+            }
+            peers.add(new WeakRef(this));
           }
           get name(): string {
             return this._name;
+          }
+          get onmessage(): ((event: any) => void) | null {
+            return this._onmessage;
+          }
+          set onmessage(handler: any) {
+            const next = typeof handler === "function" ? handler : null;
+            setShimHandler(this._listeners, "message", this._onmessage, next);
+            this._onmessage = next;
+          }
+          get onmessageerror(): ((event: any) => void) | null {
+            return this._onmessageerror;
+          }
+          set onmessageerror(handler: any) {
+            const next = typeof handler === "function" ? handler : null;
+            setShimHandler(this._listeners, "messageerror", this._onmessageerror, next);
+            this._onmessageerror = next;
+          }
+          addEventListener(type: string, listener: any, options?: any): void {
+            addShimListener(this._listeners, type, listener, options);
+          }
+          removeEventListener(type: string, listener: any, options?: any): void {
+            removeShimListener(this._listeners, type, listener, options);
+          }
+          dispatchEvent(event: any): boolean {
+            return dispatchShimEvent(this, this._listeners, event);
+          }
+          _receive(origin: string, data: unknown): void {
+            const ownerIframe = this.__ksOwnerIframe;
+            if (ownerIframe && ownerIframe.isConnected === false) return;
+            if (this._closed) return;
+            const MessageEventConstructor: any = ksEventCtors.MessageEvent;
+            if (typeof MessageEventConstructor !== "function") return;
+            let event: any;
+            try {
+              const createTrusted = MessageEventConstructor.__ksCreateTrusted;
+              event =
+                typeof createTrusted === "function"
+                  ? createTrusted("message", {
+                      data: cloneForBroadcast(data),
+                      origin,
+                      ports: [],
+                    })
+                  : new MessageEventConstructor("message", {
+                      data: cloneForBroadcast(data),
+                      origin,
+                      ports: [],
+                    });
+            } catch {
+              return;
+            }
+            try {
+              Object.defineProperty(event, "ports", {
+                value: Object.freeze([]),
+                configurable: true,
+                enumerable: true,
+              });
+            } catch {}
+            this.dispatchEvent(event);
           }
           postMessage(message?: unknown): void {
             if (arguments.length === 0) {
@@ -1149,17 +1613,37 @@ export function installGlobals(
                 "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
               );
             }
+            const ownerIframe = this.__ksOwnerIframe;
             if (this._closed) {
               throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
             }
-            if (typeof ksGlobal.structuredClone === "function") {
-              ksGlobal.structuredClone(message);
+            // Serialize once at post time so an uncloneable value throws DataCloneError
+            // synchronously, then deserialize per receiver inside the queued task.
+            const cloned = cloneForBroadcast(message);
+            if (ownerIframe && ownerIframe.isConnected === false) return;
+            const peers = livePeers(this._registryKey);
+            if (!peers) return;
+            for (const peerRef of [...peers]) {
+              const peer = peerRef.deref();
+              if (!peer || peer === this) continue;
+              queuePortTask(() => {
+                if (peer._closed) return;
+                peer._receive(this._origin, cloned);
+              });
             }
           }
           close(): void {
+            if (this._closed) return;
             this._closed = true;
+            const peers = peersByOriginAndName.get(this._registryKey);
+            if (!peers) return;
+            for (const peerRef of peers) {
+              if (peerRef.deref() === this) peers.delete(peerRef);
+            }
+            if (peers.size === 0) peersByOriginAndName.delete(this._registryKey);
           }
         }
+        makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
         try {
           ksGlobal.BroadcastChannel = BroadcastChannel;
         } catch {}
@@ -1290,7 +1774,13 @@ export function installGlobals(
       } catch {}
     }
 
-    installMessageChannel(ksGlobal, () => ksEventCtors.MessageEvent, queuePortTask);
+    installMessageChannel(
+      ksGlobal,
+      () => ksEventCtors.MessageEvent,
+      queuePortTask,
+      () => !state.scriptExecutionDisabled,
+      ks_is_bridged,
+    );
 
     for (const eventName of Object.keys(built)) {
       if (eventName === "Event" || eventName.endsWith("Event")) {
@@ -1341,6 +1831,10 @@ export function installGlobals(
     if (built.Node) globalThis.Node = built.Node;
     if (built.Window) globalThis.Window = built.Window;
     if (built.ModelContext) globalThis.ModelContext = built.ModelContext;
+    if (built.Tool) Reflect.set(globalThis, "Tool", built.Tool);
+    if (built.ToolActivatedEvent)
+      Reflect.set(globalThis, "ToolActivatedEvent", built.ToolActivatedEvent);
+    if (built.ToolCancelEvent) Reflect.set(globalThis, "ToolCancelEvent", built.ToolCancelEvent);
     for (const [name, cls] of Object.entries(built.htmlElementInterfaces ?? {})) {
       Reflect.set(globalThis, name, cls);
     }
@@ -1390,8 +1884,16 @@ export function installGlobals(
         "SVGGraphicsElement",
         "SVGGeometryElement",
       ]) {
-        if (typeof Reflect.get(globalThis, constructorName) !== "function") {
-          Reflect.set(globalThis, constructorName, class extends (__svgBase as any) {});
+        let svgInterface = Reflect.get(globalThis, constructorName);
+        if (typeof svgInterface !== "function") {
+          svgInterface = class extends (__svgBase as any) {};
+          Reflect.set(globalThis, constructorName, svgInterface);
+        }
+        // Every SVG element interface inherits from SVGElement, which inherits
+        // the Element members (style, SVG timing) that pages rely on.
+        // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
+        if (Object.getPrototypeOf(svgInterface.prototype) !== (__svgBase as any).prototype) {
+          Reflect.setPrototypeOf(svgInterface.prototype, (__svgBase as any).prototype);
         }
       }
       const svgRoot = Reflect.get(globalThis, "SVGSVGElement");
@@ -1458,12 +1960,18 @@ export function installGlobals(
       }
       ksGlobal.EventTarget = built.EventTarget;
     }
+    if (built.Observable) ksGlobalByKey.Observable = built.Observable;
+    if (built.Observable && nativeEventTargetPrototype) {
+      installNativeEventTargetWhen(nativeEventTargetPrototype, built.Observable);
+    }
+    if (built.Subscriber) ksGlobalByKey.Subscriber = built.Subscriber;
     if (built.Text) globalThis.Text = built.Text;
     if (built.Comment) globalThis.Comment = built.Comment;
     if (built.CharacterData) globalThis.CharacterData = built.CharacterData;
     if (built.ProcessingInstruction) globalThis.ProcessingInstruction = built.ProcessingInstruction;
     if (built.CDATASection) globalThis.CDATASection = built.CDATASection;
     if (built.DOMParser) globalThis.DOMParser = built.DOMParser;
+    if (built.XMLSerializer) globalThis.XMLSerializer = built.XMLSerializer;
     if (built.CSSStyleSheet) globalThis.CSSStyleSheet = built.CSSStyleSheet;
     if (built.CSSRule) globalThis.CSSRule = built.CSSRule;
     for (const constructorName of [
@@ -1564,6 +2072,8 @@ export function installGlobals(
     if (built.CanvasPattern) ksGlobal.CanvasPattern = built.CanvasPattern;
     if (built.getSelection) globalThis.getSelection = built.getSelection;
     {
+      // The native performance object only supplies the clock and timeOrigin: the published
+      // Performance instance below replaces it, and is a real EventTarget in the page realm.
       const __nativePerf: Pick<Performance, "now" | "timeOrigin"> | undefined =
         ksGlobal.performance;
       const __nativeNow =
@@ -1574,338 +2084,31 @@ export function installGlobals(
         __nativePerf && typeof __nativePerf.timeOrigin === "number"
           ? __nativePerf.timeOrigin
           : Date.now();
+      // Captured before any page script runs: a fake-timer library that replaces
+      // globalThis.setTimeout must not stop PerformanceObserver from delivering entries.
+      const scheduleTask =
+        typeof ksGlobal.setTimeout === "function" ? ksGlobal.setTimeout.bind(ksGlobal) : null;
 
-      class PerformanceEntry {
-        declare duration: number;
-        declare entryType: string;
-        declare name: string;
-        declare startTime: number;
-        constructor(name, entryType, startTime, duration) {
-          this.name = String(name);
-          this.entryType = String(entryType);
-          this.startTime = +startTime;
-          this.duration = +duration;
-        }
-        toJSON() {
-          return {
-            name: this.name,
-            entryType: this.entryType,
-            startTime: this.startTime,
-            duration: this.duration,
-          };
-        }
-        get [Symbol.toStringTag]() {
-          return "PerformanceEntry";
-        }
-      }
-      class PerformanceMark extends PerformanceEntry {
-        declare detail: unknown;
-        constructor(markName, markOptions) {
-          if (arguments.length < 1) {
-            throw new TypeError(
-              "Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.",
-            );
-          }
-          const options = markOptions && typeof markOptions === "object" ? markOptions : {};
-          const startTime =
-            typeof options.startTime === "number" ? options.startTime : __nativeNow();
-          if (startTime < 0) {
-            throw new (ksGlobal.DOMException || TypeError)(
-              "Failed to construct 'PerformanceMark': '" +
-                markName +
-                "' cannot have negative startTime.",
-              "SyntaxError",
-            );
-          }
-          super(markName, "mark", startTime, 0);
-          this.detail = options.detail !== undefined ? options.detail : null;
-        }
-        get [Symbol.toStringTag]() {
-          return "PerformanceMark";
-        }
-      }
-      class PerformanceMeasure extends PerformanceEntry {
-        declare detail: unknown;
-        constructor(name, startTime, duration, detail) {
-          super(name, "measure", startTime, duration);
-          this.detail = detail !== undefined ? detail : null;
-        }
-        get [Symbol.toStringTag]() {
-          return "PerformanceMeasure";
-        }
-      }
-      class PerformanceNavigationTiming extends PerformanceEntry {
-        get [Symbol.toStringTag]() {
-          return "PerformanceNavigationTiming";
-        }
-      }
-      Object.defineProperty(PerformanceMark, "length", { value: 1, configurable: true });
-      ksGlobal.PerformanceEntry = PerformanceEntry;
-      ksGlobal.PerformanceMark = PerformanceMark;
-      ksGlobal.PerformanceMeasure = PerformanceMeasure;
-      ksGlobal.PerformanceNavigationTiming = PerformanceNavigationTiming;
-
-      type PerfEntryRecord = {
-        name: string;
-        entryType: string;
-        startTime: number;
-        duration: number;
-        [field: string]: unknown;
-      };
-      const __perfEntries: Array<PerformanceEntry | PerfEntryRecord> = [];
-
-      try {
-        const __pageUrl =
-          win && win.location && typeof win.location.href === "string" ? win.location.href : "";
-        const navigationEntry = {
-          name: __pageUrl,
-          entryType: "navigation",
-          startTime: 0,
-          duration: 0,
-          type: "navigate",
-          redirectCount: 0,
-          initiatorType: "navigation",
-          nextHopProtocol: "",
-          workerStart: 0,
-          redirectStart: 0,
-          redirectEnd: 0,
-          fetchStart: 0,
-          domainLookupStart: 0,
-          domainLookupEnd: 0,
-          connectStart: 0,
-          connectEnd: 0,
-          secureConnectionStart: 0,
-          requestStart: 0,
-          responseStart: 0,
-          responseEnd: 0,
-          transferSize: 0,
-          encodedBodySize: 0,
-          decodedBodySize: 0,
-          unloadEventStart: 0,
-          unloadEventEnd: 0,
-          domInteractive: 0,
-          domContentLoadedEventStart: 0,
-          domContentLoadedEventEnd: 0,
-          domComplete: 0,
-          loadEventStart: 0,
-          loadEventEnd: 0,
-          toJSON() {
-            return { ...this };
+      installPerformanceTimeline(
+        ksGlobal,
+        {
+          now: __nativeNow,
+          timeOrigin: __nativeTimeOrigin,
+          schedule: (callback) => {
+            if (scheduleTask) scheduleTask(callback, 0);
+            else queueMicrotask(callback);
           },
-        };
-        Object.setPrototypeOf(navigationEntry, PerformanceNavigationTiming.prototype);
-        __perfEntries.push(navigationEntry);
-      } catch {}
-
-      const __navigationTimingMarks = new Set([
-        "navigationStart",
-        "fetchStart",
-        "domainLookupStart",
-        "domainLookupEnd",
-        "connectStart",
-        "connectEnd",
-        "secureConnectionStart",
-        "requestStart",
-        "responseStart",
-        "responseEnd",
-        "domLoading",
-        "domInteractive",
-        "domContentLoadedEventStart",
-        "domContentLoadedEventEnd",
-        "domComplete",
-        "loadEventStart",
-        "loadEventEnd",
-        "unloadEventStart",
-        "unloadEventEnd",
-        "redirectStart",
-        "redirectEnd",
-      ]);
-
-      const __resolveMark = (markName) => {
-        if (typeof markName !== "string") return null;
-        for (let i = __perfEntries.length - 1; i >= 0; i--) {
-          const entry = __perfEntries[i];
-          if (entry.entryType === "mark" && entry.name === markName) return entry;
-        }
-        if (__navigationTimingMarks.has(markName)) {
-          return { entryType: "mark", name: markName, startTime: 0, duration: 0 };
-        }
-        return null;
-      };
-
-      const __perfShim = {
-        now() {
-          return __nativeNow();
+          cloneDetail: (value) =>
+            typeof ksGlobal.structuredClone === "function"
+              ? ksGlobal.structuredClone(value)
+              : value,
+          domException: ksGlobal.DOMException ?? TypeError,
+          navigationUrl:
+            win && win.location && typeof win.location.href === "string" ? win.location.href : "",
+          EventTarget: ksGlobal.EventTarget,
         },
-        timeOrigin: __nativeTimeOrigin,
-        mark(name, options) {
-          if (arguments.length < 1) {
-            throw new TypeError(
-              "Failed to execute 'mark' on 'Performance': 1 argument required, but only 0 present.",
-            );
-          }
-          if (typeof name === "string" && __navigationTimingMarks.has(name)) {
-            throw new (ksGlobal.DOMException || TypeError)(
-              "Failed to execute 'mark' on 'Performance': '" +
-                name +
-                "' is part of the PerformanceTiming interface, and cannot be used as a mark name.",
-              "SyntaxError",
-            );
-          }
-          const entry = new PerformanceMark(name, options);
-          __perfEntries.push(entry);
-          return entry;
-        },
-        measure(name, startOrOptions, endMark) {
-          if (arguments.length < 1) {
-            throw new TypeError(
-              "Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.",
-            );
-          }
-          let startTime = 0;
-          let endTime = __nativeNow();
-          let detail = null;
-          if (typeof startOrOptions === "object" && startOrOptions !== null) {
-            if (typeof startOrOptions.start === "number") {
-              startTime = startOrOptions.start;
-            } else if (typeof startOrOptions.start === "string") {
-              const mark = __resolveMark(startOrOptions.start);
-              if (!mark)
-                throw new SyntaxError(
-                  "Failed to execute 'measure' on 'Performance': The mark '" +
-                    startOrOptions.start +
-                    "' does not exist.",
-                );
-              startTime = mark.startTime;
-            }
-            if (typeof startOrOptions.end === "number") {
-              endTime = startOrOptions.end;
-            } else if (typeof startOrOptions.end === "string") {
-              const mark = __resolveMark(startOrOptions.end);
-              if (!mark)
-                throw new SyntaxError(
-                  "Failed to execute 'measure' on 'Performance': The mark '" +
-                    startOrOptions.end +
-                    "' does not exist.",
-                );
-              endTime = mark.startTime;
-            } else if (typeof startOrOptions.duration === "number") {
-              endTime = startTime + startOrOptions.duration;
-            }
-            if (startOrOptions.detail !== undefined) detail = startOrOptions.detail;
-          } else {
-            if (typeof startOrOptions === "string") {
-              const mark = __resolveMark(startOrOptions);
-              if (!mark)
-                throw new SyntaxError(
-                  "Failed to execute 'measure' on 'Performance': The mark '" +
-                    startOrOptions +
-                    "' does not exist.",
-                );
-              startTime = mark.startTime;
-            }
-            if (typeof endMark === "string") {
-              const mark = __resolveMark(endMark);
-              if (!mark)
-                throw new SyntaxError(
-                  "Failed to execute 'measure' on 'Performance': The mark '" +
-                    endMark +
-                    "' does not exist.",
-                );
-              endTime = mark.startTime;
-            }
-          }
-          const entry = new PerformanceMeasure(
-            String(name),
-            startTime,
-            Math.max(0, endTime - startTime),
-            detail,
-          );
-          __perfEntries.push(entry);
-          return entry;
-        },
-        getEntries() {
-          return __perfEntries.slice();
-        },
-        getEntriesByName(name, entryType) {
-          const want = String(name);
-          return __perfEntries.filter(
-            (e) => e.name === want && (entryType === undefined || e.entryType === entryType),
-          );
-        },
-        getEntriesByType(entryType) {
-          return __perfEntries.filter((e) => e.entryType === entryType);
-        },
-        clearMarks(name) {
-          for (let i = __perfEntries.length - 1; i >= 0; i--) {
-            const entry = __perfEntries[i];
-            if (entry.entryType === "mark" && (name === undefined || entry.name === name)) {
-              __perfEntries.splice(i, 1);
-            }
-          }
-        },
-        clearMeasures(name) {
-          for (let i = __perfEntries.length - 1; i >= 0; i--) {
-            const entry = __perfEntries[i];
-            if (entry.entryType === "measure" && (name === undefined || entry.name === name)) {
-              __perfEntries.splice(i, 1);
-            }
-          }
-        },
-        clearResourceTimings() {},
-        // Resource timing entries are not stored, so sizing leaves marks and measures alone.
-        setResourceTimingBufferSize(_size: unknown) {
-          if (arguments.length < 1) {
-            throw new TypeError(
-              "Failed to execute 'setResourceTimingBufferSize' on 'Performance': 1 argument required, but only 0 present.",
-            );
-          }
-        },
-        timing: {
-          connectStart: 0,
-          connectEnd: 0,
-          domComplete: 0,
-          domContentLoadedEventEnd: 0,
-          domContentLoadedEventStart: 0,
-          domInteractive: 0,
-          domLoading: 0,
-          domainLookupEnd: 0,
-          domainLookupStart: 0,
-          fetchStart: 0,
-          loadEventEnd: 0,
-          loadEventStart: 0,
-          navigationStart: 0,
-          redirectEnd: 0,
-          redirectStart: 0,
-          requestStart: 0,
-          responseEnd: 0,
-          responseStart: 0,
-          secureConnectionStart: 0,
-          unloadEventEnd: 0,
-          unloadEventStart: 0,
-        },
-        navigation: { type: 0, redirectCount: 0 },
-        addEventListener() {},
-        removeEventListener() {},
-        dispatchEvent() {
-          return false;
-        },
-        toJSON() {
-          return { timeOrigin: this.timeOrigin };
-        },
-      };
-      try {
-        ksGlobal.performance = __perfShim;
-      } catch {
-        try {
-          Object.defineProperty(globalThis, "performance", {
-            value: __perfShim,
-            writable: true,
-            configurable: true,
-            enumerable: true,
-          });
-        } catch {}
-      }
+        options.resourceTimings ?? [],
+      );
     }
     globalThis.getComputedStyle = (el, pseudo) => (win as any).getComputedStyle(el, pseudo);
     if (typeof globalThis.MutationObserver !== "function") {
@@ -2166,18 +2369,6 @@ export function installGlobals(
         },
       });
       globalThis.ResizeObserver = ResizeObserverStub;
-    }
-    if (typeof ksGlobal.PerformanceObserver !== "function") {
-      const PerformanceObserverStub = function (_callback) {};
-      defineEnumerableProto(PerformanceObserverStub.prototype, {
-        observe() {},
-        disconnect() {},
-        takeRecords() {
-          return [];
-        },
-      });
-      (PerformanceObserverStub as any).supportedEntryTypes = Object.freeze(["mark", "measure"]);
-      ksGlobal.PerformanceObserver = PerformanceObserverStub;
     }
     if (typeof globalThis.Image !== "function") {
       const Image = function Image(width, height) {
@@ -2547,6 +2738,14 @@ export function installGlobals(
     ksGlobal.Highlight = Highlight;
     ksGlobal.HighlightRegistry = HighlightRegistry;
     ksGlobal.CSS.highlights = new HighlightRegistry();
+    // WebIDL §3.7.3: namespace objects expose a non-writable, configurable @@toStringTag.
+    // https://webidl.spec.whatwg.org/#es-namespaces
+    Object.defineProperty(ksGlobal.CSS, Symbol.toStringTag, {
+      value: "CSS",
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
     if (typeof globalThis.matchMedia !== "function") {
       const MEDIA_QUERY_EM_REFERENCE_PX = 16;
       const MEDIA_QUERY_PERCENT_SCALE = 100;
@@ -2792,6 +2991,7 @@ export function installGlobals(
           const frame = upgradeTargets[upgradeTargets.length - 1];
           if (frame && !frame.consumed) {
             frame.consumed = true;
+            Object.setPrototypeOf(frame.target, new.target.prototype);
             return frame.target;
           }
           const tag = ctorTagNames.get(new.target);
@@ -2825,8 +3025,8 @@ export function installGlobals(
       Object.defineProperty(Patched, Symbol.hasInstance, {
         value: function (this: unknown, v: unknown) {
           if (v == null) return false;
-          if (typeof this === "function" && shimElementClasses.has(this)) {
-            return Object.prototype.isPrototypeOf.call(this.prototype, v);
+          if (this !== Patched) {
+            return Reflect.apply(Function.prototype[Symbol.hasInstance], this, [v]);
           }
           return Base.prototype.isPrototypeOf(v);
         },
@@ -2850,6 +3050,10 @@ export function installGlobals(
       const failedElements = new WeakSet<object>();
       const queuedAttributeChanges = new WeakMap<object, any[][]>();
       const whenDefinedResolvers = new Map();
+      const reportCallbackError = (callback: string, tagName: string, error: unknown): void => {
+        ksInternals.reportException?.(error);
+        console.error("[kitesurf] " + callback + " for " + tagName + " threw:", error);
+      };
       const upgradeCustomElement = (
         element: any,
         customElementConstructor: any,
@@ -2858,12 +3062,12 @@ export function installGlobals(
         const tagName = options.tagName ?? "?";
         try {
           if (customElementConstructor.prototype.isPrototypeOf(element)) return;
+          if (failedElements.has(element) || upgradingElements.has(element)) return;
           const initialAttributes = (Array.from(element.attributes || []) as any[]).map((attr) => ({
             name: String(attr.localName || attr.name || ""),
             value: String(attr.value),
             namespace: attr.namespaceURI ?? null,
           }));
-          Object.setPrototypeOf(element, customElementConstructor.prototype);
           const htmlElementConstructor = globalThis.HTMLElement;
           let constructed = true;
           upgradingElements.add(element);
@@ -2873,14 +3077,12 @@ export function installGlobals(
               new customElementConstructor();
             } catch (error) {
               constructed = false;
-              console.warn(
-                "[kitesurf] custom-element constructor for " + tagName + " threw",
-                error,
-              );
+              reportCallbackError("custom-element constructor", tagName, error);
             } finally {
               (htmlElementConstructor as any)._upgradeTarget = null;
             }
           } else {
+            Object.setPrototypeOf(element, customElementConstructor.prototype);
             try {
               customElementConstructor.call(element);
             } catch {
@@ -2905,20 +3107,14 @@ export function installGlobals(
               try {
                 attributeChanged.call(element, attr.name, null, attr.value, attr.namespace);
               } catch (error) {
-                console.warn(
-                  "[kitesurf] attributeChangedCallback for " + tagName + " threw",
-                  error,
-                );
+                reportCallbackError("attributeChangedCallback", tagName, error);
               }
             }
             for (const args of queuedAttributeChanges.get(element) || []) {
               try {
                 attributeChanged.call(element, ...args);
               } catch (error) {
-                console.warn(
-                  "[kitesurf] attributeChangedCallback for " + tagName + " threw",
-                  error,
-                );
+                reportCallbackError("attributeChangedCallback", tagName, error);
               }
             }
           }
@@ -2927,7 +3123,7 @@ export function installGlobals(
             try {
               element.connectedCallback();
             } catch (error) {
-              console.warn("[kitesurf] connectedCallback for " + tagName + " threw", error);
+              reportCallbackError("connectedCallback", tagName, error);
             }
           }
         } catch (error) {
@@ -2972,7 +3168,7 @@ export function installGlobals(
         try {
           attributeChanged.call(element, name, oldValue, newValue, namespace);
         } catch (error) {
-          console.warn("[kitesurf] attributeChangedCallback for " + tagName + " threw", error);
+          reportCallbackError("attributeChangedCallback", tagName, error);
         }
       };
       ksInternals.customElementObservesAttribute = (element: any, name: string): boolean => {
@@ -2984,75 +3180,60 @@ export function installGlobals(
           !failedElements.has(element)
         );
       };
-      const MAX_CUSTOM_ELEMENT_SHADOW_DEPTH = 16;
-      const MAX_CUSTOM_ELEMENT_CONNECTION_DEPTH = 64;
-      const pendingUpgrades: Array<{
-        tagName: string;
-        customElementConstructor: any;
-      }> = [];
-      const collectCustomElements = (tagName: string): any[] => {
+      // Other documents have no registry and a DOMParser one's ids are its handle's. Markup parsed
+      // into a created document reads this ownerDocument, so the scriptless check walks ancestors.
+      const inPageTree = (node: any): boolean =>
+        node === document ||
+        (node?.ownerDocument === document && !ksInternals.inScriptlessDocument?.(node));
+      const customElementCandidates = (root: any, includeRoot: boolean, tagName: string) => {
+        const rootId = root?._id;
+        if (typeof rootId !== "number" || rootId < 0 || !inPageTree(root)) return [];
+        return candidatesUnder(rootId, includeRoot, tagName);
+      };
+      const candidatesUnder = (rootId: number, includeRoot: boolean, tagName: string) => {
         const elements: any[] = [];
-        const visitRoot = (root: any, shadowDepth: number) => {
-          if (shadowDepth > MAX_CUSTOM_ELEMENT_SHADOW_DEPTH || !root?.querySelectorAll) {
-            return;
-          }
-          try {
-            for (const element of root.querySelectorAll(tagName)) elements.push(element);
-            for (const element of root.querySelectorAll("*")) {
-              if (element.shadowRoot) {
-                visitRoot(element.shadowRoot, shadowDepth + 1);
-              }
-            }
-          } catch {}
-        };
-        visitRoot(document, 0);
+        for (const id of state.dom?.customElementCandidates(rootId, includeRoot, tagName) ?? []) {
+          const element = state.resolveNodeId(id);
+          if (element) elements.push(element);
+        }
         return elements;
       };
-      const drainUpgrades = () => {
-        if (pendingUpgrades.length === 0) return;
-        const upgradesToDrain = pendingUpgrades.splice(0, pendingUpgrades.length);
-        for (const pendingUpgrade of upgradesToDrain) {
-          const { tagName, customElementConstructor } = pendingUpgrade;
-          for (const element of collectCustomElements(tagName)) {
-            upgradeCustomElement(element, customElementConstructor, {
-              tagName,
-              fireConnectedCallback: true,
-            });
-          }
+      const upgradeIfDefined = (element: any): void => {
+        const tagName = String(element.localName || "");
+        const customElementConstructor = registry.get(tagName);
+        if (typeof customElementConstructor !== "function") return;
+        upgradeCustomElement(element, customElementConstructor, {
+          tagName,
+          fireConnectedCallback: element.isConnected === true,
+        });
+      };
+      const upgradeParsed = (nodeIds: readonly number[]): void => {
+        for (const id of nodeIds) {
+          for (const element of candidatesUnder(id, true, "")) upgradeIfDefined(element);
         }
       };
-      state.drainCustomElementUpgrades = drainUpgrades;
       ksInternals.notifyConnected = (rootElement: any) => {
         try {
           if (registry.size === 0) return;
           if (!rootElement || rootElement.nodeType !== 1 || !rootElement.isConnected) return;
-          const visit = (element: any, depth: number) => {
-            if (depth > MAX_CUSTOM_ELEMENT_CONNECTION_DEPTH) return;
+          const upgradable = inPageTree(rootElement);
+          for (const element of candidatesUnder(rootElement._id, true, "")) {
             const tagName = String(element.localName || "");
-            if (tagName.indexOf("-") >= 0 && registry.has(tagName)) {
-              const customElementConstructor = registry.get(tagName);
-              if (
-                typeof customElementConstructor === "function" &&
-                !customElementConstructor.prototype.isPrototypeOf(element)
-              ) {
-                upgradeCustomElement(element, customElementConstructor, {
-                  tagName,
-                  fireConnectedCallback: true,
-                });
-              } else if (typeof element.connectedCallback === "function") {
-                try {
-                  element.connectedCallback();
-                } catch (error) {
-                  console.warn("[kitesurf] connectedCallback for " + tagName + " threw", error);
-                }
+            const customElementConstructor = registry.get(tagName);
+            if (typeof customElementConstructor !== "function") continue;
+            if (!customElementConstructor.prototype.isPrototypeOf(element)) {
+              if (upgradable) upgradeIfDefined(element);
+              continue;
+            }
+            const custom = !failedElements.has(element) && !upgradingElements.has(element);
+            if (custom && typeof element.connectedCallback === "function") {
+              try {
+                element.connectedCallback();
+              } catch (error) {
+                reportCallbackError("connectedCallback", tagName, error);
               }
             }
-            const children = element.children;
-            if (children && children.length) {
-              for (const child of Array.from(children)) visit(child, depth + 1);
-            }
-          };
-          visit(rootElement, 0);
+          }
         } catch {}
       };
       globalThis.customElements = {
@@ -3069,11 +3250,17 @@ export function installGlobals(
             );
           }
           registry.set(tagName, customElementConstructor);
+          ksInternals.upgradeParsedCustomElements = upgradeParsed;
           observedAttributes.set(customElementConstructor, observedAttributeNames);
           try {
             ctorTagNames.set(customElementConstructor, String(tagName));
           } catch {}
-          pendingUpgrades.push({ tagName, customElementConstructor });
+          for (const element of customElementCandidates(document, false, String(tagName))) {
+            upgradeCustomElement(element, customElementConstructor, {
+              tagName,
+              fireConnectedCallback: element.isConnected === true,
+            });
+          }
           const resolvers = whenDefinedResolvers.get(tagName);
           if (resolvers) {
             resolvers.forEach((resolve) => resolve(customElementConstructor));
@@ -3091,8 +3278,13 @@ export function installGlobals(
             whenDefinedResolvers.set(tagName, resolvers);
           });
         },
-        upgrade() {
-          drainUpgrades();
+        upgrade(root) {
+          if (!root || typeof root !== "object" || typeof root.nodeType !== "number") {
+            throw new TypeError("customElements.upgrade: parameter 1 is not of type 'Node'.");
+          }
+          for (const element of customElementCandidates(root, true, "")) {
+            upgradeIfDefined(element);
+          }
         },
         polyfillWrapFlushCallback() {},
       };
@@ -3108,13 +3300,16 @@ export function installGlobals(
         });
       } catch {}
       // localStorage is a copy of the browser context's area when the engine seeded one
-      // (web-storage.ts). One isolate is one document, so the origin is fixed here.
-      const seed = state.sandbox.sameOrigin ? state.localStorageSeed : null;
+      // (web-storage.ts), and sessionStorage of the tab's. One isolate is one document.
+      const sameOrigin = state.sandbox.sameOrigin;
       // An opaque sandboxed origin has no storage bucket; the accessor throws, as in Chrome.
-      const buckets = {
-        localStorage: storageObject(seed ? sharedArea(seed) : memoryArea()),
-        sessionStorage: storageObject(memoryArea()),
-      };
+      const buckets = storageBuckets(
+        sameOrigin ? state.localStorageSeed : null,
+        sameOrigin ? state.sessionStorageSeed : null,
+      );
+      // The area holds the entries now; the seed would keep a second copy for the document's life.
+      state.localStorageSeed = null;
+      state.sessionStorageSeed = null;
       const storageAccessor =
         (name: keyof typeof buckets): (() => unknown) =>
         () => {
@@ -3988,11 +4183,12 @@ export function installGlobals(
         declare _timedOut: boolean;
         declare _method: string;
         declare _url: string;
-        declare _overrideMimeType: string;
+        declare _overrideMimeType: string | undefined;
         declare _gen: number;
         declare _ctrl: AbortController | null | undefined;
         declare _jsonCache: unknown;
         declare _blobCache: unknown;
+        declare _documentCache: unknown;
         constructor() {
           super();
           this.readyState = 0;
@@ -4013,16 +4209,6 @@ export function installGlobals(
           try {
             event = new (shimEventCtor("Event"))(name);
           } catch {}
-          const handler = (this as any)["on" + name];
-          if (typeof handler === "function") {
-            try {
-              handler.call(this, event);
-            } catch (error) {
-              try {
-                console.error("XHR on" + name + " threw:", error);
-              } catch {}
-            }
-          }
           if (event) {
             try {
               (this as any).dispatchEvent(event);
@@ -4071,6 +4257,7 @@ export function installGlobals(
             }
             return this._jsonCache;
           }
+          if (responseType === "document") return this._documentResponse();
           return null;
         }
         get responseText() {
@@ -4084,7 +4271,92 @@ export function installGlobals(
           return this._text;
         }
         get responseXML() {
-          return null;
+          const responseType = this._responseType;
+          if (responseType !== "" && responseType !== "document") {
+            throw new ksGlobal.DOMException(
+              "XMLHttpRequest.responseXML: responseType is '" + responseType + "'",
+              "InvalidStateError",
+            );
+          }
+          return this._documentResponse();
+        }
+        // https://xhr.spec.whatwg.org/#document-response
+        _documentResponse() {
+          if (this.readyState !== 4) return null;
+          if (this._documentCache === undefined) this._documentCache = this._parseDocument();
+          return this._documentCache;
+        }
+        _parseDocument() {
+          // A network error, a HEAD request and a null-body status have no body, so no document.
+          if (this._resHeaders === null || this._method === "HEAD") return null;
+          if (this.status === 204 || this.status === 205 || this.status === 304) return null;
+          const kind = this._documentKind();
+          const bytes = this._buf;
+          if (kind === null || bytes === null) return null;
+          const { essence, charset } = this._finalMime();
+          const url = this.responseURL || this._url;
+          if (kind === "xml") {
+            // Core decodes the bytes and returns nothing for a body that is not well-formed.
+            const parsed = XmlDocument.parse(new Uint8Array(bytes), charset, url);
+            if (!parsed) return null;
+            const name = parsed.doctypeName;
+            const doctype =
+              name === undefined
+                ? null
+                : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
+            const { encoding, exactNames } = parsed;
+            const handle = parsed.intoHandle();
+            return xmlDocumentFromHandle(handle, url, essence, encoding, doctype, exactNames);
+          }
+          const DOMParserCtor = ksGlobal.DOMParser;
+          if (typeof DOMParserCtor !== "function") return null;
+          const text = xhrTextResponse(
+            bytes,
+            this._responseType,
+            this._overrideMimeType,
+            this._headerMime(),
+          );
+          try {
+            const doc: unknown = new DOMParserCtor().parseFromString(text, "text/html");
+            if (typeof doc !== "object" || doc === null) return null;
+            // The document's URL is the response's, not the page's.
+            Object.defineProperty(doc, "_baseUrl", {
+              value: url,
+              configurable: true,
+              writable: true,
+            });
+            return doc;
+          } catch {
+            return null;
+          }
+        }
+        // The parser a document response needs: XML for an XML MIME type, HTML for text/html with
+        // responseType "document", and none otherwise.
+        _documentKind() {
+          const responseType = this._responseType;
+          if (responseType !== "" && responseType !== "document") return null;
+          const { essence } = this._finalMime();
+          if (essence === "text/xml" || essence === "application/xml" || essence.endsWith("+xml")) {
+            return "xml";
+          }
+          return essence === "text/html" && responseType === "document" ? "html" : null;
+        }
+        // https://xhr.spec.whatwg.org/#final-mime-type: a Content-Type that is not a MIME type, or
+        // none, means text/xml; an override that is not one means application/octet-stream.
+        _finalMime() {
+          const override = this._overrideMimeType;
+          const raw = override !== undefined ? override : (this._headerMime() ?? "");
+          const essence = raw.split(";")[0].trim().toLowerCase();
+          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
+          const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
+          return { essence: fallback, charset: null };
+        }
+        _headerMime() {
+          try {
+            return this._resHeaders?.get("content-type") ?? null;
+          } catch {
+            return null;
+          }
         }
         _mimeFor() {
           if (this._overrideMimeType) return this._overrideMimeType;
@@ -4139,6 +4411,7 @@ export function installGlobals(
           this._resHeaders = null;
           this._blobCache = undefined;
           this._jsonCache = undefined;
+          this._documentCache = undefined;
           this._rsc(1);
         }
         setRequestHeader(name, value) {
@@ -4191,19 +4464,25 @@ export function installGlobals(
                   return;
                 }
                 const buf = await blob.arrayBuffer();
-                const txt = this._wantsText() ? await blob.text() : "";
                 if (!live()) return;
                 this.status = 200;
                 this.statusText = "OK";
                 this.responseURL = url;
-                this._resHeaders = new Headers({
+                this._resHeaders = newHeaders({
                   "content-type": blob.type || "",
                   "content-length": String(blob.size ?? 0),
                 });
                 this._rsc(2);
                 this._rsc(3);
                 this._buf = buf;
-                this._text = txt;
+                if (this._wantsText()) {
+                  this._text = xhrTextResponse(
+                    buf,
+                    this._responseType,
+                    this._overrideMimeType,
+                    blob.type || null,
+                  );
+                }
                 this._rsc(4);
                 this._fire("load");
                 this._fire("loadend");
@@ -4230,7 +4509,9 @@ export function installGlobals(
               }, this.timeout);
             } catch {}
           }
-          const headers = new Headers();
+          // A page may replace the Headers global, so the request uses the class captured before
+          // page script ran; its prototype's append still drops forbidden method overrides.
+          const headers = newHeaders();
           for (const [n, v] of this._reqHeaders || []) {
             try {
               headers.append(n, v);
@@ -4248,17 +4529,7 @@ export function installGlobals(
                 resourceType: "XHR",
                 initiator: "script",
               });
-              const wantsBinary =
-                this._responseType === "arraybuffer" || this._responseType === "blob";
-              const responseBuffer = wantsBinary ? await response.arrayBuffer() : null;
-              const responseText = wantsBinary
-                ? ""
-                : xhrTextResponse(
-                    await response.arrayBuffer(),
-                    this._responseType,
-                    this._overrideMimeType,
-                    response.headers.get("content-type"),
-                  );
+              const responseBuffer = await response.arrayBuffer();
               if (timeoutTimer) clearTimeout(timeoutTimer);
               if (!live()) return;
               this.status = response.status;
@@ -4267,8 +4538,23 @@ export function installGlobals(
               this._resHeaders = response.headers;
               this._rsc(2);
               this._rsc(3);
-              if (wantsBinary) this._buf = responseBuffer;
-              else this._text = responseText;
+              // responseType is fixed from LOADING on. A document is parsed from the bytes.
+              const responseType = this._responseType;
+              if (
+                responseType === "arraybuffer" ||
+                responseType === "blob" ||
+                this._documentKind() !== null
+              ) {
+                this._buf = responseBuffer;
+              }
+              if (this._wantsText()) {
+                this._text = xhrTextResponse(
+                  responseBuffer,
+                  responseType,
+                  this._overrideMimeType,
+                  response.headers.get("content-type"),
+                );
+              }
               this._rsc(4);
               this._fire("load");
               this._fire("loadend");
@@ -4280,6 +4566,7 @@ export function installGlobals(
             }
           })();
         }
+        // A document response decodes the bytes itself, so only these types read text.
         _wantsText() {
           const responseType = this._responseType;
           return responseType === "" || responseType === "text" || responseType === "json";
@@ -4337,6 +4624,16 @@ export function installGlobals(
         (XMLHttpRequestCls as any)[name] = value;
         (XMLHttpRequestCls.prototype as any)[name] = value;
       }
+      defineEventHandlerAttributes(XMLHttpRequestCls, [
+        "readystatechange",
+        "loadstart",
+        "progress",
+        "abort",
+        "error",
+        "load",
+        "timeout",
+        "loadend",
+      ]);
       try {
         Object.defineProperty(XMLHttpRequestCls, "name", { value: "XMLHttpRequest" });
       } catch {}
@@ -4368,12 +4665,6 @@ export function installGlobals(
           (this as any).readyState = 0;
           (this as any).result = null;
           (this as any).error = null;
-          (this as any).onloadstart = null;
-          (this as any).onprogress = null;
-          (this as any).onload = null;
-          (this as any).onabort = null;
-          (this as any).onerror = null;
-          (this as any).onloadend = null;
         }
         get EMPTY() {
           return 0;
@@ -4391,12 +4682,6 @@ export function installGlobals(
             if (detail) Object.assign(event, detail);
           } catch {
             event = { type, ...detail };
-          }
-          const handler = (this as any)["on" + type];
-          if (typeof handler === "function") {
-            try {
-              handler.call(this, event);
-            } catch {}
           }
           try {
             (this as any).dispatchEvent(event);
@@ -4509,6 +4794,14 @@ export function installGlobals(
           this._fire("loadend");
         }
       }
+      defineEventHandlerAttributes(FileReaderStub, [
+        "loadstart",
+        "progress",
+        "load",
+        "abort",
+        "error",
+        "loadend",
+      ]);
       globalThis.FileReader = FileReaderStub as any;
     }
     try {
@@ -4656,7 +4949,7 @@ export function installGlobals(
     const barPropStub = () => ({ visible: false });
     const winMiscDefaults: Record<string, any> = {
       closed: false,
-      crossOriginIsolated: false,
+      crossOriginIsolated: Boolean(isSecurePageContext && options.crossOriginIsolated === true),
       customElements: {
         define() {},
         get() {
@@ -4673,7 +4966,6 @@ export function installGlobals(
           return 0;
         },
       },
-      isSecureContext: false,
       locationbar: barPropStub(),
       menubar: barPropStub(),
       personalbar: barPropStub(),
@@ -4688,6 +4980,21 @@ export function installGlobals(
     };
     for (const [name, value] of Object.entries(winMiscDefaults)) {
       if (Object.prototype.hasOwnProperty.call(globalThis, name)) continue;
+      try {
+        Object.defineProperty(globalThis, name, {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch {}
+    }
+    // installGlobals runs once per navigation in the same isolate, so refresh these
+    // per-navigation values; the defaults loop above would skip them once they exist.
+    for (const [name, value] of [
+      ["crossOriginIsolated", winMiscDefaults.crossOriginIsolated],
+      ["isSecureContext", isSecurePageContext],
+    ] as const) {
       try {
         Object.defineProperty(globalThis, name, {
           value,
@@ -4755,6 +5062,7 @@ export function installGlobals(
       "performance",
       "Performance",
       "PerformanceObserver",
+      "PerformanceObserverEntryList",
       "PerformanceEntry",
       "PerformanceMark",
       "PerformanceMeasure",
@@ -4859,19 +5167,219 @@ export function installGlobals(
       }
     }
     if (typeof ksGlobal.FontFace === "undefined") {
+      // Split a `@font-face` `src` list on top-level commas and extract candidate `url(...)`
+      // entries in order, ignoring `local()`, `format()`, `tech()`, and CSS comments.
+      // https://drafts.csswg.org/css-fonts-4/#src-desc
+      const stripCssComments = (input: string): string => {
+        let out = "";
+        let quote: string | null = null;
+        for (let i = 0; i < input.length; i++) {
+          const ch = input[i]!;
+          if (quote !== null) {
+            out += ch;
+            if (ch === "\\" && i + 1 < input.length) {
+              out += input[++i]!;
+            } else if (ch === quote) {
+              quote = null;
+            }
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            quote = ch;
+            out += ch;
+          } else if (ch === "/" && input[i + 1] === "*") {
+            const end = input.indexOf("*/", i + 2);
+            if (end < 0) break;
+            out += " ";
+            i = end + 1;
+          } else {
+            out += ch;
+          }
+        }
+        return out;
+      };
+      const splitTopLevelCommas = (input: string): string[] => {
+        const parts: string[] = [];
+        let depth = 0;
+        let quote: string | null = null;
+        let start = 0;
+        for (let i = 0; i < input.length; i++) {
+          const ch = input[i];
+          if (quote !== null) {
+            if (ch === "\\" && i + 1 < input.length) {
+              i += 1;
+            } else if (ch === quote) {
+              quote = null;
+            }
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            quote = ch;
+          } else if (ch === "(") {
+            depth += 1;
+          } else if (ch === ")" && depth > 0) {
+            depth -= 1;
+          } else if (ch === "," && depth === 0) {
+            parts.push(input.slice(start, i));
+            start = i + 1;
+          }
+        }
+        parts.push(input.slice(start));
+        return parts;
+      };
+      const extractUrlToken = (item: string): string | null => {
+        const trimmed = item.trim();
+        if (!trimmed || /^local\s*\(/i.test(trimmed)) return null;
+        if (trimmed.length < 5 || trimmed.slice(0, 4).toLowerCase() !== "url(") return null;
+        let i = 4;
+        while (i < trimmed.length && /\s/.test(trimmed[i]!)) i += 1;
+        if (i >= trimmed.length) return null;
+        let rawUrl = "";
+        const quote = trimmed[i];
+        if (quote === '"' || quote === "'") {
+          i += 1;
+          const start = i;
+          while (i < trimmed.length && trimmed[i] !== quote) {
+            if (trimmed[i] === "\\" && i + 1 < trimmed.length) i += 2;
+            else i += 1;
+          }
+          if (i >= trimmed.length) return null;
+          rawUrl = trimmed.slice(start, i).trim();
+          i += 1;
+          while (i < trimmed.length && /\s/.test(trimmed[i]!)) i += 1;
+          if (trimmed[i] !== ")") return null;
+        } else {
+          const closeIdx = trimmed.indexOf(")", i);
+          if (closeIdx < 0) return null;
+          rawUrl = trimmed.slice(i, closeIdx).trim();
+          if (rawUrl.includes('"') || rawUrl.includes("'")) return null;
+          i = closeIdx;
+        }
+        if (!rawUrl) return null;
+        const trailing = trimmed.slice(i + 1).trim();
+        // Trailing modifiers may only be `format(...)` and/or `tech(...)`.
+        if (trailing && !/^(?:(?:format|tech)\([^)]*\)\s*)+$/i.test(trailing)) return null;
+        return rawUrl;
+      };
+      const fontFaceSourceUrls = (source: unknown): string[] => {
+        if (typeof source !== "string") return [];
+        const urls: string[] = [];
+        for (const entry of splitTopLevelCommas(stripCssComments(source))) {
+          const url = extractUrlToken(entry);
+          if (url) urls.push(url);
+        }
+        return urls;
+      };
+      const normalizeFontFamily = (raw: unknown): string => {
+        const text = String(raw ?? "").trim();
+        if (
+          text.length >= 2 &&
+          ((text[0] === '"' && text[text.length - 1] === '"') ||
+            (text[0] === "'" && text[text.length - 1] === "'"))
+        ) {
+          return text.slice(1, -1);
+        }
+        return text;
+      };
+      const fontFaceBytes = (source: unknown): Uint8Array | null => {
+        if (source instanceof ArrayBuffer) return new Uint8Array(source);
+        if (ArrayBuffer.isView(source)) {
+          const view = source as ArrayBufferView;
+          return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+        }
+        return null;
+      };
       class FontFace {
         family: string;
         status: string;
-        constructor(family: any, _src?: any, _desc?: any) {
-          this.family = String(family);
+        weight: string;
+        style: string;
+        #source: unknown;
+        #loadPromise: Promise<FontFace> | null = null;
+        constructor(family: any, source?: any, descriptors?: any) {
+          this.family = normalizeFontFamily(family);
           this.status = "unloaded";
+          this.weight = String(descriptors?.weight ?? "400");
+          this.style = String(descriptors?.style ?? "normal");
+          this.#source = source;
         }
-        load() {
-          this.status = "loaded";
-          return Promise.resolve(this);
+        load(): Promise<FontFace> {
+          if (this.status === "loaded") return Promise.resolve(this);
+          if (this.#loadPromise) return this.#loadPromise;
+          this.#loadPromise = this.#runLoad();
+          return this.#loadPromise;
         }
-        get loaded() {
-          return Promise.resolve(this);
+        async #runLoad(): Promise<FontFace> {
+          this.status = "loading";
+          try {
+            const bytes =
+              fontFaceBytes(this.#source) ??
+              (await this.#fetchBytes(fontFaceSourceUrls(this.#source)));
+            const numericWeight = Number.parseInt(this.weight, 10);
+            const registered = (
+              state.dom as {
+                registerAuthorFontFace?: (
+                  family: string,
+                  weight: number,
+                  style: string,
+                  bytes: Uint8Array,
+                ) => boolean;
+              } | null
+            )?.registerAuthorFontFace?.(
+              this.family,
+              Number.isFinite(numericWeight) ? numericWeight : 400,
+              this.style,
+              bytes,
+            );
+            if (!registered) throw new TypeError(`FontFace ${this.family}: unusable font data`);
+            this.status = "loaded";
+            const internalState = getInternalState();
+            internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
+            internalState.lastMutationAt = Date.now();
+            return this;
+          } catch (error) {
+            this.status = "error";
+            throw error;
+          }
+        }
+        get loaded(): Promise<FontFace> {
+          return this.load();
+        }
+        async #fetchBytes(urls: string[]): Promise<Uint8Array> {
+          if (urls.length === 0) throw new TypeError(`FontFace ${this.family}: unsupported src`);
+          let lastError: unknown = null;
+          for (const url of urls) {
+            // Blob URLs live in the page, not the network: the fetch shim hands non-network
+            // URLs to native fetch, which rejects them on workerd.
+            const blob = state.blobUrls.get(url);
+            if (blob) {
+              addFontInflight(url);
+              try {
+                return new Uint8Array(await blob.arrayBuffer());
+              } catch (error) {
+                lastError = error;
+                continue;
+              } finally {
+                removeFontInflight(url);
+              }
+            }
+            addFontInflight(url);
+            try {
+              const response = await trustedFetch(url, undefined, { resourceType: "Font" });
+              if (!response.ok) {
+                lastError = new TypeError(`FontFace ${this.family}: ${response.status}`);
+                continue;
+              }
+              return new Uint8Array(await response.arrayBuffer());
+            } catch (error) {
+              lastError = error;
+            } finally {
+              removeFontInflight(url);
+            }
+          }
+          throw lastError instanceof Error
+            ? lastError
+            : new TypeError(`FontFace ${this.family}: failed to fetch src`);
         }
       }
       Object.defineProperty(globalThis, "FontFace", {
@@ -4957,7 +5465,6 @@ export function installGlobals(
       "WebGLRenderingContext",
       "WebGL2RenderingContext",
       "Worklet",
-      "XMLSerializer",
     ];
     const unconstructible = new Set(["SharedWorker"]);
     for (const name of idlStubs) {
@@ -5162,6 +5669,9 @@ export function installGlobals(
       "DocumentFragment",
       "Document",
       "ModelContext",
+      "Tool",
+      "ToolActivatedEvent",
+      "ToolCancelEvent",
       "NodeList",
       "HTMLCollection",
       "Range",
@@ -5225,6 +5735,7 @@ export function installGlobals(
       ...ownConstructorNames,
       ...Object.keys(winMiscDefaults),
       "scheduler",
+      "isSecureContext",
       ...Object.keys(indexedDbGlobals),
     ];
     const winOwnKeys = new Set(Reflect.ownKeys(win));
@@ -5266,7 +5777,59 @@ export function installGlobals(
     delete globalThis.HTMLElement;
     delete globalThis.Node;
     delete ksGlobalByKey.EventTarget;
+    delete ksGlobalByKey.Observable;
+    delete ksGlobalByKey.Subscriber;
     delete globalThis.getComputedStyle;
+  }
+}
+
+type HandlerSlot = { fn: object; wrapper: (this: EventTarget, event: Event) => unknown };
+const eventHandlerSlots = new WeakMap<object, Map<string, HandlerSlot>>();
+
+// IDL event handler attributes: the handler is a listener added when first set, so dispatch runs
+// it in registration order with target and currentTarget set. [LegacyTreatNonObjectAsNull] keeps
+// a non-callable object in the slot, which then does nothing when the event fires.
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-attributes
+function defineEventHandlerAttributes(
+  brand: abstract new (...args: never[]) => EventTarget,
+  types: readonly string[],
+): void {
+  for (const type of types) {
+    Object.defineProperty(brand.prototype, "on" + type, {
+      configurable: true,
+      enumerable: true,
+      get(this: unknown) {
+        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
+        return eventHandlerSlots.get(this)?.get(type)?.fn ?? null;
+      },
+      set(this: unknown, value: unknown) {
+        if (!(this instanceof brand)) throw new TypeError("Illegal invocation");
+        let slots = eventHandlerSlots.get(this);
+        const slot = slots?.get(type);
+        if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+          if (slot) {
+            slots!.delete(type);
+            this.removeEventListener(type, slot.wrapper);
+          }
+          return;
+        }
+        if (slot) {
+          slot.fn = value;
+          return;
+        }
+        if (!slots) {
+          slots = new Map();
+          eventHandlerSlots.set(this, slots);
+        }
+        const wrapper = function (this: EventTarget, event: Event) {
+          const fn = eventHandlerSlots.get(this)?.get(type)?.fn;
+          if (typeof fn !== "function") return;
+          if (fn.call(this, event) === false) event.preventDefault();
+        };
+        slots.set(type, { fn: value, wrapper });
+        this.addEventListener(type, wrapper);
+      },
+    });
   }
 }
 

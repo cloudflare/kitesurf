@@ -13,21 +13,26 @@ import { testClient } from "./client-state.ts";
 import { NetworkEventTracker } from "../src/cdp/network-events.ts";
 import { learnedScriptsFor, type LearnedScripts } from "../src/eval/learned-scripts.ts";
 import type { PageScriptStub, UpstreamEventHandler } from "../src/eval/page-script.ts";
+import type { WebStorageParams } from "@kitesurf/jsrpc-types/page-script";
+import { StorageCopy } from "../src/cdp/storage-copies.ts";
 import { LocalStorage } from "../src/state/local-storage.ts";
 import { MemorySessionStore } from "../src/state/session-store.ts";
 
 const BIG = 64 * 1024;
 
-function installFor(
-  isolateUrl: string,
-  sharedLocalStorage?: Parameters<typeof installUpstreamEventHandler>[5],
-) {
+function installFor(isolateUrl: string, localStorage?: LocalStorage) {
   let handler: UpstreamEventHandler | null = null;
+  const webStorageCalls: WebStorageParams[] = [];
   const stub = {
     setUpstreamEventHandler(h: UpstreamEventHandler | null) {
       handler = h;
     },
+    webStorage: async (params: WebStorageParams) => {
+      webStorageCalls.push(params);
+      return { seq: 0 };
+    },
   } as PageScriptStub;
+  const targets = new Map<string, TargetState>();
   const store: LearnedScripts = new Map();
   const emitted: CdpEvent[] = [];
   const dedicatedWorkers = {
@@ -40,6 +45,9 @@ function installFor(
       learnedInsertedScripts: store,
       dedicatedWorkers,
       networkEvents: new NetworkEventTracker(() => {}, "test"),
+      targets,
+      contexts: new Map(),
+      localStorage,
     },
     emit: (e: CdpEvent) => {
       emitted.push(e);
@@ -61,11 +69,21 @@ function installFor(
     navigationHistoryIndex: 0,
     nextNavigationHistoryId: 2,
     frames: new Map(),
+    domStorageSessions: new Map(),
   } as TargetState;
-  installUpstreamEventHandler(ctx, target, stub, 1, isolateUrl, sharedLocalStorage);
+  targets.set(target.targetId, target);
+  const origin = localStorage ? new URL(isolateUrl).origin : "";
+  const sessionStorage = localStorage?.forTab(target.targetId);
+  const copyOf = (storage: LocalStorage | undefined) =>
+    storage ? new StorageCopy(targets, target, 1, stub, storage, origin, isolateUrl) : undefined;
+  const local = copyOf(localStorage);
+  const session = copyOf(sessionStorage);
+  void local?.seed();
+  void session?.seed();
+  installUpstreamEventHandler(ctx, target, stub, 1, isolateUrl, { local, session });
   const send = (event: UpstreamEventName, params: ReceivedUpstreamParams) =>
     handler!(event, params);
-  return { store, emitted, target, send, ctx, stub };
+  return { store, emitted, target, send, ctx, stub, webStorageCalls, sessionStorage };
 }
 
 describe("kitesurf.insertedScriptRan", () => {
@@ -83,15 +101,42 @@ describe("kitesurf.localStorage", () => {
 
   it("applies an old document's writes after a navigation bumped the generation", () => {
     const storage = new LocalStorage(new MemorySessionStore());
-    const { send, target } = installFor(`${A}/x`, { storage, origin: A });
+    const { send, target } = installFor(`${A}/x`, storage);
     target.navigateGeneration = 2;
     send("kitesurf.localStorage", { ops: [{ op: "set", key: "k", value: "v" }, { op: "bad" }] });
     expect(storage.entries(A)).toEqual([["k", "v"]]);
   });
 
+  it("acks the batch and reports it to the page's DOMStorage sessions", () => {
+    const storage = new LocalStorage(new MemorySessionStore());
+    const { send, target, emitted, webStorageCalls } = installFor(`${A}/x`, storage);
+    target.domStorageSessions.set("s1", null);
+    send("kitesurf.localStorage", { ops: [{ op: "set", key: "k", value: "v" }], seq: 4 });
+    expect(storage.entries(A)).toEqual([["k", "v"]]);
+    expect(webStorageCalls).toEqual([{ op: "apply", area: "local", ops: [], url: null, seq: 4 }]);
+    const storageId = { securityOrigin: A, storageKey: `${A}/`, isLocalStorage: true };
+    expect(emitted).toEqual([
+      {
+        method: "DOMStorage.domStorageItemAdded",
+        params: { storageId, key: "k", newValue: "v" },
+        sessionId: "s1",
+      },
+    ]);
+  });
+
+  it("keeps sessionStorage writes in the tab's area, apart from localStorage", () => {
+    const storage = new LocalStorage(new MemorySessionStore());
+    const { send, target, sessionStorage, webStorageCalls } = installFor(`${A}/x`, storage);
+    target.domStorageSessions.set("s1", null);
+    send("kitesurf.sessionStorage", { ops: [{ op: "set", key: "k", value: "v" }], seq: 2 });
+    expect(sessionStorage?.entries(A)).toEqual([["k", "v"]]);
+    expect(storage.entries(A)).toEqual([]);
+    expect(webStorageCalls).toEqual([{ op: "apply", area: "session", ops: [], url: null, seq: 2 }]);
+  });
+
   it("drops writes once the connection is closing", () => {
     const storage = new LocalStorage(new MemorySessionStore());
-    const { send, ctx } = installFor(`${A}/x`, { storage, origin: A });
+    const { send, ctx } = installFor(`${A}/x`, storage);
     ctx.browser.wsClosing = true;
     send("kitesurf.localStorage", { ops: [{ op: "set", key: "k", value: "v" }] });
     expect(storage.entries(A)).toEqual([]);

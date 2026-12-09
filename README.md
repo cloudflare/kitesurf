@@ -76,26 +76,21 @@ KITESURF_PORT=8799 pnpm run dev
 
 ### Run many navigations locally
 
-Each navigation starts a new page isolate and stops the previous one. A local
-engine keeps a stopped isolate in memory until the engine's garbage collector
-runs. If you run many navigations in parallel, these isolates can use many
-gigabytes of memory.
-
-`pnpm run dev` starts the runtime with the V8 flag `--expose-gc`. The engine
-then runs garbage collection after it stops a page isolate. Pages do not get
-`gc()`. In one test, five parallel connections loaded 940 pages in total.
-Without the flag, the runtime stopped with a V8 out-of-memory error after about
-300 pages. With the flag, all 940 pages loaded and memory stayed below 4 GB.
+Each navigation starts a new page isolate and stops the previous one.
+`pnpm run dev` starts the runtime with the V8 flag `--no-flush-liftoff-code`.
+Without it, each new page isolate compiles the engine's wasm again, and the old
+compiled code stays in memory. In one Playwright test without the flag, each
+page took 50% longer and the engine used more than twice the memory.
 
 If you start `wrangler dev` directly, for example in a container, set the flag
 yourself. Run this from `packages/engine` and add your other options:
 
 ```bash
-MINIFLARE_WORKERD_V8_FLAGS=--expose-gc wrangler dev --env local
+MINIFLARE_WORKERD_V8_FLAGS="--no-flush-liftoff-code" wrangler dev --env local
 ```
 
 If you set `MINIFLARE_WORKERD_V8_FLAGS` for `pnpm run dev`, your value replaces
-the default. Include `--expose-gc` in it.
+the default. Include `--no-flush-liftoff-code` in it.
 
 ## Run with Docker
 
@@ -110,11 +105,17 @@ Start the engine:
 docker run --rm -p 127.0.0.1:8787:8787 ghcr.io/cloudflare/kitesurf
 ```
 
-The engine starts in under a second. On its first request, the image opens one
-page to warm up and logs `[kitesurf] warmed up`. Docker's health check sends
-that request within a second of start. Until the warm-up ends, `/health`
-answers `503`, so a CI service that waits for a healthy engine gets a fast
-first page.
+The engine starts in under a second. `/health` answers when the engine
+answers requests. It does not open a page.
+
+The image includes the Chrome DevTools frontend. To inspect a page, open
+`http://127.0.0.1:8787/` in Chrome. See
+[Use Chrome DevTools](#use-chrome-devtools).
+
+The engine compiles its WebAssembly at start, so the first page does not wait
+for that. This uses memory: the engine holds about 350 MiB at idle, and about
+550 MiB after it runs pages. Pages that load their own WebAssembly also compile
+all of it when they load it.
 
 To build the image yourself, run this command from the repository root. You do
 not need Bazel, Node.js or Rust on the host:
@@ -124,11 +125,13 @@ docker build -f docker/Dockerfile -t kitesurf .
 ```
 
 The first build compiles the Rust core, which takes a while. Docker keeps
-Bazel's cache in a build cache mount, so later builds are faster. Add
-`--build-arg DEVTOOLS=1` to bundle the Chrome DevTools frontend. It adds about
-130 MB to the image, or 25 MB compressed. Without it, the landing page uses Chrome's hosted frontend, which connects only
-to `127.0.0.1`. Behind a TLS-inspecting proxy, give the build the proxy's root
-certificate with `--secret id=ca_certificates,src=<root.pem>`.
+Bazel's cache in a build cache mount, so later builds are faster. Behind a
+TLS-inspecting proxy, give the build the proxy's root certificate with
+`--secret id=ca_certificates,src=<root.pem>`.
+
+The Chrome DevTools frontend is about 50 MB of the image, or 11 MB compressed.
+Add `--build-arg DEVTOOLS=0` to leave it out. Then the landing page uses
+Chrome's hosted frontend, which connects only to `127.0.0.1`.
 
 Connect Playwright to the browser endpoint:
 
@@ -204,14 +207,15 @@ discovery is available at `http://127.0.0.1:8787/json/version`.
 
 ## Use Chrome DevTools
 
-With `pnpm run dev`, open `http://127.0.0.1:8787/` in Chrome. Enter a URL to
-inspect, or select one of the example pages. DevTools opens in the tab on that
-page. To go to DevTools directly, open
+With `pnpm run dev` or the Docker image, open `http://127.0.0.1:8787/` in
+Chrome. Enter a URL to inspect, or select one of the example pages. DevTools
+opens in the tab on that page. To go to DevTools directly, open
 `http://127.0.0.1:8787/?url=https://example.com`, or
 `http://127.0.0.1:8787/?inspect=1` for a blank page.
 
-If you built the bundled frontend, `pnpm run dev` serves it from the engine's
-own origin. See
+The Docker image serves the bundled frontend from the engine's own origin
+unless you built it with `DEVTOOLS=0`. `pnpm run dev` does the same if you
+built the bundled frontend. See
 [Use the bundled DevTools frontend](#use-the-bundled-devtools-frontend).
 Otherwise, the DevTools frontend comes from
 `chrome-devtools-frontend.appspot.com`, the build that Google hosts for Chrome.
@@ -248,9 +252,17 @@ Puppeteer and other CDP clients can connect to
 
 Kitesurf can serve the Chrome DevTools frontend from its own origin. Then
 DevTools works without the hosted frontend, its permission prompt and the
-`127.0.0.1` limit. A deployed engine always uses this copy. The frontend is the
-prebuilt build that Google publishes for Chromium. The default build does not
-include it.
+`127.0.0.1` limit. A deployed engine always uses this copy. The Docker image
+includes it unless you built the image with `DEVTOOLS=0`. The frontend is the
+prebuilt build that Google publishes for Chromium. The default local build does
+not include it.
+
+The copy has only the English text. If you select another language in the
+DevTools settings, DevTools stays in English.
+
+The copy turns on the Protocol Monitor, which shows each CDP message between
+DevTools and the engine. To open it, select **More tools** > **Protocol monitor**.
+The hosted frontend does not have this change.
 
 #### Build the frontend
 

@@ -40,7 +40,8 @@ test("a websocket handshake always carries the document's origin and a user agen
     userAgent: expect.any(String),
   });
 
-  // Page script can reach the platform fetch and set the engine's request headers itself.
+  // Untrusted page script calling fetch with a forged Upgrade header cannot open a
+  // WebSocket or spoof x-kitesurf-page-origin: Fetch strips forbidden request headers.
   const forged = await page.evaluate(`(async () => {
     const platformFetch = Object.getPrototypeOf(globalThis).fetch;
     if (typeof platformFetch !== "function") return "no platform fetch";
@@ -49,13 +50,7 @@ test("a websocket handshake always carries the document's origin and a user agen
     });
     const ws = resp.webSocket;
     if (!ws) return "no socket: " + resp.status;
-    return await new Promise((resolve) => {
-      ws.addEventListener("message", (e) => resolve(String(e.data)));
-      ws.accept();
-    });
+    return "unexpected socket";
   })()`);
-  expect(JSON.parse(String(forged))).toEqual({
-    origin: "https://ks.invalid",
-    userAgent: expect.any(String),
-  });
+  expect(String(forged)).toBe("no socket: 426");
 }, 30_000);

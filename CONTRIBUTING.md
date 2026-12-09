@@ -21,23 +21,38 @@ Report bugs and propose features in
 [issues](https://github.com/cloudflare/kitesurf/issues). Search existing issues
 and the docs before you start.
 
-## Get vouched before you open a pull request
+## Open a pull request
 
-Pull requests from contributors who are not on [`.github/VOUCHED.td`](.github/VOUCHED.td)
-are closed automatically when they are opened or reopened. Issues stay open to
-everyone.
+Anyone can open a pull request. The Vouch workflow labels each one
+`vouch:trusted` when the author is a bot, a collaborator with write access, or
+on [`.github/VOUCHED.td`](.github/VOUCHED.td), and `vouch:unvouched` otherwise.
+
+GitHub holds CI on a pull request from an external contributor's fork until a
+maintainer approves its workflow runs, even when the author is vouched. For a
+`vouch:unvouched` pull request, CI also fails until a maintainer adds the
+`ci:approved` label. The pull request stays open in the meantime. A maintainer
+may still close a pull request that does not follow this guide.
+
+To become vouched:
 
 1. **Open an issue.** For a bug, include a minimal reproduction, the expected
    result, and the actual result. For a feature or behavior change, describe the
    use case and the approach you have in mind.
 2. **Wait for a maintainer to agree and vouch for you.** A maintainer adds your
-   GitHub username to the vouched list. A vouch lets you open pull requests; it
-   does not approve any code. Bots and collaborators with write access do not
-   need an entry.
-3. **Open a focused pull request** that links the issue.
+   GitHub username to the vouched list in a pull request. A vouch removes the
+   need for the `ci:approved` label, but a maintainer still approves each pull
+   request's CI runs. It does not approve any code.
+   Bots and collaborators with write access do not need an entry.
+3. **Open a focused pull request** that links the issue. If you were already
+   unvouched, a maintainer can add `ci:approved` to run CI while the vouch
+   lands.
 
-If your pull request was closed before you were vouched, link it from the issue.
-A maintainer can reopen it after vouching for you.
+Authors explicitly blocked in the vouched list are denounced: their pull
+requests are closed when they open or reopen them. Issues stay open to
+everyone.
+
+An unvouched pull request with no activity for 14 days is marked `stale` after
+11 days and closed 3 days later.
 
 ## Agree on the problem and scope first
 
@@ -136,11 +151,11 @@ Pass a file-name substring to `test:e2e` to run only the files you touched. For
 Rust changes, also run `pnpm run test:rust` and `pnpm run lint:rust` (the Rust
 gates as Bazel tests). CI runs
 the build, the checks, the Rust host tests, the vitest suite, the e2e suite, the
-Playwright lane and the WPT expectations gate (`scripts/wpt-ci.sh`). CI builds
-on bazelflare, except for a pull request from a fork: GitHub gives its jobs no
-token to authenticate with, so they build on the runner, which takes longer, and
-skip the e2e suite, the Playwright lane and the WPT gate, which main runs once
-the change merges.
+Playwright and Puppeteer lanes and the WPT expectations gate
+(`scripts/wpt-ci.sh`). CI builds on bazelflare, except for a pull request from a
+fork: GitHub gives its jobs no token to authenticate with, so they build on the
+runner, which takes longer, and skip the e2e suite, the Playwright and Puppeteer
+lanes and the WPT gate, which main runs once the change merges.
 
 ## Commits
 

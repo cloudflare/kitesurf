@@ -3,11 +3,14 @@
 // https://opensource.org/licenses/Apache-2.0
 
 // Writes the Docker image's workerd config (//docker:workerd_config), which runs the engine dist
-// on workerd alone, behind docker/front.js, and env.sh, the vars' defaults for the entry point.
-// `--root` is the image directory that holds dist/, public/ and front.js.
+// on workerd alone, behind workerd's assets service, and env.sh, the vars' defaults for the entry
+// point. Both come from the engine's wrangler.jsonc. `--root` is the image directory that holds
+// dist/ and public/.
 
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 // The module types of packages/engine-server/server.mjs's ENGINE_RULES, by file name suffix.
 const MODULE_TYPES = [
@@ -18,25 +21,22 @@ const MODULE_TYPES = [
   [".woff2", "data"],
   [".bin", "data"],
 ];
-// engine-mf.json keys that this config translates, and those it may only find empty.
+// The top-level wrangler.jsonc keys that this config translates, and those that do not apply to
+// the image: the bundle is already built, the image has no Cloudflare limits or observability,
+// and it runs the top-level config, not an env.
 const TRANSLATED = new Set([
-  "compatibilityDate",
-  "compatibilityFlags",
-  "bindings",
-  "workerLoaders",
+  "compatibility_date",
+  "compatibility_flags",
+  "vars",
+  "worker_loaders",
+  "assets",
 ]);
-const EMPTY_ONLY = new Set(["email", "additionalUnboundDurableObjects", "tails", "streamingTails"]);
-// The `assets` keys that docker/front.js implements. routerConfig derives from run_worker_first.
-const ASSET_KEYS = new Set([
-  "binding",
-  "directory",
-  "run_worker_first",
-  "routerConfig",
-  "assetConfig",
-]);
-const ASSET_CONFIG_KEYS = new Set(["compatibility_date", "compatibility_flags"]);
-// Wrangler's `run_worker_first` routes, which docker/front.js sends to the engine first.
-const WORKER_FIRST = ["/", "/rbi/*"];
+const IGNORED = new Set(["$schema", "name", "main", "rules", "observability", "limits", "env"]);
+// The `assets` keys that workerd's assets service takes as wrangler does (AssetsService in
+// workerd.capnp), beside `binding` and `directory`, which this config translates itself.
+const ASSET_KEYS = new Set(["html_handling", "not_found_handling", "run_worker_first"]);
+// The vars that the image takes from env.local: the dev server's DevTools frontend pair.
+const LOCAL_VARS = ["KITESURF_INSPECTOR_BASE_URL", "KITESURF_INSPECTOR_FALLBACK_URL"];
 // The secret that wrangler.jsonc documents but cannot list among its vars.
 const SECRETS = ["WEB_BOT_AUTH_JWK"];
 
@@ -46,77 +46,90 @@ const flag = (name) =>
     .slice(2)
     .filter((arg) => arg.startsWith(`--${name}=`))
     .map((arg) => arg.slice(name.length + 3));
-const [dist, containerVarsFile, configOut, envOut] = positional;
+const [dist, wranglerConfig, configOut, envOut] = positional;
 const [root] = flag("root");
-if (!dist || !containerVarsFile || !configOut || !envOut || !root) {
+if (!dist || !wranglerConfig || !configOut || !envOut || !root) {
   console.error(
-    "usage: node scripts/workerd-config.mjs <dist> <container-vars.json> <config.capnp> " +
+    "usage: node scripts/workerd-config.mjs <dist> <wrangler.jsonc> <config.capnp> " +
       "<env.sh> --root=<image dir> [--v8-flag=<flag>]...",
   );
   process.exit(2);
 }
 
-const options = JSON.parse(readFileSync(resolve(dist, "engine-mf.json"), "utf8"));
-const isEmpty = (value) =>
-  Array.isArray(value)
-    ? value.length === 0
-    : typeof value === "object" && value !== null && Object.values(value).every(isEmpty);
-for (const [key, value] of Object.entries(options)) {
-  if (TRANSLATED.has(key) || key === "assets" || (EMPTY_ONLY.has(key) && isEmpty(value))) continue;
+const fromEngine = createRequire(resolve(import.meta.dirname, "../packages/engine/package.json"));
+const { experimental_readRawConfig } = await import(
+  pathToFileURL(fromEngine.resolve("wrangler")).href
+);
+const { rawConfig: wrangler } = experimental_readRawConfig({ config: resolve(wranglerConfig) });
+for (const key of Object.keys(wrangler)) {
+  if (TRANSLATED.has(key) || IGNORED.has(key)) continue;
   throw new Error(
-    `engine-mf.json sets ${key}, which the image's workerd config does not translate`,
+    `wrangler.jsonc sets ${key}, which the image's workerd config does not translate`,
   );
 }
-for (const key of Object.keys(options.assets ?? {})) {
-  if (!ASSET_KEYS.has(key)) throw new Error(`assets.${key} is not translated; update front.js`);
-}
-for (const key of Object.keys(options.assets?.assetConfig ?? {})) {
-  if (!ASSET_CONFIG_KEYS.has(key)) {
-    throw new Error(`assets.assetConfig.${key} is not translated; update front.js`);
+const assets = wrangler.assets ?? {};
+for (const key of Object.keys(assets)) {
+  if (key !== "binding" && key !== "directory" && !ASSET_KEYS.has(key)) {
+    throw new Error(`assets.${key} is not translated`);
   }
 }
-const runWorkerFirst = options.assets?.run_worker_first ?? [];
-if (JSON.stringify(runWorkerFirst) !== JSON.stringify(WORKER_FIRST)) {
-  throw new Error(`assets.run_worker_first is ${JSON.stringify(runWorkerFirst)}; update front.js`);
+if (typeof assets.binding !== "string" || typeof assets.directory !== "string") {
+  throw new Error("assets needs a binding and a directory");
 }
-const publicDir = resolve(dist, options.assets.directory);
-if (existsSync(resolve(publicDir, "_redirects"))) {
-  throw new Error("public/_redirects is not translated; update front.js");
-}
-
-/** Compiles Cloudflare's `_headers` format into docker/front.js's rules. Supports path patterns
- * with `*` splats, `Name: value` and `! Name` lines; anything else fails the build. */
-const headerRules = function (source) {
-  const rules = [];
-  for (const [index, raw] of source.split(/\r?\n/).entries()) {
-    const fail = (why) => {
-      throw new Error(`public/_headers:${index + 1}: ${why}: ${raw}`);
-    };
-    const line = raw.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    if (!/^\s/.test(raw)) {
-      if (!/^\/[\w\-./*]*$/.test(line)) fail("only path patterns with `*` are translated");
-      const pattern = `^${line.replaceAll(".", "\\.").replaceAll("*", ".*")}$`;
-      rules.push({ pattern, set: [], unset: [] });
-      continue;
-    }
-    const rule = rules.at(-1) ?? fail("a header before any path");
-    const unset = /^!\s*([\w-]+)$/.exec(line);
-    const set = /^([\w-]+):\s*(.*)$/.exec(line);
-    if (unset) rule.unset.push(unset[1].toLowerCase());
-    else if (set) rule.set.push([set[1].toLowerCase(), set[2]]);
-    else fail("not a header");
+const loaders = (wrangler.worker_loaders ?? []).map((loader) => {
+  const keys = Object.keys(loader);
+  if (keys.length !== 1 || keys[0] !== "binding") {
+    throw new Error(`worker_loaders sets ${JSON.stringify(loader)}; only binding is translated`);
   }
-  return rules;
+  return loader.binding;
+});
+const localVars = wrangler.env?.local?.vars ?? {};
+const vars = { ...wrangler.vars };
+for (const key of LOCAL_VARS) {
+  if (typeof localVars[key] !== "string") throw new Error(`env.local.vars.${key} is not a string`);
+  vars[key] = localVars[key];
+}
+for (const [key, value] of Object.entries(vars)) {
+  if (typeof value !== "string") throw new Error(`vars.${key} is not a string`);
+}
+const publicDir = resolve(dirname(wranglerConfig), assets.directory);
+const isFile = (path) => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+/** The text of a control file in public/, which the assets service takes in its config. */
+const controlFile = function (name) {
+  const path = resolve(publicDir, name);
+  return isFile(path) ? readFileSync(path, "utf8") : undefined;
 };
-const headersFile = resolve(publicDir, "_headers");
-const HEADER_RULES = existsSync(headersFile) ? headerRules(readFileSync(headersFile, "utf8")) : [];
-const vars = { ...options.bindings, ...JSON.parse(readFileSync(containerVarsFile, "utf8")) };
+const assetsConfig = {
+  ...Object.fromEntries(Object.entries(assets).filter(([key]) => ASSET_KEYS.has(key))),
+  headers: controlFile("_headers"),
+  redirects: controlFile("_redirects"),
+  ignore: controlFile(".assetsignore"),
+};
+/** Whether the assets service serves a path base from public/: a file, or unless `html_handling`
+ * is "none" its `.html` or `index.html` form. */
+const servesInspector = function (base) {
+  if (!base.startsWith("/")) return false;
+  const path = resolve(publicDir, `.${new URL(base, "http://public").pathname}`);
+  const htmlForms = assets.html_handling === "none" ? [] : [`${path}.html`, `${path}/index.html`];
+  return [path, ...htmlForms].some(isFile);
+};
+// With a fallback, the engine probes public/ once for a path base and keeps the answer, so one
+// failed probe would send Chrome to the fallback until the container restarts. A base that the
+// image serves needs neither: without a fallback, the engine uses the base and never probes.
+if (servesInspector(vars.KITESURF_INSPECTOR_BASE_URL ?? "")) {
+  vars.KITESURF_INSPECTOR_FALLBACK_URL = "";
+}
 
 const text = (value) => {
   if (!/^[\x20-\x7e]*$/.test(value)) throw new Error(`not printable ASCII: ${value}`);
   return JSON.stringify(value);
 };
+/** JSON with every non-ASCII UTF-16 unit escaped, so control files may hold any text. */
+const asciiJson = (value) =>
+  JSON.stringify(value).replace(
+    /[^\x20-\x7e]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 const list = (items, indent) => items.map((item) => `\n${indent}${item},`).join("");
 
 const files = [];
@@ -140,45 +153,40 @@ const bindings = [
   ...[...Object.keys(vars), ...SECRETS].map(
     (name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`,
   ),
-  ...Object.keys(options.workerLoaders ?? {}).map(
-    (name) => `(name = ${text(name)}, workerLoader = ())`,
-  ),
-  `(name = ${text(options.assets.binding)}, service = (name = "front", entrypoint = "Assets"))`,
+  ...loaders.map((name) => `(name = ${text(name)}, workerLoader = ())`),
+  `(name = ${text(assets.binding)}, service = (name = "assets", entrypoint = "AssetWorker"))`,
 ];
 // Native eval is an experimental flag that the engine grants its page isolates, which only an
 // engine with `experimental` may do; KITESURF_NATIVE_EVAL decides at run time.
-const compatibilityFlags = [...new Set([...(options.compatibilityFlags ?? []), "experimental"])];
+const compatibilityFlags = [...new Set([...(wrangler.compatibility_flags ?? []), "experimental"])];
 
 const config = `# Generated by scripts/workerd-config.mjs (//docker:workerd_config). Do not edit.
 using Workerd = import "/workerd/workerd.capnp";
 
 const config :Workerd.Config = (
   services = [
-    (name = "front", worker = .front),
+    # Routes each request to public/ or the engine, as Cloudflare does for the assets config.
+    (
+      name = "assets",
+      assets = (
+        path = ${text(`${root}/public`)},
+        config = ${text(asciiJson(assetsConfig))},
+        userWorker = (name = "kitesurf"),
+      ),
+    ),
     (name = "kitesurf", worker = .engine),
-    (name = "public", disk = (path = ${text(`${root}/public`)})),
     # Miniflare's outbound network: public and private addresses, as a local runtime reaches.
     (
       name = "internet",
       network = (allow = ["public", "private", "240.0.0.0/4"], tlsOptions = (trustBrowserCas = true)),
     ),
   ],
-  sockets = [(name = "http", address = "*:8787", http = (), service = "front")],
+  sockets = [(name = "http", address = "*:8787", http = (), service = "assets")],
   v8Flags = [${flag("v8-flag").map(text).join(", ")}],
 );
 
-const front :Workerd.Worker = (
-  compatibilityDate = ${text(options.compatibilityDate)},
-  modules = [(name = "front.js", esModule = embed "front.js")],
-  bindings = [
-    (name = "ENGINE", service = "kitesurf"),
-    (name = "PUBLIC", service = "public"),
-    (name = "HEADERS", json = ${text(JSON.stringify(HEADER_RULES))}),
-  ],
-);
-
 const engine :Workerd.Worker = (
-  compatibilityDate = ${text(options.compatibilityDate)},
+  compatibilityDate = ${text(wrangler.compatibility_date)},
   compatibilityFlags = [${compatibilityFlags.map(text).join(", ")}],
   modules = [${list(modules, "    ")}
   ],

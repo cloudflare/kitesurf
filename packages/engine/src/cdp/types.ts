@@ -6,6 +6,7 @@
 
 import type { Protocol } from "devtools-protocol";
 import type { ProtocolMapping } from "devtools-protocol/types/protocol-mapping";
+import type { CdpResultlessReplyExtensions } from "./protocol-extensions.ts";
 import type { NetworkEventTracker } from "./network-events.ts";
 import type { PageRendererManager } from "../eval/page-renderer.ts";
 import type { DynamicWorkerBudget, WorkerLease } from "../eval/worker-budget.ts";
@@ -26,16 +27,27 @@ export type CdpParamsOf<M extends CdpMethod> = ProtocolMapping.Commands[M]["para
 
 export type CdpResultOf<M extends CdpMethod> = ProtocolMapping.Commands[M]["returnType"];
 
+/** A handler's result. The protocol types a command with no result as void; Chrome sends {}. */
+export type CdpReplyBody<M extends CdpMethod> = [CdpResultOf<M>] extends [void]
+  ? M extends keyof CdpResultlessReplyExtensions
+    ? CdpResultlessReplyExtensions[M]
+    : Record<string, never>
+  : CdpResultOf<M>;
+
 type Unvalidated<P> = P extends object ? { [K in keyof P]?: unknown } : P;
 
-export type CdpRequest = {
+type CdpRequestMap = {
   [M in CdpMethod]: {
     id: number;
     method: M;
     params?: M extends `Kitesurf.${string}` ? Unvalidated<CdpParamsOf<M>> : CdpParamsOf<M>;
     sessionId?: string;
   };
-}[CdpMethod];
+};
+
+export type CdpRequestOf<M extends CdpMethod> = CdpRequestMap[M];
+
+export type CdpRequest = CdpRequestMap[CdpMethod];
 
 export interface CdpSuccess {
   id: number;
@@ -43,11 +55,12 @@ export interface CdpSuccess {
   sessionId?: string;
 }
 
-export class RawJsonResult {
+/** A result already serialized to JSON. `T` is the shape the pieces encode. */
+export class RawJsonResult<T = unknown> {
   constructor(
     readonly pieces: readonly string[],
     /** The parsed result, for in-process callers; a result may parse cheaper than its text. */
-    readonly parse: () => unknown = () => JSON.parse(pieces.join("")),
+    readonly parse: () => T = () => JSON.parse(pieces.join("")),
   ) {}
 }
 
@@ -140,6 +153,8 @@ export interface BrowserState {
   cdpDebug: boolean;
   isolateCapOverrides?: PageIsolateCapOverrides;
   ttyKeyboard?: boolean;
+  // Page.addScriptToEvaluateOnNewDocument sent without a session id is not
+  // target-scoped; it applies to every target the connection opens.
   preNavScripts: Map<string, string>;
   learnedInsertedScripts: LearnedScripts;
   pendingBindings: Set<string>;
@@ -321,10 +336,17 @@ export interface TargetState {
   pendingNavAbort?: AbortController | null;
   // Applied to subresource and child-frame requests for this document.
   docReferrerPolicy?: string | null;
+  // The live document's URL and Referrer-Policy. A navigation in flight or one that failed
+  // leaves them alone, where it has already overwritten url and docReferrerPolicy.
+  committedDocument?: { url: string; referrerPolicy: string | null };
   docReferrer?: string | null;
   docCsp?: string | null;
   docCspReportOnly?: string | null;
   docCharset?: string | null;
+  docContentType?: string | null;
+  // Whether the committed document's COOP/COEP headers make it cross-origin isolated. Reset on
+  // every new navigation.
+  crossOriginIsolated?: boolean;
   blankReady?: Promise<void> | null;
   frames: Map<string, FrameState>;
   pageScript: PageScriptStub | null;
@@ -333,6 +355,12 @@ export interface TargetState {
   pageScriptUrl?: string;
   pageSession?: PageSession;
   pageScriptLease: WorkerLease | null;
+  // Detached about:blank holder being retired concurrently with Page.navigate prefetches,
+  // kept reachable so Target.closeTarget and WS close can immediately kill it.
+  retiringPageScript?: {
+    pageScript: PageScriptStub | null;
+    pageScriptLease: WorkerLease | null;
+  } | null;
   navigateGeneration: number;
   wheelTeardownDepth: number;
   // A navigation an input started and replied before; the next input waits for it, so it never
@@ -341,23 +369,34 @@ export interface TargetState {
   isolateLimitReportedGen?: number;
   navigationHistory: NavigationHistoryEntry[];
   navigationHistoryIndex: number;
+  navigationHistoryScroll: Map<number, { x: number; y: number }>;
   nextNavigationHistoryId: number;
   viewportWidth: number | null;
   viewportHeight: number | null;
+  viewportMobile: boolean;
   // Emulated device pixel ratio. Rendering stays in CSS pixels, but Playwright
   // divides a `scale: "css"` screenshot's clip scale by it.
   deviceScaleFactor: number;
   screencastConfigurationBarrier: Promise<void>;
   screencastConfigurationVersion: number;
   emulatedMedia: "screen" | "print";
+  scriptExecutionDisabled: boolean;
+  emulatedDarkColorScheme?: boolean;
   refetchOnPushState: boolean;
   autoReloadUrl: string | null;
   autoReloadCount: number;
   lastLoadAt: number;
   layoutMode: "full" | "off";
   compiledScripts: CompiledScriptMeta[];
+  // Page.addScriptToEvaluateOnNewDocument is session-scoped in CDP: a script
+  // added on a page session belongs to that target and dies with it, never to
+  // a later target.
+  preNavScripts: Map<string, string>;
   debuggerEnabledSessions: Set<string>;
   domEnabledSessions: Set<string>;
+  // The sessions with DOMStorage enabled, each with its frame, or null for the page's session.
+  domStorageSessions: Map<string, FrameState | null>;
+  sessionStorage?: LocalStorage; // the tab's, made by its first http(s) navigation
   cssEnabledSessions: Set<string>;
   webmcpSessions: Set<string>;
   webmcpEnableRevisions: Map<string, number>;

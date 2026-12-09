@@ -10,6 +10,16 @@ import type {
 } from "@kitesurf/jsrpc-types/query-dom";
 import "devtools-protocol/types/protocol-mapping";
 
+/**
+ * Fields Kitesurf sends in the reply of a command the protocol gives no result, by method.
+ * CdpReplyBody reads it; any other such command answers exactly {}.
+ */
+export interface CdpResultlessReplyExtensions {
+  // A reload answers with the navigation it starts.
+  "Page.reload": Protocol.Page.NavigateResponse;
+  "Page.setDocumentContent": Protocol.Page.SetDocumentContentResponse;
+}
+
 declare module "devtools-protocol" {
   namespace Protocol {
     namespace DOM {
@@ -43,11 +53,23 @@ declare module "devtools-protocol" {
          * browser/CDP-started navigation; the literal "null" for an opaque page initiator.
          */
         _kitesurfInitiatorOrigin?: string;
+        /** A followed link's own referrer policy, which overrides its document's. */
+        _kitesurfReferrerPolicy?: string;
+        /** What in the page started the navigation; absent when the client did. */
+        _kitesurfStartedBy?: "input" | "script";
       }
       interface StartScreencastRequest {
         minFrameIntervalMs?: integer;
         maxInFlight?: integer;
         maxFramesInFlight?: integer;
+      }
+    }
+
+    namespace WebMCP {
+      // ToolAnnotations hints newer than the pinned devtools-protocol.
+      interface Annotation {
+        consequential?: boolean;
+        debugging?: boolean;
       }
     }
 
@@ -84,6 +106,11 @@ declare module "devtools-protocol" {
         cellW?: number;
         cellH?: number;
         allowPartial?: boolean;
+      }
+
+      interface StartSceneStreamResponse {
+        /** How often the stream sends a frame when nothing changed; a client checks it. */
+        heartbeatMs: integer;
       }
 
       interface SceneFrameAckRequest extends TargetScopedRequest {
@@ -275,6 +302,39 @@ declare module "devtools-protocol" {
         };
       }
 
+      // A cookie as playwright's storageState holds it, in Chrome's CDP spelling: `expires` is
+      // Unix seconds or -1 for a session cookie, and a leading dot on `domain` makes a domain
+      // cookie. A cookie gives either `url` or `domain` and `path`.
+      interface StorageStateCookie {
+        name: string;
+        value: string;
+        url?: string;
+        domain?: string;
+        path?: string;
+        expires?: number;
+        httpOnly?: boolean;
+        secure?: boolean;
+        sameSite?: "Strict" | "Lax" | "None";
+      }
+
+      interface StorageStateOrigin {
+        /** An http(s) origin, such as `https://example.com`. */
+        origin: string;
+        localStorage: Array<{ name: string; value: string }>;
+      }
+
+      /** playwright's storageState file. Kitesurf ignores the fields it does not keep. */
+      interface StorageState {
+        cookies?: StorageStateCookie[];
+        origins?: StorageStateOrigin[];
+      }
+
+      interface SetStorageStateRequest {
+        storageState: StorageState;
+        /** The default browser context when absent. */
+        browserContextId?: Browser.BrowserContextID;
+      }
+
       // Patterns are JS RegExp syntax, non-unicode and flagless. Lookaround, backreferences,
       // octal escapes, repeats over 1000 and expansions past 8192 steps are refused, and at most
       // 32 patterns of 500 chars each are accepted. One refused pattern rejects the call and
@@ -364,10 +424,14 @@ declare module "devtools-protocol/types/protocol-mapping" {
       "Kitesurf.sceneFrame": [Protocol.Kitesurf.SceneFrameEvent];
     }
 
-    interface Commands {
+    // Commands an embedder declares for its command extension join Commands as well, so
+    // kitesurf.ts requires a handler only for the ones named here.
+    interface Commands extends KitesurfCommands {}
+
+    interface KitesurfCommands {
       "Kitesurf.startSceneStream": {
         paramsType: [Protocol.Kitesurf.StartSceneStreamRequest];
-        returnType: void;
+        returnType: Protocol.Kitesurf.StartSceneStreamResponse;
       };
       "Kitesurf.stopSceneStream": {
         paramsType: [Protocol.Kitesurf.TargetScopedRequest?];
@@ -440,6 +504,10 @@ declare module "devtools-protocol/types/protocol-mapping" {
       "Kitesurf.getMemoryStats": {
         paramsType: [Protocol.Kitesurf.GetMemoryStatsRequest?];
         returnType: Protocol.Kitesurf.GetMemoryStatsResponse;
+      };
+      "Kitesurf.setStorageState": {
+        paramsType: [Protocol.Kitesurf.SetStorageStateRequest];
+        returnType: void;
       };
       "Kitesurf.setOutboundFilters": {
         paramsType: [Protocol.Kitesurf.SetOutboundFiltersRequest?];

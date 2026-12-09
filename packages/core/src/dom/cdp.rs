@@ -4,6 +4,7 @@
 
 //! CDP node descriptions and the not-rendered node scan.
 
+use blitz_dom::CopyStyleGetters as _;
 use blitz_dom::{ns, BaseDocument, Node, NodeData};
 use blitz_dom::node::{Attribute, ElementData, ShadowRootMode};
 use blitz_traits::NodeId;
@@ -715,10 +716,11 @@ pub(crate) fn describe_attributes(node: &Node) -> AttributeList {
     for attr in data.attrs.iter() {
         let local_name = attr.name.local.to_string();
         let prefix = attr.prefix().map(ToString::to_string);
-        let qualified_name = prefix
-            .as_ref()
-            .map(|prefix| format!("{prefix}:{local_name}"))
-            .unwrap_or_else(|| local_name.clone());
+        // A bare xmlns carries an empty prefix, which must not become ":xmlns".
+        let qualified_name = match prefix.as_deref() {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}:{local_name}"),
+            _ => local_name.clone(),
+        };
         flat.push(qualified_name.clone());
         flat.push(attr.value.to_string());
         if !attr.namespace().is_empty() {

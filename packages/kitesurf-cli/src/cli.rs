@@ -11,6 +11,7 @@ const MAX_FPS: u8 = 60;
 pub const HELP: &str =
     "Usage: kitesurf URL [--mode=kitty|ansi] [--fps N] [--seconds N] [--no-display] [--debug]
        kitesurf login | logout
+       kitesurf mcp [--playground]
 
 Open a website in an interactive terminal browser using Cloudflare Browser Run.
 
@@ -23,6 +24,15 @@ Authentication:
   logout        Revoke saved OAuth credentials and remove them from the OS keyring.
   Login uses http://localhost:8976/oauth/callback and waits up to five minutes.
   On Linux, login needs an unlocked Secret Service keyring and a D-Bus session.
+
+MCP server:
+  mcp           Serve the endpoint's tools to an MCP client over stdin and stdout.
+                Tools come from Kitesurf.listTools and Kitesurf.callTool on one CDP
+                connection, opened with the same login and environment as a URL.
+                Without a usable login, a client with URL elicitation can sign you
+                in; it never opens a browser itself, so others need 'kitesurf login'.
+                A page's WebMCP tools are listed as page_NAME while the page offers
+                them; the page, not Kitesurf, writes their names and descriptions.
 
 Options:
   --playground  Connect directly to kitesurf.dev without Browser Run credentials.
@@ -46,6 +56,7 @@ Examples:
   kitesurf https://example.com/
   kitesurf --mode=ansi https://example.com/
   kitesurf --playground https://example.com/
+  kitesurf mcp
   KITESURF_SERVER=http://127.0.0.1:8799 kitesurf https://example.com/
 
 Kitesurf CLI is still experimental, do not use in a production environment.
@@ -117,22 +128,39 @@ pub fn parse(
         }
     }
     let Some(url) = url else { return Ok(None) };
-    if playground && server_env.is_some() {
-        return Err("--playground cannot be combined with KITESURF_SERVER".into());
-    }
-    let backend = match server_env.or(playground.then_some(PLAYGROUND)) {
-        Some(server) => Backend::Direct(parse_server(server)?),
-        None => Backend::BrowserRun,
-    };
     Ok(Some(Options {
         mode,
         url,
-        backend,
+        backend: backend(playground, server_env)?,
         seconds,
         display,
         debug,
         fps,
     }))
+}
+
+pub fn parse_mcp(
+    args: impl IntoIterator<Item = String>,
+    server_env: Option<&str>,
+) -> Result<Backend, String> {
+    let mut playground = false;
+    for arg in args {
+        match arg.as_str() {
+            "--playground" => playground = true,
+            _ => return Err(format!("unknown mcp option: {arg}")),
+        }
+    }
+    backend(playground, server_env)
+}
+
+fn backend(playground: bool, server_env: Option<&str>) -> Result<Backend, String> {
+    if playground && server_env.is_some() {
+        return Err("--playground cannot be combined with KITESURF_SERVER".into());
+    }
+    match server_env.or(playground.then_some(PLAYGROUND)) {
+        Some(server) => Ok(Backend::Direct(parse_server(server)?)),
+        None => Ok(Backend::BrowserRun),
+    }
 }
 
 fn parse_server(server: &str) -> Result<reqwest::Url, String> {
@@ -282,6 +310,24 @@ mod tests {
             .unwrap()
             .debug
         );
+    }
+
+    #[test]
+    fn mcp_takes_the_same_endpoints_as_a_url() {
+        assert_eq!(parse_mcp([], None).unwrap(), Backend::BrowserRun);
+        assert_eq!(
+            parse_mcp(["--playground".to_owned()], None).unwrap(),
+            Backend::Direct(reqwest::Url::parse(PLAYGROUND).unwrap())
+        );
+        assert_eq!(
+            parse_mcp([], Some("http://127.0.0.1:8799")).unwrap(),
+            Backend::Direct(reqwest::Url::parse("http://127.0.0.1:8799/").unwrap())
+        );
+        assert!(parse_mcp(["--playground".to_owned()], Some("http://127.0.0.1:8799")).is_err());
+        assert!(parse_mcp([], Some("http://example.com")).is_err());
+        for arg in ["--mode=ansi", "https://example.com/"] {
+            assert!(parse_mcp([arg.to_owned()], None).is_err());
+        }
     }
 
     #[test]

@@ -84,16 +84,19 @@ function isRawJsonSuccess(payload: unknown): payload is CdpSuccess & { result: R
   );
 }
 
+// A caller inside the engine reads the result as an object; only the socket writes the JSON
+// pieces of a streamed one.
+async function parsedResponse(response: Promise<CdpResponse>): Promise<CdpResponse> {
+  const settled = await response;
+  if (!isRawJsonSuccess(settled)) return settled;
+  return { ...settled, result: settled.result.parse() };
+}
+
 export function registerDispatchConsumer(
   onDispatch: ((dispatch: (req: CdpRequest) => Promise<CdpResponse>) => void) | undefined,
   tracedDispatch: (req: CdpRequest) => Promise<CdpResponse>,
 ): void {
-  onDispatch?.(async (req) => {
-    const response = await tracedDispatch(req);
-    if (!isRawJsonSuccess(response)) return response;
-    const result = response.result.parse();
-    return { ...response, result };
-  });
+  onDispatch?.(async (req) => parsedResponse(tracedDispatch(req)));
 }
 
 export function serializeCdpPayload(payload: unknown): string {
@@ -336,8 +339,9 @@ export class BrowserSession {
   }
 
   /** A dispatch context that acts for `client`. Its events go through `route`. */
-  makeCtx(client: CdpClientState): DispatchCtx {
+  makeCtx(client: CdpClientState, send: DispatchCtx["dispatch"]): DispatchCtx {
     return {
+      dispatch: send,
       browser: this.browser,
       emit: (event) => this.route(event),
       commandExtension: this.#commandExtension,
@@ -454,6 +458,14 @@ export class BrowserSession {
         budget: browser.workerBudget,
         waitUntil: (promise) => ctx.waitUntil(promise),
       });
+      if (target.retiringPageScript) {
+        const retiring = target.retiringPageScript;
+        target.retiringPageScript = null;
+        void retireStub(retiring, "wsClosed", "engine WS closed", {
+          budget: browser.workerBudget,
+          waitUntil: (promise) => ctx.waitUntil(promise),
+        });
+      }
       void retireStub(target, "wsClosed", "engine WS closed", {
         budget: browser.workerBudget,
         waitUntil: (promise) => ctx.waitUntil(promise),
@@ -508,7 +520,13 @@ export class ClientConnection {
     this.#opts = opts;
     this.#hooks = hooks;
     this.state = newClientState(params.connectionMode);
-    const ctx = session.makeCtx(this.state);
+    const ctx = session.makeCtx(this.state, async (req) => {
+      // Typed as a client's message is after parseCdpRequest: dispatch checks the method and each
+      // handler its params at run time, so an extension may pass any method it was handed.
+      const response = await parsedResponse(this.#tracedDispatch(req as CdpRequest));
+      this.#closeAfterBrowserClose(req, response);
+      return response;
+    });
     this.ctx = ctx;
     const connectionId = session.id;
     this.#tracedDispatch = (req: CdpRequest) =>
@@ -567,6 +585,12 @@ export class ClientConnection {
     } catch {}
   }
 
+  // Chrome exits after it answers Browser.close, which drops the socket. Clients behind
+  // a proxy wait for that drop, so `browser.close()` hangs unless the engine closes too.
+  #closeAfterBrowserClose(req: { method: string }, response: CdpResponse): void {
+    if (req.method === "Browser.close" && !("error" in response)) this.close(1000, "Browser.close");
+  }
+
   // The close listener, close() and a transport error can each report the same departure.
   #leave(end: SessionEndFields): void {
     this.#closing = true;
@@ -595,7 +619,12 @@ export class ClientConnection {
 
     try {
       this.#opts.onCtx?.(this.ctx);
-      registerDispatchConsumer(this.#opts.onDispatch, this.#tracedDispatch);
+      // An in-process consumer's commands never cross `server`, so they must reset the idle clock
+      // here or its session closes idleMs after it opened, however busy it is.
+      registerDispatchConsumer(this.#opts.onDispatch, (req) => {
+        this.#lastClientMessageAt = Date.now();
+        return this.#tracedDispatch(req);
+      });
     } catch (err) {
       console.warn("[kitesurf-ws] in-process consumer threw:", err);
     }
@@ -674,11 +703,7 @@ export class ClientConnection {
           console.log("[cdp ->]", req.id, req.method, "ok");
         }
         this.deliver(response);
-        // Chrome exits after it answers Browser.close, which drops the socket. Clients behind
-        // a proxy wait for that drop, so `browser.close()` hangs unless the engine closes too.
-        if (req.method === "Browser.close" && !("error" in response)) {
-          this.close(1000, "Browser.close");
-        }
+        this.#closeAfterBrowserClose(req, response);
       } catch (err) {
         console.error("[cdp dispatch threw]", req.method, err);
         this.deliver({

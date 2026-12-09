@@ -9,11 +9,17 @@ import { ksGlobal, dom, nodeFor } from "../state.js";
 import { hostIdToDoc, moPendingObservers, linkLoadFired } from "../registries.js";
 import { getInternalState } from "../internal-state.js";
 import { KsEvent } from "../events/event.js";
+import { isEventListenerAllowed } from "../events/dispatch.js";
 import { DOCUMENT_FRAGMENT_NODE } from "../constants.js";
 import type { NodeBase } from "../node-base.js";
 
 const REL_LOADABLE = /(?:^|\s)(?:stylesheet|preload|modulepreload)(?:\s|$)/i;
 const OBSERVER_ANCESTOR_HOP_LIMIT = 4096;
+
+// Observer delivery is the engine's microtask, not the page's: a queueMicrotask polyfill built on a
+// MutationObserver would otherwise wait on this delivery, which waits on the polyfill.
+const queueObserverMicrotask: ((task: () => void) => void) | null =
+  typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 
 type MutationKind = "attributes" | "characterData" | "childList";
 
@@ -45,6 +51,7 @@ interface ObserverRegistration {
 
 type LinkishNode = {
   _id?: unknown;
+  nodeType?: unknown;
   tagName?: unknown;
   localName?: unknown;
   href?: unknown;
@@ -57,6 +64,22 @@ type LinkishNode = {
   dispatchEvent?: Idl.EventTarget["dispatchEvent"];
   querySelectorAll?: (sel: string) => ArrayLike<LinkishNode>;
 };
+
+// A <track> resource starts loading when the element joins the document; the media
+// module owns the fetch and cue state, so this only forwards the element.
+function notifyTrackInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
+  const hook = getInternalState().afterTrackInsert;
+  if (typeof hook !== "function") return;
+  const fire = (el: LinkishNode): void => {
+    try {
+      hook(el);
+    } catch {}
+  };
+  try {
+    if (String(insertedNode.tagName ?? "").toUpperCase() === "TRACK") fire(insertedNode);
+    for (const el of nested) fire(el);
+  } catch {}
+}
 
 function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): void {
   const fire = (el: LinkishNode): void => {
@@ -72,7 +95,7 @@ function notifyLinkInserts(insertedNode: LinkishNode, nested: LinkishNode[]): vo
       if (
         String(rel).toLowerCase().split(/\s+/).includes("stylesheet") &&
         !(typeof el.getAttribute === "function" && el.getAttribute("media")) &&
-        /^https?:/i.test(href)
+        /^(?:https?:|data:)/i.test(href)
       )
         return;
       if (Number.isFinite(id)) linkLoadFired.set(id, href);
@@ -190,8 +213,8 @@ function scheduleMoDelivery() {
       }
     }
   };
-  if (typeof queueMicrotask === "function") {
-    queueMicrotask(fire);
+  if (queueObserverMicrotask) {
+    queueObserverMicrotask(fire);
   } else {
     setTimeout(fire, 0);
   }
@@ -641,19 +664,27 @@ export function notifySubtreeInserts(insertedNode: LinkishNode): void {
   const iframes: LinkishNode[] = [];
   const scripts: LinkishNode[] = [];
   const links: LinkishNode[] = [];
-  try {
-    if (typeof insertedNode.querySelectorAll === "function") {
-      for (const el of Array.from(insertedNode.querySelectorAll("iframe,script,link"))) {
-        const tag = String(el.localName ?? "").toLowerCase();
-        if (tag === "iframe") iframes.push(el);
-        else if (tag === "script") scripts.push(el);
-        else if (tag === "link") links.push(el);
-      }
+  const tracks: LinkishNode[] = [];
+  if (
+    insertedNode.nodeType === 1 &&
+    typeof insertedNode._id === "number" &&
+    insertedNode._id >= 0
+  ) {
+    const resources = dom.insertedResourceDescendants(insertedNode._id);
+    for (let i = 0; i < resources.length; i += 2) {
+      const el = nodeFor(resources[i]);
+      if (!el) continue;
+      const kind = resources[i + 1];
+      if (kind === 0) iframes.push(el);
+      else if (kind === 1) scripts.push(el);
+      else if (kind === 2) links.push(el);
+      else if (kind === 3) tracks.push(el);
     }
-  } catch {}
+  }
   notifyIframeInserts(insertedNode, iframes);
   notifyScriptInserts(insertedNode, scripts);
   notifyLinkInserts(insertedNode, links);
+  notifyTrackInserts(insertedNode, tracks);
 }
 
 export function recordCharacterDataMutation(node: NodeBase, oldValue: string): void {
@@ -685,6 +716,7 @@ let invokeObserverCallback!: (observer: MutationObserverImpl, records: MutationR
 
 export class MutationObserverImpl implements Idl.MutationObserver {
   readonly #callback: MutationCallback;
+  readonly #createdWhileDisabled: boolean;
   #records: MutationRecord[] = [];
   static {
     queueObserverRecord = (observer, record) => {
@@ -696,6 +728,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       return records;
     };
     invokeObserverCallback = (observer, records) => {
+      if (!observer.#createdWhileDisabled && !isEventListenerAllowed()) return;
       observer.#callback.call(observer, records, observer);
     };
   }
@@ -704,6 +737,7 @@ export class MutationObserverImpl implements Idl.MutationObserver {
       throw new TypeError("MutationObserver: callback is not a function");
     }
     this.#callback = callback;
+    this.#createdWhileDisabled = !isEventListenerAllowed();
   }
   /**
    * Empty or contradictory options throw `TypeError`.

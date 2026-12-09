@@ -5,11 +5,12 @@
 // Mouse and keyboard events enter PageScript; other Input methods are no-ops.
 // Hit-testing is partial, and the DOM shim does not implement KeyboardEvent.
 
-import { makeTargetId, type CdpRequest, type TargetState } from "./types.ts";
+import { CDP_COMMAND_UNHANDLED, makeTargetId, type CdpRequest, type TargetState } from "./types.ts";
 import type { DispatchCtx } from "./dispatch.ts";
+import { defineDomain, stub } from "./domain.ts";
 import { makeFrameInfo, makeMainFrameState } from "./frames.ts";
 import type { MouseEventInit } from "@kitesurf/jsrpc-types/page-script";
-import type { ConsoleEntry } from "@kitesurf/jsrpc-types/shared";
+import type { ConsoleEntry, JsWindowDrain } from "@kitesurf/jsrpc-types/shared";
 import { consoleEntryToCdpEvent } from "../eval/page-script.ts";
 import { emitMutations } from "./dom.ts";
 import {
@@ -18,11 +19,13 @@ import {
   formPostContentType,
   initiatorOriginOf,
 } from "./page.ts";
+import { applyCookieWrites } from "./runtime.ts";
 import { terminalSceneWheelQueue } from "./scene-stream.ts";
 import {
   fenceWheelQueues,
   flushWheelQueues,
   waitForWheelHandoffDrain,
+  wheelTransactionFor,
   type WheelBatch,
   type WheelQueue,
 } from "./wheel-queue.ts";
@@ -65,19 +68,20 @@ function configureWheelDispatch(
   queue: WheelQueue,
 ): void {
   const generation = target.navigateGeneration;
+  const transaction = wheelTransactionFor(queue);
   queue.configure(async (batch: WheelBatch, currentQueue) => {
     const pageScript = target.pageScript;
     const init = {
       ...batch.init,
       deltaX: batch.deltaX,
       deltaY: batch.deltaY,
+      _kitesurfWheelTransaction: transaction.next(batch.init.clientX, batch.init.clientY),
     };
     try {
       if (pageScript && currentWheelState(ctx, target, currentQueue, generation, pageScript)) {
         const result = await pageScript.dispatchMouseEvent("wheel", init);
         if (currentWheelState(ctx, target, currentQueue, generation, pageScript)) {
-          emitConsole(ctx, result.console, sessionId);
-          emitMutations(ctx, target, result.cdpMutations);
+          applyReply(ctx, target, pageScript, result, sessionId);
         }
       }
     } catch {
@@ -93,31 +97,52 @@ export interface HandleInputOptions {
   replyOnDispatch?: boolean;
 }
 
-export async function handleInput(
+/** The document an embedder observed, which its input must still reach. */
+export interface ExpectedInputDocument {
+  targetId: string;
+  generation: number;
+}
+
+interface InputContext {
+  ctx: DispatchCtx;
+  expected: ExpectedInputDocument | undefined;
+  replyOnDispatch: boolean;
+  assertExpected: (target: TargetState | undefined) => void;
+}
+
+// Waits only when an input-started navigation is pending, so the handler otherwise starts before
+// run returns, as it did when this ran before the switch.
+function inputContext(
   ctx: DispatchCtx,
   req: CdpRequest,
-  expected?: { targetId: string; generation: number },
-  { replyOnDispatch = false }: HandleInputOptions = {},
-): Promise<unknown> {
-  const pendingNavigation = pickTarget(ctx, req.sessionId)?.inputNavigation;
-  if (pendingNavigation) await pendingNavigation;
-  const expectedStub = expected ? pickTarget(ctx, req.sessionId)?.pageScript : undefined;
-  const assertExpected = (target: TargetState | undefined): void => {
-    if (
-      expected &&
-      (!target ||
-        target.targetId !== expected.targetId ||
-        target.navigateGeneration !== expected.generation ||
-        target.pageScript !== expectedStub ||
-        !expectedStub)
-    ) {
-      throw new Error("the observed document retired before input");
-    }
+  expected: ExpectedInputDocument | undefined,
+  { replyOnDispatch = false }: HandleInputOptions,
+): InputContext | Promise<InputContext> {
+  const build = (): InputContext => {
+    const expectedStub = expected ? pickTarget(ctx, req.sessionId)?.pageScript : undefined;
+    const assertExpected = (target: TargetState | undefined): void => {
+      if (
+        expected &&
+        (!target ||
+          target.targetId !== expected.targetId ||
+          target.navigateGeneration !== expected.generation ||
+          target.pageScript !== expectedStub ||
+          !expectedStub)
+      ) {
+        throw new Error("the observed document retired before input");
+      }
+    };
+    if (expected) assertExpected(pickTarget(ctx, req.sessionId));
+    return { ctx, expected, replyOnDispatch, assertExpected };
   };
-  if (expected) assertExpected(pickTarget(ctx, req.sessionId));
-  // The method union keeps each Input command's params tied to its protocol shape.
-  switch (req.method) {
-    case "Input.dispatchMouseEvent": {
+  const pendingNavigation = pickTarget(ctx, req.sessionId)?.inputNavigation;
+  return pendingNavigation ? pendingNavigation.then(build) : build();
+}
+
+export const inputDomain = defineDomain("Input", {
+  context: inputContext,
+  methods: {
+    "Input.dispatchMouseEvent": async ({ ctx, expected, replyOnDispatch, assertExpected }, req) => {
       const target = pickTarget(ctx, req.sessionId);
       if (!target || !target.pageScript) {
         return {};
@@ -223,7 +248,8 @@ export async function handleInput(
           ) {
             assertExpected(target);
             configureWheelDispatch(ctx, target, req.sessionId, queue);
-            return await queue.enqueue(init);
+            await queue.enqueue(init);
+            return {};
           }
         }
         await waitForWheelHandoffDrain(ctx.browser, target.targetId, req.sessionId);
@@ -243,8 +269,7 @@ export async function handleInput(
         const inputPageScriptUrl = target.pageScriptUrl;
         if (!inputPageScript) return {};
         const result = await inputPageScript.dispatchMouseEvent(evType, init);
-        emitConsole(ctx, result.console, req.sessionId);
-        emitMutations(ctx, target, result.cdpMutations);
+        applyReply(ctx, target, inputPageScript, result, req.sessionId);
         if (p.type !== "mouseReleased") {
           releaseWheelFencesNow();
           if (
@@ -265,8 +290,7 @@ export async function handleInput(
         if (p.type === "mousePressed" && p.button === "right") {
           assertExpected(target);
           const menuResult = await inputPageScript.dispatchMouseEvent("contextmenu", init);
-          emitConsole(ctx, menuResult.console, req.sessionId);
-          emitMutations(ctx, target, menuResult.cdpMutations);
+          applyReply(ctx, target, inputPageScript, menuResult, req.sessionId);
         }
         if (p.type === "mouseReleased") {
           const clickCount = (p.clickCount ?? 0) > 0 ? p.clickCount! : 1;
@@ -275,13 +299,11 @@ export async function handleInput(
           const evName = primary ? "click" : "auxclick";
           assertExpected(target);
           const clickResult = await inputPageScript.dispatchMouseEvent(evName, clickInit);
-          emitConsole(ctx, clickResult.console, req.sessionId);
-          emitMutations(ctx, target, clickResult.cdpMutations);
+          applyReply(ctx, target, inputPageScript, clickResult, req.sessionId);
           if (primary && clickCount === 2) {
             assertExpected(target);
             const dblResult = await inputPageScript.dispatchMouseEvent("dblclick", clickInit);
-            emitConsole(ctx, dblResult.console, req.sessionId);
-            emitMutations(ctx, target, dblResult.cdpMutations);
+            applyReply(ctx, target, inputPageScript, dblResult, req.sessionId);
           }
           releaseWheelFencesNow();
           if (
@@ -314,9 +336,9 @@ export async function handleInput(
       } finally {
         releaseWheelFencesNow();
       }
-    }
+    },
 
-    case "Input.dispatchKeyEvent": {
+    "Input.dispatchKeyEvent": async ({ ctx, replyOnDispatch, assertExpected }, req) => {
       const target = pickTarget(ctx, req.sessionId);
       if (!target || !target.pageScript) return {};
       await waitForWheelHandoffDrain(ctx.browser, target.targetId, req.sessionId);
@@ -350,8 +372,7 @@ export async function handleInput(
         const inputPageScriptUrl = target.pageScriptUrl;
         if (!inputPageScript) return {};
         const result = await inputPageScript.dispatchKeyEvent(evType, init);
-        emitConsole(ctx, result.console, req.sessionId);
-        emitMutations(ctx, target, result.cdpMutations);
+        applyReply(ctx, target, inputPageScript, result, req.sessionId);
         for (const release of releaseWheelFences) release();
         if (target.pageScript !== inputPageScript || target.pageScriptUrl !== inputPageScriptUrl) {
           return {};
@@ -375,9 +396,9 @@ export async function handleInput(
       } finally {
         for (const release of releaseWheelFences) release();
       }
-    }
+    },
 
-    case "Input.insertText": {
+    "Input.insertText": async ({ ctx, replyOnDispatch, assertExpected }, req) => {
       const target = pickTarget(ctx, req.sessionId);
       if (!target || !target.pageScript) return {};
       await waitForWheelHandoffDrain(ctx.browser, target.targetId, req.sessionId);
@@ -391,15 +412,25 @@ export async function handleInput(
       if (!releaseWheelFences) return {};
       try {
         assertExpected(target);
-        const result = await target.pageScript.dispatchKeyEvent("keydown", {
-          bubbles: true,
-          cancelable: true,
-          key: "",
-          code: "",
-          text,
-        });
-        emitConsole(ctx, result.console, req.sessionId);
-        emitMutations(ctx, target, result.cdpMutations);
+        // Chrome commits this text as an IME would, with no key events, so a page's key handlers
+        // never see it and a keydown's preventDefault cannot drop it.
+        const inputPageScript = target.pageScript;
+        const inputPageScriptUrl = target.pageScriptUrl;
+        if (!inputPageScript) return {};
+        const result = await inputPageScript.insertText(text);
+        applyReply(ctx, target, inputPageScript, result, req.sessionId);
+        for (const release of releaseWheelFences) release();
+        if (target.pageScript !== inputPageScript || target.pageScriptUrl !== inputPageScriptUrl) {
+          return {};
+        }
+        await followNavigation(
+          ctx,
+          target,
+          result,
+          req.sessionId,
+          !replyOnDispatch,
+          initiatorOriginOf(inputPageScriptUrl) ?? "null",
+        );
       } catch (err) {
         assertExpected(target);
         console.warn(
@@ -410,20 +441,30 @@ export async function handleInput(
         for (const release of releaseWheelFences) release();
       }
       return {};
-    }
+    },
 
-    case "Input.setIgnoreInputEvents":
-    case "Input.imeSetComposition":
-    case "Input.dispatchTouchEvent":
-    case "Input.dispatchDragEvent":
-    case "Input.synthesizePinchGesture":
-    case "Input.synthesizeScrollGesture":
-    case "Input.synthesizeTapGesture":
-      return {};
+    "Input.setIgnoreInputEvents": stub,
+    "Input.imeSetComposition": stub,
+    "Input.dispatchTouchEvent": stub,
+    "Input.dispatchDragEvent": stub,
+    "Input.synthesizePinchGesture": stub,
+    "Input.synthesizeScrollGesture": stub,
+    "Input.synthesizeTapGesture": stub,
+  },
+});
 
-    default:
-      return {};
-  }
+/**
+ * Runs an Input command for an embedder. With `expected`, the input fails once the observed
+ * document has retired. A command Input does not define answers {}.
+ */
+export async function handleInput(
+  ctx: DispatchCtx,
+  req: CdpRequest,
+  expected?: ExpectedInputDocument,
+  options: HandleInputOptions = {},
+): Promise<unknown> {
+  const result = await inputDomain.run(ctx, req, expected, options);
+  return result === CDP_COMMAND_UNHANDLED ? {} : result;
 }
 
 function scheduleMouseMove(
@@ -483,9 +524,9 @@ async function dispatchMouseMove(
 ): Promise<void> {
   if (!target.pageScript) return;
   try {
-    const result = await target.pageScript.dispatchMouseEvent("mousemove", init);
-    emitConsole(ctx, result.console, sessionId);
-    emitMutations(ctx, target, result.cdpMutations);
+    const pageScript = target.pageScript;
+    const result = await pageScript.dispatchMouseEvent("mousemove", init);
+    applyReply(ctx, target, pageScript, result, sessionId);
   } catch {}
 }
 
@@ -535,6 +576,20 @@ function mapKeyType(cdp: string): string | null {
 
 function hasModifier(mods: number | undefined, bit: number): boolean {
   return typeof mods === "number" && (mods & bit) !== 0;
+}
+
+// A handler's document.cookie write comes back on its event's reply. Dropped here, it never
+// reached the jar: not the navigation the event started, nor any request after it.
+function applyReply(
+  ctx: DispatchCtx,
+  target: TargetState,
+  pageScript: NonNullable<TargetState["pageScript"]>,
+  result: JsWindowDrain,
+  sessionId: string | undefined,
+): void {
+  emitConsole(ctx, result.console, sessionId);
+  emitMutations(ctx, target, result.cdpMutations);
+  applyCookieWrites(ctx, target, result.cookieWrites, pageScript, null);
 }
 
 function emitConsole(
@@ -627,6 +682,7 @@ async function maybeFollowAnchor(
   result:
     | {
         navigateTo?: string | null;
+        navigateReferrerPolicy?: string;
         hashNavigateTo?: string | null;
         navigatePost?: {
           url: string;
@@ -656,6 +712,7 @@ async function maybeFollowAnchor(
           _kitesurfPostData: navigatePost.postData,
           _kitesurfPostContentType: navigatePost.postContentType,
           _kitesurfInitiatorOrigin: initiatorOrigin,
+          _kitesurfStartedBy: "input",
           ...announced,
         },
         sessionId,
@@ -678,6 +735,8 @@ async function maybeFollowAnchor(
           url: navigateTo,
           _kitesurfInternal: true,
           _kitesurfInitiatorOrigin: initiatorOrigin,
+          _kitesurfReferrerPolicy: result?.navigateReferrerPolicy || undefined,
+          _kitesurfStartedBy: "input",
           ...announced,
         },
         sessionId,
@@ -709,7 +768,7 @@ async function maybeFollowAnchor(
     ctx.emit({
       method: "Page.frameNavigated",
       params: {
-        frame: makeFrameInfo(frame, target.frames),
+        frame: makeFrameInfo(frame, target.frames, target.crossOriginIsolated === true),
         type: "Navigation",
       },
       sessionId,

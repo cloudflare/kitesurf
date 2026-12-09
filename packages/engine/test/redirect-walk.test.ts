@@ -95,6 +95,68 @@ describe("walkRedirects", () => {
     expect(seen[1]?.headers["authorization"]).toBe("Bearer secret");
   });
 
+  describe("a page-started navigation's Referer", () => {
+    const source = "https://a.test/secret?q=1";
+
+    test("is computed again for each hop under the page's policy", async () => {
+      const { seen, fetchHop } = stubHops({
+        "https://a.test/go": { to: "https://b.test/x" },
+        "https://b.test/x": { to: "http://c.test/plain" },
+      });
+      const walk = await walkRedirects({
+        url: "https://a.test/go",
+        headers: { referer: source },
+        referrer: { source, policy: "" },
+        fetchHop,
+      });
+      expect(seen.map((s) => [s.headers["referer"], s.headers["x-kitesurf-referrer"]])).toEqual([
+        [source, undefined],
+        ["https://a.test/", undefined],
+        // A downgrade sends none, and the marker keeps the outbound from deriving one in its
+        // place.
+        [undefined, "no-referrer"],
+      ]);
+      expect(walk.ok && walk.referrer).toBe("");
+    });
+
+    test("follows a Referrer-Policy a redirect response sets", async () => {
+      const fetchHop = async (req: Request): Promise<Response> => {
+        if (req.url === "https://a.test/go") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://a.test/next", "referrer-policy": "no-referrer" },
+          });
+        }
+        return new Response(req.headers.get("referer") ?? "none");
+      };
+      const walk = await walkRedirects({
+        url: "https://a.test/go",
+        headers: { referer: source },
+        referrer: { source, policy: "unsafe-url" },
+        fetchHop,
+      });
+      expect(walk.ok && (await walk.response.text())).toBe("none");
+    });
+  });
+
+  test("measures Sec-Fetch-Site against the initiator over the whole chain", async () => {
+    const { seen, fetchHop } = stubHops({
+      "https://example.com/go": { to: "https://www.example.com/" },
+      "https://www.example.com/": { to: "https://example.com/home" },
+    });
+    await walkRedirects({
+      url: "https://example.com/go",
+      headers: { "sec-fetch-site": "same-origin" },
+      initiatorOrigin: "https://example.com",
+      fetchHop,
+    });
+    expect(seen.map((s) => s.headers["sec-fetch-site"])).toEqual([
+      "same-origin",
+      "same-site",
+      "same-site",
+    ]);
+  });
+
   describe("origin taint", () => {
     test("a same-origin entry redirecting to a CDN keeps the real origin", async () => {
       const { seen, fetchHop } = stubHops({
@@ -152,6 +214,19 @@ describe("walkRedirects", () => {
     });
     expect(seen[1]?.headers["sec-fetch-site"]).toBe("cross-site");
     expect(seen[1]?.headers["referer"]).toBe("https://a.test/");
+  });
+
+  test("Sec-Fetch-Site none survives a cross-origin hop", async () => {
+    const { seen, fetchHop } = stubHops({
+      "http://a.test/1": { to: "https://www.a.test/2" },
+    });
+    await walkRedirects({
+      url: "http://a.test/1",
+      headers: { "sec-fetch-site": "none", "sec-fetch-user": "?1" },
+      fetchHop,
+    });
+    expect(seen[1]?.headers["sec-fetch-site"]).toBe("none");
+    expect(seen[1]?.headers["sec-fetch-user"]).toBe("?1");
   });
 
   test("a 303 rewrites POST to GET and strips the entity headers", async () => {

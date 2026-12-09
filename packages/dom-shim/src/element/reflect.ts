@@ -9,18 +9,20 @@ import { type Element, elementAttributes } from "./element.js";
 type IfEquals<X, Y, A, B> =
   (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? A : B;
 
-// Reflections require writable string keys whose types match the getter.
-// The two-way match admits enum properties narrower than string.
+// Reflections require writable string keys whose type is the reflection's
+// type V, or a keyword union narrower than a string V. So a non-null
+// reflection does not fit a nullable attribute, nor one type a union.
 // IfEquals rejects readonly IDL attributes because reflections install setters.
 type ReflectKey<P, V> = {
   [K in keyof P]-?: K extends string
-    ? [V] extends [P[K]]
-      ? WritableKey<P, K>
-      : [P[K]] extends [V]
+    ? [P[K]] extends [V]
+      ? [V] extends [WidenKeywords<P[K]>]
         ? WritableKey<P, K>
         : never
+      : never
     : never;
 }[keyof P];
+type WidenKeywords<T> = T extends string ? string : T;
 type WritableKey<P, K extends keyof P> = IfEquals<
   { [Q in K]: P[K] },
   { -readonly [Q in K]: P[K] },
@@ -30,10 +32,10 @@ type WritableKey<P, K extends keyof P> = IfEquals<
 
 // A hand-written IDL attribute: each half sees `this` as the prototype's
 // type, the getter returns the attribute's type and the setter takes it.
-interface AttributeAccessors<P, K extends keyof P> {
+// A readonly attribute takes no setter.
+type AttributeAccessors<P, K extends keyof P> = {
   get(this: P): P[K];
-  set?(this: P, value: P[K]): void;
-}
+} & ([WritableKey<P, K>] extends [never] ? { set?: never } : { set?(this: P, value: P[K]): void });
 
 // Installs an attribute no reflection helper fits, in the shape they all
 // install: an enumerable, configurable accessor. The name must be a key the
@@ -141,6 +143,34 @@ function defineReflectedEnumWithDefaults<P extends Element>(
     },
     set(this: Element, value: string) {
       elementAttributes.set.call(this, attrName, String(value));
+    },
+  });
+}
+// A DOMString? enumerated attribute limited to known values reads as null
+// while the content attribute is missing, and setting null removes it.
+// https://html.spec.whatwg.org/#reflecting-content-attributes-in-idl-attributes
+function defineReflectedNullableEnum<P extends Element>(
+  proto: P,
+  propName: ReflectKey<P, string | null>,
+  attrName: string,
+  keywords: readonly string[],
+  emptyDefault: string | null,
+  invalidDefault: string | null,
+): void {
+  const lookup = new Set(keywords.map(asciiLowercaseFast));
+  Object.defineProperty(proto, propName, {
+    configurable: true,
+    enumerable: true,
+    get(this: Element) {
+      const v = elementAttributes.get.call(this, attrName);
+      if (v == null) return null;
+      const lc = asciiLowercaseFast(String(v));
+      if (lc === "") return emptyDefault;
+      return lookup.has(lc) ? lc : invalidDefault;
+    },
+    set(this: Element, value: string | null | undefined) {
+      if (value == null) elementAttributes.remove.call(this, attrName);
+      else elementAttributes.set.call(this, attrName, String(value));
     },
   });
 }
@@ -365,9 +395,13 @@ const REFERRER_POLICY_KEYWORDS = [
 
 // crossorigin is nullable; unknown and empty values map to anonymous.
 // https://html.spec.whatwg.org/#cors-settings-attribute
+// readonly does not affect assignability, so a prototype without a writable
+// crossOrigin must match a type no attribute has.
 function defineReflectedCrossOrigin<P extends Element>(
   proto: P &
-    ("crossOrigin" extends ReflectKey<P, string | null> ? unknown : { crossOrigin: string | null }),
+    ("crossOrigin" extends ReflectKey<P, string | null>
+      ? unknown
+      : { crossOrigin: "a writable string | null attribute" }),
 ): void {
   Object.defineProperty(proto, "crossOrigin", {
     configurable: true,
@@ -401,6 +435,7 @@ export {
   defineReflectedLimitedPositiveUnsignedLongFallback,
   defineReflectedLong,
   defineReflectedNonNegativeLong,
+  defineReflectedNullableEnum,
   defineReflectedString,
   defineReflectedStringNullEmpty,
   defineReflectedUnsignedLong,

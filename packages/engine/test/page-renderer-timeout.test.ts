@@ -148,24 +148,6 @@ describe("renderer eviction and close", () => {
     expect(counts.loads).toBe(1);
     expect(counts.kills).toBe(1);
   });
-
-  it("collects garbage once it kills a closed renderer", async () => {
-    // Only Date is fake: the gc throttle is module state, so start well clear of it.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(Date.UTC(2026, 0, 1, 1));
-    const gc = vi.fn();
-    vi.stubGlobal("gc", gc);
-    try {
-      const { counts, render, manager } = harness(async () => ({ bytes: new Uint8Array([1]) }));
-      expect((await render()).ok).toBe(true);
-      manager.close("connection closed");
-      expect(counts.kills).toBe(1);
-      await vi.waitFor(() => expect(gc).toHaveBeenCalledTimes(1));
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
-  });
 });
 
 describe("renderer memory stats", () => {
@@ -180,5 +162,17 @@ describe("renderer memory stats", () => {
     manager.dispose("done");
     expect(manager.memoryStats(), "still known once the renderer is gone").toEqual(memory);
     expect(counts.loads).toBe(1);
+  });
+
+  it("recycles at high water once an overlapping render drains", async () => {
+    const { counts, render, manager } = harness(async () => ({
+      bytes: new Uint8Array([1]),
+      memory: { bytes: 40 * 1024 * 1024, initialBytes: 0, deltaBytes: 40 * 1024 * 1024 },
+    }));
+    expect((await render()).ok).toBe(true);
+    const pending = render();
+    expect(manager.recycleIfIdle("idle wasm high-water recycle", 36 * 1024 * 1024)).toBe(false);
+    expect((await pending).ok).toBe(true);
+    await vi.waitFor(() => expect(counts.kills).toBe(1));
   });
 });

@@ -7,18 +7,15 @@
 import type { Protocol } from "devtools-protocol";
 
 import type { DispatchCtx } from "./dispatch.ts";
-import type { CdpRequest, TargetState } from "./types.ts";
+import type { TargetState } from "./types.ts";
+import { defineDomain } from "./domain.ts";
 import { resolveTarget as resolveTargetCanonical, stubQueryDom } from "./page-session.ts";
 
 interface PageTool {
   name: string;
   description: string;
   inputSchema?: unknown;
-  annotations?: {
-    readOnly?: boolean;
-    untrustedContent?: boolean;
-    autosubmit?: boolean;
-  };
+  annotations?: Protocol.WebMCP.Annotation;
   backendNodeId?: number;
 }
 
@@ -111,6 +108,12 @@ function coerceTools(raw: unknown): PageTool[] {
       }
       if (typeof ann.untrustedContent === "boolean") {
         annotations.untrustedContent = ann.untrustedContent;
+      }
+      if (typeof ann.consequential === "boolean") {
+        annotations.consequential = ann.consequential;
+      }
+      if (typeof ann.debugging === "boolean") {
+        annotations.debugging = ann.debugging;
       }
       if (typeof ann.autosubmit === "boolean") {
         annotations.autosubmit = ann.autosubmit;
@@ -307,6 +310,8 @@ async function runInvocation(
       if (reply?.notFound === true) {
         status = "Error";
         errorText = reply?.error ?? `no such tool: ${toolName}`;
+      } else if (reply?.canceled === true) {
+        status = "Canceled";
       } else if (reply?.threw === true) {
         status = "Error";
         errorText = reply?.error ?? "tool threw";
@@ -340,9 +345,13 @@ async function runInvocation(
   }
 }
 
-export async function handleWebMcp(ctx: DispatchCtx, req: CdpRequest): Promise<unknown> {
-  switch (req.method) {
-    case "WebMCP.enable": {
+export const webMcpDomain = defineDomain("WebMCP", {
+  // Unlike most domains, WebMCP has always refused a method it does not define.
+  fallback: (_ctx, req) => {
+    throw new Error(`${req.method} is not a recognized WebMCP method`);
+  },
+  methods: {
+    "WebMCP.enable": async (ctx, req) => {
       const target = resolveTarget(ctx, req.sessionId);
       const key = sessionKey(req.sessionId);
       target.webmcpSessions.add(key);
@@ -361,9 +370,9 @@ export async function handleWebMcp(ctx: DispatchCtx, req: CdpRequest): Promise<u
         emitToolsAdded(ctx, target, snapshot.tools, key);
       });
       return {};
-    }
+    },
 
-    case "WebMCP.disable": {
+    "WebMCP.disable": (ctx, req) => {
       const target = resolveTarget(ctx, req.sessionId);
       const key = sessionKey(req.sessionId);
       target.webmcpSessions.delete(key);
@@ -371,9 +380,9 @@ export async function handleWebMcp(ctx: DispatchCtx, req: CdpRequest): Promise<u
       target.webmcpAnnouncedTools.delete(key);
       if (target.webmcpSessions.size === 0) stopWatchingTools(target);
       return {};
-    }
+    },
 
-    case "WebMCP.invokeTool": {
+    "WebMCP.invokeTool": (ctx, req) => {
       const p = req.params;
       if (!p || typeof p.frameId !== "string" || typeof p.toolName !== "string") {
         throw new Error("WebMCP.invokeTool: frameId and toolName are required");
@@ -395,9 +404,9 @@ export async function handleWebMcp(ctx: DispatchCtx, req: CdpRequest): Promise<u
       });
       afterReply(ctx, () => runInvocation(ctx, invocationId, input));
       return { invocationId };
-    }
+    },
 
-    case "WebMCP.cancelInvocation": {
+    "WebMCP.cancelInvocation": (ctx, req) => {
       const invocationId = req.params?.invocationId;
       if (typeof invocationId !== "string") {
         throw new Error("WebMCP.cancelInvocation: invocationId is required");
@@ -424,9 +433,6 @@ export async function handleWebMcp(ctx: DispatchCtx, req: CdpRequest): Promise<u
         });
       }
       return {};
-    }
-
-    default:
-      throw new Error(`${(req as { method: string }).method} is not a recognized WebMCP method`);
-  }
-}
+    },
+  },
+});

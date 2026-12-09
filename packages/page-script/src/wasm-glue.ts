@@ -10,6 +10,9 @@ export declare function initSync(opts: { module: WebAssembly.Module }): unknown;
 
 export declare function ks_eval(src: string, awaitPromise: boolean): Promise<string>;
 
+/** The literal URLs a classic worker script passes to importScripts, found with Boa's parser. */
+export declare function ks_import_scripts_literals(src: string): string[];
+
 export declare function ks_eval_cdp(
   src: string,
   awaitPromise: boolean,
@@ -41,6 +44,7 @@ export declare function ks_call_cdp_in_frame(
 export declare function ks_release_frame_realm(frameId: string): void;
 
 export declare function ks_eval_page(src: string): unknown;
+export declare function ks_eval_page_at(src: string, url: string): unknown;
 export declare function ks_run_page_jobs(): void;
 
 export declare function font_families_json(): string;
@@ -51,6 +55,9 @@ export declare function ks_import(
   moduleType?: string,
 ): Promise<unknown>;
 export declare function ks_set_boa_strict(v: boolean): void;
+export declare function ks_set_promise_rejection_hook(
+  hook: (kind: string, promise: unknown, reason: unknown) => void,
+): void;
 
 export declare function ks_bridge_pins(): string;
 export declare function ks_cycle_collect(idleSkip: boolean): number;
@@ -64,7 +71,7 @@ export declare function ks_bridge_install_desc_helpers(
 ): void;
 // O(1) gate for the above: false until the page mints its first wrapper.
 export declare function ks_bridge_ever_minted(): boolean;
-export { DomHandle } from "../../core/pkg/kitesurf_core";
+export { DomHandle, XmlDocument } from "../../core/pkg/kitesurf_core";
 
 export declare function ks_parse_stylesheet_structured(css: string): {
   rules: Array<{
@@ -143,6 +150,7 @@ export declare function register_symbol_fonts(
   symbols_bytes: Uint8Array,
   symbols2_bytes: Uint8Array,
 ): boolean;
+export declare function register_math_font(bytes: Uint8Array): boolean;
 export declare function register_emoji_font(bytes: Uint8Array): boolean;
 
 export declare function register_cjk_font(bytes: Uint8Array): boolean;

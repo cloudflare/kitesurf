@@ -54,12 +54,14 @@ export interface KitesurfInternalState {
         domIndex?: number,
         bodyKey?: string,
         rawSrc?: string,
+        nodeId?: number,
       ) => void)
     | null;
   currentScriptSrc: string | undefined;
   currentScriptRawSrc?: string | undefined;
   currentScriptDomIndex?: number | undefined;
   currentScriptBodyKey?: string | undefined;
+  currentScriptNodeId?: number | undefined;
 
   endClassicScript: (() => Promise<void>) | null;
   // Reports a caught script error to the Runtime.exceptionThrown buffer. The classic bundle
@@ -81,6 +83,12 @@ export interface KitesurfInternalState {
   afterScriptInsert: ((info: unknown) => void) | null;
 
   afterIframeSrcChange: ((iframeEl: unknown) => void) | null;
+
+  // Starts a <track> load when the element joins the document; installed by dom-shim.
+  afterTrackInsert: ((trackEl: unknown) => void) | null;
+
+  // Fetches a <track> resource's text; installed by page-script.
+  fetchTextTrack: ((url: string) => Promise<string | null>) | null;
 
   navigateIframe: ((iframeEl: unknown, url: string, post?: IframePost) => void) | null;
 
@@ -159,6 +167,8 @@ export function createInternalState(): KitesurfInternalState {
     afterIframeRemove: null,
     afterScriptInsert: null,
     afterIframeSrcChange: null,
+    afterTrackInsert: null,
+    fetchTextTrack: null,
     navigateIframe: null,
     markNative: null,
     markRenamed: null,
@@ -195,6 +205,13 @@ export function clearUpstreamSender(): void {
 
 const _state: KitesurfInternalState = createInternalState();
 
+export interface FontLoadRequest {
+  families: string[];
+  italic: boolean;
+  weight: number;
+  text: string;
+}
+
 // The hooks dom-shim, page-script and the wasm core call each other through. Declared beside the
 // record so both packages type it the same way without importing each other; dom-shim objects are
 // `object` here for the same reason as BundleDiag's `unknown`. All optional: each side installs
@@ -214,19 +231,28 @@ export interface KitesurfInternals {
   // The running animation frame's timestamp, in epoch ms, until the frame's task ends.
   // Document timelines read it so they agree with the rAF callbacks' timestamp.
   animationFrameTimeMs?: number;
+  // Epoch ms that performance.now() counts from, set when the performance timeline installs.
+  // rAF callbacks and document timelines subtract it so all three share one clock.
+  pageTimeOriginMs?: number;
+  // Called after a node's child list is replaced. dom-shim rebuilds the document's adopted
+  // stylesheet mirrors when the replaced node was <body> or the root element.
+  documentChildrenReplaced?: (node: unknown) => void;
+  documentRootChildrenChanged?: (node: unknown, removed?: unknown) => void;
   jsSpanEnter?: (op: string, bytes: number, detail: string) => number;
   jsSpanExit?: (slot: number) => void;
   // In lazy font mode, upgrades to the full fonts so text shaped outside layout (canvas, SVG)
   // gets outlines. Null when nothing is pending.
   demandFontOutlines?: () => Promise<void> | null;
-  // document.fonts.ready and .status read these.
-  fontsReady?: () => Promise<void>;
+  // document.fonts.ready and .status read these. `load()` passes the parsed request so only
+  // matching declared faces are fetched.
+  fontsReady?: (loadRequest?: FontLoadRequest) => Promise<void>;
   fontsInflightCount?: () => number;
   // Registers deferred fonts for canvas measureText. False while bytes are still in flight.
   demandDeferredFonts?: () => boolean;
   // Custom-element registry hooks; page-script owns the registry.
   notifyConnected?: (root: object) => void;
   upgradeCustomElement?: (element: object, tagName: string) => void;
+  upgradeParsedCustomElements?: (nodeIds: readonly number[]) => void;
   customElementObservesAttribute?: (element: object, name: string) => boolean;
   notifyCustomElementAttributeChanged?: (
     element: object,
@@ -239,6 +265,8 @@ export interface KitesurfInternals {
   // Installed by dom-shim for page-script. createElementNoUpgrade mints a wrapper with no
   // custom-element upgrade, for page-script's HTMLElement constructor.
   createElementNoUpgrade?: (tag: string) => unknown;
+  inScriptlessDocument?: (node: { _id: number }) => boolean;
+  reportException?: (thrown: unknown) => void;
   // The form behind a form's page-facing proxy, whose members no named control overrides.
   formBehindProxy?: <T extends object>(form: T) => T;
   scrollByWheel?: (hitNodeId: number, dx: number, dy: number) => boolean;
@@ -249,6 +277,15 @@ export interface KitesurfInternals {
   wrapBoaFunction?: (call: Function, construct: Function, handle: number) => Function;
   // The wrapper forwards its own `this` as the trampoline's fourth argument.
   wrapBoaMethod?: (call: Function, fnHandle: number, receiverHandle: number) => Function;
+  // Single-crossing V8 value classification and fixed-arity call helpers for boa_bridge.rs.
+  bridgeHelper?: {
+    kind(v: unknown): number;
+    num(v: unknown): number;
+    call0(fn: Function, thisArg: unknown): unknown;
+    call1(fn: Function, thisArg: unknown, a0: unknown): unknown;
+    call2(fn: Function, thisArg: unknown, a0: unknown, a1: unknown): unknown;
+    call3(fn: Function, thisArg: unknown, a0: unknown, a1: unknown, a2: unknown): unknown;
+  };
   // A baked module's V8 namespace, so boa reuses it instead of fetching. A JSON request only
   // resolves a record the navigate baked as JSON; anything else falls through to the gate.
   nativeImport?: (url: unknown, type?: unknown) => Promise<unknown>;

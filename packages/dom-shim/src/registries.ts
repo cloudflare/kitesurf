@@ -62,15 +62,23 @@ export function forgetNodeIds(ids: Iterable<number>): void {
     elementOwnerIsHtml.delete(id);
     attrNs.delete(id);
     fragmentIds.delete(id);
+    const contents = templateContentFragment.get(id);
+    if (contents) templateOfContent.delete(contents._id);
     templateContentFragment.delete(id);
+    templateOfContent.delete(id);
     stampedPiIds.delete(id);
     commentData.delete(id);
     linkLoadFired.delete(id);
     elementScrollendSeq.delete(id);
+    activationListenerIds.delete(id);
   }
 }
 
 export const adoptedWrapperIds = new Set<number>();
+
+// Nodes that took a listener for an event a click fires; a superset, since removing one does not
+// update it. `activationListenerNodeIds` re-checks each id against the live listener registry.
+export const activationListenerIds = new Set<number>();
 
 export const linkLoadFired = new Map<number, string>();
 
@@ -99,6 +107,11 @@ export function formBehindProxy<T extends object>(form: T): T {
 }
 
 export const inputState = new Map<number, InputControlState>();
+
+// The visible text of a text control, for the selection stringifier.
+export function visibleInputValue(el: { _id: number; value: string | number }): string {
+  return String(el.value);
+}
 
 export let selectednessWrites = 0;
 export class SelectednessMap<K, V> extends Map<K, V> {
@@ -162,6 +175,10 @@ export const fragmentIds = new Set<number>();
 
 export const templateContentFragment = new Map<number, DocumentFragmentImpl>();
 
+// The template each content fragment belongs to, so an ancestor walk can step from the
+// fragment to its template.
+export const templateOfContent = new Map<number, number>();
+
 export const stampedPiIds = new Set<number>();
 
 export const commentData = new Map<number, string>();
@@ -196,6 +213,9 @@ export const postMutationHooks: Array<(hint?: MutationHint) => void> = [];
 export const moPendingObservers = new Set<MutationObserverImpl>();
 
 export const parsedHandleXml = new WeakSet<object>();
+// XML handles whose elements carry their namespace and prefix (core's XmlDocument), where the
+// other XML handles hold HTML-parsed elements whose namespace the shim infers from xmlns.
+export const parsedHandleExactNames = new WeakSet<object>();
 
 // Registries keyed by a DomHandle keep the handle off the page-visible object, but
 // the collection prototypes are shared with the page: a replaced method must never
@@ -219,6 +239,9 @@ const weakMapGet = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K) =>
 );
 const weakMapSet = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K, value: V) => void>(
   WeakMap.prototype.set,
+);
+const weakMapRemove = bindCall<<K extends object, V>(map: WeakMap<K, V>, key: K) => boolean>(
+  WeakMap.prototype.delete,
 );
 const weakSetHas = bindCall<(set: WeakSet<object>, key: object) => boolean>(WeakSet.prototype.has);
 const weakSetAdd = bindCall<(set: WeakSet<object>, key: object) => void>(WeakSet.prototype.add);
@@ -271,6 +294,10 @@ export function registerParsedHandle(node: object, handle: DomHandle): void {
   weakMapStore(parsedHandles, node, handle);
 }
 
+export function unregisterParsedHandle(node: object): void {
+  weakMapRemove(parsedHandles, node);
+}
+
 export const boundFromGlobal = new WeakMap<object, Function>();
 
 export const elementScrollendSeq = new Map<number, number>();
@@ -305,10 +332,12 @@ export function resetRegistries(): void {
   attrNs.clear();
   fragmentIds.clear();
   templateContentFragment.clear();
+  templateOfContent.clear();
   stampedPiIds.clear();
   commentData.clear();
   moPendingObservers.clear();
   elementScrollendSeq.clear();
+  activationListenerIds.clear();
   scrollendSeq = 0;
   localScrollX = 0;
   localScrollY = 0;

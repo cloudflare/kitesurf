@@ -5,14 +5,18 @@
 // Gates and runs scripts inserted after parsing.
 // Every inline insert and external fetch passes the shared script gate before it runs.
 
-import { scriptSourceDigest } from "@kitesurf/script-gate";
+import { scriptSourceDigest, type ModuleType } from "@kitesurf/script-gate";
 import type { ModulePreloadPin } from "@kitesurf/jsrpc-types/page-script";
-import { ks_eval_page, ks_import } from "./wasm-glue.js";
+import { ks_eval_page, ks_eval_page_at, ks_import } from "./wasm-glue.js";
 import { globalizeForBoa } from "./boa-classic.ts";
 import { getInternalState, sendUpstreamEvent } from "./internal-state.js";
 import { importModule, startupInsertedBaked } from "./startup-probe.ts";
 import { nativeSetTimeout } from "./native-scheduling.ts";
-import { fetchInsertedScript, resourceInflight } from "./resource-fetch.ts";
+import {
+  decodeClassicScriptSource,
+  fetchInsertedScript,
+  resourceInflight,
+} from "./resource-fetch.ts";
 import {
   clearEntryModuleGateAttributes,
   dispatchLifecycle,
@@ -35,15 +39,22 @@ import {
 import { state } from "./state.ts";
 
 // Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
-// apps insert ~70): the byte budget only applies after a fetch, and unique URLs skip dedupe.
+// apps insert ~70): the byte budget only applies after a fetch, and every element gets its
+// own fetch. One script is capped at 8 MiB; the page's total is higher, so a page with
+// several large bundles (an embedded agent plus its chunks) is not cut off partway.
 const MAX_INSERTED_SCRIPT_BYTES = 8 * 1024 * 1024;
+const MAX_INSERTED_TOTAL_BYTES = 32 * 1024 * 1024;
 const MAX_INSERTED_SCRIPTS = 1024;
 let insertedBytes = 0;
 let insertedCount = 0;
-const startedUrls = new Set<string>();
+// HTML's "already started" flag belongs to the script element, not its URL: a second
+// element for a URL that already ran still fetches and runs, while re-inserting the same
+// element does nothing. https://html.spec.whatwg.org/#already-started
+const startedScriptIds = new Set<number>();
 const bakedByUrl = new Map(startupInsertedBaked.map((e) => [e.url, e]));
-export function evalInsertedOnBoa(source: string): void {
-  ks_eval_page(globalizeForBoa(source));
+export function evalInsertedOnBoa(source: string, url?: string): void {
+  if (url) ks_eval_page_at(globalizeForBoa(source), url);
+  else ks_eval_page(globalizeForBoa(source));
 }
 
 async function runBaked(module: string): Promise<void> {
@@ -61,6 +72,13 @@ function resolveUrl(src: string): string | null {
   } catch {
     return null;
   }
+}
+
+// HTML §4.12.1.1 step 7: document.currentScript is set unless the script's root at execution time
+// is a shadow root. A script removed from a shadow tree before it runs has itself as its root, so
+// it is no longer in a shadow tree and does set currentScript.
+export function isInShadowTree(nodeId: number): boolean {
+  return nodeId >= 0 && (state.dom?.containingShadowRootId(nodeId) ?? -1) >= 0;
 }
 
 function fireLifecycle(nodeId: number, success: boolean): void {
@@ -213,14 +231,23 @@ function moduleGateAttributes(
   };
 }
 
-// A gate-approved module body, and whether the gate selected the JSON type from its MIME.
+// A gate-approved module body, and the type the gate selected from its MIME or request.
 interface GatedModuleBody {
   source: string;
-  isJsonBody: boolean;
+  moduleType: ModuleType;
 }
 
 export function fetchGatedModuleSource(url: string, referrer?: string): Promise<string> {
   return fetchGatedModuleBody(url, referrer, undefined).then(moduleSourceForBoa);
+}
+
+// Namespaces the page realm built for a typed module, keyed by type and URL. Boa keys its module
+// map the same way; this cache keeps the page-realm object identical across sequential imports
+// and skips a refetch when the same typed import arrives again.
+const moduleNamespaces = new Map<string, object>();
+
+function moduleNamespaceKey(moduleType: ModuleType, url: string): string {
+  return `${moduleType}\0${url}`;
 }
 
 // The namespace of the JSON module at `url`, parsed in the page realm. Boa wraps the object as a
@@ -228,30 +255,90 @@ export function fetchGatedModuleSource(url: string, referrer?: string): Promise<
 // held 29 MB parsed as a module. Boa's module map runs a URL once, as it does for source, so
 // every import of `url` shares one namespace.
 export function fetchGatedJsonModule(url: string, referrer?: string): Promise<object> {
-  return fetchGatedModuleBody(url, referrer, "json").then(({ source }) => ({
-    default: JSON.parse(source),
-  }));
+  const key = moduleNamespaceKey("json", url);
+  const cached = moduleNamespaces.get(key);
+  if (cached) return Promise.resolve(cached);
+  return fetchGatedModuleBody(url, referrer, "json").then(({ source }) => {
+    const namespace = { default: JSON.parse(source) };
+    moduleNamespaces.set(key, namespace);
+    return namespace;
+  });
+}
+
+// A text module's namespace is its UTF-8 decoded body as the default export. The type ignores
+// the response's Content-Type and the URL's extension.
+export function fetchGatedTextModule(url: string, referrer?: string): Promise<object> {
+  const key = moduleNamespaceKey("text", url);
+  const cached = moduleNamespaces.get(key);
+  if (cached) return Promise.resolve(cached);
+  return fetchGatedModuleBody(url, referrer, "text").then(({ source }) => {
+    const namespace = { default: source };
+    moduleNamespaces.set(key, namespace);
+    return namespace;
+  });
 }
 
 // An untyped import of a JSON-MIME body still reaches boa as an `export default` literal; a
 // `with: { type: "json" }` request takes the namespace path instead.
-function moduleSourceForBoa({ source, isJsonBody }: GatedModuleBody): string {
-  if (!isJsonBody) return source;
+function moduleSourceForBoa({ source, moduleType }: GatedModuleBody): string {
+  if (moduleType !== "json") return source;
   return "export default " + JSON.stringify(JSON.parse(source)) + ";";
+}
+
+function moduleGateMeta(
+  url: string,
+  attributes: { nonce: string | null; integrity: string | null },
+  expectedModuleType: ModuleType | undefined,
+): {
+  url: string;
+  module: true;
+  nonce: string | null;
+  integrity: string | null;
+  expectedModuleType?: ModuleType;
+} {
+  return {
+    url,
+    module: true,
+    nonce: attributes.nonce,
+    integrity: attributes.integrity,
+    ...(expectedModuleType === undefined ? {} : { expectedModuleType }),
+  };
 }
 
 function fetchGatedModuleBody(
   url: string,
   referrer: string | undefined,
-  expectedModuleType: "json" | undefined,
+  expectedModuleType: ModuleType | undefined,
 ): Promise<GatedModuleBody> {
+  if (url.startsWith("blob:")) {
+    // A blob: body never reaches the network, but it is still page-authored script: the same
+    // CSP gate that admits the module's fetch must admit it before its bytes are read. A parser
+    // entry keeps the parser rules, so 'strict-dynamic' cannot admit it through this path.
+    const attributes = moduleGateAttributes(url, referrer);
+    const meta = moduleGateMeta(url, attributes, expectedModuleType);
+    const gate = attributes.parser ? parserScriptAllowed : insertedScriptAllowed;
+    return gate(meta)
+      .then((pre) => {
+        reportOnly(pre);
+        if (!pre.allowed) {
+          reportBlocked(pre);
+          throw new Error(pre.message ?? "module blocked by policy");
+        }
+        return fetchBlobModuleBody(url, expectedModuleType);
+      })
+      .catch((err: unknown) => {
+        markModuleFetchFailed(url, expectedModuleType ?? "javascript");
+        throw err;
+      })
+      .finally(() => releaseBlobModule(url));
+  }
   const attributes = moduleGateAttributes(url, referrer);
   moduleFetchNonces.set(url, attributes.nonce);
   const inline = takeInlineModuleSource(url);
-  if (inline !== undefined) return Promise.resolve({ source: inline, isJsonBody: false });
+  if (inline !== undefined) return Promise.resolve({ source: inline, moduleType: "javascript" });
   // A parser entry and a runtime insert at one URL are authorized by different rules, so they
   // never share an in-flight fetch: an insert must not lend 'strict-dynamic' to a parser entry.
-  // A JSON request is a different load too: the gate checks the requested type.
+  // A typed request is a different load too: the gate checks the requested type.
   const key =
     (attributes.parser ? "parser:" : "inserted:") +
     (expectedModuleType === undefined ? "" : `${expectedModuleType}:`) +
@@ -260,7 +347,7 @@ function fetchGatedModuleBody(
   if (!pending) {
     pending = fetchGatedModuleBodyOnce(url, attributes, expectedModuleType)
       .catch((err: unknown) => {
-        markModuleFetchFailed(url);
+        markModuleFetchFailed(url, expectedModuleType ?? "javascript");
         throw err;
       })
       .finally(() => moduleBodyInflight.delete(key));
@@ -269,20 +356,42 @@ function fetchGatedModuleBody(
   return pending;
 }
 
+// A blob: module URL names a Blob the page created with URL.createObjectURL. It is not fetched:
+// its bytes are in the page's blob table. A revoked URL is gone from that table, so the import
+// rejects with a TypeError, while a URL already in boa's module map never reaches here again.
+const pendingBlobModules = new Map<string, Blob>();
+
+// Capture a blob URL's Blob when the import is called. The page may revoke the URL before the
+// loader runs, and a browser's import still resolves the bytes it started with.
+export function retainBlobModule(url: string): void {
+  const blob = state.blobUrls.get(url);
+  if (blob && !pendingBlobModules.has(url)) pendingBlobModules.set(url, blob);
+}
+
+// Drop a retained Blob once its import settles. A URL already in boa's module map never reaches
+// the loader, and a refused gate never reads the bytes, so the import releases it on settle.
+export function releaseBlobModule(url: string): void {
+  pendingBlobModules.delete(url);
+}
+
+async function fetchBlobModuleBody(
+  url: string,
+  expectedModuleType: ModuleType | undefined,
+): Promise<GatedModuleBody> {
+  const blob = pendingBlobModules.get(url) ?? state.blobUrls.get(url);
+  pendingBlobModules.delete(url);
+  if (!blob) throw new TypeError(`Failed to fetch dynamically imported module: ${url}`);
+  return { source: await blob.text(), moduleType: expectedModuleType ?? "javascript" };
+}
+
 const moduleBodyInflight = new Map<string, Promise<GatedModuleBody>>();
 
 async function fetchGatedModuleBodyOnce(
   url: string,
   attributes: { nonce: string | null; integrity: string | null; parser: boolean },
-  expectedModuleType: "json" | undefined,
+  expectedModuleType: ModuleType | undefined,
 ): Promise<GatedModuleBody> {
-  const meta = {
-    url,
-    module: true,
-    nonce: attributes.nonce,
-    integrity: attributes.integrity,
-    ...(expectedModuleType === undefined ? {} : { expectedModuleType }),
-  };
+  const meta = moduleGateMeta(url, attributes, expectedModuleType);
   const pre = await (attributes.parser ? parserScriptAllowed(meta) : insertedScriptAllowed(meta));
   // A parser entry was already gated by runModulePhase; this fetch repeats the decision so the
   // source cannot slip past the gate, but reporting it again would duplicate the violation.
@@ -322,11 +431,14 @@ async function fetchGatedModuleBodyOnce(
   }
   // A module body costs the isolate what inserted classic source does, so it shares the budget.
   // A refused fetch fails the graph, so the element gets error.
-  if (insertedBytes + response.bytes.length > MAX_INSERTED_SCRIPT_BYTES) {
+  if (
+    response.bytes.length > MAX_INSERTED_SCRIPT_BYTES ||
+    insertedBytes + response.bytes.length > MAX_INSERTED_TOTAL_BYTES
+  ) {
     throw new Error(`fetch(${url}) refused: byte budget exceeded (${response.bytes.length} bytes)`);
   }
   insertedBytes += response.bytes.length;
-  return { source: response.source, isJsonBody: post.moduleType === "json" };
+  return { source: response.source, moduleType: post.moduleType ?? "javascript" };
 }
 
 // An inserted module runs on boa through the parser modules' loader, which gates every fetch
@@ -342,7 +454,8 @@ function runInsertedModuleScript(info: InsertedScriptInfo): void {
     return;
   }
   insertedCount++;
-  const inflightKey = "inserted-module:" + info.id + ":" + url;
+  const inflightKey =
+    (state.loadEventFired ? "postload-module:" : "inserted-module:") + info.id + ":" + url;
   resourceInflight.add(inflightKey);
   const body = async (): Promise<void> => {
     let ok = false;
@@ -388,14 +501,14 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   }
   const url = resolveUrl(rawSrc);
   if (!url) return;
-  if (startedUrls.has(url)) return;
+  if (info.id >= 0 && startedScriptIds.has(info.id)) return;
   if (insertedCount >= MAX_INSERTED_SCRIPTS) {
     console.warn(
       `[ks-inserted-script] budget: skipping ${url} (cap ${MAX_INSERTED_SCRIPTS} per navigate)`,
     );
     return;
   }
-  startedUrls.add(url);
+  if (info.id >= 0) startedScriptIds.add(info.id);
   insertedCount++;
 
   const meta = {
@@ -404,7 +517,8 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
     nonce: info.nonce || null,
   };
 
-  const inflightKey = "inserted-script:" + url;
+  const inflightKey =
+    (state.loadEventFired ? "postload-script:" : "inserted-script:") + info.id + ":" + url;
   resourceInflight.add(inflightKey);
 
   const body = async () => {
@@ -449,8 +563,11 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
         reportBlocked(post);
         throw new Error(post.reason ?? "blocked by policy");
       }
-      const source = response.source;
-      if (insertedBytes + source.length > MAX_INSERTED_SCRIPT_BYTES) {
+      const source = decodeClassicScriptSource(response.bytes, response.contentType);
+      if (
+        source.length > MAX_INSERTED_SCRIPT_BYTES ||
+        insertedBytes + source.length > MAX_INSERTED_TOTAL_BYTES
+      ) {
         outcome = "silent";
         throw new Error("byte budget exceeded (" + source.length + " bytes)");
       }
@@ -467,7 +584,7 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
       const cs = getInternalState();
       if (info.written) writtenExecuting++;
       try {
-        cs.setCurrentScript?.(url, -1, "", rawSrc);
+        if (!isInShadowTree(info.id)) cs.setCurrentScript?.(url, -1, "", rawSrc, info.id);
         if (bakedModule) {
           await runBaked(bakedModule);
           sendUpstreamEvent({
@@ -475,7 +592,9 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
             params: { url, bytes: source.length, run: "baked" },
           });
         } else {
-          evalInsertedOnBoa(source);
+          // A redirected script is named by the URL that served it, and its relative imports
+          // resolve against that URL, not the one the page asked for.
+          evalInsertedOnBoa(source, response.finalUrl ?? pre.upgradeTo ?? url);
           sendUpstreamEvent({
             event: "kitesurf.insertedScriptRan",
             params: { url, bytes: source.length, run: baked ? "stale" : "boa" },

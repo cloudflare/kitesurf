@@ -13,7 +13,7 @@ import {
   checkScriptResponse,
 } from "../src/gate.ts";
 import { cspAllowsInlineHandler, cspAllowsScript, parseCspPolicies } from "../src/csp.ts";
-import { blockedByNosniff, isJavaScriptMime, isModuleMime } from "../src/mime.ts";
+import { blockedByNosniff, hasNosniff, isJavaScriptMime, isModuleMime } from "../src/mime.ts";
 import { digestBase64, integrityMatches, parseIntegrity } from "../src/sri.ts";
 
 const DOC = "https://example.com/app/index.html";
@@ -176,6 +176,31 @@ test("nosniff blocks a non-JS type and an absent type", () => {
   assert.equal(blockedByNosniff(null, "nosniff"), true);
   assert.equal(blockedByNosniff("text/javascript", "nosniff"), false);
   assert.equal(blockedByNosniff("application/json", null), false);
+});
+
+test("nosniff is only the first list value, trimmed of HTTP whitespace", () => {
+  // A combined `Headers.get()` value: only the first value can be nosniff, and a vertical tab or
+  // form feed is not HTTP whitespace, so it makes the token unusable.
+  const cases: [string | null, boolean][] = [
+    ["NOSNIFF", true],
+    ["nosniff", true],
+    [" nosniff\t", true],
+    ["nosniff, no", true],
+    ["nosniff,,", true],
+    ["no, nosniff", false],
+    [", nosniff", false],
+    ["@#$,nosniff", false],
+    ["nosniff\u000B", false],
+    ["nosniff\u000C", false],
+    ["nosniff\u000B,nosniff", false],
+    ["'nosniff'", false],
+    ['"nosniff"', false],
+    ["", false],
+    [null, false],
+  ];
+  for (const [header, expected] of cases) {
+    assert.equal(hasNosniff(header), expected, JSON.stringify(header));
+  }
 });
 
 test("a nosniff JSON response is refused at the response gate", async () => {
@@ -476,6 +501,40 @@ test("a meta policy is one policy, commas and all", async () => {
     cspHeaders: ["script-src 'self'; report-uri /csp?a=1,2"],
   });
   assert.equal(header.policies.length, 2);
+});
+
+// A script the page inserts itself is fetched ahead of the insertion, with no element to show a
+// nonce: a policy's nonce is taken as met, while its hosts and 'none' bind the fetch as ever.
+test("a check ahead of an insertion assumes the nonce and keeps the host rules", async () => {
+  const ahead = (...csp: string[]) => ({ ...gateWith(...csp), aheadOfInsertion: true });
+  const cross = { url: "https://cdn.example.net/a.js" };
+  const own = { url: "https://example.com/a.js" };
+  const allows = async (gate: ReturnType<typeof gateWith>, request = cross) =>
+    (await checkScriptBeforeFetch(gate, request)).allowed;
+
+  assert.equal(await allows(gateWith("script-src 'nonce-r4nd0m'")), false);
+  assert.equal(await allows(ahead("script-src 'nonce-r4nd0m'")), true);
+  assert.equal(await allows(ahead("script-src 'sha256-abc=' 'strict-dynamic'")), true);
+  assert.equal(await allows(ahead("script-src 'none'")), false);
+  assert.equal(await allows(ahead("script-src 'self'")), false);
+  assert.equal(await allows(ahead("script-src 'self'"), own), true);
+  assert.equal(
+    (await checkScriptBeforeFetch(ahead("script-src 'nonce-r4nd0m'"), { url: null, body: "1" }))
+      .allowed,
+    false,
+  );
+
+  const elsewhere = "https://elsewhere.example/a.js";
+  assert.equal(
+    checkScriptRedirect(ahead("script-src 'nonce-r4nd0m'"), cross, elsewhere).allowed,
+    true,
+  );
+  assert.equal(checkScriptRedirect(ahead("script-src 'self'"), own, elsewhere).reason, "csp");
+
+  const reportOnly = buildScriptGateContext(DOC, { cspReportOnlyHeaders: ["script-src 'self'"] });
+  const reported = await checkScriptBeforeFetch({ ...reportOnly, aheadOfInsertion: true }, cross);
+  assert.equal(reported.allowed, true);
+  assert.match(reported.reportOnly ?? "", /^\[Report Only\] Refused to execute/);
 });
 
 test("report-only refuses without blocking, and says so", async () => {

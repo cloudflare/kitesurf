@@ -10,6 +10,7 @@ import {
   type RpcSessionCallable,
   type RpcSessionEntrypoint,
 } from "../src/eval/page-script-rpc-session.ts";
+import { wasIsolateKillRequested } from "../src/eval/isolate-kill-registry.ts";
 import {
   registerIsolateLimitListener,
   type IsolateLimitNotice,
@@ -24,6 +25,7 @@ function makeFake(
 ) {
   const calls: Array<{ method: PageScriptMethod; params: object; meta: WireMeta }> = [];
   let disposed = 0;
+  let entrypointDisposed = 0;
   let opened = 0;
   let portsDisposed = 0;
   let portsMinted = 0;
@@ -56,6 +58,9 @@ function makeFake(
       upstream = init.upstream as (e: { event: string; params: Record<string, unknown> }) => void;
       return session as RpcSessionCallable;
     },
+    [Symbol.dispose]() {
+      entrypointDisposed += 1;
+    },
   };
   return {
     entrypoint,
@@ -63,6 +68,9 @@ function makeFake(
     makePort,
     get disposed() {
       return disposed;
+    },
+    get entrypointDisposed() {
+      return entrypointDisposed;
     },
     get opened() {
       return opened;
@@ -172,6 +180,17 @@ describe("PageScriptRpcSession", () => {
     }
   });
 
+  it("records the kill for the isolate's tail before it asks the isolate to abort", async () => {
+    let recordedFirst = false;
+    const fake = makeFake();
+    fake.entrypoint.killIsolate = async () => {
+      recordedFirst = wasIsolateKillRequested("page-rpc-kill");
+    };
+    const s = openPageScriptRpcSession(fake.entrypoint, { scriptName: "page-rpc-kill" });
+    await s.killIsolate("generation bump", { atOnce: true });
+    expect(recordedFirst).toBe(true);
+  });
+
   it("acknowledges session close when close races session creation", async () => {
     let resolveOpen = (_session: RpcSessionCallable) => {};
     let closed = false;
@@ -247,8 +266,10 @@ describe("PageScriptRpcSession", () => {
 
       await vi.advanceTimersByTimeAsync(999);
       expect(killed).toBe(false);
+      expect(fake.disposed).toBe(0);
       await vi.advanceTimersByTimeAsync(1);
       expect(killed).toBe(true);
+      expect(fake.disposed).toBe(1);
       expect(settled).toBe(false);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(settled).toBe(true);
@@ -257,38 +278,41 @@ describe("PageScriptRpcSession", () => {
     }
   });
 
-  it("collects garbage once the kill settles, so the retired isolate can go", async () => {
+  it("disposes a session that opens after retirement even if its close replies late", async () => {
     vi.useFakeTimers();
-    // The gc throttle is module state; start well clear of any earlier collection.
-    vi.setSystemTime(Date.UTC(2026, 0, 1, 1));
-    const gc = vi.fn();
-    vi.stubGlobal("gc", gc);
     try {
-      let releaseKill = () => {};
-      const fake = makeFake();
-      fake.entrypoint.killIsolate = () => new Promise<void>((resolve) => (releaseKill = resolve));
-      const s = openPageScriptRpcSession(fake.entrypoint);
-      await s.syncCookies("warm=up");
+      let releaseOpen = () => {};
+      let acknowledgeClose = () => {};
+      const opening = new Promise<void>((resolve) => (releaseOpen = resolve));
+      const fake = makeFake({
+        onClose: () => new Promise<void>((resolve) => (acknowledgeClose = resolve)),
+      });
+      const s = openPageScriptRpcSession(fake.entrypoint, {
+        wrapOpen: async (open) => {
+          await opening;
+          return open();
+        },
+      });
 
-      s.close("generation bump");
-      const killing = s.killIsolate("generation bump");
+      s.close("target closed");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fake.entrypointDisposed).toBe(1);
+
+      releaseOpen();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(fake.disposed).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fake.disposed).toBe(1);
+      acknowledgeClose();
       await vi.advanceTimersByTimeAsync(0);
-      expect(gc, "no collection while the kill is in flight").not.toHaveBeenCalled();
-
-      releaseKill();
-      await killing;
-      expect(gc).toHaveBeenCalledTimes(1);
+      expect(fake.disposed).toBe(1);
     } finally {
-      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });
 
-  it("collects garbage when the entrypoint's kill rejects", async () => {
+  it("settles the kill when the entrypoint's kill rejects", async () => {
     vi.useFakeTimers();
-    vi.setSystemTime(Date.UTC(2026, 0, 1, 2));
-    const gc = vi.fn();
-    vi.stubGlobal("gc", gc);
     try {
       const fake = makeFake();
       fake.entrypoint.killIsolate = () => Promise.reject(new Error("kill failed"));
@@ -299,9 +323,7 @@ describe("PageScriptRpcSession", () => {
       const killing = s.killIsolate("generation bump");
       await vi.advanceTimersByTimeAsync(0);
       await expect(killing).resolves.toBeUndefined();
-      expect(gc).toHaveBeenCalledTimes(1);
     } finally {
-      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });
@@ -470,6 +492,75 @@ describe("PageScriptRpcSession", () => {
     s.close("retired");
     await s.killIsolate("retired");
     expect(kills).toBe(1);
+  });
+
+  it("releases the entrypoint only once the kill settles", async () => {
+    let settleKill: (() => void) | null = null;
+    const fake = makeFake();
+    fake.entrypoint.killIsolate = () =>
+      new Promise<void>((resolve) => {
+        settleKill = resolve;
+      });
+    const s = openPageScriptRpcSession(fake.entrypoint);
+    await s.syncCookies("warm=up");
+
+    s.close("generation bump");
+    const killing = s.killIsolate("generation bump");
+    await vi.waitFor(() => expect(settleKill).not.toBeNull());
+    expect(fake.entrypointDisposed, "the killed isolate is still alive").toBe(0);
+
+    settleKill!();
+    await killing;
+    expect(fake.entrypointDisposed).toBe(1);
+  });
+
+  it("releases the entrypoint once the close ends teardown with no kill", async () => {
+    const fake = makeFake({ onClose: () => Promise.resolve() });
+    const s = openPageScriptRpcSession(fake.entrypoint);
+    await s.syncCookies("warm=up");
+
+    s.close("target closed");
+    await vi.waitFor(() => expect(fake.entrypointDisposed).toBe(1));
+  });
+
+  it("releases the entrypoint once however many kills retire the generation", async () => {
+    const fake = makeFake();
+    fake.entrypoint.killIsolate = async () => {};
+    const s = openPageScriptRpcSession(fake.entrypoint);
+    await s.syncCookies("warm=up");
+
+    await s.killIsolate("wall cap");
+    await s.killIsolate("retired");
+    expect(fake.entrypointDisposed).toBe(1);
+  });
+
+  it("ends the session's outbound bodies once, before releasing the entrypoint", async () => {
+    const fake = makeFake();
+    fake.entrypoint.killIsolate = async () => {};
+    const cancelled: Array<{ reason: string; entrypointDisposed: number }> = [];
+    const s = openPageScriptRpcSession(fake.entrypoint, {
+      cancelOutboundBodies: (reason) =>
+        cancelled.push({ reason: reason ?? "", entrypointDisposed: fake.entrypointDisposed }),
+    });
+    await s.syncCookies("warm=up");
+
+    s.close("generation bump");
+    await s.killIsolate("generation bump");
+    expect(cancelled).toEqual([{ reason: "generation bump", entrypointDisposed: 0 }]);
+    expect(fake.entrypointDisposed).toBe(1);
+  });
+
+  it("ends the session's outbound bodies when only the kill retires the generation", async () => {
+    const fake = makeFake();
+    fake.entrypoint.killIsolate = async () => {};
+    const cancelled: string[] = [];
+    const s = openPageScriptRpcSession(fake.entrypoint, {
+      cancelOutboundBodies: (reason) => cancelled.push(reason ?? ""),
+    });
+    await s.syncCookies("warm=up");
+
+    await s.killIsolate("wall cap");
+    expect(cancelled).toEqual(["wall cap"]);
   });
 
   it("an ordinary page error does not end the session", async () => {

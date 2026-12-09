@@ -40,6 +40,9 @@ import type {
   RunScriptReply,
   WireMeta,
   UnloadReply,
+  UpstreamMessage,
+  WebStorageParams,
+  WebStorageReply,
 } from "@kitesurf/jsrpc-types/page-script";
 import {
   SANDBOX_ALLOW_ALL,
@@ -66,6 +69,7 @@ import {
   startupCdpDebug,
   startupLagWatchdog,
   startupHasClassicAsync,
+  startupHasPreNav,
   startupHasClassicRegular,
   startupInputSnapshot,
   startupResourceDrainQuietTurns,
@@ -92,9 +96,16 @@ import {
 } from "./internal-state.js";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
 import { invokeSessionMethod } from "./session-methods.ts";
-import { clearSessionOutbound, setSessionOutbound } from "./session-outbound.ts";
+import { webStorage } from "./storage-buckets.ts";
+import {
+  cancelSessionResponseBodies,
+  clearSessionOutbound,
+  setSessionOutbound,
+} from "./session-outbound.ts";
 import {
   installResourceFetchBridge,
+  fetchResource,
+  fetchTextResource,
   fontsIdle,
   fontsInflightCount,
   resolveFontUrlData,
@@ -117,13 +128,20 @@ import { resolveExternalSvgSprites, startLateSpriteSweep } from "./svg-sprites.t
 import {
   drainWrittenScripts,
   evalInsertedOnBoa,
+  isInShadowTree,
   queueWrittenScript,
   runInsertedExternalScript,
   setModulePreloadPins,
 } from "./inserted-scripts.ts";
-import { editContentEditable, editingHostOf } from "./contenteditable-input.ts";
+import {
+  editContentEditable,
+  editingEvent,
+  editingHostOf,
+  type EditInputType,
+} from "./contenteditable-input.ts";
 import {
   inlineHandlerAllowed,
+  inlineHandlersRun,
   inlineInsertDecisionSync,
   insertedScriptAllowed,
   reportBlocked,
@@ -149,15 +167,23 @@ import {
   installConsoleWrapper,
   resetConsoleBuffer,
 } from "./console-buffer.ts";
-import { drainExceptions, pushException, resetExceptionBuffer } from "./exception-buffer.ts";
+import {
+  drainExceptions,
+  pushException,
+  resetExceptionBuffer,
+  setExceptionPushedHook,
+} from "./exception-buffer.ts";
+import { installPromiseRejectionEvents } from "./promise-rejection-events.ts";
 import {
   computedStyleForAuthId,
   computedStyleValueForAuthId,
   cascadeSeq,
   documentScrollSize,
   ensurePaintDom,
+  geometryDom,
   invalidatePaintDom,
   discoverFontFaces,
+  loadFontFaces,
   takePaintPrep,
   paintPrepStats,
   layoutResolveStats,
@@ -168,6 +194,7 @@ import {
 } from "./paint.ts";
 import { installLagWatchdog } from "./lag-monitor.ts";
 import {
+  drainScriptSettleMicrotasks,
   drainSettleMicrotasks,
   NativePromise,
   nativeSetTimeout,
@@ -198,7 +225,9 @@ import {
   cjkPendingPromise,
   demandFacesForScriptText,
   noteNavigateText,
+  scanFacesPending,
   scriptPendingPromises,
+  symbolPendingPromises,
   fontDeferActive,
   startFontPrefetch,
   forceMonoFace,
@@ -222,6 +251,18 @@ const sessionClosingSignal = new NativePromise<void>((resolve) => {
 });
 
 const frameBitmapDeliveryGate = createFrameBitmapDeliveryGate(applyFrameBitmap);
+
+// A navigation's request must carry the cookies its document stored first, and a document still
+// being navigated to has no published stub for the engine to drain them from.
+function withNavigationCookies(message: UpstreamMessage): UpstreamMessage {
+  const navigates =
+    message.event === "kitesurf.formSubmitNavigate" ||
+    (message.event === "kitesurf.navigatedWithinDocument" && message.params.kind === "navigate");
+  if (!navigates) return message;
+  const cookieWrites = state.drainCookieWrites();
+  if (cookieWrites.length === 0) return message;
+  return { ...message, params: { ...message.params, cookieWrites } } as UpstreamMessage;
+}
 
 function applyFrameBitmap(params: FrameBitmapParams): FrameBitmapReply {
   if (!isObjectRecord(params)) return { ok: false, rc: -1, error: "bad args" };
@@ -357,11 +398,19 @@ import {
   pumpDuePageTasks,
   pumpPageTask,
   pausePageTaskPump,
+  resumePausedIntervals,
+  runAfterPendingReply,
   runPageTaskOrQueue,
   timerWheelStats,
   timersScheduledCount,
+  yieldToDuePageTasks,
 } from "./page-tasks.ts";
 import { installGlobals } from "./globals.ts";
+import {
+  createFramePerformance,
+  markDocumentPerformanceTiming,
+  type ResourceTimingSeed,
+} from "./performance.ts";
 import { installNativeToString, markEngineFunctions } from "./native-functions.ts";
 
 import {
@@ -414,7 +463,11 @@ import {
   decodeHtmlBytes,
   parseUrlForNode,
   detachedWrapperStats,
+  resetInlineHandlerHydration,
+  setEventListenerGate,
   setInlineHandlerGate,
+  ACTIVATION_EVENT_TYPES,
+  activationListenerNodeIds,
 } from "./dom-shim.js";
 import type { BuildDocumentResult } from "./dom-shim.js";
 import { ksInternals } from "./internals.ts";
@@ -479,6 +532,7 @@ function scrollToFragment(url: string): void {
 
 let __ks_dispatchTrustedEvent: ((target: any, event: any) => boolean) | null = null;
 let __ks_activateLabel: BuildDocumentResult["__ks_activateLabel"] | null = null;
+let __ks_commitTextChange: BuildDocumentResult["__ks_commitTextChange"] | null = null;
 
 let __ksRangeDrag: { el: any; changed: boolean } | null = null;
 
@@ -504,6 +558,38 @@ let __ksOverChain: any[] = [];
 
 let __ksSpaceArmedTarget: any = null;
 let __ksSuppressChar = false;
+
+// A parser-inserted <link rel=preload as=style> fetches at parse time, and its
+// onload handler is how pages swap rel to stylesheet. Start the fetch here and
+// fire the event the element would get.
+// https://html.spec.whatwg.org/multipage/links.html#link-type-preload
+function startParserStylePreloads(): void {
+  const doc = state.document;
+  if (!doc) return;
+  let links: ArrayLike<ShimElement>;
+  try {
+    links = doc.querySelectorAll('link[rel~="preload"]');
+  } catch {
+    return;
+  }
+  for (const link of Array.from(links)) {
+    try {
+      if ((link as any).__ksStylePreloadStarted) continue;
+      if (String(link.getAttribute?.("as") ?? "").toLowerCase() !== "style") continue;
+      (link as any).__ksStylePreloadStarted = true;
+      const href = link.getAttribute?.("href");
+      if (!href) continue;
+      const url = new URL(href, doc.baseURI || state.pageUrl).toString();
+      const corsMode = link.getAttribute?.("crossorigin") != null ? "cors" : "no-cors";
+      // Preloads warm the cache without delaying the document load event.
+      void fetchResource(-1, url, "Stylesheet", corsMode, false).then((ok) => {
+        try {
+          __ks_dispatchTrusted(link, new (shimEventCtor("Event"))(ok ? "load" : "error"));
+        } catch {}
+      });
+    } catch {}
+  }
+}
 
 function __ks_dispatchTrusted(target: any, event: any): boolean {
   if (__ks_dispatchTrustedEvent) {
@@ -858,6 +944,17 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
         transfer.push(transferable);
       }
     }
+    const parsedTarget = framePostMessageTarget(targetOrigin);
+    // A targetOrigin that names a different window is dropped before the message is
+    // serialized, so an uncloneable value still does not throw.
+    const targetWindowOrigin = frameFacadeOrigin(iframeElement);
+    if (
+      parsedTarget.comparison !== "*" &&
+      targetWindowOrigin !== "" &&
+      parsedTarget.comparison !== targetWindowOrigin
+    ) {
+      return;
+    }
     let dataJson: string;
     try {
       dataJson = JSON.stringify(message === undefined ? null : message) ?? "null";
@@ -866,18 +963,6 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       throw DOMExceptionConstructor
         ? new DOMExceptionConstructor("The object could not be cloned.", "DataCloneError")
         : new Error("DataCloneError: the object could not be cloned.");
-    }
-    const targetOriginValue = targetOrigin === undefined ? "/" : String(targetOrigin);
-    if (targetOriginValue !== "*" && targetOriginValue !== "/") {
-      try {
-        new URL(targetOriginValue);
-      } catch {
-        const DOMExceptionConstructor: any = ksGlobal.DOMException;
-        const message = `Failed to execute 'postMessage' on 'Window': Invalid target origin '${targetOriginValue}'.`;
-        throw DOMExceptionConstructor
-          ? new DOMExceptionConstructor(message, "SyntaxError")
-          : new Error(message);
-      }
     }
     const MessagePortConstructor: any = ksGlobal.MessagePort;
     const dataCloneError = (message: string) => {
@@ -922,10 +1007,82 @@ function __wireContentWindowPostMessage(contentWindow: any, iframeElement: any) 
       params: {
         toFrameOwnerId: typeof iframeElement?._id === "number" ? iframeElement._id : -1,
         dataJson,
-        targetOrigin: targetOriginValue,
+        targetOrigin: parsedTarget.wire,
       },
     });
   };
+}
+
+// https://html.spec.whatwg.org/multipage/web-messaging.html#dom-window-postmessage-options
+function framePostMessageSyntaxError(text: string): Error {
+  const message = `Failed to execute 'postMessage' on 'Window': Invalid target origin '${text}'.`;
+  const DOMExceptionConstructor: unknown = ksGlobal.DOMException;
+  if (typeof DOMExceptionConstructor === "function") {
+    try {
+      return new (DOMExceptionConstructor as new (text: string, name: string) => Error)(
+        message,
+        "SyntaxError",
+      );
+    } catch {}
+  }
+  const error = new Error(message);
+  error.name = "SyntaxError";
+  return error;
+}
+
+// "/" is this realm's own origin. An opaque document serializes it as "null".
+function framePostMessageCallerOrigin(): string {
+  return state.documentOrigin || "null";
+}
+
+type FramePostMessageTarget = { wire: string; comparison: string };
+
+// Validates the targetOrigin argument. `wire` is what the upstream route sees; `comparison`
+// is the serialized origin to compare against the target window, with "/" already resolved.
+function framePostMessageTarget(value: unknown): FramePostMessageTarget {
+  if (value === undefined) return { wire: "/", comparison: framePostMessageCallerOrigin() };
+  const text = String(value);
+  if (text === "*") return { wire: "*", comparison: "*" };
+  if (text === "/") return { wire: "/", comparison: framePostMessageCallerOrigin() };
+  let parsed: URL;
+  try {
+    parsed = new URL(text);
+  } catch {
+    throw framePostMessageSyntaxError(text);
+  }
+  // A URL with an opaque origin (javascript:, data:, about:) cannot name a window, so HTML
+  // rejects it instead of delivering nowhere.
+  if (parsed.origin === "" || parsed.origin === "null") {
+    throw framePostMessageSyntaxError(text);
+  }
+  return { wire: parsed.origin, comparison: parsed.origin };
+}
+
+function iframeFacadeUrl(iframeEl: any): string {
+  try {
+    const location = iframeEl?.__ks_iframeContentWindow?.location;
+    return location ? String(location) : "";
+  } catch {
+    return "";
+  }
+}
+
+// The committed origin of the child this facade posts to, or "" when it is opaque or not
+// yet navigated. Only a tuple origin can prove a mismatch worth dropping.
+function frameFacadeOrigin(iframeEl: unknown): string {
+  const url = iframeFacadeUrl(iframeEl);
+  if (!url) return "";
+  try {
+    const origin = new URL(url).origin;
+    if (origin !== "null") return origin;
+  } catch {
+    return "";
+  }
+  // about:blank, about:srcdoc and javascript: documents inherit the embedder's origin.
+  if (/^about:(blank|srcdoc)([?#]|$)/i.test(url) || /^javascript:/i.test(url)) {
+    return framePostMessageCallerOrigin();
+  }
+  return "";
 }
 
 const FACADE_LOCATION_PARTS = [
@@ -1118,6 +1275,9 @@ function __makeCrossOriginContentWindow(iframeElement: any, url: string) {
   return contentWindow;
 }
 
+// A same-origin frame's window exposes its realm's standard globals and DOM
+// element constructors (such as HTMLScriptElement, whose prototype pages read).
+// https://html.spec.whatwg.org/multipage/window-object.html#the-window-object
 function __decorateContentWindow(contentWindow: any) {
   const pageGlobal: any = globalThis;
   const names = [
@@ -1165,6 +1325,9 @@ function __decorateContentWindow(contentWindow: any) {
     "MessageEvent",
     "CustomEvent",
     "DOMException",
+    "MessageChannel",
+    "MessagePort",
+    "BroadcastChannel",
     "NodeList",
     "HTMLCollection",
     "DOMParser",
@@ -1209,9 +1372,104 @@ function __decorateContentWindow(contentWindow: any) {
       contentWindow[globalName] = pageGlobal[globalName];
     }
   }
+  for (const globalName of elementInterfaceNames(pageGlobal)) {
+    if (contentWindow[globalName] === undefined && pageGlobal[globalName] !== undefined) {
+      contentWindow[globalName] = pageGlobal[globalName];
+    }
+  }
+  // A child document has its own time origin, so it cannot share the parent's performance.
+  try {
+    const framePerformance = createFramePerformance();
+    if (framePerformance) {
+      Object.defineProperty(contentWindow, "performance", {
+        value: framePerformance,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  } catch {}
+  __installFrameBroadcastChannel(contentWindow as Record<string, unknown>);
+}
+
+// A same-origin child shares this realm's BroadcastChannel registry, which the shim
+// keys by document origin and name, so same-name channels hear each other. An opaque
+// child never reaches this decorator: its facade is cross-origin and exposes no
+// constructor, which keeps its channels isolated from the embedder's.
+function __installFrameBroadcastChannel(contentWindow: Record<string, unknown>): void {
+  const ownerIframe: unknown = Reflect.get(contentWindow, "frameElement");
+  const stampOwner = (channel: unknown): void => {
+    if (!isObjectRecord(channel)) return;
+    try {
+      Object.defineProperty(channel, "__ksOwnerIframe", {
+        value: ownerIframe,
+        configurable: true,
+        writable: true,
+      });
+    } catch {}
+  };
+  const BroadcastChannelConstructor: unknown = Reflect.get(ksGlobal, "BroadcastChannel");
+  if (typeof BroadcastChannelConstructor === "function") {
+    const Base = BroadcastChannelConstructor as new (...args: unknown[]) => object;
+    const FrameBroadcastChannel = class extends Base {
+      constructor(...args: unknown[]) {
+        super(...args);
+        stampOwner(this);
+      }
+    };
+    try {
+      Object.defineProperty(FrameBroadcastChannel, "name", {
+        value: "BroadcastChannel",
+        configurable: true,
+      });
+      Object.defineProperty(FrameBroadcastChannel, "length", {
+        value: 1,
+        configurable: true,
+      });
+    } catch {}
+    contentWindow.BroadcastChannel = FrameBroadcastChannel;
+  }
+  const MessageChannelConstructor: unknown = Reflect.get(ksGlobal, "MessageChannel");
+  if (typeof MessageChannelConstructor === "function") {
+    const Base = MessageChannelConstructor as new (...args: unknown[]) => object;
+    const FrameMessageChannel = class extends Base {
+      constructor(...args: unknown[]) {
+        super(...args);
+        stampOwner(Reflect.get(this, "port1"));
+        stampOwner(Reflect.get(this, "port2"));
+      }
+    };
+    try {
+      Object.defineProperty(FrameMessageChannel, "name", {
+        value: "MessageChannel",
+        configurable: true,
+      });
+      Object.defineProperty(FrameMessageChannel, "length", {
+        value: 0,
+        configurable: true,
+      });
+    } catch {}
+    contentWindow.MessageChannel = FrameMessageChannel;
+  }
 }
 
 const iframeElementsByFrameId = new Map<string, unknown>();
+
+let cachedElementInterfaceNames: string[] | null = null;
+
+function elementInterfaceNames(pageGlobal: Record<string, unknown>): string[] {
+  if (cachedElementInterfaceNames) return cachedElementInterfaceNames;
+  const matched: string[] = [];
+  for (const globalName of Object.getOwnPropertyNames(pageGlobal)) {
+    if (!/^(HTML|SVG|MathML).*Element$/.test(globalName)) continue;
+    const value = Object.getOwnPropertyDescriptor(pageGlobal, globalName)?.value;
+    if (typeof value === "function" && value.prototype !== undefined) {
+      matched.push(globalName);
+    }
+  }
+  cachedElementInterfaceNames = matched;
+  return matched;
+}
 
 function registerSameOriginIframe(frameId: unknown, iframeElement: unknown): void {
   if (typeof frameId !== "string" || frameId.length === 0) return;
@@ -1914,6 +2172,7 @@ function dispatchWindowUnload(): void {
 }
 
 setInlineHandlerGate(inlineHandlerAllowed);
+setEventListenerGate(() => !state.scriptExecutionDisabled);
 
 function compileEventAttribute(element: any, handlerName: string): void {
   try {
@@ -1945,6 +2204,97 @@ function pickDomParserMime(contentType: string | null | undefined) {
   if (mediaType === "image/svg+xml") return "image/svg+xml";
   if (mediaType === "application/xml" || mediaType === "text/xml") return "application/xml";
   return "text/html";
+}
+
+// The media type of a Content-Type header without parameters, lowercased, or
+// null when the header is absent or empty. `document.contentType` reports this
+// form, not the DOMParser type the tree was built with.
+function mediaTypeEssence(contentType: string | null | undefined): string | null {
+  if (typeof contentType !== "string" || contentType.trim().length === 0) return null;
+  return contentType.split(";")[0].trim().toLowerCase() || null;
+}
+
+interface DocumentDoctypeInfo {
+  name: string;
+  publicId: string;
+  systemId: string;
+}
+
+// The doctype is at the start of the source, so a bounded prefix finds it without
+// decoding the whole document before the source is released.
+const DOCTYPE_SCAN_BYTES = 4096;
+// Skips the BOM, whitespace, XML declarations, and HTML comments in linear time
+// without nested-quantifier regex backtracking.
+function skipLeadingMarkup(text: string): number {
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    const ch = text.charCodeAt(pos);
+    if (ch === 0xfeff || ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d || ch === 0x0c) {
+      pos++;
+      continue;
+    }
+    if (text.startsWith("<!--", pos)) {
+      const end = text.indexOf("-->", pos + 4);
+      if (end === -1) return len;
+      pos = end + 3;
+      continue;
+    }
+    if (text.startsWith("<?", pos)) {
+      const end = text.indexOf("?>", pos + 2);
+      if (end === -1) return len;
+      pos = end + 2;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+// The source's leading doctype, parsed like parser.ts's leadingDoctype. HTML
+// lowercases the name; XML/XHTML keeps it, because the tokenizer is case-sensitive.
+function leadingDoctypeInfo(
+  source: NavigateSource,
+  docContentType: string,
+): DocumentDoctypeInfo | null {
+  let prefix: string;
+  try {
+    prefix = new TextDecoder().decode(source.utf8.subarray(0, DOCTYPE_SCAN_BYTES));
+  } catch {
+    return null;
+  }
+  const start = skipLeadingMarkup(prefix);
+  if (prefix.slice(start, start + 9).toLowerCase() !== "<!doctype") return null;
+  const gt = prefix.indexOf(">", start + 9);
+  if (gt === -1) return null;
+  const body = prefix.slice(start + 9, gt);
+  const nameMatch = /^\s+([^\s]+)/.exec(body);
+  const name = nameMatch?.[1] ?? "";
+  const rest = nameMatch ? body.slice(nameMatch[0].length) : body;
+  const quoted = (text: string) => /^\s*("([^"]*)"|'([^']*)')/.exec(text);
+  let publicId = "";
+  let systemId = "";
+  const keyword = /^\s*(public|system)/i.exec(rest);
+  if (keyword) {
+    let after = rest.slice(keyword[0].length);
+    const first = quoted(after);
+    if (first) {
+      const value = first[2] ?? first[3] ?? "";
+      after = after.slice(first[0].length);
+      if ((keyword[1] ?? "").toLowerCase() === "public") {
+        publicId = value;
+        const second = quoted(after);
+        if (second) systemId = second[2] ?? second[3] ?? "";
+      } else {
+        systemId = value;
+      }
+    }
+  }
+  return {
+    name: docContentType === "text/html" ? name.toLowerCase() : name,
+    publicId,
+    systemId,
+  };
 }
 
 // Transform-only (ink) damage clips each node's ink rect at the last record and now, so the old
@@ -2462,7 +2812,19 @@ const IFRAME_INSTALL_WAIT_MS = 5_000;
 
 const TLA_SETTLE_BUDGET_MS = 1_500;
 
+function markFramePerformanceLoad(iframeElement: any): void {
+  try {
+    const contentWindow: unknown = iframeElement?.__ks_iframeContentWindow;
+    if (contentWindow === null || typeof contentWindow !== "object") return;
+    const framePerformance: unknown = Reflect.get(contentWindow, "performance", contentWindow);
+    if (framePerformance === null || typeof framePerformance !== "object") return;
+    const mark: unknown = Reflect.get(framePerformance, "__ksMarkLoadEvent", framePerformance);
+    if (typeof mark === "function") Reflect.apply(mark, framePerformance, []);
+  } catch {}
+}
+
 function fireIframeLoad(iframeElement: any) {
+  markFramePerformanceLoad(iframeElement);
   try {
     const EventConstructor = ksEventCtors.Event;
     if (!EventConstructor) return;
@@ -2476,10 +2838,22 @@ function fireIframeLoad(iframeElement: any) {
 }
 
 installResourceFetchBridge();
-ksInternals.fontsReady = async () => {
+ksInternals.fontsReady = async (loadRequest) => {
   if (fontDeferActive()) {
     await awaitDeferredFonts();
-    discoverFontFaces();
+  }
+  // Apply the document's stylesheets before asking for faces: the faces they declare only
+  // exist once the sheet is applied, and a sheet can land after this call.
+  discoverFontFaces();
+  if (loadRequest && loadRequest.families.length > 0 && loadRequest.text.length > 0) {
+    // document.fonts.load() names a font and sample text, so it fetches matching faces; .ready
+    // only waits for faces already used by styles.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      loadFontFaces(loadRequest);
+      if (fontsInflightCount() > 0) break;
+      await nativeSleep(1);
+      discoverFontFaces();
+    }
   }
   return fontsIdle();
 };
@@ -2490,6 +2864,18 @@ installConsoleWrapper();
 // Install deferral after the fetch shim so retries still use the page's outbound path.
 installDeferShim();
 captureTrustedFetch();
+installPromiseRejectionEvents(__ks_dispatchTrusted);
+// An exception raised after load, by a timer or a rejection, waits for no command: the engine
+// drains its buffer on this wake, since only DOM-enabled sessions get the periodic drain.
+let exceptionWakeQueued = false;
+setExceptionPushedHook(() => {
+  if (exceptionWakeQueued) return;
+  exceptionWakeQueued = true;
+  nativeSetTimeout(() => {
+    exceptionWakeQueued = false;
+    sendUpstreamEvent({ event: "kitesurf.exceptionsPending", params: {} });
+  }, 0);
+});
 
 let __ksSpanBuf: string[] = [];
 let __ksSpanFlushScheduled = false;
@@ -2600,12 +2986,35 @@ function isTextControl(node: ShimElement | null): node is TextControl {
 type MouseInputEvent = NonNullable<Parameters<BuildDocumentResult["__ks_activateLabel"]>[1]> &
   Partial<InstanceType<BuildDocumentResult["WheelEvent"]>>;
 
+// A wheel gesture keeps the document point its first event hit-tested. Scrolling can move a
+// different element under the pointer, but every event in the gesture still targets the element
+// the gesture started on. The engine marks continuations; any other input starts a new gesture.
+let wheelTransactionPoint: { x: number; y: number } | null = null;
+
+function wheelPointFor(
+  clientX: number,
+  clientY: number,
+  continuing: boolean,
+): { x: number; y: number } {
+  if (!continuing || !wheelTransactionPoint) {
+    wheelTransactionPoint = { x: clientX + state.scrollX, y: clientY + state.scrollY };
+  }
+  return wheelTransactionPoint;
+}
+
+function endWheelTransaction(): void {
+  wheelTransactionPoint = null;
+}
+
 function mouseTargetAtPoint(
   eventType: string,
   clientX: number,
   clientY: number,
   event: MouseInputEvent,
+  docPoint?: { x: number; y: number } | null,
 ): MouseTarget | null {
+  const hitX = docPoint ? docPoint.x : clientX + state.scrollX;
+  const hitY = docPoint ? docPoint.y : clientY + state.scrollY;
   let targetEl: MouseTarget | null = null;
   try {
     const paint = ensurePaintDom();
@@ -2615,7 +3024,7 @@ function mouseTargetAtPoint(
     } catch {}
     let paintHitId: unknown;
     try {
-      paintHitId = paint.elementFromPoint(clientX + state.scrollX, clientY + state.scrollY);
+      paintHitId = paint.elementFromPoint(hitX, hitY);
     } catch {
       invalidatePaintDom();
       paintHitId = -1;
@@ -2631,7 +3040,7 @@ function mouseTargetAtPoint(
       typeof targetEl.pseudo === "function"
     ) {
       try {
-        const kind = paint.pseudoKindAtPoint(clientX + state.scrollX, clientY + state.scrollY);
+        const kind = paint.pseudoKindAtPoint(hitX, hitY);
         if (kind === 1 || kind === 2) {
           event.pseudoTarget = targetEl.pseudo(kind === 1 ? "::before" : "::after");
         }
@@ -2844,7 +3253,43 @@ function toggleDetailsFromSummary(targetEl: MouseTarget): void {
   } catch {}
 }
 
-type AnchorNavigation = { kind: "hash" | "navigate"; url: string };
+type AnchorNavigation = { kind: "hash" | "navigate"; url: string; referrerPolicy?: string };
+
+// A link can ask that its navigation name nobody (rel=noreferrer) or follow a policy of its own
+// (referrerpolicy). The engine builds the Referer, so the click's reply carries what was asked.
+function linkReferrerPolicy(anchor: { getAttribute?: (name: string) => string | null }): string {
+  const attribute = (name: string): string => String(anchor.getAttribute?.(name) ?? "");
+  const rel = attribute("rel").toLowerCase().split(/\s+/);
+  if (rel.includes("noreferrer")) return "no-referrer";
+  return attribute("referrerpolicy").trim().toLowerCase();
+}
+
+// Find a named `<iframe>` in the anchor's document matching a non-reserved
+// `target` attribute, matching form submission's target lookup.
+// https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
+function findNamedTargetIframe(anchor: AttributeTarget, name: string): AttributeTarget | null {
+  const ownerDoc: unknown = Reflect.get(anchor, "ownerDocument");
+  const doc: unknown = ownerDoc && typeof ownerDoc === "object" ? ownerDoc : state.document;
+  if (!doc || typeof doc !== "object") return null;
+  const query: unknown = Reflect.get(doc, "querySelectorAll");
+  if (typeof query !== "function") return null;
+  const frames: unknown = Reflect.apply(query, doc, ["iframe"]);
+  if (!frames || typeof frames !== "object" || !("length" in frames)) return null;
+  const list = frames as ArrayLike<MouseTarget>;
+  for (let i = 0; i < list.length; i++) {
+    const frame = list[i];
+    if (frame && hasAttributeMethods(frame) && frame.getAttribute?.("name") === name) return frame;
+  }
+  return null;
+}
+
+// A `download` anchor for a `blob:` or `data:` URL keeps the current document.
+// Same-origin HTTP(S) downloads still navigate (attachment headers stay handled by the engine).
+// https://html.spec.whatwg.org/multipage/links.html#downloading-resources
+function isInlineDownloadAnchor(anchor: AttributeTarget, resolved: string): boolean {
+  if (!anchor.hasAttribute("download")) return false;
+  return resolved.startsWith("blob:") || resolved.startsWith("data:");
+}
 
 // A click follows a link only when it lands on the link or inside it (HTML's activation behavior
 // runs on the event path), never on a nearby one.
@@ -2866,9 +3311,29 @@ function activateAnchorNavigation(
       rawHref,
       state.pageUrl || "https://kitesurf.local/",
     ).toString();
+    if (hasAttributeMethods(anchor)) {
+      if (isInlineDownloadAnchor(anchor, resolved)) return null;
+      const targetName = String(anchor.getAttribute?.("target") ?? "").trim();
+      const targetKeyword = targetName.toLowerCase();
+      if (
+        targetName &&
+        targetKeyword !== "_self" &&
+        targetKeyword !== "_parent" &&
+        targetKeyword !== "_top" &&
+        targetKeyword !== "_blank"
+      ) {
+        const targetFrame = findNamedTargetIframe(anchor, targetName);
+        if (targetFrame) {
+          targetFrame.setAttribute("src", resolved);
+          return null;
+        }
+      }
+    }
     const isHashOnly =
       resolved.includes("#") && resolved.split("#")[0] === state.pageUrl.split("#")[0];
-    if (!isHashOnly) return { kind: "navigate", url: resolved };
+    if (!isHashOnly) {
+      return { kind: "navigate", url: resolved, referrerPolicy: linkReferrerPolicy(anchor) };
+    }
     const previous = state.pageUrl;
     state.pageUrl = resolved;
     state.documentUrl = resolved;
@@ -2904,10 +3369,39 @@ function activateAnchorNavigation(
   }
 }
 
+type ControlInputType = Exclude<EditInputType, "insertParagraph">;
+
+function dispatchBeforeInput(
+  control: ShimElement,
+  inputType: ControlInputType,
+  data: string | null,
+): boolean {
+  try {
+    return __ks_dispatchTrusted(
+      control,
+      editingEvent("InputEvent", "beforeinput", { cancelable: true, inputType, data }),
+    );
+  } catch {
+    return true;
+  }
+}
+
+function dispatchTextInput(control: ShimElement, data: string): boolean {
+  try {
+    return __ks_dispatchTrusted(
+      control,
+      editingEvent("TextEvent", "textInput", { cancelable: true, data }),
+    );
+  } catch {
+    return true;
+  }
+}
+
 function notifyControlValueMutation(
   control: ShimElement,
   cursor: number,
-  keyboardEventConstructor: BuildDocumentResult["Event"] | BuildDocumentResult["KeyboardEvent"],
+  inputType: ControlInputType,
+  data: string | null,
 ): void {
   try {
     if (typeof control.__ksMarkUserEdited === "function") control.__ksMarkUserEdited();
@@ -2920,12 +3414,208 @@ function notifyControlValueMutation(
     }
   } catch {}
   try {
-    const inputEvent = new (ksEventCtors.Event || keyboardEventConstructor)("input", {
-      bubbles: true,
-      cancelable: false,
-    });
-    __ks_dispatchTrusted(control, inputEvent);
+    __ks_dispatchTrusted(
+      control,
+      editingEvent("InputEvent", "input", { cancelable: false, inputType, data }),
+    );
   } catch {}
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+function isTextEntryControl(element: ShimElement | null | undefined): element is ShimElement {
+  if (!element || (element.tagName !== "INPUT" && element.tagName !== "TEXTAREA")) return false;
+  if (element.tagName === "INPUT" && NON_TEXT_INPUT_TYPES.has(String(element.type || ""))) {
+    return false;
+  }
+  return !element.hasAttribute?.("readonly") && !element.hasAttribute?.("disabled");
+}
+
+// Chrome enters line breaks and tabs as text, while other control characters a key may carry
+// (Backspace's "\b", Escape's "\x1b") insert nothing.
+function isEnterableText(text: string): boolean {
+  const TAB = 0x09;
+  const LINE_FEED = 0x0a;
+  const CARRIAGE_RETURN = 0x0d;
+  const SPACE = 0x20;
+  const DELETE = 0x7f;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit === TAB || unit === LINE_FEED || unit === CARRIAGE_RETURN) continue;
+    if (unit < SPACE || unit === DELETE) return false;
+  }
+  return text.length > 0;
+}
+
+function isLineBreakKeyText(text: string): boolean {
+  return text === "\r" || text === "\n";
+}
+
+function normalizeLineBreaks(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+// A single-line field holds no line break: Chrome drops trailing ones and turns the others into
+// spaces, so multi-line text pasted into a search box keeps its words apart.
+function singleLineText(text: string): string {
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === "\n" || text[end - 1] === "\r")) end--;
+  return text.slice(0, end).replace(/\r\n?|\n/g, " ");
+}
+
+function controlSelection(control: ShimElement, value: string): { start: number; end: number } {
+  const rawStart =
+    typeof control.selectionStart === "number" ? control.selectionStart : value.length;
+  const rawEnd = typeof control.selectionEnd === "number" ? control.selectionEnd : rawStart;
+  const start = Math.max(0, Math.min(rawStart, value.length));
+  return { start, end: Math.max(start, Math.min(rawEnd, value.length)) };
+}
+
+function hasSelectedText(control: ShimElement): boolean {
+  const { start, end } = controlSelection(control, getValueRawOnControl(control));
+  return start !== end;
+}
+
+// Chrome's order is a cancelable beforeinput and textInput, then the edit and its input event.
+// Enter in a single-line field fires beforeinput alone; it is implicit submission's key there.
+function insertIntoTextControl(control: ShimElement, rawText: string, lineBreak: boolean): boolean {
+  const multiline = control.tagName === "TEXTAREA";
+  const inputType = lineBreak ? "insertLineBreak" : "insertText";
+  // The events name the text that lands, not the text that was sent: a page that mirrors
+  // textInput's data would otherwise drift from the field. Text that lands nowhere fires none.
+  const text = lineBreak
+    ? "\n"
+    : multiline
+      ? normalizeLineBreaks(rawText)
+      : singleLineText(rawText);
+  if (!text && !hasSelectedText(control)) return true;
+  if (!dispatchBeforeInput(control, inputType, lineBreak ? null : text)) return false;
+  if (lineBreak && !multiline) return true;
+  if (!dispatchTextInput(control, text)) return false;
+  const oldValue = getValueRawOnControl(control);
+  const { start, end } = controlSelection(control, oldValue);
+  if (!text && start === end) return true;
+  setValueRawOnControl(control, oldValue.slice(0, start) + text + oldValue.slice(end));
+  notifyControlValueMutation(control, start + text.length, inputType, lineBreak ? null : text);
+  return true;
+}
+
+// What a Backspace or Delete removes: the selection, else the character beside the caret, which
+// is two code units for a surrogate pair. Empty at the edge of the field.
+function deletionRange(control: ShimElement, forward: boolean): [string, number, number] {
+  const oldValue = getValueRawOnControl(control);
+  const { start, end } = controlSelection(control, oldValue);
+  const HIGH_SURROGATE_START_CODE_UNIT = 0xd800;
+  const HIGH_SURROGATE_END_CODE_UNIT = 0xdbff;
+  const LOW_SURROGATE_START_CODE_UNIT = 0xdc00;
+  const LOW_SURROGATE_END_CODE_UNIT = 0xdfff;
+  const isHighSurrogate = (unit: number) =>
+    unit >= HIGH_SURROGATE_START_CODE_UNIT && unit <= HIGH_SURROGATE_END_CODE_UNIT;
+  const isLowSurrogate = (unit: number) =>
+    unit >= LOW_SURROGATE_START_CODE_UNIT && unit <= LOW_SURROGATE_END_CODE_UNIT;
+  let deleteStart = start;
+  let deleteEnd = end;
+  if (start === end && !forward && start > 0) {
+    const previous = start - 1;
+    deleteStart =
+      previous > 0 &&
+      isLowSurrogate(oldValue.charCodeAt(previous)) &&
+      isHighSurrogate(oldValue.charCodeAt(previous - 1))
+        ? previous - 1
+        : previous;
+  } else if (start === end && forward && start < oldValue.length) {
+    const next = start + 1;
+    deleteEnd =
+      isHighSurrogate(oldValue.charCodeAt(start)) &&
+      next < oldValue.length &&
+      isLowSurrogate(oldValue.charCodeAt(next))
+        ? next + 1
+        : next;
+  }
+  return [oldValue, deleteStart, deleteEnd];
+}
+
+// A key with nothing to delete fires nothing, so beforeinput never goes without its input. The
+// range is read again after beforeinput, whose handlers may have moved the caret.
+function deleteInTextControl(control: ShimElement, forward: boolean): void {
+  const inputType = forward ? "deleteContentForward" : "deleteContentBackward";
+  const [, startBefore, endBefore] = deletionRange(control, forward);
+  if (startBefore === endBefore) return;
+  if (!dispatchBeforeInput(control, inputType, null)) return;
+  const [oldValue, deleteStart, deleteEnd] = deletionRange(control, forward);
+  if (deleteStart === deleteEnd) return;
+  setValueRawOnControl(control, oldValue.slice(0, deleteStart) + oldValue.slice(deleteEnd));
+  notifyControlValueMutation(control, deleteStart, inputType, null);
+}
+
+// A field inside an editable region inherits isContentEditable, but text typed into it is its
+// value: asked for a host first, the region took the text and Enter broke its paragraph.
+function typingHostOf(focused: ShimElement | null): ShimElement | null {
+  if (focused && (focused.tagName === "INPUT" || focused.tagName === "TEXTAREA")) return null;
+  return editingHostOf(focused);
+}
+
+// Chrome enters a key's text, and runs Enter's implicit submission, as keypress's default action;
+// cancelling Enter's beforeinput in a text field stops the submission too.
+function enterKeyText(focused: ShimElement | null, text: string, shiftKey: boolean): string | null {
+  const editHost = typingHostOf(focused);
+  if (editHost) {
+    if (isLineBreakKeyText(text)) {
+      editContentEditable(
+        editHost,
+        shiftKey ? "insertLineBreak" : "insertParagraph",
+        null,
+        __ks_dispatchTrusted,
+      );
+    } else if (isEnterableText(text)) {
+      editContentEditable(editHost, "insertText", normalizeLineBreaks(text), __ks_dispatchTrusted);
+    }
+    return null;
+  }
+  if (!focused) return null;
+  if (!isLineBreakKeyText(text)) {
+    if (isTextEntryControl(focused) && isEnterableText(text)) {
+      insertIntoTextControl(focused, text, false);
+    }
+    return null;
+  }
+  if (isTextEntryControl(focused) && !insertIntoTextControl(focused, text, true)) return null;
+  if (focused.tagName !== "INPUT") return null;
+  dispatchEnterChange(focused);
+  return submitFormOnEnter(focused);
+}
+
+// A keypress's keyCode and charCode are the code of the character it enters, which for a letter
+// is not the keydown's virtual key code (97 for "a", not 65).
+function keypressInit(init: KeyEventInit): KeyEventInit & { charCode?: number; composed: true } {
+  const charCode = init?.text ? init.text.codePointAt(0) : undefined;
+  return charCode === undefined
+    ? { ...init, composed: true }
+    : { ...init, composed: true, charCode, keyCode: charCode };
+}
+
+// Input.insertText commits text as an IME does, with no key events, so a line break in it is
+// text and never an Enter that submits a form.
+function insertTextAtFocus(text: string): void {
+  if (!isEnterableText(text)) return;
+  const focused = state.getActiveElement();
+  const editHost = typingHostOf(focused);
+  if (editHost) {
+    editContentEditable(editHost, "insertText", normalizeLineBreaks(text), __ks_dispatchTrusted);
+  } else if (isTextEntryControl(focused)) {
+    insertIntoTextControl(focused, text, false);
+  }
 }
 
 function findDefaultSubmitButton(form: NonNullable<ShimElement["form"]>): ShimElement | null {
@@ -2946,6 +3636,61 @@ function findDefaultSubmitButton(form: NonNullable<ShimElement["form"]>): ShimEl
   return defaultButton;
 }
 
+// HTML's "fields that block implicit submission": a form with no submit button and more than
+// one of them ignores Enter, so a half-filled form that script submits is not posted early.
+const IMPLICIT_SUBMISSION_BLOCKERS = new Set([
+  "date",
+  "datetime-local",
+  "email",
+  "month",
+  "number",
+  "password",
+  "search",
+  "tel",
+  "text",
+  "time",
+  "url",
+  "week",
+]);
+
+function countImplicitSubmissionBlockers(form: NonNullable<ShimElement["form"]>): number {
+  let count = 0;
+  const elements = (ksInternals.formBehindProxy?.(form) ?? form).elements;
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
+    if (element.tagName !== "INPUT") continue;
+    if (IMPLICIT_SUBMISSION_BLOCKERS.has(String(element.type || "").toLowerCase())) count++;
+  }
+  return count;
+}
+
+// blitz marks an element :disabled from its own attribute alone, so a control that a disabled
+// fieldset disables has to be found by asking for the fieldset.
+function isDisabledControl(element: ShimElement): boolean {
+  if (element.hasAttribute?.("disabled")) return true;
+  try {
+    return element.closest?.(":disabled") === element || !!element.closest?.("fieldset[disabled]");
+  } catch {
+    return false;
+  }
+}
+
+// Implicit submission fires a click at the default button, so the page's click handlers see it
+// and may cancel it, and only the button's activation submits, with it as the submitter.
+function clickDefaultButton(button: ShimElement): string | null {
+  if (isDisabledControl(button)) return null;
+  const click = new (shimEventCtor("PointerEvent"))("click", {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    detail: 0,
+    pointerId: -1,
+    pointerType: "",
+  });
+  if (!__ks_dispatchTrusted(button, click)) return null;
+  return buttonActivationNavigation(button);
+}
+
 function submitFormOnEnter(focused: ShimElement): string | null {
   try {
     const typeAttr = ((focused.getAttribute && focused.getAttribute("type")) || "").toLowerCase();
@@ -2960,7 +3705,10 @@ function submitFormOnEnter(focused: ShimElement): string | null {
     if (skipImplicit) return null;
     const form = focused.form;
     if (!form || typeof form.__ksRequestSubmit !== "function") return null;
-    const navUrl = form.__ksRequestSubmit(findDefaultSubmitButton(form));
+    const defaultButton = findDefaultSubmitButton(form);
+    if (defaultButton) return clickDefaultButton(defaultButton);
+    if (countImplicitSubmissionBlockers(form) > 1) return null;
+    const navUrl = form.__ksRequestSubmit(null);
     return typeof navUrl === "string" && navUrl.length > 0 ? navUrl : null;
   } catch (err) {
     console.error("[kitesurf] implicit submit failed", err);
@@ -2968,16 +3716,105 @@ function submitFormOnEnter(focused: ShimElement): string | null {
   }
 }
 
-function dispatchEnterChange(
-  focused: ShimElement,
+function dispatchEnterChange(focused: ShimElement): void {
+  try {
+    __ks_commitTextChange?.(focused);
+  } catch {}
+}
+
+// Keyboard option selection (arrows, Home/End, and printable typeahead) for a
+// focused `<select>` element per HTML §4.10.7.
+// https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element
+function handleSelectKeyDown(
+  select: ShimElement,
+  init: KeyEventInit,
   keyboardEventConstructor: BuildDocumentResult["Event"] | BuildDocumentResult["KeyboardEvent"],
 ): void {
+  if (init.ctrlKey || init.metaKey || init.altKey) return;
+  if (Reflect.get(select, "disabled") === true) return;
+  const options: unknown = Reflect.get(select, "options");
+  if (!options || typeof options !== "object") return;
+  const rawLength: unknown = Reflect.get(options, "length");
+  const length = typeof rawLength === "number" ? rawLength : 0;
+  if (length === 0) return;
+
+  const isEnabled = (idx: number): boolean => {
+    const opt: unknown = Reflect.get(options, idx);
+    if (!opt || typeof opt !== "object") return false;
+    if (Reflect.get(opt, "disabled") === true) return false;
+    const parent: unknown = Reflect.get(opt, "parentElement");
+    if (
+      parent &&
+      typeof parent === "object" &&
+      Reflect.get(parent, "tagName") === "OPTGROUP" &&
+      Reflect.get(parent, "disabled") === true
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const rawIndex: unknown = Reflect.get(select, "selectedIndex");
+  const current = typeof rawIndex === "number" ? rawIndex : -1;
+  const key = typeof init.key === "string" ? init.key : "";
+  const text = typeof init.text === "string" ? init.text : "";
+  let nextIndex = -1;
+
+  if (key === "ArrowDown" || key === "ArrowRight") {
+    for (let i = current + 1; i < length; i++) {
+      if (isEnabled(i)) {
+        nextIndex = i;
+        break;
+      }
+    }
+  } else if (key === "ArrowUp" || key === "ArrowLeft") {
+    for (let i = current - 1; i >= 0; i--) {
+      if (isEnabled(i)) {
+        nextIndex = i;
+        break;
+      }
+    }
+  } else if (key === "Home") {
+    for (let i = 0; i < length; i++) {
+      if (isEnabled(i)) {
+        nextIndex = i;
+        break;
+      }
+    }
+  } else if (key === "End") {
+    for (let i = length - 1; i >= 0; i--) {
+      if (isEnabled(i)) {
+        nextIndex = i;
+        break;
+      }
+    }
+  } else {
+    const typed = text.length === 1 ? text : key.length === 1 ? key : "";
+    const ASCII_SPACE = 0x20;
+    const ASCII_DELETE = 0x7f;
+    const typedCode = typed ? typed.charCodeAt(0) : 0;
+    if (typed && typedCode > ASCII_SPACE && typedCode !== ASCII_DELETE) {
+      const needle = typed.toLowerCase();
+      for (let offset = 1; offset <= length; offset++) {
+        const idx = (Math.max(current, -1) + offset) % length;
+        if (!isEnabled(idx)) continue;
+        const opt: unknown = Reflect.get(options, idx);
+        const label =
+          opt && typeof opt === "object" ? String(Reflect.get(opt, "textContent") ?? "") : "";
+        if (label.trim().toLowerCase().startsWith(needle)) {
+          nextIndex = idx;
+          break;
+        }
+      }
+    }
+  }
+
+  if (nextIndex === -1 || nextIndex === current) return;
+  Reflect.set(select, "selectedIndex", nextIndex);
+  const EventCtor = ksEventCtors.Event || keyboardEventConstructor;
   try {
-    const changeEvent = new (ksEventCtors.Event || keyboardEventConstructor)("change", {
-      bubbles: true,
-      cancelable: false,
-    });
-    __ks_dispatchTrusted(focused, changeEvent);
+    __ks_dispatchTrusted(select, new EventCtor("input", { bubbles: true, composed: true }));
+    __ks_dispatchTrusted(select, new EventCtor("change", { bubbles: true, cancelable: false }));
   } catch {}
 }
 
@@ -3056,15 +3893,6 @@ function attributesFromNodeInfo(info: unknown): unknown[] | undefined {
   return isUnknownArray(info.attributes) ? info.attributes : undefined;
 }
 
-function drainPageCustomElementUpgrades(upgrades: (() => void) | null): void {
-  if (typeof upgrades !== "function") return;
-  try {
-    upgrades();
-  } catch (error) {
-    console.warn("[kitesurf] custom-element drain threw", error);
-  }
-}
-
 // Incremental invalidation keeps a cached handle current; a full restyle here would redo the
 // whole document's style and layout on every frame or hit test after any DOM change.
 function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
@@ -3072,6 +3900,34 @@ function prepareCachedPaint(paint: DomHandle, fresh: boolean): void {
   try {
     if (typeof paint.resolveLayout === "function") paint.resolveLayout();
   } catch {}
+}
+
+async function runPreNavBucket(
+  bundleExec: string[],
+  scriptStartedAt: number,
+  nowMs: () => number,
+): Promise<void> {
+  try {
+    const mod = await import("./__ks_user_pre_nav.js");
+    const run = (mod && mod.default && mod.default.run) || mod.run;
+    if (typeof run !== "function") {
+      bundleExec.push("pre-nav:no-run-export");
+      console.error("[kitesurf] pre-nav bucket: no run() export", Object.keys(mod || {}));
+      return;
+    }
+    await run();
+    bundleExec.push("pre-nav:run-ok(ms=" + Math.round(nowMs() - scriptStartedAt) + ")");
+  } catch (error) {
+    const PRE_NAV_ERROR_DETAIL_CHARS = 200;
+    const detail = classicBucketErrorDetail(error);
+    bundleExec.push("pre-nav:threw(" + detail.slice(0, PRE_NAV_ERROR_DETAIL_CHARS) + ")");
+    pushException(error, {
+      scriptId: "bundle:pre-nav",
+      url: "/__ks_user_pre_nav.js",
+      text: "Uncaught",
+    });
+    console.error("[kitesurf] pre-nav bucket threw: " + detail);
+  }
 }
 
 async function runClassicRegularBucket(
@@ -3186,7 +4042,11 @@ const EMPTY_DOCUMENT = "<html><head></head><body></body></html>";
 
 /** The navigate source: the engine's, or one built from `html` when the caller sent a string. */
 function navigateSourceFor(html: string | NavigateSource): NavigateSource {
-  if (typeof html === "object" && html !== null) return html;
+  if (typeof html === "object" && html !== null) {
+    // An empty source is the unparsed blank document; parse the canonical empty tree so it
+    // still has html, head and body.
+    return html.utf8.byteLength > 0 ? html : navigateSourceOf(EMPTY_DOCUMENT);
+  }
   return navigateSourceOf(typeof html === "string" && html.length > 0 ? html : EMPTY_DOCUMENT);
 }
 
@@ -3208,6 +4068,36 @@ function logNavigateInput(source: NavigateSource, url: string): void {
   } catch {}
 }
 
+// The engine prefetches external scripts before the page parses, and the startup probe carries
+// the descriptors it baked. Both feed the page's Resource Timing entries so a script the page
+// can see in the DOM is also visible through performance.getEntriesByType("resource").
+function startupResourceTimings(pageUrl: string): ResourceTimingSeed[] {
+  let base = pageUrl;
+  const documentBase = state.document?.baseURI;
+  if (typeof documentBase === "string" && documentBase.length > 0) base = documentBase;
+  const seeds: ResourceTimingSeed[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value !== "string" || value.length === 0) return;
+    let resolved: string;
+    try {
+      resolved = base ? new URL(value, base).toString() : new URL(value).toString();
+    } catch {
+      return;
+    }
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    seeds.push({ name: resolved, initiatorType: "script" });
+  };
+  for (const descriptor of startupScriptDescriptors) {
+    if (descriptor === null || typeof descriptor !== "object") continue;
+    // Resolve the author's src against the document base rather than the engine's rewritten
+    // resolvedSrc, which can name a baked registry file or the internal data origin.
+    add(descriptor.src);
+  }
+  return seeds;
+}
+
 export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   async fetch(_req: Request) {
     return new Response("PageScript", { status: 404 });
@@ -3221,6 +4111,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.navigateStarted = true;
     startCycleCollector();
     const safeUrl = typeof url === "string" ? url : "about:blank";
+    // An unparsed blank document, such as the initial about:blank or an empty response body, is
+    // no-quirks even though it has no doctype.
+    const blankDocument =
+      (typeof html === "string" ? html.length === 0 : !html || html.utf8.byteLength === 0) ||
+      safeUrl === "about:blank" ||
+      safeUrl === "";
     let source: NavigateSource | null = navigateSourceFor(html);
     if (startupCdpDebug) logNavigateInput(source, safeUrl);
     const initialCookies =
@@ -3236,6 +4132,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     if (navigateOptions && Array.isArray(navigateOptions.localStorage)) {
       state.localStorageSeed = navigateOptions.localStorage;
+    }
+    if (navigateOptions && Array.isArray(navigateOptions.sessionStorage)) {
+      state.sessionStorageSeed = navigateOptions.sessionStorage;
     }
 
     if (navigateOptions && Array.isArray(navigateOptions.bindingNames)) {
@@ -3302,6 +4201,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // The engine carries the effective sandbox restrictions for this committed document. A
     // missing set on a main frame grants every capability.
     state.sandbox = navigateOptions?.sandbox ?? SANDBOX_ALLOW_ALL;
+    state.scriptExecutionDisabled = navigateOptions?.scriptExecutionDisabled === true;
     state.documentOrigin = state.sandbox.sameOrigin ? pageOriginFromUrl(safeUrl) : "";
     state.ancestorOrigins = navigateOptions?.ancestorOrigins ?? [];
     state.opaqueOriginId = crypto.randomUUID();
@@ -3388,14 +4288,36 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     emitNavigateDiagnostic("start", "parse");
 
     const sourceDoctype = source.doctype;
+    const docContentType = mediaTypeEssence(navigateOptions?.contentType) || "text/html";
+    const doctypeInfo = leadingDoctypeInfo(source, docContentType);
+    // XML/XHTML is always no-quirks. So is an unparsed blank document, which has no doctype to
+    // inspect; a parsed HTML document without one is quirks.
+    const compatMode: "CSS1Compat" | "BackCompat" =
+      blankDocument || docContentType !== "text/html" || doctypeInfo !== null
+        ? "CSS1Compat"
+        : "BackCompat";
     const marker = sourceDoctype
       ? `__kitesurf_doctype_${Math.random().toString(36).slice(2)}__`
       : null;
-    const navigateDom = DomHandle.newUtf8(
+    const initialViewportW =
+      navigateOptions &&
+      typeof navigateOptions.viewportWidth === "number" &&
+      navigateOptions.viewportWidth > 0
+        ? Math.floor(navigateOptions.viewportWidth)
+        : undefined;
+    const initialViewportH =
+      navigateOptions &&
+      typeof navigateOptions.viewportHeight === "number" &&
+      navigateOptions.viewportHeight > 0
+        ? Math.floor(navigateOptions.viewportHeight)
+        : undefined;
+    const navigateDom = DomHandle.scriptedUtf8(
       source.utf8,
       sourceDoctype?.utf8End ?? 0,
       marker ? `<!--${marker}-->` : "",
       safeUrl,
+      initialViewportW,
+      initialViewportH,
     );
     const hasScriptObservers = startupScriptDescriptors.length > 0 || source.eventHandlerAttributes;
     // Free the source before scripts and first layout so it does not count against the isolate
@@ -3412,8 +4334,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       typeof navigateOptions.viewportWidth === "number" &&
       typeof navigateOptions.viewportHeight === "number"
     ) {
-      const viewportWidth = Math.max(1, Math.floor(navigateOptions.viewportWidth));
-      const viewportHeight = Math.max(1, Math.floor(navigateOptions.viewportHeight));
+      const deviceWidth = Math.max(1, Math.floor(navigateOptions.viewportWidth));
+      const deviceHeight = Math.max(1, Math.floor(navigateOptions.viewportHeight));
+      const { width: viewportWidth, height: viewportHeight } = resolveLayoutViewport(
+        state.dom,
+        deviceWidth,
+        deviceHeight,
+        navigateOptions.viewportMobile === true,
+      );
       state.paintViewportW = viewportWidth;
       state.paintViewportH = viewportHeight;
       try {
@@ -3442,6 +4370,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         formsAllowed: state.sandbox.forms,
         topNavigationAllowed: state.sandbox.topNavigation,
         doctypeMarker: marker,
+        contentType: docContentType,
+        compatMode,
+        doctypeInfo,
         userAgent: startupUserAgent,
         referrer: startupReferrer,
         canonicalizeInlineStyle: (css: string) => {
@@ -3575,16 +4506,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 });
               } catch {}
             };
-            // A cross-document navigation retires this isolate once the new page is fetched.
-            // Report it after the running script returns, as Chrome does, so the reply to the
-            // evaluate that set the location is sent before the engine starts the navigation.
-            if (kind === "navigate") nativeSetTimeout(report, 0);
+            // A cross-document navigation retires this isolate, so report it after the running
+            // script, as Chrome does: the evaluate that set the location must reply first.
+            if (kind === "navigate") nativeSetTimeout(() => runAfterPendingReply(report), 0);
             else report();
           }
         },
         getRectByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
-          const paint = ensurePaintDom();
+          const paint = geometryDom();
           if (!paint) return null;
           try {
             return rectWithScrollOffset(paint.getBoundingClientRect(authId));
@@ -3595,7 +4525,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         },
         getScrollInfoByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
-          const paint = ensurePaintDom();
+          const paint = geometryDom();
           if (!paint) return null;
           try {
             return paint.nodeScrollInfo(authId);
@@ -3606,7 +4536,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         },
         getOffsetMetricsByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
-          const paint = ensurePaintDom();
+          const paint = geometryDom();
           if (!paint) return null;
           try {
             return paint.offsetMetrics(authId);
@@ -3617,7 +4547,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         },
         getStickyShiftByAuthId: (authId: number) => {
           if (typeof authId !== "number" || authId <= 0) return null;
-          const paint = ensurePaintDom();
+          const paint = geometryDom();
           if (!paint) return null;
           try {
             return paint.stickyShift(authId);
@@ -3665,12 +4595,29 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     state.resolveNodeId = built.nodeFor || (() => null);
     state.notifyImageResults = built.notifyImageResults || (() => {});
     state.notifyStylesheetResults = built.notifyStylesheetResults || (() => {});
+    getInternalState().fetchTextTrack = (url: string) => fetchTextResource(url, "TextTrack");
     state.getActiveElement = built.getActiveElement || (() => null);
     state.drainCdpMutationsRaw = built.drainCdpMutations || (() => []);
     __ks_dispatchTrustedEvent = built.__ks_dispatchTrustedEvent || null;
     __ks_activateLabel = built.__ks_activateLabel;
+    __ks_commitTextChange = built.__ks_commitTextChange;
     state.dispatchTrustedEvent = __ks_dispatchTrusted;
-    installGlobals(state.document, state.window, built);
+    const resourceTimings: ResourceTimingSeed[] = [];
+    {
+      const seenResourceNames = new Set<string>();
+      const addResourceTiming = (seed: ResourceTimingSeed): void => {
+        if (seenResourceNames.has(seed.name)) return;
+        seenResourceNames.add(seed.name);
+        resourceTimings.push(seed);
+      };
+      for (const seed of navigateOptions?.resourceTimings ?? []) addResourceTiming(seed);
+      for (const seed of startupResourceTimings(safeUrl)) addResourceTiming(seed);
+    }
+    installGlobals(state.document, state.window, built, {
+      resourceTimings,
+      crossOriginIsolated: navigateOptions?.crossOriginIsolated === true,
+    });
+    startParserStylePreloads();
     preinstallStaticIframes();
     ksSpan("dom.mark_engine_functions", null, () =>
       markEngineFunctions([globalThis, state.window, state.document]),
@@ -3718,8 +4665,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // lives in this module, not in the separately bundled internal state.
     getInternalState().pushException = pushException;
     getInternalState().endClassicScript = async () => {
+      // Every script settles its microtask chain before the next one runs, and before
+      // document.currentScript clears.
       try {
-        await drainSettleMicrotasks();
+        await drainScriptSettleMicrotasks();
       } catch {}
       try {
         getInternalState().setCurrentScript?.(null);
@@ -3748,6 +4697,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         cancelable: false,
       });
       try {
+        // Drain the full settle window after onload/onerror so multi-step async handlers finish
+        // before the next parser script starts.
         await drainSettleMicrotasks();
       } catch {}
     };
@@ -3780,7 +4731,26 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (!source) return;
       const runInline = () => {
+        const cs = getInternalState();
+        const previous = {
+          src: cs.currentScriptSrc,
+          domIndex: cs.currentScriptDomIndex,
+          bodyKey: cs.currentScriptBodyKey,
+          rawSrc: cs.currentScriptRawSrc,
+          nodeId: cs.currentScriptNodeId,
+        };
         try {
+          if (rec.type === "module" || (typeof rec.id === "number" && isInShadowTree(rec.id))) {
+            cs.setCurrentScript?.(null);
+          } else {
+            cs.setCurrentScript?.(
+              "",
+              undefined,
+              undefined,
+              undefined,
+              typeof rec.id === "number" ? rec.id : undefined,
+            );
+          }
           evalInsertedOnBoa(source);
         } catch (err) {
           try {
@@ -3789,6 +4759,14 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
               err instanceof Error ? err.message : String(err),
             );
           } catch {}
+        } finally {
+          cs.setCurrentScript?.(
+            previous.src,
+            previous.domIndex,
+            previous.bodyKey,
+            previous.rawSrc,
+            previous.nodeId,
+          );
         }
       };
       const inlineMeta = { url: null, nonce, body: source };
@@ -3820,7 +4798,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     emitNavigateDiagnostic("end", "shim");
     markPhase("shimMs");
-    if (fontDeferActive() && hasScriptObservers) {
+    if (
+      fontDeferActive() &&
+      hasScriptObservers &&
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled
+    ) {
       await awaitDeferredFontBytes();
     }
     emitNavigateDiagnostic("start", "regular_scripts");
@@ -3831,7 +4814,11 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     const useBundle =
       startupHasClassicRegular || startupHasClassicAsync || startupModuleScriptCount > 0;
 
-    if (startupHasClassicRegular || startupModuleScriptCount > 0) {
+    if (
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled &&
+      (startupHasClassicRegular || startupModuleScriptCount > 0)
+    ) {
       const CSS_CRITICAL_RESOURCE_WAIT_BUDGET_MS = 5000;
       const CSS_CRITICAL_RESOURCE_POLL_INTERVAL_MS = 25;
       const cssStart = Date.now();
@@ -3855,12 +4842,33 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         bundleExec.push(`css-block:${Date.now() - cssStart}ms`);
       }
     }
+    const scanFaces = scanFacesPending();
+    if (scanFaces) {
+      const fontsStart = Date.now();
+      await scanFaces;
+      bundleExec.push(`fonts-block:${Date.now() - fontsStart}ms`);
+    }
+    if (
+      navigateOptions?.earlyScene &&
+      state.sandbox.scripts &&
+      !state.scriptExecutionDisabled &&
+      (startupHasClassicRegular || startupModuleScriptCount > 0)
+    ) {
+      const earlySceneStart = nowMs();
+      await sendEarlyScene(navigateOptions.earlyScene);
+      bundleExec.push(`early-scene:${Math.round(nowMs() - earlySceneStart)}ms`);
+    }
     let scriptCount = 0;
     let legacyPlan: ReturnType<typeof planScripts> | null = null;
 
-    if (!state.sandbox.scripts) {
-      // Without allow-scripts the document still parses, lays out and fires lifecycle events.
-      bundleExec.push("sandbox:scripts-disabled");
+    if (!state.sandbox.scripts || state.scriptExecutionDisabled) {
+      // Without scripts the document still parses, lays out and fires lifecycle events.
+      bundleExec.push(
+        !state.sandbox.scripts ? "sandbox:scripts-disabled" : "emulation:scripts-disabled",
+      );
+      if (state.sandbox.scripts && startupHasPreNav) {
+        await runPreNavBucket(bundleExec, nowMs(), nowMs);
+      }
     } else if (useBundle) {
       if (startupHasClassicRegular) {
         bundleExec.push("classic:start");
@@ -3888,7 +4896,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       let moduleSuccessCount = 0;
       let moduleFailureCount = 0;
       try {
-        const drainUpgrades = state.drainCustomElementUpgrades;
         const pendingImports: Array<Promise<void>> = [];
         const trackModuleImport = (
           moduleIndex: number,
@@ -3913,6 +4920,21 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 url: moduleUrl || "/__ks_user_module_" + moduleIndex + ".js",
                 text: "Uncaught",
               });
+              try {
+                if (state.window) {
+                  const ErrorEventCtor =
+                    (state.window as any).ErrorEvent ?? (globalThis as any).ErrorEvent;
+                  if (typeof ErrorEventCtor === "function") {
+                    const ev = new ErrorEventCtor("error", {
+                      message: errorMessageOrValue(error),
+                      filename: moduleUrl || "",
+                      error,
+                      cancelable: true,
+                    });
+                    __ks_dispatchTrusted(state.window, ev);
+                  }
+                }
+              } catch {}
               console.error(
                 "[kitesurf] user module " + moduleIndex + " (" + moduleUrl + ") threw:",
                 error,
@@ -3933,7 +4955,6 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             installInitShims();
             pendingImports.push(moduleImport);
           }
-          drainPageCustomElementUpgrades(drainUpgrades);
         }
         if (pendingImports.length > 0) {
           drainInitShims();
@@ -3985,10 +5006,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     // Scroll to the fragment identifier; HTML browsing-the-web section.
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html
     scrollToFragment(state.pageUrl);
+    markDocumentPerformanceTiming("domContentLoadedStart");
     dispatchLifecycle(state.document, "DOMContentLoaded", {
       bubbles: true,
       cancelable: false,
     });
+    markDocumentPerformanceTiming("domContentLoadedEnd");
 
     const startedAsyncAndLoadAt = nowMs();
     state.loadCompletion = (async () => {
@@ -4001,7 +5024,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
 
       emitNavigateDiagnostic("start", "async_scripts");
-      if (useBundle && state.sandbox.scripts) {
+      if (useBundle && state.sandbox.scripts && !state.scriptExecutionDisabled) {
         if (startupHasClassicAsync) {
           try {
             const mod = (await importModule("./__ks_user_classic_async.js")) as {
@@ -4038,6 +5061,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const POLL_INTERVAL_MS = 10;
         const SUBRESOURCE_INFLIGHT_WAIT_BACKSTOP_MS = 1_000;
         const QUIET_TURNS = Math.max(1, startupResourceDrainQuietTurns);
+        const MAX_RESOURCE_DRAIN_POLLS = 400;
         const resourceDrainStartedAt = nowMs();
         const statsAtStart = snapshotFetchStats();
         let pollCount = 0;
@@ -4046,6 +5070,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         let iframeGateExpired = false;
         while (true) {
           if (sessionClosing) throw SESSION_CLOSED_ERROR;
+          if (pollCount > MAX_RESOURCE_DRAIN_POLLS) break;
           let hasCriticalResources = false;
           if (state.dom && typeof state.dom.hasPendingCriticalResources === "function") {
             try {
@@ -4100,6 +5125,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
                 nativeSleep(SUBRESOURCE_INFLIGHT_WAIT_BACKSTOP_MS),
                 sessionClosingSignal,
               ]);
+              // waitForInflightZero can resolve in a microtask when inflight
+              // flickers to zero; yield a macrotask so busy pages never pin
+              // the isolate in a microtask chain.
+              await nativeSleep(0);
             } else {
               await NativePromise.race([nativeSleep(POLL_INTERVAL_MS), sessionClosingSignal]);
             }
@@ -4140,9 +5169,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       ];
       const settleBaseline = getSettleState();
 
+      state.loadEventFired = true;
       state.setReadyState("complete");
+      markDocumentPerformanceTiming("domComplete");
       dispatchLifecycle(state.document, "readystatechange", { bubbles: false });
+      markDocumentPerformanceTiming("loadStart");
       dispatchLifecycle(state.window, "load", { bubbles: false });
+      markDocumentPerformanceTiming("loadEnd");
       dispatchLifecycle(state.window, "pageshow", { bubbles: false });
 
       let postLoadPassCount = 0;
@@ -4172,21 +5205,12 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         loadPhases.plInflightEnd = finalSettleState[2];
       }
       try {
-        state.drainCustomElementUpgrades?.();
-        await drainSettleMicrotasks();
-        const afterUpgradeState = getSettleState();
-        if (
-          afterUpgradeState[0] !== previousSettleState[0] ||
-          afterUpgradeState[2] !== previousSettleState[2]
-        ) {
-          postLoadPassCount++;
-          await yieldToPageTasks();
-        }
-        previousSettleState = afterUpgradeState;
-      } catch {}
-      try {
         startLateSpriteSweep();
       } catch {}
+      // Start fetching @font-face rules activated during hydration before capture waits on them.
+      if (!fontDeferActive()) {
+        discoverFontFaces();
+      }
       markLoadPhase("postLoadDrainMs");
 
       return {
@@ -4303,6 +5327,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       }
       if (outbound) {
         clearSessionOutbound(outbound);
+        cancelSessionResponseBodies();
         try {
           outbound[Symbol.dispose] && outbound[Symbol.dispose]();
         } catch {}
@@ -4312,7 +5337,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     };
     if (upstream) {
       registerUpstreamSender((message) => {
-        const upstreamPromise = upstream(message);
+        const upstreamPromise = upstream(withNavigationCookies(message));
         if (upstreamPromise && upstreamPromise.catch) upstreamPromise.catch(() => {});
       });
     }
@@ -4378,6 +5403,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     return { ok: true };
   }
 
+  async webStorage(params: WebStorageParams): Promise<WebStorageReply> {
+    return webStorage(params);
+  }
+
   async installBindings(names: string[]): Promise<OkReply> {
     const list = Array.isArray(names) ? names : [];
     for (const raw of list) {
@@ -4412,16 +5441,22 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
   }
 
   async deliverMessage(params: DeliverMessageParams): Promise<{ ok: boolean; error?: string }> {
-    const { dataJson, origin, sourceFrameOwnerId, fromParent } = params ?? {};
+    const { dataJson, origin, sourceFrameOwnerId, fromParent, targetFrameId } = params ?? {};
     let data: unknown = null;
     try {
       data = JSON.parse(String(dataJson ?? "null"));
     } catch {}
     const pageGlobal: any = globalThis;
     const win = pageGlobal.window ?? pageGlobal;
+    let target: any = win;
+    if (typeof targetFrameId === "string" && targetFrameId.length > 0) {
+      const frameWindow = lookupFrameWindow(targetFrameId);
+      if (!frameWindow) return { ok: false, error: "Execution context was destroyed." };
+      target = frameWindow;
+    }
     let source: unknown = null;
     if (fromParent) {
-      source = win.parent ?? null;
+      source = target.parent ?? null;
     } else if (typeof sourceFrameOwnerId === "number" && sourceFrameOwnerId > 0) {
       try {
         const iframes = pageGlobal.document?.querySelectorAll?.("iframe") ?? [];
@@ -4440,6 +5475,23 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         origin: String(origin ?? ""),
         source,
       });
+      if (target !== win) {
+        // A parent-hosted facade has no EventTarget machinery, so its onmessage property is the
+        // handler the page set on the frame window.
+        runPageTaskOrQueue(() => {
+          let handler: unknown;
+          try {
+            handler = Reflect.get(target, "onmessage");
+          } catch {
+            return;
+          }
+          if (typeof handler !== "function") return;
+          try {
+            Reflect.apply(handler, target, [event]);
+          } catch {}
+        });
+        return { ok: true };
+      }
       runPageTaskOrQueue(() => win.dispatchEvent(event));
       return { ok: true };
     } catch (e) {
@@ -4463,6 +5515,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       mimeType,
       crossOrigin,
       sandbox,
+      doctype,
     } = params ?? {};
     const iframeElement = state.resolveNodeId?.(ownerBackendNodeId);
     if (!iframeElement || String(iframeElement.tagName || "").toLowerCase() !== "iframe") {
@@ -4505,8 +5558,15 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         const parserMime = pickDomParserMime(mimeType);
         contentDoc = parser.parseFromString(sourceHtml, parserMime);
         if (contentDoc) (contentDoc as any)._mutable = true;
+        // An XML child's doctype carries an internal subset the HTML snapshot drops, so it
+        // arrives separately for isEqualNode to compare.
+        if (contentDoc && doctype) {
+          (contentDoc as { __ksSetDoctype?: (doctype: unknown) => void }).__ksSetDoctype?.(doctype);
+        }
         // A facade parsed here must not keep an inline handler from a script-disabled child.
-        if (contentDoc && sandbox && !sandbox.scripts) stripInlineHandlers(contentDoc);
+        if (contentDoc && ((sandbox && !sandbox.scripts) || state.scriptExecutionDisabled)) {
+          stripInlineHandlers(contentDoc);
+        }
         // An initial about:blank child inherits its creator's referrer.
         setFrameReferrer(
           contentDoc,
@@ -4844,6 +5904,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     }
     let defaultPrevented = false;
     let navigateTo: string | null = null;
+    let navigateReferrerPolicy = "";
     let hashNavigateTo: string | null = null;
     let navigatePost: ReturnType<typeof takePendingSubmitNav> = null;
     const internalState = getInternalState();
@@ -4864,6 +5925,21 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       };
       if (eventType === "mousemove" || eventType === "mousedown" || eventType === "mouseup") {
         lastMousePosition = { x: clientX, y: clientY };
+        // Resolve :hover against the pointer before the page sees the event, as
+        // a browser does; the cascade then reflects it in computed style.
+        // https://drafts.csswg.org/selectors-4/#the-hover-pseudo
+        try {
+          const hoverChanged = (
+            state.dom as { setHoverAt?: (x: number, y: number) => boolean } | null
+          )?.setHoverAt?.(clientX + state.scrollX, clientY + state.scrollY);
+          // A hover restyle is not a DOM mutation, so bump the sequence that
+          // computed-style caches key on.
+          if (hoverChanged) {
+            const internalState = getInternalState();
+            internalState.mutationSeq = (internalState.mutationSeq | 0) + 1;
+            internalState.lastMutationAt = Date.now();
+          }
+        } catch {}
       }
       const POINTER_EVENT_TYPES = ["click", "auxclick", "dblclick", "contextmenu"];
       let event: MouseInputEvent;
@@ -4883,7 +5959,13 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         event = new (shimEventCtor("MouseEvent"))(eventType, eventInit);
       }
 
-      let targetEl = mouseTargetAtPoint(eventType, clientX, clientY, event);
+      let wheelPoint: { x: number; y: number } | null = null;
+      if (eventType === "wheel") {
+        wheelPoint = wheelPointFor(clientX, clientY, init._kitesurfWheelTransaction === true);
+      } else {
+        endWheelTransaction();
+      }
+      let targetEl = mouseTargetAtPoint(eventType, clientX, clientY, event, wheelPoint);
       if (!targetEl) {
         targetEl = state.document.body || state.document.documentElement || state.document;
       }
@@ -5196,6 +6278,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           hashNavigateTo = navigation.url;
         } else if (navigation?.kind === "navigate") {
           navigateTo = navigation.url;
+          navigateReferrerPolicy = navigation.referrerPolicy ?? "";
         }
       }
     } catch (err) {
@@ -5213,6 +6296,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       cdpMutations: drainCdpMutations(),
       defaultPrevented,
       navigateTo,
+      ...(navigateReferrerPolicy ? { navigateReferrerPolicy } : {}),
       navigatePost,
       hashNavigateTo,
     };
@@ -5231,8 +6315,9 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         defaultPrevented: false,
       };
     }
-    if (type === "keydown") __ksSuppressChar = false;
+    if (type === "keydown" || type === "keyup") __ksSuppressChar = false; // a new key, as Blink
     if (type === "keypress" && __ksSuppressChar) {
+      __ksSuppressChar = false; // one keydown's: left set, every later bare char was dropped
       return {
         console: drainConsole(),
         cookieWrites: state.drainCookieWrites(),
@@ -5248,10 +6333,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
     internalState.pendingSubmitNav = null;
     try {
       const eventType = String(type || "keydown");
-      const event = new KeyboardEventConstructor(eventType, {
-        ...(init || {}),
-        composed: true,
-      });
+      const event = new KeyboardEventConstructor(
+        eventType,
+        eventType === "keypress" ? keypressInit(init) : { ...(init || {}), composed: true },
+      );
       const focused = state.getActiveElement();
       const targetEl =
         focused || state.document.body || state.document.documentElement || state.document;
@@ -5259,6 +6344,10 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       defaultPrevented = !allowed;
       if (eventType === "keydown" && defaultPrevented) __ksSuppressChar = true;
 
+      let activated = false;
+      // Chrome's Tab moves focus as keydown's default action and then drops the key's "\t", so
+      // neither the field it leaves nor the one it reaches takes a tab.
+      let tabNavigated = false;
       if (
         eventType === "keydown" &&
         init?.key === "Tab" &&
@@ -5268,6 +6357,8 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         !init.metaKey
       ) {
         moveTabFocus(!!init.shiftKey);
+        tabNavigated = true;
+        __ksSuppressChar = true;
       }
       if (eventType === "keydown" && !defaultPrevented) {
         scrollForKey(init?.key || "", init);
@@ -5291,104 +6382,56 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
             focused.click?.();
           } catch {}
         }
+        // An Enter that activated a link or button was handled by its keydown, so Chrome sends
+        // no keypress for it and drops a char event that follows.
+        if (activateNow && eventType === "keydown") {
+          activated = true;
+          __ksSuppressChar = true;
+        }
       }
 
-      const isCharBearing = eventType === "keydown" || eventType === "keypress";
-      const editHost = defaultPrevented ? null : editingHostOf(focused);
-      if (editHost) {
-        const text = typeof init?.text === "string" ? init.text : "";
-        const key = typeof init?.key === "string" ? init.key : "";
-        if (eventType === "keydown" && (key === "Backspace" || key === "Delete")) {
+      const text = typeof init?.text === "string" ? init.text : "";
+      const key = typeof init?.key === "string" ? init.key : "";
+      const shortcut = !!init?.metaKey || (!!init?.ctrlKey && !init?.altKey);
+      const typesText = text !== "" && !shortcut && !tabNavigated && !activated;
+      if (
+        eventType === "keydown" &&
+        !defaultPrevented &&
+        (key === "Backspace" || key === "Delete")
+      ) {
+        const editHost = typingHostOf(focused);
+        if (editHost) {
           editContentEditable(
             editHost,
             key === "Backspace" ? "deleteContentBackward" : "deleteContentForward",
             null,
             __ks_dispatchTrusted,
           );
-        } else if (isCharBearing && text && !init.ctrlKey && !init.metaKey) {
-          let typed = true;
-          if (eventType === "keydown") {
-            typed = __ks_dispatchTrusted(
-              targetEl,
-              new KeyboardEventConstructor("keypress", { ...init, composed: true }),
-            );
-          }
-          if (!typed) {
-            defaultPrevented = true;
-          } else if (text === "\r" || text === "\n") {
-            editContentEditable(
-              editHost,
-              init.shiftKey ? "insertLineBreak" : "insertParagraph",
-              null,
-              __ks_dispatchTrusted,
-            );
-          } else if (!hasControlChar(text)) {
-            editContentEditable(editHost, "insertText", text, __ks_dispatchTrusted);
-          }
+        } else if (isTextEntryControl(focused)) {
+          deleteInTextControl(focused, key === "Delete");
         }
       }
-      if (
-        focused &&
-        !defaultPrevented &&
-        isCharBearing &&
-        (focused.tagName === "INPUT" || focused.tagName === "TEXTAREA")
-      ) {
-        const text = init && typeof init.text === "string" ? init.text : "";
-        const key = init && typeof init.key === "string" ? init.key : "";
-        const oldValue = getValueRawOnControl(focused);
-        const oldLength = oldValue.length;
-        const rawStart =
-          typeof focused.selectionStart === "number" ? focused.selectionStart : oldLength;
-        const rawEnd = typeof focused.selectionEnd === "number" ? focused.selectionEnd : rawStart;
-        const selectionStart = Math.max(0, Math.min(rawStart, oldLength));
-        const selectionEnd = Math.max(selectionStart, Math.min(rawEnd, oldLength));
-        let newValue = oldValue;
-        let nextCursor = selectionStart;
-        const HIGH_SURROGATE_START_CODE_UNIT = 0xd800;
-        const HIGH_SURROGATE_END_CODE_UNIT = 0xdbff;
-        const LOW_SURROGATE_START_CODE_UNIT = 0xdc00;
-        const LOW_SURROGATE_END_CODE_UNIT = 0xdfff;
-        const isHighSurrogate = (unit: number) =>
-          unit >= HIGH_SURROGATE_START_CODE_UNIT && unit <= HIGH_SURROGATE_END_CODE_UNIT;
-        const isLowSurrogate = (unit: number) =>
-          unit >= LOW_SURROGATE_START_CODE_UNIT && unit <= LOW_SURROGATE_END_CODE_UNIT;
-        const isPrintable = text.length > 0 && !hasControlChar(text);
-        if (isPrintable) {
-          newValue = oldValue.slice(0, selectionStart) + text + oldValue.slice(selectionEnd);
-          nextCursor = selectionStart + text.length;
-        } else if (eventType === "keydown" && (key === "Backspace" || key === "Delete")) {
-          if (selectionStart !== selectionEnd) {
-            newValue = oldValue.slice(0, selectionStart) + oldValue.slice(selectionEnd);
-          } else if (key === "Backspace" && selectionStart > 0) {
-            const previous = selectionStart - 1;
-            const deleteStart =
-              previous > 0 &&
-              isLowSurrogate(oldValue.charCodeAt(previous)) &&
-              isHighSurrogate(oldValue.charCodeAt(previous - 1))
-                ? previous - 1
-                : previous;
-            newValue = oldValue.slice(0, deleteStart) + oldValue.slice(selectionEnd);
-            nextCursor = deleteStart;
-          } else if (key === "Delete" && selectionStart < oldLength) {
-            const next = selectionStart + 1;
-            const deleteEnd =
-              isHighSurrogate(oldValue.charCodeAt(selectionStart)) &&
-              next < oldLength &&
-              isLowSurrogate(oldValue.charCodeAt(next))
-                ? next + 1
-                : next;
-            newValue = oldValue.slice(0, selectionStart) + oldValue.slice(deleteEnd);
-          }
+      // A keydown that carries text gets its keypress at whatever its handlers left focused.
+      // The text entry, and Enter's submission, then follow unless the page cancels that keypress.
+      if (eventType === "keydown" && !defaultPrevented && typesText) {
+        const charFocus = state.getActiveElement();
+        const charTarget =
+          charFocus || state.document.body || state.document.documentElement || state.document;
+        if (
+          !__ks_dispatchTrusted(
+            charTarget,
+            new KeyboardEventConstructor("keypress", keypressInit(init)),
+          )
+        ) {
+          defaultPrevented = true;
+        } else {
+          navigateTo = enterKeyText(charFocus, text, !!init.shiftKey);
         }
-        if (newValue !== oldValue) {
-          setValueRawOnControl(focused, newValue);
-          notifyControlValueMutation(focused, nextCursor, KeyboardEventConstructor);
-        }
-        if (eventType === "keydown" && key === "Enter" && focused.tagName === "INPUT") {
-          dispatchEnterChange(focused, KeyboardEventConstructor);
-          const implicitNavigation = submitFormOnEnter(focused);
-          if (implicitNavigation) navigateTo = implicitNavigation;
-        }
+      } else if (eventType === "keypress" && !defaultPrevented && typesText) {
+        navigateTo = enterKeyText(focused, text, !!init.shiftKey);
+      }
+      if (focused && !defaultPrevented && eventType === "keydown" && focused.tagName === "SELECT") {
+        handleSelectKeyDown(focused, init || {}, KeyboardEventConstructor);
       }
     } catch (err) {
       console.error("[kitesurf] Input.dispatchKeyEvent failed", err);
@@ -5404,6 +6447,35 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       cookieWrites: state.drainCookieWrites(),
       cdpMutations: drainCdpMutations(),
       defaultPrevented,
+      navigateTo,
+      navigatePost,
+    };
+  }
+
+  async insertText(text: string): Promise<KeyDispatchReply> {
+    let navigateTo: string | null = null;
+    let navigatePost: ReturnType<typeof takePendingSubmitNav> = null;
+    if (state.document && typeof text === "string") {
+      const internalState = getInternalState();
+      internalState.dispatchingUserEvent = true;
+      internalState.pendingSubmitNav = null;
+      try {
+        insertTextAtFocus(text);
+      } catch (err) {
+        console.error("[kitesurf] Input.insertText failed", err);
+      } finally {
+        const nav = takePendingSubmitNav();
+        if (nav && typeof nav.url === "string") {
+          if (typeof nav.postData === "string") navigatePost = nav;
+          else navigateTo = nav.url;
+        }
+      }
+    }
+    return {
+      console: drainConsole(),
+      cookieWrites: state.drainCookieWrites(),
+      cdpMutations: drainCdpMutations(),
+      defaultPrevented: false,
       navigateTo,
       navigatePost,
     };
@@ -5469,6 +6541,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
         return queryDomSetViewport(state, queryArgs);
       case "setMediaType":
         return queryDomSetMediaType(state, queryArgs);
+      case "setScriptExecutionDisabled": {
+        const nextDisabled = queryArgs.disabled === true;
+        const wasDisabled = state.scriptExecutionDisabled;
+        state.scriptExecutionDisabled = nextDisabled;
+        if (wasDisabled && !nextDisabled) {
+          resetInlineHandlerHydration();
+          resumePausedIntervals();
+        }
+        return {
+          ok: true,
+          disabled: state.scriptExecutionDisabled,
+        } satisfies QueryDomResult<"setScriptExecutionDisabled">;
+      }
       case "setSuppressBackgrounds":
         return queryDomSetSuppressBackgrounds(queryArgs);
       case "awaitPendingResources":
@@ -5652,7 +6737,7 @@ function queryDomDocumentRead(
     case "getOuterHTMLAndSeq": {
       let outerHTML = "";
       try {
-        outerHTML = pageState.dom.outerHTML(0);
+        outerHTML = pageState.dom.snapshotHTML(0);
       } catch {}
       const seq = getInternalState().mutationSeq | 0;
       return {
@@ -5908,12 +6993,14 @@ function appendLinkedStyleSheets(
     if (!attrs) continue;
     const href = stylesheetHref(attrs);
     if (!href) continue;
-    let resolvedUrl = "";
-    try {
-      const base = pageState.dom.baseURL() || "about:blank";
-      resolvedUrl = new URL(href, base).href;
-    } catch {
-      continue;
+    // Rust's requested URL keys the cached text; a link it has not requested yet resolves here.
+    let resolvedUrl = pageState.dom.linkedStylesheetURL(id) ?? "";
+    if (!resolvedUrl) {
+      try {
+        resolvedUrl = new URL(href, pageState.dom.documentBaseURL() || "about:blank").href;
+      } catch {
+        continue;
+      }
     }
     const cached = resourceCacheStyles.get(resolvedUrl) ?? "";
     sheets.push({
@@ -6100,6 +7187,27 @@ async function queryDomRecordScene(
   const rendered = renderQueryDomScene(preparation.context);
   if (rendered.kind === "response") return rendered.response;
   return finishQueryDomRecordScene(preparation.context, rendered);
+}
+
+// A scene stream's first frame of this document, recorded the way the stream records its own so
+// that its later records patch this one; it runs no frame callbacks, as no script has run yet.
+async function sendEarlyScene(request: { producer?: "client" }): Promise<void> {
+  try {
+    requireQueryDomDocument(state);
+    const reply = await queryDomRecordScene(state, {
+      ...(request.producer === "client" ? { producer: "client" } : {}),
+      sinceSeq: -1,
+      baseSeq: -1,
+      allowPartial: false,
+      inlineResources: true,
+    });
+    if (reply.scene && reply.scene.length > 0) {
+      sendUpstreamEvent({ event: "kitesurf.earlyScene", params: { reply } });
+      // The event leaves the isolate only when the page yields, and the scripts that follow may
+      // not yield until they have all run.
+      await nativeSleep(0);
+    }
+  } catch {}
 }
 
 function prepareQueryDomRecordScene(
@@ -6658,6 +7766,42 @@ async function queryDomNotRenderedNodeIds(
   }
 }
 
+// Chrome ignores aria-hidden on the focused element and its ancestors; the tree's builder reads
+// the DOM, which does not say where focus is, so it gets the path as the ids it numbers nodes by.
+function focusPathNodeIds(): number[] {
+  const path: number[] = [];
+  let node: unknown = state.getActiveElement();
+  try {
+    // Counted in steps, not in ids found: a page can give a node no id and itself for a
+    // parent, and a walk that waits for ids would never end.
+    for (let hops = 0; isObjectRecord(node) && hops < MAX_ANCESTOR_CHAIN_NODES; hops++) {
+      if (typeof node._id === "number" && node._id >= 0) path.push(node._id);
+      const parent: unknown = node.parentNode ?? (node.nodeType === 11 ? node.host : null);
+      if (parent === node) break;
+      node = parent;
+    }
+  } catch {}
+  return path;
+}
+
+// The events a click fires, as the handler attributes for them: those register their listener
+// only when an event first reaches the element, so the page's listener registry misses them.
+const ACTIVATION_HANDLER_SELECTOR = [...ACTIVATION_EVENT_TYPES]
+  .map((type) => `[on${type}]`)
+  .join(",");
+
+// Elements that handle a click themselves, which the tree flags clickable as Chrome's does. A
+// handler attribute counts only where the document's policy lets inline handlers compile.
+function clickableNodeIds(dom: QueryDomActiveState["dom"]): number[] {
+  const ids = new Set(activationListenerNodeIds());
+  if (inlineHandlersRun()) {
+    try {
+      for (const id of dom.querySelectorAll(ACTIVATION_HANDLER_SELECTOR)) if (id >= 0) ids.add(id);
+    } catch {} // a poisoned DOM answers no query; the tree then shows listeners only
+  }
+  return [...ids];
+}
+
 async function queryDomAccessibilityTree(
   pageState: QueryDomActiveState,
   queryArgs: Record<string, unknown>,
@@ -6680,6 +7824,8 @@ async function queryDomAccessibilityTree(
       ...queryArgs,
       ...(includeStamp ? { buffered: true } : {}),
       visibility,
+      focusPath: focusPathNodeIds(),
+      clickable: clickableNodeIds(dom),
       ...serializedFormState,
     }),
   );
@@ -6766,18 +7912,98 @@ function accessibilityVisibility(dom: QueryDomActiveState["dom"]): boolean {
   return ensurePaintDom() !== null;
 }
 
+// Parse an explicit numeric `width=<px>` from a `<meta name="viewport">` content
+// string, ignoring `device-width` and invalid tokens.
+// https://drafts.csswg.org/css-viewport/#viewport-meta
+function parseMetaViewportWidth(content: string): number | null {
+  for (const part of content.split(/[,;]/)) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    const key = part.slice(0, eq).trim().toLowerCase();
+    if (key !== "width") continue;
+    const raw = part
+      .slice(eq + 1)
+      .trim()
+      .toLowerCase();
+    if (raw === "device-width" || raw === "") continue;
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 10000) {
+      return Math.round(parsed);
+    }
+  }
+  return null;
+}
+
+// Match engine/src/cdp/viewport.ts limits so a mobile meta viewport cannot grow
+// the raster past the engine's side or pixel caps.
+const MAX_LAYOUT_VIEWPORT_SIDE = 2560;
+const MAX_LAYOUT_VIEWPORT_PIXELS = 2560 * 1440;
+const MIN_LAYOUT_VIEWPORT_DIM = 16;
+
+function clampLayoutViewport(w: number, h: number): { width: number; height: number } {
+  let width = Math.max(MIN_LAYOUT_VIEWPORT_DIM, Math.min(MAX_LAYOUT_VIEWPORT_SIDE, Math.floor(w)));
+  let height = Math.max(MIN_LAYOUT_VIEWPORT_DIM, Math.min(MAX_LAYOUT_VIEWPORT_SIDE, Math.floor(h)));
+  const pixels = width * height;
+  if (pixels > MAX_LAYOUT_VIEWPORT_PIXELS) {
+    const scale = Math.sqrt(MAX_LAYOUT_VIEWPORT_PIXELS / pixels);
+    width = Math.max(MIN_LAYOUT_VIEWPORT_DIM, Math.floor(width * scale));
+    height = Math.max(MIN_LAYOUT_VIEWPORT_DIM, Math.floor(height * scale));
+  }
+  return { width, height };
+}
+
+function resolveLayoutViewport(
+  dom: DomHandle | null,
+  deviceWidth: number,
+  deviceHeight: number,
+  mobile: boolean,
+): { width: number; height: number } {
+  if (!mobile || !dom) return { width: deviceWidth, height: deviceHeight };
+  try {
+    const metaId = dom.querySelector('meta[name="viewport" i]');
+    if (metaId < 0) return { width: deviceWidth, height: deviceHeight };
+    const attrs = dom.attributeList(metaId)?.attributes;
+    if (!Array.isArray(attrs)) return { width: deviceWidth, height: deviceHeight };
+    let content = "";
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      if (String(attrs[i]).toLowerCase() === "content") {
+        content = String(attrs[i + 1] ?? "");
+        break;
+      }
+    }
+    if (!content) return { width: deviceWidth, height: deviceHeight };
+    const metaWidth = parseMetaViewportWidth(content);
+    if (metaWidth === null || metaWidth <= deviceWidth) {
+      return { width: deviceWidth, height: deviceHeight };
+    }
+    const scaledHeight = Math.max(
+      deviceHeight,
+      Math.round(deviceHeight * (metaWidth / deviceWidth)),
+    );
+    return clampLayoutViewport(metaWidth, scaledHeight);
+  } catch {
+    return { width: deviceWidth, height: deviceHeight };
+  }
+}
+
 function queryDomSetViewport(
   pageState: QueryDomActiveState,
   queryArgs: Record<string, unknown>,
 ): QueryDomResult<"setViewport"> {
-  const viewportWidth =
+  const deviceWidth =
     queryArgs && typeof queryArgs.width === "number"
       ? Math.max(1, Math.floor(queryArgs.width))
       : DEFAULT_VIEWPORT_WIDTH_PX;
-  const viewportHeight =
+  const deviceHeight =
     queryArgs && typeof queryArgs.height === "number"
       ? Math.max(1, Math.floor(queryArgs.height))
       : DEFAULT_VIEWPORT_HEIGHT_PX;
+  const { width: viewportWidth, height: viewportHeight } = resolveLayoutViewport(
+    pageState.dom,
+    deviceWidth,
+    deviceHeight,
+    queryArgs?.mobile === true,
+  );
   const dimsChanged =
     state.paintViewportW !== viewportWidth || state.paintViewportH !== viewportHeight;
   state.paintViewportW = viewportWidth;
@@ -6817,7 +8043,11 @@ function queryDomSetMediaType(
 ): QueryDomResult<"setMediaType"> {
   const mediaType = queryArgs && typeof queryArgs.media === "string" ? queryArgs.media : "";
   const normalised = mediaType === "print" ? "print" : "screen";
-  const changed = state.currentMediaType !== normalised;
+  const hasColorScheme = typeof queryArgs?.darkColorScheme === "boolean";
+  const darkColorScheme = hasColorScheme ? (queryArgs.darkColorScheme as boolean) : undefined;
+  const mediaChanged = state.currentMediaType !== normalised;
+  const schemeChanged = hasColorScheme && state.darkColorScheme !== darkColorScheme;
+  const changed = mediaChanged || schemeChanged;
   const quiet = !!(queryArgs && queryArgs.quiet);
   try {
     pageState.dom.setMediaType(mediaType);
@@ -6827,6 +8057,18 @@ function queryDomSetMediaType(
       } catch {}
     }
     state.currentMediaType = normalised;
+    if (darkColorScheme !== undefined) {
+      try {
+        setDarkColorScheme(darkColorScheme);
+      } catch {}
+      pageState.dom.setColorScheme(darkColorScheme);
+      if (state.paintCacheHandle) {
+        try {
+          state.paintCacheHandle.setColorScheme(darkColorScheme);
+        } catch {}
+      }
+      state.darkColorScheme = darkColorScheme;
+    }
     if (changed && !quiet) {
       try {
         const internalState = getInternalState();
@@ -6907,6 +8149,14 @@ function queryDomSetSuppressBackgrounds(
   }
 }
 
+// Deadlines must not use Date.now(): the clock can freeze while the isolate
+// runs synchronously, so a drain loop bounded only by wall time never ends.
+const MAX_IMAGE_DRAIN_ITERATIONS = 1000;
+
+function drainClockNow(): number {
+  return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+}
+
 async function queryDomAwaitPendingResources(
   pageState: QueryDomActiveState,
   queryArgs: Record<string, unknown>,
@@ -6916,7 +8166,7 @@ async function queryDomAwaitPendingResources(
     queryArgs && typeof queryArgs.timeoutMs === "number" && queryArgs.timeoutMs > 0
       ? queryArgs.timeoutMs
       : DEFAULT_PENDING_RESOURCE_TIMEOUT_MS;
-  const drainStartedAt = Date.now();
+  const drainStartedAt = drainClockNow();
   const deadline = drainStartedAt + timeoutMs;
 
   if (queryArgs && queryArgs.upgradeFonts === true) {
@@ -6935,6 +8185,9 @@ async function queryDomAwaitPendingResources(
   for (const promise of scriptPendingPromises()) {
     fontPromises.push(promise.catch(() => {}));
   }
+  for (const promise of symbolPendingPromises()) {
+    fontPromises.push(promise.catch(() => {}));
+  }
   if (upgrade) fontPromises.push(upgrade.catch(() => {}));
   let fontsTimedOut = false;
   const fontsDone =
@@ -6948,7 +8201,7 @@ async function queryDomAwaitPendingResources(
         ]);
 
   if (fontPromises.length > 0) await fontsDone;
-  const fontsMs = Date.now() - drainStartedAt;
+  const fontsMs = drainClockNow() - drainStartedAt;
 
   const scopeArg =
     queryArgs && typeof queryArgs.scope === "object"
@@ -6977,9 +8230,15 @@ async function queryDomAwaitPendingResources(
 
   // The drain below waits for these faces anyway; loading them before its first layout keeps
   // that layout from shaping the page in fallback fonts only to reshape it when they land.
-  discoverFontFaces();
-  if (fontsInflightCount() > 0) {
-    await NativePromise.race([fontsIdle(), nativeSleep(Math.max(0, deadline - Date.now()))]);
+  // Re-discover after a wave settles so fallback families fetch when a primary face fails or
+  // lacks a glyph.
+  const MAX_FONT_DISCOVERY_PASSES = 3;
+  for (let pass = 0; pass < MAX_FONT_DISCOVERY_PASSES; pass++) {
+    discoverFontFaces();
+    if (fontsInflightCount() === 0) break;
+    const remainingMs = Math.max(0, deadline - drainClockNow());
+    if (remainingMs === 0) break;
+    await NativePromise.race([fontsIdle(), nativeSleep(remainingMs)]);
   }
   const images = await drainPendingImages(pageState, captureRect, deadline, drainStartedAt);
   if (fontPromises.length > 0) {
@@ -7061,15 +8320,15 @@ async function drainPendingImages(
   while (true) {
     iterations++;
     if (iterTimes.length < MAX_IMAGE_DRAIN_ITERATION_SAMPLES) {
-      iterTimes.push(Date.now() - drainStartedAt);
+      iterTimes.push(drainClockNow() - drainStartedAt);
     }
     const sheetSeq = getStylesheetDeliverySeq();
     const wantResolve =
       resolves === 0 ||
-      (sheetSeq !== lastResolveSheetSeq && Date.now() - lastResolveAt >= MIN_RESOLVE_GAP_MS);
-    if (wantResolve && (resolves === 0 || Date.now() < deadline)) {
+      (sheetSeq !== lastResolveSheetSeq && drainClockNow() - lastResolveAt >= MIN_RESOLVE_GAP_MS);
+    if (wantResolve && (resolves === 0 || drainClockNow() < deadline)) {
       lastResolveSheetSeq = sheetSeq;
-      lastResolveAt = Date.now();
+      lastResolveAt = drainClockNow();
       resolves++;
       try {
         pending = dom.discoverPendingImages() | 0;
@@ -7081,10 +8340,10 @@ async function drainPendingImages(
     }
     if (captureRect) {
       if (countRelevantInflightImages(scope) === 0) break;
-    } else if (pending === 0 && resourceInflight.size === 0) {
+    } else if (pending === 0 && !hasPaintRelevantInflight()) {
       break;
     }
-    if (Date.now() >= deadline) {
+    if (iterations > MAX_IMAGE_DRAIN_ITERATIONS || drainClockNow() >= deadline) {
       return reportPendingImageDrainTimeout({
         drainStartedAt,
         waited,
@@ -7100,7 +8359,7 @@ async function drainPendingImages(
   return {
     waited,
     timedOut: false,
-    ms: Date.now() - drainStartedAt,
+    ms: drainClockNow() - drainStartedAt,
     pending: 0,
     inflight: 0,
     resolves,
@@ -7118,10 +8377,23 @@ function readPendingImageCount(dom: PendingImageDom): number {
   return 0;
 }
 
+function isPaintRelevantInflight(url: string): boolean {
+  // Post-load async scripts/modules do not block paint; startup scripts started before load
+  // still participate so DOMContentLoaded screenshots wait for initial rendering scripts.
+  return !url.startsWith("postload-script:") && !url.startsWith("postload-module:");
+}
+
+function hasPaintRelevantInflight(): boolean {
+  for (const url of resourceInflight) {
+    if (isPaintRelevantInflight(url)) return true;
+  }
+  return false;
+}
+
 function countRelevantInflightImages(scope: PendingImageScope): number {
   let relevantCount = 0;
   for (const url of resourceInflight) {
-    if (!isImageInflight(url)) relevantCount++;
+    if (!isImageInflight(url) && isPaintRelevantInflight(url)) relevantCount++;
   }
   if (relevantCount > 0 || !scope.captureRect) return relevantCount;
   const seqNow = cascadeSeq() | 0;
@@ -7152,10 +8424,13 @@ function imageUrlCaptureRelevance(
   let hits = false;
   try {
     const ids = dom.pendingImageNodes ? Array.from(dom.pendingImageNodes(url)) : [];
+    // If we know the waiting <img> nodes and none have a layout box intersecting captureRect
+    // (e.g. display:none or detached), the image cannot paint in this capture. Keep known=false
+    // only when ids is empty (CSS background-image, whose nodes are not listed here).
+    if (ids.length > 0) known = true;
     for (const id of ids) {
       const range = dom.getBoundingClientRect ? dom.getBoundingClientRect(id) : null;
       if (!range) continue;
-      known = true;
       const rectX = Number(range.x) || 0;
       const rectY = Number(range.y) || 0;
       const width = Number(range.width) || 0;
@@ -7186,6 +8461,7 @@ function reportPendingImageDrainTimeout(options: {
   iterTimes: number[];
 }): PendingImageDrain {
   const currentTime = Date.now();
+  const elapsedMs = Math.round(drainClockNow() - options.drainStartedAt);
   const stuck: string[] = [];
   const MAX_STUCK_RESOURCE_URLS_LOGGED = 4;
   for (const url of resourceInflight) {
@@ -7194,7 +8470,7 @@ function reportPendingImageDrainTimeout(options: {
     if (stuck.length >= MAX_STUCK_RESOURCE_URLS_LOGGED) break;
   }
   console.warn(
-    `[ks-images] image drain timed out after ${currentTime - options.drainStartedAt}ms: ` +
+    `[ks-images] image drain timed out after ${elapsedMs}ms: ` +
       `pending=${options.pending} inflight=${resourceInflight.size} ` +
       `resolves=${options.resolves} iterations=${options.iterations}` +
       ` iterTimes=[${options.iterTimes.join(",")}]` +
@@ -7203,7 +8479,7 @@ function reportPendingImageDrainTimeout(options: {
   return {
     waited: options.waited,
     timedOut: true,
-    ms: currentTime - options.drainStartedAt,
+    ms: elapsedMs,
     pending: options.pending,
     inflight: resourceInflight.size,
     resolves: options.resolves,
@@ -7695,21 +8971,8 @@ async function queryDomWebMcpCall(
     queryArgs.args,
     queryArgs.invocationId,
   );
-  for (let i = 0; i < 3; i++) {
-    await yieldToPageTasks();
-  }
+  await yieldToDuePageTasks(3);
   return result satisfies QueryDomResult<"webmcpCallTool">;
-}
-
-function hasControlChar(text: string): boolean {
-  const ASCII_CONTROL_RANGE_END_EXCLUSIVE = 0x20;
-  const ASCII_DELETE_CODE_POINT = 0x7f;
-  for (let i = 0; i < text.length; i++) {
-    const codeUnit = text.charCodeAt(i);
-    if (codeUnit < ASCII_CONTROL_RANGE_END_EXCLUSIVE || codeUnit === ASCII_DELETE_CODE_POINT)
-      return true;
-  }
-  return false;
 }
 
 // V8 substrings of 13+ chars point into their parent, so a long doctype ID would keep the whole

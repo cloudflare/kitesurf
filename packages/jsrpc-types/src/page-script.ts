@@ -13,7 +13,11 @@ import type {
 } from "./shared.ts";
 import type { QueryDomArgs, QueryDomMethod, QueryDomResult } from "./query-dom.ts";
 import type { RenderPort } from "./page-renderer.ts";
-import type { WorkerEventParams, WorkerNavigatorInfo } from "./dedicated-worker.ts";
+import type {
+  WorkerEventParams,
+  WorkerImportedScript,
+  WorkerNavigatorInfo,
+} from "./dedicated-worker.ts";
 import type { SandboxRestrictions } from "./sandbox.ts";
 import type { CommittedOrigin } from "./frame-origin.ts";
 
@@ -31,6 +35,8 @@ export interface SourceFontScan {
   outline: boolean;
   symbols: boolean;
   symbols2: boolean;
+  /** Math-only symbol text, which neither symbol face nor a UA face covers. */
+  math: boolean;
   emoji: boolean;
   cjk: boolean;
   /** Regional Han faces (`JP`, `TC`) the page's `lang` or kana asks for. */
@@ -39,6 +45,8 @@ export interface SourceFontScan {
   serif: boolean;
   /** Script face tags, in registration order. */
   scripts: string[];
+  /** A named character reference the scans cannot decode, so the parsed text needs a probe. */
+  namedRefs: boolean;
 }
 
 /** A document sent to `navigate` as UTF-8 with the whole-source scans PageScript needs, so the
@@ -61,9 +69,14 @@ export interface NavigateOptions {
   // state/local-storage.ts). Absent for an opaque origin or a child frame, whose localStorage
   // stays in the isolate for this document only.
   localStorage?: Array<[string, string]>;
+  // The tab's sessionStorage area for the document's origin (engine target.ts), absent whenever
+  // localStorage is: its storage then stays in the isolate too.
+  sessionStorage?: Array<[string, string]>;
   // The effective iframe sandbox restrictions for this document, already intersected with its
   // ancestors. Absent means no restrictions.
   sandbox?: SandboxRestrictions;
+  // Set via Emulation.setScriptExecutionDisabled; blocks page scripts without disabling CDP eval.
+  scriptExecutionDisabled?: boolean;
   // The committed origins of this document's ancestors, nearest first. The engine supplies this
   // trusted snapshot for a child navigation; page script never derives it from the page.
   ancestorOrigins?: CommittedOrigin[];
@@ -75,15 +88,30 @@ export interface NavigateOptions {
   };
   bindingNames?: string[];
   charset?: string;
+  contentType?: string;
   viewportWidth?: number;
   viewportHeight?: number;
+  viewportMobile?: boolean;
   traced?: boolean;
   expectIframeInstalls?: boolean;
+  // Resource Timing entries for external scripts the engine prefetched before the page parsed
+  // them, which the page reports through `performance.getEntriesByType("resource")`.
+  resourceTimings?: Array<{
+    name: string;
+    initiatorType: string;
+    startTime: number;
+    duration: number;
+  }>;
+  // Whether the document's COOP/COEP headers made it cross-origin isolated.
+  crossOriginIsolated?: boolean;
   darkColorScheme?: boolean;
   ttyUaCss?: number;
   ttyCss?: string;
   ttyCellW?: number;
   ttyCellH?: number;
+  // Set while a scene stream follows the target: the page records one scene once it has parsed
+  // and its stylesheets are in, before its scripts run, and sends it as `kitesurf.earlyScene`.
+  earlyScene?: { producer?: "client" };
 }
 
 export interface NavigateSummary extends Partial<JsWindowDrain> {
@@ -169,6 +197,16 @@ export interface IframeContentParams {
   // The child document's active restrictions. A facade without allow-scripts keeps no inline
   // handlers, because it is parsed in the embedder's realm.
   sandbox: SandboxRestrictions;
+  // The doctype of the child's own parse input. The HTML snapshot in `html` drops it, so the
+  // identifiers a document type needs arrive here; null when the document declares none.
+  doctype?: IframeDoctype | null;
+}
+
+/** A leading doctype's identifiers, as a DocumentType reports them: absent ids are "". */
+export interface IframeDoctype {
+  name: string;
+  publicId: string;
+  systemId: string;
 }
 
 export interface FrameBitmapParams {
@@ -193,6 +231,9 @@ export interface DeliverMessageParams {
   origin: string;
   sourceFrameOwnerId?: number;
   fromParent?: boolean;
+  // A child that never gets an isolate has its facade in the parent's realm, so the parent's page
+  // script dispatches the message on that frame window instead of the top window.
+  targetFrameId?: string;
 }
 
 export interface ModifierKeys {
@@ -214,6 +255,10 @@ export interface MouseEventInit extends ModifierKeys {
   deltaY: number;
   deltaZ: number;
   deltaMode: number;
+  // Private: true when this wheel event continues the transaction its predecessor started.
+  // The page reuses the document point its first event hit-tested, so scrolling under the
+  // pointer cannot retarget the gesture. Never sent to a page's event listeners.
+  _kitesurfWheelTransaction?: boolean;
 }
 
 export interface KeyEventInit extends ModifierKeys {
@@ -242,6 +287,9 @@ export interface KeyDispatchReply extends JsWindowDrain {
 
 export interface MouseDispatchReply extends KeyDispatchReply {
   hashNavigateTo?: string | null;
+  // What the clicked link asks of its navigation's Referer: "no-referrer" for rel=noreferrer,
+  // else its referrerpolicy attribute. Absent when the link asks for nothing.
+  navigateReferrerPolicy?: string;
 }
 
 export interface PageScriptSession {
@@ -259,6 +307,7 @@ export interface PageScriptSession {
   unload(): Promise<UnloadReply>;
   drainConsole(): Promise<DrainConsoleReply>;
   syncCookies(cookies: string): Promise<OkReply>;
+  webStorage(params: WebStorageParams): Promise<WebStorageReply>;
   installBindings(names: string[]): Promise<OkReply>;
   installIframeContent(params: IframeContentParams): Promise<OkReply>;
   iframeInstallsSettled(): Promise<OkReply>;
@@ -288,6 +337,7 @@ export interface PageScriptSession {
   queryDom<M extends QueryDomMethod>(method: M, args: QueryDomArgs<M>): Promise<QueryDomResult<M>>;
   dispatchMouseEvent(type: string, init: MouseEventInit): Promise<MouseDispatchReply>;
   dispatchKeyEvent(type: string, init: KeyEventInit): Promise<KeyDispatchReply>;
+  insertText(text: string): Promise<KeyDispatchReply>;
 }
 
 export type PageScriptMethod = keyof PageScriptSession;
@@ -302,6 +352,7 @@ export interface PageScriptWireParams {
   unload: NoParams;
   drainConsole: NoParams;
   syncCookies: { cookies: string };
+  webStorage: WebStorageParams;
   installBindings: { names: string[] };
   installIframeContent: IframeContentParams;
   iframeInstallsSettled: NoParams;
@@ -322,6 +373,7 @@ export interface PageScriptWireParams {
   queryDom: { method: QueryDomMethod; args?: QueryDomArgs<QueryDomMethod> };
   dispatchMouseEvent: { type: string; init: MouseEventInit };
   dispatchKeyEvent: { type: string; init: KeyEventInit };
+  insertText: { text: string };
 }
 
 export type PageScriptArgBuilders = {
@@ -365,7 +417,12 @@ export type PageScriptEntrypointStub = Fetcher<PageScriptEntrypoint>;
 export interface UpstreamEvents {
   "kitesurf.bindingCalled": { name: string; payload: string };
   "kitesurf.diag": { ev: "start" | "end"; op: string; t: number };
-  "kitesurf.formSubmitNavigate": NavigatePost;
+  // The page buffered an exception that no command's reply may carry for a while: the engine
+  // drains the document to report it.
+  "kitesurf.exceptionsPending": Record<never, never>;
+  // A navigation the page starts carries the cookies its document stored before it, which the
+  // engine stores before it builds the request (page-script withNavigationCookies).
+  "kitesurf.formSubmitNavigate": NavigatePost & { cookieWrites?: string[] };
   "kitesurf.frameAttached": {
     frameId: string;
     ownerBackendNodeId: number;
@@ -382,8 +439,11 @@ export interface UpstreamEvents {
   "kitesurf.frameStoppedLoading": { frameId: string };
   "kitesurf.insertedScriptRan": { url: string; bytes: number; run: "baked" | "stale" | "boa" };
   // localStorage changes on a page with a seeded area, batched per microtask. The engine applies
-  // them to the browser context's area for the origin.
-  "kitesurf.localStorage": { ops: LocalStorageOp[] };
+  // them to the browser context's area for the origin. `seq` counts this document's batches.
+  "kitesurf.localStorage": { ops: LocalStorageOp[]; seq: number };
+  // The same for sessionStorage, which the engine keeps per tab rather than per browser
+  // context; `seq` counts this document's sessionStorage batches.
+  "kitesurf.sessionStorage": { ops: LocalStorageOp[]; seq: number };
   "kitesurf.modelContextToolsAdded": { tools: WebMcpTool[] };
   "kitesurf.modelContextToolsRemoved": { names: string[] };
   "kitesurf.navigatedWithinDocument": {
@@ -391,8 +451,12 @@ export interface UpstreamEvents {
     navigationType: "fragment" | "historyApi" | "other";
     kind: string;
     previousUrl: string;
+    cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
   "kitesurf.paintDirty": Record<never, never>;
+  // The scene NavigateOptions.earlyScene asks for. The engine streams it as the document's first
+  // frame, since the navigation does not return until the document's scripts have run.
+  "kitesurf.earlyScene": { reply: QueryDomResult<"recordScene"> };
   // The wasm module trapped and is poisoned; `message` is the trap's.
   "kitesurf.wasmTerminated": { message: string };
   "kitesurf.postMessage": {
@@ -409,6 +473,8 @@ export interface UpstreamEvents {
     url: string;
     name: string;
     source: string;
+    importBase: string;
+    imports: WorkerImportedScript[];
     navigator: WorkerNavigatorInfo;
   };
   "kitesurf.workerPostMessage": { workerId: number; data: unknown };
@@ -423,6 +489,30 @@ export type LocalStorageOp =
   | { op: "remove"; key: string }
   | { op: "clear" };
 
+// The engine's calls on a page's Web Storage. `flush` sends the unsent localStorage changes now.
+// `apply` makes changes from another source (another page, a CDP client) and fires `storage`
+// events with `url` (none when null); `seq` is the page's last batch the area held before them.
+// `entries` reads sessionStorage, whose unsent changes only the page holds.
+export type WebStorageParams =
+  | { op: "flush" }
+  // Part of the next document's seed for an area, sent ahead of navigate, which carries the
+  // rest; the page joins them when it builds the area.
+  | { op: "seed"; area: "local" | "session"; entries: Array<[string, string]> }
+  | {
+      op: "apply";
+      area: "local" | "session";
+      ops: LocalStorageOp[];
+      url: string | null;
+      seq: number;
+    }
+  | { op: "entries"; area: "session" };
+
+export interface WebStorageReply {
+  // The last localStorage batch this document sent, after a flush.
+  seq: number;
+  entries?: Array<[string, string]>;
+}
+
 export interface WebMcpTool {
   name: string;
   description: string;
@@ -430,6 +520,8 @@ export interface WebMcpTool {
   annotations?: {
     readOnly?: boolean;
     untrustedContent?: boolean;
+    consequential?: boolean;
+    debugging?: boolean;
     autosubmit?: boolean;
   };
   backendNodeId?: number;
