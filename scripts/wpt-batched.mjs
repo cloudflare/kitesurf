@@ -34,8 +34,8 @@ import { DEFAULT_DIST, prepare as prepareEngineDist } from "./wpt-engine.mjs";
 const ENGINE_CWD = resolve(ROOT, "packages/engine");
 const EXEC = resolve(ROOT, "scripts/wpt-exec.mjs");
 // --no-flush-liftoff-code keeps V8 from dropping the shared Liftoff code, which page isolates then
-// compile again; --expose-gc lets the engine collect retired page isolates (retired-worker-gc.ts).
-const MINIFLARE_V8_FLAGS = "--expose-gc --no-flush-liftoff-code";
+// compile again.
+const MINIFLARE_V8_FLAGS = "--no-flush-liftoff-code";
 
 const HELP = `Usage: pnpm run test:wpt [options]   (node scripts/wpt-batched.mjs)
 

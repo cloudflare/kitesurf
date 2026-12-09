@@ -27,7 +27,6 @@ import {
 } from "./page-script.ts";
 import { localTraceParentProps } from "../tracing-local.ts";
 import { isIsolateGoneError } from "./limit-registry.ts";
-import { collectRetiredWorkers } from "./retired-worker-gc.ts";
 import type { PageIsolateHostExport, WorkerIsolateCallable } from "./page-isolate-host.ts";
 
 const TEARDOWN_GRACE_MS = 1_000;
@@ -259,7 +258,6 @@ export function spawnDedicatedWorker(
           );
         }
         entrypoint[Symbol.dispose]?.();
-        collectRetiredWorkers();
       })();
       return terminated;
     },
