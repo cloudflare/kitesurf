@@ -2288,11 +2288,11 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
       .translate(-Number(originX), -Number(originY), -Number(originZ));
   }
 
-  rotate(rotX = 0, rotY = 0, rotZ = 0): DOMMatrix {
-    if (arguments.length <= 1) return this.rotateAxisAngle(0, 0, 1, rotX);
+  rotate(rotX = 0, rotY?: number, rotZ?: number): DOMMatrix {
+    if (rotY === undefined && rotZ === undefined) return this.rotateAxisAngle(0, 0, 1, rotX);
     // rotate(x, y, z) is Rz * Ry * Rx, applied to the current matrix.
-    return this.rotateAxisAngle(0, 0, 1, rotZ)
-      .rotateAxisAngle(0, 1, 0, rotY)
+    return this.rotateAxisAngle(0, 0, 1, rotZ ?? 0)
+      .rotateAxisAngle(0, 1, 0, rotY ?? 0)
       .rotateAxisAngle(1, 0, 0, rotX);
   }
 
@@ -2317,7 +2317,7 @@ export class DOMMatrixReadOnly implements Idl.DOMMatrixReadOnly {
     // exactly 1 instead of (1 - cos) + cos.
     if (nx === 0 && ny === 0) {
       const c = Math.cos(radians);
-      const s = Math.sin(radians);
+      const s = Math.sin(radians) * nz;
       return this.multiply(new DOMMatrix([c, s, -s, c, 0, 0]));
     }
     const c = Math.cos(radians),

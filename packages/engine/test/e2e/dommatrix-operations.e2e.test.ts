@@ -22,6 +22,8 @@ test("DOMMatrix implements the missing geometry operations", async ({ page }) =>
     const expectedScaled = new DOMMatrix().translate(5, 2, 3).scale(7, 7, 7).translate(-5, -2, -3);
     const fromVector = new DOMMatrix().rotateFromVector(0, 1);
     const axis = new DOMMatrix().rotateAxisAngleSelf(0, 0, 1, 90);
+    const negZAxis = new DOMMatrix().rotateAxisAngle(0, 0, -1, 90);
+    const rotUndef = new DOMMatrix().rotate(90, undefined, undefined);
     const skewX = new DOMMatrix().skewXSelf(45);
     const skewY = new DOMMatrix().skewYSelf(45);
     const set = new DOMMatrix().setMatrixValue("matrix(1, 2, 3, 4, 5, 6)");
@@ -67,6 +69,9 @@ test("DOMMatrix implements the missing geometry operations", async ({ page }) =>
       ],
       rotateFromVector: [round(fromVector.a), round(fromVector.b)],
       rotateAxisAngle: [round(axis.a), round(axis.b)],
+      rotateNegZAxis: [round(negZAxis.a), round(negZAxis.b), round(negZAxis.c), round(negZAxis.d)],
+      rotateNegZIs2D: negZAxis.is2D,
+      rotateUndefinedArgs: [round(rotUndef.a), round(rotUndef.b), rotUndef.is2D],
       skewX: round(skewX.c),
       skewY: round(skewY.b),
       setMatrixValue: [set.a, set.b, set.c, set.d, set.e, set.f],
@@ -91,6 +96,9 @@ test("DOMMatrix implements the missing geometry operations", async ({ page }) =>
   expect(result.scale3d).toEqual(result.scale3dExpected);
   expect(result.rotateFromVector).toEqual([0, 1]);
   expect(result.rotateAxisAngle).toEqual([0, 1]);
+  expect(result.rotateNegZAxis).toEqual([0, -1, 1, 0]);
+  expect(result.rotateNegZIs2D).toBe(true);
+  expect(result.rotateUndefinedArgs).toEqual([0, 1, true]);
   expect(result.skewX).toBe(1);
   expect(result.skewY).toBe(1);
   expect(result.setMatrixValue).toEqual([1, 2, 3, 4, 5, 6]);

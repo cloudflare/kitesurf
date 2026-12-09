@@ -87,4 +87,57 @@ test("MediaQueryList extends EventTarget and dispatches change on viewport chang
     isMediaQueryListEvent: true,
   });
   expect(wide.changes[3]).toEqual({ via: "onchange", matches: true });
+
+  // Removing every listener/handler stops change notifications; re-subscribing resumes them.
+  await page.evaluate(() => {
+    const scope = globalThis as typeof globalThis & {
+      __mql: MediaQueryList;
+      __onceCount: number;
+      __abortCount: number;
+    };
+    scope.__mql.onchange = null;
+    scope.__onceCount = 0;
+    scope.__abortCount = 0;
+    const onceList = matchMedia("(min-width: 600px)");
+    onceList.addEventListener("change", () => scope.__onceCount++, { once: true });
+    // A { once: true } listener skipped by stopImmediatePropagation stays tracked for next change.
+    const blockedOnceList = matchMedia("(min-width: 600px)");
+    blockedOnceList.addEventListener(
+      "change",
+      (event) => {
+        event.stopImmediatePropagation();
+      },
+      { once: true },
+    );
+    blockedOnceList.addEventListener("change", () => scope.__onceCount++, { once: true });
+    const abortController = new AbortController();
+    const abortList = matchMedia("(min-width: 600px)");
+    abortList.addEventListener("change", () => scope.__abortCount++, {
+      signal: abortController.signal,
+    });
+    abortController.abort();
+  });
+
+  await page.setViewport({ width: 400, height: 300 });
+  await page.setViewport({ width: 800, height: 600 });
+  const afterUnsub = await page.evaluate(() => {
+    const scope = globalThis as typeof globalThis & {
+      __changes: Array<Record<string, unknown>>;
+      __onceCount: number;
+      __abortCount: number;
+    };
+    return {
+      // Only the permanent listener fired twice (onchange was cleared to null).
+      onchangeCount: scope.__changes.filter((entry) => entry.via === "onchange").length,
+      listenerCount: scope.__changes.filter((entry) => entry.via === "listener").length,
+      onceCount: scope.__onceCount,
+      abortCount: scope.__abortCount,
+    };
+  });
+  expect(afterUnsub).toEqual({
+    onchangeCount: 2,
+    listenerCount: 4,
+    onceCount: 2,
+    abortCount: 0,
+  });
 }, 60_000);
