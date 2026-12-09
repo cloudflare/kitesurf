@@ -2,7 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Loads one page isolate from a loopback request that ends when the page is retired.
+// Loads each page, renderer and dedicated worker isolate from a loopback request that ends when
+// the isolate is retired.
 
 import { RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import type {
@@ -14,6 +15,13 @@ import type {
   WireMeta,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { QueryDomArgs, QueryDomResult } from "@kitesurf/jsrpc-types/query-dom";
+import type {
+  DedicatedWorkerEntrypointStub,
+  OpenWorkerSessionInit,
+  RetainedWorkerSession,
+  WorkerStartParams,
+  WorkerStartReply,
+} from "@kitesurf/jsrpc-types/dedicated-worker";
 import type {
   FetchAsset,
   FetchFont,
@@ -41,6 +49,19 @@ export interface PageIsolateSpec {
 /** One renderer isolate spec passed through PageIsolateHost so disposal frees its IoContext. */
 export interface RendererIsolateSpec {
   code: WorkerLoaderWorkerCode;
+}
+
+export interface WorkerIsolateSpec {
+  code: WorkerLoaderWorkerCode;
+  props: Record<string, unknown>;
+}
+
+export type WorkerSessionCallable = RetainedWorkerSession & Disposable;
+
+export interface WorkerIsolateCallable {
+  openSession(init: OpenWorkerSessionInit): Promise<WorkerSessionCallable>;
+  killIsolate(reason?: string): Promise<unknown>;
+  [Symbol.dispose]?: () => void;
 }
 
 export interface RendererIsolateCallable {
@@ -87,7 +108,7 @@ export function dropStashedPageModules(id: string): void {
 
 // What a caller sees of the loopback export. Rpc.Provider loses generic call/reply correlation
 // and annotates cloneable replies with Disposable, so this states the wire contract the engine
-// relies on; PageIsolateHandle and RendererIsolateHandle serve it at runtime.
+// relies on; PageIsolateHandle, RendererIsolateHandle and WorkerIsolateHandle serve it at runtime.
 export type PageIsolateHostExport = {
   open(
     spec: PageIsolateSpec,
@@ -96,6 +117,9 @@ export type PageIsolateHostExport = {
   openRenderer(
     spec: RendererIsolateSpec,
   ): Promise<RendererIsolateCallable> & RendererIsolateCallable;
+  openWorker(
+    spec: WorkerIsolateSpec,
+  ): Promise<WorkerIsolateCallable & Disposable> & WorkerIsolateCallable;
 };
 
 // A dynamic worker belongs to the IoContext of the request that loaded it, so the load runs in
@@ -129,6 +153,14 @@ export class PageIsolateHost extends WorkerEntrypoint<{ LOADER: WorkerLoader }> 
     );
     return new RendererIsolateHandle(loaded);
   }
+
+  openWorker(spec: WorkerIsolateSpec): WorkerIsolateHandle {
+    const loaded = this.env.LOADER.load(spec.code).getEntrypoint<DedicatedWorkerEntrypointStub>(
+      "DedicatedWorker",
+      { props: spec.props },
+    );
+    return new WorkerIsolateHandle(loaded);
+  }
 }
 
 // Forwards the calls the engine makes on a page isolate. The engine holds only targets of this
@@ -136,7 +168,7 @@ export class PageIsolateHost extends WorkerEntrypoint<{ LOADER: WorkerLoader }> 
 // remain but nothing in it is pending, and a target here keeps it pending for as long as it lives.
 export class PageIsolateHandle extends RpcTarget {
   private entrypoint: RpcSessionEntrypoint;
-  private calls = new ChildCalls();
+  private calls = new ChildCalls("page isolate");
   private killing: Promise<void> | null = null;
 
   constructor(entrypoint: RpcSessionEntrypoint) {
@@ -168,13 +200,18 @@ export class PageIsolateHandle extends RpcTarget {
   }
 }
 
-// The calls a PageIsolateHandle and its wrappers have in flight into the child, and the child
+// The calls an isolate handle and its wrappers have in flight into the child, and the child
 // stubs they own. A plain object, so none of it is reachable over RPC.
 class ChildCalls {
   killed = false;
+  private what: string;
   private reason = "";
   private inflight = new Set<(err: unknown) => void>();
   private releasers = new Set<() => void>();
+
+  constructor(what: string) {
+    this.what = what;
+  }
 
   forward<T>(start: () => T | Promise<T>): Promise<T> {
     if (this.killed) return Promise.reject(this.killedError());
@@ -233,7 +270,7 @@ class ChildCalls {
   }
 
   private killedError(): Error {
-    return new Error(`page isolate killed (${this.reason})`);
+    return new Error(`${this.what} killed (${this.reason})`);
   }
 }
 
@@ -248,7 +285,7 @@ function asDataReply<T>(reply: T): T {
 }
 
 function liveChild<T>(child: T | null, what: string): T {
-  if (!child) throw new Error(`PageScript ${what} already released`);
+  if (!child) throw new Error(`${what} already released`);
   return child;
 }
 
@@ -290,7 +327,7 @@ export class PageSessionHandle extends RpcTarget implements HostSession {
       if (typeof html !== "string") releaseNavigateSource(html);
     };
     const sent = this.calls.forward(() => {
-      const reply = liveChild(this.child, "session").call(method, params, meta);
+      const reply = liveChild(this.child, "PageScript session").call(method, params, meta);
       freeDocument();
       return reply;
     });
@@ -299,13 +336,13 @@ export class PageSessionHandle extends RpcTarget implements HostSession {
   }
 
   close(): Promise<void> {
-    return this.calls.forward(() => liveChild(this.child, "session").close());
+    return this.calls.forward(() => liveChild(this.child, "PageScript session").close());
   }
 
   makeRenderPort(): Promise<PageRenderPortHandle> {
     const calls = this.calls;
     return calls
-      .forward(() => liveChild(this.child, "session").makeRenderPort())
+      .forward(() => liveChild(this.child, "PageScript session").makeRenderPort())
       .then((port) => new PageRenderPortHandle(calls, port));
   }
 
@@ -335,7 +372,7 @@ export class PageRenderPortHandle extends RpcTarget implements RenderPort {
 
   recordScene(args: QueryDomArgs<"recordScene">): Promise<QueryDomResult<"recordScene">> {
     return this.calls
-      .forward(() => liveChild(this.child, "render port").recordScene(args))
+      .forward(() => liveChild(this.child, "PageScript render port").recordScene(args))
       .then(asDataReply);
   }
 
@@ -343,13 +380,13 @@ export class PageRenderPortHandle extends RpcTarget implements RenderPort {
     args: QueryDomArgs<"getPaintResources">,
   ): Promise<QueryDomResult<"getPaintResources">> {
     return this.calls
-      .forward(() => liveChild(this.child, "render port").getPaintResources(args))
+      .forward(() => liveChild(this.child, "PageScript render port").getPaintResources(args))
       .then(asDataReply);
   }
 
   getFontUrlData(args: QueryDomArgs<"getFontUrlData">): Promise<QueryDomResult<"getFontUrlData">> {
     return this.calls
-      .forward(() => liveChild(this.child, "render port").getFontUrlData(args))
+      .forward(() => liveChild(this.child, "PageScript render port").getFontUrlData(args))
       .then(asDataReply);
   }
 
@@ -357,7 +394,7 @@ export class PageRenderPortHandle extends RpcTarget implements RenderPort {
     args: QueryDomArgs<"recordPdfScenes">,
   ): Promise<QueryDomResult<"recordPdfScenes">> {
     return this.calls
-      .forward(() => liveChild(this.child, "render port").recordPdfScenes(args))
+      .forward(() => liveChild(this.child, "PageScript render port").recordPdfScenes(args))
       .then(asDataReply);
   }
 
@@ -448,5 +485,77 @@ export class RendererIsolateHandle extends RpcTarget {
 
   killIsolate(reason?: string): Promise<void> {
     return settleKill(() => this.entrypoint.killIsolate(reason));
+  }
+}
+
+// Forwards the calls the engine makes on a page's dedicated worker, as PageIsolateHandle does for
+// the page, so the engine holds only targets of this request.
+export class WorkerIsolateHandle extends RpcTarget {
+  private entrypoint: Fetcher<DedicatedWorkerEntrypointStub>;
+  private calls = new ChildCalls("worker isolate");
+  private killing: Promise<void> | null = null;
+
+  constructor(entrypoint: Fetcher<DedicatedWorkerEntrypointStub>) {
+    super();
+    this.entrypoint = entrypoint;
+  }
+
+  openSession(init: OpenWorkerSessionInit): Promise<WorkerSessionHandle> {
+    const calls = this.calls;
+    return calls
+      .forward(() => this.entrypoint.openSession(init))
+      .then((child) => new WorkerSessionHandle(calls, child));
+  }
+
+  killIsolate(reason?: string): Promise<void> {
+    if (this.killing) return this.killing;
+    const calls = this.calls;
+    const why = reason || "worker terminated";
+    this.killing = settleKill(() => this.entrypoint.killIsolate(reason)).then(() =>
+      calls.kill(why),
+    );
+    return this.killing;
+  }
+
+  [Symbol.dispose](): void {
+    this.calls.releaseAll();
+    disposeRpcValue(this.entrypoint);
+  }
+}
+
+export class WorkerSessionHandle extends RpcTarget implements RetainedWorkerSession {
+  private calls: ChildCalls;
+  private child: WorkerSessionCallable | null;
+  private release: () => void;
+
+  constructor(calls: ChildCalls, child: WorkerSessionCallable) {
+    super();
+    this.calls = calls;
+    this.child = child;
+    this.release = () => {
+      const owned = this.child;
+      this.child = null;
+      calls.forget(this.release);
+      disposeRpcValue(owned);
+    };
+    calls.adopt(child, this.release);
+  }
+
+  start(params: WorkerStartParams): Promise<WorkerStartReply> {
+    return this.calls
+      .forward(() => liveChild(this.child, "Worker session").start(params))
+      .then(asDataReply);
+  }
+
+  deliverMessage(data: unknown): Promise<void> {
+    return this.calls.forward(() => liveChild(this.child, "Worker session").deliverMessage(data));
+  }
+
+  close(): Promise<void> {
+    return this.calls.forward(() => liveChild(this.child, "Worker session").close());
+  }
+
+  [Symbol.dispose](): void {
+    this.release();
   }
 }

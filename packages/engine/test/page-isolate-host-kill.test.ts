@@ -8,7 +8,12 @@ import {
   KILL_REPLY_WAIT_MS,
   PageIsolateHandle,
   RendererIsolateHandle,
+  WorkerIsolateHandle,
 } from "../src/eval/page-isolate-host.ts";
+import type {
+  DedicatedWorkerEntrypointStub,
+  WorkerStartParams,
+} from "@kitesurf/jsrpc-types/dedicated-worker";
 import { isIsolateGoneError } from "../src/eval/limit-registry.ts";
 import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
 import type {
@@ -322,6 +327,93 @@ describe("hosted page isolate calls after a kill", () => {
     expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
     expect(port[Symbol.dispose]).toHaveBeenCalledTimes(1);
     expect(entrypoint[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    opened[Symbol.dispose]();
+    expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
+  });
+});
+
+function hungWorker(kill: (reason?: string) => Promise<unknown>) {
+  const session = {
+    start: vi.fn(NEVER),
+    deliverMessage: vi.fn(NEVER),
+    close: vi.fn(NEVER),
+    [Symbol.dispose]: vi.fn(),
+  };
+  const entrypoint = {
+    openSession: vi.fn(async () => session),
+    killIsolate: vi.fn(kill),
+    [Symbol.dispose]: vi.fn(),
+  };
+  const handle = new WorkerIsolateHandle(
+    // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- fakes cover the calls made.
+    entrypoint as unknown as Fetcher<DedicatedWorkerEntrypointStub>,
+  );
+  return { handle, entrypoint, session };
+}
+
+describe("hosted dedicated worker isolate", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("does not hand the engine the child's session stub", async () => {
+    const { handle, session } = hungWorker(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    expect(opened).not.toBe(session);
+  });
+
+  it("rejects session calls in flight at the kill", async () => {
+    const { handle } = hungWorker(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const delivering = rejection(opened.deliverMessage("x"));
+    const closing = rejection(opened.close());
+    await handle.killIsolate("parent navigate");
+    expect(await delivering).toBe("worker isolate killed (parent navigate)");
+    expect(await closing).toBe("worker isolate killed (parent navigate)");
+  });
+
+  it("settles the kill and rejects in-flight calls when the kill reply is lost", async () => {
+    const { handle } = hungWorker(NEVER);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const delivering = rejection(opened.deliverMessage("x"));
+    const killing = handle.killIsolate("terminate");
+    expect(await settledWithin(killing, KILL_REPLY_WAIT_MS - 1)).toBe(false);
+    expect(await settledWithin(killing, 1)).toBe(true);
+    expect(await delivering).toBe("worker isolate killed (terminate)");
+  });
+
+  it("kills the child once", async () => {
+    const { handle, entrypoint } = hungWorker(KILL_FAILS);
+    await Promise.all([handle.killIsolate("a"), handle.killIsolate("b")]);
+    expect(entrypoint.killIsolate).toHaveBeenCalledTimes(1);
+    expect(entrypoint.killIsolate).toHaveBeenCalledWith("a");
+  });
+
+  it("passes the start reply on as plain data", async () => {
+    const { handle, session } = hungWorker(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    const dispose = vi.fn();
+    const reply = { ok: true };
+    Object.defineProperty(reply, Symbol.dispose, { value: dispose, configurable: true });
+    session.start.mockImplementationOnce(async () => reply);
+    // oxlint-disable-next-line kitesurf/no-chained-type-assertions -- start params are not read.
+    const started = await opened.start({} as unknown as WorkerStartParams);
+    expect(started).toEqual({ ok: true });
+    expect(Object.hasOwn(started, Symbol.dispose)).toBe(false);
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("disposes the session stub and the entrypoint with the handle", async () => {
+    const { handle, entrypoint, session } = hungWorker(KILL_FAILS);
+    const opened = await handle.openSession({ upstream: () => {} });
+    await handle.killIsolate("terminate");
+    handle[Symbol.dispose]();
+    expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    expect(entrypoint[Symbol.dispose]).toHaveBeenCalledTimes(1);
+    expect(await rejection(opened.deliverMessage("x"))).toBe("worker isolate killed (terminate)");
     opened[Symbol.dispose]();
     expect(session[Symbol.dispose]).toHaveBeenCalledTimes(1);
   });
