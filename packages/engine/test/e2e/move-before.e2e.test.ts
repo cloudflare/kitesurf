@@ -7,6 +7,12 @@
 import { expect, test } from "./harness";
 import { setContent } from "./set-content";
 
+declare global {
+  interface Element {
+    moveBefore(node: Node, child: Node | null): void;
+  }
+}
+
 const MARKUP = '<!doctype html><div id="a"><span id="n">x</span></div><div id="b"></div>';
 
 test("moveBefore reparents the same node and keeps its state", async ({ page }) => {
@@ -18,8 +24,8 @@ test("moveBefore reparents the same node and keeps its state", async ({ page }) 
     const input = document.createElement("input");
     input.value = "dirty";
     a.appendChild(input);
-    node.moveBefore(b, null);
-    input.moveBefore(b, null);
+    b.moveBefore(node, null);
+    b.moveBefore(input, null);
     return {
       nodeParent: node.parentNode === b,
       inputParent: input.parentNode === b,
@@ -38,7 +44,7 @@ test("moveBefore reorders within the same parent", async ({ page }) => {
   const result = await page.evaluate(() => {
     const one = document.getElementById("one") as HTMLElement;
     const two = document.getElementById("two") as HTMLElement;
-    two.moveBefore(one.parentNode as HTMLElement, one);
+    (one.parentNode as HTMLElement).moveBefore(two, one);
     return Array.from(one.parentNode?.children ?? []).map((child) => child.id);
   });
   expect(result).toEqual(["two", "one"]);
@@ -51,7 +57,7 @@ test("moveBefore requires connected endpoints", async ({ page }) => {
     const detached = document.createElement("div");
     let disconnected = "";
     try {
-      detached.moveBefore(b, null);
+      b.moveBefore(detached, null);
     } catch (error) {
       disconnected = (error as Error).name;
     }
@@ -59,7 +65,7 @@ test("moveBefore requires connected endpoints", async ({ page }) => {
     const connected = document.createElement("span");
     b.appendChild(connected);
     try {
-      connected.moveBefore(detached, null);
+      detached.moveBefore(connected, null);
     } catch (error) {
       intoDetached = (error as Error).name;
     }
@@ -79,7 +85,7 @@ test("moveBefore keeps insertBefore's reference-child error", async ({ page }) =
     const node = document.getElementById("n") as HTMLElement;
     let name = "";
     try {
-      node.moveBefore(b, a);
+      b.moveBefore(node, a);
     } catch (error) {
       name = (error as Error).name;
     }
