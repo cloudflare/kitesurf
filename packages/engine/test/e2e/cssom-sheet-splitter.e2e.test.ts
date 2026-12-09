@@ -126,14 +126,15 @@ test("a medium appended with a newline-ended string keeps the rules after it", a
   expect(result).toEqual({ margin: "3px", padding: "4px", media: 1 });
 }, 60_000);
 
+// @view-transition has no rule class of its own, so its body takes the unknown-rule path.
 test("hex escapes keep their text when rule pieces are trimmed or collapsed", async ({ page }) => {
   await setContent(page, `<style id=s></style>`);
   const result = await page.evaluate(`(() => {
     const s = document.getElementById("s");
-    s.textContent = "@media x\\\\31{} @container{a:\\\\31   b\\\\31\\n  c}";
+    s.textContent = "@media x\\\\31{} @view-transition{a:\\\\31   b\\\\31\\n  c}";
     return Array.from(s.sheet.cssRules, (r) => r.media ? r.media.mediaText : r.cssText);
   })()`);
-  expect(result).toEqual(["x\\31", "@container { a:\\31  b\\31  c }"]);
+  expect(result).toEqual(["x\\31", "@view-transition { a:\\31  b\\31  c }"]);
 }, 60_000);
 
 test("a /* inside an unquoted url is not a comment", async ({ page }) => {
