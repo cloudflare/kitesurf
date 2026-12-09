@@ -5722,6 +5722,13 @@ export function installGlobals(
     } catch {}
 
     installSecureContext(globalThis);
+    if (!isSecurePageContext && win?.navigator) {
+      const navProto = Object.getPrototypeOf(win.navigator) as Record<string, unknown> | null;
+      if (navProto && navProto !== Object.prototype) {
+        delete navProto.registerProtocolHandler;
+        delete navProto.unregisterProtocolHandler;
+      }
+    }
     if (win && (win as object) !== globalThis) installSecureContext(win as object);
 
     try {
