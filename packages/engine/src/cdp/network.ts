@@ -19,10 +19,10 @@ import { localStorageOrigin } from "../state/local-storage.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
 import { CdpInvalidParams } from "./domain.ts";
 
-// SAFETY: Kitesurf's cookies omit priority, sourceScheme and sourcePort, which the protocol's
-// Cookie requires. The assertion keeps the reply as it is; sending them changes the wire.
+// Every field Protocol.Network.Cookie requires is emitted, so the compiler checks the contract
+// instead of an assertion hiding a gap.
 function protocolCookies(cookies: CdpCookie[]): Protocol.Network.Cookie[] {
-  return cookies as Protocol.Network.Cookie[];
+  return cookies;
 }
 
 export const networkDomain = defineDomain("Network", {
