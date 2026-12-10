@@ -735,6 +735,19 @@ type InternalHistoryNavigateRequest = Omit<
   };
 };
 
+// The frame a session is attached to, if any. Unlike findOopifFrameBySession this does not require
+// an installed page script: a session can attach before the isolate exists.
+function frameOwningSession(
+  ctx: { target: TargetState },
+  sessionId: string | undefined,
+): FrameState | null {
+  if (!sessionId) return null;
+  for (const f of ctx.target.frames.values()) {
+    if (f.sessions.has(sessionId)) return f;
+  }
+  return null;
+}
+
 export const pageDomain = defineDomain("Page", {
   context: pageContext,
   methods: {
@@ -743,8 +756,11 @@ export const pageDomain = defineDomain("Page", {
     "Page.setLifecycleEventsEnabled": stub,
     "Page.setInterceptFileChooserDialog": stub,
 
-    "Page.getFrameTree": ({ target }) => {
-      return { frameTree: buildFrameTree(target) };
+    "Page.getFrameTree": (ctx, req) => {
+      // A session attached to a child frame answers with that frame's subtree. Returning the whole
+      // page tree there is a shape Chrome never produces.
+      const owner = frameOwningSession(ctx, req.sessionId);
+      return { frameTree: buildFrameTree(ctx.target, owner ?? undefined) };
     },
 
     "Page.getResourceTree": ({ target }) => {
