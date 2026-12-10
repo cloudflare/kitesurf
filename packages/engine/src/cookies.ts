@@ -22,6 +22,10 @@ export interface CookieEntry {
   hostOnly: boolean;
   expiresAt: number | null;
   createdAt: number;
+  /** Scheme of the URL that set the cookie, as CDP reports it. */
+  sourceScheme: "Secure" | "NonSecure" | "Unset";
+  /** Port of the URL that set the cookie, or -1 when it has none. */
+  sourcePort: number;
 }
 
 export interface RequestContext {
@@ -276,6 +280,7 @@ export function createCookieJar(): CookieJar {
     parsed: { name: string; value: string; attrs: Map<string, string> },
     host: string,
     hostOnly: boolean,
+    setFromUrl: string,
   ): CookieEntry {
     const a = parsed.attrs;
     const path = a.get("path") || "/";
@@ -294,6 +299,16 @@ export function createCookieJar(): CookieJar {
       const t = Date.parse(a.get("expires") || "");
       if (Number.isFinite(t)) expiresAt = t;
     }
+    const source = new URL(setFromUrl);
+    const sourceScheme =
+      source.protocol === "https:" ? "Secure" : source.protocol === "http:" ? "NonSecure" : "Unset";
+    const sourcePort = source.port
+      ? Number(source.port)
+      : source.protocol === "https:"
+        ? 443
+        : source.protocol === "http:"
+          ? 80
+          : -1;
     return {
       name: parsed.name,
       value: parsed.value,
@@ -303,6 +318,8 @@ export function createCookieJar(): CookieJar {
       httpOnly,
       sameSite,
       hostOnly,
+      sourceScheme,
+      sourcePort,
       expiresAt,
       createdAt: Date.now(),
     };
@@ -391,7 +408,7 @@ export function createCookieJar(): CookieJar {
       return null;
     }
 
-    const entry = buildEntry(parsed, host, hostOnly);
+    const entry = buildEntry(parsed, host, hostOnly, urlStr);
     if (ctx !== undefined && ctx.topLevel !== true && entry.sameSite !== "None") {
       const sourceSite = ctx.initiatorOrigin ? schemefulSite(ctx.initiatorOrigin) : null;
       const targetSite = schemefulSite(urlStr);
@@ -512,7 +529,11 @@ export interface CdpCookie {
   httpOnly: boolean;
   secure: boolean;
   session: boolean;
+  /** Present only when the cookie carries a SameSite attribute, as Chrome does. */
   sameSite?: "Strict" | "Lax" | "None";
+  priority: "Low" | "Medium" | "High";
+  sourceScheme: "Unset" | "NonSecure" | "Secure";
+  sourcePort: number;
 }
 
 export function entryToCdp(c: CookieEntry): CdpCookie {
@@ -521,11 +542,15 @@ export function entryToCdp(c: CookieEntry): CdpCookie {
     value: c.value,
     domain: c.hostOnly ? c.host : `.${c.host}`,
     path: c.path,
-    expires: c.expiresAt == null ? -1 : Math.floor(c.expiresAt / MILLISECONDS_PER_SECOND),
+    // Chrome keeps the fractional part of a persistent expiry.
+    expires: c.expiresAt == null ? -1 : c.expiresAt / MILLISECONDS_PER_SECOND,
     size: c.name.length + c.value.length,
     httpOnly: c.httpOnly,
     secure: c.secure,
     session: c.expiresAt == null,
+    priority: "Medium",
+    sourceScheme: c.sourceScheme,
+    sourcePort: c.sourcePort,
   };
   if (c.sameSite) out.sameSite = c.sameSite;
   return out;
