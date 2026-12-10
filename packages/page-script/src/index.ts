@@ -475,6 +475,13 @@ import { ksInternals } from "./internals.ts";
 import type { IsolateKillMarker } from "@kitesurf/jsrpc-types/shared";
 
 const ISOLATE_KILL_MARKER: IsolateKillMarker = "[ks-kill]";
+// Navigation phases time against workerd's clock, captured before the page's performance object
+// replaces the global one: that object counts from its own install, so a phase that straddled
+// the swap subtracted an epoch reading from an elapsed one.
+const nativePhaseNow: () => number =
+  typeof ksGlobal.performance?.now === "function"
+    ? ksGlobal.performance.now.bind(ksGlobal.performance)
+    : ksGlobal.Date.now.bind(ksGlobal.Date);
 const nativeSetIframeImage = DomHandle.prototype.setIframeImage;
 const nativeClearIframeImage = DomHandle.prototype.clearIframeImage;
 // Selector text can come from a sheet the page cannot read. Hold the prototype method so a page
@@ -4141,10 +4148,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
       this.installBindings(navigateOptions.bindingNames);
     }
 
-    const nowMs =
-      typeof performance !== "undefined" && performance.now
-        ? () => performance.now()
-        : () => Date.now();
+    const nowMs = nativePhaseNow;
     const phases = {};
 
     const isTraced = !!(navigateOptions && navigateOptions.traced === true);
