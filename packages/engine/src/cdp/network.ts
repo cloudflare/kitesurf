@@ -17,6 +17,7 @@ import {
 } from "./target.ts";
 import { localStorageOrigin } from "../state/local-storage.ts";
 import { changeLocalStorage } from "./storage-copies.ts";
+import { CdpInvalidParams } from "./domain.ts";
 
 // SAFETY: Kitesurf's cookies omit priority, sourceScheme and sourcePort, which the protocol's
 // Cookie requires. The assertion keeps the reply as it is; sending them changes the wire.
@@ -157,7 +158,7 @@ export const storageDomain = defineDomain("Storage", {
     "Storage.clearDataForOrigin": async (ctx, req) => {
       const origin = req.params?.origin;
       const url = typeof origin === "string" ? parseUrl(origin) : null;
-      if (!url) throw new Error(`${String(origin)} is not a valid URL`);
+      if (!url) throw new CdpInvalidParams(`${String(origin)} is not a valid URL`);
       await clearOriginData(ctx, req.sessionId, url, req.params?.storageTypes);
       return {};
     },
@@ -221,7 +222,7 @@ async function clearOriginData(
           .filter((t) => STORAGE_TYPES.has(t))
       : [],
   );
-  if (types.size === 0) throw new Error("No valid storage type specified");
+  if (types.size === 0) throw new CdpInvalidParams("No valid storage type specified");
   if (!url) return;
   const all = types.has("all");
   if (all || types.has("cookies")) clearCookiesForHost(jarForTarget(ctx, target), url.hostname);

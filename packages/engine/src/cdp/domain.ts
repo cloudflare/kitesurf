@@ -58,6 +58,14 @@ export interface CdpDomain<A extends unknown[] = []> {
 /** Answers a command the map does not define, as a switch handler's default branch did. */
 export type CdpFallback = (ctx: DispatchCtx, req: CdpRequest) => unknown;
 
+/** Thrown to answer a command with Chrome's -32602 invalid-params error. */
+export class CdpInvalidParams extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CdpInvalidParams";
+  }
+}
+
 /** Thrown to answer a command with Chrome's -32601 method-not-found error. */
 export class CdpMethodNotFound extends Error {
   constructor(method: string) {

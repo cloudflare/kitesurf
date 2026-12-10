@@ -14,7 +14,7 @@ import type {
   TargetState,
 } from "./types.ts";
 import type { RequestBlocker } from "../request-blocker.ts";
-import { CdpMethodNotFound, defineDomain, type CdpDomain } from "./domain.ts";
+import { CdpInvalidParams, CdpMethodNotFound, defineDomain, type CdpDomain } from "./domain.ts";
 import { CDP_COMMAND_UNHANDLED } from "./types.ts";
 import {
   targetDomain,
@@ -250,6 +250,10 @@ export async function dispatch(ctx: DispatchCtx, req: CdpRequest): Promise<CdpRe
     ctx.browser.networkEvents.drain();
     if (err instanceof CdpMethodNotFound) return methodNotFound(req);
     const message = err instanceof Error ? err.message : String(err);
+    // Chrome answers a rejected parameter with -32602, not the generic -32000.
+    if (err instanceof CdpInvalidParams) {
+      return { id: req.id, error: { code: -32602, message }, sessionId: req.sessionId };
+    }
     return {
       id: req.id,
       error: { code: -32000, message },
