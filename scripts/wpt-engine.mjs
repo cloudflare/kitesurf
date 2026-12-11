@@ -68,7 +68,7 @@ export async function prepare(dist = DEFAULT_DIST, config = resolve(ENGINE_DIR, 
   );
   execFileSync(
     process.execPath,
-    [wrangler, "deploy", "--dry-run", "--config", config, "--outdir", dist],
+    [wrangler, "deploy", "--dry-run", "--minify", "--config", config, "--outdir", dist],
     {
       cwd: dirname(config),
       stdio: ["ignore", "inherit", "inherit"],
