@@ -97,6 +97,49 @@ class FakeDom {
   childIdAt(id: number, index: number): number {
     return this.nodes[id]?.childIds[index] ?? -1;
   }
+  firstElementChildId(id: number): number {
+    for (const cid of this.nodes[id]?.childIds ?? []) {
+      if (this.nodes[cid]?.nodeType === ELEMENT_NODE) return cid;
+    }
+    return -1;
+  }
+  lastElementChildId(id: number): number {
+    const kids = this.nodes[id]?.childIds ?? [];
+    for (let i = kids.length - 1; i >= 0; i--) {
+      if (this.nodes[kids[i]]?.nodeType === ELEMENT_NODE) return kids[i];
+    }
+    return -1;
+  }
+  childElementCount(id: number): number {
+    let count = 0;
+    for (const cid of this.nodes[id]?.childIds ?? []) {
+      if (this.nodes[cid]?.nodeType === ELEMENT_NODE) count++;
+    }
+    return count;
+  }
+  elementChildIds(id: number): Uint32Array {
+    const out: number[] = [];
+    for (const cid of this.nodes[id]?.childIds ?? []) {
+      if (this.nodes[cid]?.nodeType === ELEMENT_NODE) out.push(cid);
+    }
+    return new Uint32Array(out);
+  }
+  adjacentElementSiblingId(id: number, forward: boolean): number {
+    const pid = this.nodes[id]?.parent ?? -1;
+    const kids = this.nodes[pid]?.childIds ?? [];
+    const idx = kids.indexOf(id);
+    if (idx < 0) return -1;
+    if (forward) {
+      for (let i = idx + 1; i < kids.length; i++) {
+        if (this.nodes[kids[i]]?.nodeType === ELEMENT_NODE) return kids[i];
+      }
+    } else {
+      for (let i = idx - 1; i >= 0; i--) {
+        if (this.nodes[kids[i]]?.nodeType === ELEMENT_NODE) return kids[i];
+      }
+    }
+    return -1;
+  }
   parentId(id: number): number {
     return this.nodes[id]?.parent ?? -1;
   }

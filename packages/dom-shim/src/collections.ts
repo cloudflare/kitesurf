@@ -39,7 +39,6 @@ import {
   elementOwnerIsHtml,
   fragmentIds,
   nodeListGetters,
-  htmlCollectionGetters,
   sheetCache,
   hasLiveWrapper,
   nodeOwnerDoc,
@@ -697,21 +696,24 @@ function mintShadowRoot(nodeId: number, info: WrapperInfo): ShadowRootImpl {
 // ----- scoped query helpers ---------------------------------------------
 
 // HTMLCollection exposes IDs for all elements and names for HTML elements.
-// Its live getter stays in a WeakMap so proxy reflection never exposes it.
-function htmlCollectionFn(target: object, name: string): () => Element[] {
-  const fn = htmlCollectionGetters.get(target);
-  if (!fn) {
+// Its live state stays in a WeakMap so proxy reflection never exposes it.
+function htmlCollectionState(target: object, name: string): HtmlCollectionState {
+  const state = htmlCollectionStates.get(target);
+  if (!state) {
     throw new TypeError(
       "Illegal invocation: HTMLCollection." + name + " called on incompatible receiver",
     );
   }
-  return fn;
+  return state;
+}
+function htmlCollectionList(target: object, name: string): Element[] {
+  return memoGetList(htmlCollectionState(target, name));
 }
 // The proxy in makeHtmlCollection serves the indexed and named reads.
 class HtmlCollectionCls implements Idl.HTMLCollection {
   readonly [index: number]: Element;
   item(index: number): Element | null {
-    const list = htmlCollectionFn(this, "item")();
+    const list = htmlCollectionList(this, "item");
     // WebIDL unsigned long: NaN and other non-numbers become 0.
     const idx = Number(index) >>> 0;
     return idx >= 0 && idx < list.length ? list[idx] : null;
@@ -721,7 +723,7 @@ class HtmlCollectionCls implements Idl.HTMLCollection {
   namedItem(name: string): Element | null {
     const key = String(name);
     if (key === "") return null;
-    const list = htmlCollectionFn(this, "namedItem")();
+    const list = htmlCollectionList(this, "namedItem");
     for (const el of list) {
       if (el.getAttribute && el.getAttribute("id") === key) return el;
     }
@@ -732,10 +734,10 @@ class HtmlCollectionCls implements Idl.HTMLCollection {
     return null;
   }
   get length() {
-    return htmlCollectionFn(this, "length")().length;
+    return htmlCollectionList(this, "length").length;
   }
   [Symbol.iterator](): ArrayIterator<Element> {
-    return htmlCollectionFn(this, "@@iterator")()[Symbol.iterator]();
+    return htmlCollectionList(this, "@@iterator")[Symbol.iterator]();
   }
   get [Symbol.toStringTag](): string {
     return "HTMLCollection";
@@ -777,12 +779,16 @@ class HTMLFormControlsCollectionCls
   namedItem(name: string): Idl.RadioNodeList | Element | null {
     const key = String(name);
     if (key === "") return null;
-    const getList = htmlCollectionFn(this, "namedItem");
-    const matches = namedMatches(getList(), key);
+    const state = htmlCollectionState(this, "namedItem");
+    const matches = namedMatches(memoGetList(state), key);
     if (matches.length === 0) return null;
     if (matches.length === 1) return matches[0];
     // A RadioNodeList even when the matches aren't all radios.
-    return makeNodeList(() => namedMatches(getList(), key), "mutationSeq", RadioNodeListCls);
+    return makeNodeList(
+      () => namedMatches(memoGetList(state), key),
+      "mutationSeq",
+      RadioNodeListCls,
+    );
   }
 }
 // The named property read uses this even if the page replaces the method.
@@ -801,11 +807,11 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
   // The IDL redeclares length with a setter. The proxy's traps answer
   // reads and writes on a collection; these serve the prototype.
   get length() {
-    return htmlCollectionFn(this, "length")().length;
+    return htmlCollectionList(this, "length").length;
   }
   set length(v: number) {
     const select = this[OPTIONS_OWNER_SYM];
-    if (select) optionsCollectionSet(select, "length", v, htmlCollectionFn(this, "length")());
+    if (select) optionsCollectionSet(select, "length", v, htmlCollectionList(this, "length"));
   }
   get selectedIndex(): number {
     const select = this[OPTIONS_OWNER_SYM];
@@ -833,7 +839,8 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
       refNode = null;
     } else if (typeof before === "number") {
       let idx = Number(before) | 0;
-      const list = htmlCollectionGetters.get(this)?.();
+      const state = htmlCollectionStates.get(this);
+      const list = state ? memoGetList(state) : undefined;
       if (Array.isArray(list) && idx >= 0 && idx < list.length) {
         refNode = list[idx];
       }
@@ -868,7 +875,8 @@ class HTMLOptionsCollectionCls extends HtmlCollectionCls implements Idl.HTMLOpti
     const select = this[OPTIONS_OWNER_SYM];
     if (!select) return;
     const i = Number(index) | 0;
-    const list = htmlCollectionGetters.get(this)?.();
+    const state = htmlCollectionStates.get(this);
+    const list = state ? memoGetList(state) : undefined;
     if (Array.isArray(list) && i >= 0 && i < list.length) {
       const o = list[i];
       if (o && o.parentNode) o.parentNode.removeChild(o);
@@ -1009,6 +1017,45 @@ function namedValue(
   return null;
 }
 
+function makeHtmlCollectionFromState(
+  getList: (() => Element[]) | null,
+  childrenParentId: number,
+  protoCls?: HtmlCollectionProto,
+  extras?: Record<string | symbol, unknown>,
+): HtmlCollectionProxyTarget {
+  // The selected prototype preserves subclass `instanceof`. Keep the live
+  // state in the WeakMap; a target property would leak into `ownKeys`.
+  const target = Object.create(
+    (protoCls || HtmlCollectionCls).prototype,
+  ) as HtmlCollectionProxyTarget;
+  if (extras) {
+    for (const key of Reflect.ownKeys(extras)) {
+      Object.defineProperty(target, key, {
+        value: extras[key],
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+  const state: HtmlCollectionState = {
+    getList,
+    childrenParentId,
+    protoCls,
+    shadow: null,
+    proxy: null,
+    cachedList: null,
+    cachedSeq: -1,
+    cachedNames: null,
+    cachedNamesSeq: -1,
+  };
+  htmlCollectionStates.set(target, state);
+  const proxy = new Proxy(target, htmlCollectionHandler);
+  state.proxy = proxy;
+  htmlCollectionStates.set(proxy, state);
+  return proxy;
+}
+
 /**
  * Creates a live HTMLCollection; contents refresh when the DOM mutation sequence changes.
  */
@@ -1027,46 +1074,23 @@ function makeHtmlCollection(
   protoCls?: HtmlCollectionProto,
   extras?: Record<string | symbol, unknown>,
 ): HtmlCollectionProxyTarget {
-  // The selected prototype preserves subclass `instanceof`. Keep the live
-  // getter in the WeakMap; a target property would leak into `ownKeys`.
-  const target = Object.create(
-    (protoCls || HtmlCollectionCls).prototype,
-  ) as HtmlCollectionProxyTarget;
-  htmlCollectionGetters.set(target, getList);
-  if (extras) {
-    for (const key of Reflect.ownKeys(extras)) {
-      Object.defineProperty(target, key, {
-        value: extras[key],
-        writable: false,
-        enumerable: false,
-        configurable: true,
-      });
-    }
-  }
-  const state: HtmlCollectionState = {
-    getList,
-    protoCls,
-    shadow: Object.create(null),
-    proxy: null,
-    cachedList: null,
-    cachedSeq: -1,
-    cachedNames: null,
-    cachedNamesSeq: -1,
-  };
-  htmlCollectionStates.set(target, state);
-  const proxy = new Proxy(target, htmlCollectionHandler);
-  state.proxy = proxy;
-  htmlCollectionGetters.set(proxy, getList);
-  return proxy;
+  return makeHtmlCollectionFromState(getList, -1, protoCls, extras);
+}
+
+// Element and Document `.children` share this id-based path so thousands of cached collections
+// do not allocate a closure and V8 context each.
+function makeChildrenCollection(parentId: number): HtmlCollectionProxyTarget {
+  return makeHtmlCollectionFromState(null, parentId);
 }
 
 // One record per collection, read by a handler every collection shares: a handler and its
 // trap closures per collection cost about 400 bytes, and pages keep thousands of `children`.
 interface HtmlCollectionState {
-  getList: () => Element[];
+  getList: (() => Element[]) | null;
+  childrenParentId: number;
   protoCls: HtmlCollectionProto | undefined;
-  // Expandos live apart so a property can shadow a live name added later.
-  shadow: Record<PropertyKey, unknown>;
+  // Expandos live apart so a property can shadow a live name added later; allocated on first write.
+  shadow: Record<PropertyKey, unknown> | null;
   proxy: HtmlCollectionProxyTarget | null;
   // Reused per mutation sequence so reads do not rerun childIds and the nodeFor wrapper walk.
   cachedList: Element[] | null;
@@ -1082,10 +1106,24 @@ function collectionState(target: object): HtmlCollectionState {
   return state;
 }
 
+function hasShadowProp(s: HtmlCollectionState, prop: PropertyKey): boolean {
+  return s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop);
+}
+
+function elementChildrenList(parentId: number): Element[] {
+  const ids = dom.elementChildIds(parentId);
+  const out: Element[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const n = elementFor(ids[i]);
+    if (n) out.push(n);
+  }
+  return out;
+}
+
 function memoGetList(s: HtmlCollectionState): Element[] {
   const curSeq = ksState().mutationSeq | 0;
   if (s.cachedList !== null && s.cachedSeq === curSeq) return s.cachedList;
-  s.cachedList = s.getList();
+  s.cachedList = s.getList !== null ? s.getList() : elementChildrenList(s.childrenParentId);
   s.cachedSeq = curSeq;
   return s.cachedList;
 }
@@ -1104,7 +1142,7 @@ function memoExposedNames(s: HtmlCollectionState, list: Element[]): string[] {
 function isVisibleName(s: HtmlCollectionState, t: object, prop: PropertyKey): prop is string {
   if (typeof prop !== "string") return false;
   if (isIndexKey(prop) && Number(prop) < 4294967295) return false;
-  if (Object.prototype.hasOwnProperty.call(s.shadow, prop) || prop in t) return false;
+  if (hasShadowProp(s, prop) || prop in t) return false;
   return memoExposedNames(s, memoGetList(s)).includes(prop);
 }
 
@@ -1112,7 +1150,7 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
   get(t, prop, receiver) {
     const s = collectionState(t);
     const isOwn = receiver === s.proxy;
-    if (isOwn && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
+    if (isOwn && s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
       return s.shadow[prop];
     }
     if (isOwn) {
@@ -1160,12 +1198,13 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
     if (typeof prop === "string" && memoExposedNames(s, memoGetList(s)).includes(prop)) {
       return false;
     }
+    if (s.shadow === null) s.shadow = Object.create(null) as Record<PropertyKey, unknown>;
     s.shadow[prop] = value;
     return true;
   },
   has(t, prop) {
     const s = collectionState(t);
-    if (Object.prototype.hasOwnProperty.call(s.shadow, prop)) return true;
+    if (hasShadowProp(s, prop)) return true;
     if (prop === "length") return true;
     if (isIndexKey(prop)) return Number(prop) < memoGetList(s).length;
     if (typeof prop === "string" && memoExposedNames(s, memoGetList(s)).includes(prop)) return true;
@@ -1173,7 +1212,7 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
   },
   deleteProperty(t, prop) {
     const s = collectionState(t);
-    if (Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
+    if (s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
       delete s.shadow[prop];
       return true;
     }
@@ -1203,7 +1242,10 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
       if (isVisibleName(s, t, n)) keys.push(n);
     }
     const seen = new Set(keys);
-    for (const k of [...Object.keys(s.shadow), ...Object.getOwnPropertyNames(t)]) {
+    const extras = s.shadow
+      ? [...Object.keys(s.shadow), ...Object.getOwnPropertyNames(t)]
+      : Object.getOwnPropertyNames(t);
+    for (const k of extras) {
       if (!seen.has(k)) {
         seen.add(k);
         keys.push(k);
@@ -1213,7 +1255,7 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
   },
   getOwnPropertyDescriptor(t, prop) {
     const s = collectionState(t);
-    if (Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
+    if (s.shadow !== null && Object.prototype.hasOwnProperty.call(s.shadow, prop)) {
       return {
         value: s.shadow[prop],
         writable: true,
@@ -1242,8 +1284,8 @@ const htmlCollectionHandler: ProxyHandler<HtmlCollectionProxyTarget> = {
 // https://dom.spec.whatwg.org/#interface-domtokenlist
 // Empty removals preserve an absent backing attribute.
 interface TokenListState {
-  read(): string | null;
-  write(value: string): void;
+  el: Element;
+  attr: string;
   // Undefined for lists without supported tokens (classList), whose
   // supports() throws.
   supported: ReadonlySet<string> | undefined;
@@ -1256,13 +1298,21 @@ function tokenListState(list: object): TokenListState {
   return state;
 }
 
+function readTokenAttr(state: TokenListState): string | null {
+  return state.el.hasAttribute(state.attr) ? state.el.getAttribute(state.attr) || "" : null;
+}
+
+function writeTokenAttr(state: TokenListState, value: string): void {
+  state.el.setAttribute(state.attr, value);
+}
+
 function tokensOf(list: object): string[] {
   const state = tokenListStates.get(list);
-  return state ? parseTokens(state.read()) : [];
+  return state ? parseTokens(readTokenAttr(state)) : [];
 }
 
 function writeTokens(state: TokenListState, tokens: string[]): void {
-  state.write(tokens.join(" "));
+  writeTokenAttr(state, tokens.join(" "));
 }
 
 const ASCII_WHITESPACE = /[\u0009\u000a\u000c\u000d\u0020]/;
@@ -1283,15 +1333,15 @@ class DOMTokenListCls implements Idl.DOMTokenList {
     return tokensOf(this).length;
   }
   get value() {
-    return tokenListState(this).read() || "";
+    return readTokenAttr(tokenListState(this)) || "";
   }
   set value(v: string) {
-    tokenListState(this).write(String(v ?? ""));
+    writeTokenAttr(tokenListState(this), String(v ?? ""));
   }
   add(...tokens: string[]) {
     const state = tokenListState(this);
     const validated = tokens.map((t) => validateToken(t, "add"));
-    const cur = parseTokens(state.read());
+    const cur = parseTokens(readTokenAttr(state));
     const seen = new Set(cur);
     for (const t of validated) {
       if (!seen.has(t)) {
@@ -1304,18 +1354,18 @@ class DOMTokenListCls implements Idl.DOMTokenList {
   remove(...tokens: string[]) {
     const state = tokenListState(this);
     const validated = new Set(tokens.map((t) => validateToken(t, "remove")));
-    const before = state.read();
+    const before = readTokenAttr(state);
     const after = parseTokens(before).filter((t) => !validated.has(t));
     // An absent attribute stays absent when no tokens remain; otherwise
     // the write also normalizes the serialization.
     // https://dom.spec.whatwg.org/#concept-dtl-update
-    if (state.read() === null && after.length === 0) return;
+    if (readTokenAttr(state) === null && after.length === 0) return;
     writeTokens(state, after);
   }
   toggle(token: string, force?: boolean) {
     const state = tokenListState(this);
     const v = validateToken(token, "toggle");
-    const cur = parseTokens(state.read());
+    const cur = parseTokens(readTokenAttr(state));
     const has = cur.includes(v);
     const want = typeof force === "boolean" ? force : !has;
     if (want && !has) {
@@ -1344,7 +1394,7 @@ class DOMTokenListCls implements Idl.DOMTokenList {
         "InvalidCharacterError",
       );
     }
-    const cur = parseTokens(state.read());
+    const cur = parseTokens(readTokenAttr(state));
     const idx = cur.indexOf(o);
     if (idx < 0) return false;
     // Replace in place; a later copy of newToken is dropped.
@@ -1360,7 +1410,7 @@ class DOMTokenListCls implements Idl.DOMTokenList {
     return supported.has(String(token).toLowerCase());
   }
   toString() {
-    return tokenListState(this).read() || "";
+    return readTokenAttr(tokenListState(this)) || "";
   }
 }
 // WebIDL iterable<DOMString>: WPT DOMTokenList-iteration checks that
@@ -4397,8 +4447,7 @@ function parseTokens(serialized: string | null): string[] {
   return out;
 }
 function readTokenList(target: DOMTokenListCls): string[] {
-  const { read } = tokenListState(target);
-  return parseTokens(read());
+  return parseTokens(readTokenAttr(tokenListState(target)));
 }
 
 const tokenListHandler: ProxyHandler<DOMTokenListCls> = {
@@ -4449,15 +4498,15 @@ const tokenListHandler: ProxyHandler<DOMTokenListCls> = {
 };
 
 function makeDOMTokenList(
-  read: () => string | null,
-  write: (value: string) => void,
+  el: Element,
+  attr: string,
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
   const target: DOMTokenListCls = Object.create(DOMTokenListCls.prototype);
   const proxy = new Proxy(target, tokenListHandler);
   // Both are registered: a prototype method runs on the proxy, and the
   // set trap runs the value setter on the target.
-  const state: TokenListState = { read, write, supported };
+  const state: TokenListState = { el, attr, supported };
   tokenListStates.set(target, state);
   tokenListStates.set(proxy, state);
   return proxy;
@@ -4798,6 +4847,7 @@ export {
   NamedNodeMapCls,
   makeNodeList,
   makeHtmlCollection,
+  makeChildrenCollection,
   makeDOMTokenList,
   makeNamedNodeMap,
   makeStyleSheetStub,

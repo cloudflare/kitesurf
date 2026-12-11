@@ -44,6 +44,7 @@ import {
   setNodePeek,
   setMakeNodeList,
   setMakeHtmlCollection,
+  setMakeChildrenCollection,
   setMakeDOMTokenList,
   setMakeNamedNodeMap,
   setCloneSteps,
@@ -60,6 +61,7 @@ import {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
+  applyNodeInfo,
 } from "./node-base.js";
 import { finalizeGeneratedInterfaces, finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 import { CSS_TYPED_OM_WEBIDL } from "./css-typed-om.webidl.generated.js";
@@ -147,6 +149,7 @@ import {
   NamedNodeMapCls,
   makeNodeList,
   makeHtmlCollection,
+  makeChildrenCollection,
   makeDOMTokenList,
   makeNamedNodeMap,
   scopedQuerySelector,
@@ -470,7 +473,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
         !cached._info ||
         cached._info.localName === info.localName;
       if (cachedType === info.nodeType && tagStable) {
-        cached._info = info;
+        applyNodeInfo(cached, info);
         cached._typeCheckSeq = ksState().mutationSeq | 0;
         cached._attrFlatCache = null;
         return cached;
@@ -630,6 +633,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   }
   setMakeNodeList(makeNodeList);
   setMakeHtmlCollection(makeHtmlCollection);
+  setMakeChildrenCollection(makeChildrenCollection);
   setMakeDOMTokenList(makeDOMTokenList);
   setMakeNamedNodeMap(makeNamedNodeMap);
   setCloneSteps(runCloneSteps, runCloneStepsDeep);
