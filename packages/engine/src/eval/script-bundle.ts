@@ -293,9 +293,20 @@ function buildClassicSegment(
           `__ks_state_local.markRenamed(${internal}, ${JSON.stringify(internal)}, ${JSON.stringify(name)}); `,
       )
       .join("");
-  edits.sort((a, b) => b.start - a.start || b.end - a.end);
-  for (const edit of edits) {
-    bodySource = bodySource.slice(0, edit.start) + edit.text + bodySource.slice(edit.end);
+  // Apply edits in one forward pass so large scripts with many top-level declarations do not
+  // allocate a full copy of `source` per edit.
+  if (edits.length > 0) {
+    edits.sort((a, b) => a.start - b.start || a.end - b.end);
+    const parts: string[] = [];
+    let cursor = 0;
+    for (const edit of edits) {
+      if (edit.start < cursor) continue;
+      if (edit.start > cursor) parts.push(source.slice(cursor, edit.start));
+      parts.push(edit.text);
+      cursor = edit.end;
+    }
+    if (cursor < source.length) parts.push(source.slice(cursor));
+    bodySource = parts.join("");
   }
   const liveVarNames = scan.varNames.filter((n) => !blockedNames.has(n));
   const predeclareHead =

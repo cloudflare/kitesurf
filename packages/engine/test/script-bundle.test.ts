@@ -395,6 +395,13 @@ describe("buildScriptBundle classic lexical accessors", () => {
     const bundle = buildScriptBundle([classic(body)]);
     expect(bundle.classicRegularSource).not.toContain('__ks_define_property(globalThis, "inner"');
   });
+  it("applies mixed var, lexical, function, and adjacent class edits in one pass", () => {
+    const body = "var a = 1;let b = 2;const c = 3;function fn(){return a+b+c;}class A{}class B{}";
+    const bundle = buildScriptBundle([classic(body)]);
+    const src = bundle.classicRegularSource!;
+    expect(src).toContain("    a = 1;var b = 2;var   c = 3;function __ks_fn0_fn()");
+    expect(src).toContain("A = class A{};B = class B{};");
+  });
 });
 
 describe("buildScriptBundle desynced scan", () => {
