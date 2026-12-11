@@ -79,6 +79,7 @@ it("preserves regex tag matches without rescanning unterminated openers", () => 
   for (const [name, regex] of cases) {
     for (const text of [
       `<${name}>a</${name}>b<${name} x=">">c</${name}>`,
+      `<${name.toUpperCase()}>a</${name.toUpperCase()}><${name}_x>y</${name}_x>`,
       `<!--<${name}>--><${name}s>x</${name}s><${name}>x</${name}\u00a0><${name}`,
     ]) {
       const spans = htmlTagSpans(text, name, name !== "meta");

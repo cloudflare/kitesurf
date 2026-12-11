@@ -8,8 +8,26 @@
 
 type HtmlTagName = "script" | "noscript" | "meta" | "astro-island";
 
-const WORD = /[A-Za-z0-9_]/;
 const SPACE = /\s/;
+
+function matchesAsciiLower(text: string, offset: number, lowerName: string): boolean {
+  if (offset + lowerName.length > text.length) return false;
+  for (let i = 0; i < lowerName.length; i++) {
+    const code = text.charCodeAt(offset + i);
+    const lower = code >= 0x41 && code <= 0x5a ? code | 0x20 : code;
+    if (lower !== lowerName.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function isAsciiWordChar(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f
+  );
+}
 
 /** End offset just past a `</name ...>` close tag at or after `from`, or -1 when there is none. */
 function closingTagEnd(text: string, name: HtmlTagName, from: number): number {
@@ -18,13 +36,13 @@ function closingTagEnd(text: string, name: HtmlTagName, from: number): number {
     const close = text.indexOf("<", cursor);
     if (close < 0) return -1;
     const closeNameEnd = close + 2 + name.length;
-    if (text[close + 1] !== "/" || text.slice(close + 2, closeNameEnd).toLowerCase() !== name) {
+    if (text.charCodeAt(close + 1) !== 0x2f || !matchesAsciiLower(text, close + 2, name)) {
       cursor = close + 1;
       continue;
     }
     let next = closeNameEnd;
     while (next < text.length && SPACE.test(text[next] ?? "")) next++;
-    if (text[next] === ">") return next + 1;
+    if (text.charCodeAt(next) === 0x3e) return next + 1;
     cursor = next;
   }
   return -1;
@@ -43,7 +61,10 @@ export function htmlTagSpans(
     if (start < 0) break;
     const endName = start + 1 + name.length;
     // A trailing word character means this is a longer name (`<scripts>`), like a `\b` boundary.
-    if (text.slice(start + 1, endName).toLowerCase() !== name || WORD.test(text[endName] ?? "")) {
+    if (
+      !matchesAsciiLower(text, start + 1, name) ||
+      (endName < text.length && isAsciiWordChar(text.charCodeAt(endName)))
+    ) {
       pos = start + 1;
       continue;
     }
