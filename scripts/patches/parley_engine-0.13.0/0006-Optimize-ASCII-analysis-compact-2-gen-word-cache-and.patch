@@ -1,0 +1,1971 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 11 Dec 2026 10:23:21 +0000
+Subject: [PATCH] Optimize ASCII analysis, compact 2-gen word cache, and
+ run-level shaping
+
+Move the 128-entry ICU ASCII CharInfo table into a process-global OnceLock,
+add an ASCII UAX #14 line-break table for non-editable layout, compact the
+word glyph cache into a bounded 2-generation flat arena with capacity caps
+on rotation and consistent release_scratch accounting, hoist per-run shaper
+plan lookups out of the word-miss closure, and track 1:1 LTR atoms for fast
+run shaping.
+---
+ src/analysis.rs          | 424 +++++++++++++++++++++++++++++++++++++++
+ src/analyzer.rs          |   3 +
+ src/lru_cache.rs         |  53 ++++-
+ src/shape/atom.rs        |  61 +++---
+ src/shape/cache.rs       |  63 ++++++
+ src/shape/data.rs        |  23 ++-
+ src/shape/shaped_text.rs | 142 +++++++++----
+ src/shape/shaper.rs      | 413 +++++++++++++++++++++++++++++++-------
+ src/shape/word_cache.rs  | 246 ++++++++++++++++++++++-
+ 9 files changed, 1267 insertions(+), 161 deletions(-)
+
+diff --git a/src/analysis.rs b/src/analysis.rs
+index 4ef6a02..f4b45d1 100644
+--- a/src/analysis.rs
++++ b/src/analysis.rs
+@@ -358,6 +358,30 @@ impl CharInfo {
+     const INLINE_OBJECT_MASK: u16 = 1 << Self::INLINE_OBJECT_SHIFT;
+     const DEFAULT_IGNORABLE_MASK: u16 = 1 << Self::DEFAULT_IGNORABLE_SHIFT;
+ 
++    #[inline(always)]
++    pub(crate) const fn with_soft_wrap(mut self) -> Self {
++        self.flags |= Self::SOFT_WRAP_OPPORTUNITY_MASK;
++        self
++    }
++
++    #[inline(always)]
++    pub(crate) const fn with_boundaries(
++        mut self,
++        is_grapheme_start: bool,
++        is_word_boundary: bool,
++        is_soft_wrap_opportunity: bool,
++    ) -> Self {
++        let mut flags = self.flags
++            & !(Self::GRAPHEME_START_MASK
++                | Self::WORD_BOUNDARY_MASK
++                | Self::SOFT_WRAP_OPPORTUNITY_MASK);
++        flags |= (is_grapheme_start as u16) << Self::GRAPHEME_START_SHIFT;
++        flags |= (is_word_boundary as u16) << Self::WORD_BOUNDARY_SHIFT;
++        flags |= (is_soft_wrap_opportunity as u16) << Self::SOFT_WRAP_OPPORTUNITY_SHIFT;
++        self.flags = flags;
++        self
++    }
++
+     fn new(
+         script: Script,
+         is_variation_selector: bool,
+@@ -673,6 +697,55 @@ pub(crate) fn analyze_text(
+         return;
+     }
+ 
++    // Fast path for printable ASCII (`0x20..=0x7E`): every byte is a single-byte grapheme start,
++    // no byte is a mandatory line break or triggers bidi resolution, and static properties come
++    // directly from `ascii_char_info_table()`.
++    let bytes = text.as_bytes();
++    let default_line_break = options.base_direction != BaseDirection::Rtl
++        && options.break_spaces.is_empty()
++        && options.inline_objects.is_empty()
++        && options.line_break_override.is_none()
++        && !options
++            .line_break
++            .iter()
++            .any(|(_, c)| c.line_break == LineBreak::Anywhere || c.word_break == WordBreak::BreakAll);
++
++    if options.skip_word_boundaries
++        && default_line_break
++        && try_fill_ascii_line_breaks(bytes, &mut analysis.info)
++    {
++        return;
++    }
++
++    let ascii_class = classify_ascii(bytes);
++    let is_printable_ascii = ascii_class != AsciiClass::NonPrintable;
++    if ascii_class == AsciiClass::SimpleWords && default_line_break {
++        analysis.info.reserve(bytes.len());
++        let ascii = ascii_char_info_table();
++        // 0 = space, 1 = alnum, 2 = simple trailing punct (`,` `.` `:` `;` `!` `?`).
++        let mut prev_kind = 0u8;
++        for (i, &b) in bytes.iter().enumerate() {
++            let kind = if b == b' ' {
++                0
++            } else if b.is_ascii_alphanumeric() {
++                1
++            } else {
++                2
++            };
++            // UAX #29: alnum stays joined (WB5/8/9/10), spaces stay joined (WB3d), and a single
++            // post-alnum `, . : ; ! ?` followed by space or EOT has word boundaries on both sides.
++            let is_word = i == 0 || kind != prev_kind;
++            // UAX #14: LB7 forbids breaking before SP, LB13 forbids breaking before IS/EX,
++            // and LB18 allows breaking after SP before alnum.
++            let is_soft_wrap = i > 0 && prev_kind == 0 && kind != 0;
++            analysis
++                .info
++                .push(ascii[b as usize].with_boundaries(true, is_word, is_soft_wrap));
++            prev_kind = kind;
++        }
++        return;
++    }
++
+     // Line boundaries (word break naming refers to the line boundary determination config).
+     //
+     // This breaks text into sequences with similar line boundary config (part of style
+@@ -719,6 +792,118 @@ pub(crate) fn analyze_text(
+         }
+     }
+ 
++    // General printable-ASCII fast path: skips grapheme segmentation, ICU4X per-char property
++    // trie lookups, mandatory-linebreak checks, and bidi resolution (when base direction != RTL).
++    if is_printable_ascii {
++        if options.skip_word_boundaries
++            && options.base_direction != BaseDirection::Rtl
++            && options.break_spaces.is_empty()
++            && options.line_break_override.is_none()
++            && !options
++                .line_break
++                .iter()
++                .any(|(_, config)| config.line_break == LineBreak::Anywhere)
++        {
++            let ascii = ascii_char_info_table();
++            analysis.info.reserve(bytes.len());
++            analysis
++                .info
++                .extend(bytes.iter().map(|&b| ascii[b as usize]));
++            for &pos in line_boundary_positions.iter() {
++                analysis.info[pos] = analysis.info[pos].with_soft_wrap();
++            }
++            if !options.inline_objects.is_empty() {
++                mark_inline_objects(text, options, data_sources, &mut analysis.info);
++            }
++            return;
++        }
++
++        let word_segmenter = data_sources.word_segmenter();
++        let word_segmenter = word_segmenter.as_borrowed();
++        let mut wb_iter = word_segmenter.segment_str(text).peekable();
++        let mut lb_iter = line_boundary_positions.iter().copied().peekable();
++        let mut prev_char = None;
++        let mut prev_prev_char = None;
++        let mut prev_is_break_space = false;
++        let mut break_spaces_iter = options.break_spaces.iter().peekable();
++        let mut break_anywhere_iter = options
++            .line_break
++            .iter()
++            .filter(|(_, config)| config.line_break == LineBreak::Anywhere)
++            .map(|(range, _)| range)
++            .peekable();
++
++        analysis.info.reserve(bytes.len());
++        let ascii = ascii_char_info_table();
++        for (byte_pos, &b) in bytes.iter().enumerate() {
++            let is_word = wb_iter.next_if_eq(&byte_pos).is_some();
++            let is_icu_line = lb_iter.next_if_eq(&byte_pos).is_some();
++
++            while break_spaces_iter
++                .peek()
++                .is_some_and(|range| range.end <= byte_pos)
++            {
++                _ = break_spaces_iter.next();
++            }
++            let after_break_space = prev_is_break_space;
++            prev_is_break_space = b == b' '
++                && break_spaces_iter
++                    .peek()
++                    .is_some_and(|range| range.contains(&byte_pos));
++
++            while break_anywhere_iter
++                .peek()
++                .is_some_and(|range| range.end <= byte_pos)
++            {
++                _ = break_anywhere_iter.next();
++            }
++            let is_break_anywhere = break_anywhere_iter
++                .peek()
++                .is_some_and(|range| range.contains(&byte_pos));
++
++            let ch = b as char;
++            let mut is_soft_wrap = if is_break_anywhere {
++                prev_char.is_some()
++            } else {
++                is_icu_line || after_break_space
++            };
++            if let (Some(prev), Some(lb_override)) = (prev_char, options.line_break_override)
++                && let Some(forced) = lb_override(LineBreakContext {
++                    before_before: prev_prev_char,
++                    before: prev,
++                    after: ch,
++                })
++            {
++                is_soft_wrap = forced;
++            }
++
++            prev_prev_char = prev_char;
++            prev_char = Some(ch);
++
++            analysis
++                .info
++                .push(ascii[b as usize].with_boundaries(true, is_word, is_soft_wrap));
++        }
++
++        if !options.inline_objects.is_empty() {
++            mark_inline_objects(text, options, data_sources, &mut analysis.info);
++        }
++
++        if options.base_direction == BaseDirection::Rtl {
++            analyzer.bidi.resolve(
++                text.chars().map(|ch| {
++                    let bidi_class = data_sources.properties(ch).bidi_class();
++                    let bracket = data_sources.brackets().get(ch);
++                    (ch, (bidi_class, bracket))
++                }),
++                options.base_direction,
++            );
++            core::mem::swap(&mut analysis.levels, &mut analyzer.bidi.levels);
++            analysis.paragraph_level = analyzer.bidi.base_level();
++        }
++        return;
++    }
++
+     // Collect boundary byte positions compactly
+     let word_segmenter = data_sources.word_segmenter();
+     let word_segmenter = word_segmenter.as_borrowed();
+@@ -899,6 +1084,244 @@ pub(crate) fn analyze_text(
+     }
+ }
+ 
++#[cfg(feature = "std")]
++#[inline]
++fn ascii_char_info_table() -> &'static [CharInfo; 128] {
++    static TABLE: std::sync::OnceLock<[CharInfo; 128]> = std::sync::OnceLock::new();
++    TABLE.get_or_init(build_ascii_char_info)
++}
++
++#[cfg(not(feature = "std"))]
++fn ascii_char_info_table() -> [CharInfo; 128] {
++    build_ascii_char_info()
++}
++
++fn build_ascii_char_info() -> [CharInfo; 128] {
++    let data_sources = AnalysisDataSources::new(None);
++    core::array::from_fn(|byte| {
++        let ch = byte as u8 as char;
++        let properties = data_sources.properties(ch);
++        let script = properties.script();
++        let general_category = properties.general_category();
++        CharInfo::new(
++            script,
++            properties.is_variation_selector(),
++            properties.is_regional_indicator(),
++            general_category == GeneralCategory::Control,
++            properties.is_emoji_or_pictograph(),
++            contributes_to_shaping(general_category, script),
++            false,
++            true,
++            false,
++            false,
++            properties.is_emoji(),
++            properties.is_emoji_presentation(),
++            properties.is_emoji_modifier(),
++            properties.is_emoji_modifier_base(),
++            properties.is_default_ignorable(),
++        )
++    })
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum AsciiClass {
++    NonPrintable,
++    Printable,
++    /// `[A-Za-z0-9 ]`, plus single trailing/post-alnum `,` `.` `:` `;` `!` `?` followed by
++    /// space or end-of-text (where UAX #14 and UAX #29 rules are closed-form).
++    SimpleWords,
++}
++
++/// Single-pass UAX #14 line-break fast path for common printable ASCII when callers do not need
++/// UAX #29 word boundaries. Bails out cleanly (clearing `out`) on any byte whose break rules
++/// depend on broader context (quotes, `+`/`$`/`%`/`\`, or non-ASCII).
++#[inline]
++fn try_fill_ascii_line_breaks(bytes: &[u8], out: &mut Vec<CharInfo>) -> bool {
++    const SP: u8 = 0;
++    const AL: u8 = 1;
++    const NU: u8 = 2;
++    const IS: u8 = 3; // , . : ;
++    const EX: u8 = 4; // ! ? }
++    const CP: u8 = 5; // ) ]
++    const OP: u8 = 6; // ( [ {
++    const HY: u8 = 7; // -
++    const SY: u8 = 8; // /
++    const BAIL: u8 = 9;
++
++    const TABLE: [u8; 128] = {
++        let mut t = [BAIL; 128];
++        t[b' ' as usize] = SP;
++        let mut b = b'A';
++        while b <= b'Z' {
++            t[b as usize] = AL;
++            b += 1;
++        }
++        b = b'a';
++        while b <= b'z' {
++            t[b as usize] = AL;
++            b += 1;
++        }
++        b = b'0';
++        while b <= b'9' {
++            t[b as usize] = NU;
++            b += 1;
++        }
++        t[b'_' as usize] = AL;
++        t[b'<' as usize] = AL;
++        t[b'=' as usize] = AL;
++        t[b'>' as usize] = AL;
++        t[b'~' as usize] = AL;
++        t[b'^' as usize] = AL;
++        t[b'@' as usize] = AL;
++        t[b'#' as usize] = AL;
++        t[b'&' as usize] = AL;
++        t[b'*' as usize] = AL;
++        t[b'`' as usize] = AL;
++        t[b',' as usize] = IS;
++        t[b'.' as usize] = IS;
++        t[b':' as usize] = IS;
++        t[b';' as usize] = IS;
++        t[b'!' as usize] = EX;
++        t[b'?' as usize] = EX;
++        t[b'}' as usize] = EX;
++        t[b')' as usize] = CP;
++        t[b']' as usize] = CP;
++        t[b'(' as usize] = OP;
++        t[b'[' as usize] = OP;
++        t[b'{' as usize] = OP;
++        t[b'-' as usize] = HY;
++        t[b'/' as usize] = SY;
++        t
++    };
++
++    // Quick scan first so bailouts never touch `out` or waste a reservation.
++    for &b in bytes {
++        if b >= 128 || TABLE[b as usize] == BAIL {
++            return false;
++        }
++    }
++
++    let ascii = ascii_char_info_table();
++    out.reserve(bytes.len());
++    // `after_sp`: previous byte was SP and not inside LB14 `OP SP*`.
++    let mut after_sp = false;
++    // `in_op_sp`: immediately after OP (possibly followed by spaces) — LB14 forbids break.
++    let mut in_op_sp = false;
++    let mut prev_kind = BAIL;
++    for (i, &b) in bytes.iter().enumerate() {
++        let kind = TABLE[b as usize];
++        let is_soft_wrap = if i == 0 {
++            false
++        } else {
++            match kind {
++                SP | IS | EX | CP | SY => false,
++                AL => {
++                    after_sp
++                        || matches!(prev_kind, EX | HY | SY)
++                }
++                NU => {
++                    after_sp || prev_kind == EX
++                }
++                OP => {
++                    after_sp || matches!(prev_kind, IS | EX | CP | HY | SY)
++                }
++                HY => after_sp,
++                _ => false,
++            }
++        };
++        let info = if is_soft_wrap {
++            ascii[b as usize].with_soft_wrap()
++        } else {
++            ascii[b as usize]
++        };
++        out.push(info);
++        match kind {
++            SP => {
++                after_sp = !in_op_sp;
++            }
++            OP => {
++                after_sp = false;
++                in_op_sp = true;
++            }
++            _ => {
++                after_sp = false;
++                in_op_sp = false;
++            }
++        }
++        prev_kind = kind;
++    }
++    true
++}
++
++#[inline(always)]
++fn is_simple_trailing_punct(b: u8) -> bool {
++    matches!(b, b',' | b'.' | b':' | b';' | b'!' | b'?')
++}
++
++#[inline(always)]
++fn step_simple_words(prev_kind: &mut u8, b: u8) -> bool {
++    if b == b' ' {
++        *prev_kind = 0;
++        true
++    } else if b.is_ascii_alphanumeric() {
++        if *prev_kind == 2 {
++            return false;
++        }
++        *prev_kind = 1;
++        true
++    } else if *prev_kind == 1 && is_simple_trailing_punct(b) {
++        *prev_kind = 2;
++        true
++    } else {
++        false
++    }
++}
++
++/// Single-pass SWAR classifier for ASCII text spans (`0x20..=0x7E` vs simple alnum/space/punct).
++/// Processes 8 bytes per word without cross-byte carries or borrows.
++#[inline]
++fn classify_ascii(bytes: &[u8]) -> AsciiClass {
++    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
++    const LO_BOUND: u64 = 0x2020_2020_2020_2020;
++    const ADD_ONE: u64 = 0x0101_0101_0101_0101;
++
++    let mut chunks = bytes.chunks_exact(8);
++    let mut simple_words = true;
++    // Track previous byte kind when checking `simple_words`:
++    // 0 = start/space, 1 = alnum, 2 = simple punct (next byte MUST be space or EOT).
++    let mut prev_kind = 0u8;
++    for chunk in &mut chunks {
++        let w = u64::from_ne_bytes(chunk.try_into().unwrap());
++        // Reject any byte >= 0x80, < 0x20, or == 0x7F in one word operation.
++        let non_printable =
++            (w | !((w | HIGH_BITS).wrapping_sub(LO_BOUND)) | w.wrapping_add(ADD_ONE)) & HIGH_BITS;
++        if non_printable != 0 {
++            return AsciiClass::NonPrintable;
++        }
++        if simple_words {
++            for &b in chunk {
++                if !step_simple_words(&mut prev_kind, b) {
++                    simple_words = false;
++                    break;
++                }
++            }
++        }
++    }
++    for &b in chunks.remainder() {
++        if !(0x20..=0x7E).contains(&b) {
++            return AsciiClass::NonPrintable;
++        }
++        if simple_words && !step_simple_words(&mut prev_kind, b) {
++            simple_words = false;
++        }
++    }
++    if simple_words {
++        AsciiClass::SimpleWords
++    } else {
++        AsciiClass::Printable
++    }
++}
++
+ /// Mark the inline objects of `text` in `info` (see [`AnalysisOptions::inline_objects`]).
+ ///
+ /// We assume inline objects are rare relative to normal text, so we make the choice to patch the
+@@ -1002,6 +1425,7 @@ fn mark_inline_objects(
+     }
+ }
+ 
++
+ // For `unicode-bidi: plaintext`, split at UAX#9 class-B
+ // paragraph separators and run P2/P3 first-strong per segment.
+ //
+diff --git a/src/analyzer.rs b/src/analyzer.rs
+index 6c5bdfc..c6f216e 100644
+--- a/src/analyzer.rs
++++ b/src/analyzer.rs
+@@ -142,6 +142,9 @@ pub struct AnalysisOptions<'a> {
+     /// [css-atomic-inline]: https://www.w3.org/TR/css-display-3/#atomic-inline
+     /// [uax-14-lb20]: https://unicode.org/reports/tr14/#LB20
+     pub inline_objects: &'a [InlineObject],
++
++    /// Skip UAX #29 word-boundary segmentation when callers only need line breaking and shaping.
++    pub skip_word_boundaries: bool,
+ }
+ 
+ /// An inline object in the source text, see [`AnalysisOptions::inline_objects`].
+diff --git a/src/lru_cache.rs b/src/lru_cache.rs
+index 3cf00c9..ab00598 100644
+--- a/src/lru_cache.rs
++++ b/src/lru_cache.rs
+@@ -38,26 +38,62 @@ impl<ID, T> LruCache<ID, T> {
+     where
+         K: Equivalent<ID> + Into<ID>,
+     {
+-        let index = self.find_entry(id, make_data);
++        let index = self.entry_index(id, make_data);
++        &self.entries[index].data
++    }
++
++    /// Like [`Self::entry`], returning the stable slot index for repeat reads
++    /// within the same run without repeating the key scan.
++    pub(crate) fn entry_index<K>(&mut self, id: K, make_data: impl FnOnce() -> T) -> usize
++    where
++        K: Equivalent<ID> + Into<ID>,
++    {
++        let index = self.find_entry_evicting(id, make_data, |_| {});
+         self.epoch += 1;
+-        let entry = &mut self.entries[index];
+-        entry.epoch = self.epoch;
+-        &entry.data
++        self.entries[index].epoch = self.epoch;
++        index
++    }
++
++    #[inline(always)]
++    pub(crate) fn get_by_index(&self, index: usize) -> &T {
++        &self.entries[index].data
+     }
+ 
+-    /// Like [`Self::entry`], but returns a mutable reference.
+-    pub(crate) fn entry_mut<K>(&mut self, id: K, make_data: impl FnOnce() -> T) -> &mut T
++    /// Like [`Self::entry`], returning a mutable reference and invoking `on_evict`
++    /// with the previous value if an LRU entry is replaced.
++    pub(crate) fn entry_mut_evicting<K>(
++        &mut self,
++        id: K,
++        make_data: impl FnOnce() -> T,
++        on_evict: impl FnOnce(&T),
++    ) -> &mut T
+     where
+         K: Equivalent<ID> + Into<ID>,
+     {
+-        let index = self.find_entry(id, make_data);
++        let index = self.find_entry_evicting(id, make_data, on_evict);
+         self.epoch += 1;
+         let entry = &mut self.entries[index];
+         entry.epoch = self.epoch;
+         &mut entry.data
+     }
+ 
+-    fn find_entry<K>(&mut self, id: K, make_data: impl FnOnce() -> T) -> usize
++    /// Removes and returns the least-recently-used entry's value, if any.
++    pub(crate) fn evict_lru(&mut self) -> Option<T> {
++        let min_idx = self
++            .entries
++            .iter()
++            .enumerate()
++            .min_by_key(|(_, e)| e.epoch)?
++            .0;
++        Some(self.entries.swap_remove(min_idx).data)
++    }
++
++    fn find_entry_evicting<K>(
++        &mut self,
++        id: K,
++        make_data: impl FnOnce() -> T,
++        on_evict: impl FnOnce(&T),
++    ) -> usize
+     where
+         K: Equivalent<ID> + Into<ID>,
+     {
+@@ -82,6 +118,7 @@ impl<ID, T> LruCache<ID, T> {
+             });
+         } else {
+             let entry = &mut self.entries[lowest_index];
++            on_evict(&entry.data);
+             entry.epoch = epoch;
+             entry.id = id.into();
+             entry.data = make_data();
+diff --git a/src/shape/atom.rs b/src/shape/atom.rs
+index c991564..b80a231 100644
+--- a/src/shape/atom.rs
++++ b/src/shape/atom.rs
+@@ -55,6 +55,20 @@ pub struct ShapedSlice<'a> {
+ }
+ 
+ impl<'a> ShapedSlice<'a> {
++    /// True when every cluster `i` in the shaped text maps 1:1 to character `i` and starts a
++    /// grapheme, so each cluster is a single-character [`Atom`].
++    #[inline(always)]
++    pub fn is_one_to_one_atoms(&self) -> bool {
++        self.index.is_one_to_one_atoms && self.characters.len() == self.shaped_clusters.len()
++    }
++
++    /// The character slice of the full shaped text (indexed by cluster index when
++    /// [`Self::is_one_to_one_atoms`] is true).
++    #[inline(always)]
++    pub fn all_characters(&self) -> &'a [Character] {
++        self.characters
++    }
++
+     /// The character range of this slice.
+     ///
+     /// This indexes into [`Self::characters`].
+@@ -184,14 +198,17 @@ impl<'a> ShapedSlice<'a> {
+     ///
+     /// If `chars` is empty, this is the empty range at the byte position of `chars.start`; see
+     /// [`Self::text_byte_at`].
++    #[inline]
+     pub fn text_byte_range(&self, chars: Range<u32>) -> Range<usize> {
+         if chars.is_empty() {
+             let pos = self.text_byte_at(chars.start);
+             return pos..pos;
+         }
+-        let first = self.char_byte_range(chars.start);
++        let start = self
++            .index
++            .char_byte_start(self.characters, chars.start as usize) as usize;
+         let last = self.char_byte_range(chars.end - 1);
+-        first.start..last.end
++        start..last.end
+     }
+ 
+     /// The byte range in the source text of the character at `char_idx`.
+@@ -293,7 +310,7 @@ impl<'a> ShapedSlice<'a> {
+                 || self.shaped_clusters[cluster as usize].is_grapheme_start(),
+             "cluster is not an atom boundary"
+         );
+-        Atoms::new(*self, cluster, self.cluster_boundary_char(cluster))
++        Atoms::new(*self, cluster)
+     }
+ 
+     /// The character boundary in front of the shaped cluster at `cluster_idx`, which may be one
+@@ -499,19 +516,12 @@ pub struct Atoms<'a> {
+ 
+     /// The gap we're pointing at.
+     cluster_idx: u32,
+-
+-    /// The character boundary at `cluster_idx`.
+-    char_idx: u32,
+ }
+ 
+ impl<'a> Atoms<'a> {
+     #[inline(always)]
+-    fn new(slice: ShapedSlice<'a>, cluster_idx: u32, char_idx: u32) -> Self {
+-        Self {
+-            slice,
+-            cluster_idx,
+-            char_idx,
+-        }
++    fn new(slice: ShapedSlice<'a>, cluster_idx: u32) -> Self {
++        Self { slice, cluster_idx }
+     }
+ 
+     /// Get the atom logically preceding the cursor.
+@@ -532,12 +542,9 @@ impl<'a> Atoms<'a> {
+             advance += self.slice.shaped_clusters[idx as usize].advance;
+         }
+         self.cluster_idx = idx;
+-        let char_end = self.char_idx;
+-        self.char_idx = self.slice.cluster_chars_start(idx);
+         Some(Atom {
+             slice: self.slice,
+             clusters: (idx, end),
+-            chars: (self.char_idx, char_end),
+             advance,
+         })
+     }
+@@ -570,12 +577,9 @@ impl<'a> Iterator for Atoms<'a> {
+             idx += 1;
+         }
+         self.cluster_idx = idx;
+-        let char_start = self.char_idx;
+-        self.char_idx = self.slice.cluster_boundary_char(idx);
+         Some(Atom {
+             slice: self.slice,
+             clusters: (start, idx),
+-            chars: (char_start, self.char_idx),
+             advance,
+         })
+     }
+@@ -595,9 +599,6 @@ pub struct Atom<'a> {
+     /// The clusters this atom spans inside [`ShapedSlice::shaped_clusters`].
+     clusters: (u32, u32),
+ 
+-    /// The characters this atom spans inside [`ShapedSlice::characters`].
+-    chars: (u32, u32),
+-
+     advance: f32,
+ }
+ impl<'a> Atom<'a> {
+@@ -605,8 +606,10 @@ impl<'a> Atom<'a> {
+     ///
+     /// You can use [`ShapedSlice::text_byte_range`] to turn this into a byte range of the source
+     /// text.
++    #[inline]
+     pub fn char_range(&self) -> Range<u32> {
+-        self.chars.0..self.chars.1
++        self.slice.cluster_boundary_char(self.clusters.0)
++            ..self.slice.cluster_boundary_char(self.clusters.1)
+     }
+ 
+     /// The [`Character`]s from the underlying [`ShapedSlice`] this atom spans.
+@@ -651,9 +654,7 @@ impl<'a> Atom<'a> {
+     /// Whether there is a soft wrap opportunity logically before this atom.
+     #[inline(always)]
+     pub fn is_soft_wrap_opportunity_before(&self) -> bool {
+-        self.slice.characters[self.chars.0 as usize]
+-            .flags
+-            .is_soft_wrap_opportunity()
++        self.slice.shaped_clusters[self.clusters.0 as usize].is_soft_wrap_opportunity_before()
+     }
+ 
+     /// Whether the text can be broken logically before this atom without reshaping.
+@@ -686,7 +687,8 @@ impl<'a> Atom<'a> {
+     /// [`ShapedSlice::grapheme_continues_before`].
+     #[inline]
+     pub fn grapheme_continues_before(&self) -> bool {
+-        !self.slice.characters[self.chars.0 as usize].is_grapheme_start()
++        let start = self.slice.cluster_boundary_char(self.clusters.0);
++        !self.slice.characters[start as usize].is_grapheme_start()
+     }
+ 
+     /// Whether this atom's grapheme continues after the atom's last character.
+@@ -695,20 +697,21 @@ impl<'a> Atom<'a> {
+     /// [`ShapedSlice::grapheme_continues_after`].
+     #[inline]
+     pub fn grapheme_continues_after(&self) -> bool {
++        let end = self.slice.cluster_boundary_char(self.clusters.1);
+         self.slice
+             .characters
+-            .get(self.chars.1 as usize)
++            .get(end as usize)
+             .is_some_and(|character| !character.is_grapheme_start())
+     }
+ 
+     /// Get a cursor to walk atoms, starting logically before this atom.
+     pub fn cursor_before(&self) -> Atoms<'a> {
+-        Atoms::new(self.slice, self.clusters.0, self.chars.0)
++        Atoms::new(self.slice, self.clusters.0)
+     }
+ 
+     /// Get a cursor to walk atoms, starting logically after this atom.
+     pub fn cursor_after(&self) -> Atoms<'a> {
+-        Atoms::new(self.slice, self.clusters.1, self.chars.1)
++        Atoms::new(self.slice, self.clusters.1)
+     }
+ }
+ 
+diff --git a/src/shape/cache.rs b/src/shape/cache.rs
+index 65f6cc9..eda3701 100644
+--- a/src/shape/cache.rs
++++ b/src/shape/cache.rs
+@@ -170,3 +170,66 @@ impl<'a> From<ShapePlanKey<'a>> for ShapePlanId {
+         }
+     }
+ }
++
++pub(crate) struct MetricsId {
++    font_blob_id: u64,
++    font_index: u32,
++    font_size_bits: u32,
++    synthesis: fontique::Synthesis,
++    variations: Option<Box<[FontVariation]>>,
++}
++
++pub(crate) struct MetricsKey<'a> {
++    font_blob_id: u64,
++    font_index: u32,
++    font_size_bits: u32,
++    synthesis: &'a fontique::Synthesis,
++    variations: Option<&'a [FontVariation]>,
++}
++
++impl<'a> MetricsKey<'a> {
++    #[inline(always)]
++    pub(crate) const fn new(
++        font_blob_id: u64,
++        font_index: u32,
++        font_size: f32,
++        synthesis: &'a fontique::Synthesis,
++        variations: &'a [FontVariation],
++    ) -> Self {
++        Self {
++            font_blob_id,
++            font_index,
++            font_size_bits: font_size.to_bits(),
++            synthesis,
++            variations: if variations.is_empty() {
++                None
++            } else {
++                Some(variations)
++            },
++        }
++    }
++}
++
++impl<'a> Equivalent<MetricsId> for MetricsKey<'a> {
++    #[inline(always)]
++    fn equivalent(&self, key: &MetricsId) -> bool {
++        self.font_blob_id == key.font_blob_id
++            && self.font_index == key.font_index
++            && self.font_size_bits == key.font_size_bits
++            && *self.synthesis == key.synthesis
++            && self.variations == key.variations.as_deref()
++    }
++}
++
++impl<'a> From<MetricsKey<'a>> for MetricsId {
++    #[inline(always)]
++    fn from(key: MetricsKey<'a>) -> Self {
++        Self {
++            font_blob_id: key.font_blob_id,
++            font_index: key.font_index,
++            font_size_bits: key.font_size_bits,
++            synthesis: *key.synthesis,
++            variations: key.variations.map(|v| v.to_vec().into()),
++        }
++    }
++}
+diff --git a/src/shape/data.rs b/src/shape/data.rs
+index a06a75f..bedceba 100644
+--- a/src/shape/data.rs
++++ b/src/shape/data.rs
+@@ -354,6 +354,8 @@ pub(crate) struct ShapedIndex {
+     /// Log2 of the clusters per block: `CLUSTER_SHIFT`, or 0 once a delta overflowed.
+     cluster_shift: u8,
+     char_mode: CharBytes,
++    /// True while every pushed cluster `i` starts at character `i` and begins a grapheme.
++    pub(crate) is_one_to_one_atoms: bool,
+ }
+ 
+ impl Default for ShapedIndex {
+@@ -366,6 +368,7 @@ impl Default for ShapedIndex {
+             text_byte_end: 0,
+             cluster_shift: CLUSTER_SHIFT,
+             char_mode: CharBytes::OneByte,
++            is_one_to_one_atoms: true,
+         }
+     }
+ }
+@@ -379,6 +382,7 @@ impl ShapedIndex {
+         self.text_byte_end = 0;
+         self.cluster_shift = CLUSTER_SHIFT;
+         self.char_mode = CharBytes::OneByte;
++        self.is_one_to_one_atoms = true;
+     }
+ 
+     pub(crate) fn shrink_to_fit(&mut self) {
+@@ -386,7 +390,7 @@ impl ShapedIndex {
+         self.char_bytes.shrink_to_fit();
+     }
+ 
+-    #[inline]
++    #[inline(always)]
+     pub(crate) fn push_cluster(
+         &mut self,
+         clusters: &mut Vec<ShapedCluster>,
+@@ -395,6 +399,9 @@ impl ShapedIndex {
+     ) {
+         cluster.flags = cluster.flags.with_chars_delta(0);
+         let index = clusters.len();
++        if chars_start != index as u32 || !cluster.is_grapheme_start() {
++            self.is_one_to_one_atoms = false;
++        }
+         if index == 0 {
+             self.first_cluster_chars = chars_start;
+         } else if index & ((1 << self.cluster_shift) - 1) == 0 {
+@@ -440,6 +447,20 @@ impl ShapedIndex {
+             + clusters[index].flags.chars_delta()
+     }
+ 
++    #[inline]
++    pub(crate) fn can_batch_one_byte(&self, current_len: usize, first_byte: u32) -> bool {
++        self.char_mode == CharBytes::OneByte && (current_len == 0 || first_byte == self.text_byte_end)
++    }
++
++    #[inline]
++    pub(crate) fn record_one_byte_batch(&mut self, current_len: usize, first_byte: u32, count: u32) {
++        debug_assert!(self.can_batch_one_byte(current_len, first_byte));
++        if current_len == 0 {
++            self.first_char_byte = first_byte;
++        }
++        self.text_byte_end = first_byte + count;
++    }
++
+     #[inline]
+     #[expect(clippy::cast_possible_truncation, reason = "`len_utf8` is at most 4")]
+     pub(crate) fn push_char(
+diff --git a/src/shape/shaped_text.rs b/src/shape/shaped_text.rs
+index 1711a3a..6fbf87d 100644
+--- a/src/shape/shaped_text.rs
++++ b/src/shape/shaped_text.rs
+@@ -106,7 +106,7 @@ impl FontMetrics {
+         ))
+     }
+ 
+-    fn from_skrifa_metrics(metrics: &skrifa::metrics::Metrics, font_size: f32) -> Self {
++    pub(crate) fn from_skrifa_metrics(metrics: &skrifa::metrics::Metrics, font_size: f32) -> Self {
+         // Default values from HarfBuzz: https://github.com/harfbuzz/harfbuzz/blob/12ee77ee00514c442bcd28f9aa9d56b708c37382/src/hb-ot-metrics.cc#L355-L372
+         let fallback_decoration_size = font_size / 18.0;
+ 
+@@ -177,9 +177,11 @@ impl ShapedText {
+     /// This speculatively reserves capacity for `additional_chars` more clusters and glyphs.
+     #[inline]
+     pub(crate) fn reserve(&mut self, additional_chars: usize) {
+-        self.characters.reserve(additional_chars);
+-        self.shaped_clusters.reserve(additional_chars);
+-        self.glyphs.reserve(additional_chars);
++        self.characters.reserve_exact(additional_chars);
++        self.shaped_clusters.reserve_exact(additional_chars);
++        // Single-glyph clusters store their glyph inline, so `self.glyphs` stays empty for
++        // nearly every paragraph; skipping speculative reservation avoids malloc + shrink_to_fit
++        // churn on every build.
+     }
+ 
+     /// Clear the result while retaining capacity.
+@@ -389,6 +391,8 @@ impl ShapedText {
+         font: &FontInstance,
+         glyphs: &[RawGlyph],
+         normalized_coords: &[harfrust::font::NormalizedCoord],
++        units_per_em: f32,
++        font_metrics: FontMetrics,
+     ) {
+         debug_assert_eq!(
+             range.char_range.len(),
+@@ -418,23 +422,13 @@ impl ShapedText {
+             .position(|f| f == font)
+             .unwrap_or_else(|| {
+                 let index = self.fonts.len();
++                if index == 0 {
++                    self.fonts.reserve_exact(1);
++                }
+                 self.fonts.push(font.clone());
+                 index
+             });
+ 
+-        let metrics = {
+-            let font = &self.fonts[font_index];
+-            let font_ref =
+-                skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).unwrap();
+-            skrifa::metrics::Metrics::new(
+-                &font_ref,
+-                skrifa::prelude::Size::new(options.font_size),
+-                normalized_coords,
+-            )
+-        };
+-        let units_per_em = metrics.units_per_em as f32;
+-        let font_metrics = FontMetrics::from_skrifa_metrics(&metrics, options.font_size);
+-
+         // `HarfRust` returns glyphs in visual order, so we need to process them as such while
+         // maintaining logical ordering of clusters.
+ 
+@@ -443,26 +437,59 @@ impl ShapedText {
+ 
+         // Push all characters.
+         let characters_start = self.characters.len();
+-        for (((byte_offset, ch), info), style_index) in text[range.byte_range.clone()]
+-            .char_indices()
+-            .zip(&char_info[range.char_range.clone()])
+-            .zip(&char_style_indices[range.char_range.clone()])
++        let run_slice = &text[range.byte_range.clone()];
++        let run_char_info = &char_info[range.char_range.clone()];
++        let run_style_indices = &char_style_indices[range.char_range.clone()];
++        let base_byte = range.byte_range.start as u32;
++        if run_slice.len() == run_char_info.len()
++            && self.index.can_batch_one_byte(characters_start, base_byte)
+         {
+-            let character = Character {
+-                style_index: *style_index,
+-                whitespace: Whitespace::from_char(ch),
+-                flags: CharacterFlags::new(
+-                    ch,
+-                    info.is_word_boundary(),
+-                    info.is_soft_wrap_opportunity(),
+-                    info.is_default_ignorable(),
+-                )
+-                .with_inline_object(info.is_inline_object())
+-                .with_grapheme_start(info.is_grapheme_start()),
+-            };
+-            let byte_start = (range.byte_range.start + byte_offset) as u32;
+             self.index
+-                .push_char(&mut self.characters, character, byte_start);
++                .record_one_byte_batch(characters_start, base_byte, run_slice.len() as u32);
++            self.characters.extend(
++                run_slice
++                    .as_bytes()
++                    .iter()
++                    .zip(run_char_info)
++                    .zip(run_style_indices)
++                    .map(|((&b, &info), &style_index)| {
++                        let ch = b as char;
++                        Character {
++                            style_index,
++                            whitespace: Whitespace::from_char(ch),
++                            flags: CharacterFlags::new(
++                                ch,
++                                info.is_word_boundary(),
++                                info.is_soft_wrap_opportunity(),
++                                info.is_default_ignorable(),
++                            )
++                            .with_inline_object(info.is_inline_object())
++                            .with_grapheme_start(info.is_grapheme_start()),
++                        }
++                    }),
++            );
++        } else {
++            for (((byte_offset, ch), &info), &style_index) in run_slice
++                .char_indices()
++                .zip(run_char_info)
++                .zip(run_style_indices)
++            {
++                let character = Character {
++                    style_index,
++                    whitespace: Whitespace::from_char(ch),
++                    flags: CharacterFlags::new(
++                        ch,
++                        info.is_word_boundary(),
++                        info.is_soft_wrap_opportunity(),
++                        info.is_default_ignorable(),
++                    )
++                    .with_inline_object(info.is_inline_object())
++                    .with_grapheme_start(info.is_grapheme_start()),
++                };
++                let byte_start = base_byte + byte_offset as u32;
++                self.index
++                    .push_char(&mut self.characters, character, byte_start);
++            }
+         }
+         // TODO: we force a grapheme break at the start of an item, as itemization could have split
+         // a grapheme into two. Ideally, grapheme segmentation would be reset at item boundaries
+@@ -473,7 +500,47 @@ impl ShapedText {
+         }
+ 
+         let glyphs_start = self.glyphs.len();
+-        if segment.bidi_level.is_ltr() {
++        let run_char_len = range.char_range.len();
++        if segment.bidi_level.is_ltr()
++            && !self.has_safe_to_concat_flags
++            && glyphs.len() == run_char_len
++            && glyphs.iter().enumerate().all(|(i, g)| {
++                g.cluster == i as u32 && g.x_offset == 0 && g.y_offset == 0
++            })
++        {
++            let run_chars = &self.characters[characters_start..characters_start + run_char_len];
++            let glyphs_len = glyphs_start as u32;
++            for (i, (g, first_character)) in glyphs.iter().zip(run_chars.iter()).enumerate() {
++                let is_newline = first_character.whitespace == Whitespace::Newline;
++                let is_inline_object = first_character.flags.is_inline_object();
++                let (glyph_offset, glyph_len, inline_glyph, advance) =
++                    if is_newline || is_inline_object {
++                        (glyphs_len, 0, false, 0.)
++                    } else {
++                        (g.id, 1, true, (g.x_advance as f32) * scale_factor)
++                    };
++                let shaped_cluster = ShapedCluster {
++                    flags: ShapedClusterFlags::new(glyph_len)
++                        .with_grapheme_start(first_character.is_grapheme_start())
++                        .with_safe_to_break_before(!g.unsafe_to_break())
++                        .with_safe_to_concat_before(false)
++                        .with_inline_glyph(inline_glyph)
++                        .with_inline_object(is_inline_object)
++                        .with_first_char(
++                            first_character.flags.is_soft_wrap_opportunity(),
++                            first_character.whitespace,
++                            first_character.flags.is_default_ignorable(),
++                        ),
++                    glyph_offset,
++                    advance,
++                };
++                self.index.push_cluster(
++                    &mut self.shaped_clusters,
++                    shaped_cluster,
++                    (characters_start + i) as u32,
++                );
++            }
++        } else if segment.bidi_level.is_ltr() {
+             process_shaped_clusters(
+                 &mut self.index,
+                 &mut self.shaped_clusters,
+@@ -508,6 +575,9 @@ impl ShapedText {
+ 
+         let shaped_clusters_range = shaped_clusters_start as u32..self.shaped_clusters.len() as u32;
+ 
++        if self.runs.is_empty() {
++            self.runs.reserve_exact(1);
++        }
+         self.runs.push(ShapedRun {
+             range,
+             font_size: options.font_size,
+diff --git a/src/shape/shaper.rs b/src/shape/shaper.rs
+index 333ac29..45cc494 100644
+--- a/src/shape/shaper.rs
++++ b/src/shape/shaper.rs
+@@ -3,6 +3,7 @@
+ 
+ //! Shaping of text.
+ 
++use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ use core::mem;
+ use core::ops::Range;
+@@ -11,7 +12,7 @@ use linebender_resource_handle::{Blob, FontData};
+ use parlance::{FontFeature, FontVariation, Language};
+ 
+ use crate::{
+-    Analysis, CharInfo, ShapedText,
++    Analysis, CharInfo, FontMetrics, ShapedText,
+     itemize::{Item, Segment, TextRange},
+     lru_cache::LruCache,
+     shape::{
+@@ -94,14 +95,22 @@ impl From<FontInstanceRef<'_>> for FontInstance {
+     }
+ }
+ 
++struct CachedMetrics {
++    normalized_coords: Box<[harfrust::font::NormalizedCoord]>,
++    units_per_em: f32,
++    metrics: FontMetrics,
++}
++
+ /// Reusable scratch to shape text using [`Self::shape_text`].
+ pub struct Shaper {
+     shape_data_cache: LruCache<cache::ShapeDataKey, harfrust::Font>,
+     shape_instance_cache: LruCache<cache::ShapeInstanceId, harfrust::Font>,
+     shape_plan_cache: LruCache<cache::ShapePlanId, harfrust::ShapePlan>,
++    metrics_cache: LruCache<cache::MetricsId, Option<CachedMetrics>>,
+     /// How each font's shaping can see spaces, `None` when words of it cannot be reused.
+     space_sensitive_cache: LruCache<cache::ShapeDataKey, Option<SpaceSensitive>>,
+     word_cache: LruCache<cache::ShapePlanId, WordGlyphs>,
++    word_cache_total_words: usize,
+     buffer: harfrust::Buffer,
+     features: Vec<harfrust::Feature>,
+     char_cluster: CharCluster,
+@@ -109,17 +118,21 @@ pub struct Shaper {
+     pieces: Vec<Piece>,
+ }
+ 
+-const MAX_WORD_CACHES: usize = 8;
++const MAX_WORD_CACHES: usize = 48;
+ 
+ impl Default for Shaper {
+     fn default() -> Self {
+-        const MAX_ENTRIES: usize = 16;
++        const MAX_ENTRIES: usize = 32;
++        const MAX_PLAN_ENTRIES: usize = 64;
++        const MAX_METRICS_ENTRIES: usize = 64;
+         Self {
+             shape_data_cache: LruCache::new(MAX_ENTRIES),
+             shape_instance_cache: LruCache::new(MAX_ENTRIES),
+-            shape_plan_cache: LruCache::new(MAX_ENTRIES),
++            shape_plan_cache: LruCache::new(MAX_PLAN_ENTRIES),
++            metrics_cache: LruCache::new(MAX_METRICS_ENTRIES),
+             space_sensitive_cache: LruCache::new(MAX_ENTRIES),
+             word_cache: LruCache::new(MAX_WORD_CACHES),
++            word_cache_total_words: 0,
+             buffer: harfrust::Buffer::new(),
+             features: Vec::new(),
+             char_cluster: CharCluster::default(),
+@@ -129,6 +142,49 @@ impl Default for Shaper {
+     }
+ }
+ 
++fn compute_cached_metrics(
++    font: &FontInstance,
++    font_size: f32,
++    variations: &[FontVariation],
++    shape_data_cache: &mut LruCache<cache::ShapeDataKey, harfrust::Font>,
++    shape_instance_cache: &mut LruCache<cache::ShapeInstanceId, harfrust::Font>,
++) -> Option<CachedMetrics> {
++    let base_font = shape_data_cache.entry(
++        cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
++        || {
++            let (data, _) = font.font.data.clone().into_raw_parts();
++            harfrust::Font::new(data, font.font.index).unwrap()
++        },
++    );
++    let instance = shape_instance_cache.entry(
++        cache::ShapeInstanceKey::new(
++            font.font.data.id(),
++            font.font.index,
++            &font.synthesis,
++            Some(variations),
++        ),
++        || {
++            base_font
++                .instance_builder()
++                .variations(variations_iter(&font.synthesis, variations))
++                .build()
++        },
++    );
++    let normalized_coords: Box<[harfrust::font::NormalizedCoord]> =
++        instance.normalized_coords().into();
++    let font_ref = skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index).ok()?;
++    let metrics = skrifa::metrics::Metrics::new(
++        &font_ref,
++        skrifa::prelude::Size::new(font_size),
++        &*normalized_coords,
++    );
++    Some(CachedMetrics {
++        normalized_coords,
++        units_per_em: metrics.units_per_em as f32,
++        metrics: FontMetrics::from_skrifa_metrics(&metrics, font_size),
++    })
++}
++
+ /// A maximal stretch of a run that is all U+0020 spaces or has none, relative to the run.
+ #[derive(Clone, Debug)]
+ struct Piece {
+@@ -143,10 +199,39 @@ impl core::fmt::Debug for Shaper {
+ }
+ 
+ impl Shaper {
++    /// Returns cached font metrics for `(font, font_size, variations)`.
++    pub fn font_metrics(
++        &mut self,
++        font: &FontInstance,
++        font_size: f32,
++        variations: &[FontVariation],
++    ) -> Option<FontMetrics> {
++        let cached = self.metrics_cache.entry(
++            cache::MetricsKey::new(
++                font.font.data.id(),
++                font.font.index,
++                font_size,
++                &font.synthesis,
++                variations,
++            ),
++            || {
++                compute_cached_metrics(
++                    font,
++                    font_size,
++                    variations,
++                    &mut self.shape_data_cache,
++                    &mut self.shape_instance_cache,
++                )
++            },
++        );
++        cached.as_ref().map(|m| m.metrics)
++    }
++
+     /// Drop transient shaping scratch and cached shaped words while keeping font-table,
+     /// shape-plan, and space-sensitivity caches warm across resolves.
+     pub fn release_scratch(&mut self) {
+         self.word_cache = LruCache::new(MAX_WORD_CACHES);
++        self.word_cache_total_words = 0;
+         self.buffer = harfrust::Buffer::new();
+         self.features = Vec::new();
+         self.glyphs = Vec::new();
+@@ -338,29 +423,28 @@ fn shape_segment(
+ 
+     // Shape a run of the segment with a single font, appending it to `shaped_text`.
+     let mut shape_run = |font: &FontInstance, range: TextRange| {
+-        // Create harfrust font instance
+-        let base_font = scx.shape_data_cache.entry(
+-            cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
+-            || {
+-                let (data, _) = font.font.data.clone().into_raw_parts();
+-                // TODO: How do we want to handle errors like this?
+-                harfrust::Font::new(data, font.font.index).unwrap()
+-            },
+-        );
+-        let instance = scx.shape_instance_cache.entry(
+-            cache::ShapeInstanceKey::new(
++        let cached_metrics = scx.metrics_cache.entry(
++            cache::MetricsKey::new(
+                 font.font.data.id(),
+                 font.font.index,
++                options.font_size,
+                 &font.synthesis,
+-                Some(options.variations),
++                options.variations,
+             ),
+             || {
+-                base_font
+-                    .instance_builder()
+-                    .variations(variations_iter(&font.synthesis, options.variations))
+-                    .build()
++                compute_cached_metrics(
++                    font,
++                    options.font_size,
++                    options.variations,
++                    &mut scx.shape_data_cache,
++                    &mut scx.shape_instance_cache,
++                )
+             },
+         );
++        let (normalized_coords, units_per_em, font_metrics) = match cached_metrics.as_ref() {
++            Some(m) => (&m.normalized_coords[..], m.units_per_em, m.metrics),
++            None => (&[][..], 1000.0, FontMetrics::fallback(options.font_size)),
++        };
+ 
+         let plan_key = || {
+             cache::ShapePlanKey::new(
+@@ -370,28 +454,73 @@ fn shape_segment(
+                 hb_script,
+                 language.clone(),
+                 &scx.features,
+-                instance.normalized_coords(),
++                normalized_coords,
+             )
+         };
+-        let shaper_plan = scx.shape_plan_cache.entry(plan_key(), || {
+-            harfrust::ShapePlan::new(
+-                instance,
+-                direction,
+-                Some(hb_script),
+-                language.as_ref(),
+-                &scx.features,
+-            )
+-        });
+ 
+         let buffer_flags = if shaped_text.has_safe_to_concat_flags {
+             harfrust::BufferFlags::PRODUCE_UNSAFE_TO_CONCAT
+         } else {
+             harfrust::BufferFlags::empty()
+         };
++        let shape_data_cache = &mut scx.shape_data_cache;
++        let shape_instance_cache = &mut scx.shape_instance_cache;
++        let shape_plan_cache = &mut scx.shape_plan_cache;
++        let buffer = &mut scx.buffer;
++        let features = &scx.features;
++        let mut resolved_plan: Option<(usize, usize)> = None;
++
+         let mut shape =
+             |byte_range: Range<usize>, cluster_base: u32, glyphs: &mut Vec<RawGlyph>| {
++                let (inst_idx, plan_idx) = *resolved_plan.get_or_insert_with(|| {
++                    let base_font = shape_data_cache.entry(
++                        cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
++                        || {
++                            let (data, _) = font.font.data.clone().into_raw_parts();
++                            harfrust::Font::new(data, font.font.index).unwrap()
++                        },
++                    );
++                    let inst_idx = shape_instance_cache.entry_index(
++                        cache::ShapeInstanceKey::new(
++                            font.font.data.id(),
++                            font.font.index,
++                            &font.synthesis,
++                            Some(options.variations),
++                        ),
++                        || {
++                            base_font
++                                .instance_builder()
++                                .variations(variations_iter(&font.synthesis, options.variations))
++                                .build()
++                        },
++                    );
++                    let instance = shape_instance_cache.get_by_index(inst_idx);
++                    let plan_idx = shape_plan_cache.entry_index(
++                        cache::ShapePlanKey::new(
++                            font.font.data.id(),
++                            font.font.index,
++                            direction,
++                            hb_script,
++                            language.clone(),
++                            features,
++                            instance.normalized_coords(),
++                        ),
++                        || {
++                            harfrust::ShapePlan::new(
++                                instance,
++                                direction,
++                                Some(hb_script),
++                                language.as_ref(),
++                                features,
++                            )
++                        },
++                    );
++                    (inst_idx, plan_idx)
++                });
++                let instance = shape_instance_cache.get_by_index(inst_idx);
++                let shaper_plan = shape_plan_cache.get_by_index(plan_idx);
++
+                 // Prepare harfrust buffer
+-                let buffer = &mut scx.buffer;
+                 buffer.clear();
+                 buffer.set_cluster_level(harfrust::ClusterLevel::MonotoneCharacters);
+                 buffer.set_flags(buffer_flags);
+@@ -401,13 +530,6 @@ fn shape_segment(
+                 buffer.reserve(run_text.len());
+                 #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
+                 for (i, ch) in run_text.chars().enumerate() {
+-                    // Ensure that each cluster's index matches the index into `infos`. This is
+-                    // required for efficient cluster lookup within `data.rs`.
+-                    //
+-                    // In other words, instead of using `buffer.push_str`, which iterates `run_text`
+-                    // with `char_indices`, push each char individually via `.chars` with a cluster
+-                    // index that matches its `infos` counterpart. This allows us to lookup `infos`
+-                    // via cluster index in `data.rs`.
+                     buffer.push(ch.into(), cluster_base + i as u32);
+                 }
+ 
+@@ -422,7 +544,7 @@ fn shape_segment(
+                     buffer,
+                     HarfShapeOptions::new()
+                         .plan(Some(shaper_plan))
+-                        .features(&scx.features)
++                        .features(features)
+                         .point_size(Some(options.point_size)),
+                 )
+                 .expect("buffer direction and script match the shape plan");
+@@ -437,7 +559,16 @@ fn shape_segment(
+ 
+         let mut glyphs = mem::take(&mut scx.glyphs);
+         glyphs.clear();
+-        let sensitive = if by_words && text[range.byte_range.clone()].contains(' ') {
++        let run_text = &text[range.byte_range.clone()];
++        let has_space = contains_ascii_space(run_text.as_bytes());
++        let bounded_by_space_or_edge = (range.byte_range.start == 0
++            || text.as_bytes()[range.byte_range.start - 1] == b' ')
++            && (range.byte_range.end == text.len()
++                || text.as_bytes()[range.byte_range.end] == b' ');
++        let sensitive = if by_words
++            && (has_space
++                || (bounded_by_space_or_edge && run_text.len() <= word_cache::MAX_WORD_BYTES))
++        {
+             scx.space_sensitive_cache
+                 .entry(
+                     cache::ShapeDataKey::new(font.font.data.id(), font.font.index),
+@@ -455,21 +586,52 @@ fn shape_segment(
+             None
+         };
+         if let Some(sensitive) = sensitive {
+-            split_into_pieces(
+-                &text[range.byte_range.clone()],
+-                &char_info[range.char_range.clone()],
+-                &mut scx.pieces,
+-            );
+-            let words = scx.word_cache.entry_mut(plan_key(), WordGlyphs::default);
+-            shape_by_words(
+-                &text[range.byte_range.clone()],
+-                range.byte_range.start,
+-                &scx.pieces,
+-                sensitive,
+-                words,
+-                &mut glyphs,
+-                &mut shape,
++            const MAX_TOTAL_WORDS: usize = 16384;
++            let total_words = &mut scx.word_cache_total_words;
++            let words = scx.word_cache.entry_mut_evicting(
++                plan_key(),
++                WordGlyphs::default,
++                |evicted| {
++                    *total_words = total_words.saturating_sub(evicted.len());
++                },
+             );
++            let prev_len = words.len();
++            if !has_space {
++                if !words.extend_glyphs(run_text, 0, &mut glyphs) {
++                    shape(range.byte_range.clone(), 0, &mut glyphs);
++                    if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last())
++                        && first.cluster == 0
++                        && !sensitive.contains(&first.id)
++                        && !sensitive.contains(&last.id)
++                    {
++                        words.insert(run_text, &glyphs);
++                    }
++                }
++            } else {
++                split_into_pieces(
++                    run_text,
++                    &char_info[range.char_range.clone()],
++                    &mut scx.pieces,
++                );
++                shape_by_words(
++                    run_text,
++                    range.byte_range.start,
++                    &scx.pieces,
++                    sensitive,
++                    words,
++                    &mut glyphs,
++                    &mut shape,
++                );
++            }
++            *total_words = total_words.saturating_sub(prev_len) + words.len();
++            while scx.word_cache_total_words > MAX_TOTAL_WORDS {
++                let Some(evicted) = scx.word_cache.evict_lru() else {
++                    scx.word_cache_total_words = 0;
++                    break;
++                };
++                scx.word_cache_total_words =
++                    scx.word_cache_total_words.saturating_sub(evicted.len());
++            }
+         } else {
+             shape(range.byte_range.clone(), 0, &mut glyphs);
+         }
+@@ -484,7 +646,9 @@ fn shape_segment(
+             char_style_indices,
+             font,
+             &glyphs,
+-            instance.normalized_coords(),
++            normalized_coords,
++            units_per_em,
++            font_metrics,
+         );
+         scx.glyphs = glyphs;
+     };
+@@ -494,21 +658,70 @@ fn shape_segment(
+     let mut run: Option<(FontInstance, TextRange)> = None;
+     let mut run_is_inline_object = false;
+ 
++    // Fast path for printable-ASCII segments: each byte is a single-char non-emoji grapheme and
++    // cannot be a U+FFFC inline object, so font selection runs once per style slice.
++    let mut fallback_offset = 0;
++    if segment_text.len() == segment_char_info.len()
++        && is_all_printable_ascii(segment_text.as_bytes())
++    {
++        let seg_bytes = segment_text.as_bytes();
++        let mut pos = 0;
++        let mut all_covered = true;
++        while pos < seg_bytes.len() {
++            let style_index = segment_char_style_indices[pos];
++            let start = pos;
++            pos += scan_same_style_u16(&segment_char_style_indices[pos..], style_index);
++            if let Some(font) =
++                select_font.select_ascii_run(segment, options, style_index, &seg_bytes[start..pos])
++            {
++                let slice_range = TextRange {
++                    byte_range: (text_range.start + start)..(text_range.start + pos),
++                    char_range: (char_range.start + start)..(char_range.start + pos),
++                };
++                if let Some((run_font, run_range)) = &mut run
++                    && run_font.as_ref() == font
++                {
++                    run_range.byte_range.end = slice_range.byte_range.end;
++                    run_range.char_range.end = slice_range.char_range.end;
++                } else {
++                    if let Some((run_font, run_range)) = run.take() {
++                        shape_run(&run_font, run_range);
++                    }
++                    run = Some((font.into(), slice_range));
++                }
++            } else {
++                fallback_offset = start;
++                all_covered = false;
++                break;
++            }
++        }
++        if all_covered {
++            if let Some((run_font, run_range)) = run {
++                shape_run(&run_font, run_range);
++            }
++            return Ok(());
++        }
++    }
++
++    let rem_text = &segment_text[fallback_offset..];
++    let rem_char_info = &segment_char_info[fallback_offset..];
++    let rem_char_style_indices = &segment_char_style_indices[fallback_offset..];
++
+     // The segment's characters with their analysis data and style indices.
+-    let mut chars = segment_text
++    let mut chars = rem_text
+         .chars()
+-        .zip(segment_char_info)
+-        .zip(segment_char_style_indices)
++        .zip(rem_char_info)
++        .zip(rem_char_style_indices)
+         .map(|((ch, &info), &style_index)| (ch, info, style_index));
+ 
+     // The lengths of the segment's graphemes in characters.
+-    let grapheme_lengths = segment_char_info
++    let grapheme_lengths = rem_char_info
+         .chunk_by(|_, info| !info.is_grapheme_start())
+         .map(<[_]>::len);
+ 
+     // The end of the previous grapheme.
+-    let mut byte_end = text_range.start;
+-    let mut char_end = char_range.start;
++    let mut byte_end = text_range.start + fallback_offset;
++    let mut char_end = char_range.start + fallback_offset;
+ 
+     for grapheme_length in grapheme_lengths {
+         let (byte_start, char_start) = (byte_end, char_end);
+@@ -555,10 +768,49 @@ fn shape_segment(
+     Ok(())
+ }
+ 
++#[inline]
++fn is_all_printable_ascii(bytes: &[u8]) -> bool {
++    bytes.iter().all(|&b| (0x20..=0x7E).contains(&b))
++}
++
++#[inline]
++fn scan_same_style_u16(styles: &[u16], target: u16) -> usize {
++    let mut i = 1;
++    while i < styles.len() && styles[i] == target {
++        i += 1;
++    }
++    i
++}
++
++#[inline]
++fn contains_ascii_space(bytes: &[u8]) -> bool {
++    bytes.contains(&b' ')
++}
++
+ /// Split a run where it changes between spaces and other text, keeping graphemes whole: a mark on
+ /// a space stays in the space's piece.
+ fn split_into_pieces(run_text: &str, char_info: &[CharInfo], pieces: &mut Vec<Piece>) {
+     pieces.clear();
++    let bytes = run_text.as_bytes();
++    if bytes.len() == char_info.len() {
++        let mut start = 0usize;
++        let mut in_spaces = bytes.first() == Some(&b' ');
++        for (i, &b) in bytes.iter().enumerate() {
++            if (b == b' ') != in_spaces {
++                pieces.push(Piece {
++                    bytes: start..i,
++                    chars: start as u32..i as u32,
++                });
++                start = i;
++                in_spaces = !in_spaces;
++            }
++        }
++        pieces.push(Piece {
++            bytes: start..bytes.len(),
++            chars: start as u32..bytes.len() as u32,
++        });
++        return;
++    }
+     let mut start = 0;
+     let mut char_start = 0;
+     let mut char_index = 0;
+@@ -600,20 +852,20 @@ fn shape_by_words(
+     let mut previous_piece_start = 0;
+     let mut piece_index = 0;
+     while piece_index < pieces.len() {
+-        if let Some(cached) = words.get(text_of(&pieces[piece_index])) {
+-            let base = pieces[piece_index].chars.start;
+-            previous_piece_start = glyphs.len();
+-            glyphs.extend(cached.iter().map(|glyph| RawGlyph {
+-                cluster: glyph.cluster + base,
+-                ..*glyph
+-            }));
++        let prev_len = glyphs.len();
++        if words.extend_glyphs(
++            text_of(&pieces[piece_index]),
++            pieces[piece_index].chars.start,
++            glyphs,
++        ) {
++            previous_piece_start = prev_len;
+             piece_index += 1;
+             continue;
+         }
+ 
+         // The unseen pieces up to the next seen one, then one seen piece on each side.
+         let mut unseen_end = piece_index + 1;
+-        while unseen_end < pieces.len() && words.get(text_of(&pieces[unseen_end])).is_none() {
++        while unseen_end < pieces.len() && !words.contains(text_of(&pieces[unseen_end])) {
+             unseen_end += 1;
+         }
+         let span_start = if piece_index > 0 {
+@@ -684,14 +936,7 @@ fn remember_pieces(
+         if word.len() > word_cache::MAX_WORD_BYTES || space_sensitive {
+             continue;
+         }
+-        let word_glyphs: Vec<RawGlyph> = glyphs[range]
+-            .iter()
+-            .map(|glyph| RawGlyph {
+-                cluster: glyph.cluster - piece.chars.start,
+-                ..*glyph
+-            })
+-            .collect();
+-        words.insert(word, &word_glyphs);
++        words.insert_shifted(word, &glyphs[range], piece.chars.start);
+     }
+ }
+ 
+@@ -739,4 +984,18 @@ pub trait FontSelector {
+         options: &ShapeOptions<'_>,
+         cluster: &mut CharCluster,
+     ) -> Option<FontInstanceRef<'_>>;
++
++    /// Optional fast path for a contiguous printable-ASCII (`0x20..=0x7E`) slice with uniform
++    /// `style_index`. Return `Some(font)` only if `font` maps every byte in `bytes` identically
++    /// to calling [`Self::select_font`] for each byte; returning `None` falls back to per-cluster
++    /// selection.
++    fn select_ascii_run(
++        &mut self,
++        _segment: &Segment,
++        _options: &ShapeOptions<'_>,
++        _style_index: u16,
++        _bytes: &[u8],
++    ) -> Option<FontInstanceRef<'_>> {
++        None
++    }
+ }
+diff --git a/src/shape/word_cache.rs b/src/shape/word_cache.rs
+index de6c13e..ed44fe6 100644
+--- a/src/shape/word_cache.rs
++++ b/src/shape/word_cache.rs
+@@ -11,9 +11,9 @@
+ //! space. Those glyphs are listed as space-sensitive: a word that begins or ends with one is never
+ //! reused, and every word is shaped next to its neighbouring pieces, so the space is there.
+ 
+-use alloc::boxed::Box;
+ use alloc::vec::Vec;
+-use hashbrown::{HashMap, HashSet};
++use core::hash::BuildHasher;
++use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
+ use skrifa::raw::{
+     FontRef, ReadError, TableProvider,
+     tables::{
+@@ -81,26 +81,252 @@ impl RawGlyph {
+ /// Words longer than this are rare enough that caching them costs more than it saves.
+ pub(crate) const MAX_WORD_BYTES: usize = 48;
+ 
+-/// Distinct words kept per font and shaping options; the cache restarts once it fills.
+-const MAX_WORDS: usize = 2048;
++/// Compact lossless representation of a cached word glyph (10 B vs 24 B for `RawGlyph`).
++/// Words whose glyph fields exceed these ranges are simply left uncached.
++#[derive(Clone, Copy)]
++pub(crate) struct CachedGlyph {
++    id: u16,
++    x_advance: i16,
++    x_offset: i16,
++    y_offset: i16,
++    cluster: u8,
++    flags: u8,
++}
++
++impl CachedGlyph {
++    #[inline]
++    fn try_from_raw(raw: RawGlyph, cluster_base: u32) -> Option<Self> {
++        Some(Self {
++            id: u16::try_from(raw.id).ok()?,
++            x_advance: i16::try_from(raw.x_advance).ok()?,
++            x_offset: i16::try_from(raw.x_offset).ok()?,
++            y_offset: i16::try_from(raw.y_offset).ok()?,
++            cluster: u8::try_from(raw.cluster.checked_sub(cluster_base)?).ok()?,
++            flags: raw.flags,
++        })
++    }
++
++    #[inline]
++    pub(crate) fn to_raw(self, cluster_base: u32) -> RawGlyph {
++        RawGlyph {
++            id: u32::from(self.id),
++            cluster: u32::from(self.cluster) + cluster_base,
++            x_advance: i32::from(self.x_advance),
++            x_offset: i32::from(self.x_offset),
++            y_offset: i32::from(self.y_offset),
++            flags: self.flags,
++        }
++    }
++}
++
++/// Distinct words kept per generation before rotating to the previous generation.
++const MAX_GEN_WORDS: usize = 2048;
++
++#[derive(Clone, Copy)]
++struct WordEntry {
++    text_start: u32,
++    text_len: u16,
++    glyph_start: u32,
++    glyph_len: u16,
++}
++
++#[derive(Default)]
++struct WordGen {
++    entries: HashTable<WordEntry>,
++    text: Vec<u8>,
++    glyphs: Vec<CachedGlyph>,
++}
++
++impl WordGen {
++    #[inline]
++    fn get_with_hash(&self, bytes: &[u8], hash: u64) -> Option<&[CachedGlyph]> {
++        let entry = self.entries.find(hash, |e| {
++            let start = e.text_start as usize;
++            let end = start + e.text_len as usize;
++            &self.text[start..end] == bytes
++        })?;
++        let gs = entry.glyph_start as usize;
++        let ge = gs + entry.glyph_len as usize;
++        Some(&self.glyphs[gs..ge])
++    }
++
++    #[inline]
++    fn contains(&self, bytes: &[u8], hash: u64) -> bool {
++        self.entries
++            .find(hash, |e| {
++                let start = e.text_start as usize;
++                let end = start + e.text_len as usize;
++                &self.text[start..end] == bytes
++            })
++            .is_some()
++    }
++
++    #[inline]
++    fn clear(&mut self) {
++        self.entries.clear();
++        self.text.clear();
++        self.glyphs.clear();
++        if self.text.capacity() > 16 * 1024 {
++            self.text.shrink_to(16 * 1024);
++        }
++        if self.glyphs.capacity() > 4096 {
++            self.glyphs.shrink_to(4096);
++        }
++    }
++
++    #[inline]
++    fn can_fit(&self, bytes_len: usize, glyphs_len: usize) -> bool {
++        self.entries.len() < MAX_GEN_WORDS
++            && self.text.len().saturating_add(bytes_len) <= u32::MAX as usize
++            && self.glyphs.len().saturating_add(glyphs_len) <= u32::MAX as usize
++    }
++
++    fn insert_cached(
++        &mut self,
++        hasher: &DefaultHashBuilder,
++        bytes: &[u8],
++        hash: u64,
++        cached: &[CachedGlyph],
++    ) {
++        let text_start = self.text.len() as u32;
++        let glyph_start = self.glyphs.len() as u32;
++        let text_len = bytes.len() as u16;
++        let glyph_len = cached.len() as u16;
++        self.text.extend_from_slice(bytes);
++        self.glyphs.extend_from_slice(cached);
++        let text = &self.text;
++        self.entries.insert_unique(
++            hash,
++            WordEntry {
++                text_start,
++                text_len,
++                glyph_start,
++                glyph_len,
++            },
++            |e| {
++                let start = e.text_start as usize;
++                let end = start + e.text_len as usize;
++                hasher.hash_one(&text[start..end])
++            },
++        );
++    }
++
++    fn try_insert_raw(
++        &mut self,
++        hasher: &DefaultHashBuilder,
++        bytes: &[u8],
++        hash: u64,
++        glyphs: &[RawGlyph],
++        cluster_base: u32,
++    ) {
++        let glyph_start = self.glyphs.len();
++        self.glyphs.reserve(glyphs.len());
++        for &g in glyphs {
++            let Some(cg) = CachedGlyph::try_from_raw(g, cluster_base) else {
++                self.glyphs.truncate(glyph_start);
++                return;
++            };
++            self.glyphs.push(cg);
++        }
++        let text_start = self.text.len() as u32;
++        let text_len = bytes.len() as u16;
++        let glyph_len = glyphs.len() as u16;
++        self.text.extend_from_slice(bytes);
++        let text = &self.text;
++        self.entries.insert_unique(
++            hash,
++            WordEntry {
++                text_start,
++                text_len,
++                glyph_start: glyph_start as u32,
++                glyph_len,
++            },
++            |e| {
++                let start = e.text_start as usize;
++                let end = start + e.text_len as usize;
++                hasher.hash_one(&text[start..end])
++            },
++        );
++    }
++}
+ 
+ /// The glyphs of the words shaped with one font and one set of shaping options.
+ #[derive(Default)]
+ pub(crate) struct WordGlyphs {
+-    words: HashMap<Box<str>, Box<[RawGlyph]>>,
++    hasher: DefaultHashBuilder,
++    cur: WordGen,
++    prev: WordGen,
+ }
+ 
+ impl WordGlyphs {
+-    pub(crate) fn get(&self, word: &str) -> Option<&[RawGlyph]> {
+-        self.words.get(word).map(|glyphs| &**glyphs)
++    #[inline]
++    pub(crate) fn len(&self) -> usize {
++        self.cur.entries.len() + self.prev.entries.len()
++    }
++
++    #[inline]
++    pub(crate) fn contains(&self, word: &str) -> bool {
++        let bytes = word.as_bytes();
++        let hash = self.hasher.hash_one(bytes);
++        self.cur.contains(bytes, hash)
++            || (!self.prev.entries.is_empty() && self.prev.contains(bytes, hash))
++    }
++
++    #[inline]
++    pub(crate) fn extend_glyphs(
++        &mut self,
++        word: &str,
++        cluster_base: u32,
++        out: &mut Vec<RawGlyph>,
++    ) -> bool {
++        let bytes = word.as_bytes();
++        let hash = self.hasher.hash_one(bytes);
++        if let Some(cached) = self.cur.get_with_hash(bytes, hash) {
++            out.extend(cached.iter().map(|g| g.to_raw(cluster_base)));
++            return true;
++        }
++        if self.prev.entries.is_empty() {
++            return false;
++        }
++        let Some(prev_glyphs) = self.prev.get_with_hash(bytes, hash) else {
++            return false;
++        };
++        out.extend(prev_glyphs.iter().map(|g| g.to_raw(cluster_base)));
++        if bytes.len() <= u16::MAX as usize
++            && prev_glyphs.len() <= u16::MAX as usize
++            && self.cur.can_fit(bytes.len(), prev_glyphs.len())
++        {
++            self.cur.insert_cached(&self.hasher, bytes, hash, prev_glyphs);
++        }
++        true
++    }
++
++    #[inline]
++    fn rotate(&mut self) {
++        core::mem::swap(&mut self.cur, &mut self.prev);
++        self.cur.clear();
+     }
+ 
+     /// Keep `glyphs`, whose clusters count from the word's first character.
+     pub(crate) fn insert(&mut self, word: &str, glyphs: &[RawGlyph]) {
+-        if self.words.len() >= MAX_WORDS {
+-            self.words.clear();
++        self.insert_shifted(word, glyphs, 0);
++    }
++
++    /// Keep `glyphs` after shifting their cluster indices down by `cluster_base`.
++    pub(crate) fn insert_shifted(&mut self, word: &str, glyphs: &[RawGlyph], cluster_base: u32) {
++        let bytes = word.as_bytes();
++        if u16::try_from(bytes.len()).is_err() || u16::try_from(glyphs.len()).is_err() {
++            return;
++        }
++        let hash = self.hasher.hash_one(bytes);
++        if self.cur.contains(bytes, hash) {
++            return;
++        }
++        if !self.cur.can_fit(bytes.len(), glyphs.len()) {
++            self.rotate();
+         }
+-        self.words.insert(word.into(), glyphs.into());
++        self.cur
++            .try_insert_raw(&self.hasher, bytes, hash, glyphs, cluster_base);
+     }
+ }
+ 
