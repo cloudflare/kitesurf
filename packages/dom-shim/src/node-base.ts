@@ -1397,6 +1397,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
   }
   // A child with nodeType ELEMENT_NODE is an Element wrapper.
   get nextElementSibling(): Element | null {
+    if (this._id >= 0) {
+      const sid = dom.adjacentElementSiblingId(this._id, true);
+      return sid >= 0 ? elementFor(sid) : null;
+    }
     const kids = parentChildArray(this);
     if (!kids) return null;
     let i = indexById(kids, this._id);
@@ -1408,6 +1412,10 @@ class NodeBase extends KsEventTarget implements Idl.Node {
     return null;
   }
   get previousElementSibling(): Element | null {
+    if (this._id >= 0) {
+      const sid = dom.adjacentElementSiblingId(this._id, false);
+      return sid >= 0 ? elementFor(sid) : null;
+    }
     const kids = parentChildArray(this);
     if (!kids) return null;
     let i = indexById(kids, this._id);
@@ -2638,7 +2646,8 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
   } else {
     oldValue = (node._info && node._info.nodeValue) || "";
   }
-  if (node._info) node._info.nodeValue = next;
+  if (node instanceof TextNode) node._textData = next;
+  else if (node._info) node._info.nodeValue = next;
   if (node._id < 0) {
     recordCharacterDataMutation(node, oldValue);
     return;
@@ -2666,10 +2675,23 @@ function writeCharacterData(node: CharacterDataNode, value: unknown) {
   recordCharacterDataMutation(node, oldValue);
 }
 
+const SHARED_TEXT_INFO: WrapperInfo = Object.freeze({
+  nodeType: TEXT_NODE,
+  nodeName: "#text",
+  localName: "",
+  nodeValue: "",
+});
+
+function applyNodeInfo(node: NodeBase, info: WrapperInfo): void {
+  if (node instanceof TextNode) node._textData = info.nodeValue || "";
+  else node._info = info;
+}
+
 class TextNode extends CharacterDataNode implements Idl.Text {
   // NodeBase.prototype installs the Slottable mixin's assignedSlot.
   declare readonly assignedSlot: Idl.HTMLSlotElement | null;
   _typeCheckSeq?: number;
+  _textData: string;
   constructor(arg?: unknown, info?: unknown) {
     if (
       typeof arg === "number" &&
@@ -2679,57 +2701,51 @@ class TextNode extends CharacterDataNode implements Idl.Text {
     ) {
       // A numeric nodeType is the whole check: nodeFor passes a nodeInfo
       // snapshot, and page code can reach this branch with anything.
-      super(arg, info as WrapperInfo);
+      super(arg, SHARED_TEXT_INFO);
+      this._textData = (info as WrapperInfo).nodeValue || "";
       return;
     }
     const data = arg === undefined ? "" : String(arg);
     const id = dom.createTextNode(data);
-    const cachedInfo = dom.nodeInfo(id) || {
-      nodeType: TEXT_NODE,
-      nodeName: "#text",
-      localName: "",
-      nodeValue: data,
-    };
-    super(id, cachedInfo);
+    super(id, SHARED_TEXT_INFO);
+    this._textData = data;
     this._typeCheckSeq = ksState().mutationSeq | 0;
     cache.set(id, this);
   }
   _refreshTextInfo(): void {
     const curSeq = ksState().mutationSeq | 0;
     if (this._typeCheckSeq === curSeq) return;
-    const cached = this._info && this._info.nodeValue;
-    if (typeof cached === "string") {
-      for (let i = 0; i < cached.length; i++) {
-        const c = cached.charCodeAt(i);
-        if (c >= 0xd800 && c <= 0xdfff) {
-          this._typeCheckSeq = curSeq;
-          return;
-        }
+    const cached = this._textData;
+    for (let i = 0; i < cached.length; i++) {
+      const c = cached.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdfff) {
+        this._typeCheckSeq = curSeq;
+        return;
       }
     }
     try {
       const fresh = dom.nodeInfo(this._id);
-      if (fresh) this._info = fresh;
+      if (fresh) this._textData = fresh.nodeValue || "";
     } catch {}
     this._typeCheckSeq = curSeq;
   }
   get data() {
     this._refreshTextInfo();
-    return this._info.nodeValue || "";
+    return this._textData;
   }
   set data(v) {
     writeCharacterData(this, v);
   }
   get textContent() {
     this._refreshTextInfo();
-    return this._info.nodeValue || "";
+    return this._textData;
   }
   set textContent(v) {
     writeCharacterData(this, v);
   }
   get nodeValue() {
     this._refreshTextInfo();
-    return this._info.nodeValue || "";
+    return this._textData;
   }
   set nodeValue(v) {
     writeCharacterData(this, v);
@@ -2893,6 +2909,7 @@ export {
   CommentNode,
   DocumentTypeNode,
   GenericNode,
+  applyNodeInfo,
   toUint32,
   isNodeLike,
   assertNotDocumentChild,

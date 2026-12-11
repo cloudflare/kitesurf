@@ -27,6 +27,14 @@ pub(crate) enum NodeRead<T> {
     Read(T),
 }
 
+/// Matches `describe_node_identity` (`nodeType === ELEMENT_NODE`).
+fn is_dom_element(node: &Node) -> bool {
+    matches!(
+        node.data,
+        NodeData::Element(_) | NodeData::AnonymousBlock(_)
+    )
+}
+
 /// A budget error as JS, or null when the reply fits.
 fn budget_error_json(error: Option<SubtreeBudgetError>) -> Result<JsValue, JsError> {
     let Some(error) = error else {
@@ -1841,6 +1849,115 @@ impl DomHandle {
             .and_then(|n| n.children().get(index as usize));
         drop(doc);
         child.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
+    /// The first element child of `node_id`, or -1 when there is none.
+    #[wasm_bindgen(js_name = "firstElementChildId")]
+    pub fn first_element_child_id(&self, node_id: u32) -> i32 {
+        self.edge_element_child_id(node_id, false)
+    }
+
+    /// The last element child of `node_id`, or -1 when there is none.
+    #[wasm_bindgen(js_name = "lastElementChildId")]
+    pub fn last_element_child_id(&self, node_id: u32) -> i32 {
+        self.edge_element_child_id(node_id, true)
+    }
+
+    fn edge_element_child_id(&self, node_id: u32, from_end: bool) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
+        };
+        let found = doc.get_node(internal_id).and_then(|n| {
+            let kids = n.children();
+            if from_end {
+                kids.iter()
+                    .rev()
+                    .find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+            } else {
+                kids.iter()
+                    .find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+            }
+        });
+        drop(doc);
+        found.map_or(-1, |id| self.external_node_id_i32(id))
+    }
+
+    /// The number of element children of `node_id`, or 0 for an unknown node.
+    #[wasm_bindgen(js_name = "childElementCount")]
+    pub fn child_element_count(&self, node_id: u32) -> u32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return 0;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return 0,
+        };
+        let count = doc.get_node(internal_id).map_or(0, |n| {
+            n.children()
+                .iter()
+                .filter(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+                .count()
+        });
+        drop(doc);
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// External ids of the element children of `node_id` in tree order.
+    #[wasm_bindgen(js_name = "elementChildIds")]
+    pub fn element_child_ids(&self, node_id: u32) -> Vec<u32> {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return Vec::new();
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        let ids = match doc.get_node(internal_id) {
+            Some(n) => n
+                .children()
+                .iter()
+                .filter(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+                .map(|cid| self.external_node_id(cid))
+                .collect(),
+            None => Vec::new(),
+        };
+        drop(doc);
+        ids
+    }
+
+    /// The next (`forward = true`) or previous (`forward = false`) element sibling of `node_id`,
+    /// or -1 when there is none.
+    #[wasm_bindgen(js_name = "adjacentElementSiblingId")]
+    pub fn adjacent_element_sibling_id(&self, node_id: u32, forward: bool) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let doc = match self.doc.try_borrow() {
+            Ok(d) => d,
+            Err(_) => return -1,
+        };
+        let found = doc
+            .get_node(internal_id)
+            .and_then(|n| n.parent_id())
+            .and_then(|pid| doc.get_node(pid))
+            .and_then(|parent| {
+                let kids = parent.children();
+                if forward {
+                    let mut iter = kids.iter();
+                    iter.position(|id| id == internal_id)?;
+                    iter.find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+                } else {
+                    let mut iter = kids.iter().rev();
+                    iter.position(|id| id == internal_id)?;
+                    iter.find(|&cid| doc.get_node(cid).is_some_and(is_dom_element))
+                }
+            });
+        drop(doc);
+        found.map_or(-1, |id| self.external_node_id_i32(id))
     }
 
     #[wasm_bindgen(js_name = "parentId")]

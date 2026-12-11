@@ -23,7 +23,7 @@ import {
   createElementInternal,
   elementDocument,
   makeHtmlCollection,
-  nodeFor,
+  makeChildrenCollection,
   elementFor,
   isElementNode,
   isFragmentNode,
@@ -301,11 +301,7 @@ function reflectedTokenList(
 ) {
   const cached = cache.get(el);
   if (cached) return cached;
-  const list = makeDOMTokenList(
-    () => (el.hasAttribute(attrName) ? el.getAttribute(attrName) || "" : null),
-    (next: string) => el.setAttribute(attrName, next),
-    supportedTokens,
-  );
+  const list = makeDOMTokenList(el, attrName, supportedTokens);
   cache.set(el, list);
   return list;
 }
@@ -1169,14 +1165,7 @@ class Element extends NodeBase implements Idl.Element {
   }
 
   get classList() {
-    const cached = classListCache.get(this);
-    if (cached) return cached;
-    const list = makeDOMTokenList(
-      () => (this.hasAttribute("class") ? this.getAttribute("class") || "" : null),
-      (next: string) => this.setAttribute("class", next),
-    );
-    classListCache.set(this, list);
-    return list;
+    return reflectedTokenList(this, classListCache, "class");
   }
   set classList(v) {
     this.setAttribute("class", String(v));
@@ -2078,32 +2067,23 @@ class Element extends NodeBase implements Idl.Element {
   }
 
   get children() {
-    const id = this._id;
     const cached = childrenCache.get(this);
     if (cached) return cached;
-    const coll = makeHtmlCollection(() => {
-      const ids = Array.from(dom.childIds(id));
-      const out: Element[] = [];
-      for (const cid of ids) {
-        const n = nodeFor(cid);
-        if (isElementNode(n)) out.push(n);
-      }
-      return out;
-    });
+    const coll = makeChildrenCollection(this._id);
     childrenCache.set(this, coll);
     return coll;
   }
 
   get firstElementChild(): Element | null {
-    const kids = this.children;
-    return kids.length > 0 ? kids[0] : null;
+    const cid = dom.firstElementChildId(this._id);
+    return cid >= 0 ? elementFor(cid) : null;
   }
   get lastElementChild(): Element | null {
-    const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
+    const cid = dom.lastElementChildId(this._id);
+    return cid >= 0 ? elementFor(cid) : null;
   }
   get childElementCount() {
-    return this.children.length;
+    return dom.childElementCount(this._id);
   }
 
   querySelector(selector: string) {

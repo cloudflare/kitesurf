@@ -17,6 +17,7 @@ import {
   mintedNode,
   makeNodeList,
   makeHtmlCollection,
+  makeChildrenCollection,
   activeElement,
   readyState,
   cookieString,
@@ -817,32 +818,20 @@ class DocumentImpl extends NodeBase implements Idl.Document {
   // ParentNode mixin members. children is a live HTMLCollection of the
   // element nodes in childNodes.
   get children(): Idl.HTMLCollection {
-    return makeHtmlCollection(() => {
-      const out: Element[] = [];
-      const kids = this.childNodes;
-      for (let i = 0; i < kids.length; i++) {
-        const n = kids[i];
-        if (isElementNode(n)) out.push(n);
-      }
-      return out;
-    });
+    return makeChildrenCollection(this._id);
   }
   get firstElementChild(): Idl.Element | null {
     const docEl = this.documentElement;
     if (docEl) return docEl;
-    const kids = this.childNodes;
-    for (let i = 0; i < kids.length; i++) {
-      const kid = kids[i];
-      if (isElementNode(kid)) return kid;
-    }
-    return null;
+    const cid = dom.firstElementChildId(this._id);
+    return cid >= 0 ? elementFor(cid) : null;
   }
   get lastElementChild(): Idl.Element | null {
-    const kids = this.children;
-    return kids.length > 0 ? kids[kids.length - 1] : null;
+    const cid = dom.lastElementChildId(this._id);
+    return cid >= 0 ? elementFor(cid) : null;
   }
   get childElementCount(): number {
-    return this.children.length;
+    return dom.childElementCount(this._id);
   }
   // document.forms is a live, tree-ordered collection with indexed and
   // named access by id or name.
@@ -1068,13 +1057,27 @@ class DocumentImpl extends NodeBase implements Idl.Document {
       markRuntimeCreatedScript(id);
       markForceAsyncScript(id);
     }
-    // createElement never splits on a colon: prefix is null. viaNS=false
-    // keeps the localName getter from slicing the qname.
-    elemNs.set(id, {
-      qname: localName,
-      ns: HTML_NS,
-      viaNS: false,
-    });
+    // HTML elements with pure-ASCII names match wasm's lowercase localName and
+    // uppercase nodeName, so elemNs is only needed for XML documents or non-ASCII
+    // names (where Rust's to_lowercase differs from ASCII lowercasing).
+    let nonAscii = false;
+    if (isHtmlDocument) {
+      for (let i = 0; i < localName.length; i++) {
+        if (localName.charCodeAt(i) > 0x7f) {
+          nonAscii = true;
+          break;
+        }
+      }
+    }
+    if (!isHtmlDocument || nonAscii) {
+      // createElement never splits on a colon: prefix is null. viaNS=false
+      // keeps the localName getter from slicing the qname.
+      elemNs.set(id, {
+        qname: localName,
+        ns: HTML_NS,
+        viaNS: false,
+      });
+    }
     // The fast path answers from the wasm node name, not this qname; keep it
     // away from an XML element whose case it cannot reproduce.
     if (!isHtmlDocument) fastpathMarkSpecial(id);

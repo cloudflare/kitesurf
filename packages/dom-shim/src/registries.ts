@@ -195,10 +195,8 @@ export const htmlForCache = new WeakMap<object, DOMTokenListCls>();
 export const sandboxCache = new WeakMap<object, DOMTokenListCls>();
 export const sizesCache = new WeakMap<object, DOMTokenListCls>();
 
-// Per-instance getter / setter functions for the various
-// collection / proxy types. WeakMap-keyed by the proxy itself.
+// Per-instance getter function for live NodeLists. WeakMap-keyed by the proxy.
 export const nodeListGetters = new WeakMap<object, () => NodeBase[]>();
-export const htmlCollectionGetters = new WeakMap<object, () => Element[]>();
 
 // A sheet holds its owner, so its cache must not outlive the owner's wrapper.
 export const sheetCache = new WeakMap<object, CSSStyleSheetCtor>();

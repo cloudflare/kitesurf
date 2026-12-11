@@ -487,9 +487,11 @@ type QualifiedNameFilter = typeof import("./collections.js").filterByQualifiedNa
 type StyleSheetStubFactory = typeof import("./collections.js").makeStyleSheetStub;
 let makeNodeListFn: MakeNodeList | null = null;
 let makeHtmlCollectionFn: MakeHtmlCollection | null = null;
+type MakeChildrenCollection = (parentId: number) => HtmlCollectionCls;
+let makeChildrenCollectionFn: MakeChildrenCollection | null = null;
 type MakeDOMTokenList = (
-  read: () => string | null,
-  write: (value: string) => void,
+  el: Element,
+  attr: string,
   supported?: ReadonlySet<string>,
 ) => DOMTokenListCls;
 let makeDOMTokenListFn: MakeDOMTokenList | null = null;
@@ -505,6 +507,9 @@ export function setMakeNodeList(fn: MakeNodeList): void {
 }
 export function setMakeHtmlCollection(fn: MakeHtmlCollection): void {
   makeHtmlCollectionFn = fn;
+}
+export function setMakeChildrenCollection(fn: MakeChildrenCollection): void {
+  makeChildrenCollectionFn = fn;
 }
 export function setMakeDOMTokenList(fn: MakeDOMTokenList): void {
   makeDOMTokenListFn = fn;
@@ -536,12 +541,15 @@ export function makeHtmlCollection(
   if (protoCls === undefined) return makeHtmlCollectionFn!(getList, undefined, extras);
   return makeHtmlCollectionFn!(getList, protoCls, extras);
 }
+export function makeChildrenCollection(parentId: number): HtmlCollectionCls {
+  return makeChildrenCollectionFn!(parentId);
+}
 export function makeDOMTokenList(
-  read: () => string | null,
-  write: (value: string) => void,
+  el: Element,
+  attr: string,
   supported?: ReadonlySet<string>,
 ): DOMTokenListCls {
-  return makeDOMTokenListFn!(read, write, supported);
+  return makeDOMTokenListFn!(el, attr, supported);
 }
 export function makeNamedNodeMap(
   list: Attr[],

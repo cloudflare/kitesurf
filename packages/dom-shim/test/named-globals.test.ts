@@ -309,3 +309,28 @@ it("marks the accessor sources once, whatever the number of ids", () => {
     internals.markNativeSource = null;
   }
 });
+
+it("keeps a page-replaced accessor on the named properties object when the element leaves", () => {
+  installNamedPropertiesObject();
+  connect(NODE, NAME, { localName: "div" });
+  installConnectedNamedGlobals(NODE);
+
+  const proto = Object.getPrototypeOf(globalThis);
+  const customGet = () => "page-custom";
+  Object.defineProperty(proto, NAME, {
+    configurable: true,
+    enumerable: false,
+    get: customGet,
+    set: () => {},
+  });
+
+  detach(NODE);
+  syncNamedGlobals(NODE);
+  expect(Object.getOwnPropertyDescriptor(proto, NAME)?.get).toBe(customGet);
+  expect(globalValue(NAME)).toBe("page-custom");
+
+  // Re-installing for a second document also preserves page-replaced properties.
+  installNamedPropertiesObject();
+  expect(Object.getOwnPropertyDescriptor(proto, NAME)?.get).toBe(customGet);
+  Reflect.deleteProperty(proto, NAME);
+});
