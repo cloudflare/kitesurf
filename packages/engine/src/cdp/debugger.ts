@@ -7,8 +7,10 @@
 import type { CompiledScriptMeta, TargetState } from "./types.ts";
 import type { DispatchCtx } from "./dispatch.ts";
 import { defineDomain, stub } from "./domain.ts";
+import { readRetainedText, retainText } from "../text-store.ts";
 
 const EXEC_CONTEXT_ID = 1;
+const SCRIPT_SOURCE_COMPRESS_MIN_CHARS = 16 * 1024;
 
 export const debuggerDomain = defineDomain("Debugger", {
   methods: {
@@ -65,7 +67,9 @@ export const debuggerDomain = defineDomain("Debugger", {
       for (const target of ctx.browser.targets.values()) {
         for (const meta of target.compiledScripts) {
           if (meta.scriptId === scriptId) {
-            return { scriptSource: meta.source ?? "" };
+            return {
+              scriptSource: meta.source !== undefined ? readRetainedText(meta.source) : "",
+            };
           }
         }
       }
@@ -112,6 +116,18 @@ export function hasDebuggerListeners(target: TargetState): boolean {
   return target.debuggerEnabledSessions.size > 0;
 }
 
+function countLinesAndEndColumn(expression: string): { endLine: number; endColumn: number } {
+  let endLine = 0;
+  let lastNewline = -1;
+  let pos = expression.indexOf("\n");
+  while (pos !== -1) {
+    endLine += 1;
+    lastNewline = pos;
+    pos = expression.indexOf("\n", pos + 1);
+  }
+  return { endLine, endColumn: expression.length - (lastNewline + 1) };
+}
+
 export function makeCompiledScriptMeta(
   scriptId: string,
   expression: string,
@@ -122,9 +138,7 @@ export function makeCompiledScriptMeta(
     source?: string;
   } = {},
 ): CompiledScriptMeta {
-  const lines = expression.split("\n");
-  const endLine = lines.length - 1;
-  const endColumn = lines[endLine]?.length ?? 0;
+  const { endLine, endColumn } = countLinesAndEndColumn(expression);
   return {
     scriptId,
     url: sourceURL,
@@ -137,7 +151,10 @@ export function makeCompiledScriptMeta(
     hash: fnv1aHex(expression),
     sourceMapURL: opts.sourceMapURL ?? "",
     isModule: opts.isModule === true,
-    source: opts.source,
+    source:
+      opts.source !== undefined
+        ? retainText(opts.source, SCRIPT_SOURCE_COMPRESS_MIN_CHARS)
+        : undefined,
   };
 }
 

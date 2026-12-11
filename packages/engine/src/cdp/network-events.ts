@@ -6,6 +6,12 @@
 
 import type Protocol from "devtools-protocol";
 import type { CdpEvent, EventEmitter } from "./types.ts";
+import {
+  readRetainedText,
+  retainText,
+  retainedTextBytes,
+  type RetainedText,
+} from "../text-store.ts";
 
 export type ResourceType = Protocol.Network.ResourceType;
 
@@ -44,13 +50,14 @@ interface RequestRecord {
   sessionIds: Array<string | undefined>;
   // The sessions with Network enabled when the request started: the ones that know its id.
   readerSessionIds: ReadonlySet<string>;
-  body?: string;
+  body?: RetainedText;
   bodyBase64Encoded?: boolean;
   bodyBytes?: number;
   completed?: boolean;
 }
 
 const RESPONSE_BODY_CAP = 256 * 1024;
+const RESPONSE_BODY_COMPRESS_MIN_CHARS = 16 * 1024;
 
 const MAX_RETAINED_REQUESTS = 500;
 
@@ -627,7 +634,7 @@ export class NetworkEventTracker {
     const rec = this.records.get(requestId);
     if (!rec || rec.body === undefined) return null;
     return {
-      body: rec.body,
+      body: readRetainedText(rec.body),
       base64Encoded: rec.bodyBase64Encoded ?? false,
     };
   }
@@ -646,9 +653,14 @@ export class NetworkEventTracker {
     if (this.disposed) return;
     if (this.effectiveTotalBytes <= 0) return;
     this.dropBody(rec);
-    rec.body = body;
+    // Base64 bodies are typically already-compressed binary payloads; compress only text bodies
+    // above the threshold and charge the actual retained byte count.
+    const retained: RetainedText = !base64Encoded
+      ? retainText(body, RESPONSE_BODY_COMPRESS_MIN_CHARS)
+      : body;
+    rec.body = retained;
+    rec.bodyBytes = retainedTextBytes(retained);
     rec.bodyBase64Encoded = base64Encoded;
-    rec.bodyBytes = body.length * 2;
     this.retainedBodyBytesTotal += rec.bodyBytes;
     isolateRetainedBodyBytes += rec.bodyBytes;
     this.shedBodiesOverBudget();

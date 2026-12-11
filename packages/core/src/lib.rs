@@ -48,6 +48,7 @@ mod test_assets;
 mod test_support;
 mod text_encoding;
 mod tty;
+mod zlib_text;
 
 type HandleMap<K, V> = rustc_hash::FxHashMap<K, V>;
 

@@ -208,6 +208,7 @@ export interface ScreencastState {
 }
 
 import type { DomHandle, DocScan } from "../wasm.ts";
+import type { RetainedText } from "../text-store.ts";
 import type { PageScriptStub, PageIsolateCapOverrides } from "../eval/page-script.ts";
 import type { PageSession } from "./page-session.ts";
 import type { CookieJar } from "../cookies.ts";
@@ -321,7 +322,7 @@ export interface TargetState {
   sessions: Set<string>;
   url: string;
   title: string;
-  html: string;
+  html: RetainedText;
   // The source was dropped once PageScript owned a large document, so a later fallback read
   // must fail rather than report an empty page.
   fallbackHtmlReleased: boolean;
@@ -423,7 +424,7 @@ export interface CompiledScriptMeta {
   hash: string;
   sourceMapURL: string;
   isModule: boolean;
-  source?: string;
+  source?: RetainedText;
 }
 
 export const ISOLATED_WORLD_CONTEXT_ID = 2;

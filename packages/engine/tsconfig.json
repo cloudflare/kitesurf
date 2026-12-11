@@ -3,7 +3,7 @@
     "target": "es2022",
     "module": "es2022",
     "moduleResolution": "bundler",
-    "lib": ["es2022", "es2024.arraybuffer"],
+    "lib": ["es2022", "es2024.arraybuffer", "es2024.string"],
     "types": ["@types/node", "@cloudflare/vitest-plugin/types"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
