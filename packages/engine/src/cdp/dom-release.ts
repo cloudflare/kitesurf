@@ -6,6 +6,7 @@
 
 import type { FrameState, TargetState } from "./types.ts";
 import type { DomHandle } from "../wasm.ts";
+import { readRetainedText, retainText } from "../text-store.ts";
 
 // wasm.ts registers the factory so this widely imported release path stays wasm-free.
 let domFactory: ((html: string, baseUrl: string) => DomHandle) | null = null;
@@ -73,12 +74,16 @@ export function releaseAllDomHandles(target: TargetState): void {
 // large document's source is a second copy of the page: keep it for small pages, let PageScript
 // own the document once live, and report a retired target's source as gone rather than blank.
 export const MAX_RETAINED_FALLBACK_HTML_CHARS = 1 << 20;
+const FALLBACK_HTML_COMPRESS_MIN_CHARS = 16 * 1024;
 
 export function releaseFallbackHtml(target: TargetState): void {
+  if (typeof target.html !== "string") return;
   if (target.html.length > MAX_RETAINED_FALLBACK_HTML_CHARS) {
     target.html = "";
     target.fallbackHtmlReleased = true;
+    return;
   }
+  target.html = retainText(target.html, FALLBACK_HTML_COMPRESS_MIN_CHARS);
 }
 
 // The explanation every read gives once the source is gone, so a released document is never
@@ -91,10 +96,13 @@ export function releasedFallbackError(method: string): Error {
 
 export function ensureTargetDom(target: TargetState): DomHandle | null {
   if (target.dom) return target.dom;
-  if (!target.html || !domFactory) return null;
+  if (!domFactory) return null;
+  if (!target.html) return null;
   try {
+    const html = readRetainedText(target.html);
+    if (!html) return null;
     const dom = domFactory(
-      target.html,
+      html,
       target.url && /^https?:/.test(target.url) ? target.url : "https://kitesurf.local/",
     );
     target.dom = dom;

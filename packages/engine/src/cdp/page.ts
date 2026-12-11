@@ -2611,9 +2611,10 @@ async function pushNavigateToPageScriptInner(
             (errSnippet ? ` err="${errSnippet}"` : ""),
         );
       }
+      const htmlPreview = typeof target.html === "string" ? target.html : "";
       console.log(
-        `[kitesurf-nav] htmlPreview length=${target.html.length} ` +
-          `first200=${JSON.stringify(target.html.slice(0, 200))}`,
+        `[kitesurf-nav] htmlPreview length=${htmlPreview.length} ` +
+          `first200=${JSON.stringify(htmlPreview.slice(0, 200))}`,
       );
     }
     if (scriptBundle) {
@@ -3058,6 +3059,8 @@ function emitCapturedConsole(
   }
 }
 
+const MAX_UNATTACHED_SCRIPT_SOURCE_CHARS = 64 * 1024;
+
 function registerBundleScripts(
   ctx: DispatchCtx,
   target: TargetState,
@@ -3065,9 +3068,12 @@ function registerBundleScripts(
 ): void {
   if (!bundle) return;
   const sessions = target.debuggerEnabledSessions;
+  const debuggerAttached = hasDebuggerListeners(target);
+  const retainedSource = (src: string): string | undefined =>
+    debuggerAttached || src.length <= MAX_UNATTACHED_SCRIPT_SOURCE_CHARS ? src : undefined;
   const emit = (meta: ReturnType<typeof makeCompiledScriptMeta>) => {
     target.compiledScripts.push(meta);
-    if (hasDebuggerListeners(target)) {
+    if (debuggerAttached) {
       for (const sid of sessions) {
         emitScriptParsed(
           ctx,
@@ -3086,7 +3092,7 @@ function registerBundleScripts(
         bundle.classicRegularSource,
         "/__ks_user_classic_regular.js",
         {
-          source: bundle.classicRegularSource,
+          source: retainedSource(bundle.classicRegularSource),
           sourceMapURL: bundle.classicRegularSourceMapURL ?? "",
         },
       ),
@@ -3099,7 +3105,7 @@ function registerBundleScripts(
         bundle.classicAsyncSource,
         "/__ks_user_classic_async.js",
         {
-          source: bundle.classicAsyncSource,
+          source: retainedSource(bundle.classicAsyncSource),
           sourceMapURL: bundle.classicAsyncSourceMapURL ?? "",
         },
       ),
@@ -3112,7 +3118,7 @@ function registerBundleScripts(
     if (typeof src !== "string" || !src) continue;
     emit(
       makeCompiledScriptMeta("bundle:module-" + i, src, moduleUrl, {
-        source: src,
+        source: retainedSource(src),
         isModule: true,
       }),
     );
