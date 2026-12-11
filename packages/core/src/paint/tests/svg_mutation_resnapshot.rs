@@ -5,21 +5,13 @@
 #![cfg(test)]
 
 use crate::DomHandle;
-use blitz_dom::node::{ImageData, SpecialElementData};
 
 fn svg_tree_of(dom: &DomHandle, sel: &str) -> Option<std::sync::Arc<usvg::Tree>> {
     let id = dom.query_selector(sel).unwrap_or(-1);
     assert!(id > 0, "selector must match: {sel}");
     let doc = dom.doc.borrow();
-    let node = doc.get_node(crate::blitz_node_id(id as u32))?;
-    let elem = node.element_data()?;
-    match elem.special_data() {
-        SpecialElementData::Image(data) => match &**data {
-            ImageData::Svg(svg) => Some(svg.tree.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
+    doc.resolve_svg_image_data(crate::blitz_node_id(id as u32))
+        .map(|svg| svg.tree.clone())
 }
 
 fn first_fill_rgb(tree: &usvg::Tree) -> Option<(u8, u8, u8)> {
@@ -594,4 +586,106 @@ fn deeply_nested_calc_in_picture_media_does_not_overflow_stack() {
     );
     let dom = DomHandle::new(&html, "https://example.com/");
     dom.resolve_layout();
+}
+
+#[test]
+fn deferred_inline_svg_resolves_lazily_and_matches_eager_sizing() {
+    let html = r##"<html><body style="margin:0">
+        <svg id="deferred" width="48" height="24" viewBox="0 0 24 12">
+            <rect width="24" height="12" fill="#00ff00"/>
+        </svg>
+        <svg id="em-sized" width="2em" height="1.5em" viewBox="0 0 24 18">
+            <rect width="24" height="18" fill="#0000ff"/>
+        </svg>
+        <svg id="nested-style" width="30" height="30" viewBox="0 0 30 30">
+            <g><style>#nested-style rect { fill: #ff0000; }</style><rect width="30" height="30"/></g>
+        </svg>
+        <svg id="comment-style" width="20" height="20" style="/* x */ height: 50px">
+            <rect width="20" height="20" fill="#123456"/>
+        </svg>
+    </body></html>"##;
+    let dom = DomHandle::new(html, "https://example.com/");
+    dom.set_viewport(800, 600);
+    dom.resolve_layout();
+
+    let deferred_id = dom.query_selector("#deferred").unwrap() as u32;
+    let em_id = dom.query_selector("#em-sized").unwrap() as u32;
+    let nested_style_id = dom.query_selector("#nested-style").unwrap() as u32;
+    let comment_style_id = dom.query_selector("#comment-style").unwrap() as u32;
+
+    // Layout completes without parsing the deferrable inline SVGs, while nested `<style>`
+    // and complex inline `style` fall back to eager parsing.
+    {
+        let doc = dom.doc.borrow();
+        assert!(
+            doc.get_node(crate::blitz_node_id(deferred_id))
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .svg_image_data()
+                .is_none(),
+            "deferrable inline svg should stay unparsed during layout-only resolve"
+        );
+        assert!(
+            doc.get_node(crate::blitz_node_id(nested_style_id))
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .svg_image_data()
+                .is_some(),
+            "nested <g><style> must fall back to eager usvg parsing"
+        );
+        assert!(
+            doc.get_node(crate::blitz_node_id(comment_style_id))
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .svg_image_data()
+                .is_some(),
+            "commented inline style must fall back to eager usvg parsing"
+        );
+    }
+
+    assert_eq!(dom.image_natural_size(deferred_id), vec![48, 24]);
+    assert_eq!(dom.image_natural_size(em_id), vec![24, 18]);
+
+    {
+        let doc = dom.doc.borrow();
+        let deferred_size = doc
+            .get_node(crate::blitz_node_id(deferred_id))
+            .unwrap()
+            .final_layout()
+            .size;
+        assert_eq!((deferred_size.width, deferred_size.height), (48.0, 24.0));
+        let comment_size = doc
+            .get_node(crate::blitz_node_id(comment_style_id))
+            .unwrap()
+            .final_layout()
+            .size;
+        assert_eq!((comment_size.width, comment_size.height), (20.0, 50.0));
+    }
+
+    // Lazy resolution on demand produces the exact painted tree without shifting layout.
+    let tree = svg_tree_of(&dom, "#deferred").expect("lazy resolve succeeds");
+    assert_eq!(first_fill_rgb(&tree), Some((0x00, 0xff, 0x00)));
+    let _em_tree = svg_tree_of(&dom, "#em-sized").expect("lazy resolve succeeds for em-sized");
+    let nested_tree = svg_tree_of(&dom, "#nested-style").expect("nested style svg parses");
+    assert_eq!(first_fill_rgb(&nested_tree), Some((0xff, 0x00, 0x00)));
+
+    dom.resolve_layout();
+    {
+        let doc = dom.doc.borrow();
+        let deferred_size = doc
+            .get_node(crate::blitz_node_id(deferred_id))
+            .unwrap()
+            .final_layout()
+            .size;
+        assert_eq!((deferred_size.width, deferred_size.height), (48.0, 24.0));
+        let em_size = doc
+            .get_node(crate::blitz_node_id(em_id))
+            .unwrap()
+            .final_layout()
+            .size;
+        assert_eq!((em_size.width, em_size.height), (32.0, 24.0));
+    }
 }
