@@ -55,6 +55,7 @@ import {
   setWheelHandoffDrain,
   stopAndRemoveWheelQueue,
 } from "./wheel-queue.ts";
+import { stripDecodedUtf8Boms } from "../utf8-chunks.ts";
 import {
   createDom,
   extractScriptDescriptorsFromDom,
@@ -1873,19 +1874,25 @@ async function navigatePage(
       let html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
+      let xhtmlPrologAdded = false;
       if (ct.includes("application/xhtml")) {
         const sniffHead = html.replace(/^\uFEFF?\s*/, "");
         if (needsXhtmlXmlProlog(sniffHead)) {
           html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
+          xhtmlPrologAdded = true;
         }
       }
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
+      // Scan UTF-8 bytes directly to skip TextEncoder re-encoding, matching decodeHtmlBytes BOM
+      // stripping.
+      const scanInput =
+        decoded.charset === "utf-8" && !xhtmlPrologAdded ? stripDecodedUtf8Boms(buf) : html;
       target.docScan = traceSpan(
         ctx.env.HOST_TRACER,
         "navigate.scan_document",
-        () => scanDocument(html),
+        () => scanDocument(scanInput),
         { bytes: html.length },
       );
       target.title = target.docScan.title;
