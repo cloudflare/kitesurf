@@ -4,7 +4,6 @@
 
 import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
@@ -12,20 +11,6 @@ import { resolve } from "node:path";
 export const WASM_BINDGEN_VERSION = "0.2.127";
 
 const CACHE_ROOT = resolve(process.env.XDG_CACHE_HOME || resolve(homedir(), ".cache"), "kitesurf");
-const requireFromScripts = createRequire(import.meta.url);
-
-/** Minifies wasm-bindgen JS glue with esbuild so loaded isolates compile less source.
- * @param {string} rawGlue
- * @returns {string} */
-export function minifyWasmGlue(rawGlue) {
-  const esbuild = requireFromScripts("../packages/page-script/node_modules/esbuild");
-  return esbuild.transformSync(rawGlue, {
-    loader: "js",
-    format: "esm",
-    target: "esnext",
-    minify: true,
-  }).code;
-}
 
 /** @param {string} [version=WASM_BINDGEN_VERSION]
  * @returns {string} */
