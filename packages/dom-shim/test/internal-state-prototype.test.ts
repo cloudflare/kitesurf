@@ -11,6 +11,7 @@ const KEYS = [
   "currentScriptDomIndex",
   "currentScriptBodyKey",
   "currentScriptRawSrc",
+  "currentScriptNodeId",
 ];
 const receivers: unknown[] = [];
 

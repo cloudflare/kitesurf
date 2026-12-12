@@ -62,6 +62,7 @@ export function callbackRealmOf(fn: unknown): object | undefined {
 
 interface DispatchMetadata {
   type: string;
+  legacyType: string | undefined;
   bubbles: boolean;
   cancelable: boolean;
   composed: boolean;
@@ -626,10 +627,20 @@ function assertEvent(event: unknown): asserts event is KsEvent {
   }
 }
 
-function snapshotDispatchMetadata(state: EventState): DispatchMetadata {
+// DOM §2.9 legacy event type table for trusted transition/animation events.
+// https://dom.spec.whatwg.org/#concept-event-listener-invoke
+const LEGACY_EVENT_TYPES: ReadonlyMap<string, string> = new Map([
+  ["animationend", "webkitAnimationEnd"],
+  ["animationiteration", "webkitAnimationIteration"],
+  ["animationstart", "webkitAnimationStart"],
+  ["transitionend", "webkitTransitionEnd"],
+]);
+
+function snapshotDispatchMetadata(state: EventState, trusted: boolean): DispatchMetadata {
   // Freeze propagation flags at dispatch start; listeners cannot change a path already in flight.
   return {
     type: state.type,
+    legacyType: trusted ? LEGACY_EVENT_TYPES.get(state.type) : undefined,
     bubbles: state.bubbles,
     cancelable: state.cancelable,
     composed: state.composed,
@@ -672,7 +683,7 @@ function dispatchLocked(
       throw new DOMException("Event is uninitialized", "InvalidStateError");
     }
     targetKey = resolveTargetKey();
-    const metadata = snapshotDispatchMetadata(state);
+    const metadata = snapshotDispatchMetadata(state, trusted);
     __ks_setEventTrusted(event, trusted);
     origRelated = Reflect.get(event, "relatedTarget");
     relatedCaptured = true;
@@ -773,10 +784,7 @@ function dispatchOnKeyInnerUnsafe(
     if (state.stopPropagation) break;
     const entry = path[i];
     state.eventPhase = entry.target === entry.key ? 2 : 1;
-    const list = listenersFor(entry.key, metadata.type, false);
-    if (!list || list.length === 0) continue;
-    if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-    invokeEntryListeners(entry, list, event, state, true);
+    invokePhaseForEntry(entry, targetKey, event, state, metadata, origRelatedId, true);
   }
 
   // Pass 2 (bubbling): target to outermost; AT_TARGET entries fire even when bubbles is false.
@@ -786,13 +794,40 @@ function dispatchOnKeyInnerUnsafe(
     const isAtTarget = entry.target === entry.key;
     if (!isAtTarget && !metadata.bubbles) continue;
     state.eventPhase = isAtTarget ? 2 : 3;
-    const list = listenersFor(entry.key, metadata.type, false);
-    if (!list || list.length === 0) continue;
-    if (!applyRetargeting(event, entry, targetKey, origRelatedId)) continue;
-    invokeEntryListeners(entry, list, event, state, false);
+    invokePhaseForEntry(entry, targetKey, event, state, metadata, origRelatedId, false);
   }
 
   return !(metadata.cancelable && isEventDefaultPrevented(event));
+}
+
+// DOM §2.9 retypes a trusted transition or animation event to its legacy alias per node only
+// when that node has no listener for the standard type.
+function invokePhaseForEntry(
+  entry: PropagationEntry,
+  targetKey: EventTargetKey,
+  event: KsEvent,
+  state: EventState,
+  metadata: DispatchMetadata,
+  origRelatedId: number,
+  capture: boolean,
+): void {
+  const list = listenersFor(entry.key, metadata.type, false);
+  if (list && list.length > 0) {
+    if (!applyRetargeting(event, entry, targetKey, origRelatedId)) return;
+    invokeEntryListeners(entry, list, event, state, capture);
+    return;
+  }
+  if (metadata.legacyType === undefined) return;
+  const legacyList = listenersFor(entry.key, metadata.legacyType, false);
+  if (!legacyList || legacyList.length === 0) return;
+  if (!applyRetargeting(event, entry, targetKey, origRelatedId)) return;
+  const originalType = state.type;
+  state.type = metadata.legacyType;
+  try {
+    invokeEntryListeners(entry, legacyList, event, state, capture);
+  } finally {
+    state.type = originalType;
+  }
 }
 
 // `window.event` is only visible to listeners outside the shadow trees in the path, and

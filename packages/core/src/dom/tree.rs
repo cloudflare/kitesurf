@@ -2115,9 +2115,10 @@ impl DomHandle {
                     "script" => 1,
                     "link" => 2,
                     "track" => 3,
-                    _ => 4,
+                    "style" => 4,
+                    _ => 5,
                 };
-                if id != root && kind != 4 {
+                if id != root && kind != 5 {
                     out.extend([handles.external_for(id), kind]);
                 }
                 if local == "template" {

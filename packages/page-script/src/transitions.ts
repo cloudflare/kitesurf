@@ -213,19 +213,14 @@ function dispatchTransitionEvents(events: TransitionEventData[]): void {
   for (const eventData of events) {
     const element = resolveNode(eventData.nodeId);
     if (!element) continue;
-    let event: unknown;
     try {
-      event = new TransitionEventConstructor(eventData.type, {
+      const event = new TransitionEventConstructor(eventData.type, {
         bubbles: true,
         cancelable: false,
         propertyName: eventData.propertyName,
         elapsedTime: eventData.elapsedTime,
         pseudoElement: "",
       });
-    } catch {
-      continue;
-    }
-    try {
       state.dispatchTrustedEvent(element, event);
     } catch {}
   }
@@ -238,19 +233,14 @@ function dispatchAnimationEvents(events: AnimationEventData[]): void {
   for (const eventData of events) {
     const element = resolveNode(eventData.nodeId);
     if (!element) continue;
-    let event: unknown;
     try {
-      event = new AnimationEventConstructor(eventData.type, {
+      const event = new AnimationEventConstructor(eventData.type, {
         bubbles: true,
         cancelable: false,
         animationName: eventData.animationName,
         elapsedTime: eventData.elapsedTime,
         pseudoElement: "",
       });
-    } catch {
-      continue;
-    }
-    try {
       state.dispatchTrustedEvent(element, event);
     } catch {}
   }
