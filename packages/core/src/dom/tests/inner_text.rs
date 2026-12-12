@@ -191,3 +191,49 @@ fn display_none_root_is_not_rendered() {
     let doc = dom.doc.borrow();
     assert!(crate::dom::inner_text::inner_text(&doc, crate::blitz_node_id(id as u32)).is_none());
 }
+
+#[test]
+fn closed_details_renders_only_first_summary() {
+    // Bare text in a closed <details> must not leak: the default stylesheet
+    // hides element children, but a text node inherits visibility from the
+    // <details> itself. Chrome prints "sum" for both shapes.
+    assert_eq!(
+        text_of("<details id=t><summary>sum</summary>CLOSED</details>"),
+        "sum"
+    );
+    assert_eq!(
+        text_of("<details id=t><summary>sum</summary><p>CLOSED</p></details>"),
+        "sum"
+    );
+    // Only the first summary is a summary; a second one is hidden content.
+    assert_eq!(
+        text_of("<details id=t><summary>sum</summary><summary>hidden</summary>CLOSED</details>"),
+        "sum"
+    );
+    // Text before the summary is hidden too.
+    assert_eq!(
+        text_of("<details id=t>BEFORE<summary>sum</summary></details>"),
+        "sum"
+    );
+}
+
+#[test]
+fn open_details_renders_everything() {
+    // <summary> is a block, so the body starts on its own line (Chrome: "sum\nOPEN").
+    assert_eq!(
+        text_of("<details id=t open><summary>sum</summary>OPEN</details>"),
+        "sum\nOPEN"
+    );
+    assert_eq!(
+        text_of("<details id=t open><summary>sum</summary><p>OPEN</p></details>"),
+        "sum\n\nOPEN"
+    );
+}
+
+#[test]
+fn closed_details_text_is_hidden_from_ancestor_inner_text() {
+    assert_eq!(
+        text_of("<div id=t>a<details><summary>s</summary>HIDDEN</details>b</div>"),
+        "a\ns\nb"
+    );
+}

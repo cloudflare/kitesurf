@@ -166,10 +166,31 @@ fn collect_children(doc: &BaseDocument, id: NodeId, ctx: Ctx, out: &mut Vec<Item
             .unwrap_or(false);
     let mut saw_cell = false;
     let mut saw_row = false;
+    // A closed <details> renders only its first <summary> child; every other
+    // child, text nodes included, is hidden (HTML spec: details content box).
+    // The default stylesheet hides element children with `display:none`, but a
+    // bare text node inherits visibility from <details> itself, so it has to be
+    // skipped here.
+    let closed_details = own_name
+        .as_ref()
+        .map(|n| *n == local_name!("details"))
+        .unwrap_or(false)
+        && node.attr(local_name!("open")).is_none();
+    let mut saw_summary = false;
     for cid in node.children().iter() {
         let Some(child) = doc.get_node(cid) else {
             continue;
         };
+        if closed_details {
+            let is_summary = child
+                .element_data()
+                .map(|e| e.name.local == local_name!("summary"))
+                .unwrap_or(false);
+            if !(is_summary && !saw_summary) {
+                continue;
+            }
+            saw_summary = true;
+        }
         if let Some(text) = child.text_data() {
             if ctx.visible && !drop_text {
                 out.push(Item::Text {
