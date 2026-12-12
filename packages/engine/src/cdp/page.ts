@@ -166,7 +166,7 @@ import { effectiveExtraHeaders } from "./network.ts";
 import { isWorkerUpstreamEvent } from "./dedicated-workers.ts";
 import { isRecord } from "../guards.ts";
 import { classifyRequest } from "../request-blocker.ts";
-import { emitMutations } from "./dom.ts";
+import { emitMutations, viewportNavigateOptions } from "./dom.ts";
 import { frontendNodes, sessionKeyOf } from "./dom-frontend.ts";
 import { cookieKeyFor } from "./cookie-jar-registry.ts";
 import {
@@ -221,6 +221,7 @@ import type {
   LoadCompletion,
   NavigateOptions,
   ReceivedUpstreamParams,
+  SameDocumentNavigationEvent,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
 import type { CdpMutation, ConsoleEntry, ExceptionEntry } from "@kitesurf/jsrpc-types/shared";
@@ -968,6 +969,7 @@ export const pageDomain = defineDomain("Page", {
         console: capturedConsole,
         cdpMutations,
         exceptions,
+        sameDocumentNavigations,
       } = await pushNavigateToPageScript(ctx, target, html, url);
       teardownOopifStubs(target, "setDocumentContent", ctx);
       target.frames = new Map();
@@ -980,6 +982,7 @@ export const pageDomain = defineDomain("Page", {
         }),
       );
       emitNavigationLifecycle(ctx, target, req.sessionId);
+      replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, url);
       emitExecutionContextCreated(ctx, target, req.sessionId);
       emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
       emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
@@ -1400,9 +1403,11 @@ export const pageDomain = defineDomain("Page", {
           return {};
         }
 
+        const viewportChanged =
+          target.viewportWidth !== maxWidth || target.viewportHeight !== maxHeight;
         target.viewportWidth = maxWidth;
         target.viewportHeight = maxHeight;
-        if (target.pageScript) {
+        if (target.pageScript && (viewportChanged || target.viewportMobile || target.blankReady)) {
           try {
             await stubQueryDom(target.pageScript, "setViewport", {
               width: maxWidth,
@@ -1617,9 +1622,11 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
+      sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, "", blitzUrl);
     recordNavigationHistory(target, url, req.params?.transitionType ?? "typed");
     emitNavigationLifecycle(ctx, target, req.sessionId);
+    replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, blitzUrl);
     emitExecutionContextCreated(ctx, target, req.sessionId);
     emitCapturedConsole(ctx, target, capturedConsole, req.sessionId);
     emitCapturedExceptions(ctx, target, exceptions, req.sessionId);
@@ -1978,7 +1985,9 @@ async function navigatePage(
       console: capturedConsole,
       cdpMutations,
       exceptions,
+      sameDocumentNavigations,
     } = await pushNavigateToPageScript(ctx, target, pageHtml, finalUrl, armedIframeGate);
+    replaySameDocumentNavigations(ctx, target, sameDocumentNavigations, finalUrl);
     if (target.pageScript) {
       releaseTargetDom(target);
       releaseFallbackHtml(target);
@@ -2080,6 +2089,26 @@ interface NavigatePushResult {
   phases?: Record<string, number>;
   cdpMutations?: CdpMutation[];
   exceptions?: ExceptionEntry[];
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
+}
+
+function replaySameDocumentNavigations(
+  ctx: DispatchCtx,
+  target: TargetState,
+  events: SameDocumentNavigationEvent[] | undefined,
+  isolateUrl: string,
+): void {
+  if (!events?.length) return;
+  for (const nav of events) {
+    handleUpstreamFrameEvent(
+      ctx,
+      target,
+      undefined,
+      "kitesurf.navigatedWithinDocument",
+      { ...nav },
+      isolateUrl,
+    );
+  }
 }
 
 async function pushNavigateToPageScriptInner(
@@ -2746,6 +2775,8 @@ async function pushNavigateToPageScriptInner(
     const initialCookies = jarForTarget(ctx, target).documentCookieString(url);
     const ps = pendingPageScript;
     const earlyScene = earlySceneRequest(ctx.browser, target.targetId);
+    const sentViewport = viewportNavigateOptions(target);
+    const sentLayoutMode = target.layoutMode;
     const raNavStart = ctx.analytics.now();
     const summary = await traceSpan(ctx.env.HOST_TRACER, "init.pagescript_navigate", async (s) => {
       const tracer = ctx.env.HOST_TRACER;
@@ -2809,12 +2840,9 @@ async function pushNavigateToPageScriptInner(
           ctx.browser.pendingBindings.size > 0
             ? Array.from(ctx.browser.pendingBindings)
             : undefined,
-        ...(target.viewportWidth != null && target.viewportHeight != null
-          ? {
-              viewportWidth: target.viewportWidth,
-              viewportHeight: target.viewportHeight,
-              viewportMobile: target.viewportMobile,
-            }
+        ...sentViewport,
+        ...(target.layoutMode && target.layoutMode !== "full"
+          ? { layoutMode: target.layoutMode }
           : {}),
         ...(earlyScene ? { earlyScene } : {}),
       });
@@ -2902,7 +2930,16 @@ async function pushNavigateToPageScriptInner(
       });
     }
 
-    if (target.viewportWidth != null && target.viewportHeight != null) {
+    // Desktop viewport dimensions were already applied inside `ps.navigate`;
+    // only issue the follow-up RPC if mobile meta-viewport or concurrent resize applies.
+    if (
+      target.viewportWidth != null &&
+      target.viewportHeight != null &&
+      (target.viewportMobile === true ||
+        target.viewportWidth !== sentViewport.viewportWidth ||
+        target.viewportHeight !== sentViewport.viewportHeight ||
+        target.viewportMobile !== sentViewport.viewportMobile)
+    ) {
       try {
         await stubQueryDom(pendingPageScript, "setViewport", {
           width: target.viewportWidth,
@@ -2912,7 +2949,7 @@ async function pushNavigateToPageScriptInner(
       } catch {}
     }
 
-    if (target.layoutMode && target.layoutMode !== "full") {
+    if (target.layoutMode && target.layoutMode !== "full" && target.layoutMode !== sentLayoutMode) {
       try {
         await stubQueryDom(pendingPageScript, "setLayoutMode", {
           mode: target.layoutMode,
@@ -2969,6 +3006,7 @@ async function pushNavigateToPageScriptInner(
       phases: target.lastNavigatePhases ?? undefined,
       cdpMutations,
       exceptions: summary.exceptions,
+      sameDocumentNavigations: summary.sameDocumentNavigations,
     };
   } catch (err) {
     console.warn(
@@ -6410,15 +6448,12 @@ async function screencastLoop(
           break;
         }
       }
-      if (
-        inFlight?.settled &&
-        now() < nextFrameDue &&
-        state.frameSeq - state.lastAckedSeq < state.maxInFlight
-      ) {
+      if (inFlight?.settled && state.frameSeq - state.lastAckedSeq < state.maxInFlight) {
         const done = inFlight;
         inFlight = null;
         await settle(done);
-        continue;
+        if (state.stopped) break;
+        if (now() < nextFrameDue) continue;
       }
 
       const nowGate = now();
@@ -6520,7 +6555,15 @@ async function screencastLoop(
 
       const pending = inFlight;
       inFlight = next;
-      if (!pending) continue;
+      if (!pending) {
+        // Nothing is pipelined behind the initial frame; emit it as soon as it resolves.
+        if (inFlight && state.frameSeq === 0) {
+          const first = inFlight;
+          inFlight = null;
+          await settle(first);
+        }
+        continue;
+      }
       await settle(pending);
     }
   } finally {
