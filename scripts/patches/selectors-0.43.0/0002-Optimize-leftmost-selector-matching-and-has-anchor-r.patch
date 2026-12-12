@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 11 Dec 2026 10:13:42 +0000
+Subject: [PATCH] Optimize leftmost selector matching and :has() anchor
+ rejection
+
+Fast-path single-compound selector lists, leftmost tag/class/id combinator
+steps, and empty-direction :has() anchor checks before falling back to full
+combinator matching. Replace Vec-allocating whitespace splits in attribute
+selector matching with slice iteration.
+---
+ attr.rs     |  67 ++++++++----
+ matching.rs | 289 ++++++++++++++++++++++++++++++++++++++++++++++++----
+ parser.rs   |   9 ++
+ 3 files changed, 327 insertions(+), 38 deletions(-)
+
+diff --git a/attr.rs b/attr.rs
+index 2a80f93..03fd1f4 100644
+--- a/attr.rs
++++ b/attr.rs
+@@ -129,9 +129,8 @@ impl AttrSelectorOperator {
+             },
+             AttrSelectorOperator::Includes => {
+                 !s.is_empty()
+-                    && element_attr_value
+-                        .split(SELECTOR_WHITESPACE)
+-                        .any(|part| case.eq(part.as_bytes(), s))
++                    && e.split(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C))
++                        .any(|part| part.len() == s.len() && case.eq(part, s))
+             },
+             AttrSelectorOperator::DashMatch => {
+                 case.eq(e, s) || (e.get(s.len()) == Some(&b'-') && case.eq(&e[..s.len()], s))
+@@ -170,26 +169,56 @@ impl CaseSensitivity {
+         }
+     }
+ 
++    #[inline]
+     pub fn contains(self, haystack: &str, needle: &str) -> bool {
++        let h = haystack.as_bytes();
++        let n = needle.as_bytes();
++        let nlen = n.len();
++        if nlen == 0 {
++            return true;
++        }
++        if h.len() < nlen {
++            return false;
++        }
+         match self {
+-            CaseSensitivity::CaseSensitive => haystack.contains(needle),
++            CaseSensitivity::CaseSensitive => {
++                if h.len() > 128 {
++                    return haystack.contains(needle);
++                }
++                let first = n[0];
++                if nlen == 1 {
++                    return h.contains(&first);
++                }
++                let last = n[nlen - 1];
++                let limit = h.len() - nlen;
++                let mut i = 0;
++                while i <= limit {
++                    if h[i] == first
++                        && h[i + nlen - 1] == last
++                        && (nlen <= 2 || h[i + 1..i + nlen - 1] == n[1..nlen - 1])
++                    {
++                        return true;
++                    }
++                    i += 1;
++                }
++                false
++            },
+             CaseSensitivity::AsciiCaseInsensitive => {
+-                if let Some((&n_first_byte, n_rest)) = needle.as_bytes().split_first() {
+-                    haystack.bytes().enumerate().any(|(i, byte)| {
+-                        if !byte.eq_ignore_ascii_case(&n_first_byte) {
+-                            return false;
+-                        }
+-                        let after_this_byte = &haystack.as_bytes()[i + 1..];
+-                        match after_this_byte.get(..n_rest.len()) {
+-                            None => false,
+-                            Some(haystack_slice) => haystack_slice.eq_ignore_ascii_case(n_rest),
+-                        }
+-                    })
+-                } else {
+-                    // any_str.contains("") == true,
+-                    // though these cases should be handled with *NeverMatches and never go here.
+-                    true
++                let first = n[0].to_ascii_lowercase();
++                let last = n[nlen - 1].to_ascii_lowercase();
++                let limit = h.len() - nlen;
++                let mut i = 0;
++                while i <= limit {
++                    if h[i].to_ascii_lowercase() == first
++                        && h[i + nlen - 1].to_ascii_lowercase() == last
++                        && (nlen <= 2
++                            || h[i + 1..i + nlen - 1].eq_ignore_ascii_case(&n[1..nlen - 1]))
++                    {
++                        return true;
++                    }
++                    i += 1;
+                 }
++                false
+             },
+         }
+     }
+diff --git a/matching.rs b/matching.rs
+index 475e776..d5f5815 100644
+--- a/matching.rs
++++ b/matching.rs
+@@ -488,12 +488,41 @@ where
+ }
+ 
+ /// Matches each selector of a list as a complex selector
++#[inline]
+ fn matches_complex_selector_list<E: Element>(
+     list: &[Selector<E::Impl>],
+     element: E,
+     context: &mut MatchingContext<E::Impl>,
+     rightmost: SubjectOrPseudoElement,
+ ) -> KleeneValue {
++    if !context.featureless()
++        && (context.is_nested() || context.matching_mode() != MatchingMode::ForStatelessPseudoElement)
++    {
++        let cs = context.classes_and_ids_case_sensitivity();
++        let needs_flags = context.needs_selector_flags();
++        let mut any_unknown = false;
++        for selector in list {
++            let iter = selector.iter();
++            if let [first, rest @ ..] = iter.remaining_slice() {
++                match match_simple_ident(&element, first, cs) {
++                    Some(false) if !needs_flags || !next_combinator_is_sibling(rest) => continue,
++                    Some(true) if is_simple_leftmost_compound(rest) => {
++                        if matches_simple_leftmost_compound(&element, rest, cs) {
++                            return KleeneValue::True;
++                        }
++                        continue;
++                    },
++                    _ => {},
++                }
++            }
++            match matches_complex_selector(iter, element, context, rightmost) {
++                KleeneValue::True => return KleeneValue::True,
++                KleeneValue::Unknown => any_unknown = true,
++                KleeneValue::False => {},
++            }
++        }
++        return if any_unknown { KleeneValue::Unknown } else { KleeneValue::False };
++    }
+     KleeneValue::any(list.iter(), |selector| {
+         matches_complex_selector(selector.iter(), element, context, rightmost)
+     })
+@@ -598,7 +627,29 @@ fn relative_selector_match_early<E: Element>(
+     {
+         return Some(cached.matched());
+     }
+-    // See if we can fast-reject.
++    // See if we can fast-reject when no candidate exists in the search direction.
++    let (empty_direction, direction_flag) = if selector.match_hint.is_descendant_direction() {
++        (
++            element.first_element_child().is_none(),
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR,
++        )
++    } else {
++        (
++            element.next_sibling_element().is_none(),
++            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
++        )
++    };
++    if empty_direction {
++        if context.needs_selector_flags() {
++            element.apply_selector_flags(direction_flag);
++        }
++        context.selector_caches.relative_selector.add(
++            element.opaque(),
++            selector,
++            RelativeSelectorCachedMatch::NotMatched,
++        );
++        return Some(false);
++    }
+     if context
+         .selector_caches
+         .relative_selector_filter_map
+@@ -904,8 +955,47 @@ where
+         SelectorMatchingResult::NotMatchedGlobally
+     };
+ 
++    let remaining = selector_iter.remaining_slice();
++    let cs = context.classes_and_ids_case_sensitivity();
++
++    // Fast path: leftmost compound consists solely of Class, LocalName, ID,
++    // ExplicitUniversalType, or ExplicitAnyNamespace components. These never
++    // match featureless shadow hosts, never depend on visited handling, and
++    // never set selector flags, so we can scan candidates iteratively without
++    // recursing or cloning `SelectorIter`.
++    if !matches!(combinator, Combinator::Part | Combinator::SlotAssignment)
++        && !remaining.is_empty()
++        && is_simple_leftmost_compound(remaining)
++    {
++        let res = match remaining {
++            [Component::Class(class)] => {
++                match_single_leftmost(element, combinator, |el| el.has_class(class, cs))
++            },
++            [Component::LocalName(local_name)] => {
++                match_single_leftmost(element, combinator, |el| matches_local_name(*el, local_name))
++            },
++            [Component::ID(id)] => match_single_leftmost(element, combinator, |el| el.has_id(id, cs)),
++            slice => match_single_leftmost(element, combinator, |el| {
++                matches_simple_leftmost_compound(el, slice, cs)
++            }),
++        };
++        return match res {
++            SelectorMatchingResult::Matched if !matches_compound_selector.to_bool(false) => {
++                SelectorMatchingResult::Unknown
++            },
++            other => other,
++        };
++    }
++
++    let can_prefilter_first = matches!(combinator, Combinator::Descendant | Combinator::LaterSibling)
++        && matches!(
++            remaining.first(),
++            Some(Component::Class(_) | Component::LocalName(_) | Component::ID(_))
++        )
++        && (!context.needs_selector_flags() || !next_combinator_is_sibling(remaining));
++
+     loop {
+-        if element.is_link() {
++        if visited_handling != VisitedHandlingMode::AllLinksUnvisited && element.is_link() {
+             visited_handling = VisitedHandlingMode::AllLinksUnvisited;
+         }
+ 
+@@ -918,16 +1008,34 @@ where
+             Some(e) => e,
+         };
+ 
+-        let result = context.with_visited_handling_mode(visited_handling, |context| {
+-            context.with_featureless(featureless, |context| {
+-                matches_complex_selector_internal(
+-                    selector_iter.clone(),
+-                    element,
+-                    context,
+-                    rightmost,
+-                )
++        if can_prefilter_first
++            && !featureless
++            && match_simple_ident(&element, &remaining[0], cs) == Some(false)
++        {
++            continue;
++        }
++
++        let result = if visited_handling == context.visited_handling()
++            && featureless == context.featureless()
++        {
++            matches_complex_selector_internal(
++                selector_iter.clone(),
++                element,
++                context,
++                rightmost,
++            )
++        } else {
++            context.with_visited_handling_mode(visited_handling, |context| {
++                context.with_featureless(featureless, |context| {
++                    matches_complex_selector_internal(
++                        selector_iter.clone(),
++                        element,
++                        context,
++                        rightmost,
++                    )
++                })
+             })
+-        });
++        };
+ 
+         // Return the status immediately if it is one of the global states.
+         match result {
+@@ -1181,6 +1289,126 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
+     matches
+ }
+ 
++#[inline]
++fn next_combinator_is_sibling<Impl: SelectorImpl>(slice: &[Component<Impl>]) -> bool {
++    for component in slice {
++        if let Component::Combinator(c) = *component {
++            return c.is_sibling();
++        }
++    }
++    false
++}
++
++#[inline]
++fn is_simple_leftmost_compound<Impl: SelectorImpl>(slice: &[Component<Impl>]) -> bool {
++    slice.iter().all(|c| {
++        matches!(
++            *c,
++            Component::Class(_)
++                | Component::LocalName(_)
++                | Component::ID(_)
++                | Component::ExplicitUniversalType
++                | Component::ExplicitAnyNamespace
++        )
++    })
++}
++
++#[inline(always)]
++fn match_simple_ident<E: Element>(
++    el: &E,
++    component: &Component<E::Impl>,
++    cs: CaseSensitivity,
++) -> Option<bool> {
++    match *component {
++        Component::Class(ref class) => Some(el.has_class(class, cs)),
++        Component::LocalName(ref local_name) => Some(matches_local_name(*el, local_name)),
++        Component::ID(ref id) => Some(el.has_id(id, cs)),
++        _ => None,
++    }
++}
++
++#[inline]
++fn matches_simple_leftmost_compound<E: Element>(
++    el: &E,
++    slice: &[Component<E::Impl>],
++    cs: CaseSensitivity,
++) -> bool {
++    for c in slice {
++        if let Some(matched) = match_simple_ident(el, c, cs) {
++            if !matched {
++                return false;
++            }
++        }
++    }
++    true
++}
++
++#[inline]
++fn match_single_leftmost<E, F>(
++    element: E,
++    combinator: Combinator,
++    mut pred: F,
++) -> SelectorMatchingResult
++where
++    E: Element,
++    F: FnMut(&E) -> bool,
++{
++    match combinator {
++        Combinator::Descendant => {
++            let mut cur = element.parent_element();
++            while let Some(el) = cur {
++                if pred(&el) {
++                    return SelectorMatchingResult::Matched;
++                }
++                cur = el.parent_element();
++            }
++            SelectorMatchingResult::NotMatchedGlobally
++        },
++        Combinator::Child => match element.parent_element() {
++            Some(el) => {
++                if pred(&el) {
++                    SelectorMatchingResult::Matched
++                } else {
++                    SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++                }
++            },
++            None => {
++                if element.parent_node_is_shadow_root() && element.containing_shadow_host().is_some() {
++                    SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++                } else {
++                    SelectorMatchingResult::NotMatchedGlobally
++                }
++            },
++        },
++        Combinator::LaterSibling => {
++            let mut cur = element.prev_sibling_element();
++            while let Some(el) = cur {
++                if pred(&el) {
++                    return SelectorMatchingResult::Matched;
++                }
++                cur = el.prev_sibling_element();
++            }
++            SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant
++        },
++        Combinator::NextSibling => match element.prev_sibling_element() {
++            Some(el) => {
++                if pred(&el) {
++                    SelectorMatchingResult::Matched
++                } else {
++                    SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling
++                }
++            },
++            None => SelectorMatchingResult::NotMatchedAndRestartFromClosestDescendant,
++        },
++        Combinator::PseudoElement => match element.pseudo_element_originating_element() {
++            Some(el) if pred(&el) => SelectorMatchingResult::Matched,
++            Some(_) => SelectorMatchingResult::NotMatchedAndRestartFromClosestLaterSibling,
++            None => SelectorMatchingResult::NotMatchedGlobally,
++        },
++        Combinator::Part | Combinator::SlotAssignment => unreachable!(),
++    }
++}
++
+ /// Determines whether the given element matches the given compound selector.
+ #[inline]
+ pub fn matches_compound_selector<E>(
+@@ -1205,14 +1433,37 @@ where
+     } else {
+         None
+     };
+-    let mut local_context = LocalMatchingContext {
+-        shared: context,
+-        rightmost,
+-        quirks_data,
+-    };
+-    KleeneValue::any_false(selector_iter, |simple| {
+-        matches_simple_selector(simple, element, &mut local_context)
+-    })
++    let case_sensitivity = context.classes_and_ids_case_sensitivity();
++    let mut any_unknown = false;
++    for simple in selector_iter {
++        if let Some(matched) = match_simple_ident(&element, simple, case_sensitivity) {
++            if !matched {
++                return KleeneValue::False;
++            }
++            continue;
++        }
++        if matches!(
++            *simple,
++            Component::ExplicitUniversalType | Component::ExplicitAnyNamespace
++        ) {
++            continue;
++        }
++        let mut local_context = LocalMatchingContext {
++            shared: context,
++            rightmost,
++            quirks_data: quirks_data.clone(),
++        };
++        match matches_simple_selector(simple, element, &mut local_context) {
++            KleeneValue::False => return KleeneValue::False,
++            KleeneValue::Unknown => any_unknown = true,
++            KleeneValue::True => {},
++        }
++    }
++    if any_unknown {
++        KleeneValue::Unknown
++    } else {
++        KleeneValue::True
++    }
+ }
+ 
+ /// Determines whether the given element matches the given single selector.
+diff --git a/parser.rs b/parser.rs
+index 0d50106..67d531c 100644
+--- a/parser.rs
++++ b/parser.rs
+@@ -1400,6 +1400,7 @@ impl<Impl: SelectorImpl> Selector<Impl> {
+     /// }
+     /// true
+     /// ```
++    #[inline]
+     pub fn visit<V>(&self, visitor: &mut V) -> bool
+     where
+         V: SelectorVisitor<Impl = Impl>,
+@@ -1552,6 +1553,13 @@ impl<'a, Impl: 'a + SelectorImpl> SelectorIter<'a, Impl> {
+     pub fn selector_length(&self) -> usize {
+         self.iter.len()
+     }
++
++    /// Returns the remaining raw component slice in match order.
++    #[inline]
++    pub(crate) fn remaining_slice(&self) -> &'a [Component<Impl>] {
++        debug_assert!(self.next_combinator.is_none());
++        self.iter.as_slice()
++    }
+ }
+ 
+ impl<'a, Impl: SelectorImpl> Iterator for SelectorIter<'a, Impl> {
+@@ -2225,6 +2233,7 @@ impl<Impl: SelectorImpl> Component<Impl> {
+         }
+     }
+ 
++    #[inline]
+     pub fn visit<V>(&self, visitor: &mut V) -> bool
+     where
+         V: SelectorVisitor<Impl = Impl>,

@@ -1,0 +1,2243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bpereira <bpereira@cloudflare.com>
+Date: Fri, 11 Dec 2026 10:23:19 +0000
+Subject: [PATCH] Optimize font epochs, ASCII coverage, line breaking, and
+ style metrics
+
+Add per-resolve font-epoch family/first-font and ASCII-coverage caches,
+deduplicate style-metrics queries without cloning unused font features,
+add collapsed-ASCII trim fast paths in TreeStyleBuilder::push_text, wire
+set_skip_word_boundaries for non-editable layout, and add 1:1 cluster fast
+loops to line breaking, break summaries, and intrinsic width measurement.
+---
+ src/analysis.rs                  |   2 +
+ src/builder.rs                   |  76 +++--
+ src/context.rs                   |  20 ++
+ src/layout/alignment.rs          |  11 +
+ src/layout/data.rs               | 110 +++++--
+ src/layout/line_break.rs         | 379 ++++++++++++++++-----
+ src/layout/line_break/summary.rs | 118 ++++++-
+ src/layout/spacing.rs            |   3 +
+ src/layout/style_metrics.rs      | 104 +++++-
+ src/layout/whitespace.rs         |   7 +
+ src/resolve/mod.rs               |  50 ++-
+ src/resolve/tree.rs              |  70 +++-
+ src/shape/mod.rs                 | 545 ++++++++++++++++++++++---------
+ 13 files changed, 1182 insertions(+), 313 deletions(-)
+
+diff --git a/src/analysis.rs b/src/analysis.rs
+index 791504d..acbf580 100644
+--- a/src/analysis.rs
++++ b/src/analysis.rs
+@@ -14,6 +14,7 @@ pub(crate) fn analyze_text<B: Brush>(
+     text: &str,
+     base_direction: BaseDirection,
+     line_break_override: Option<&LineBreakOverrideFn>,
++    skip_word_boundaries: bool,
+     data_sources: &parley_engine::AnalysisDataSources<'_>,
+ ) {
+     // Collect the style runs' line break configurations. Gaps use the default configuration, so
+@@ -57,6 +58,7 @@ pub(crate) fn analyze_text<B: Brush>(
+         break_spaces: &lcx.break_spaces,
+         line_break_override,
+         inline_objects: &lcx.inline_objects,
++        skip_word_boundaries,
+     };
+     lcx.analyzer
+         .analyze(text, &options, &mut lcx.analysis, data_sources);
+diff --git a/src/builder.rs b/src/builder.rs
+index a0beb2e..76544d6 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -29,6 +29,7 @@ pub(crate) struct BuilderOptions<'a> {
+     base_direction: BaseDirection,
+     line_break_override: Option<&'a LineBreakOverrideFn>,
+     dictionary_provider: Option<&'a dyn DictionaryProvider>,
++    skip_word_boundaries: bool,
+ }
+ 
+ impl BuilderOptions<'_> {
+@@ -40,6 +41,7 @@ impl BuilderOptions<'_> {
+             base_direction: BaseDirection::Auto,
+             line_break_override: None,
+             dictionary_provider: None,
++            skip_word_boundaries: false,
+         }
+     }
+ }
+@@ -428,6 +430,11 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+         self.options.dictionary_provider = provider;
+     }
+ 
++    /// Skip UAX #29 word-boundary segmentation when only layout and line breaking are needed.
++    pub fn set_skip_word_boundaries(&mut self, skip: bool) {
++        self.options.skip_word_boundaries = skip;
++    }
++
+     #[inline]
+     pub fn build_into(self, layout: &mut Layout<B>) -> String {
+         // Apply TreeStyleBuilder styles to LayoutContext.
+@@ -525,6 +532,7 @@ fn build_into_layout<B: Brush>(
+         text,
+         options.base_direction,
+         options.line_break_override,
++        options.skip_word_boundaries,
+         &data_sources,
+     );
+ 
+@@ -535,37 +543,50 @@ fn build_into_layout<B: Brush>(
+     layout.data.base_level = lcx.analysis.paragraph_level();
+     layout.data.text_len = text.len();
+ 
++    let char_count_total = lcx.analysis.char_info().len();
+     lcx.char_style_indices.clear();
+-    lcx.char_style_indices
+-        .resize(lcx.analysis.char_info().len(), 0);
+-    let mut char_index = 0;
+-    for style_run in &lcx.style_runs {
+-        for _ in text[style_run.range.clone()].chars() {
+-            lcx.char_style_indices[char_index] = style_run.style_index;
+-            char_index += 1;
++    lcx.char_style_indices.resize(char_count_total, 0);
++    if lcx.style_runs.len() != 1 || lcx.style_runs[0].style_index != 0 {
++        let all_ascii = text.len() == char_count_total;
++        let mut char_index = 0;
++        for style_run in &lcx.style_runs {
++            let char_count = if all_ascii {
++                style_run.range.len()
++            } else {
++                let slice = &text[style_run.range.clone()];
++                if slice.is_ascii() {
++                    slice.len()
++                } else {
++                    slice.chars().count()
++                }
++            };
++            lcx.char_style_indices[char_index..char_index + char_count]
++                .fill(style_run.style_index);
++            char_index += char_count;
+         }
+     }
+ 
+-    // Copy the visual styles into the layout
+-    layout
+-        .data
+-        .styles
+-        .extend(lcx.style_table.iter().map(|s| s.as_layout_style()));
++        // Copy the visual styles into the layout
++        layout.data.styles.reserve_exact(lcx.style_table.len());
++        layout
++            .data
++            .styles
++            .extend(lcx.style_table.iter().map(|s| s.as_layout_style()));
+ 
+-    {
+-        super::shape::shape_text(
+-            &lcx.rcx,
+-            fcx,
+-            &lcx.style_table,
+-            &lcx.inline_boxes,
+-            &lcx.analysis,
+-            &lcx.char_style_indices,
+-            &mut lcx.scx,
+-            text,
+-            layout,
+-            &mut lcx.style_features,
+-        );
+-    }
++    let root_first_font = super::shape::shape_text(
++        &lcx.rcx,
++        fcx,
++        &lcx.style_table,
++        &lcx.inline_boxes,
++        &lcx.analysis,
++        &lcx.char_style_indices,
++        &mut lcx.scx,
++        text,
++        layout,
++        &mut lcx.style_features,
++        &mut lcx.ascii_coverage_cache,
++        &mut lcx.epoch_first_font_cache,
++    );
+ 
+     // After shaping, so that the metrics of fonts used for shaping can be reused.
+     crate::layout::style_metrics::resolve_style_metrics(
+@@ -573,6 +594,9 @@ fn build_into_layout<B: Brush>(
+         fcx,
+         &lcx.style_table,
+         &layout.data.shaped_text,
++        root_first_font.as_ref(),
++        &lcx.epoch_first_font_cache,
++        &mut lcx.scx,
+         options.scale,
+         options.quantize,
+         &mut layout.data.style_metrics,
+diff --git a/src/context.rs b/src/context.rs
+index 23fe8de..1906863 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -46,6 +46,11 @@ pub struct LayoutContext<B: Brush = [u8; 4]> {
+     /// Style index for each character, parallel to [`Analysis::char_info`].
+     pub(crate) char_style_indices: Vec<u16>,
+     pub(crate) scx: Shaper,
++    /// Per-font 128-bit ASCII cmap coverage cache (`(blob_id, font_index) -> [lo, hi]`), bounded.
++    pub(crate) ascii_coverage_cache: Vec<((u64, u32), [u64; 2])>,
++    /// Font-epoch first-match cache (`(families, attrs) -> (FontInstance, ascii_mask, is_primary)`).
++    /// Populated only while `rcx.in_font_epoch()` and cleared when the epoch ends.
++    pub(crate) epoch_first_font_cache: Vec<crate::shape::EpochFirstFontEntry>,
+ }
+ 
+ impl<B: Brush> LayoutContext<B> {
+@@ -65,6 +70,21 @@ impl<B: Brush> LayoutContext<B> {
+             tree_style_builder: TreeStyleBuilder::default(),
+             char_style_indices: vec![],
+             scx: Shaper::default(),
++            ascii_coverage_cache: Vec::new(),
++            epoch_first_font_cache: Vec::new(),
++        }
++    }
++
++    /// Begin a font-resolution epoch during which the font collection is unchanged.
++    pub fn begin_font_epoch(&mut self) {
++        self.rcx.begin_font_epoch();
++    }
++
++    /// End a font-resolution epoch started by [`Self::begin_font_epoch`].
++    pub fn end_font_epoch(&mut self) {
++        if self.rcx.end_font_epoch() {
++            self.epoch_first_font_cache.clear();
++            self.epoch_first_font_cache.shrink_to_fit();
+         }
+     }
+ 
+diff --git a/src/layout/alignment.rs b/src/layout/alignment.rs
+index e4fafee..c9df9cc 100644
+--- a/src/layout/alignment.rs
++++ b/src/layout/alignment.rs
+@@ -72,9 +72,20 @@ impl Default for AlignmentOptions {
+ pub(crate) fn align<B: Brush>(layout: &mut LayoutData<B>) {
+     let alignment = layout.alignment_setting;
+     let options = layout.alignment_options;
++    let was_unaligned = layout.alignment.is_none();
+     layout.alignment = Some(alignment);
+ 
+     let is_rtl = layout.base_level.is_rtl();
++    // Freshly broken LTR lines with zero indent already start at offset 0.0 and
++    // zero justification, so Start/Left alignment with no last-line override is a no-op.
++    if was_unaligned
++        && !is_rtl
++        && matches!(alignment, Alignment::Start | Alignment::Left)
++        && options.last_line_alignment.is_none()
++        && layout.indent_amount == 0.0
++    {
++        return;
++    }
+ 
+     // Apply alignment to line items
+     for line in &mut layout.lines {
+diff --git a/src/layout/data.rs b/src/layout/data.rs
+index 8489181..4bbe1a2 100644
+--- a/src/layout/data.rs
++++ b/src/layout/data.rs
+@@ -488,6 +488,7 @@ impl<B: Brush> LayoutData<B> {
+         run_style: &ResolvedStyle<B>,
+         spacing: Spacing,
+         char_styles: &[u16],
++        text_has_tab: bool,
+     ) {
+         let shaped_run = &self.shaped_text.runs()[shaped_run_idx];
+         debug_assert!(
+@@ -503,32 +504,36 @@ impl<B: Brush> LayoutData<B> {
+             self.quantize,
+         );
+ 
+-        // The run's box metrics, if it's uniform across all the styles within the run. A run's box
+-        // can change mid-run if the line height changes.
+-        let run_box = {
+-            let chars = shaped_run.range.char_range.clone();
+-            let first_style = char_styles[chars.start];
+-            let line_height = self.styles[usize::from(first_style)].line_height;
+-
+-            let uniform_line_height = char_styles[chars].iter().all(|&s| {
+-                s == first_style || self.styles[usize::from(s)].line_height == line_height
+-            });
+-
+-            if uniform_line_height {
+-                run_box_metrics(
+-                    &self.styles[usize::from(first_style)],
+-                    shaped_run,
+-                    self.quantize,
+-                )
+-            } else {
+-                None
++        // Scan the run's style indices once to determine both uniform line-height and whether any
++        // style change could split an atom.
++        let chars = shaped_run.range.char_range.clone();
++        let first_style = char_styles[chars.start];
++        let mut uniform_line_height = true;
++        let mut all_same_style = true;
++        if self.styles.len() > 1 {
++            let first_lh = self.styles[usize::from(first_style)].line_height;
++            for &s in &char_styles[chars.clone()] {
++                if s != first_style {
++                    all_same_style = false;
++                    if uniform_line_height && self.styles[usize::from(s)].line_height != first_lh {
++                        uniform_line_height = false;
++                    }
++                }
+             }
++        }
++        let run_box = if uniform_line_height {
++            run_box_metrics(
++                &self.styles[usize::from(first_style)],
++                shaped_run,
++                self.quantize,
++            )
++        } else {
++            None
+         };
+ 
+         // An atom has mixed styles iff a style changes at one of its characters other than its
+         // first.
+-        let has_mixed_style_atoms = {
+-            let chars = shaped_run.range.char_range.clone();
++        let has_mixed_style_atoms = !all_same_style && {
+             let slice = self.shaped_text.run_slice(shaped_run_idx as u32);
+             (chars.start + 1..chars.end).any(|char_idx| {
+                 char_styles[char_idx - 1] != char_styles[char_idx]
+@@ -547,10 +552,11 @@ impl<B: Brush> LayoutData<B> {
+         // Only runs whose source text actually contains a tab ever read
+         // these, so skip the skrifa lookups for the common tab-free run.
+         // Glyph id 0 (`.notdef`) doubles as "no space glyph in this font".
+-        let has_tab = self.shaped_text.characters()[shaped_run.characters_range.start as usize
+-            ..shaped_run.characters_range.end as usize]
+-            .iter()
+-            .any(|character| character.whitespace == Whitespace::Tab);
++        let has_tab = text_has_tab
++            && self.shaped_text.characters()[shaped_run.characters_range.start as usize
++                ..shaped_run.characters_range.end as usize]
++                .iter()
++                .any(|character| character.whitespace == Whitespace::Tab);
+         if has_tab {
+             self.has_tabs = true;
+         }
+@@ -601,7 +607,13 @@ impl<B: Brush> LayoutData<B> {
+             space_advance,
+         };
+ 
++        if self.runs.is_empty() {
++            self.runs.reserve_exact(1);
++        }
+         self.runs.push(run);
++        if self.items.is_empty() {
++            self.items.reserve_exact(1);
++        }
+         self.items.push(LayoutItem {
+             kind: LayoutItemKind::TextRun,
+             index: self.runs.len() - 1,
+@@ -869,6 +881,51 @@ impl ContentWidthsMeasurer {
+         // The cluster index at which nothing has been placed on the current line yet, if any.
+         let mut empty_at = if self.line_has_content { usize::MAX } else { 0 };
+ 
++        let single_style = (styles.len() == 1).then(|| &styles[0]);
++        if !SPACED
++            && tab_space_advance.is_none()
++            && let Some(style) = single_style
++            && slice.is_one_to_one_atoms()
++        {
++            let break_anywhere = style.overflow_wrap == OverflowWrap::Anywhere;
++            let space_hangs = can_hang && whitespace_hangs(Whitespace::Space, style);
++            let preserve = style.white_space_collapse == WhiteSpaceCollapse::Preserve;
++            for (i, &cluster) in clusters.iter().enumerate() {
++                let whitespace = cluster.whitespace();
++                let prev_text_wrap_mode = self.text_wrap_mode;
++                self.text_wrap_mode = style.text_wrap_mode;
++                if prev_text_wrap_mode == TextWrapMode::Wrap
++                    && (cluster.is_soft_wrap_opportunity_before() || break_anywhere)
++                {
++                    self.soft_break(i != empty_at);
++                }
++                if whitespace == Whitespace::Newline {
++                    self.hard_break();
++                    empty_at = i + 1;
++                    continue;
++                }
++                let advance = cluster.advance;
++                self.running_min_width += advance;
++                self.running_max_width += advance;
++                let hangs = if whitespace == Whitespace::None {
++                    false
++                } else if whitespace == Whitespace::Space {
++                    space_hangs
++                } else {
++                    can_hang && whitespace_hangs(whitespace, style)
++                };
++                if hangs {
++                    self.running_hanging_whitespace += advance;
++                    self.running_hanging_whitespace_max += advance;
++                    self.hangs_conditionally = preserve;
++                } else {
++                    self.running_hanging_whitespace = 0.0;
++                    self.running_hanging_whitespace_max = 0.0;
++                }
++            }
++            self.line_has_content = empty_at != clusters.len();
++            return;
++        }
+         // The spacing gap of the current atom.
+         let mut gap = 0.;
+         let mut skip_atom = false;
+@@ -877,7 +934,8 @@ impl ContentWidthsMeasurer {
+             .zip(clusters.iter().enumerate())
+         {
+             let whitespace = cluster.whitespace();
+-            let style = &styles[slice.cluster_style_index(cluster_idx) as usize];
++            let style = single_style
++                .unwrap_or_else(|| &styles[slice.cluster_style_index(cluster_idx) as usize]);
+             let is_atom_start = i == 0 || cluster.is_grapheme_start();
+             if is_atom_start {
+                 skip_atom = false;
+diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
+index 704361a..3be1b60 100644
+--- a/src/layout/line_break.rs
++++ b/src/layout/line_break.rs
+@@ -427,7 +427,7 @@ impl LineBoxMetrics {
+         &mut self,
+         style_index: u16,
+         style_metrics: &[StyleMetrics],
+-        contributed: &mut Vec<u16>,
++        contributed: &mut SmallVec<[u16; 8]>,
+         subtrees: &mut SubtreeHistory,
+     ) {
+         self.add_style_in_mode(style_index, false, style_metrics, contributed, subtrees);
+@@ -438,7 +438,7 @@ impl LineBoxMetrics {
+         style_index: u16,
+         quirks_mode: bool,
+         style_metrics: &[StyleMetrics],
+-        contributed: &mut Vec<u16>,
++        contributed: &mut SmallVec<[u16; 8]>,
+         subtrees: &mut SubtreeHistory,
+     ) {
+         let mut index = style_index;
+@@ -486,7 +486,7 @@ impl LineBoxMetrics {
+         style_index: u16,
+         atom: Option<&Atom<'_>>,
+         data: &LayoutData<B>,
+-        contributed: &mut Vec<u16>,
++        contributed: &mut SmallVec<[u16; 8]>,
+         subtrees: &mut SubtreeHistory,
+     ) {
+         // The quirks "blocks ignore line-height" quirk drops the block container's strut.
+@@ -494,22 +494,23 @@ impl LineBoxMetrics {
+         // metrics; a line of only inline boxes or such whitespace then takes its height from those
+         // boxes alone. Visible text, preserved whitespace, non-collapsed spaces between inline
+         // objects, and a sole `<br>` on an empty line keep their normal span and run boxes.
+-        let characters = atom.map_or(&[][..], |atom| atom.characters());
+-        if data.quirks_mode
+-            && characters
++        if data.quirks_mode {
++            let characters = atom.map_or(&[][..], |atom| atom.characters());
++            if characters
+                 .iter()
+                 .all(|character| leaves_quirks_line_empty(data, character, self.has_content))
+-        {
+-            if self.has_content
+-                && let Some(atom) = atom
+-                && atom.shaped_clusters().iter().any(|c| c.advance > 0.)
+-                && !characters
+-                    .iter()
+-                    .all(|c| matches!(c.whitespace, Whitespace::Newline))
+             {
+-                self.pending_quirks_ws = Some((item_idx, run_idx, style_index));
++                if self.has_content
++                    && let Some(atom) = atom
++                    && atom.shaped_clusters().iter().any(|c| c.advance > 0.)
++                    && !characters
++                        .iter()
++                        .all(|c| matches!(c.whitespace, Whitespace::Newline))
++                {
++                    self.pending_quirks_ws = Some((item_idx, run_idx, style_index));
++                }
++                return;
+             }
+-            return;
+         }
+         if let Some((ws_item, ws_run, ws_style)) = self.pending_quirks_ws.take() {
+             self.add_text_boxes(ws_item, ws_run, ws_style, None, data, contributed, subtrees);
+@@ -543,10 +544,9 @@ impl LineBoxMetrics {
+         style_index: u16,
+         atom: Option<&Atom<'_>>,
+         data: &LayoutData<B>,
+-        contributed: &mut Vec<u16>,
++        contributed: &mut SmallVec<[u16; 8]>,
+         subtrees: &mut SubtreeHistory,
+     ) {
+-        let characters = atom.map_or(&[][..], |atom| atom.characters());
+         if data.quirks_mode
+             && let Some(atom) = atom
+             && atom.is_inline_object()
+@@ -567,6 +567,7 @@ impl LineBoxMetrics {
+             );
+         }
+         if data.runs[run_idx].has_mixed_style_atoms {
++            let characters = atom.map_or(&[][..], |atom| atom.characters());
+             // Add the spans of all the atom's other styles.
+             for character in characters.iter().skip(1) {
+                 if character.style_index != style_index {
+@@ -792,7 +793,7 @@ pub struct BreakerState {
+     /// Style indices whose span box has already been added to the current line (see
+     /// [`LineBoxMetrics::add_style`]). Lives here rather than in [`LineState`] so that saving a
+     /// line-breaking opportunity only records its length; reverting truncates it back.
+-    contributed: Vec<u16>,
++    contributed: SmallVec<[u16; 8]>,
+     /// Extents of the aligned subtrees rooted at `top`/`bottom` spans on the current line. Like
+     /// [`Self::contributed`], saving a line-breaking opportunity only records its length.
+     subtrees: SubtreeHistory,
+@@ -876,7 +877,7 @@ impl Default for BreakerState {
+             line_max_advance: 0.0,
+             line_max_height: f32::MAX,
+             line: LineState::default(),
+-            contributed: Vec::new(),
++            contributed: SmallVec::new(),
+             subtrees: SubtreeHistory::default(),
+             prev_boundary: None,
+             emergency_boundary: None,
+@@ -1044,11 +1045,21 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+     pub(crate) fn new(layout: &'a mut Layout<B>) -> Self {
+         layout.data.width = 0.;
+         layout.data.height = 0.;
++        layout.data.alignment = None;
+         let mut lines = LineLayout::default();
+         lines.swap(&mut layout.data);
+         lines.lines.clear();
+         lines.line_items.clear();
+         lines.aligned_subtree_offsets.clear();
++        // Pre-size fresh layouts for the common single-line case so `Drop::shrink_to_fit`
++        // does not reallocate capacity 4 -> 1 on every single-line inline root.
++        if lines.lines.capacity() == 0 && (!layout.data.items.is_empty() || layout.data.text_len > 0)
++        {
++            lines.lines.reserve_exact(1);
++            lines
++                .line_items
++                .reserve_exact(layout.data.items.len().max(1));
++        }
+         // The lagged wrap mode starts from the paragraph's first
+         // style, not `Wrap`, so a paragraph that opens with an inline box
+         // inside `white-space: nowrap` doesn't get a break opportunity
+@@ -1220,6 +1231,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+     /// Computes the next line in the paragraph. Returns the advance and size
+     /// (width and height for horizontal layouts) of the line.
+     pub fn break_next(&mut self) -> Option<YieldData> {
++        self.break_next_inner(true)
++    }
++
++    fn break_next_inner(&mut self, save_prev_state: bool) -> Option<YieldData> {
+         assert!(
+             self.state.layout_max_advance == f32::INFINITY
+                 || self.state.line_max_advance - self.state.layout_max_advance < 1.0
+@@ -1229,9 +1244,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+         if self.done {
+             return None;
+         }
+-        match &mut self.prev_state {
+-            Some(prev_state) => prev_state.clone_from(&self.state),
+-            None => self.prev_state = Some(self.state.clone()),
++        if save_prev_state {
++            match &mut self.prev_state {
++                Some(prev_state) => prev_state.clone_from(&self.state),
++                None => self.prev_state = Some(self.state.clone()),
++            }
+         }
+ 
+         let line_indent = self.resolve_indent();
+@@ -1299,6 +1316,150 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                     }
+ 
+                     // Iterate over the remaining atoms in the Run
++                    let single_style = self.layout.data.styles.len() == 1;
++                    let simple_advance = spacing.is_zero() && !self.layout.data.has_tabs;
++                    let has_max_height = self.state.line_max_height != f32::MAX;
++                    let can_wrap = self.state.line_max_advance < f32::MAX;
++                    if single_style
++                        && simple_advance
++                        && !has_max_height
++                        && !self.layout.data.quirks_mode
++                        && slice.is_one_to_one_atoms()
++                        && !self.layout.data.runs[run_idx].has_mixed_style_atoms
++                    {
++                        let style = &self.layout.data.styles[0];
++                        let style_wrap = style.text_wrap_mode;
++                        let allow_emergency = style.overflow_wrap != OverflowWrap::Normal;
++                        let run_range = slice.shaped_clusters_range();
++                        let clusters = slice.shaped_clusters();
++                        let start_off = (self.state.cluster_idx - run_range.start) as usize;
++                        for (off, &cluster) in clusters[start_off..].iter().enumerate() {
++                            let idx = self.state.cluster_idx;
++                            let next_cluster = run_range.start + (start_off + off) as u32 + 1;
++                            let whitespace = cluster.whitespace();
++                            let is_newline = whitespace == Whitespace::Newline;
++                            let is_separator = is_word_separator(whitespace);
++                            let is_soft_wrap_opportunity =
++                                cluster.is_soft_wrap_opportunity_before();
++
++                            let text_wrap_mode = self.state.line.text_wrap_mode;
++                            self.state.line.text_wrap_mode = style_wrap;
++
++                            if is_newline {
++                                let atom = slice.atoms_from(idx).next().unwrap();
++                                self.state.append_atom_to_line(
++                                    &atom,
++                                    self.state.line.x,
++                                    0,
++                                    &self.layout.data,
++                                    is_separator,
++                                );
++                                return self.start_new_line(
++                                    BreakReason::Explicit,
++                                    max_advance,
++                                    line_indent,
++                                );
++                            } else if can_wrap
++                                && is_soft_wrap_opportunity
++                                && text_wrap_mode == TextWrapMode::Wrap
++                            {
++                                if self.state.line.x != 0.0 {
++                                    self.state.mark_line_break_opportunity();
++                                }
++                            } else if can_wrap
++                                && allow_emergency
++                                && text_wrap_mode == TextWrapMode::Wrap
++                                && self.state.line.x != 0.0
++                                && self.state.prev_boundary.is_none()
++                            {
++                                self.state.mark_emergency_break_opportunity();
++                            }
++
++                            let next_x = self.state.line.x + cluster.advance;
++                            if fits(next_x, max_advance) {
++                                if self.state.line.box_metrics.last_text
++                                    == (self.state.item_idx, 0)
++                                    && !cluster.is_inline_object()
++                                {
++                                    self.state.line.items.end = self.state.item_idx + 1;
++                                    self.state.line.clusters.end = next_cluster;
++                                    self.state.cluster_idx = next_cluster;
++                                    self.state.line.x = next_x;
++                                    self.state.line.num_word_separators +=
++                                        u32::from(is_separator);
++                                } else {
++                                    let atom = slice.atoms_from(idx).next().unwrap();
++                                    self.state.append_atom_to_line(
++                                        &atom,
++                                        next_x,
++                                        0,
++                                        &self.layout.data,
++                                        is_separator,
++                                    );
++                                }
++                            } else {
++                                let (hanging, all_hang) = if whitespace == Whitespace::None {
++                                    (0.0, false)
++                                } else if crate::layout::whitespace::whitespace_hangs(
++                                    whitespace, style,
++                                ) {
++                                    (cluster.advance, true)
++                                } else {
++                                    (0.0, false)
++                                };
++                                if all_hang || fits(next_x - hanging, max_advance) {
++                                    if self.state.line.box_metrics.last_text
++                                        == (self.state.item_idx, 0)
++                                        && !cluster.is_inline_object()
++                                    {
++                                        self.state.line.items.end = self.state.item_idx + 1;
++                                        self.state.line.clusters.end = next_cluster;
++                                        self.state.cluster_idx = next_cluster;
++                                        self.state.line.x = next_x;
++                                        self.state.line.num_word_separators +=
++                                            u32::from(is_separator);
++                                    } else {
++                                        let atom = slice.atoms_from(idx).next().unwrap();
++                                        self.state.append_atom_to_line(
++                                            &atom,
++                                            next_x,
++                                            0,
++                                            &self.layout.data,
++                                            is_separator,
++                                        );
++                                    }
++                                } else if let Some(prev) = self.state.prev_boundary.take() {
++                                    self.state.reset_to(prev);
++                                    return self.start_new_line(
++                                        BreakReason::Regular,
++                                        max_advance,
++                                        line_indent,
++                                    );
++                                } else if let Some(prev_emergency) =
++                                    self.state.emergency_boundary.take()
++                                {
++                                    self.state.reset_to(prev_emergency);
++                                    return self.start_new_line(
++                                        BreakReason::Emergency,
++                                        max_advance,
++                                        line_indent,
++                                    );
++                                } else {
++                                    let atom = slice.atoms_from(idx).next().unwrap();
++                                    self.state.append_atom_to_line(
++                                        &atom,
++                                        next_x,
++                                        0,
++                                        &self.layout.data,
++                                        is_separator,
++                                    );
++                                }
++                            }
++                        }
++                        self.state.run_idx += 1;
++                        self.state.item_idx += 1;
++                        continue;
++                    }
+                     for atom in slice.atoms_from(self.state.cluster_idx) {
+                         // Retrieve metadata about the atom
+                         let first_cluster = atom.shaped_clusters()[0];
+@@ -1308,9 +1469,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                         let is_separator = is_word_separator(whitespace);
+                         let is_soft_wrap_opportunity =
+                             first_cluster.is_soft_wrap_opportunity_before();
+-                        let max_height_exceeded = self.state.line.max_height_exceeded;
+-                        let style_index =
+-                            slice.cluster_style_index(atom.shaped_clusters_range().start);
++                        let max_height_exceeded =
++                            has_max_height && self.state.line.max_height_exceeded;
++                        let style_index = if single_style {
++                            0
++                        } else {
++                            slice.cluster_style_index(atom.shaped_clusters_range().start)
++                        };
+                         let style = &self.layout.data.styles[style_index as usize];
+ 
+                         // Lag text_wrap_mode style by one atom
+@@ -1336,19 +1501,24 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                                 max_advance,
+                                 line_indent,
+                             );
+-                        } else if is_soft_wrap_opportunity && text_wrap_mode == TextWrapMode::Wrap {
++                        } else if can_wrap
++                            && is_soft_wrap_opportunity
++                            && text_wrap_mode == TextWrapMode::Wrap
++                        {
+                             // We don't record boundaries when the advance is 0. As we do not want overflowing content to cause extra consecutive
+                             // line breaks. We should accept the overflowing fragment in that scenario.
+                             if self.state.line.x != 0.0 {
+                                 self.state.mark_line_break_opportunity();
+                                 // break_opportunity = true;
+                             }
+-                        } else if
+-                        // This text can contribute "emergency" line breaks.
+-                        style.overflow_wrap != OverflowWrap::Normal
+-                        && text_wrap_mode == TextWrapMode::Wrap
+-                        // If we're at the start of the line, this particular atom will never fit, so it's not a valid emergency break opportunity.
+-                        && self.state.line.x != 0.0
++                        } else if can_wrap
++                            // This text can contribute "emergency" line breaks.
++                            && style.overflow_wrap != OverflowWrap::Normal
++                            && text_wrap_mode == TextWrapMode::Wrap
++                            // If we're at the start of the line, this particular atom will never fit, so it's not a valid emergency break opportunity.
++                            && self.state.line.x != 0.0
++                            // Once a regular break opportunity exists on this line, emergency breaks are never used.
++                            && self.state.prev_boundary.is_none()
+                         {
+                             self.state.mark_emergency_break_opportunity();
+                         }
+@@ -1363,12 +1533,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+                         // reset to an earlier boundary (or a rebreak of
+                         // an already-expanded layout) re-derives it from
+                         // that pen.
+-                        let advance = self.layout.data.atom_advance_at(
+-                            run_idx,
+-                            spacing,
+-                            &atom,
+-                            self.state.line.x,
+-                        );
++                        let advance = if simple_advance {
++                            atom.advance()
++                        } else {
++                            self.layout.data.atom_advance_at(
++                                run_idx,
++                                spacing,
++                                &atom,
++                                self.state.line.x,
++                            )
++                        };
+ 
+                         // Compute the x position of the content being currently processed
+                         let next_x = self.state.line.x + advance;
+@@ -1589,10 +1763,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+ 
+     /// Breaks all remaining lines with the specified maximum advance. This
+     /// consumes the line breaker.
++    #[inline(never)]
+     pub fn break_remaining(mut self, max_advance: f32) {
+         self.state.layout_max_advance = max_advance;
+         self.state.line_max_advance = max_advance;
+-        while let Some(yield_data) = self.break_next() {
++        while let Some(yield_data) = self.break_next_inner(false) {
+             // When `break_next` encounters a `CustomOutOfFlow`, it yields a `YieldData::InlineBoxBreak`
+             // without advancing the item iteration past the box. This allows embedders to implement custom
+             // placement logic to place the box. However, it means that we must also handle placing the box
+@@ -1699,17 +1874,25 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             )
+         };
+ 
+-        let subtrees = self.state.subtrees.current();
+         let mut top_height = box_metrics.line_relative_top_height;
+         let mut bottom_height = box_metrics.line_relative_bottom_height;
+-        for subtree in &subtrees {
+-            let height = subtree.line_box.height();
+-            match self.layout.data.styles[usize::from(subtree.root)]
+-                .vertical_align
+-                .shift
+-            {
+-                BaselineShift::Bottom => bottom_height = bottom_height.max(height),
+-                _ => top_height = top_height.max(height),
++        let offsets = &mut self.lines.aligned_subtree_offsets;
++        line.aligned_subtree_offsets.start = offsets.len() as u32;
++        let subtrees = if self.state.subtrees.entries.is_empty() {
++            None
++        } else {
++            Some(self.state.subtrees.current())
++        };
++        if let Some(subtrees) = &subtrees {
++            for subtree in subtrees {
++                let height = subtree.line_box.height();
++                match self.layout.data.styles[usize::from(subtree.root)]
++                    .vertical_align
++                    .shift
++                {
++                    BaselineShift::Bottom => bottom_height = bottom_height.max(height),
++                    _ => top_height = top_height.max(height),
++                }
+             }
+         }
+         let root_height = line_box_extents.over + line_box_extents.under;
+@@ -1721,24 +1904,24 @@ impl<'a, B: Brush> BreakLines<'a, B> {
+             line_box_extents.over += bottom_height - root_height;
+         }
+ 
+-        let offsets = &mut self.lines.aligned_subtree_offsets;
+-        line.aligned_subtree_offsets.start = offsets.len() as u32;
+-        for subtree in &subtrees {
+-            let extents = subtree.line_box.or_zero();
+-            let offset = match self.layout.data.styles[usize::from(subtree.root)]
+-                .vertical_align
+-                .shift
+-            {
+-                BaselineShift::Bottom => extents.under - line_box_extents.under,
+-                _ => line_box_extents.over - extents.over,
+-            };
+-            let offset = if quantize { offset.round() } else { offset };
+-            offsets.push(AlignedSubtreeOffset {
+-                root: subtree.root,
+-                baseline_offset: offset,
+-            });
+-            let content = subtree.content_box.or_zero();
+-            content_box_extents.add(offset, content.over, content.under);
++        if let Some(subtrees) = &subtrees {
++            for subtree in subtrees {
++                let extents = subtree.line_box.or_zero();
++                let offset = match self.layout.data.styles[usize::from(subtree.root)]
++                    .vertical_align
++                    .shift
++                {
++                    BaselineShift::Bottom => extents.under - line_box_extents.under,
++                    _ => line_box_extents.over - extents.over,
++                };
++                let offset = if quantize { offset.round() } else { offset };
++                offsets.push(AlignedSubtreeOffset {
++                    root: subtree.root,
++                    baseline_offset: offset,
++                });
++                let content = subtree.content_box.or_zero();
++                content_box_extents.add(offset, content.over, content.under);
++            }
+         }
+         line.aligned_subtree_offsets.end = offsets.len() as u32;
+         if box_metrics.line_relative_top_height > 0. {
+@@ -1798,6 +1981,7 @@ impl<B: Brush> BreakLines<'_, B> {
+     /// a trail pops and emits. If a line ends with
+     /// open spans on the stack, those are spans that wrap to the
+     /// next line, and they are discarded without a fragment.
++    #[inline(never)]
+     fn compute_span_fragments(&mut self) {
+         let mut fragments = core::mem::take(&mut self.layout.data.span_fragments);
+         fragments.clear();
+@@ -1947,7 +2131,11 @@ impl<B: Brush> Drop for BreakLines<'_, B> {
+         // Compute per-line span fragments before swapping
+         // self.lines back into self.layout.data: the post-pass
+         // reads `self.lines.lines` directly.
+-        self.compute_span_fragments();
++        if !self.layout.data.span_starts.is_empty() && !self.layout.data.span_ends.is_empty() {
++            self.compute_span_fragments();
++        } else {
++            self.layout.data.span_fragments.clear();
++        }
+ 
+         // Save the computed lines to the layout
+         self.lines.swap(&mut self.layout.data);
+@@ -2028,15 +2216,19 @@ fn commit_line<B: Brush>(
+                 committed_text_run = true;
+ 
+                 // Map the cluster range to the source-text range.
+-                let slice = shaped_text.run_slice(item.index as u32);
+-                let item_text_range = if cluster_range.is_empty() {
+-                    let char_pos = slice.shaped_cluster_char_range(cluster_range.start).start;
+-                    let text_pos = slice.text_byte_at(char_pos);
+-                    text_pos..text_pos
++                let item_text_range = if cluster_range == shaped_run.shaped_clusters_range {
++                    shaped_run.range.byte_range.clone()
+                 } else {
+-                    let char_range = slice.shaped_cluster_char_range(cluster_range.start).start
+-                        ..slice.shaped_cluster_char_range(cluster_range.end - 1).end;
+-                    slice.text_byte_range(char_range)
++                    let slice = shaped_text.run_slice(item.index as u32);
++                    if cluster_range.is_empty() {
++                        let char_pos = slice.cluster_chars_start(cluster_range.start);
++                        let text_pos = slice.text_byte_at(char_pos);
++                        text_pos..text_pos
++                    } else {
++                        let char_range = slice.cluster_chars_start(cluster_range.start)
++                            ..slice.shaped_cluster_char_range(cluster_range.end - 1).end;
++                        slice.text_byte_range(char_range)
++                    }
+                 };
+ 
+                 // Compute the text range for the line
+@@ -2061,9 +2253,12 @@ fn commit_line<B: Brush>(
+     // Expand tabs to tab stops now that the line's items are
+     // known, so the hanging whitespace below and the line's advance see the
+     // expanded widths. Lines without tabs keep the breaker's pen.
+-    let line_advance =
++    let line_advance = if layout.data.has_tabs {
+         expand_line_tabs(layout, &lines.line_items[start_item_idx..end_item_idx])
+-            .unwrap_or(state.x);
++            .unwrap_or(state.x)
++    } else {
++        state.x
++    };
+     let layout = &*layout;
+ 
+     // Trailing whitespace under `WhiteSpaceCollapse::Preserve` directly preceding a forced break
+@@ -2079,11 +2274,30 @@ fn commit_line<B: Brush>(
+         BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
+         BreakReason::Explicit | BreakReason::None => line_advance - max_advance,
+     };
+-    let (hanging_advance, justification_end_cluster, hanging_opportunities) = hanging_whitespace(
+-        layout,
+-        &lines.line_items[start_item_idx..end_item_idx],
+-        overflow,
+-    );
++    let line_items = &lines.line_items[start_item_idx..end_item_idx];
++    let may_hang = line_items
++        .iter()
++        .rev()
++        .find(|li| li.kind == LayoutItemKind::TextRun)
++        .is_some_and(|li| {
++            if li.bidi_level != layout.data.base_level || li.shaped_cluster_range.is_empty() {
++                return false;
++            }
++            let last_cluster = li.shaped_cluster_range.end - 1;
++            let char_end = layout
++                .data
++                .shaped_text
++                .shaped_cluster_char_range(last_cluster)
++                .end;
++            char_end > 0
++                && layout.data.shaped_text.characters()[char_end as usize - 1].whitespace
++                    != Whitespace::None
++        });
++    let (hanging_advance, justification_end_cluster, hanging_opportunities) = if may_hang {
++        hanging_whitespace(layout, line_items, overflow)
++    } else {
++        (0., u32::MAX, 0)
++    };
+     // The word separators counted as the line was built include the line's hanging whitespace, and
+     // hanging whitespace is not stretched by justification.
+     let num_justification_opportunities = state.num_word_separators - hanging_opportunities;
+@@ -2147,6 +2361,7 @@ fn commit_line<B: Brush>(
+ /// line's advance with the tabs expanded, or `None` if it has no tab.
+ /// Tabs in RTL runs are expanded against the logical-order pen; LTR
+ /// (the practically universal case for tabbed code) is exact.
++#[inline(never)]
+ fn expand_line_tabs<B: Brush>(layout: &mut Layout<B>, line_items: &[LineItemData]) -> Option<f32> {
+     let data = &layout.data;
+     if !data.has_tabs {
+diff --git a/src/layout/line_break/summary.rs b/src/layout/line_break/summary.rs
+index bc0736b..617a860 100644
+--- a/src/layout/line_break/summary.rs
++++ b/src/layout/line_break/summary.rs
+@@ -25,11 +25,12 @@ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ 
+ use parley_engine::{Atom, ShapedSlice, shape::Whitespace};
++use smallvec::SmallVec;
+ 
+ use super::{Extents, FIT_SLACK, LineBoxMetrics, SubtreeHistory, inline_object_box_index};
+ use crate::layout::spacing::{EffectiveSpacing, Justification};
+ use crate::layout::style_metrics::inline_box_placement;
+-use crate::layout::whitespace::atom_hanging_advance;
++use crate::layout::whitespace::{atom_hanging_advance, whitespace_hangs};
+ use crate::layout::{BreakReason, IndentOptions, Layout, LayoutData, LayoutItemKind};
+ use crate::style::Brush;
+ use crate::{BaselineShift, InlineBoxKind, OverflowWrap, Style, TextWrapMode, WhiteSpaceCollapse};
+@@ -250,6 +251,7 @@ struct RunAtoms<'a> {
+     index: usize,
+     slice: ShapedSlice<'a>,
+     spacing: EffectiveSpacing<'a>,
++    zero_spacing: bool,
+     is_rtl: bool,
+     /// Whether the run is at the paragraph's base bidi level.
+     base_level: bool,
+@@ -300,7 +302,7 @@ struct Builder {
+     strut: LineBoxMetrics,
+     max_atoms: u8,
+     /// Scratch buffers for `unit_kind`, kept to reuse their allocations.
+-    contributed: Vec<u16>,
++    contributed: SmallVec<[u16; 8]>,
+     subtrees: SubtreeHistory,
+ }
+ 
+@@ -487,15 +489,98 @@ impl Builder {
+         if run.has_mixed_style_atoms {
+             return None;
+         }
++        let span_edges = data.span_edges(run_idx);
++        let zero_spacing = run.spacing.is_zero() && span_edges.is_none();
+         let atoms = RunAtoms {
+             index: run_idx,
+             slice: data.shaped_text.run_slice(u32::try_from(run_idx).ok()?),
+             spacing: EffectiveSpacing::new(run.spacing, Justification::NONE)
+-                .with_span_edges(data.span_edges(run_idx)),
++                .with_span_edges(span_edges),
++            zero_spacing,
+             is_rtl,
+             base_level,
+         };
+         self.run_style = None;
++        if zero_spacing && atoms.slice.is_one_to_one_atoms() {
++            let run_start = atoms.slice.shaped_clusters_range().start as usize;
++            let clusters = atoms.slice.shaped_clusters();
++            let all_chars = atoms.slice.all_characters();
++            let single_style = data.styles.len() == 1;
++            for (offset, &cluster) in clusters.iter().enumerate() {
++                let idx = run_start + offset;
++                if cluster.is_inline_object() {
++                    let atom = atoms.slice.atoms_from(idx as u32).next().unwrap();
++                    self.push_atom(data, &atoms, &atom)?;
++                    continue;
++                }
++                let advance = cluster.advance;
++                if !(advance >= 0. && advance.is_finite()) {
++                    return None;
++                }
++                let ws = cluster.whitespace();
++                let is_newline = ws == Whitespace::Newline;
++                let style_index = if single_style {
++                    0
++                } else {
++                    all_chars[idx].style_index
++                };
++                let (hanging, all_hang) = if ws == Whitespace::None {
++                    (0.0, false)
++                } else if whitespace_hangs(ws, &data.styles[usize::from(style_index)]) {
++                    (advance, true)
++                } else {
++                    (0.0, false)
++                };
++                let new_kind = if self.run_style == Some(style_index) {
++                    None
++                } else {
++                    let atom = atoms.slice.atoms_from(idx as u32).next().unwrap();
++                    self.start_unit(data, &atoms, style_index, &atom)?
++                };
++                let is_soft_wrap = cluster.is_soft_wrap_opportunity_before();
++                let continues = self.segment.has_content
++                    && new_kind.is_none()
++                    && !is_newline
++                    && self.segment.flags & NEWLINE == 0
++                    && !is_soft_wrap
++                    && self.segment.atoms < MAX_SEGMENT_ATOMS
++                    && (all_hang || !self.segment.has_hang);
++                if !continues {
++                    self.close_segment()?;
++                }
++                if let Some(kind) = new_kind {
++                    self.current_kind = Some(kind);
++                    let index = self.intern_kind(kind)?;
++                    self.units
++                        .push((u32::try_from(self.advances.len()).ok()?, index));
++                }
++                let segment = &mut self.segment;
++                if !segment.has_content && is_soft_wrap {
++                    segment.flags |= SOFT_WRAP;
++                }
++                segment.has_content = true;
++                segment.atoms += 1;
++                if is_newline {
++                    segment.flags |= NEWLINE;
++                    segment.has_hang = true;
++                    segment.hanging += hanging;
++                    if all_hang {
++                        segment.flags |= ALL_HANG;
++                    }
++                } else if all_hang {
++                    if !segment.has_hang && segment.atoms == 1 {
++                        segment.flags |= ALL_HANG;
++                    }
++                    segment.has_hang = true;
++                    segment.hang_advance += advance;
++                    segment.hanging += hanging;
++                } else {
++                    segment.advance += advance;
++                }
++                self.last_was_newline = is_newline;
++            }
++            return Some(());
++        }
+         for atom in atoms.slice.atoms_start() {
+             self.push_atom(data, &atoms, &atom)?;
+         }
+@@ -509,18 +594,27 @@ impl Builder {
+         atom: &Atom<'_>,
+     ) -> Option<()> {
+         let first = &atom.characters()[0];
+-        let is_newline = first.whitespace == Whitespace::Newline;
+-        let advance = run.spacing.atom_advance(atom);
++        let ws = first.whitespace;
++        let is_newline = ws == Whitespace::Newline;
++        let advance = if run.zero_spacing {
++            atom.advance()
++        } else {
++            run.spacing.atom_advance(atom)
++        };
+         if !(advance >= 0. && advance.is_finite()) {
+             return None;
+         }
+-        let (hanging, all_hang) =
+-            atom_hanging_advance(run.slice, atom, &data.styles, run.spacing, run.is_rtl);
++        let (hanging, all_hang) = if ws == Whitespace::None && atom.characters().len() == 1 {
++            (0.0, false)
++        } else {
++            atom_hanging_advance(run.slice, atom, &data.styles, run.spacing, run.is_rtl)
++        };
+         if !all_hang && hanging != 0. {
+             return None;
+         }
+ 
+-        let inflow_box = if atom.is_inline_object() {
++        let is_inline_object = atom.is_inline_object();
++        let inflow_box = if is_inline_object {
+             let text_byte = atom.slice().text_byte_at(atom.char_range().start);
+             let box_index = inline_object_box_index(&data.inline_boxes, text_byte);
+             match self.box_map.get(box_index).copied() {
+@@ -532,7 +626,11 @@ impl Builder {
+             None
+         };
+ 
+-        let new_kind = self.start_unit(data, run, first.style_index, atom)?;
++        let new_kind = if !is_inline_object && self.run_style == Some(first.style_index) {
++            None
++        } else {
++            self.start_unit(data, run, first.style_index, atom)?
++        };
+         let continues = self.segment.has_content
+             && inflow_box.is_none()
+             && new_kind.is_none()
+@@ -1474,7 +1572,7 @@ fn unit_extents<B: Brush>(
+     run_idx: usize,
+     style_index: u16,
+     atom: Option<&Atom<'_>>,
+-    contributed: &mut Vec<u16>,
++    contributed: &mut SmallVec<[u16; 8]>,
+     subtrees: &mut SubtreeHistory,
+ ) -> Option<(Extents, Option<(u32, Extents)>)> {
+     contributed.clear();
+diff --git a/src/layout/spacing.rs b/src/layout/spacing.rs
+index 1292be8..5eceee3 100644
+--- a/src/layout/spacing.rs
++++ b/src/layout/spacing.rs
+@@ -237,6 +237,9 @@ impl<'a> EffectiveSpacing<'a> {
+     /// The total advance of `atom`, i.e., the sum of the shaped advance and gaps.
+     #[inline(always)]
+     pub(crate) fn atom_advance(self, atom: &Atom<'_>) -> f32 {
++        if self.is_zero() {
++            return atom.advance();
++        }
+         atom.advance() + self.gaps(atom).total()
+     }
+ 
+diff --git a/src/layout/style_metrics.rs b/src/layout/style_metrics.rs
+index f522435..528dd55 100644
+--- a/src/layout/style_metrics.rs
++++ b/src/layout/style_metrics.rs
+@@ -53,7 +53,7 @@ use alloc::vec::Vec;
+ #[allow(unused_imports)]
+ use core_maths::CoreFloat;
+ use fontique::{Query, QueryFamily};
+-use parley_engine::{FontInstance, FontMetrics, ShapedText};
++use parley_engine::{FontInstance, FontMetrics, ShapedText, Shaper};
+ 
+ use crate::resolve::{ResolveContext, ResolvedStyle};
+ use crate::style::Brush;
+@@ -112,23 +112,107 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
+     fcx: &mut FontContext,
+     styles: &[ResolvedStyle<B>],
+     shaped_text: &ShapedText,
++    root_first_font: Option<&FontInstance>,
++    epoch_first_font_cache: &[crate::shape::EpochFirstFontEntry],
++    scx: &mut Shaper,
+     scale: f32,
+     quantize: bool,
+     out: &mut Vec<StyleMetrics>,
+ ) {
+     out.clear();
+-    out.reserve(styles.len());
++    out.reserve_exact(styles.len());
+ 
+-    let mut query = fcx.collection.query(&mut fcx.source_cache);
++    #[inline]
++    fn cached_primary_font<'a, B: Brush>(
++        rcx: &ResolveContext,
++        style: &ResolvedStyle<B>,
++        epoch_cache: &'a [crate::shape::EpochFirstFontEntry],
++    ) -> Option<&'a FontInstance> {
++        if !rcx.in_font_epoch() || epoch_cache.is_empty() {
++            return None;
++        }
++        let fonts = rcx.stack(style.font_family).unwrap_or(&[]);
++        let attrs = fontique::Attributes {
++            width: style.font_width,
++            weight: style.font_weight,
++            style: style.font_style,
++        };
++        epoch_cache.iter().find_map(
++            |(cached_fams, cached_attrs, instance, _, is_primary)| {
++                (*is_primary && *cached_attrs == attrs && cached_fams.as_slice() == fonts)
++                    .then_some(instance)
++            },
++        )
++    }
+ 
+-    for (index, style) in styles.iter().enumerate() {
+-        let font_metrics = first_available_font(&mut query, rcx, style)
+-            .and_then(|font| {
+-                let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
+-                shaped_run_metrics(shaped_text, &font, style.font_size, variations)
+-                    .or_else(|| FontMetrics::from_font_instance(&font, style.font_size, variations))
+-            })
++    if styles.len() == 1
++        && let Some(font) =
++            root_first_font.or_else(|| cached_primary_font(rcx, &styles[0], epoch_first_font_cache))
++    {
++        let style = &styles[0];
++        let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
++        let font_metrics = shaped_run_metrics(shaped_text, font, style.font_size, variations)
++            .or_else(|| scx.font_metrics(font, style.font_size, variations))
+             .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
++        let line_height = style
++            .line_height
++            .resolve(style.font_size, &font_metrics, quantize);
++        let mut metrics = StyleMetrics::from_font(&font_metrics, line_height, quantize);
++        metrics.font_size = style.font_size;
++        metrics.pixel = scale;
++        metrics.parent = 0;
++        metrics.baseline_offset = 0.;
++        metrics.exact_baseline_offset = 0.;
++        metrics.aligned_subtree_root = 0;
++        out.push(metrics);
++        return;
++    }
++
++    #[inline]
++    fn same_font_metrics_key<B: Brush>(a: &ResolvedStyle<B>, b: &ResolvedStyle<B>) -> bool {
++        a.font_family == b.font_family
++            && a.font_size.to_bits() == b.font_size.to_bits()
++            && a.font_width == b.font_width
++            && a.font_style == b.font_style
++            && a.font_weight == b.font_weight
++            && a.font_variations == b.font_variations
++    }
++
++    let mut resolved_font_metrics: smallvec::SmallVec<[FontMetrics; 8]> =
++        smallvec::SmallVec::with_capacity(styles.len());
++
++    for (index, style) in styles.iter().enumerate() {
++        let parent_index = if index == 0 {
++            0
++        } else {
++            let p = usize::from(style.parent);
++            debug_assert!(p < index, "style table must be ordered parent-first");
++            if p < index { p } else { 0 }
++        };
++        let font_metrics = if index > 0 && same_font_metrics_key(style, &styles[parent_index]) {
++            resolved_font_metrics[parent_index]
++        } else if index > 0 && parent_index != 0 && same_font_metrics_key(style, &styles[0]) {
++            resolved_font_metrics[0]
++        } else if let Some(font) = (index == 0)
++            .then_some(root_first_font)
++            .flatten()
++            .or_else(|| cached_primary_font(rcx, style, epoch_first_font_cache))
++        {
++            let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
++            shaped_run_metrics(shaped_text, font, style.font_size, variations)
++                .or_else(|| scx.font_metrics(font, style.font_size, variations))
++                .unwrap_or_else(|| FontMetrics::fallback(style.font_size))
++        } else {
++            let mut q = fcx.collection.query(&mut fcx.source_cache);
++            first_available_font(&mut q, rcx, style)
++                .and_then(|font| {
++                    let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
++                    shaped_run_metrics(shaped_text, &font, style.font_size, variations)
++                        .or_else(|| scx.font_metrics(&font, style.font_size, variations))
++                })
++                .unwrap_or_else(|| FontMetrics::fallback(style.font_size))
++        };
++        resolved_font_metrics.push(font_metrics);
+ 
+         let line_height = style
+             .line_height
+diff --git a/src/layout/whitespace.rs b/src/layout/whitespace.rs
+index af5270a..cec7461 100644
+--- a/src/layout/whitespace.rs
++++ b/src/layout/whitespace.rs
+@@ -87,6 +87,13 @@ pub(crate) fn atom_hanging_advance<B: Brush>(
+     spacing: EffectiveSpacing<'_>,
+     is_rtl: bool,
+ ) -> (f32, bool) {
++    if atom
++        .characters()
++        .last()
++        .is_none_or(|c| c.whitespace == Whitespace::None)
++    {
++        return (0.0, false);
++    }
+     let gaps = spacing.gaps(atom);
+     let (gap_start, gap_end) = if is_rtl {
+         (gaps.after, gaps.before)
+diff --git a/src/resolve/mod.rs b/src/resolve/mod.rs
+index a1994cf..caf7fdc 100644
+--- a/src/resolve/mod.rs
++++ b/src/resolve/mod.rs
+@@ -164,9 +164,47 @@ pub(crate) struct ResolveContext {
+     /// every name in the collection. The collection cannot change before the
+     /// next clear, which starts each build.
+     last_family: Option<(FontFamily<'static>, Resolved<FamilyId>)>,
++    /// Nesting depth of active font-resolution epochs where the font collection is immutable.
++    font_epoch_depth: u32,
++    /// Per-epoch `family_name -> Option<FamilyId>` cache to avoid repeated `NameKey::from_str`
++    /// lookups across paragraphs during a layout pass. Cleared when the epoch ends.
++    epoch_name_cache: Vec<(Box<str>, Option<FamilyId>)>,
+ }
+ 
+ impl ResolveContext {
++    #[inline]
++    pub(crate) fn in_font_epoch(&self) -> bool {
++        self.font_epoch_depth > 0
++    }
++
++    pub(crate) fn begin_font_epoch(&mut self) {
++        self.font_epoch_depth = self.font_epoch_depth.saturating_add(1);
++    }
++
++    pub(crate) fn end_font_epoch(&mut self) -> bool {
++        self.font_epoch_depth = self.font_epoch_depth.saturating_sub(1);
++        if self.font_epoch_depth == 0 {
++            self.epoch_name_cache.clear();
++            self.epoch_name_cache.shrink_to_fit();
++            return true;
++        }
++        false
++    }
++
++    fn lookup_family_name(&mut self, fcx: &mut FontContext, name: &str) -> Option<FamilyId> {
++        if self.font_epoch_depth > 0 {
++            if let Some((_, id)) = self.epoch_name_cache.iter().find(|(k, _)| &**k == name) {
++                return *id;
++            }
++            let id = fcx.collection.family_by_name(name).map(|f| f.id());
++            const MAX_EPOCH_NAMES: usize = 64;
++            if self.epoch_name_cache.len() < MAX_EPOCH_NAMES {
++                self.epoch_name_cache.push((name.into(), id));
++            }
++            return id;
++        }
++        fcx.collection.family_by_name(name).map(|f| f.id())
++    }
+     pub(crate) fn resolve_property<B: Brush>(
+         &mut self,
+         fcx: &mut FontContext,
+@@ -276,8 +314,8 @@ impl ResolveContext {
+                 for family in FontFamilyName::parse_css_list(source).map_while(Result::ok) {
+                     match family {
+                         FontFamilyName::Named(name) => {
+-                            if let Some(family) = fcx.collection.family_by_name(&name) {
+-                                self.tmp_families.push(family.id());
++                            if let Some(id) = self.lookup_family_name(fcx, &name) {
++                                self.tmp_families.push(id);
+                             }
+                         }
+                         FontFamilyName::Generic(family) => {
+@@ -289,8 +327,8 @@ impl ResolveContext {
+             }
+             FontFamily::Single(family) => match family {
+                 FontFamilyName::Named(name) => {
+-                    if let Some(family) = fcx.collection.family_by_name(name) {
+-                        self.tmp_families.push(family.id());
++                    if let Some(id) = self.lookup_family_name(fcx, name) {
++                        self.tmp_families.push(id);
+                     }
+                 }
+                 FontFamilyName::Generic(family) => {
+@@ -303,8 +341,8 @@ impl ResolveContext {
+                 for family in families {
+                     match family {
+                         FontFamilyName::Named(name) => {
+-                            if let Some(family) = fcx.collection.family_by_name(name) {
+-                                self.tmp_families.push(family.id());
++                            if let Some(id) = self.lookup_family_name(fcx, name) {
++                                self.tmp_families.push(id);
+                             }
+                         }
+                         FontFamilyName::Generic(family) => {
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index 89684bf..76b761c 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -33,6 +33,23 @@ fn is_segment_break(c: char) -> bool {
+     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+ }
+ 
++/// True when `bytes` is printable ASCII (`0x20..=0x7E`) containing no consecutive spaces (`"  "`).
++#[inline]
++fn is_collapsed_printable_ascii(bytes: &[u8]) -> bool {
++    let mut prev_sp = false;
++    for &b in bytes {
++        if !(0x20..=0x7E).contains(&b) {
++            return false;
++        }
++        let is_sp = b == b' ';
++        if is_sp && prev_sp {
++            return false;
++        }
++        prev_sp = is_sp;
++    }
++    true
++}
++
+ /// Builder for constructing a tree of styles
+ #[derive(Clone)]
+ pub(crate) struct TreeStyleBuilder<B: Brush> {
+@@ -123,6 +140,47 @@ impl<B: Brush> TreeStyleBuilder<B> {
+                 self.commit_text(span, text);
+             }
+             mode @ (WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::PreserveBreaks) => {
++                // Fast path: strip leading/trailing collapsible ASCII whitespace and commit an
++                // already-collapsed printable-ASCII core in one pass instead of word-by-word.
++                if mode == WhiteSpaceCollapse::Collapse
++                    && self.tree[span].style.collapsed_space == crate::CollapsedSpace::Space
++                {
++                    let bytes = text.as_bytes();
++                    let mut start = 0;
++                    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
++                        start += 1;
++                    }
++                    if start == bytes.len() {
++                        let wrappable = self.tree[span].style.text_wrap_mode == TextWrapMode::Wrap;
++                        let pending = self
++                            .pending_whitespace
++                            .get_or_insert(PendingWhitespace { span, wrappable });
++                        pending.wrappable |= wrappable;
++                        return;
++                    }
++                    let mut end = bytes.len();
++                    while end > start && bytes[end - 1].is_ascii_whitespace() {
++                        end -= 1;
++                    }
++                    if is_collapsed_printable_ascii(&bytes[start..end]) {
++                        let wrappable = self.tree[span].style.text_wrap_mode == TextWrapMode::Wrap;
++                        if start > 0 {
++                            let pending = self
++                                .pending_whitespace
++                                .get_or_insert(PendingWhitespace { span, wrappable });
++                            pending.wrappable |= wrappable;
++                        }
++                        self.flush_pending_whitespace();
++                        self.commit_text(span, &text[start..end]);
++                        if end < bytes.len() {
++                            let pending = self
++                                .pending_whitespace
++                                .get_or_insert(PendingWhitespace { span, wrappable });
++                            pending.wrappable |= wrappable;
++                        }
++                        return;
++                    }
++                }
+                 let mut rest = text;
+                 while !rest.is_empty() {
+                     let whitespace_len =
+@@ -177,13 +235,14 @@ impl<B: Brush> TreeStyleBuilder<B> {
+             return;
+         }
+ 
++        let tree_span_index = self.resolve_style_id(pending.span);
+         let style_index = if pending.wrappable {
+             self.resolve_wrappable_style_id(pending.span)
+         } else {
+-            self.resolve_style_id(pending.span)
++            tree_span_index
+         };
+         let space = self.tree[pending.span].style.collapsed_space;
+-        self.commit_styled_text(pending.span, style_index, space.as_str());
++        self.commit_styled_text(tree_span_index, style_index, space.as_str());
+     }
+ 
+     /// The style table index of the span that text is currently being pushed into.
+@@ -194,17 +253,16 @@ impl<B: Brush> TreeStyleBuilder<B> {
+     /// Appends already white space processed `text` to the buffer, attributed to `span`.
+     fn commit_text(&mut self, span: usize, text: &str) {
+         let style_index = self.resolve_style_id(span);
+-        self.commit_styled_text(span, style_index, text);
++        self.commit_styled_text(style_index, style_index, text);
+     }
+ 
+     /// Appends already white space processed `text` to the buffer with the given style, attributed
+-    /// to `span`.
++    /// to `tree_span_index`.
+     ///
+     /// The run records the canonical tree style that received its text, allowing the layout
+     /// builder to place decoration boundaries for this span and its ancestors. Runs never merge
+     /// across spans, as each span has style ids of its own.
+-    fn commit_styled_text(&mut self, span: usize, style_index: u16, text: &str) {
+-        let tree_span_index = self.resolve_style_id(span);
++    fn commit_styled_text(&mut self, tree_span_index: u16, style_index: u16, text: &str) {
+         let start = self.text.len();
+         self.text.push_str(text);
+         match self.style_runs.last_mut() {
+diff --git a/src/shape/mod.rs b/src/shape/mod.rs
+index 17e2620..5a4b94f 100644
+--- a/src/shape/mod.rs
++++ b/src/shape/mod.rs
+@@ -41,6 +41,23 @@ const OPTIONAL_LIGATURES_OFF: [FontFeature; 4] = [
+     FontFeature::new(Tag::new(b"hlig"), 0),
+ ];
+ 
++/// Entry in [`LayoutContext::epoch_first_font_cache`]: `(families, attrs, font, ascii_mask, is_primary)`.
++pub(crate) type EpochFirstFontEntry = (
++    SmallVec<[fontique::FamilyId; 4]>,
++    fontique::Attributes,
++    FontInstance,
++    [u64; 2],
++    bool,
++);
++
++/// Bitmask covering every printable ASCII byte `0x20..=0x7E` in `[0..64, 64..128]`.
++const ALL_PRINTABLE_ASCII: [u64; 2] = [0xFFFF_FFFF_0000_0000, 0x7FFF_FFFF_FFFF_FFFF];
++
++#[inline(always)]
++fn ascii_mask_contains(mask: [u64; 2], b: u8) -> bool {
++    (mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
++}
++
+ pub(crate) fn shape_text<'a, B: Brush>(
+     rcx: &'a ResolveContext,
+     fcx: &'a mut FontContext,
+@@ -52,7 +69,9 @@ pub(crate) fn shape_text<'a, B: Brush>(
+     text: &str,
+     layout: &mut Layout<B>,
+     style_features: &'a mut Vec<SmallVec<[FontFeature; 8]>>,
+-) {
++    ascii_coverage_cache: &mut Vec<((u64, u32), [u64; 2])>,
++    epoch_first_font_cache: &mut Vec<EpochFirstFontEntry>,
++) -> Option<FontInstance> {
+     let scale = layout.data.scale;
+ 
+     // Do nothing if there is no text or styles (there should always be a default style)
+@@ -61,11 +80,12 @@ pub(crate) fn shape_text<'a, B: Brush>(
+         for box_idx in 0..inline_boxes.len() {
+             layout.data.push_out_of_flow_box(box_idx, BidiLevel::new(0));
+         }
+-        return;
++        return None;
+     }
+ 
+     let mut fq = fcx.collection.query(&mut fcx.source_cache);
+ 
++    let has_oof_boxes = inline_boxes.iter().any(|b| !b.is_inline_object());
+     let mut out_of_flow_box_iter = inline_boxes
+         .iter()
+         .filter(|b| !b.is_inline_object())
+@@ -73,38 +93,41 @@ pub(crate) fn shape_text<'a, B: Brush>(
+         .peekable();
+ 
+     // Merge font features with letter-spacing ligature suppression.
+-    //
+-    // TODO: This copy is slightly unfortunate (though solvable). It's required currently,
+-    // because the iterator providing `ShapeOptions` has to provide a borrowed `&'a [FontFeature]`,
+-    // which cannot be tied to the lifetime of the call to `Iterator::next`. What we'd need is a
+-    // lending iterator (i.e., we probably just need to let `parley_engine` take some trait
+-    // providing the items).
++    let any_style_features = styles.iter().any(|style| {
++        !nearly_zero(style.letter_spacing)
++            || !rcx.features(style.font_features).unwrap_or(&[]).is_empty()
++    });
+     style_features.clear();
+-    style_features.extend(styles.iter().map(|style| {
+-        let style_features = rcx.features(style.font_features).unwrap_or(&[]);
+-        if !nearly_zero(style.letter_spacing) {
+-            // Later values override earlier values.
+-            OPTIONAL_LIGATURES_OFF
+-                .into_iter()
+-                .chain(style_features.iter().copied())
+-                .collect()
++    if any_style_features {
++        style_features.extend(styles.iter().map(|style| {
++            let style_features = rcx.features(style.font_features).unwrap_or(&[]);
++            if !nearly_zero(style.letter_spacing) {
++                // Later values override earlier values.
++                OPTIONAL_LIGATURES_OFF
++                    .into_iter()
++                    .chain(style_features.iter().copied())
++                    .collect()
++            } else {
++                style_features.iter().copied().collect()
++            }
++        }));
++    }
++    let style_features = &*style_features;
++
++    let item_features = |style_idx: u16| -> &'a [FontFeature] {
++        if any_style_features {
++            &style_features[style_idx as usize]
+         } else {
+-            style_features.iter().copied().collect()
++            &[]
+         }
+-    }));
+-    let style_features = &*style_features;
++    };
+ 
+     // Split when shaping-relevant style properties change and at out-of-flow boxes.
+     let items = {
+-        // TODO: we currently walk characters here, but we could instead just walk boundaries of
+-        // styles and inline boxes.
+         let char_count = char_style_indices.len();
+-
+-        // The first character of the item currently being built.
+         let mut item_start_char = 0_usize;
+-
+-        // Positioned at `item_start_char`, i.e., the first character not yet covered by an item.
+-        let mut chars = text.char_indices().enumerate().peekable();
++        let single_style = styles.len() == 1;
++        let mut chars = has_oof_boxes.then(|| text.char_indices().enumerate().peekable());
+         core::iter::from_fn(move || {
+             if item_start_char == char_count {
+                 return None;
+@@ -113,53 +136,75 @@ pub(crate) fn shape_text<'a, B: Brush>(
+             let item_style_index = char_style_indices[item_start_char];
+             let item_style = &styles[usize::from(item_style_index)];
+ 
+-            // Items are at least one character long, therefore the item's own first character is
+-            // never a split point.
+-            chars.next();
++            let char_end = if !has_oof_boxes {
++                if single_style {
++                    char_count
++                } else {
++                    let mut idx = item_start_char + 1;
++                    while idx < char_count {
++                        let style_index = char_style_indices[idx];
++                        if style_index != item_style_index {
++                            let style = &styles[usize::from(style_index)];
++                            if !nearly_eq(style.font_size, item_style.font_size)
++                                || style.locale != item_style.locale
++                                || style.font_variations != item_style.font_variations
++                                || style.font_features != item_style.font_features
++                                || !nearly_eq(style.letter_spacing, item_style.letter_spacing)
++                                || !nearly_eq(style.word_spacing, item_style.word_spacing)
++                            {
++                                break;
++                            }
++                        }
++                        idx += 1;
++                    }
++                    idx
++                }
++            } else {
++                let chars = chars.as_mut().unwrap();
++                // Items are at least one character long, therefore the item's own first character
++                // is never a split point.
++                chars.next();
+ 
+-            let char_end = loop {
+-                let Some(&(char_index, (byte_index, _))) = chars.peek() else {
+-                    // End of text.
+-                    break char_count;
+-                };
++                loop {
++                    let Some(&(char_index, (byte_index, _))) = chars.peek() else {
++                        // End of text.
++                        break char_count;
++                    };
++
++                    // Split at inline boxes, so each box falls on a shaping boundary.
++                    let mut split = false;
++                    while let Some(inline_box) = out_of_flow_box_iter.peek() {
++                        if inline_box.index < byte_index {
++                            out_of_flow_box_iter.next();
++                        } else if inline_box.index == byte_index {
++                            out_of_flow_box_iter.next();
++                            split = true;
++                        } else {
++                            break;
++                        }
++                    }
+ 
+-                // Split at inlines boxes, so each box falls on a shaping boundary.
+-                //
+-                // We loop because there may be multiple boxes at this index.
+-                let mut split = false;
+-                while let Some(inline_box) = out_of_flow_box_iter.peek() {
+-                    if inline_box.index < byte_index {
+-                        // Inline boxes *before* this index are popped (this occurs if the itemizer
+-                        // split a run and we were not called, such as at a bidi boundary).
+-                        out_of_flow_box_iter.next();
+-                    } else if inline_box.index == byte_index {
+-                        out_of_flow_box_iter.next();
+-                        split = true;
+-                    } else {
+-                        break;
++                    if split {
++                        break char_index;
+                     }
+-                }
+ 
+-                if split {
+-                    break char_index;
+-                }
++                    let style_index = char_style_indices[char_index];
++                    if style_index != item_style_index {
++                        let style = &styles[usize::from(style_index)];
++                        split = !nearly_eq(style.font_size, item_style.font_size)
++                            || style.locale != item_style.locale
++                            || style.font_variations != item_style.font_variations
++                            || style.font_features != item_style.font_features
++                            || !nearly_eq(style.letter_spacing, item_style.letter_spacing)
++                            || !nearly_eq(style.word_spacing, item_style.word_spacing);
++                    }
+ 
+-                let style_index = char_style_indices[char_index];
+-                if style_index != item_style_index {
+-                    let style = &styles[usize::from(style_index)];
+-                    split = !nearly_eq(style.font_size, item_style.font_size)
+-                        || style.locale != item_style.locale
+-                        || style.font_variations != item_style.font_variations
+-                        || style.font_features != item_style.font_features
+-                        || !nearly_eq(style.letter_spacing, item_style.letter_spacing)
+-                        || !nearly_eq(style.word_spacing, item_style.word_spacing);
+-                }
++                    if split {
++                        break char_index;
++                    }
+ 
+-                if split {
+-                    break char_index;
++                    chars.next();
+                 }
+-
+-                chars.next();
+             };
+ 
+             item_start_char = char_end;
+@@ -171,14 +216,22 @@ pub(crate) fn shape_text<'a, B: Brush>(
+                     // TODO: Keep the logical font size in `ResolvedStyle` instead of
+                     // dividing the scale back out.
+                     point_size: item_style.font_size / scale,
+-                    features: &style_features[item_style_index as usize],
++                    features: item_features(item_style_index),
+                     variations: rcx.variations(item_style.font_variations).unwrap_or(&[]),
+                 },
+             })
+         })
+     };
+ 
+-    let font_selector = FontSelector::new(&mut fq, rcx, styles);
++    let mut root_first_font = None;
++    let font_selector = FontSelector::new(
++        &mut fq,
++        rcx,
++        styles,
++        ascii_coverage_cache,
++        epoch_first_font_cache,
++        &mut root_first_font,
++    );
+ 
+     scx.shape_text(
+         text,
+@@ -197,11 +250,17 @@ pub(crate) fn shape_text<'a, B: Brush>(
+         .filter(|(_, b)| !b.is_inline_object())
+         .map(|(box_idx, b)| (box_idx, &b.inline_box))
+         .peekable();
+-    // Each shaped run makes one run and one item, and each inline box one item: reserve them
+-    // so the layout's vectors do not grow by doubling and then shrink at the end of the build.
++    // Each shaped run makes one run and one item, and each out-of-flow inline box one item:
++    // reserve exact capacity so `shrink_to_fit` does not reallocate.
+     let shaped_runs = layout.data.shaped_text.runs().len();
+-    layout.data.runs.reserve(shaped_runs);
+-    layout.data.items.reserve(shaped_runs + inline_boxes.len());
++    let oof_count = if has_oof_boxes {
++        inline_boxes.iter().filter(|b| !b.is_inline_object()).count()
++    } else {
++        0
++    };
++    let text_has_tab = text.as_bytes().contains(&b'\t');
++    layout.data.runs.reserve_exact(shaped_runs);
++    layout.data.items.reserve_exact(shaped_runs + oof_count);
+     for shaped_run_idx in 0..shaped_runs {
+         let shaped_run = &layout.data.shaped_text.runs()[shaped_run_idx];
+         let run_text_byte_start = shaped_run.range.byte_range.start;
+@@ -209,34 +268,28 @@ pub(crate) fn shape_text<'a, B: Brush>(
+         let run_style = &styles[usize::from(run_style_index)];
+ 
+         // Push out-of-flow boxes positioned before the start of this item.
+-        //
+-        // TODO: this gives the box the bidi level of the previous run. At direction boundaries it
+-        // puts the box on the wrong side, e.g. at the start of an RTL paragraph, or at the end of
+-        // an LTR one that ends in RTL text.
+-        let prev_bidi_level = if shaped_run_idx > 0 {
+-            layout.data.shaped_text.runs()[&shaped_run_idx - 1].bidi_level
+-        } else {
+-            BidiLevel::new(0)
+-        };
+-        while let Some((box_idx, inline_box)) = out_of_flow_box_iter.peek() {
+-            if inline_box.index <= run_text_byte_start {
+-                layout.data.push_out_of_flow_box(*box_idx, prev_bidi_level);
+-                out_of_flow_box_iter.next();
++        if has_oof_boxes {
++            let prev_bidi_level = if shaped_run_idx > 0 {
++                layout.data.shaped_text.runs()[shaped_run_idx - 1].bidi_level
+             } else {
+-                break;
++                BidiLevel::new(0)
++            };
++            while let Some((box_idx, inline_box)) = out_of_flow_box_iter.peek() {
++                if inline_box.index <= run_text_byte_start {
++                    layout.data.push_out_of_flow_box(*box_idx, prev_bidi_level);
++                    out_of_flow_box_iter.next();
++                } else {
++                    break;
++                }
+             }
+         }
+ 
+         layout.data.process_shaped_run(
+             shaped_run_idx,
+-            // TODO: should we get the *item's* style here?
+-            //
+-            // Using the run's style for word and letter spacing is probably correct (and in fact,
+-            // we probably shouldn't itemize on them; we should just ensure we don't ligate if
+-            // they're non-zero).
+             run_style,
+             Spacing::new(run_style.word_spacing, run_style.letter_spacing),
+             char_style_indices,
++            text_has_tab,
+         );
+     }
+ 
+@@ -254,6 +307,8 @@ pub(crate) fn shape_text<'a, B: Brush>(
+     for (box_idx, _inline_box) in out_of_flow_box_iter {
+         layout.data.push_out_of_flow_box(box_idx, bidi_level);
+     }
++
++    root_first_font
+ }
+ 
+ /// The font to use if a font query doesn't return any font candidates at all.
+@@ -264,22 +319,35 @@ enum LastResortFont {
+     Unavailable,
+ }
+ 
+-struct FontSelector<'a, 'b, B: Brush> {
++struct FontSelector<'a, 'b, 'c, B: Brush> {
+     query: &'b mut Query<'a>,
+     fonts_id: Option<usize>,
+     rcx: &'a ResolveContext,
+     styles: &'a [ResolvedStyle<B>],
+     style_index: u16,
++    is_emoji: bool,
+     attrs: fontique::Attributes,
++    query_synced: bool,
++    pending_fallback: Option<fontique::FallbackKey>,
++
++    /// First font with a valid charmap yielded by [`Self::query`] and its printable-ASCII coverage
++    /// bitmask (`0x20..=0x7E`), cached for the current `(families, attrs, fallback)` query state.
++    /// `None` means unqueried; `Some(None)` means the query yields no font with a charmap.
++    first_font: Option<Option<(FontInstance, [u64; 2])>>,
++    first_font_from_explicit: bool,
+ 
+-    /// Whether [`Self::query`] yields any font, cached.
+-    query_yields_font: Option<bool>,
++    ascii_coverage_cache: &'c mut Vec<((u64, u32), [u64; 2])>,
++    epoch_first_font_cache: &'c mut Vec<EpochFirstFontEntry>,
++
++    /// First available font for `styles[0]` when resolved during shaping, reused by
++    /// `resolve_style_metrics` to avoid a second `fontique::Query` for the root style.
++    root_first_font: &'c mut Option<FontInstance>,
+ 
+     /// The font to use if [`Self::query`] doesn't return any font.
+     last_resort_font: LastResortFont,
+ }
+ 
+-impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
++impl<'a, 'b, 'c, B: Brush> FontSelector<'a, 'b, 'c, B> {
+     /// Construct a new `FontSelector`.
+     ///
+     /// If `query` ends up not returning a font for a query, the `last_resort_font` is returned
+@@ -288,6 +356,9 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
+         query: &'b mut Query<'a>,
+         rcx: &'a ResolveContext,
+         styles: &'a [ResolvedStyle<B>],
++        ascii_coverage_cache: &'c mut Vec<((u64, u32), [u64; 2])>,
++        epoch_first_font_cache: &'c mut Vec<EpochFirstFontEntry>,
++        root_first_font: &'c mut Option<FontInstance>,
+     ) -> Self {
+         let attrs = fontique::Attributes::default();
+ 
+@@ -297,24 +368,228 @@ impl<'a, 'b, B: Brush> FontSelector<'a, 'b, B> {
+             rcx,
+             styles,
+             style_index: 0,
++            is_emoji: false,
+             attrs,
+-            query_yields_font: None,
++            query_synced: false,
++            pending_fallback: None,
++            first_font: None,
++            first_font_from_explicit: false,
++            ascii_coverage_cache,
++            epoch_first_font_cache,
++            root_first_font,
+             last_resort_font: LastResortFont::Unresolved,
+         }
+     }
++
++    #[inline(never)]
++    fn sync_query(&mut self, style_index: u16, is_emoji: bool) {
++        if let Some(fb) = self.pending_fallback.take() {
++            self.query.set_fallbacks(fb);
++        }
++        if self.query_synced && style_index == self.style_index && is_emoji == self.is_emoji {
++            return;
++        }
++        let style = &self.styles[style_index as usize];
++        let fonts_id = style.font_family.id();
++        let fonts = self.rcx.stack(style.font_family).unwrap_or(&[]);
++        let fonts_iter = fonts.iter().copied().map(QueryFamily::Id);
++        if is_emoji {
++            use core::iter::once;
++            let emoji_family = QueryFamily::Generic(GenericFamily::Emoji);
++            self.query.set_families(fonts_iter.chain(once(emoji_family)));
++            self.fonts_id = None;
++        } else if self.fonts_id != Some(fonts_id) {
++            self.query.set_families(fonts_iter);
++            self.fonts_id = Some(fonts_id);
++        }
++        let attrs = fontique::Attributes {
++            width: style.font_width,
++            weight: style.font_weight,
++            style: style.font_style,
++        };
++        if self.attrs != attrs {
++            self.query.set_attributes(attrs);
++            self.attrs = attrs;
++        }
++        self.query_synced = true;
++    }
++
++    #[inline]
++    fn ensure_first_font(&mut self, style_index: u16, is_emoji: bool) {
++        if self.first_font.is_some() && style_index == self.style_index && is_emoji == self.is_emoji
++        {
++            return;
++        }
++        self.style_index = style_index;
++        self.is_emoji = is_emoji;
++        self.query_synced = false;
++        self.first_font = None;
++        self.first_font_from_explicit = false;
++
++        let style = &self.styles[style_index as usize];
++        let fonts = self.rcx.stack(style.font_family).unwrap_or(&[]);
++        let attrs = fontique::Attributes {
++            width: style.font_width,
++            weight: style.font_weight,
++            style: style.font_style,
++        };
++        let record_root = style_index == 0 && !is_emoji && self.root_first_font.is_none();
++
++        if !is_emoji && self.rcx.in_font_epoch() {
++            if let Some(idx) = self
++                .epoch_first_font_cache
++                .iter()
++                .position(|(cached_fams, cached_attrs, _, _, _)| {
++                    *cached_attrs == attrs && cached_fams.as_slice() == fonts
++                })
++            {
++                if idx > 0 {
++                    self.epoch_first_font_cache.swap(0, idx);
++                }
++                let (_, _, ref instance, mask, is_primary) = self.epoch_first_font_cache[0];
++                if record_root && is_primary {
++                    *self.root_first_font = Some(instance.clone());
++                }
++                self.first_font = Some(Some((instance.clone(), mask)));
++                self.first_font_from_explicit = true;
++                return;
++            }
++        }
++
++        self.resolve_first_font_slow(style_index, is_emoji, fonts, attrs, record_root);
++    }
++
++    #[inline(never)]
++    fn resolve_first_font_slow(
++        &mut self,
++        style_index: u16,
++        is_emoji: bool,
++        fonts: &[fontique::FamilyId],
++        attrs: fontique::Attributes,
++        record_root: bool,
++    ) {
++        self.sync_query(style_index, is_emoji);
++        let query = &mut *self.query;
++        let cache = &mut *self.ascii_coverage_cache;
++        let primary_family = fonts.first().copied();
++        let mut found = None;
++        let mut matched_explicit = false;
++        let mut matched_primary = false;
++        let mut first_candidate = true;
++        query.matches_with(|font| {
++            let is_first = first_candidate;
++            first_candidate = false;
++            if let Some(mask) = ascii_coverage_mask(cache, font) {
++                let instance = FontInstance {
++                    font: FontData {
++                        data: font.blob.clone(),
++                        index: font.index,
++                    },
++                    synthesis: font.synthesis,
++                };
++                matched_primary = is_first && primary_family == Some(font.family.0);
++                matched_explicit = !is_emoji && fonts.contains(&font.family.0);
++                if record_root && matched_primary {
++                    *self.root_first_font = Some(instance.clone());
++                }
++                found = Some((instance, mask));
++                fontique::QueryStatus::Stop
++            } else {
++                fontique::QueryStatus::Continue
++            }
++        });
++        // Invariant: only cache fonts resolved from the explicit family stack,
++        // never script/language fallback hits, because the cache key omits FallbackKey.
++        if matched_explicit
++            && self.rcx.in_font_epoch()
++            && let Some((ref instance, mask)) = found
++        {
++            debug_assert!(!is_emoji);
++            const MAX_EPOCH_FIRST_FONTS: usize = 32;
++            let entry = (
++                SmallVec::from_slice(fonts),
++                attrs,
++                instance.clone(),
++                mask,
++                matched_primary,
++            );
++            if self.epoch_first_font_cache.len() < MAX_EPOCH_FIRST_FONTS {
++                let idx = self.epoch_first_font_cache.len();
++                self.epoch_first_font_cache.push(entry);
++                if idx > 0 {
++                    self.epoch_first_font_cache.swap(0, idx);
++                }
++            } else {
++                let last = self.epoch_first_font_cache.len() - 1;
++                self.epoch_first_font_cache[last] = entry;
++                self.epoch_first_font_cache.swap(0, last);
++            }
++        }
++        self.first_font_from_explicit = matched_explicit;
++        self.first_font = Some(found);
++    }
++}
++
++fn ascii_coverage_mask(
++    cache: &mut Vec<((u64, u32), [u64; 2])>,
++    font: &QueryFont,
++) -> Option<[u64; 2]> {
++    let key = (font.blob.id(), font.index);
++    if let Some(&(_, mask)) = cache.iter().find(|(k, _)| *k == key) {
++        return Some(mask);
++    }
++    let charmap = font.charmap()?;
++    let mut mask = [0u64; 2];
++    for b in 0x20u8..=0x7Eu8 {
++        if charmap.map(b as char).is_some_and(|g| g != 0) {
++            mask[(b >> 6) as usize] |= 1u64 << (b & 63);
++        }
++    }
++    const MAX_ASCII_COVERAGE_ENTRIES: usize = 64;
++    if cache.len() >= MAX_ASCII_COVERAGE_ENTRIES {
++        cache.clear();
++    }
++    cache.push((key, mask));
++    Some(mask)
+ }
+ 
+-impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
++impl<'a, 'b, 'c, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, 'c, B> {
+     fn begin_segment(
+         &mut self,
+         segment: &parley_engine::itemize::Segment,
+         options: &ShapeOptions<'_>,
+     ) {
+-        self.query.set_fallbacks(fontique::FallbackKey::new(
++        self.pending_fallback = Some(fontique::FallbackKey::new(
+             segment.script,
+             options.language.as_ref(),
+         ));
+-        self.query_yields_font = None;
++        if !self.first_font_from_explicit {
++            self.first_font = None;
++        }
++    }
++
++    fn select_ascii_run(
++        &mut self,
++        _segment: &parley_engine::itemize::Segment,
++        _options: &ShapeOptions<'_>,
++        style_index: u16,
++        bytes: &[u8],
++    ) -> Option<FontInstanceRef<'_>> {
++        debug_assert!(bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)));
++        self.ensure_first_font(style_index, false);
++        let (first_instance, ascii_mask) = self.first_font.as_ref()?.as_ref()?;
++        if *ascii_mask == ALL_PRINTABLE_ASCII {
++            return Some(first_instance.as_ref());
++        }
++        let mut needed = [0u64; 2];
++        for &b in bytes {
++            needed[(b >> 6) as usize] |= 1u64 << (b & 63);
++        }
++        if ((needed[0] & !ascii_mask[0]) | (needed[1] & !ascii_mask[1])) == 0 {
++            Some(first_instance.as_ref())
++        } else {
++            None
++        }
+     }
+ 
+     fn select_font(
+@@ -326,57 +601,12 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+         let style_index = cluster.style_index();
+         let is_emoji = cluster.is_emoji();
+ 
+-        if style_index != self.style_index || is_emoji || self.fonts_id.is_none() {
+-            self.style_index = style_index;
+-            let style = &self.styles[style_index as usize];
+-
+-            let fonts_id = style.font_family.id();
+-            let fonts = self.rcx.stack(style.font_family).unwrap_or(&[]);
+-            let fonts = fonts.iter().copied().map(QueryFamily::Id);
+-            if is_emoji {
+-                use core::iter::once;
+-                let emoji_family = QueryFamily::Generic(GenericFamily::Emoji);
+-                self.query.set_families(fonts.chain(once(emoji_family)));
+-                self.fonts_id = None;
+-                self.query_yields_font = None;
+-            } else if self.fonts_id != Some(fonts_id) {
+-                self.query.set_families(fonts);
+-                self.fonts_id = Some(fonts_id);
+-                self.query_yields_font = None;
+-            }
++        self.ensure_first_font(style_index, is_emoji);
+ 
+-            let attrs = fontique::Attributes {
+-                width: style.font_width,
+-                weight: style.font_weight,
+-                style: style.font_style,
+-            };
+-            if self.attrs != attrs {
+-                self.query.set_attributes(attrs);
+-                self.attrs = attrs;
+-                self.query_yields_font = None;
+-            }
+-        }
+-
+-        // Fall back to the last-resort font if the query doesn't yield a font (with a charmap) at
+-        // all. This is checked before the actual query below due to lifetime issues. While this is
+-        // not *too* expensive, once the new borrow checker (Polonius) is stable, we could remove
+-        // this check and do the last-resort scan after the failed query:
+-        // <https://blog.rust-lang.org/2026/08/04/enabling-polonius-alpha-on-nightly/>.
+-        let query = &mut *self.query;
+-        let query_yields_font = *self.query_yields_font.get_or_insert_with(|| {
+-            let mut yields_font = false;
+-            query.matches_with(|font| {
+-                if font.charmap().is_some() {
+-                    yields_font = true;
+-                    fontique::QueryStatus::Stop
+-                } else {
+-                    fontique::QueryStatus::Continue
+-                }
+-            });
+-            yields_font
+-        });
++        let query_yields_font = self.first_font.as_ref().is_some_and(Option::is_some);
+         if !query_yields_font {
+             if matches!(self.last_resort_font, LastResortFont::Unresolved) {
++                self.sync_query(style_index, is_emoji);
+                 if let Some(font) = any_font(self.query) {
+                     self.last_resort_font = LastResortFont::Resolved(FontInstance {
+                         font: FontData {
+@@ -390,6 +620,9 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+                 }
+ 
+                 self.fonts_id = None;
++                self.query_synced = false;
++                self.first_font = None;
++                self.first_font_from_explicit = false;
+             }
+ 
+             return if let LastResortFont::Resolved(ref font) = self.last_resort_font {
+@@ -399,6 +632,24 @@ impl<'a, 'b, B: Brush> parley_engine::FontSelector for FontSelector<'a, 'b, B> {
+             };
+         }
+ 
++        if !is_emoji && cluster.chars().len() == 1 {
++            let ch = cluster.chars()[0].ch;
++            if ch.is_ascii()
++                && self
++                    .first_font
++                    .as_ref()
++                    .and_then(Option::as_ref)
++                    .is_some_and(|(_, mask)| ascii_mask_contains(*mask, ch as u8))
++            {
++                return self
++                    .first_font
++                    .as_ref()
++                    .and_then(Option::as_ref)
++                    .map(|(first_instance, _)| first_instance.as_ref());
++            }
++        }
++
++        self.sync_query(style_index, is_emoji);
+         let mut selected_font = None;
+         let mut best_coverage = Coverage::NONE;
+ 

@@ -1134,14 +1134,14 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 75eca98b26fc2e6b63e0f8fee772bb2dfaa913cb1177b1705fab83558f1d0b06",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml d7dadc1f3c49c8576970336b0a212ffb569be95fafc0fec5febc0dae7e037fee",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 24478de4afe20efc25cb291eaa76a1d971198549d648dc3d9e118cb60e81efc1",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 4d4e3859fe3105a9887e47618d8ad311aa42a25567cca819cf5b2d5989e26fbb",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 65173d0ae2ca281e6a0e13b69853bc159ebbe40ae665b30501d58bd6175fb77a",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock ba91193152335add0c228fb2f5e8039e37ef3241aed78d2e0660cba0e0d544b7",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 840bb02db2e4f6f4a0fd564510e4077ad09d4376f370329ca45ed5d3e1c05c98",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 24478de4afe20efc25cb291eaa76a1d971198549d648dc3d9e118cb60e81efc1",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml c75bea1e99aca50c768c3d62772221366d264ca342bdc1c3f072b5184be3486e",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 65173d0ae2ca281e6a0e13b69853bc159ebbe40ae665b30501d58bd6175fb77a",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 5b68f7ff695a90bae1615bfff30e5032133a1cba2970d2961dd43ac729a24e94",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 7a57b71999b6077011f44676f3545f15846bb8c51750f3333c5775dd90245e66",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 24478de4afe20efc25cb291eaa76a1d971198549d648dc3d9e118cb60e81efc1",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 721240f99e98469469fa073485ecc00b5dcd5d04cdf105dc7f33554661ba433c",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 65173d0ae2ca281e6a0e13b69853bc159ebbe40ae665b30501d58bd6175fb77a",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -1710,7 +1710,8 @@
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0163-Map-the-new-text-keyword-variants.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0164-Map-the-new-word-break-manual-keyword-to-normal.patch",
                 "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0165-Pass-encoded-raster-bytes-directly-to-usvg-and-share.patch",
-                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0166-Compact-DOM-layout-storage-deduplicate-strings-and-e.patch"
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0166-Compact-DOM-layout-storage-deduplicate-strings-and-e.patch",
+                "@@//scripts:patches/blitz-dom-0.3.0-beta.5/0167-Optimize-style-and-layout-hot-paths-lazy-inline-SVG-.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "40ce1064a044fdc69404f214798b8d2dd0285c467c0308cd908552e44147297c",
@@ -1810,7 +1811,8 @@
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0052-Wave-10-establish-backdrop-filter-root-isolation-lay.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0053-Adapt-the-ported-blitz-paint-patches-to-beta.5-and-s.patch",
                 "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0054-Fix-paint-edge-cases-for-clipped-text-nested-margins.patch",
-                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0055-Apply-backdrop-filter-opacity-regardless-of-a-siblin.patch"
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0055-Apply-backdrop-filter-opacity-regardless-of-a-siblin.patch",
+                "@@//scripts:patches/blitz-paint-0.3.0-beta.5/0056-Resolve-deferred-inline-SVG-trees-on-paint.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "fdcf757ca9b72ebcec2ef488c42a40b1cf54bebd66e440789cc799f9c7dfc7cf",
@@ -4164,7 +4166,8 @@
                 "@@//scripts:patches/parley-0.13.0/0013-Give-a-fit-decision-a-sub-pixel-of-slack.patch",
                 "@@//scripts:patches/parley-0.13.0/0014-Do-not-let-quirks-mode-inline-object-placeholders-re.patch",
                 "@@//scripts:patches/parley-0.13.0/0015-Refuse-to-summarize-quirks-mode-layouts.patch",
-                "@@//scripts:patches/parley-0.13.0/0016-Summarize-in-flow-inline-boxes-elide-prose-flags-and.patch"
+                "@@//scripts:patches/parley-0.13.0/0016-Summarize-in-flow-inline-boxes-elide-prose-flags-and.patch",
+                "@@//scripts:patches/parley-0.13.0/0017-Optimize-font-epochs-ASCII-coverage-line-breaking-an.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01",
@@ -4213,7 +4216,8 @@
                 "@@//scripts:patches/parley_engine-0.13.0/0002-Expand-horizontal-tabs-to-CSS-tab-size-stops.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0003-Compact-retained-shaped-text.patch",
                 "@@//scripts:patches/parley_engine-0.13.0/0004-Reuse-the-glyphs-of-words-seen-before.patch",
-                "@@//scripts:patches/parley_engine-0.13.0/0005-Add-Shaper-release_scratch-to-drop-word_cache-and-sc.patch"
+                "@@//scripts:patches/parley_engine-0.13.0/0005-Add-Shaper-release_scratch-to-drop-word_cache-and-sc.patch",
+                "@@//scripts:patches/parley_engine-0.13.0/0006-Optimize-ASCII-analysis-compact-2-gen-word-cache-and.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f",
@@ -4953,7 +4957,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/selectors-0.43.0/0001-Strict-selector-lists-reject-trailing-input-after-a-.patch"
+                "@@//scripts:patches/selectors-0.43.0/0001-Strict-selector-lists-reject-trailing-input-after-a-.patch",
+                "@@//scripts:patches/selectors-0.43.0/0002-Optimize-leftmost-selector-matching-and-has-anchor-r.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "474a2075f58859e8482495e1a2ae9634754ee383ad09a3c4093b8d9a51910fa3",
@@ -5412,7 +5417,8 @@
                 "@@//scripts:patches/stylo-0.24.0/0042-borders-add-the-box-shadow-longhands.patch",
                 "@@//scripts:patches/stylo-0.24.0/0043-Add-bounded-O-1-cross-depth-rule-node-style-cache-fo.patch",
                 "@@//scripts:patches/stylo-0.24.0/0044-Avoid-interning-DOM-id-attributes-during-Stylo-match.patch",
-                "@@//scripts:patches/stylo-0.24.0/0045-Shrink-ServoRestyleDamage-to-u8-so-style-data-Elemen.patch"
+                "@@//scripts:patches/stylo-0.24.0/0045-Shrink-ServoRestyleDamage-to-u8-so-style-data-Elemen.patch",
+                "@@//scripts:patches/stylo-0.24.0/0046-Optimize-stylist-invalidation-custom-properties-bloo.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "bcaf37ee278f57db8274561000dd859cb94d82871fbfde34bbf3045914855376",
@@ -5639,7 +5645,8 @@
                 "@@//scripts:patches/taffy-0.16.0/0023-Document-why-an-orthogonal-grid-item-synthesizes-its.patch",
                 "@@//scripts:patches/taffy-0.16.0/0024-Adopt-the-parent-grid-s-resolved-tracks-and-gutters-.patch",
                 "@@//scripts:patches/taffy-0.16.0/0025-Let-grid-content-grow-an-aspect-ratio-derived-block-.patch",
-                "@@//scripts:patches/taffy-0.16.0/0026-Compact-CacheInner-to-56-B-with-20-B-CachedLayoutRar.patch"
+                "@@//scripts:patches/taffy-0.16.0/0026-Compact-CacheInner-to-56-B-with-20-B-CachedLayoutRar.patch",
+                "@@//scripts:patches/taffy-0.16.0/0027-Optimize-flexbox-block-layout-outlining-rounding-and.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68",
