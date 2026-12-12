@@ -94,6 +94,7 @@ export interface NavigateOptions {
   viewportWidth?: number;
   viewportHeight?: number;
   viewportMobile?: boolean;
+  layoutMode?: "full" | "off";
   traced?: boolean;
   expectIframeInstalls?: boolean;
   // Resource Timing entries for external scripts the engine prefetched before the page parsed
@@ -116,6 +117,13 @@ export interface NavigateOptions {
   earlyScene?: { producer?: "client" };
 }
 
+export interface SameDocumentNavigationEvent {
+  url: string;
+  navigationType: "fragment" | "historyApi" | "other";
+  kind: string;
+  previousUrl: string;
+}
+
 export interface NavigateSummary extends Partial<JsWindowDrain> {
   readyState?: "interactive";
   title: string;
@@ -127,6 +135,7 @@ export interface NavigateSummary extends Partial<JsWindowDrain> {
   phases?: Record<string, number>;
   bundleExec?: string[];
   fontDegradedReads?: number;
+  sameDocumentNavigations?: SameDocumentNavigationEvent[];
 }
 
 export interface LoadCompletion extends JsWindowDrain {
@@ -448,11 +457,7 @@ export interface UpstreamEvents {
   "kitesurf.sessionStorage": { ops: LocalStorageOp[]; seq: number };
   "kitesurf.modelContextToolsAdded": { tools: WebMcpTool[] };
   "kitesurf.modelContextToolsRemoved": { names: string[] };
-  "kitesurf.navigatedWithinDocument": {
-    url: string;
-    navigationType: "fragment" | "historyApi" | "other";
-    kind: string;
-    previousUrl: string;
+  "kitesurf.navigatedWithinDocument": SameDocumentNavigationEvent & {
     cookieWrites?: string[]; // set for a cross-document navigation (kind "navigate")
   };
   "kitesurf.paintDirty": Record<never, never>;
