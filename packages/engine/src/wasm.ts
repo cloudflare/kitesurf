@@ -6,10 +6,11 @@
 
 import wasmModule from "../../core/pkg/kitesurf_core_bg.wasm";
 import type { ParsedStyleSheet } from "@kitesurf/jsrpc-types/query-dom";
+import type { NavigateSourceScan } from "@kitesurf/page-script/source-scan";
 import { registerEngineWasmProbe } from "./engine-wasm-probe.ts";
 import { setDomFactory } from "./cdp/dom-release.ts";
 import { setTextCodec } from "./text-store.ts";
-import { forEachUtf8Chunk } from "./utf8-chunks.ts";
+import { forEachUtf8ByteChunk, forEachUtf8Chunk } from "./utf8-chunks.ts";
 import {
   initSync,
   DomHandle,
@@ -176,26 +177,44 @@ export interface DocScan {
   scripts: ScannedScript[];
   iframes: ScannedIframe[];
   modulePreloads: ScannedModulePreload[];
+  source?: NavigateSourceScan;
 }
 
-// UTF-16 units encoded per scan push.
+// UTF-16 units encoded per scan push, and raw UTF-8 bytes pushed per chunk.
 const SCAN_CHUNK_UNITS = 32 * 1024;
+const SCAN_CHUNK_BYTES = 64 * 1024;
 
 /**
  * Scans `html` a chunk at a time: wasm memory never shrinks, so passing the page whole kept its
- * size in the engine for the session.
+ * size in the engine for the session. Accepts UTF-8 bytes directly to avoid re-encoding strings.
  */
-export function scanDocument(html: string): DocScan {
+export function scanDocument(html: string | Uint8Array): DocScan {
   ensureInit();
   const scanner = new DocScanner();
   try {
-    forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    if (typeof html === "string") {
+      forEachUtf8Chunk(html, SCAN_CHUNK_UNITS, (bytes) => scanner.push(bytes));
+    } else {
+      forEachUtf8ByteChunk(html, SCAN_CHUNK_BYTES, (bytes) => scanner.push(bytes));
+    }
   } catch (error) {
     scanner.free();
     throw error;
   }
-  // `finish` consumes the scanner.
-  return JSON.parse(scanner.finish()) as DocScan;
+  // `finishParts` consumes the scanner: JSON with inline bodies blanked, plus those bodies.
+  const [metaJson, bodies] = scanner.finishParts() as [string, Array<string | undefined>];
+  const scan = JSON.parse(metaJson) as DocScan;
+  if (bodies.length !== scan.scripts.length) {
+    throw new Error(
+      `DocScanner.finishParts length mismatch: ${bodies.length} bodies for ${scan.scripts.length} scripts`,
+    );
+  }
+  for (let i = 0; i < bodies.length; i += 1) {
+    const body = bodies[i];
+    const script = scan.scripts[i];
+    if (body !== undefined && script !== undefined) script.body = body;
+  }
+  return scan;
 }
 
 export type ParsedStyleSheetRules = ParsedStyleSheet["rules"];

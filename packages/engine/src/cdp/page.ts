@@ -43,7 +43,7 @@ import {
   DEFAULT_TTY_CELL_HEIGHT_PX,
   DEFAULT_TTY_CELL_WIDTH_PX,
 } from "../tty/nav-params.ts";
-import { navigateSourceOf } from "@kitesurf/page-script/source-scan";
+import { navigateSourceFromScan } from "@kitesurf/page-script/source-scan";
 import { ttyFocusStylesheet, ttyUaStylesheet } from "../tty/stylesheet.ts";
 import { deliverEarlyScene, earlySceneRequest, wakeSceneStream } from "./scene-stream.ts";
 import {
@@ -55,6 +55,7 @@ import {
   setWheelHandoffDrain,
   stopAndRemoveWheelQueue,
 } from "./wheel-queue.ts";
+import { stripDecodedUtf8Boms } from "../utf8-chunks.ts";
 import {
   createDom,
   extractScriptDescriptorsFromDom,
@@ -1873,19 +1874,25 @@ async function navigatePage(
       let html = decoded.html;
       target.docCharset = decoded.charset;
       target.docContentType = ct;
+      let xhtmlPrologAdded = false;
       if (ct.includes("application/xhtml")) {
         const sniffHead = html.replace(/^\uFEFF?\s*/, "");
         if (needsXhtmlXmlProlog(sniffHead)) {
           html = '<?xml version="1.0" encoding="UTF-8"?>\n' + sniffHead;
+          xhtmlPrologAdded = true;
         }
       }
       target.html = html;
       target.fallbackHtmlReleased = false;
       releaseTargetDom(target);
+      // Scan UTF-8 bytes directly to skip TextEncoder re-encoding, matching decodeHtmlBytes BOM
+      // stripping.
+      const scanInput =
+        decoded.charset === "utf-8" && !xhtmlPrologAdded ? stripDecodedUtf8Boms(buf) : html;
       target.docScan = traceSpan(
         ctx.env.HOST_TRACER,
         "navigate.scan_document",
-        () => scanDocument(html),
+        () => scanDocument(scanInput),
         { bytes: html.length },
       );
       target.title = target.docScan.title;
@@ -2763,7 +2770,7 @@ async function pushNavigateToPageScriptInner(
           tracer.getSpanContext(),
         );
       }
-      const navPromise = ps.navigate(navigateSourceOf(html), url, {
+      const navPromise = ps.navigate(navigateSourceFromScan(html, docScan.source), url, {
         cookies: initialCookies,
         ...(traced ? { traced: true } : {}),
         expectIframeInstalls: owesIframeInstalls,

@@ -3,11 +3,21 @@
 // https://opensource.org/licenses/Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import { forEachUtf8Chunk } from "../src/utf8-chunks.ts";
+import {
+  forEachUtf8ByteChunk,
+  forEachUtf8Chunk,
+  stripDecodedUtf8Boms,
+} from "../src/utf8-chunks.ts";
 
 const chunksOfText = (text: string, maxUnits: number) => {
   const chunks: Uint8Array[] = [];
   forEachUtf8Chunk(text, maxUnits, (bytes) => chunks.push(bytes.slice()));
+  return chunks;
+};
+
+const chunksOfBytes = (bytes: Uint8Array, maxBytes: number) => {
+  const chunks: Uint8Array[] = [];
+  forEachUtf8ByteChunk(bytes, maxBytes, (chunk) => chunks.push(chunk));
   return chunks;
 };
 
@@ -43,5 +53,95 @@ describe("forEachUtf8Chunk", () => {
 
   it("calls nothing for an empty string", () => {
     expect(chunksOfText("", 4)).toEqual([]);
+  });
+
+  it("handles reentrant calls without corrupting the outer chunk buffer", () => {
+    const outer: Uint8Array[] = [];
+    const expectedInner = new TextEncoder().encode("INNER-PAYLOAD");
+    forEachUtf8Chunk("hello world", 4, (bytes) => {
+      const before = bytes.slice();
+      const inner: Uint8Array[] = [];
+      forEachUtf8Chunk("INNER-PAYLOAD", 5, (innerBytes) => inner.push(innerBytes.slice()));
+      // Reentrant call must not overwrite the borrowed scratch buffer before outer reads it.
+      expect(bytes).toEqual(before);
+      expect(joinedChunks(inner)).toEqual(expectedInner);
+      outer.push(bytes.slice());
+    });
+    expect(joinedChunks(outer)).toEqual(new TextEncoder().encode("hello world"));
+  });
+});
+
+describe("forEachUtf8ByteChunk", () => {
+  const sample = new TextEncoder().encode("a\u{1f600}é中\u{1f600}\u{1f600}b𝔽z".repeat(4));
+
+  it("joins identically to the input at every chunk size", () => {
+    for (const maxBytes of [1, 3, 4, 5, 6, 7, 13, 64]) {
+      expect(joinedChunks(chunksOfBytes(sample, maxBytes)), `chunks of ${maxBytes} bytes`).toEqual(
+        sample,
+      );
+    }
+  });
+
+  it("never splits a valid multi-byte UTF-8 sequence across chunks", () => {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    for (const maxBytes of [4, 5, 6, 7]) {
+      for (const chunk of chunksOfBytes(sample, maxBytes)) {
+        expect(() => decoder.decode(chunk)).not.toThrow();
+      }
+    }
+  });
+
+  it("preserves lossy decoding across malformed continuation runs and truncated leads", () => {
+    const malformed = new Uint8Array([
+      0x61,
+      0x80,
+      0x80,
+      0x80,
+      0x80,
+      0x80, // 5 orphan continuation bytes
+      0xe2,
+      0x80,
+      0x41, // truncated 3-byte sequence followed by ASCII
+      0xf0,
+      0x9f,
+      0x98,
+      0x80,
+      0x80, // valid 4-byte emoji + orphan continuation
+      0xed,
+      0xa0,
+      0x80, // UTF-8 encoded lone surrogate
+      0xc2,
+      0xa9,
+      0xff,
+      0x62, // valid 2-byte + invalid 0xFF + ASCII
+    ]);
+    const decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+    const whole = decoder.decode(malformed);
+    for (const maxBytes of [4, 5, 6, 7, 8]) {
+      const chunks = chunksOfBytes(malformed, maxBytes);
+      expect(joinedChunks(chunks)).toEqual(malformed);
+      const decodedPerChunk = chunks.map((c) => decoder.decode(c)).join("");
+      expect(decodedPerChunk, `lossy decode at ${maxBytes}B`).toEqual(whole);
+    }
+  });
+
+  it("calls nothing for empty bytes", () => {
+    expect(chunksOfBytes(new Uint8Array(), 16)).toEqual([]);
+  });
+});
+
+describe("stripDecodedUtf8Boms", () => {
+  const bom = [0xef, 0xbb, 0xbf];
+  const body = [0x3c, 0x61, 0x3e];
+
+  it("strips 0, 1, or 2 leading UTF-8 BOMs and keeps a third", () => {
+    expect(stripDecodedUtf8Boms(new Uint8Array(body))).toEqual(new Uint8Array(body));
+    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...body]))).toEqual(new Uint8Array(body));
+    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...bom, ...body]))).toEqual(
+      new Uint8Array(body),
+    );
+    expect(stripDecodedUtf8Boms(new Uint8Array([...bom, ...bom, ...bom, ...body]))).toEqual(
+      new Uint8Array([...bom, ...body]),
+    );
   });
 });
