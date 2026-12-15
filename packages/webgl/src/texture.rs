@@ -2371,11 +2371,10 @@ impl Texture {
             if xi < 0 || yi < 0 || xi >= level.width as i64 || yi >= level.height as i64 {
                 continue;
             }
-            let c = read_level_texel_lane_inline(
+            px[lane] = read_level_srgb_lane(
                 level,
                 yi as usize * level.width as usize + xi as usize,
             );
-            px[lane] = if level.is_srgb() { srgb_lane(c) } else { c };
         }
         Lane4::transpose4(px)
     }
@@ -4692,6 +4691,10 @@ fn sample_2d_16_bound(
                 }
                 return;
             }
+        } else if sample_srgb_u8_level_4quads(
+            level, state, state.min_filter, u, v, qm, out,
+        ) {
+            return;
         }
         if let Some(fast) = any_fast_level(level, state) {
             fast.quads(state.min_filter, u, v, qm, out);
@@ -4707,6 +4710,12 @@ fn sample_2d_16_bound(
         && state.min_filter == state.mag_filter
         && (sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
             || sample_f16_level_4quads(level, state, state.mag_filter, u, v, qm, out))
+    {
+        return;
+    }
+    if !single
+        && level.is_srgb()
+        && sample_2d_mip_srgb_16(levels, state, (w, h), u, v, qm, out)
     {
         return;
     }
@@ -6625,6 +6634,8 @@ impl TextureSampler for BoundSamplers<'_> {
                 if sampled {
                     return;
                 }
+            } else if sample_2d_lod_srgb_16(levels, state, u, v, lod, qm, out) {
+                return;
             }
         }
         // A quad whose lanes floor to different levels keeps the per-lane sampler.
@@ -6710,45 +6721,48 @@ impl TextureSampler for BoundSamplers<'_> {
         let levels = tex.faces.first().filter(|l| !l.is_empty());
         if zero_lod {
             if let Some(level) = levels.and_then(|l| l.first()) {
-                if !level.is_srgb() {
-                    let w = level.width as usize;
-                    let h = level.height as usize;
-                    let count = w.saturating_mul(h);
-                    match &level.data {
-                        TexelData::U8(bytes) => {
-                            let pixels = bytes.as_chunks::<4>().0;
-                            if pixels.len() >= count {
+                let w = level.width as usize;
+                let h = level.height as usize;
+                let count = w.saturating_mul(h);
+                match &level.data {
+                    TexelData::U8(bytes) => {
+                        let pixels = bytes.as_chunks::<4>().0;
+                        if pixels.len() >= count {
+                            let srgb = level.is_srgb();
+                            for q in 0..4 {
+                                if qm & (1 << q) == 0 {
+                                    continue;
+                                }
+                                let color = if srgb {
+                                    texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                } else {
+                                    texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                };
+                                write_quad_into(out, q, color);
+                            }
+                            return;
+                        }
+                    }
+                    // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
+                    // normalization, which is what the float levels need.
+                    TexelData::F32(data) if !level.is_srgb() => {
+                        let pixels = data.as_chunks::<4>().0;
+                        if count != 0 {
+                            if let Some(pixels) = pixels.get(..count) {
                                 for q in 0..4 {
                                     if qm & (1 << q) == 0 {
                                         continue;
                                     }
-                                    let color = texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q]);
+                                    let color =
+                                        texel_fetch_f32_quad(pixels, w, h, x.0[q], y.0[q]);
                                     write_quad_into(out, q, color);
                                 }
                                 return;
                             }
                         }
-                        // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
-                        // normalization, which is what the float levels need.
-                        TexelData::F32(data) => {
-                            let pixels = data.as_chunks::<4>().0;
-                            if count != 0 {
-                                if let Some(pixels) = pixels.get(..count) {
-                                    for q in 0..4 {
-                                        if qm & (1 << q) == 0 {
-                                            continue;
-                                        }
-                                        let color =
-                                            texel_fetch_f32_quad(pixels, w, h, x.0[q], y.0[q]);
-                                        write_quad_into(out, q, color);
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                        // A compact payload keeps the per-lane fetch, which expands it by format.
-                        _ => {}
                     }
+                    // A compact payload keeps the per-lane fetch, which expands it by format.
+                    _ => {}
                 }
             }
         }
@@ -7289,6 +7303,17 @@ fn srgb_channel(c: f32) -> f32 {
 /// Decodes the RGB channels of a sampled sRGB texel; alpha stays linear.
 fn srgb_rgba(c: [f32; 4]) -> [f32; 4] {
     [srgb_channel(c[0]), srgb_channel(c[1]), srgb_channel(c[2]), c[3]]
+}
+
+/// Decodes one RGBA8 sRGB texel to linear RGBA lanes: RGB through the LUT, alpha linear.
+#[inline(always)]
+fn srgb_u8_to_lane4(px: [u8; 4]) -> Lane4 {
+    Lane4::from_f32s(
+        SRGB_TO_LINEAR[px[0] as usize],
+        SRGB_TO_LINEAR[px[1] as usize],
+        SRGB_TO_LINEAR[px[2] as usize],
+        px[3] as f32 * INV_255,
+    )
 }
 
 fn to_u8(v: f32) -> u8 {
@@ -8221,10 +8246,25 @@ fn read_depth_bits(level: &MipLevel, index: usize) -> u32 {
     lane0_f32(read_level_texel_lane(level, index)).to_bits()
 }
 
+/// Reads one texel of an sRGB level as linear RGBA, zero when out of bounds.
+#[inline(always)]
+fn read_level_srgb_lane(level: &MipLevel, index: usize) -> Lane4 {
+    if level.is_srgb() {
+        if let TexelData::U8(bytes) = &level.data {
+            if let Some(px) = bytes.as_chunks::<4>().0.get(index) {
+                return srgb_u8_to_lane4(*px);
+            }
+            return Lane4::zero();
+        }
+        return srgb_lane(read_level_texel_lane_inline(level, index));
+    }
+    read_level_texel_lane_inline(level, index)
+}
+
 /// Outlined sRGB-decoding texel fetch returning bit-encoded channels.
 #[inline(never)]
 fn read_level_srgb_bits(level: &MipLevel, index: usize) -> (u32, u32, u32, u32) {
-    lane_bits(srgb_lane(read_level_texel_lane(level, index)))
+    lane_bits(read_level_srgb_lane(level, index))
 }
 
 /// Outlined `wrap_coord` that carries the fraction as bits, keeping callers off XMM state.
@@ -9343,12 +9383,22 @@ fn fetch_texel(level: &MipLevel, x: usize, y: usize) -> [f32; 4] {
     if w == 0 || h == 0 {
         return [0.0; 4];
     }
-    let c = read_level_texel(level, y.min(h - 1) * w + x.min(w - 1));
+    let index = y.min(h - 1) * w + x.min(w - 1);
     if level.is_srgb() {
-        srgb_rgba(c)
-    } else {
-        c
+        if let TexelData::U8(bytes) = &level.data {
+            if let Some(px) = bytes.as_chunks::<4>().0.get(index) {
+                return [
+                    SRGB_TO_LINEAR[px[0] as usize],
+                    SRGB_TO_LINEAR[px[1] as usize],
+                    SRGB_TO_LINEAR[px[2] as usize],
+                    from_u8(px[3]),
+                ];
+            }
+            return [0.0; 4];
+        }
+        return srgb_rgba(read_level_texel(level, index));
     }
+    read_level_texel(level, index)
 }
 
 fn lerp4(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
@@ -11453,6 +11503,523 @@ fn sample_u8_linear_pot_4quads_short(
     }
 }
 
+/// One U8 sRGB level's pixels and resolved wraps for the sRGB 4-quad kernels.
+#[derive(Clone, Copy)]
+struct SrgbLevel<'a> {
+    pixels: &'a [[u8; 4]],
+    w: u32,
+    h: u32,
+    pot: bool,
+    ws: AxisWrap,
+    wt: AxisWrap,
+}
+
+/// Resolves an sRGB U8 level to the sRGB kernels, or `None` for other storage or a short buffer.
+#[inline(always)]
+fn srgb_u8_level<'a>(level: &'a MipLevel, state: &SamplerState) -> Option<SrgbLevel<'a>> {
+    if !level.is_srgb() {
+        return None;
+    }
+    let (w, h) = (level.width, level.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let TexelData::U8(bytes) = &level.data else { return None };
+    let count = (w as usize).saturating_mul(h as usize);
+    let pixels = bytes.as_chunks::<4>().0.get(..count)?;
+    Some(SrgbLevel {
+        pixels,
+        w,
+        h,
+        pot: w.is_power_of_two() && h.is_power_of_two(),
+        ws: axis_wrap(w, state.wrap_s),
+        wt: axis_wrap(h, state.wrap_t),
+    })
+}
+
+/// One sRGB texel from a level's pixel slice as linear RGBA, zero when out of bounds.
+#[inline(always)]
+fn fetch_srgb_lane(pixels: &[[u8; 4]], index: usize) -> Lane4 {
+    match pixels.get(index) {
+        Some(px) => srgb_u8_to_lane4(*px),
+        None => Lane4::zero(),
+    }
+}
+
+/// Bilinear taps for one sRGB axis, matching scalar `wrap_coord` bit for bit.
+#[inline(always)]
+fn srgb_axis_taps(wrap: AxisWrap, coords: [f32; 4], size: u32) -> QuadAxis {
+    // The POT-mirror fast path can shift the fraction when both taps coincide; the exact
+    // path keeps the scalar `wrap_coord` fraction and result.
+    if matches!(wrap, AxisWrap::Mirror(_)) {
+        axis_taps_4_exact(wrap, coords, size)
+    } else {
+        axis_taps_4(wrap, coords, size)
+    }
+}
+
+/// Bilinear sRGB sample of one quad: decode taps to linear, blend in f32, transpose once.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn srgb_linear_quad(
+    pixels: &[[u8; 4]],
+    w: u32,
+    h: u32,
+    pot: bool,
+    ws: AxisWrap,
+    wt: AxisWrap,
+    u: Lane4,
+    v: Lane4,
+) -> [Lane4; 4] {
+    let (x, y) = (
+        srgb_axis_taps(ws, u.to_f32s(), w),
+        srgb_axis_taps(wt, v.to_f32s(), h),
+    );
+    let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
+    let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
+    let px = if pot {
+        let mask = pixels.len() - 1;
+        let shift = w.trailing_zeros();
+        let lane = |l: usize| {
+            let r0 = y0[l] << shift;
+            let r1 = y1[l] << shift;
+            let texel = |i: usize| srgb_u8_to_lane4(pixels[i & mask]);
+            blend_rgba(
+                texel(r0 | x0[l]),
+                texel(r0 | x1[l]),
+                texel(r1 | x0[l]),
+                texel(r1 | x1[l]),
+                fx[l],
+                fy[l],
+            )
+        };
+        [lane(0), lane(1), lane(2), lane(3)]
+    } else {
+        let row = w as usize;
+        let lane = |l: usize| {
+            let r0 = y0[l] * row;
+            let r1 = y1[l] * row;
+            blend_rgba(
+                fetch_srgb_lane(pixels, r0 + x0[l]),
+                fetch_srgb_lane(pixels, r0 + x1[l]),
+                fetch_srgb_lane(pixels, r1 + x0[l]),
+                fetch_srgb_lane(pixels, r1 + x1[l]),
+                fx[l],
+                fy[l],
+            )
+        };
+        [lane(0), lane(1), lane(2), lane(3)]
+    };
+    Lane4::transpose4(px)
+}
+
+/// Nearest sRGB sample of one quad: decode the four taps to linear, transpose once.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn srgb_nearest_quad(
+    pixels: &[[u8; 4]],
+    w: u32,
+    h: u32,
+    pot: bool,
+    ws: AxisWrap,
+    wt: AxisWrap,
+    u: Lane4,
+    v: Lane4,
+) -> [Lane4; 4] {
+    let xs = nearest_tap_4(ws, u.to_f32s(), w);
+    let ys = nearest_tap_4(wt, v.to_f32s(), h);
+    let px = if pot {
+        let mask = pixels.len() - 1;
+        let shift = w.trailing_zeros();
+        core::array::from_fn(|l| srgb_u8_to_lane4(pixels[((ys[l] << shift) | xs[l]) & mask]))
+    } else {
+        let row = w as usize;
+        core::array::from_fn(|l| fetch_srgb_lane(pixels, ys[l] * row + xs[l]))
+    };
+    Lane4::transpose4(px)
+}
+
+/// One quad's linear sRGB color from a resolved level.
+#[inline(always)]
+fn srgb_level_quad(level: &SrgbLevel<'_>, filter: FilterMode, u: Lane4, v: Lane4) -> [Lane4; 4] {
+    match filter {
+        FilterMode::Linear => srgb_linear_quad(
+            level.pixels, level.w, level.h, level.pot, level.ws, level.wt, u, v,
+        ),
+        FilterMode::Nearest => srgb_nearest_quad(
+            level.pixels, level.w, level.h, level.pot, level.ws, level.wt, u, v,
+        ),
+    }
+}
+
+/// One quad's linear sRGB color from a resolved level, written straight into `out[q]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_srgb_u8_level_quad_into(
+    level: &SrgbLevel<'_>,
+    filter: FilterMode,
+    u: Lane4,
+    v: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    write_quad_into(out, q, srgb_level_quad(level, filter, u, v));
+}
+
+/// Samples one resolved sRGB U8 level for every active quad with `filter`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_srgb_level_4quads(
+    level: &SrgbLevel<'_>,
+    filter: FilterMode,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    for q in 0..4 {
+        if qm != 0xF && qm & (1 << q) == 0 {
+            continue;
+        }
+        write_quad_into(out, q, srgb_level_quad(level, filter, u.0[q], v.0[q]));
+    }
+}
+
+/// Samples one sRGB U8 level for every active quad with `filter`; false for other storage.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_srgb_u8_level_4quads(
+    level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let Some(level) = srgb_u8_level(level, state) else { return false };
+    sample_srgb_level_4quads(&level, filter, u, v, qm, out);
+    true
+}
+
+/// Cold divergent-level arm of [`sample_2d_mip_srgb_16`]; false hands off to the slow path.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_mip_srgb_16_divergent(
+    levels: &[MipLevel],
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    lo: u32,
+    hi: u32,
+    mag_bits: u8,
+    frac: Lane4,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let mut done = 0u8;
+    for first in 0..4 {
+        if qm & (1 << first) == 0 || done & (1 << first) != 0 {
+            continue;
+        }
+        let key = (
+            mip_filter(mag_bits, first, state),
+            packed_level_at(lo, first),
+            packed_level_at(hi, first),
+        );
+        let mut group = 0u8;
+        for q in 0..4 {
+            if qm & (1 << q) != 0
+                && (
+                    mip_filter(mag_bits, q, state),
+                    packed_level_at(lo, q),
+                    packed_level_at(hi, q),
+                ) == key
+            {
+                group |= 1 << q;
+            }
+        }
+        done |= group;
+        let Some(low) = levels.get(key.1).and_then(|l| srgb_u8_level(l, state)) else {
+            return false;
+        };
+        let high = if key.1 == key.2 {
+            None
+        } else {
+            match levels.get(key.2).and_then(|l| srgb_u8_level(l, state)) {
+                Some(high) => Some(high),
+                None => return false,
+            }
+        };
+        for q in 0..4 {
+            if group & (1 << q) == 0 {
+                continue;
+            }
+            let Some(high) = &high else {
+                sample_srgb_u8_level_quad_into(&low, key.0, u.0[q], v.0[q], out, q);
+                continue;
+            };
+            let f = Lane4::splat_f32(lane_f32(frac, q));
+            let a = srgb_level_quad(&low, key.0, u.0[q], v.0[q]);
+            let b = srgb_level_quad(high, key.0, u.0[q], v.0[q]);
+            write_lerp_into(out, q, a, b, f);
+        }
+    }
+    true
+}
+
+/// Mipmapped sRGB U8 sampling for all four quads; false when a level needs the scalar path.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_mip_srgb_16(
+    levels: &[MipLevel],
+    state: &SamplerState,
+    base: (u32, u32),
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let (w, h) = base;
+    if qm == 0 {
+        return true;
+    }
+    let max = levels.len().saturating_sub(1);
+    // One rho per active quad, so the LOD vector is built once for the whole batch.
+    let mag_rho_sq = state.mag_rho_sq();
+    let mut magnified = state.min_lod <= 0.0;
+    let (mut r0, mut r1, mut r2, mut r3) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    if qm & 1 != 0 {
+        let r = quad_rho_sq(u.0[0], v.0[0], w, h);
+        r0 = r;
+        magnified &= r <= mag_rho_sq;
+    }
+    if qm & 2 != 0 {
+        let r = quad_rho_sq(u.0[1], v.0[1], w, h);
+        r1 = r;
+        magnified &= r <= mag_rho_sq;
+    }
+    if qm & 4 != 0 {
+        let r = quad_rho_sq(u.0[2], v.0[2], w, h);
+        r2 = r;
+        magnified &= r <= mag_rho_sq;
+    }
+    if qm & 8 != 0 {
+        let r = quad_rho_sq(u.0[3], v.0[3], w, h);
+        r3 = r;
+        magnified &= r <= mag_rho_sq;
+    }
+    if magnified {
+        let Some(level) = levels.first().and_then(|l| srgb_u8_level(l, state)) else {
+            return false;
+        };
+        sample_srgb_level_4quads(&level, state.mag_filter, u, v, qm, out);
+        return true;
+    }
+    let lod = quad_log2(Lane4::from_f32s(r0, r1, r2, r3))
+        .mul(Lane4::splat_f32(0.5))
+        .add(Lane4::splat_f32(state.lod_bias))
+        .max(Lane4::splat_f32(state.min_lod))
+        .min(Lane4::splat_f32(state.max_lod))
+        // `f32::MAX` keeps an infinite rho finite, as the scalar `fast_log2_f32` did.
+        .min(Lane4::splat_f32(f32::MAX));
+    let (lo, hi, frac) = mip_levels_4(lod, state.mip_filter, max);
+    // `lod <= 0` (or a non-finite one) selects the mag filter, as `sample_levels_quad` does.
+    let mut mag_bits = 0u8;
+    let l0 = lane_f32(lod, 0);
+    if !l0.is_finite() || l0 <= 0.0 {
+        mag_bits |= 1;
+    }
+    let l1 = lane_f32(lod, 1);
+    if !l1.is_finite() || l1 <= 0.0 {
+        mag_bits |= 2;
+    }
+    let l2 = lane_f32(lod, 2);
+    if !l2.is_finite() || l2 <= 0.0 {
+        mag_bits |= 4;
+    }
+    let l3 = lane_f32(lod, 3);
+    if !l3.is_finite() || l3 <= 0.0 {
+        mag_bits |= 8;
+    }
+    let first = (qm.trailing_zeros() as usize) & 3;
+    let only_filter = mip_filter(mag_bits, first, state);
+    let low_level = packed_level_at(lo, first);
+    let high_level = packed_level_at(hi, first);
+    let uniform = same_level_plan(qm, 0, mag_bits, lo, hi, only_filter, low_level, high_level, state)
+        && same_level_plan(qm, 1, mag_bits, lo, hi, only_filter, low_level, high_level, state)
+        && same_level_plan(qm, 2, mag_bits, lo, hi, only_filter, low_level, high_level, state)
+        && same_level_plan(qm, 3, mag_bits, lo, hi, only_filter, low_level, high_level, state);
+    if !uniform {
+        return sample_2d_mip_srgb_16_divergent(
+            levels, state, u, v, qm, lo, hi, mag_bits, frac, out,
+        );
+    }
+    let Some(low) = levels.get(low_level).and_then(|l| srgb_u8_level(l, state)) else {
+        return false;
+    };
+    if low_level == high_level {
+        sample_srgb_level_4quads(&low, only_filter, u, v, qm, out);
+        return true;
+    }
+    let Some(high) = levels.get(high_level).and_then(|l| srgb_u8_level(l, state)) else {
+        return false;
+    };
+    sample_srgb_level_4quads(&low, only_filter, u, v, qm, out);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let f = Lane4::splat_f32(lane_f32(frac, q));
+        let a = quad_color(out, q);
+        let b = srgb_level_quad(&high, only_filter, u.0[q], v.0[q]);
+        write_lerp_into(out, q, a, b, f);
+    }
+    true
+}
+
+/// Cold divergent-level arm of [`sample_2d_lod_srgb_16`]; false hands off to the slow path.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_lod_srgb_16_divergent(
+    levels: &[MipLevel],
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    lod: &Lane16,
+    qm: u8,
+    lo: u32,
+    hi: u32,
+    mag_bits: u8,
+    max: usize,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let mut done = 0u8;
+    for first in 0..4 {
+        if qm & (1 << first) == 0 || done & (1 << first) != 0 {
+            continue;
+        }
+        let key = (
+            mip_filter(mag_bits, first, state),
+            packed_level_at(lo, first),
+            packed_level_at(hi, first),
+        );
+        let mut group = 0u8;
+        for q in 0..4 {
+            if qm & (1 << q) != 0
+                && (
+                    mip_filter(mag_bits, q, state),
+                    packed_level_at(lo, q),
+                    packed_level_at(hi, q),
+                ) == key
+            {
+                group |= 1 << q;
+            }
+        }
+        done |= group;
+        let Some(low) = levels.get(key.1).and_then(|l| srgb_u8_level(l, state)) else {
+            return false;
+        };
+        let high = if key.1 == key.2 {
+            None
+        } else {
+            match levels.get(key.2).and_then(|l| srgb_u8_level(l, state)) {
+                Some(high) => Some(high),
+                None => return false,
+            }
+        };
+        for q in 0..4 {
+            if group & (1 << q) == 0 {
+                continue;
+            }
+            let Some(high) = &high else {
+                sample_srgb_u8_level_quad_into(&low, key.0, u.0[q], v.0[q], out, q);
+                continue;
+            };
+            let f = lod_quad_frac(lod.0[q], key.1, state, max as f32);
+            let a = srgb_level_quad(&low, key.0, u.0[q], v.0[q]);
+            let b = srgb_level_quad(high, key.0, u.0[q], v.0[q]);
+            write_lerp_into(out, q, a, b, f);
+        }
+    }
+    true
+}
+
+/// Fast 16-wide explicit-LOD sRGB U8 path; false hands the batch to the per-lane sampler.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_lod_srgb_16(
+    levels: &[MipLevel],
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    lod: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    if qm == 0 {
+        return true;
+    }
+    let max = levels.len().saturating_sub(1);
+    // POM and steep-POM fetch at `lod <= 0`: one mag-filtered level-0 kernel for the batch.
+    if state.base_level == 0 && state.min_lod <= 0.0 && lod_le_zero(lod, qm) {
+        let Some(level) = levels.first().and_then(|l| srgb_u8_level(l, state)) else {
+            return false;
+        };
+        sample_srgb_level_4quads(&level, state.mag_filter, u, v, qm, out);
+        return true;
+    }
+    // A uniform positive integer LOD is one level in every mip mode, so it needs no blend.
+    if state.mip_filter != MipFilterMode::None {
+        if let Some(idx) = uniform_integer_lod(lod, qm, state, max) {
+            let Some(level) = levels.get(idx).and_then(|l| srgb_u8_level(l, state)) else {
+                return false;
+            };
+            sample_srgb_level_4quads(&level, state.min_filter, u, v, qm, out);
+            return true;
+        }
+    }
+    let Some((lo, hi, mag_bits)) = lod_plan_4quads(lod, state.mip_filter, state, max, qm) else {
+        return false;
+    };
+    let first = (qm.trailing_zeros() as usize) & 3;
+    let only_filter = mip_filter(mag_bits, first, state);
+    let low_level = packed_level_at(lo, first);
+    let high_level = packed_level_at(hi, first);
+    let uniform = same_level_plan(qm, 0, mag_bits, lo, hi, only_filter, low_level, high_level, state)
+        && same_level_plan(qm, 1, mag_bits, lo, hi, only_filter, low_level, high_level, state)
+        && same_level_plan(qm, 2, mag_bits, lo, hi, only_filter, low_level, high_level, state)
+        && same_level_plan(qm, 3, mag_bits, lo, hi, only_filter, low_level, high_level, state);
+    if !uniform {
+        return sample_2d_lod_srgb_16_divergent(
+            levels, state, u, v, lod, qm, lo, hi, mag_bits, max, out,
+        );
+    }
+    let Some(low) = levels.get(low_level).and_then(|l| srgb_u8_level(l, state)) else {
+        return false;
+    };
+    if low_level == high_level {
+        sample_srgb_level_4quads(&low, only_filter, u, v, qm, out);
+        return true;
+    }
+    let Some(high) = levels.get(high_level).and_then(|l| srgb_u8_level(l, state)) else {
+        return false;
+    };
+    sample_srgb_level_4quads(&low, only_filter, u, v, qm, out);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let f = lod_quad_frac(lod.0[q], low_level, state, max as f32);
+        let a = quad_color(out, q);
+        let b = srgb_level_quad(&high, only_filter, u.0[q], v.0[q]);
+        write_lerp_into(out, q, a, b, f);
+    }
+    true
+}
+
 /// A packed opaque texel source: `Rgb8`'s three bytes or `Rgb565`'s one word per texel.
 trait PackedTexel: Copy {
     /// One texel as the `[r, g, b, 255]` little-endian word the RGBA8 kernels blend.
@@ -12277,6 +12844,23 @@ fn texel_fetch_u8_quad(pixels: &[[u8; 4]], w: usize, h: usize, x: Lane4, y: Lane
         let quad = Lane4::transpose4(px);
         core::array::from_fn(|c| quad[c].and(inb).mul(scale))
     }
+}
+
+/// One sRGB RGBA8 level's four texels at integer `(x, y)`, decoded to linear RGBA and
+/// `[0, 0, 0, 0]` outside `0..w x 0..h`.
+#[inline(always)]
+fn texel_fetch_srgb_u8_quad(
+    pixels: &[[u8; 4]],
+    w: usize,
+    h: usize,
+    x: Lane4,
+    y: Lane4,
+) -> [Lane4; 4] {
+    let (idx, inb) = fetch_indices(x, y, w, h);
+    let words = gather_u8_words(pixels, idx);
+    let px = words.map(|word| srgb_u8_to_lane4(word.to_le_bytes()));
+    let quad = Lane4::transpose4(px);
+    core::array::from_fn(|c| quad[c].and(inb))
 }
 
 /// Gathers one quad's four RGBA32F lanes, sharing a load when adjacent lanes agree.
@@ -19630,5 +20214,385 @@ mod tests {
             unpack,
         );
         assert_eq!(err, Err(GL_INVALID_VALUE));
+    }
+
+    /// Uploads a width x height sRGB texture with varying bytes, including non-opaque alpha.
+    fn srgb_gradient(width: u32, height: u32, format: TexFormat) -> Texture {
+        let mut bytes = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let r = (x * 53 + y * 29 + 7) as u8;
+                let g = (x * 17 + y * 61 + 3) as u8;
+                let b = (x * 91 + y * 13 + 11) as u8;
+                let a = (x * 37 + y * 43 + 19) as u8;
+                if format == TexFormat::Srgb8 {
+                    bytes.extend_from_slice(&[r, g, b]);
+                } else {
+                    bytes.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d(
+            0,
+            0,
+            width,
+            height,
+            format,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("srgb upload");
+        tex
+    }
+
+    /// The sRGB LUT matches the IEC 61966-2-1 transfer within 1 ULP, and the direct U8
+    /// decode matches the scalar `read_texel_fmt` + `srgb_rgba` decode bit for bit.
+    #[test]
+    fn srgb_lut_matches_piecewise_formula_and_scalar_decode() {
+        for b in 0..=255u32 {
+            let c = f64::from(b) / 255.0;
+            let want = if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            } as f32;
+            let got = SRGB_TO_LINEAR[b as usize];
+            let delta = i64::from(got.to_bits()) - i64::from(want.to_bits());
+            assert!(delta.abs() <= 1, "byte {b}: {got} vs {want} ({delta} ULP)");
+            let byte = b as u8;
+            let scalar = srgb_channel(from_u8(byte));
+            assert_eq!(scalar.to_bits(), got.to_bits(), "byte {b} scalar decode");
+            let px = [byte, byte.wrapping_mul(37), 255 - byte, byte];
+            let decoded = srgb_u8_to_lane4(px).to_f32s();
+            let data = TexelData::U8(px.to_vec());
+            let reference = srgb_rgba(read_texel_fmt(&data, TexFormat::Srgb8Alpha8, 0));
+            for ch in 0..4 {
+                assert_eq!(
+                    decoded[ch].to_bits(),
+                    reference[ch].to_bits(),
+                    "byte {b} channel {ch}"
+                );
+            }
+        }
+        assert_eq!(SRGB_TO_LINEAR[0].to_bits(), 0.0f32.to_bits());
+        assert_eq!(SRGB_TO_LINEAR[255].to_bits(), 1.0f32.to_bits());
+    }
+
+    /// Single-level sRGB batches match the scalar reference for POT/NPOT, both filters, all
+    /// wraps, mixed filters, and partial active masks.
+    #[test]
+    fn srgb_single_level_batch_matches_per_quad_reference() {
+        let us: [[f32; 4]; 4] = [
+            [-1.25, -0.0, 0.13, 0.5],
+            [0.87, 1.0, 2.3, 0.0],
+            [-0.7, 0.25, 1.0, 0.75],
+            [0.5, 0.125, 0.875, 0.3333],
+        ];
+        let vs: [[f32; 4]; 4] = [
+            [0.21, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.25, 0.5, 0.75, 0.125],
+        ];
+        let (u, v) = (lanes16(&us), lanes16(&vs));
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge, WrapMode::MirroredRepeat];
+        let filters = [
+            (FilterMode::Nearest, FilterMode::Nearest),
+            (FilterMode::Linear, FilterMode::Linear),
+            (FilterMode::Nearest, FilterMode::Linear),
+            (FilterMode::Linear, FilterMode::Nearest),
+        ];
+        let active = Lane16([
+            Lane4::all_ones(),
+            Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+            Lane4::zero(),
+            Lane4::all_ones(),
+        ]);
+        for &(w, h) in &[(4u32, 4u32), (3, 5), (1, 1)] {
+            let tex = srgb_gradient(w, h, TexFormat::Srgb8Alpha8);
+            for &(min_filter, mag_filter) in &filters {
+                for &wrap_s in &wraps {
+                    for &wrap_t in &wraps {
+                        let state = SamplerState {
+                            min_filter,
+                            mag_filter,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s,
+                            wrap_t,
+                            ..SamplerState::default()
+                        };
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        let mut out = [Lane16::splat_f32(9.0); 4];
+                        bound.sample_2d_16(0, &u, &v, &active, &mut out);
+                        for q in 0..4 {
+                            let want = if active.0[q].any_true() {
+                                bound.sample_2d(0, u.0[q], v.0[q])
+                            } else {
+                                [Lane4::zero(); 4]
+                            };
+                            for c in 0..4 {
+                                assert_eq!(
+                                    out[c].0[q].to_bits(),
+                                    want[c].to_bits(),
+                                    "{w}x{h} {min_filter:?}/{mag_filter:?} \
+                                     {wrap_s:?}/{wrap_t:?} q{q} c{c}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mipmapped and explicit-LOD sRGB batches match the scalar per-quad reference bit for
+    /// bit, including divergent per-quad levels, POT/NPOT chains, and NaN/Inf coordinates.
+    #[test]
+    fn srgb_mip_and_lod_batches_match_per_quad_reference() {
+        let active = Lane16::all_ones();
+        let coord_sets = [
+            (
+                [
+                    [0.13, 0.37, 0.61, 0.89],
+                    [0.02, 0.51, 0.99, 0.25],
+                    [-1.2, 1.7, 2.5, -3.9],
+                    [0.5, 0.5, 0.5, 0.5],
+                ],
+                [
+                    [0.21, 0.43, 0.67, 0.93],
+                    [0.99, 0.01, 0.5, 0.75],
+                    [1.3, -2.1, 0.0, 4.4],
+                    [0.5, 0.5, 0.5, 0.5],
+                ],
+            ),
+            // One texel, two texel, four texel and eight texel steps: divergent mip levels.
+            (
+                [
+                    [0.0, 0.125, 0.0, 0.125],
+                    [0.0, 0.25, 0.0, 0.25],
+                    [0.0, 0.5, 0.0, 0.5],
+                    [0.0, 1.0, 0.0, 1.0],
+                ],
+                [
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ],
+            ),
+            (
+                [
+                    [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25],
+                    [0.25; 4],
+                    [0.0, 0.125, 0.0, 0.125],
+                    [0.13, 0.37, 0.61, 0.89],
+                ],
+                [
+                    [0.25; 4],
+                    [0.13, 0.37, 0.61, 0.89],
+                    [0.0, 0.0, 0.25, 0.25],
+                    [0.21, 0.43, 0.67, 0.93],
+                ],
+            ),
+        ];
+        let lods = [
+            Lane16([
+                Lane4::from_f32s(0.2, 0.8, 0.2, 0.8),
+                Lane4::from_f32s(1.2, 1.8, 1.2, 1.8),
+                Lane4::from_f32s(2.2, 2.8, 2.2, 2.8),
+                Lane4::splat_f32(0.0),
+            ]),
+            Lane16::splat_f32(1.3),
+            Lane16::splat_f32(2.0),
+            Lane16::zero(),
+        ];
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge, WrapMode::MirroredRepeat];
+        let filters = [
+            (FilterMode::Nearest, FilterMode::Nearest),
+            (FilterMode::Linear, FilterMode::Linear),
+            (FilterMode::Nearest, FilterMode::Linear),
+            (FilterMode::Linear, FilterMode::Nearest),
+        ];
+        for &(w, h) in &[(8u32, 8u32), (5, 3)] {
+            let mut tex = srgb_gradient(w, h, TexFormat::Srgb8Alpha8);
+            tex.generate_mipmaps();
+            for mip in [MipFilterMode::Nearest, MipFilterMode::Linear] {
+                for &(min_filter, mag_filter) in &filters {
+                    for &wrap in &wraps {
+                        let state = SamplerState {
+                            min_filter,
+                            mag_filter,
+                            mip_filter: mip,
+                            wrap_s: wrap,
+                            wrap_t: wrap,
+                            ..SamplerState::default()
+                        };
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        for (ci, &(us, vs)) in coord_sets.iter().enumerate() {
+                            let (u, v) = (lanes16(&us), lanes16(&vs));
+                            let mut batch = [Lane16::zero(); 4];
+                            bound.sample_2d_16(0, &u, &v, &active, &mut batch);
+                            for q in 0..4 {
+                                let want = bound.sample_2d(0, u.0[q], v.0[q]);
+                                for c in 0..4 {
+                                    assert_eq!(
+                                        batch[c].0[q].to_bits(),
+                                        want[c].to_bits(),
+                                        "mip {w}x{h} {mip:?} {min_filter:?}/{mag_filter:?} \
+                                         {wrap:?} set {ci} q{q} c{c}"
+                                    );
+                                }
+                            }
+                            for (li, lod) in lods.iter().enumerate() {
+                                let mut batch_lod = [Lane16::zero(); 4];
+                                bound.sample_2d_lod_16(0, &u, &v, lod, &active, &mut batch_lod);
+                                for q in 0..4 {
+                                    let want =
+                                        bound.sample_2d_lod(0, u.0[q], v.0[q], lod.0[q]);
+                                    for c in 0..4 {
+                                        assert_eq!(
+                                            batch_lod[c].0[q].to_bits(),
+                                            want[c].to_bits(),
+                                            "lod {w}x{h} {mip:?} \
+                                             {min_filter:?}/{mag_filter:?} {wrap:?} \
+                                             set {ci} lod {li} q{q} c{c}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Batched sRGB `texelFetch` matches the per-quad `Texture::texel_fetch_2d` reference.
+    #[test]
+    fn texel_fetch_2d_16_srgb_matches_per_quad_reference() {
+        let mut tex = srgb_gradient(5, 3, TexFormat::Srgb8Alpha8);
+        tex.generate_mipmaps();
+        let xs: [[f32; 4]; 4] = [
+            [0.0, 4.0, -1.0, 2.9],
+            [5.0, 1.5, 2.0, 0.0],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0],
+            [2.0, 2.0, 2.0, 2.0],
+        ];
+        let ys: [[f32; 4]; 4] = [
+            [0.0, 2.0, 1.0, 1.0],
+            [0.0, 1.0, 3.0, 2.0],
+            [0.0, 0.0, 0.0, 2.0],
+            [0.0, 1.0, 2.0, 0.0],
+        ];
+        let (x, y) = (lanes16(&xs), lanes16(&ys));
+        let active = Lane16([
+            Lane4::all_ones(),
+            Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+            Lane4::all_ones(),
+            Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
+        ]);
+        for lod in [Lane16::zero(), Lane16::splat_f32(1.0)] {
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, SamplerState::default()));
+            let mut out = [Lane16::splat_f32(9.0); 4];
+            bound.texel_fetch_2d_16(0, &x, &y, &lod, &active, &mut out);
+            for q in 0..4 {
+                let want = if active.0[q].any_true() {
+                    bound.texel_fetch_2d(0, x.0[q], y.0[q], lod.0[q])
+                } else {
+                    [Lane4::zero(); 4]
+                };
+                for c in 0..4 {
+                    assert_eq!(
+                        out[c].0[q].to_bits(),
+                        want[c].to_bits(),
+                        "lod {:?} q{q} c{c}",
+                        lod.0[q].to_f32s()
+                    );
+                }
+            }
+        }
+    }
+
+    /// `SRGB8` forces alpha to 1, `SRGB8_ALPHA8` keeps alpha linear, sRGB decodes before
+    /// bilinear lerp, and linear `RGBA8` stays on its unchanged byte-space kernel.
+    #[test]
+    fn srgb_vs_linear_filters_decode_before_blend_and_keep_alpha_linear() {
+        // A 2x1 row: texel 0 is black, texel 1 is 128 grey with alpha 64.
+        let rgb = vec![0u8, 0, 0, 128, 128, 128];
+        let rgba = vec![0u8, 0, 0, 255, 128, 128, 128, 64];
+        let mut srgb_rgb = Texture::new(TextureTarget::Tex2D);
+        srgb_rgb
+            .upload_2d(
+                0,
+                0,
+                2,
+                1,
+                TexFormat::Srgb8,
+                TexDataType::UnsignedByte,
+                Some(&rgb),
+                UnpackParams::default(),
+            )
+            .expect("srgb8 upload");
+        let mut srgb_rgba = Texture::new(TextureTarget::Tex2D);
+        srgb_rgba
+            .upload_2d(
+                0,
+                0,
+                2,
+                1,
+                TexFormat::Srgb8Alpha8,
+                TexDataType::UnsignedByte,
+                Some(&rgba),
+                UnpackParams::default(),
+            )
+            .expect("srgb8_alpha8 upload");
+        let linear = upload_rgba8(2, 1, &rgba);
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let u = Lane16::splat_f32(0.5);
+        let v = Lane16::splat_f32(0.0);
+        let active = Lane16::all_ones();
+        let sample_batch = |tex: &Texture| {
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, tex, state));
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_2d_16(0, &u, &v, &active, &mut out);
+            let want = bound.sample_2d(0, u.0[0], v.0[0]);
+            for c in 0..4 {
+                assert_eq!(out[c].0[0].to_bits(), want[c].to_bits(), "channel {c}");
+            }
+            quad0(&out)
+        };
+        let srgb8 = sample_batch(&srgb_rgb);
+        let srgb8a8 = sample_batch(&srgb_rgba);
+        let lin = sample_batch(&linear);
+        let half_linear = SRGB_TO_LINEAR[128] * 0.5;
+        assert!((srgb8[0] - half_linear).abs() < 1e-6, "sRGB8 red {}", srgb8[0]);
+        assert!((srgb8a8[0] - half_linear).abs() < 1e-6, "sRGB8_ALPHA8 red {}", srgb8a8[0]);
+        assert_eq!(srgb8[3], 1.0, "SRGB8 forces alpha to 1");
+        // Alpha blends linearly between 1.0 and 64/255, not through the sRGB LUT.
+        let alpha_blend = 1.0 + (64.0f32 * INV_255 - 1.0) * 0.5;
+        assert!((srgb8a8[3] - alpha_blend).abs() < 1e-6, "sRGB alpha linear {}", srgb8a8[3]);
+        assert!((lin[3] - alpha_blend).abs() < 1e-4, "linear alpha blend {}", lin[3]);
+        assert!((lin[0] - 64.0 / 255.0).abs() < 1e-6, "linear byte-space blend {}", lin[0]);
+        assert!(
+            (srgb8a8[0] - lin[0]).abs() > 0.1,
+            "sRGB must decode before lerp: {} vs {}",
+            srgb8a8[0],
+            lin[0]
+        );
+        // Negative control: the sRGB decode of 128 is not its linear byte value.
+        assert_ne!(SRGB_TO_LINEAR[128].to_bits(), (128.0f32 * INV_255).to_bits());
     }
 }
