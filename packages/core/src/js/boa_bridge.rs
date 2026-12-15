@@ -37,7 +37,7 @@ fn error_to_v8(e: &JsError, ctx: &mut Context) -> JsValue {
         Err(_) => js_sys::Error::new(&format!("kitesurf boa: {e}")).into(),
     }
 }
-use js_sys::{Array, Function, Object, Promise, Proxy, Reflect, Symbol, WeakMap};
+use js_sys::{js_str, Array, Function, Object, Promise, Proxy, Reflect, Symbol, WeakMap};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsKind;
@@ -315,7 +315,7 @@ fn weak_rt_init() -> Option<WeakRt> {
         .ok()?
         .dyn_into::<Function>()
         .ok()?;
-    let proto = Reflect::get(&wr, &JsValue::from_str("prototype")).ok()?;
+    let proto = Reflect::get(&wr, js_str!("prototype").as_ref()).ok()?;
     let deref = Reflect::get(&proto, &JsValue::from_str("deref"))
         .ok()?
         .dyn_into::<Function>()
@@ -1131,7 +1131,7 @@ fn our_v8_lookup(v: &JsValue) -> Option<u64> {
 fn v8_builtin_prototype(name: &str) -> Option<JsValue> {
     let global = js_sys::global();
     let ctor = Reflect::get(&global, &JsValue::from_str(name)).ok()?;
-    let proto = Reflect::get(&ctor, &JsValue::from_str("prototype")).ok()?;
+    let proto = Reflect::get(&ctor, js_str!("prototype").as_ref()).ok()?;
     if proto.is_object() {
         Some(proto)
     } else {
@@ -1385,7 +1385,7 @@ fn own_data_value(o: &JsValue, key: &str) -> Option<JsValue> {
             .ok()?
             .dyn_into()
             .ok()?;
-    let value = Reflect::get(&desc, &JsValue::from_str("value")).ok()?;
+    let value = Reflect::get(&desc, js_str!("value").as_ref()).ok()?;
     (!value.is_undefined()).then_some(value)
 }
 
@@ -1742,7 +1742,7 @@ fn mint_v8_unique(desc: Option<String>) -> Symbol {
         Some(d) => JsValue::from_str(&d),
         None => JsValue::UNDEFINED,
     };
-    if let Ok(ctor) = Reflect::get(&global, &JsValue::from_str("Symbol")) {
+    if let Ok(ctor) = Reflect::get(&global, js_str!("Symbol").as_ref()) {
         if let Ok(f) = ctor.dyn_into::<Function>() {
             if let Ok(res) = f.call1(&JsValue::UNDEFINED, &arg) {
                 return res.unchecked_into::<Symbol>();
@@ -1965,7 +1965,8 @@ fn bridge_helper() -> Option<BridgeHelper> {
     if let Some(cached) = BRIDGE_HELPER.with(|cell| cell.borrow().clone()) {
         return cached;
     }
-    let fetched = internals::get("bridgeHelper").map(|v| v.unchecked_into::<BridgeHelper>());
+    let fetched = internals::get(js_str!("bridgeHelper").as_ref())
+        .map(|v| v.unchecked_into::<BridgeHelper>());
     // Cache the frozen object reference once present so later page mutations
     // to `ksInternals.bridgeHelper` cannot retarget Rust calls.
     if fetched.is_some() {
@@ -2579,9 +2580,10 @@ fn set_on_receiver(
         };
     }
     if let Some(d) = desc {
-        let get = |k: &str| Reflect::get(&d, &JsValue::from_str(k)).ok();
-        let setter = get("set").filter(|s| s.is_function());
-        let is_accessor = setter.is_some() || get("get").is_some_and(|g| !g.is_undefined());
+        let get = |k: &JsValue| Reflect::get(&d, k).ok();
+        let setter = get(js_str!("set").as_ref()).filter(|s| s.is_function());
+        let is_accessor =
+            setter.is_some() || get(js_str!("get").as_ref()).is_some_and(|g| !g.is_undefined());
         if is_accessor {
             let Some(setter) = setter else {
                 return Ok(BoaValue::from(false));
@@ -2592,7 +2594,7 @@ fn set_on_receiver(
             return match with_v8(ctx, || f.call1(&recv_v8, &v8val)) {
                 Ok(_) => Ok(BoaValue::from(true)),
                 Err(e) => {
-                    let msg = Reflect::get(&e, &JsValue::from_str("message"))
+                    let msg = Reflect::get(&e, js_str!("message").as_ref())
                         .ok()
                         .and_then(|m| m.as_string())
                         .unwrap_or_else(|| "V8 setter threw".to_string());
@@ -2600,7 +2602,7 @@ fn set_on_receiver(
                 }
             };
         }
-        if get("writable").and_then(|w| w.as_bool()) == Some(false) {
+        if get(js_str!("writable").as_ref()).and_then(|w| w.as_bool()) == Some(false) {
             return Ok(BoaValue::from(false));
         }
     }
@@ -2672,26 +2674,32 @@ fn trap_define_property(
     let v8 = get_v8(handle);
     let v8key = trap_key_to_v8(args.get(1), ctx);
     let out = Object::new();
-    let set_flag = |name: &str, val: bool| {
-        let _ = Reflect::set(&out, &JsValue::from_str(name), &JsValue::from_bool(val));
+    let set_flag = |key: &JsValue, val: bool| {
+        let _ = Reflect::set(&out, key, &JsValue::from_bool(val));
     };
     if desc.is_accessor_descriptor() {
         if let Some(g) = desc.get() {
             let gv = boa_to_v8(&g.clone(), ctx);
-            let _ = Reflect::set(&out, &JsValue::from_str("get"), &gv);
+            let _ = Reflect::set(&out, js_str!("get").as_ref(), &gv);
         }
         if let Some(s) = desc.set() {
             let sv = boa_to_v8(&s.clone(), ctx);
-            let _ = Reflect::set(&out, &JsValue::from_str("set"), &sv);
+            let _ = Reflect::set(&out, js_str!("set").as_ref(), &sv);
         }
     } else {
         let value = desc.value().cloned().unwrap_or(BoaValue::undefined());
         let vv = boa_to_v8(&value, ctx);
-        let _ = Reflect::set(&out, &JsValue::from_str("value"), &vv);
-        set_flag("writable", desc.writable().unwrap_or(false));
+        let _ = Reflect::set(&out, js_str!("value").as_ref(), &vv);
+        set_flag(
+            js_str!("writable").as_ref(),
+            desc.writable().unwrap_or(false),
+        );
     }
-    set_flag("enumerable", desc.enumerable().unwrap_or(false));
-    set_flag("configurable", true);
+    set_flag(
+        js_str!("enumerable").as_ref(),
+        desc.enumerable().unwrap_or(false),
+    );
+    set_flag(js_str!("configurable").as_ref(), true);
 
     let v8obj: Object = v8.clone().unchecked_into();
     if with_v8(ctx, || Reflect::define_property(&v8obj, &v8key, &out)).is_err() {
@@ -2800,24 +2808,24 @@ fn trap_gopd(_this: &BoaValue, args: &[BoaValue], ctx: &mut Context) -> JsResult
     };
     // The descriptor object is ours (V8 just built it), so reading its fields
     // cannot re-enter page code.
-    let enumerable = Reflect::get(&desc, &JsValue::from_str("enumerable"))
+    let enumerable = Reflect::get(&desc, js_str!("enumerable").as_ref())
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     let out = JsObject::with_object_proto(ctx.intrinsics());
-    let has_get = Reflect::has(&desc, &JsValue::from_str("get")).unwrap_or(false);
-    let has_set = Reflect::has(&desc, &JsValue::from_str("set")).unwrap_or(false);
+    let has_get = Reflect::has(&desc, js_str!("get").as_ref()).unwrap_or(false);
+    let has_set = Reflect::has(&desc, js_str!("set").as_ref()).unwrap_or(false);
     if has_get || has_set {
-        let get = Reflect::get(&desc, &JsValue::from_str("get"))
+        let get = Reflect::get(&desc, js_str!("get").as_ref())
             .map(|value| v8_to_boa(value, ctx))
             .unwrap_or(BoaValue::undefined());
-        let set = Reflect::get(&desc, &JsValue::from_str("set"))
+        let set = Reflect::get(&desc, js_str!("set").as_ref())
             .map(|value| v8_to_boa(value, ctx))
             .unwrap_or(BoaValue::undefined());
         let _ = out.set(js_string!("get"), get, false, ctx);
         let _ = out.set(js_string!("set"), set, false, ctx);
     } else {
-        let val = Reflect::get(&desc, &JsValue::from_str("value"))
+        let val = Reflect::get(&desc, js_str!("value").as_ref())
             .map(|value| v8_to_boa(value, ctx))
             .unwrap_or(BoaValue::undefined());
         let _ = out.set(js_string!("value"), val, false, ctx);
@@ -3114,8 +3122,8 @@ fn tramp_shims() -> (JsValue, JsValue, JsValue) {
 
 // PageScript helpers bind trampoline shims, read from the internals record at mint time so a test
 // stub (boa-ctx-reentry) remains observable.
-fn helper_wrap3(name: &'static str, a: &JsValue, b: &JsValue, c: &JsValue) -> JsValue {
-    if let Some(helper) = crate::js::internals::get(name) {
+fn helper_wrap3(key: &JsValue, a: &JsValue, b: &JsValue, c: &JsValue) -> JsValue {
+    if let Some(helper) = crate::js::internals::get(key) {
         // typeof, not `instanceof Function`: this runs with boa's borrow
         // live, and an instanceof on a bridged function would fire its
         // getPrototypeOf trap and re-enter boa (the ctx-reentry hijack).
@@ -3150,14 +3158,10 @@ fn stamp_fn_name(f: &JsValue, boa_fn: &JsObject, ctx: &mut Context) {
         return;
     }
     let desc = Object::new();
-    let _ = Reflect::set(
-        &desc,
-        &JsValue::from_str("value"),
-        &JsValue::from_str(&name),
-    );
-    let _ = Reflect::set(&desc, &JsValue::from_str("configurable"), &JsValue::TRUE);
+    let _ = Reflect::set(&desc, js_str!("value").as_ref(), &JsValue::from_str(&name));
+    let _ = Reflect::set(&desc, js_str!("configurable").as_ref(), &JsValue::TRUE);
     if let Some(obj) = f.dyn_ref::<Object>() {
-        let _ = Object::define_property(obj, &JsValue::from_str("name"), &desc);
+        let _ = Object::define_property(obj, js_str!("name").as_ref(), &desc);
     }
 }
 
@@ -3166,14 +3170,14 @@ fn make_boa_fn_trampoline(boa_fn: JsObject, ctx: &mut Context) -> (JsValue, u64)
     let unwrap_handle = pin_boa(boa_fn);
     let (call, ctor, _) = tramp_shims();
     let f = helper_wrap3(
-        "wrapBoaFunction",
+        js_str!("wrapBoaFunction").as_ref(),
         &call,
         &ctor,
         &JsValue::from_f64(unwrap_handle as f64),
     );
     let _ = Reflect::set(
         &f,
-        &JsValue::from_str(BOA_UNWRAP_KEY),
+        js_str!("__ks_boa_handle_unwrap_7f2a__").as_ref(),
         &JsValue::from_f64(unwrap_handle as f64),
     );
     stamp_fn_name(&f, &named, ctx);
@@ -3186,14 +3190,14 @@ fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Cont
     let unwrap_handle = pin_boa(boa_fn);
     let (_, _, method) = tramp_shims();
     let f = helper_wrap3(
-        "wrapBoaMethod",
+        js_str!("wrapBoaMethod").as_ref(),
         &method,
         &JsValue::from_f64(unwrap_handle as f64),
         &JsValue::from_f64(recv_handle as f64),
     );
     let _ = Reflect::set(
         &f,
-        &JsValue::from_str(BOA_UNWRAP_KEY),
+        js_str!("__ks_boa_handle_unwrap_7f2a__").as_ref(),
         &JsValue::from_f64(unwrap_handle as f64),
     );
     stamp_fn_name(&f, &named, ctx);
@@ -3561,11 +3565,11 @@ fn shim_set(target: JsValue, key: JsValue, val: JsValue, recv: JsValue) -> JsVal
                 .map(|d| !d.is_undefined())
                 .unwrap_or(false);
             let d = Object::new();
-            let _ = Reflect::set(&d, &JsValue::from_str("value"), &val);
+            let _ = Reflect::set(&d, js_str!("value").as_ref(), &val);
             if !has_own {
-                let _ = Reflect::set(&d, &JsValue::from_str("writable"), &JsValue::TRUE);
-                let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::TRUE);
-                let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::TRUE);
+                let _ = Reflect::set(&d, js_str!("writable").as_ref(), &JsValue::TRUE);
+                let _ = Reflect::set(&d, js_str!("enumerable").as_ref(), &JsValue::TRUE);
+                let _ = Reflect::set(&d, js_str!("configurable").as_ref(), &JsValue::TRUE);
             }
             let ok = Reflect::define_property(recv_obj, &key, &d).unwrap_or(false);
             return JsValue::from_bool(ok);
@@ -3631,26 +3635,35 @@ fn shim_define(target: JsValue, key: JsValue, desc: JsValue) -> JsValue {
     let Some(shell) = target.dyn_ref::<Object>() else {
         return JsValue::from_bool(false);
     };
-    let field = |n: &str| -> Option<JsValue> {
-        let k = JsValue::from_str(n);
-        if Reflect::has(&desc, &k).unwrap_or(false) {
-            Reflect::get(&desc, &k).ok()
+    let field = |k: &JsValue| -> Option<JsValue> {
+        if Reflect::has(&desc, k).unwrap_or(false) {
+            Reflect::get(&desc, k).ok()
         } else {
             None
         }
     };
     let slot: JsValue =
         Reflect::get_own_property_descriptor(shell, &key).unwrap_or(JsValue::UNDEFINED);
-    let slot_fixed = slot.is_object() && !desc_field(&slot, "configurable").is_truthy();
+    let slot_fixed =
+        slot.is_object() && !desc_field(&slot, js_str!("configurable").as_ref()).is_truthy();
     if !slot.is_object() && !Reflect::is_extensible(shell).unwrap_or(true) {
         return JsValue::from_bool(false);
     }
     if slot_fixed && !fixed_slot_accepts(&slot, &field) {
         return JsValue::from_bool(false);
     }
-    let (value, writable) = (field("value"), field("writable"));
-    let (getter, setter) = (field("get"), field("set"));
-    let (enumerable, configurable) = (field("enumerable"), field("configurable"));
+    let (value, writable) = (
+        field(js_str!("value").as_ref()),
+        field(js_str!("writable").as_ref()),
+    );
+    let (getter, setter) = (
+        field(js_str!("get").as_ref()),
+        field(js_str!("set").as_ref()),
+    );
+    let (enumerable, configurable) = (
+        field(js_str!("enumerable").as_ref()),
+        field(js_str!("configurable").as_ref()),
+    );
     let asked_fixed = configurable.as_ref().is_some_and(|c| !c.is_truthy());
     enum Defined {
         Rejected,
@@ -3715,16 +3728,15 @@ fn shim_define(target: JsValue, key: JsValue, desc: JsValue) -> JsValue {
             // V8 compares get/set/value with a fixed slot by identity, so they come from that slot
             // or the caller, never a trampoline boa_to_v8 minted afresh (a partial re-define).
             if slot_fixed {
-                for name in ["get", "set"] {
-                    let k = JsValue::from_str(name);
-                    if Reflect::has(&slot, &k).unwrap_or(false) {
-                        let _ = Reflect::set(&mirror, &k, &desc_field(&slot, name));
+                for k in [js_str!("get"), js_str!("set")] {
+                    if Reflect::has(&slot, k.as_ref()).unwrap_or(false) {
+                        let _ = Reflect::set(&mirror, k.as_ref(), &desc_field(&slot, k.as_ref()));
                     }
                 }
             }
-            for name in ["get", "set", "value"] {
-                if let Some(v) = field(name) {
-                    let _ = Reflect::set(&mirror, &JsValue::from_str(name), &v);
+            for k in [js_str!("get"), js_str!("set"), js_str!("value")] {
+                if let Some(v) = field(k.as_ref()) {
+                    let _ = Reflect::set(&mirror, k.as_ref(), &v);
                 }
             }
             mark_slotted(handle);
@@ -3734,8 +3746,8 @@ fn shim_define(target: JsValue, key: JsValue, desc: JsValue) -> JsValue {
     JsValue::from_bool(ok)
 }
 
-fn desc_field(d: &JsValue, name: &str) -> JsValue {
-    Reflect::get(d, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+fn desc_field(d: &JsValue, key: &JsValue) -> JsValue {
+    Reflect::get(d, key).unwrap_or(JsValue::UNDEFINED)
 }
 
 fn v8_key_to_boa(key: &JsValue, ctx: &mut Context) -> PropertyKey {
@@ -3783,7 +3795,7 @@ fn shell_slot(shell: &Object, key: &JsValue) -> JsValue {
 }
 
 fn slot_is_fixed(slot: &JsValue) -> bool {
-    slot.is_object() && !desc_field(slot, "configurable").is_truthy()
+    slot.is_object() && !desc_field(slot, js_str!("configurable").as_ref()).is_truthy()
 }
 
 fn close_shell(shell: &Object, o: &JsObject, ctx: &mut Context) {
@@ -3794,8 +3806,8 @@ fn close_shell(shell: &Object, o: &JsObject, ctx: &mut Context) {
         mark_slotted(handle);
     }
     let stand_in = Object::new();
-    let _ = Reflect::set(&stand_in, &"writable".into(), &JsValue::TRUE);
-    let _ = Reflect::set(&stand_in, &"configurable".into(), &JsValue::TRUE);
+    let _ = Reflect::set(&stand_in, js_str!("writable").as_ref(), &JsValue::TRUE);
+    let _ = Reflect::set(&stand_in, js_str!("configurable").as_ref(), &JsValue::TRUE);
     let listed = js_sys::Set::new(&JsValue::UNDEFINED);
     let stamp = stamp_pk();
     for pk in o.own_property_keys(ctx).unwrap_or_default() {
@@ -3877,34 +3889,33 @@ fn shim_prevent_extensions(target: JsValue) -> JsValue {
     JsValue::from_bool(closed && !Reflect::is_extensible(shell).unwrap_or(true))
 }
 
-fn fixed_slot_accepts(slot: &JsValue, field: &dyn Fn(&str) -> Option<JsValue>) -> bool {
-    if field("configurable").is_some_and(|c| c.is_truthy()) {
+fn fixed_slot_accepts(slot: &JsValue, field: &dyn Fn(&JsValue) -> Option<JsValue>) -> bool {
+    if field(js_str!("configurable").as_ref()).is_some_and(|c| c.is_truthy()) {
         return false;
     }
-    if field("enumerable")
-        .is_some_and(|e| e.is_truthy() != desc_field(slot, "enumerable").is_truthy())
-    {
+    if field(js_str!("enumerable").as_ref()).is_some_and(|e| {
+        e.is_truthy() != desc_field(slot, js_str!("enumerable").as_ref()).is_truthy()
+    }) {
         return false;
     }
-    let accessor = field("get").is_some() || field("set").is_some();
-    let data = field("value").is_some() || field("writable").is_some();
-    let slot_accessor = Reflect::has(slot, &JsValue::from_str("get")).unwrap_or(false);
+    let accessor =
+        field(js_str!("get").as_ref()).is_some() || field(js_str!("set").as_ref()).is_some();
+    let data =
+        field(js_str!("value").as_ref()).is_some() || field(js_str!("writable").as_ref()).is_some();
+    let slot_accessor = Reflect::has(slot, js_str!("get").as_ref()).unwrap_or(false);
     if (accessor && !slot_accessor) || (data && slot_accessor) {
         return false;
     }
-    let same = |n: &str| field(n).is_none_or(|v| Object::is(&v, &desc_field(slot, n)));
+    let same = |k: &JsValue| field(k).is_none_or(|v| Object::is(&v, &desc_field(slot, k)));
     if slot_accessor {
-        return same("get") && same("set");
+        return same(js_str!("get").as_ref()) && same(js_str!("set").as_ref());
     }
-    desc_field(slot, "writable").is_truthy()
-        || (!field("writable").is_some_and(|w| w.is_truthy()) && same("value"))
+    desc_field(slot, js_str!("writable").as_ref()).is_truthy()
+        || (!field(js_str!("writable").as_ref()).is_some_and(|w| w.is_truthy())
+            && same(js_str!("value").as_ref()))
 }
 
-// Descriptor field names, decoded once: building a descriptor re-decoded all four
-// per call, and React's for-in over a boa props object asks for two per key.
 thread_local! {
-    static DESC_KEYS: [JsValue; 6] =
-        ["value", "writable", "enumerable", "configurable", "get", "set"].map(JsValue::from_str);
     static DESC_HELPERS: RefCell<Option<(Function, Function)>> = const { RefCell::new(None) };
 }
 
@@ -3913,13 +3924,6 @@ thread_local! {
 pub(crate) fn install_desc_helpers(data: Function, accessor: Function) {
     DESC_HELPERS.with(|h| *h.borrow_mut() = Some((data, accessor)));
 }
-
-const DESC_VALUE: usize = 0;
-const DESC_WRITABLE: usize = 1;
-const DESC_ENUMERABLE: usize = 2;
-const DESC_CONFIGURABLE: usize = 3;
-const DESC_GET: usize = 4;
-const DESC_SET: usize = 5;
 
 fn desc_flags(d: &PropertyDescriptor) -> JsValue {
     let bit = |b: Option<bool>, v: u8| if b.unwrap_or(false) { v } else { 0 };
@@ -3948,33 +3952,31 @@ fn boa_desc_to_v8(d: &PropertyDescriptor, ctx: &mut Context) -> Object {
         }
     }
     let out = Object::new();
-    let put = |idx: usize, v: &JsValue| {
-        DESC_KEYS.with(|keys| {
-            let _ = Reflect::set(&out, &keys[idx], v);
-        });
-    };
     if d.is_accessor_descriptor() {
-        for (idx, f) in [(DESC_GET, d.get()), (DESC_SET, d.set())] {
+        for (key, f) in [(js_str!("get"), d.get()), (js_str!("set"), d.set())] {
             let v = match f {
                 Some(f) if f.is_callable() => boa_to_v8(f, ctx),
                 _ => JsValue::UNDEFINED,
             };
-            put(idx, &v);
+            let _ = Reflect::set(&out, key.as_ref(), &v);
         }
     } else {
         let v = d.value().map_or(JsValue::UNDEFINED, |v| boa_to_v8(v, ctx));
-        put(DESC_VALUE, &v);
-        put(
-            DESC_WRITABLE,
+        let _ = Reflect::set(&out, js_str!("value").as_ref(), &v);
+        let _ = Reflect::set(
+            &out,
+            js_str!("writable").as_ref(),
             &JsValue::from_bool(d.writable().unwrap_or(false)),
         );
     }
-    put(
-        DESC_ENUMERABLE,
+    let _ = Reflect::set(
+        &out,
+        js_str!("enumerable").as_ref(),
         &JsValue::from_bool(d.enumerable().unwrap_or(false)),
     );
-    put(
-        DESC_CONFIGURABLE,
+    let _ = Reflect::set(
+        &out,
+        js_str!("configurable").as_ref(),
         &JsValue::from_bool(d.configurable().unwrap_or(false)),
     );
     out
@@ -4061,18 +4063,19 @@ fn shim_own_keys(target: JsValue) -> JsValue {
         }
     });
     if Array::is_array(&target) && !saw_length {
-        arr.push(&JsValue::from_str("length"));
+        arr.push(js_str!("length").as_ref());
     }
     if target.is_function() && !saw_prototype {
-        arr.push(&JsValue::from_str("prototype"));
+        arr.push(js_str!("prototype").as_ref());
     }
     if let Some(shell) = target.dyn_ref::<Object>() {
         for k in Reflect::own_keys(shell)
             .map(|a| a.to_vec())
             .unwrap_or_default()
         {
-            let fixed = Reflect::get_own_property_descriptor(shell, &k)
-                .is_ok_and(|d| d.is_object() && !desc_field(&d, "configurable").is_truthy());
+            let fixed = Reflect::get_own_property_descriptor(shell, &k).is_ok_and(|d| {
+                d.is_object() && !desc_field(&d, js_str!("configurable").as_ref()).is_truthy()
+            });
             if fixed && !arr.includes(&k, 0) {
                 arr.push(&k);
             }
@@ -4111,14 +4114,14 @@ fn shim_gopd(target: JsValue, key: JsValue) -> JsValue {
                 .map(|v| boa_to_v8(&v, ctx))
                 .unwrap_or(JsValue::UNDEFINED);
             let d = Object::new();
-            let _ = Reflect::set(&d, &JsValue::from_str("value"), &proto);
+            let _ = Reflect::set(&d, js_str!("value").as_ref(), &proto);
             let _ = Reflect::set(
                 &d,
-                &JsValue::from_str("writable"),
+                js_str!("writable").as_ref(),
                 &JsValue::from_bool(writable),
             );
-            let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::FALSE);
-            let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::FALSE);
+            let _ = Reflect::set(&d, js_str!("enumerable").as_ref(), &JsValue::FALSE);
+            let _ = Reflect::set(&d, js_str!("configurable").as_ref(), &JsValue::FALSE);
             return d.into();
         }
         // Array targets require a non-configurable `length` descriptor.
@@ -4130,16 +4133,18 @@ fn shim_gopd(target: JsValue, key: JsValue) -> JsValue {
                 .unwrap_or(0.0);
             let writable =
                 Reflect::get_own_property_descriptor(target.unchecked_ref::<Object>(), &key)
-                    .map_or(true, |d| desc_field(&d, "writable").is_truthy());
+                    .map_or(true, |d| {
+                        desc_field(&d, js_str!("writable").as_ref()).is_truthy()
+                    });
             let d = Object::new();
-            let _ = Reflect::set(&d, &JsValue::from_str("value"), &JsValue::from_f64(len));
+            let _ = Reflect::set(&d, js_str!("value").as_ref(), &JsValue::from_f64(len));
             let _ = Reflect::set(
                 &d,
-                &JsValue::from_str("writable"),
+                js_str!("writable").as_ref(),
                 &JsValue::from_bool(writable),
             );
-            let _ = Reflect::set(&d, &JsValue::from_str("enumerable"), &JsValue::FALSE);
-            let _ = Reflect::set(&d, &JsValue::from_str("configurable"), &JsValue::FALSE);
+            let _ = Reflect::set(&d, js_str!("enumerable").as_ref(), &JsValue::FALSE);
+            let _ = Reflect::set(&d, js_str!("configurable").as_ref(), &JsValue::FALSE);
             return d.into();
         }
         let pk = match key_str.as_deref() {
@@ -4165,9 +4170,9 @@ fn shim_gopd(target: JsValue, key: JsValue) -> JsValue {
                 }
                 return JsValue::UNDEFINED;
             }
-            if desc_field(&td, "writable").is_truthy() {
+            if desc_field(&td, js_str!("writable").as_ref()).is_truthy() {
                 let live = o.get(pk, ctx).unwrap_or(BoaValue::undefined());
-                let _ = Reflect::set(&td, &"value".into(), &boa_to_v8(&live, ctx));
+                let _ = Reflect::set(&td, js_str!("value").as_ref(), &boa_to_v8(&live, ctx));
             }
             return td;
         };
@@ -4180,7 +4185,8 @@ fn shim_gopd(target: JsValue, key: JsValue) -> JsValue {
         // here). V8 takes a non-configurable answer only as the shell holds it, so mirror it.
         let d = boa_desc_to_v8(&own, ctx);
         let mirrored = slot_is_fixed(&td)
-            && desc_field(&td, "writable").is_truthy() == own.writable().unwrap_or(false);
+            && desc_field(&td, js_str!("writable").as_ref()).is_truthy()
+                == own.writable().unwrap_or(false);
         if own.configurable() == Some(false) && !mirrored {
             mark_slotted(handle);
             let _ = Reflect::define_property(shell, &key, &d);
@@ -4264,9 +4270,9 @@ fn boa_fn_to_v8_proxy(tramp: JsValue, boa_pin: u64, ctx: &mut Context) -> JsValu
             .map(|v| boa_to_v8(&v, ctx))
             .unwrap_or(JsValue::UNDEFINED);
         let desc = Object::new();
-        let _ = Reflect::set(&desc, &JsValue::from_str("value"), &proto);
-        let _ = Reflect::set(&desc, &JsValue::from_str("writable"), &JsValue::FALSE);
-        let _ = Reflect::define_property(&target, &JsValue::from_str("prototype"), &desc);
+        let _ = Reflect::set(&desc, js_str!("value").as_ref(), &proto);
+        let _ = Reflect::set(&desc, js_str!("writable").as_ref(), &JsValue::FALSE);
+        let _ = Reflect::define_property(&target, js_str!("prototype").as_ref(), &desc);
     }
     if let Some(sup) = get_boa(boa_pin).and_then(|o| boa_fn_parent(&o, ctx)) {
         if is_v8_object_like(&sup) {

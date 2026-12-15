@@ -1331,17 +1331,17 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 5f84e5874831ec2a4f012f38e8b98103159f6b2d111f64d5dcac248e08856a5e",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 0bd0e61395737dc7231a3259363e9a9feb7375e049b809c553e0654b39afaaa9",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 6fd00de68b41c99d87801907eb25dc5c12fd866ff1edb73d88a249e41ce12d53",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml c6a2e2b99326f868908772999dbf09f2bcb0c78b5ebdcfa9ea4d428d0a6906ff",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 970fd0e25ba86cf3c7687147446fd22b3ea94efaef56932c065de8bbc3294981",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml 564c656a82d89bea6a444531fff70fb9994f01c15b55bbd5d93015afd863aa09",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 6fd00de68b41c99d87801907eb25dc5c12fd866ff1edb73d88a249e41ce12d53",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml dc053f073911a47a38fd94fdcbfa15e5905bf6959f94045d65e2b892c698e58b",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 7ab32186b5bdd66cb0d1e6efb6cd7c40778724070cf2c4291f01f96fa48272fe",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml f6a0ea41afe3546c6893855f25f0c1a781bcfab2490ca674373b04c58aadfdb5",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 6fd00de68b41c99d87801907eb25dc5c12fd866ff1edb73d88a249e41ce12d53",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml e3e79dc1c60024eabfc83db64587597afcfc405a792dba8565f0863b86dd5453",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock b1f3ee03b6c8f59466b8bda2bf0bf8e92d654e5d5a87f4dc08e3371d51fc0fec",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 7ad4573e1359fe2bd578e373e23e3d300353a4d463fdfc622569be77d2debf16",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 6fd00de68b41c99d87801907eb25dc5c12fd866ff1edb73d88a249e41ce12d53",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 1eb8043c008f2c42d15d27a307ca4e21cda77f5ceb93a704d5c783879f3e0175",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json fbb2c0f732a6898abd099ce7633f7dd81fe951545c485dd7fc2579b88a20e4db",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -3845,7 +3845,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/js-sys-0.3.107/0002-Add-js_sys-js_str-for-string-literals-created-once.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -7880,7 +7881,8 @@
                 "-p1"
               ],
               "patches": [
-                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch"
+                "@@//scripts:patches/js-sys-0.3.107/0001-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
+                "@@//scripts:patches/js-sys-0.3.107/0002-Add-js_sys-js_str-for-string-literals-created-once.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
