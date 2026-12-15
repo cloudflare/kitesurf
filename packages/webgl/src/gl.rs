@@ -7668,6 +7668,7 @@ impl GlContext {
         data_slices: &[&[u8]; MAX_VERTEX_ATTRIBS],
         indices: &[u32; 16],
         instances: &[u32; 16],
+        runs: LaneRuns,
         inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
     ) {
         let data_mask = MAX_VERTEX_ATTRIBS - 1;
@@ -7719,31 +7720,13 @@ impl GlContext {
                 }
             }
         }
-        let mut sequential = true;
-        let first_index = indices[0];
-        for lane in 1..16 {
-            sequential &= indices[lane] == first_index.wrapping_add(lane as u32);
-        }
-        let mut halves = false;
-        if !sequential {
-            let second_index = indices[8];
-            let mut left = true;
-            for lane in 1..8 {
-                left &= indices[lane] == first_index.wrapping_add(lane as u32);
-            }
-            let mut right = true;
-            for lane in 9..16 {
-                right &= indices[lane] == second_index.wrapping_add((lane - 8) as u32);
-            }
-            halves = left && right;
-        }
         for attrib in per_vertex {
             if !attrib.enabled {
                 continue;
             }
             let data = data_slices[attrib.data_index as usize & data_mask];
             if attrib.is_float {
-                fetch_float_vertex(attrib, data, indices, sequential, halves, inputs);
+                fetch_float_vertex(attrib, data, indices, runs.sequential, runs.halves, inputs);
             } else {
                 fetch_generic_vertex(attrib, data, indices, inputs);
             }
@@ -8332,23 +8315,34 @@ impl GlContext {
         let tri_indices = indices.get(..tri_len).unwrap_or(indices);
         out.reserve(group.saturating_mul(tri_len).saturating_mul(STRIDE));
         let last_slot = remap.len().saturating_sub(1);
+        // Whole rows, so every vertex copy is one fixed-size block move rather than a memcpy.
+        let (rows, _) = flat.as_chunks::<STRIDE>();
         for instance in 0..group {
             let base = instance * unique_len;
             for tri in tri_indices.chunks_exact(3) {
                 let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else { continue };
-                let m0 = Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
-                let m1 = Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
-                let m2 = Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
-                let s0 = (base + m0) * STRIDE;
-                let s1 = (base + m1) * STRIDE;
-                let s2 = (base + m2) * STRIDE;
-                let Some(v0) = flat.get(s0..s0 + STRIDE) else { continue };
-                let Some(v1) = flat.get(s1..s1 + STRIDE) else { continue };
-                let Some(v2) = flat.get(s2..s2 + STRIDE) else { continue };
-                let c0 = codes.get(base + m0).copied().unwrap_or_else(|| clip_outcode_at(flat, s0));
-                let c1 = codes.get(base + m1).copied().unwrap_or_else(|| clip_outcode_at(flat, s1));
-                let c2 = codes.get(base + m2).copied().unwrap_or_else(|| clip_outcode_at(flat, s2));
-                if triangle_rejected_codes(state, height, flat, s0, s1, s2, c0, c1, c2) {
+                let s0 = base + Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
+                let s1 = base + Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
+                let s2 = base + Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
+                let (Some(v0), Some(v1), Some(v2)) =
+                    (rows.get(s0), rows.get(s1), rows.get(s2))
+                else {
+                    continue;
+                };
+                let c0 = codes.get(s0).copied().unwrap_or_else(|| clip_outcode_row(v0));
+                let c1 = codes.get(s1).copied().unwrap_or_else(|| clip_outcode_row(v1));
+                let c2 = codes.get(s2).copied().unwrap_or_else(|| clip_outcode_row(v2));
+                if triangle_rejected_codes(
+                    state,
+                    height,
+                    flat,
+                    s0 * STRIDE,
+                    s1 * STRIDE,
+                    s2 * STRIDE,
+                    c0,
+                    c1,
+                    c2,
+                ) {
                     continue;
                 }
                 out.extend_from_slice(v0);
@@ -8515,29 +8509,34 @@ impl GlContext {
         let tri_len = (slots.len() / 3) * 3;
         let tri_slots = slots.get(..tri_len).unwrap_or(slots);
         out.reserve(group.saturating_mul(tri_len).saturating_mul(STRIDE));
+        // Whole rows, so every vertex copy is one fixed-size block move rather than a memcpy.
+        let (rows, _) = flat.as_chunks::<STRIDE>();
         for instance in 0..group {
             let base = instance * unique_len;
             for tri in tri_slots.chunks_exact(3) {
                 let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else { continue };
-                let at0 = (base + s0 as usize) * STRIDE;
-                let at1 = (base + s1 as usize) * STRIDE;
-                let at2 = (base + s2 as usize) * STRIDE;
-                let Some(v0) = flat.get(at0..at0 + STRIDE) else { continue };
-                let Some(v1) = flat.get(at1..at1 + STRIDE) else { continue };
-                let Some(v2) = flat.get(at2..at2 + STRIDE) else { continue };
-                let c0 = codes
-                    .get(base + s0 as usize)
-                    .copied()
-                    .unwrap_or_else(|| clip_outcode_at(flat, at0));
-                let c1 = codes
-                    .get(base + s1 as usize)
-                    .copied()
-                    .unwrap_or_else(|| clip_outcode_at(flat, at1));
-                let c2 = codes
-                    .get(base + s2 as usize)
-                    .copied()
-                    .unwrap_or_else(|| clip_outcode_at(flat, at2));
-                if triangle_rejected_codes(state, height, flat, at0, at1, at2, c0, c1, c2) {
+                let at0 = base + s0 as usize;
+                let at1 = base + s1 as usize;
+                let at2 = base + s2 as usize;
+                let (Some(v0), Some(v1), Some(v2)) =
+                    (rows.get(at0), rows.get(at1), rows.get(at2))
+                else {
+                    continue;
+                };
+                let c0 = codes.get(at0).copied().unwrap_or_else(|| clip_outcode_row(v0));
+                let c1 = codes.get(at1).copied().unwrap_or_else(|| clip_outcode_row(v1));
+                let c2 = codes.get(at2).copied().unwrap_or_else(|| clip_outcode_row(v2));
+                if triangle_rejected_codes(
+                    state,
+                    height,
+                    flat,
+                    at0 * STRIDE,
+                    at1 * STRIDE,
+                    at2 * STRIDE,
+                    c0,
+                    c1,
+                    c2,
+                ) {
                     continue;
                 }
                 out.extend_from_slice(v0);
@@ -10789,6 +10788,42 @@ fn classify_instance_lanes(instances: &[u32; 16]) -> InstanceLanes {
     }
 }
 
+/// Which lane runs a batch's vertex indices follow, classified once per lane pattern.
+#[derive(Clone, Copy)]
+struct LaneRuns {
+    /// Lane `lane` reads index `first + lane`, so one strided read fills the batch.
+    sequential: bool,
+    /// Lanes `0..8` and `8..16` each read a consecutive run.
+    halves: bool,
+}
+
+impl LaneRuns {
+    /// A batch that follows neither run shape, which the general fetch path handles.
+    const GENERAL: Self = Self { sequential: false, halves: false };
+
+    /// Classifies `indices`; every test is branchless so a mixed batch costs no mispredict.
+    fn classify(indices: &[u32; 16]) -> Self {
+        let first_index = indices[0];
+        let mut sequential = true;
+        for lane in 1..16 {
+            sequential &= indices[lane] == first_index.wrapping_add(lane as u32);
+        }
+        if sequential {
+            return Self { sequential, halves: false };
+        }
+        let second_index = indices[8];
+        let mut left = true;
+        for lane in 1..8 {
+            left &= indices[lane] == first_index.wrapping_add(lane as u32);
+        }
+        let mut right = true;
+        for lane in 9..16 {
+            right &= indices[lane] == second_index.wrapping_add((lane - 8) as u32);
+        }
+        Self { sequential, halves: left && right }
+    }
+}
+
 /// Byte-wise fallback of `fetch_float_instance_halves`.
 #[inline(never)]
 fn fetch_float_instance_halves_slow(
@@ -11503,6 +11538,7 @@ fn shade_batch(
     plan: Option<&mut VsFastPlan>,
     lane_indices: &[u32; 16],
     lane_instances: &[u32; 16],
+    runs: LaneRuns,
     batch_len: usize,
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
     outputs: &mut [Lane16],
@@ -11516,6 +11552,7 @@ fn shade_batch(
         data_slices,
         lane_indices,
         lane_instances,
+        runs,
         inputs,
     );
     match plan {
@@ -11607,16 +11644,22 @@ fn clip_outcode_lane4(x: Lane4, y: Lane4, z: Lane4, w: Lane4) -> [u8; 4] {
     let (x0, x1) = axis(x, w);
     let (y0, y1) = axis(y, w);
     let (z0, z1) = axis(z, w);
-    let spread = |mask: u32| -> u32 {
-        (mask & 1) | ((mask & 2) << 7) | ((mask & 4) << 14) | ((mask & 8) << 21)
-    };
-    (spread(x0)
-        | (spread(x1) << 1)
-        | (spread(y0) << 2)
-        | (spread(y1) << 3)
-        | (spread(z0) << 4)
-        | (spread(z1) << 5))
+    (spread_lane_mask(x0)
+        | (spread_lane_mask(x1) << 1)
+        | (spread_lane_mask(y0) << 2)
+        | (spread_lane_mask(y1) << 3)
+        | (spread_lane_mask(z0) << 4)
+        | (spread_lane_mask(z1) << 5))
         .to_le_bytes()
+}
+
+/// Moves lane `k` of a four-lane mask to bit 0 of byte `k`, leaving five spare bits per lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn spread_lane_mask(mask: u32) -> u32 {
+    // The multiplier carries `2^(7 * k)`, so bit `k` lands on `8 * k`; the AND drops the
+    // products of the other set bits.
+    mask.wrapping_mul(0x0020_4081) & 0x0101_0101
 }
 
 /// Outcode of the four clip floats at `at`, or 0 when the slice is short.
@@ -11626,6 +11669,13 @@ fn clip_outcode_at(data: &[f32], at: usize) -> u8 {
         Some(&[x, y, z, w]) => clip_outcode(x, y, z, w),
         _ => 0,
     }
+}
+
+/// Outcode of one clip row; every clip stride carries the four clip floats.
+#[inline]
+fn clip_outcode_row<const STRIDE: usize>(row: &[f32; STRIDE]) -> u8 {
+    const { assert!(STRIDE >= 4) };
+    clip_outcode(row[0], row[1], row[2], row[3])
 }
 
 /// Computes the outcode of every unique vertex of one instance into `codes`.
@@ -11879,6 +11929,48 @@ fn take_outcode_slice<'a>(outcodes: &'a mut Option<&mut [u8]>, len: usize) -> Op
     Some(head)
 }
 
+/// Classifies the lane runs of a periodic index stream once per pattern, not once per batch.
+/// A batch reads the 16 lanes at global lane `16 * batch` of `vertices` repeated, so the lane
+/// indices repeat with period `len / gcd(len, 16)`. Only full batches of a stream that repeats
+/// within `MAX_LANE_PATTERNS` are cached; the padded tail batch is classified directly.
+struct LanePattern {
+    period: usize,
+    seen: usize,
+    runs: [LaneRuns; MAX_LANE_PATTERNS],
+}
+
+/// Lane patterns one instanced draw caches, enough for the small meshes that dominate draws.
+const MAX_LANE_PATTERNS: usize = 16;
+
+impl LanePattern {
+    fn new(len: usize, group: u32) -> Self {
+        let periodic = len > 0 && (len as u64).saturating_mul(u64::from(group)) % 16 == 0;
+        let period = if periodic {
+            (1..=MAX_LANE_PATTERNS)
+                .find(|period| (period * 16) % len == 0)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Self { period, seen: 0, runs: [LaneRuns::GENERAL; MAX_LANE_PATTERNS] }
+    }
+
+    /// Runs of the next full batch, classified the first time its pattern comes round.
+    fn classify(&mut self, indices: &[u32; 16]) -> LaneRuns {
+        if self.period == 0 {
+            return LaneRuns::classify(indices);
+        }
+        let slot = self.seen % self.period;
+        if self.seen < self.period {
+            if let Some(runs) = self.runs.get_mut(slot) {
+                *runs = LaneRuns::classify(indices);
+            }
+        }
+        self.seen = self.seen.saturating_add(1);
+        self.runs.get(slot).copied().unwrap_or_else(|| LaneRuns::classify(indices))
+    }
+}
+
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn shade_packed_instances(
     vm: &mut ShaderVm,
@@ -11904,6 +11996,7 @@ fn shade_packed_instances(
     let mut filled = 0usize;
     let mut batches = 0u32;
     let mut finalized = 0usize;
+    let mut pattern = LanePattern::new(vertices.len(), group);
     for k in 0..group {
         let instance_id = first_instance.wrapping_add(k);
         let mut offset = 0;
@@ -11924,6 +12017,7 @@ fn shade_packed_instances(
             filled = end;
             offset += take;
             if filled == 16 {
+                let runs = pattern.classify(&lane_indices);
                 shade_batch(
                     vm,
                     per_vertex,
@@ -11935,6 +12029,7 @@ fn shade_packed_instances(
                     plan.as_deref_mut(),
                     &lane_indices,
                     &lane_instances,
+                    runs,
                     16,
                     inputs,
                     outputs,
@@ -11971,6 +12066,8 @@ fn shade_packed_instances(
             plan.as_deref_mut(),
             &lane_indices,
             &lane_instances,
+            // The padded tail is not part of the periodic stream, so classify it directly.
+            LaneRuns::classify(&lane_indices),
             filled,
             inputs,
             outputs,
@@ -12658,6 +12755,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             &data_slices,
             &indices,
             &[5u32; 16],
+            LaneRuns::classify(&indices),
             &mut inputs,
         );
 
@@ -12709,6 +12807,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             &data_slices,
             indices,
             instances,
+            LaneRuns::classify(indices),
             &mut inputs,
         );
         inputs
@@ -12939,6 +13038,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
                 &data_slices,
                 &indices,
                 &instances,
+                LaneRuns::classify(&indices),
                 &mut inputs,
             );
             for lane in 0..16 {
@@ -15161,6 +15261,52 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         assert!(!write_float_lanes_sequential(&attrib, &data, u32::MAX, &mut inputs));
         let unaligned = ResolvedAttrib { offset: 2, ..attrib };
         assert!(!write_float_lanes_sequential(&unaligned, &data, 0, &mut inputs));
+    }
+
+    #[test]
+    fn lane_pattern_caches_only_full_periodic_batches() {
+        // 24 vertices over 10 instances packs into full 16-lane batches that repeat every 3.
+        assert_eq!(LanePattern::new(24, 10).period, 3);
+        // 36 over 4 instances is 144 lanes, so the pattern repeats every 9 batches.
+        assert_eq!(LanePattern::new(36, 4).period, 9);
+        // 10 over 10 instances leaves a padded tail batch, so nothing may be cached.
+        assert_eq!(LanePattern::new(10, 10).period, 0);
+        assert_eq!(LanePattern::new(0, 5).period, 0);
+        // A period past the cache bound falls back to classifying every batch.
+        assert_eq!(LanePattern::new(17 * 16, 1).period, 0);
+    }
+
+    #[test]
+    fn lane_pattern_matches_per_batch_classification() {
+        for (len, group) in [(24usize, 10u32), (36, 7), (10, 10), (16, 3), (48, 2), (5, 5), (37, 4)]
+        {
+            let vertices: Vec<u32> = (0..len as u32).collect();
+            let mut pattern = LanePattern::new(vertices.len(), group);
+            let mut lane_indices = [0u32; 16];
+            let mut filled = 0usize;
+            let mut batch = 0usize;
+            for _ in 0..group {
+                let mut offset = 0;
+                while offset < vertices.len() {
+                    let take = (16 - filled).min(vertices.len() - offset);
+                    lane_indices[filled..filled + take]
+                        .copy_from_slice(&vertices[offset..offset + take]);
+                    filled += take;
+                    offset += take;
+                    if filled == 16 {
+                        let cached = pattern.classify(&lane_indices);
+                        let direct = LaneRuns::classify(&lane_indices);
+                        assert_eq!(
+                            (cached.sequential, cached.halves),
+                            (direct.sequential, direct.halves),
+                            "len={len} group={group} batch={batch}"
+                        );
+                        batch += 1;
+                        filled = 0;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -19211,6 +19357,7 @@ void main(){
             &data_slices,
             &[0; 16],
             &[0; 16],
+            LaneRuns::classify(&[0; 16]),
             &mut inputs,
         );
         let lanes: Vec<f32> = (0..4).map(|c| inputs[c].to_array()[0]).collect();
