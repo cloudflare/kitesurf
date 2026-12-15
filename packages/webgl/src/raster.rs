@@ -1248,6 +1248,77 @@ fn with_lane4(v: Lane4, lane: usize, x: f32) -> Lane4 {
     Lane4::select(mask, Lane4::splat_f32(x), v)
 }
 
+/// AoS form of one VRS quad centre's fast blend: `src * mul + dst * factor`, or the
+/// source operand for the component-wise `Min`/`Max` mode (`mode` 1/2). The source
+/// colour is uniform across the quad, so the coefficients are built once per quad.
+#[inline(always)]
+fn blend_fast_vrs_coeffs(
+    kind: BlendFastKind,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> (Lane4, Lane4, Lane4, u8) {
+    let inv = 1.0 - a;
+    match kind {
+        BlendFastKind::SrcAlpha { alpha_one } => {
+            let at = if alpha_one { a } else { a * a };
+            (
+                Lane4::from_f32s(r, g, b, at),
+                Lane4::from_f32s(a, a, a, 1.0),
+                Lane4::from_f32s(inv, inv, inv, inv),
+                0,
+            )
+        }
+        BlendFastKind::SrcAlphaKeepAlpha => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::from_f32s(a, a, a, 0.0),
+            Lane4::from_f32s(inv, inv, inv, 1.0),
+            0,
+        ),
+        BlendFastKind::SrcAlphaAlphaReverse => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::from_f32s(a, a, a, -1.0),
+            Lane4::from_f32s(inv, inv, inv, inv),
+            0,
+        ),
+        BlendFastKind::Premult => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::splat_f32(1.0),
+            Lane4::from_f32s(inv, inv, inv, inv),
+            0,
+        ),
+        BlendFastKind::OneOne => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::splat_f32(1.0),
+            Lane4::splat_f32(1.0),
+            0,
+        ),
+        BlendFastKind::SrcAlphaOne { alpha } => {
+            let at = match alpha {
+                SrcAlphaOneAlpha::SrcAlpha => a * a,
+                SrcAlphaOneAlpha::One => a,
+                SrcAlphaOneAlpha::Keep => a * 0.0,
+            };
+            (
+                Lane4::from_f32s(r * a, g * a, b * a, at),
+                Lane4::splat_f32(1.0),
+                Lane4::splat_f32(1.0),
+                0,
+            )
+        }
+        BlendFastKind::Multiply => (
+            Lane4::zero(),
+            Lane4::splat_f32(1.0),
+            Lane4::from_f32s(r, g, b, a),
+            0,
+        ),
+        BlendFastKind::Min => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 1),
+        BlendFastKind::Max => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 2),
+        BlendFastKind::None => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 0),
+    }
+}
+
 /// Fast-blend commit of one VRS quad centre, outlined so the flush loop keeps no vectors.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1269,54 +1340,38 @@ fn blend_fast_vrs_quad(
     let at1 = at1 & TILE_MASK;
     let at2 = at2 & TILE_MASK;
     let at3 = at3 & TILE_MASK;
-    let [dr, dg, db, da] = Lane4::transpose4([
-        Lane4::from_u8x4(cache.color[at0]),
-        Lane4::from_u8x4(cache.color[at1]),
-        Lane4::from_u8x4(cache.color[at2]),
-        Lane4::from_u8x4(cache.color[at3]),
-    ]);
-    let (or_, og, ob, oa) = blend_fast_color(
-        kind,
-        Lane4::splat_f32(r),
-        Lane4::splat_f32(g),
-        Lane4::splat_f32(b),
-        Lane4::splat_f32(a),
-        dr,
-        dg,
-        db,
-        da,
-    );
-    let [p0, p1, p2, p3] = pack_rgba8_quad(or_, og, ob, oa);
-    let p0 = or_packed_px(p0, alpha_or);
-    let p1 = or_packed_px(p1, alpha_or);
-    let p2 = or_packed_px(p2, alpha_or);
-    let p3 = or_packed_px(p3, alpha_or);
+    let (src, mul, factor, mode) = blend_fast_vrs_coeffs(kind, r, g, b, a);
+    let blend = |dst: [u8; 4]| -> [u8; 4] {
+        let d = div_255(Lane4::from_u8x4(dst));
+        let out = match mode {
+            1 => src.min(d),
+            2 => src.max(d),
+            _ => src.mul_add(mul, d.mul(factor)),
+        };
+        or_packed_px(out.to_u8x4(), alpha_or)
+    };
+    let p0 = blend(cache.color[at0]);
+    let p1 = blend(cache.color[at1]);
+    let p2 = blend(cache.color[at2]);
+    let p3 = blend(cache.color[at3]);
     if qm == 0xF {
         cache.color[at0] = p0;
         cache.color[at1] = p1;
         cache.color[at2] = p2;
         cache.color[at3] = p3;
-        cache.mark_color_quad(at0);
         return;
     }
-    let mut m = qm;
-    while m != 0 {
-        let i = m.trailing_zeros() as usize;
-        m &= m - 1;
-        let li = i & 3;
-        let at = match li {
-            0 => at0,
-            1 => at1,
-            2 => at2,
-            _ => at3,
-        };
-        cache.color[at] = match li {
-            0 => p0,
-            1 => p1,
-            2 => p2,
-            _ => p3,
-        };
-        cache.mark_color(at);
+    if qm & 1 != 0 {
+        cache.color[at0] = p0;
+    }
+    if qm & 2 != 0 {
+        cache.color[at1] = p1;
+    }
+    if qm & 4 != 0 {
+        cache.color[at2] = p2;
+    }
+    if qm & 8 != 0 {
+        cache.color[at3] = p3;
     }
 }
 
@@ -4686,6 +4741,16 @@ impl<'a> Raster<'a> {
                 self.tile_tri_opaque_untested(tri, tile);
             }
             self.flush();
+        } else if self.blend_fast != BlendFastKind::None
+            && self.ctx.has_depth
+            && !self.ctx.frag_depth
+            && self.ctx.state.depth.test_enabled
+            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+        {
+            // Fast-blend draws with an early-Z-capable depth func share the opaque
+            // early-Z walk; `flush` re-tests depth and blends in draw order.
+            self.tile_bin_opaque_zless(bin, tris, tile);
+            self.flush();
         } else if let Some((sampler_slot, uv_varying_slot)) = sampled_opaque {
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else { continue };
@@ -5158,6 +5223,13 @@ impl<'a> Raster<'a> {
         let q = self.batch.vrs_quads;
         let scalar_test = has_pixel_test && !simd_z;
         let mut any_ok = false;
+        let ea0 = self.consts.ea[0];
+        let ea2 = self.consts.ea[2];
+        let eb0 = self.consts.eb[0];
+        let eb2 = self.consts.eb[2];
+        let ec0 = self.consts.ec[0];
+        let ec2 = self.consts.ec[2];
+        let inv_area = self.consts.inv_area;
         for lane in 0..lane_count {
             let qx = sx + ((lane as i32 & 1) << 1);
             let qy = sy + ((lane as i32 >> 1) << 1);
@@ -5177,12 +5249,8 @@ impl<'a> Raster<'a> {
                 qy as f32 + 1.5,
                 qy as f32 + 1.5,
             );
-            let e0 = xs
-                .mul(self.consts.ea[0])
-                .add(self.consts.eb[0].mul(ys).add(self.consts.ec[0]));
-            let e2 = xs
-                .mul(self.consts.ea[2])
-                .add(self.consts.eb[2].mul(ys).add(self.consts.ec[2]));
+            let e0 = xs.mul(ea0).add(eb0.mul(ys).add(ec0));
+            let e2 = xs.mul(ea2).add(eb2.mul(ys).add(ec2));
             let mut cov_bits = if covered {
                 0xF
             } else {
@@ -5210,8 +5278,8 @@ impl<'a> Raster<'a> {
             }
             // The barycentrics are extrapolated for helper lanes too, so the
             // group's derivative stencil stays affine outside the triangle.
-            let w2 = e0.mul(self.consts.inv_area);
-            let w1 = e2.mul(self.consts.inv_area);
+            let w2 = e0.mul(inv_area);
+            let w1 = e2.mul(inv_area);
             let w1s = w1.to_f32s();
             let c1c = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
             let w2s = w2.to_f32s();
@@ -5242,23 +5310,30 @@ impl<'a> Raster<'a> {
             self.batch.vrs_c2[lane] = c2c;
         }
         if scalar_test {
-            for lane in 0..lane_count {
-                let at = (q + lane) & (VRS_QUADS - 1);
-                let cov = self.batch.vrs_cov[at] as u32;
-                let ok = if cov != 0 {
-                    let qx = self.batch.vrs_qx[at];
-                    let qy = self.batch.vrs_qy[at];
-                    let zs = self.batch.vrs_depth[at].to_f32s();
-                    self.vrs_sub_scalar_test(
-                        qx, qy, cov, zs[0], zs[1], zs[2], zs[3], front,
-                    )
-                } else {
-                    0
-                };
-                self.batch.vrs_ok[at] = ok as u8;
-                if ok != 0 {
-                    any_ok = true;
-                }
+            any_ok |= self.vrs_sub_scalar_tests(q, lane_count, front);
+        }
+        any_ok
+    }
+
+    /// Scalar early-Z pass over a coarse-VRS group when SIMD depth cannot run.
+    #[cold]
+    #[inline(never)]
+    fn vrs_sub_scalar_tests(&mut self, q: usize, lane_count: usize, front: bool) -> bool {
+        let mut any_ok = false;
+        for lane in 0..lane_count {
+            let at = (q + lane) & (VRS_QUADS - 1);
+            let cov = self.batch.vrs_cov[at] as u32;
+            let ok = if cov != 0 {
+                let qx = self.batch.vrs_qx[at];
+                let qy = self.batch.vrs_qy[at];
+                let zs = self.batch.vrs_depth[at].to_f32s();
+                self.vrs_sub_scalar_test(qx, qy, cov, zs[0], zs[1], zs[2], zs[3], front)
+            } else {
+                0
+            };
+            self.batch.vrs_ok[at] = ok as u8;
+            if ok != 0 {
+                any_ok = true;
             }
         }
         any_ok
@@ -7931,90 +8006,130 @@ impl<'a> Raster<'a> {
             let hiz_written = &mut self.hiz.written;
             let hiz_written_z = &mut self.hiz.written_z;
             let hiz_tainted = &mut self.hiz.tainted;
+            let mut packed = [[0u8; 4]; 4];
             for q in 0..n {
                 let slot = (q >> 2) & QUAD_MASK;
                 let lane = q & 3;
-                let px0 = batch.vrs_qx[q];
-                let py0 = batch.vrs_qy[q];
-                let zs = batch.vrs_depth[q].to_f32s();
-                let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
                 let m = batch.vrs_cov[q] & batch.vrs_ok[q];
+                if kind == BlendFastKind::None && lane == 0 {
+                    let [p0, p1, p2, p3] = pack_rgba8_quad(
+                        batch.outs[0][0].0[slot],
+                        batch.outs[0][1].0[slot],
+                        batch.outs[0][2].0[slot],
+                        batch.outs[0][3].0[slot],
+                    );
+                    packed = [
+                        or_packed_px(p0, alpha_or),
+                        or_packed_px(p1, alpha_or),
+                        or_packed_px(p2, alpha_or),
+                        or_packed_px(p3, alpha_or),
+                    ];
+                }
                 if m == 0 {
                     continue;
                 }
-                let written_mask = u32::from(m);
+                let px0 = batch.vrs_qx[q];
+                let py0 = batch.vrs_qy[q];
                 if write_depth {
-                    let mut dm = m;
-                    while dm != 0 {
-                        let i = dm.trailing_zeros() as usize;
-                        dm &= dm - 1;
-                        let li = i & 3;
-                        let px_i = px0 + (li as i32 & 1);
-                        let py_i = py0 + (li as i32 >> 1);
-                        let at = ((py_i - tile.y) as usize * TILE_STRIDE
-                            + (px_i - tile.x) as usize)
-                            & TILE_MASK;
-                        let z = match li {
-                            0 => z0,
-                            1 => z1,
-                            2 => z2,
-                            _ => z3,
-                        };
-                        cache.depth[at] = sanitize_depth(z);
-                        cache.mark_depth(at);
+                    let zs = batch.vrs_depth[q].to_f32s();
+                    let (r0, r1, r2, r3) = (zs[0], zs[1], zs[2], zs[3]);
+                    let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
+                        + (px0 - tile.x) as usize)
+                        & TILE_MASK;
+                    let at1 = (at0 + 1) & TILE_MASK;
+                    let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+                    let at3 = (at2 + 1) & TILE_MASK;
+                    let z0 = sanitize_depth(r0);
+                    let z1 = sanitize_depth(r1);
+                    let z2 = sanitize_depth(r2);
+                    let z3 = sanitize_depth(r3);
+                    if m == 0xF {
+                        cache.depth[at0] = z0;
+                        cache.depth[at1] = z1;
+                        cache.depth[at2] = z2;
+                        cache.depth[at3] = z3;
+                    } else {
+                        if m & 1 != 0 {
+                            cache.depth[at0] = z0;
+                        }
+                        if m & 2 != 0 {
+                            cache.depth[at1] = z1;
+                        }
+                        if m & 4 != 0 {
+                            cache.depth[at2] = z2;
+                        }
+                        if m & 8 != 0 {
+                            cache.depth[at3] = z3;
+                        }
+                    }
+                    if track {
+                        tainted |= note_block_quad(
+                            hiz_written,
+                            hiz_written_z,
+                            px0,
+                            py0,
+                            tile,
+                            r0,
+                            r1,
+                            r2,
+                            r3,
+                            u32::from(m),
+                        );
                     }
                 }
-                if track {
-                    tainted |= note_block_quad(
-                        hiz_written,
-                        hiz_written_z,
-                        px0,
-                        py0,
-                        tile,
-                        z0,
-                        z1,
-                        z2,
-                        z3,
-                        written_mask,
-                    );
-                }
-                // A fast-blend draw applies the same 4-wide formula as the per-quad flush
-                // to the shaded centre, so only the centre sample itself differs.
+                let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
+                    + (px0 - tile.x) as usize)
+                    & TILE_MASK;
+                let at1 = (at0 + 1) & TILE_MASK;
+                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+                let at3 = (at2 + 1) & TILE_MASK;
+                // A fast-blend draw applies the same 4-wide formula as the per-quad
+                // flush to the shaded centre, so only the centre sample itself differs.
                 if kind != BlendFastKind::None {
-                    let at0 = quad_lane_index(px0, py0, tile, 0);
-                    let at1 = quad_lane_index(px0, py0, tile, 1);
-                    let at2 = quad_lane_index(px0, py0, tile, 2);
-                    let at3 = quad_lane_index(px0, py0, tile, 3);
                     let r = lane_of(batch.outs[0][0].0[slot], lane);
                     let g = lane_of(batch.outs[0][1].0[slot], lane);
                     let b = lane_of(batch.outs[0][2].0[slot], lane);
                     let a = lane_of(batch.outs[0][3].0[slot], lane);
                     blend_fast_vrs_quad(
-                        cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, written_mask,
+                        cache,
+                        kind,
+                        at0,
+                        at1,
+                        at2,
+                        at3,
+                        alpha_or,
+                        r,
+                        g,
+                        b,
+                        a,
+                        u32::from(m),
                     );
                     continue;
                 }
-                let r = lane_of(batch.outs[0][0].0[slot], lane);
-                let g = lane_of(batch.outs[0][1].0[slot], lane);
-                let b = lane_of(batch.outs[0][2].0[slot], lane);
-                let a = lane_of(batch.outs[0][3].0[slot], lane);
-                let mut px = pack_u8x4([r, g, b, a]);
-                if force_alpha {
-                    px[3] = 255;
+                let px = packed[lane];
+                if m == 0xF {
+                    cache.color[at0] = px;
+                    cache.color[at1] = px;
+                    cache.color[at2] = px;
+                    cache.color[at3] = px;
+                } else {
+                    if m & 1 != 0 {
+                        cache.color[at0] = px;
+                    }
+                    if m & 2 != 0 {
+                        cache.color[at1] = px;
+                    }
+                    if m & 4 != 0 {
+                        cache.color[at2] = px;
+                    }
+                    if m & 8 != 0 {
+                        cache.color[at3] = px;
+                    }
                 }
-                let mut cm = m;
-                while cm != 0 {
-                    let i = cm.trailing_zeros() as usize;
-                    cm &= cm - 1;
-                    let li = i & 3;
-                    let px_i = px0 + (li as i32 & 1);
-                    let py_i = py0 + (li as i32 >> 1);
-                    let at = ((py_i - tile.y) as usize * TILE_STRIDE
-                        + (px_i - tile.x) as usize)
-                        & TILE_MASK;
-                    cache.color[at] = px;
-                    cache.mark_color(at);
-                }
+            }
+            cache.dirty_color |= rows;
+            if write_depth {
+                cache.dirty_depth |= rows;
             }
             if track {
                 if tainted {
@@ -13482,6 +13597,102 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 0.5); }
         let vrs = render_with_vrs(&prog, &st, &verts, 64, 64, true);
         assert!(covered_mae(&exact, &vrs) > 0.0, "VRS must shade quad centres");
         assert_vrs_parity(&exact, &vrs, 34.0);
+    }
+
+    /// The AoS VRS blend must match the per-pixel blend bit for bit for every fast-blend
+    /// family, including partial quads and forced alpha.
+    #[test]
+    fn vrs_2x2_fast_blend_matches_per_pixel_exactly() {
+        let prog = alpha_program(false);
+        let color = [0.8, 0.1, 0.2, 0.5];
+        let verts = [
+            varying(-1.0, -1.0, -0.25, 1.0, &color),
+            varying(1.0, -1.0, -0.25, 1.0, &color),
+            varying(-1.0, 1.0, -0.25, 1.0, &color),
+        ];
+        let blends = [
+            src_alpha_blend(false),
+            src_alpha_blend(true),
+            premult_blend(),
+            one_one_blend(),
+            src_alpha_one_blend(SrcAlphaOneAlpha::SrcAlpha),
+            src_alpha_one_blend(SrcAlphaOneAlpha::One),
+            src_alpha_one_blend(SrcAlphaOneAlpha::Keep),
+            multiply_blend(),
+            min_blend(),
+            max_blend(),
+            src_alpha_keep_alpha_blend(),
+            src_alpha_alpha_reverse_blend(),
+        ];
+        for blend in blends {
+            for force in [false, true] {
+                let mut st = state(32, 32);
+                st.depth = depth_state();
+                st.blend = blend;
+                st.force_opaque_alpha = force;
+                assert_ne!(blend_fast_kind(&st, true, 1, true), BlendFastKind::None);
+                let exact = render_with_sampler(&prog, &st, &verts, 32, 32, false, &NullSampler).0;
+                let (vrs, pushed) =
+                    render_with_sampler(&prog, &st, &verts, 32, 32, true, &NullSampler);
+                assert!(pushed > 0, "the draw must queue VRS quad centres");
+                assert_identical(&exact, &vrs);
+            }
+        }
+    }
+
+    /// The opaque VRS flush packs a slot's four centres at once and must stay bit-identical
+    /// to the per-pixel path for a constant-colour triangle.
+    #[test]
+    fn vrs_2x2_opaque_constant_color_matches_per_pixel_exactly() {
+        let prog = alpha_program(false);
+        let color = [0.8, 0.1, 0.2, 1.0];
+        let verts = [
+            varying(-1.0, -1.0, -0.25, 1.0, &color),
+            varying(1.0, -1.0, -0.25, 1.0, &color),
+            varying(-1.0, 1.0, -0.25, 1.0, &color),
+        ];
+        let mut st = state(32, 32);
+        st.depth = depth_state();
+        let exact = render_with_sampler(&prog, &st, &verts, 32, 32, false, &NullSampler).0;
+        let (vrs, pushed) =
+            render_with_sampler(&prog, &st, &verts, 32, 32, true, &NullSampler);
+        assert!(pushed > 0, "the draw must queue VRS quad centres");
+        assert_identical(&exact, &vrs);
+    }
+
+    /// Overlapping translucent depth-tested quads must blend in draw order through the
+    /// early-Z fast-blend walk, matching the generic per-pixel path exactly.
+    #[test]
+    fn blend_zless_overlapping_translucent_quads_match_generic() {
+        let (w, h) = (64u32, 64u32);
+        let clear = [0.05, 0.15, 0.25, 1.0];
+        let prog = alpha_program(false);
+        let quads = [
+            ((2, 2, 40, 38), -0.6, [0.9, 0.2, 0.1, 0.6]),
+            ((10, 6, 52, 44), -0.3, [0.1, 0.8, 0.2, 0.5]),
+            ((20, 12, 60, 50), 0.0, [0.2, 0.3, 0.9, 0.7]),
+            ((6, 20, 46, 58), 0.3, [0.8, 0.7, 0.1, 0.4]),
+            ((24, 4, 58, 40), -0.1, [0.3, 0.9, 0.8, 0.6]),
+            ((4, 10, 50, 56), 0.2, [0.9, 0.9, 0.9, 0.35]),
+        ];
+        let mut verts = Vec::new();
+        for (rect, z, color) in quads {
+            verts.extend_from_slice(&translucent_quad(w, h, rect, z, color));
+        }
+        for write_mask in [false, true] {
+            for func in [CompareFunc::Less, CompareFunc::Lequal] {
+                let mut st = state(w, h);
+                st.depth =
+                    DepthState { test_enabled: true, write_mask, func, ..DepthState::default() };
+                st.blend = src_alpha_blend(false);
+                assert_ne!(blend_fast_kind(&st, true, 1, true), BlendFastKind::None);
+                let generic = generic_state(st);
+                assert_eq!(blend_fast_kind(&generic, true, 1, true), BlendFastKind::None);
+                let fast = render_blended(&prog, &st, &verts, w, h, clear);
+                let reference = render_blended(&prog, &generic, &verts, w, h, clear);
+                assert_identical(&fast, &reference);
+            }
+        }
     }
 
     /// An explicit `dFdx`/`dFdy` shader takes the 4x4 super-quad packing, whose two-pixel
