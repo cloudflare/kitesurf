@@ -2743,6 +2743,143 @@ fn sample_array_lane(
     }
 }
 
+/// Samples one RGBA8 array quad at a single level, writing `out[q]`; false for huge coords.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_array_quad_into(
+    pixels: &[[u8; 4]],
+    w: usize,
+    base_layers: u32,
+    layers: u32,
+    layer_stride: usize,
+    ws: TapRule,
+    wt: TapRule,
+    filter: FilterMode,
+    u: Lane4,
+    v: Lane4,
+    layer: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let scale = Lane4::splat_f32(INV_255);
+    let ls = layer.to_f32s();
+    let layer_idx = [
+        array_layer(ls[0], base_layers),
+        array_layer(ls[1], base_layers),
+        array_layer(ls[2], base_layers),
+        array_layer(ls[3], base_layers),
+    ];
+    let fetch = |index: usize| {
+        Lane4::from_u8x4(pixels.get(index).copied().unwrap_or([0; 4])).mul(scale)
+    };
+    match filter {
+        FilterMode::Nearest => {
+            let (Some(xs), Some(ys)) = (nearest_rule_4(ws, u), nearest_rule_4(wt, v)) else {
+                return false;
+            };
+            let (xs, ys) = (tap_array(xs), tap_array(ys));
+            let mut px = [Lane4::zero(); 4];
+            for l in 0..4 {
+                if layer_idx[l] < layers as usize {
+                    px[l] = fetch(layer_idx[l] * layer_stride + ys[l] * w + xs[l]);
+                }
+            }
+            write_quad_into(out, q, Lane4::transpose4(px));
+        }
+        FilterMode::Linear => {
+            let Some(x) = fast_taps_rule(ws, u) else { return false };
+            let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
+            let Some(y) = fast_taps_rule(wt, v) else { return false };
+            let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
+            let mut px = [Lane4::zero(); 4];
+            for l in 0..4 {
+                if layer_idx[l] >= layers as usize {
+                    continue;
+                }
+                let base = layer_idx[l] * layer_stride;
+                let r0 = base + y0[l] * w;
+                let r1 = base + y1[l] * w;
+                px[l] = blend_rgba(
+                    fetch(r0 + x0[l]),
+                    fetch(r0 + x1[l]),
+                    fetch(r1 + x0[l]),
+                    fetch(r1 + x1[l]),
+                    fx[l],
+                    fy[l],
+                );
+            }
+            write_quad_into(out, q, Lane4::transpose4(px));
+        }
+    }
+    true
+}
+
+/// Batched 2D-array RGBA8 path: resolves the level window and storage once per batch.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_array_16_fast(
+    levels: &[MipLevel],
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    layer: &Lane16,
+    lod: Option<&Lane16>,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let max = levels.len().saturating_sub(1);
+    let Some((idx, filter)) = batch_lod_plan(state, max, lod, qm) else {
+        return false;
+    };
+    let Some(level) = levels.get(idx) else { return false };
+    let Some(base) = levels.first() else { return false };
+    let (w, h, layers) = (level.width, level.height, level.depth.max(1));
+    if w == 0 || h == 0 || layers == 0 || level.is_srgb() {
+        return false;
+    }
+    let TexelData::U8(bytes) = &level.data else { return false };
+    let Some(texels) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(layers as usize))
+    else {
+        return false;
+    };
+    let Some(len) = texels.checked_mul(4) else { return false };
+    let Some(bytes) = bytes.get(..len) else { return false };
+    let pixels = bytes.as_chunks::<4>().0;
+    if pixels.len() != texels {
+        return false;
+    }
+    let ws = TapRule::from_axis(axis_wrap(w, state.wrap_s));
+    let wt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
+    let wu = w as usize;
+    let layer_stride = wu.saturating_mul(h as usize);
+    let base_layers = base.depth.max(1);
+    for q in 0..4 {
+        if qm != 0xF && qm & (1 << q) == 0 {
+            continue;
+        }
+        if !sample_array_quad_into(
+            pixels,
+            wu,
+            base_layers,
+            layers,
+            layer_stride,
+            ws,
+            wt,
+            filter,
+            u.0[q],
+            v.0[q],
+            layer.0[q],
+            out,
+            q,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Samples one 3D level at `(s, t, r)`, with trilinear interpolation across `z`.
 #[allow(clippy::too_many_arguments)]
 fn sample_3d_level(
@@ -2927,6 +3064,239 @@ fn sample_3d_lane(
     }
 }
 
+/// Single `(level, filter)` an explicit or implicit LOD selects without a mip blend.
+#[inline(always)]
+fn single_lod_plan(
+    state: &SamplerState,
+    lod: f32,
+    max: usize,
+) -> Option<(usize, FilterMode)> {
+    let l = if lod.is_finite() { state.clamp_lod(lod).max(0.0) } else { 0.0 };
+    if l <= 0.0 {
+        return Some((0, state.mag_filter));
+    }
+    let l = l.min(max as f32);
+    match state.mip_filter {
+        MipFilterMode::None => Some((0, state.min_filter)),
+        MipFilterMode::Nearest => Some((nearest_level(l, max), state.min_filter)),
+        MipFilterMode::Linear => {
+            let lo = (l.floor() as usize).min(max);
+            let hi = (lo + 1).min(max);
+            (lo == hi || l == lo as f32).then_some((lo, state.min_filter))
+        }
+    }
+}
+
+/// The one `(level, filter)` every active lane selects, or `None` for divergent lanes.
+#[inline(never)]
+fn batch_lod_plan(
+    state: &SamplerState,
+    max: usize,
+    lod: Option<&Lane16>,
+    qm: u8,
+) -> Option<(usize, FilterMode)> {
+    let Some(l) = lod else {
+        return single_lod_plan(state, 0.0, max);
+    };
+    let mut plan = None;
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        for value in l.0[q].to_f32s() {
+            let p = single_lod_plan(state, value, max)?;
+            match plan {
+                Some(prev) if prev != p => return None,
+                _ => plan = Some(p),
+            }
+        }
+    }
+    plan
+}
+
+/// Samples one RGBA8 3D quad at a single level, writing `out[q]`; false for huge coords.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_3d_quad_into(
+    pixels: &[[u8; 4]],
+    w: usize,
+    h: usize,
+    pot: bool,
+    w_shift: u32,
+    plane_shift: u32,
+    rs: TapRule,
+    rt: TapRule,
+    rr: TapRule,
+    filter: FilterMode,
+    u: Lane4,
+    v: Lane4,
+    z: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let scale = Lane4::splat_f32(INV_255);
+    let plane_stride = w.saturating_mul(h);
+    let fetch = |index: usize| {
+        Lane4::from_u8x4(pixels.get(index).copied().unwrap_or([0; 4])).mul(scale)
+    };
+    let row_base = |yy: usize, zz: usize| {
+        if pot {
+            (zz << plane_shift) | (yy << w_shift)
+        } else {
+            zz * plane_stride + yy * w
+        }
+    };
+    match filter {
+        FilterMode::Nearest => {
+            let (Some(xs), Some(ys), Some(zs)) =
+                (nearest_rule_4(rs, u), nearest_rule_4(rt, v), nearest_rule_4(rr, z))
+            else {
+                return false;
+            };
+            let (xs, ys, zs) = (tap_array(xs), tap_array(ys), tap_array(zs));
+            let mut px = [Lane4::zero(); 4];
+            for l in 0..4 {
+                px[l] = fetch(row_base(ys[l], zs[l]) + xs[l]);
+            }
+            write_quad_into(out, q, Lane4::transpose4(px));
+        }
+        FilterMode::Linear => {
+            let Some(x) = fast_taps_rule(rs, u) else { return false };
+            let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
+            let Some(y) = fast_taps_rule(rt, v) else { return false };
+            let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
+            let Some(z) = fast_taps_rule(rr, z) else { return false };
+            let (z0, z1, fz) = (tap_array(z.0), tap_array(z.1), z.2.to_f32s());
+            let mut px = [Lane4::zero(); 4];
+            for l in 0..4 {
+                let r00 = row_base(y0[l], z0[l]);
+                let r10 = row_base(y1[l], z0[l]);
+                let r01 = row_base(y0[l], z1[l]);
+                let r11 = row_base(y1[l], z1[l]);
+                let lo = blend_rgba(
+                    fetch(r00 + x0[l]),
+                    fetch(r00 + x1[l]),
+                    fetch(r10 + x0[l]),
+                    fetch(r10 + x1[l]),
+                    fx[l],
+                    fy[l],
+                );
+                let hi = blend_rgba(
+                    fetch(r01 + x0[l]),
+                    fetch(r01 + x1[l]),
+                    fetch(r11 + x0[l]),
+                    fetch(r11 + x1[l]),
+                    fx[l],
+                    fy[l],
+                );
+                px[l] = lerp_lane4(lo, hi, fz[l]);
+            }
+            write_quad_into(out, q, Lane4::transpose4(px));
+        }
+    }
+    true
+}
+
+/// Batched 3D RGBA8 path: resolves the level window, storage and wrap rules once per batch.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_3d_batch_fast(
+    tex: &Texture,
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    w: &Lane16,
+    lod: Option<&Lane16>,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let Some((window, _)) = tex.level_window(0, state) else {
+        return false;
+    };
+    let max = window.len().saturating_sub(1);
+    let Some((idx, filter)) = batch_lod_plan(state, max, lod, qm) else {
+        return false;
+    };
+    let Some(level) = window.get(idx) else { return false };
+    let (lw, lh, ld) = (level.width, level.height, level.depth.max(1));
+    if lw == 0 || lh == 0 || ld == 0 || level.is_srgb() {
+        return false;
+    }
+    let TexelData::U8(bytes) = &level.data else { return false };
+    let Some(texels) = (lw as usize)
+        .checked_mul(lh as usize)
+        .and_then(|p| p.checked_mul(ld as usize))
+    else {
+        return false;
+    };
+    let Some(len) = texels.checked_mul(4) else { return false };
+    let Some(bytes) = bytes.get(..len) else { return false };
+    let pixels = bytes.as_chunks::<4>().0;
+    if pixels.len() != texels {
+        return false;
+    }
+    let rs = TapRule::from_axis(axis_wrap(lw, state.wrap_s));
+    let rt = TapRule::from_axis(axis_wrap(lh, state.wrap_t));
+    let rr = TapRule::from_axis(axis_wrap(ld, state.wrap_r));
+    let pot = lw.is_power_of_two() && lh.is_power_of_two() && ld.is_power_of_two();
+    let w_shift = lw.trailing_zeros();
+    let plane_shift = lh.trailing_zeros() + w_shift;
+    let (wu, hu) = (lw as usize, lh as usize);
+    for q in 0..4 {
+        if qm != 0xF && qm & (1 << q) == 0 {
+            continue;
+        }
+        if !sample_3d_quad_into(
+            pixels,
+            wu,
+            hu,
+            pot,
+            w_shift,
+            plane_shift,
+            rs,
+            rt,
+            rr,
+            filter,
+            u.0[q],
+            v.0[q],
+            w.0[q],
+            out,
+            q,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Cold per-lane 3D fallback for mip blends, sRGB, float storage and huge coordinates.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_3d_batch_scalar(
+    tex: &Texture,
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    w: &Lane16,
+    lod: Option<&Lane16>,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let us = u.0[q].to_f32s();
+        let vs = v.0[q].to_f32s();
+        let ws = w.0[q].to_f32s();
+        let lods = lod.map(|l| l.0[q].to_f32s());
+        for lane in 0..4 {
+            sample_3d_lane_into(tex, state, &us, &vs, &ws, lods.as_ref(), out, q, lane);
+        }
+    }
+}
+
 /// Decodes a `GL_TEXTURE_COMPARE_FUNC` and applies ES 3.0 §3.8.14 Table 3.21:
 /// the comparison is `D_ref op D_t`, so `ref_z` is the left operand and the
 /// stored depth the right one (`LEQUAL` is lit when `ref_z <= depth`).
@@ -2983,6 +3353,179 @@ fn sample_shadow_lane(
         let xi = wrap_nearest_bits(u_bits, w, state.wrap_s);
         let yi = wrap_nearest_bits(v_bits, h, state.wrap_t);
         compare_depth_bits(func, depth_at(xi, yi), ref_bits) as f32
+    }
+}
+
+/// Clamps a lane of reference depths the way `clamp_ref_bits` does.
+#[inline(always)]
+fn clamp_ref_lane(z: Lane4) -> Lane4 {
+    let zero = Lane4::zero();
+    let finite = z.eq(z).and(z.abs().le(Lane4::splat_f32(f32::MAX)));
+    let z = Lane4::select(finite, z, zero);
+    z.max(zero).min(Lane4::splat_f32(1.0))
+}
+
+/// `compare_pass` over four lanes as 1.0/0.0 values, keeping `D_ref op D_t`.
+#[inline(always)]
+fn shadow_compare_lane(func: u32, depth: Lane4, ref_z: Lane4) -> Lane4 {
+    let zero = Lane4::zero();
+    let one = Lane4::splat_f32(1.0);
+    let mask = match func {
+        0x0200 => return zero,
+        0x0201 => depth.gt(ref_z),
+        0x0202 => depth.eq(ref_z),
+        0x0203 => depth.ge(ref_z),
+        0x0204 => depth.lt(ref_z),
+        0x0205 => depth.ne(ref_z),
+        0x0206 => depth.le(ref_z),
+        _ => return one,
+    };
+    Lane4::select(mask, one, zero)
+}
+
+/// Stored depth source of a shadow level, matching `read_depth_bits` per texel.
+trait ShadowDepthSource: Copy {
+    fn at(&self, index: usize) -> f32;
+}
+
+/// Compact depth storage: one `f32` per texel.
+#[derive(Clone, Copy)]
+struct DepthSource<'a>(&'a [f32]);
+impl ShadowDepthSource for DepthSource<'_> {
+    #[inline(always)]
+    fn at(&self, index: usize) -> f32 {
+        self.0.get(index).copied().unwrap_or(0.0)
+    }
+}
+
+/// Expanded float storage: first channel of each RGBA texel.
+#[derive(Clone, Copy)]
+struct F32Source<'a>(&'a [f32]);
+impl ShadowDepthSource for F32Source<'_> {
+    #[inline(always)]
+    fn at(&self, index: usize) -> f32 {
+        let base = index * 4;
+        self.0.get(base..base + 4).map_or(0.0, |s| s[0])
+    }
+}
+
+/// Expanded RGBA8 storage: first channel normalized by 255.
+#[derive(Clone, Copy)]
+struct U8Source<'a>(&'a [u8]);
+impl ShadowDepthSource for U8Source<'_> {
+    #[inline(always)]
+    fn at(&self, index: usize) -> f32 {
+        let base = index * 4;
+        self.0.get(base..base + 4).map_or(0.0, |s| from_u8(s[0]))
+    }
+}
+
+/// Half-float storage: first channel of each RGBA texel.
+#[derive(Clone, Copy)]
+struct F16Source<'a>(&'a [u16]);
+impl ShadowDepthSource for F16Source<'_> {
+    #[inline(always)]
+    fn at(&self, index: usize) -> f32 {
+        let base = index * 4;
+        self.0.get(base..base + 4).map_or(0.0, |s| f16_to_f32(s[0]))
+    }
+}
+
+/// Batched `sampler2DShadow` kernel for one depth source, returning `None` for huge coords.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_shadow_4quads<S: ShadowDepthSource>(
+    src: S,
+    w: usize,
+    ws: TapRule,
+    wt: TapRule,
+    func: u32,
+    linear: bool,
+    u: &Lane16,
+    v: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Option<Lane16> {
+    let mut out = [Lane4::zero(); 4];
+    for q in 0..4 {
+        let refs = clamp_ref_lane(ref_z.0[q]);
+        let value = if linear {
+            let Some(x) = fast_taps_rule(ws, u.0[q]) else { return None };
+            let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2);
+            let Some(y) = fast_taps_rule(wt, v.0[q]) else { return None };
+            let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2);
+            let depth = |xs: [usize; 4], ys: [usize; 4]| {
+                Lane4::from_f32s(
+                    src.at(ys[0] * w + xs[0]),
+                    src.at(ys[1] * w + xs[1]),
+                    src.at(ys[2] * w + xs[2]),
+                    src.at(ys[3] * w + xs[3]),
+                )
+            };
+            let c00 = shadow_compare_lane(func, depth(x0, y0), refs);
+            let c10 = shadow_compare_lane(func, depth(x1, y0), refs);
+            let c01 = shadow_compare_lane(func, depth(x0, y1), refs);
+            let c11 = shadow_compare_lane(func, depth(x1, y1), refs);
+            let top = c00.add(c10.sub(c00).mul(fx));
+            let bot = c01.add(c11.sub(c01).mul(fx));
+            top.add(bot.sub(top).mul(fy))
+        } else {
+            let (Some(xs), Some(ys)) =
+                (nearest_rule_4(ws, u.0[q]), nearest_rule_4(wt, v.0[q]))
+            else {
+                return None;
+            };
+            let (xs, ys) = (tap_array(xs), tap_array(ys));
+            let d = Lane4::from_f32s(
+                src.at(ys[0] * w + xs[0]),
+                src.at(ys[1] * w + xs[1]),
+                src.at(ys[2] * w + xs[2]),
+                src.at(ys[3] * w + xs[3]),
+            );
+            shadow_compare_lane(func, d, refs)
+        };
+        let mask = active.0[q].ne(Lane4::zero());
+        out[q] = Lane4::select(mask, value, Lane4::zero());
+    }
+    Some(Lane16(out))
+}
+
+/// Batched shadow entry: resolves the window and depth source once per 16-lane batch.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_shadow_16_fast(
+    tex: &Texture,
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Option<Lane16> {
+    let (window, dims) = tex.level_window(0, state)?;
+    let level = window.first()?;
+    let (w, h) = dims;
+    if w == 0 || h == 0 {
+        return Some(Lane16([Lane4::zero(); 4]));
+    }
+    let func = if state.compare_mode == 0x884E { state.compare_func } else { 0x0203 };
+    let linear = state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
+    let ws = TapRule::from_axis(axis_wrap(w, state.wrap_s));
+    let wt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
+    let wu = w as usize;
+    match &level.data {
+        TexelData::Depth(d) => {
+            sample_shadow_4quads(DepthSource(d), wu, ws, wt, func, linear, u, v, ref_z, active)
+        }
+        TexelData::F32(d) => {
+            sample_shadow_4quads(F32Source(d), wu, ws, wt, func, linear, u, v, ref_z, active)
+        }
+        TexelData::U8(d) => {
+            sample_shadow_4quads(U8Source(d), wu, ws, wt, func, linear, u, v, ref_z, active)
+        }
+        TexelData::F16(d) => {
+            sample_shadow_4quads(F16Source(d), wu, ws, wt, func, linear, u, v, ref_z, active)
+        }
+        _ => None,
     }
 }
 
@@ -3061,6 +3604,24 @@ fn sample_2d_shadow_pair(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_2d_shadow_16_impl(
+    tex: &Texture,
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    ref_z: &Lane16,
+    active: &Lane16,
+) -> Lane16 {
+    if let Some(result) = sample_2d_shadow_16_fast(tex, state, u, v, ref_z, active) {
+        return result;
+    }
+    sample_2d_shadow_16_scalar(tex, state, u, v, ref_z, active)
+}
+
+/// Cold per-lane shadow fallback for compact formats and huge coordinates.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_shadow_16_scalar(
     tex: &Texture,
     state: &SamplerState,
     u: &Lane16,
@@ -4295,22 +4856,29 @@ impl<'a> BoundSamplers<'a> {
                     // `sample_array_lane` reads level 0 at `lod <= 0` and one level otherwise.
                     let level = if lod.is_none() || lod.is_some_and(|l| lod_le_zero(l, qm)) {
                         (state.min_lod <= 0.0).then_some((0, state.mag_filter))
-                    } else {
+                    } else if state.mip_filter != MipFilterMode::None {
                         lod.and_then(|l| uniform_integer_lod(l, qm, state, max))
                             .map(|i| (i, state.min_filter))
+                    } else {
+                        None
                     };
                     if let Some((idx, filter)) = level {
                         if let Some(level) = levels.get(idx) {
-                            if let Some(pixels) = array_layer_pixels(level, layer_i) {
-                                let (w, h) = (level.width, level.height);
-                                sample_u8_slice_4quads(
-                                    pixels, w, h, state, filter, u, v, qm, out,
-                                );
-                                return;
+                            if !level.is_srgb() {
+                                if let Some(pixels) = array_layer_pixels(level, layer_i) {
+                                    let (w, h) = (level.width, level.height);
+                                    sample_u8_slice_4quads(
+                                        pixels, w, h, state, filter, u, v, qm, out,
+                                    );
+                                    return;
+                                }
                             }
                         }
                     }
                 }
+            }
+            if sample_array_16_fast(levels, state, u, v, layer, lod, qm, out) {
+                return;
             }
         }
         for q in 0..4 {
@@ -4374,20 +4942,13 @@ impl<'a> BoundSamplers<'a> {
             fill_missing(active, out);
             return;
         };
-        for q in 0..4 {
-            if qm & (1 << q) == 0 {
-                continue;
-            }
-            let us = u.0[q].to_f32s();
-            let vs = v.0[q].to_f32s();
-            let ws = w.0[q].to_f32s();
-            let lods = lod.map(|l| l.0[q].to_f32s());
-            for lane in 0..4 {
-                sample_3d_lane_into(
-                    tex, state, &us, &vs, &ws, lods.as_ref(), out, q, lane,
-                );
-            }
+        if qm == 0 {
+            return;
         }
+        if sample_3d_batch_fast(tex, state, u, v, w, lod, qm, out) {
+            return;
+        }
+        sample_3d_batch_scalar(tex, state, u, v, w, lod, qm, out);
     }
 
     /// Exact `texelFetch` for a 2D array; out-of-range lanes read `[0, 0, 0, 0]`.
@@ -16426,6 +16987,644 @@ mod tests {
         assert!(bound.bind(0, &asym, greater));
         let flipped = shadow_at(&bound, 0.5, 0.5, 0.5);
         assert!((flipped - 0.25).abs() < 1e-6, "GREATER PCF = {flipped}");
+    }
+
+    fn gradient_3d(width: u32, height: u32, depth: u32) -> Texture {
+        let mut bytes = Vec::new();
+        for z in 0..depth {
+            for y in 0..height {
+                for x in 0..width {
+                    bytes.extend_from_slice(&[
+                        (x * 37 + y * 11 + z * 5) as u8,
+                        (x * 5 + y * 91 + z * 7) as u8,
+                        (x * 173 + y * 29 + z * 13) as u8,
+                        (x * 61 + y * 7 + z * 3 + 255) as u8,
+                    ]);
+                }
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex3D);
+        tex.upload_3d(
+            0,
+            width,
+            height,
+            depth,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("3d upload");
+        tex
+    }
+
+    /// Batched 3D RGBA8 sampling must match the per-lane reference across wraps and filters.
+    #[test]
+    fn sample_3d_16_fast_path_matches_per_lane_reference() {
+        let us = [
+            [-1.25f32, -0.0, 0.13, 0.5],
+            [0.87, 1.0, 2.3, 0.0],
+            [-0.7, 0.25, 1.0, 0.75],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.25, 0.5, 0.75, 0.125],
+        ];
+        let ws = [
+            [0.37f32, 0.81, -0.5, 1.7],
+            [0.0, 0.5, 1.0, 2.5],
+            [-1.1, 0.2, 0.9, 0.4],
+            [0.5, 0.25, 0.75, 0.125],
+        ];
+        let (u, v, w) = (lanes16(&us), lanes16(&vs), lanes16(&ws));
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge, WrapMode::MirroredRepeat];
+        let mut fast_hits = 0usize;
+        for (dw, dh, dd) in [(4u32, 4u32, 4u32), (5, 3, 2)] {
+            let tex = gradient_3d(dw, dh, dd);
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                for wrap_s in wraps {
+                    for wrap_t in wraps {
+                        for wrap_r in wraps {
+                            let state = SamplerState {
+                                min_filter: filter,
+                                mag_filter: filter,
+                                mip_filter: MipFilterMode::None,
+                                wrap_s,
+                                wrap_t,
+                                wrap_r,
+                                ..SamplerState::default()
+                            };
+                            let mut bound = BoundSamplers::new();
+                            assert!(bound.bind(0, &tex, state));
+                            let mut out = [Lane16::zero(); 4];
+                            bound.sample_3d_16(
+                                0,
+                                &u,
+                                &v,
+                                &w,
+                                &Lane16::all_ones(),
+                                &mut out,
+                            );
+                            let mut fast = [Lane16::zero(); 4];
+                            let fast_ok = sample_3d_batch_fast(
+                                &tex,
+                                &state,
+                                &u,
+                                &v,
+                                &w,
+                                None,
+                                0xF,
+                                &mut fast,
+                            );
+                            fast_hits += usize::from(fast_ok);
+                            let mirror = [wrap_s, wrap_t, wrap_r]
+                                .contains(&WrapMode::MirroredRepeat);
+                            let tol = if filter == FilterMode::Linear && mirror {
+                                1e-5
+                            } else {
+                                0.0
+                            };
+                            for q in 0..4 {
+                                for lane in 0..4 {
+                                    let want = sample_3d_lane(
+                                        &tex,
+                                        &state,
+                                        us[q][lane],
+                                        vs[q][lane],
+                                        ws[q][lane],
+                                        0.0,
+                                    );
+                                    for c in 0..4 {
+                                        let got = out[c].0[q].to_f32s()[lane];
+                                        let case = format!(
+                                            "{dw}x{dh}x{dd} {filter:?} {wrap_s:?} \
+                                             {wrap_t:?} {wrap_r:?} q{q} l{lane} c{c}"
+                                        );
+                                        assert_close(got, want[c], tol, &case);
+                                        if fast_ok {
+                                            let got_fast = fast[c].0[q].to_f32s()[lane];
+                                            assert_close(got_fast, want[c], tol, &case);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fast_hits > 0, "3D fast path never selected");
+    }
+
+    /// Explicit 3D LODs cover single-level plans, mip blends and divergent lane levels.
+    #[test]
+    fn sample_3d_lod_16_matches_per_lane_reference_for_mips_and_edge_lods() {
+        let mut tex = gradient_3d(4, 4, 4);
+        tex.generate_mipmaps();
+        let us = [
+            [0.13f32, 0.37, 0.61, 0.89],
+            [0.02, 0.51, 0.99, 0.25],
+            [-1.2, 1.7, 2.5, -3.9],
+            [0.5, 0.25, 0.75, 0.125],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.25, 0.5, 0.75, 0.125],
+        ];
+        let ws = [
+            [0.37f32, 0.81, -0.5, 1.7],
+            [0.0, 0.5, 1.0, 2.5],
+            [-1.1, 0.2, 0.9, 0.4],
+            [0.5, 0.25, 0.75, 0.125],
+        ];
+        let (u, v, w) = (lanes16(&us), lanes16(&vs), lanes16(&ws));
+        let lods = [
+            Lane16::splat_f32(0.0),
+            Lane16::splat_f32(1.0),
+            Lane16::splat_f32(1.5),
+            Lane16::from_array(core::array::from_fn(|i| (i % 4) as f32 * 0.5)),
+            Lane16::from_array(core::array::from_fn(|i| if i % 4 == 0 { f32::NAN } else { 1.2 })),
+        ];
+        for mip in [MipFilterMode::None, MipFilterMode::Nearest, MipFilterMode::Linear] {
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: mip,
+                    wrap_s: WrapMode::MirroredRepeat,
+                    wrap_t: WrapMode::ClampToEdge,
+                    wrap_r: WrapMode::Repeat,
+                    ..SamplerState::default()
+                };
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+                for lod in &lods {
+                    let mut out = [Lane16::zero(); 4];
+                    bound.sample_3d_lod_16(
+                        0,
+                        &u,
+                        &v,
+                        &w,
+                        lod,
+                        &Lane16::all_ones(),
+                        &mut out,
+                    );
+                    for q in 0..4 {
+                        for lane in 0..4 {
+                            let want = sample_3d_lane(
+                                &tex,
+                                &state,
+                                us[q][lane],
+                                vs[q][lane],
+                                ws[q][lane],
+                                lod.0[q].to_f32s()[lane],
+                            );
+                            for c in 0..4 {
+                                let got = out[c].0[q].to_f32s()[lane];
+                                let tol = if filter == FilterMode::Linear {
+                                    1e-5
+                                } else {
+                                    0.0
+                                };
+                                assert_close(
+                                    got,
+                                    want[c],
+                                    tol,
+                                    &format!("{mip:?} {filter:?} q{q} l{lane} c{c}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn gradient_array(width: u32, height: u32, layers: u32) -> Texture {
+        let mut bytes = Vec::new();
+        for z in 0..layers {
+            for y in 0..height {
+                for x in 0..width {
+                    bytes.extend_from_slice(&[
+                        (x * 37 + y * 11 + z * 5) as u8,
+                        (x * 5 + y * 91 + z * 7) as u8,
+                        (x * 173 + y * 29 + z * 13) as u8,
+                        (x * 61 + y * 7 + z * 3 + 255) as u8,
+                    ]);
+                }
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2DArray);
+        tex.upload_3d(
+            0,
+            width,
+            height,
+            layers,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("array upload");
+        tex
+    }
+
+    /// Mixed-layer array batches take the batched RGBA8 path and match the scalar reference.
+    #[test]
+    fn sample_array_16_fast_path_matches_per_lane_reference() {
+        let us = [
+            [-1.25f32, -0.0, 0.13, 0.5],
+            [0.87, 1.0, 2.3, 0.0],
+            [-0.7, 0.25, 1.0, 0.75],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.25, 0.5, 0.75, 0.125],
+        ];
+        let layers = lanes16(&[
+            [-1.0f32, 0.0, 1.5, 2.9],
+            [f32::NAN, f32::INFINITY, 0.49, 1.51],
+            [2.0, 0.5, 1.0, -3.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ]);
+        let (u, v) = (lanes16(&us), lanes16(&vs));
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge, WrapMode::MirroredRepeat];
+        let mut fast_hits = 0usize;
+        for (aw, ah, al) in [(4u32, 4u32, 3u32), (5, 3, 2)] {
+            let tex = gradient_array(aw, ah, al);
+            assert_eq!(uniform_array_layer(&layers, 0xF, al), None);
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                for wrap_s in wraps {
+                    for wrap_t in wraps {
+                        let state = SamplerState {
+                            min_filter: filter,
+                            mag_filter: filter,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s,
+                            wrap_t,
+                            ..SamplerState::default()
+                        };
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        let mut out = [Lane16::zero(); 4];
+                        bound.sample_2d_array_16(
+                            0,
+                            &u,
+                            &v,
+                            &layers,
+                            &Lane16::all_ones(),
+                            &mut out,
+                        );
+                        let (levels, _) = tex.level_window(0, &state).expect("window");
+                        let mut fast = [Lane16::zero(); 4];
+                        let fast_ok = sample_array_16_fast(
+                            levels,
+                            &state,
+                            &u,
+                            &v,
+                            &layers,
+                            None,
+                            0xF,
+                            &mut fast,
+                        );
+                        fast_hits += usize::from(fast_ok);
+                        let mirror =
+                            [wrap_s, wrap_t].contains(&WrapMode::MirroredRepeat);
+                        let tol = if filter == FilterMode::Linear && mirror {
+                            1e-5
+                        } else {
+                            0.0
+                        };
+                        for q in 0..4 {
+                            for lane in 0..4 {
+                                let want = sample_array_lane(
+                                    &tex,
+                                    &state,
+                                    us[q][lane],
+                                    vs[q][lane],
+                                    layers.0[q].to_f32s()[lane],
+                                    0.0,
+                                );
+                                for c in 0..4 {
+                                    let got = out[c].0[q].to_f32s()[lane];
+                                    let case = format!(
+                                        "{aw}x{ah}x{al} {filter:?} {wrap_s:?} \
+                                         {wrap_t:?} q{q} l{lane} c{c}"
+                                    );
+                                    assert_close(got, want[c], tol, &case);
+                                    if fast_ok {
+                                        let got_fast = fast[c].0[q].to_f32s()[lane];
+                                        assert_close(got_fast, want[c], tol, &case);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fast_hits > 0, "array fast path never selected");
+    }
+
+    /// Array explicit LODs and sRGB levels keep parity with the per-lane reference.
+    #[test]
+    fn sample_array_lod_16_matches_per_lane_reference_for_mips_and_srgb() {
+        let mut tex = gradient_array(4, 4, 3);
+        tex.generate_mipmaps();
+        let us = [
+            [0.13f32, 0.37, 0.61, 0.89],
+            [0.02, 0.51, 0.99, 0.25],
+            [-1.2, 1.7, 2.5, -3.9],
+            [0.5, 0.25, 0.75, 0.125],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.25, 0.5, 0.75, 0.125],
+        ];
+        let layers = lanes16(&[
+            [-1.0f32, 0.0, 1.5, 2.9],
+            [f32::NAN, f32::INFINITY, 0.49, 1.51],
+            [2.0, 0.5, 1.0, -3.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ]);
+        let (u, v) = (lanes16(&us), lanes16(&vs));
+        let lods = [
+            Lane16::splat_f32(0.0),
+            Lane16::splat_f32(1.0),
+            Lane16::splat_f32(1.5),
+            Lane16::from_array(core::array::from_fn(|i| (i % 4) as f32 * 0.5)),
+        ];
+        for mip in [MipFilterMode::None, MipFilterMode::Nearest, MipFilterMode::Linear] {
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: mip,
+                    wrap_s: WrapMode::Repeat,
+                    wrap_t: WrapMode::ClampToEdge,
+                    ..SamplerState::default()
+                };
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+                for lod in &lods {
+                    let mut out = [Lane16::zero(); 4];
+                    bound.sample_2d_array_lod_16(
+                        0,
+                        &u,
+                        &v,
+                        &layers,
+                        lod,
+                        &Lane16::all_ones(),
+                        &mut out,
+                    );
+                    for q in 0..4 {
+                        for lane in 0..4 {
+                            let want = sample_array_lane(
+                                &tex,
+                                &state,
+                                us[q][lane],
+                                vs[q][lane],
+                                layers.0[q].to_f32s()[lane],
+                                lod.0[q].to_f32s()[lane],
+                            );
+                            for c in 0..4 {
+                                let got = out[c].0[q].to_f32s()[lane];
+                                assert_close(
+                                    got,
+                                    want[c],
+                                    0.0,
+                                    &format!("{mip:?} {filter:?} q{q} l{lane} c{c}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut srgb = gradient_array(2, 2, 2);
+        srgb.faces[0][0].format = TexFormat::Srgb8Alpha8;
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &srgb, state));
+        let u2 = Lane16::splat_f32(0.25);
+        let v2 = Lane16::splat_f32(0.75);
+        let l2 = Lane16::splat_f32(1.0);
+        let mut out = [Lane16::zero(); 4];
+        bound.sample_2d_array_16(0, &u2, &v2, &l2, &Lane16::all_ones(), &mut out);
+        let want = sample_array_lane(&srgb, &state, 0.25, 0.75, 1.0, 0.0);
+        for c in 0..4 {
+            assert_close(
+                out[c].0[0].to_f32s()[0],
+                want[c],
+                0.0,
+                &format!("srgb channel {c}"),
+            );
+        }
+    }
+
+    fn gradient_depth(width: u32, height: u32) -> Texture {
+        let mut depths = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                depths.push(((x * 7 + y * 13) % 17) as f32 / 16.0);
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_depth_f32(0, 0, width, height, &depths).expect("depth");
+        tex
+    }
+
+    /// Batched shadow sampling matches the per-lane reference for all formats and wraps.
+    #[test]
+    fn sample_2d_shadow_16_fast_path_matches_per_lane_reference() {
+        let us = [
+            [-1.25f32, -0.0, 0.13, 0.5],
+            [0.87, 1.0, 2.3, 0.0],
+            [-0.7, 0.25, 1.0, 0.75],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.25, 0.5, 0.75, 0.125],
+        ];
+        let refs = [
+            [0.0f32, 0.25, 0.5, 0.75],
+            [1.0, -1.0, 2.0, 0.3],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.6],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let active = Lane16([
+            Lane4::all_ones(),
+            Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+            Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
+            Lane4::all_ones(),
+        ]);
+        let (u, v, rz) = (lanes16(&us), lanes16(&vs), lanes16(&refs));
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge, WrapMode::MirroredRepeat];
+        let funcs = [0x0200u32, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0206, 0x1234];
+        let mut textures = Vec::new();
+        for (w, h) in [(4u32, 4u32), (5, 3)] {
+            textures.push(gradient_depth(w, h));
+            let mut f32_tex = Texture::new(TextureTarget::Tex2D);
+            let mut floats = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let d = ((x * 7 + y * 13) % 17) as f32 / 16.0;
+                    floats.extend_from_slice(&[d, 0.0, 0.0, 1.0]);
+                }
+            }
+            f32_tex.upload_rgba32f(0, 0, w, h, &floats).expect("f32");
+            textures.push(f32_tex);
+            let mut u8_tex = Texture::new(TextureTarget::Tex2D);
+            let mut bytes = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let d = (((x * 7 + y * 13) % 17) * 255 / 16) as u8;
+                    bytes.extend_from_slice(&[d, 0, 0, 255]);
+                }
+            }
+            u8_tex
+                .upload_2d(
+                    0,
+                    0,
+                    w,
+                    h,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    Some(&bytes),
+                    UnpackParams::default(),
+                )
+                .expect("u8");
+            textures.push(u8_tex);
+        }
+        for tex in &textures {
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                for wrap_s in wraps {
+                    for wrap_t in wraps {
+                        let mirror =
+                            [wrap_s, wrap_t].contains(&WrapMode::MirroredRepeat);
+                        let tol = if filter == FilterMode::Linear && mirror {
+                            1e-5
+                        } else {
+                            0.0
+                        };
+                        for &func in &funcs {
+                            let state = SamplerState {
+                                min_filter: filter,
+                                mag_filter: filter,
+                                mip_filter: MipFilterMode::None,
+                                wrap_s,
+                                wrap_t,
+                                compare_mode: 0x884E,
+                                compare_func: func,
+                                ..SamplerState::default()
+                            };
+                            let mut bound = BoundSamplers::new();
+                            assert!(bound.bind(0, tex, state));
+                            let out = bound.sample_2d_shadow_16(
+                                0,
+                                &u,
+                                &v,
+                                &rz,
+                                &active,
+                            );
+                            let got = out.to_array();
+                            for q in 0..4 {
+                                for lane in 0..4 {
+                                    let is_active = lane_f32(active.0[q], lane) != 0.0;
+                                    let want = if is_active {
+                                        sample_shadow_lane(
+                                            tex,
+                                            &state,
+                                            lane_f32(u.0[q], lane).to_bits(),
+                                            lane_f32(v.0[q], lane).to_bits(),
+                                            lane_f32(rz.0[q], lane).to_bits(),
+                                        )
+                                    } else {
+                                        0.0
+                                    };
+                                    let idx = q * 4 + lane;
+                                    assert_close(
+                                        got[idx],
+                                        want,
+                                        tol,
+                                        &format!(
+                                            "{filter:?} {wrap_s:?} {wrap_t:?} {func:#x} \
+                                             q{q} l{lane}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Truncated float and byte texels read as zero like the scalar shadow reference.
+    #[test]
+    fn sample_2d_shadow_16_truncated_sources_match_scalar() {
+        for (format, data) in [
+            (TexFormat::Rgba32F, TexelData::F32(vec![0.25, 0.75, 0.5, 1.0, 0.1])),
+            (TexFormat::Rgba8, TexelData::U8(vec![64, 128, 192, 255, 32])),
+        ] {
+            let mut tex = Texture::new(TextureTarget::Tex2D);
+            tex.faces[0].push(MipLevel { width: 2, height: 2, depth: 1, format, data });
+            let state = SamplerState {
+                min_filter: FilterMode::Linear,
+                mag_filter: FilterMode::Linear,
+                wrap_s: WrapMode::ClampToEdge,
+                wrap_t: WrapMode::ClampToEdge,
+                compare_mode: 0x884E,
+                compare_func: 0x0203,
+                ..SamplerState::default()
+            };
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, state));
+            let u = lanes16(&[[0.25, 0.75, 0.25, 0.75]; 4]);
+            let v = lanes16(&[[0.25, 0.25, 0.75, 0.75]; 4]);
+            let rz = Lane16::splat_f32(0.5);
+            let active = Lane16::all_ones();
+            let out = bound.sample_2d_shadow_16(0, &u, &v, &rz, &active).to_array();
+            for q in 0..4 {
+                for lane in 0..4 {
+                    let want = sample_shadow_lane(
+                        &tex,
+                        &state,
+                        lane_f32(u.0[q], lane).to_bits(),
+                        lane_f32(v.0[q], lane).to_bits(),
+                        0.5f32.to_bits(),
+                    );
+                    assert_eq!(
+                        out[q * 4 + lane].to_bits(),
+                        want.to_bits(),
+                        "{format:?} q{q} l{lane}"
+                    );
+                }
+            }
+        }
     }
 
     /// A single layer for the whole batch takes the 16-wide kernel and must match the per-lane
