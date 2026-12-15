@@ -7,8 +7,6 @@
 //! `main` through the shared `Builder`. User functions, including overloads and `out`/`inout`
 //! parameters, are inlined at each call, so recursion is rejected.
 
-use std::collections::{HashMap, HashSet};
-
 use crate::shader::builtins::SamplerKind;
 use crate::shader::codegen::{Arith, Binding, Builder, Cmp, Kind, Origin, Place, Ty, Val};
 use crate::shader::ir::{
@@ -16,7 +14,7 @@ use crate::shader::ir::{
     ShaderStage, UniformDesc, VaryingDesc, MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS, MAX_SAMPLERS,
     MAX_VARYING_SLOTS,
 };
-use crate::shader::lex::{describe, lex, Cursor, Tok};
+use crate::shader::lex::{describe, lex_into, Cursor, Tok, Tokens};
 use crate::shader::preprocess::{declared_version, preprocess};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,7 +36,7 @@ pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawSha
     };
     let number = if version == Version::Essl300 { 300 } else { 100 };
     let text = preprocess(src, number)?;
-    let toks = lex(&text)?;
+    let toks = lex_sized(&text)?;
     let mut c = Compiler::new(Cursor::new(toks), version, stage);
     match c.program() {
         Ok(()) => {
@@ -49,11 +47,31 @@ pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawSha
     }
 }
 
+/// GLSL averages about three source bytes per token; the cap keeps huge preprocessed
+/// sources from over-reserving.
+const TOKEN_BYTES_PER_TOK: usize = 3;
+const MAX_TOKEN_RESERVE: usize = 8192;
+
+/// Lexes like `lex`, but pre-sizes the token vectors from the source length.
+fn lex_sized(src: &str) -> Result<Tokens, String> {
+    let reserve = (src.len() / TOKEN_BYTES_PER_TOK).min(MAX_TOKEN_RESERVE);
+    let mut out = Tokens::default();
+    out.toks.reserve(reserve);
+    out.lines.reserve(reserve);
+    lex_into(src, 1, &mut out)?;
+    let line = out.lines.last().copied().unwrap_or(1);
+    out.push(Tok::Eof, line);
+    Ok(out)
+}
+
 /// Inlined calls nest at most this deep; GLSL ES has no recursion.
 const MAX_CALL_DEPTH: usize = 32;
 
 /// Nested statements and expressions stop here, so a pathological source fails cleanly.
 const MAX_PARSE_DEPTH: usize = 128;
+
+/// Callee names up to this length are copied to the stack instead of the heap.
+const MAX_STACK_IDENT: usize = 24;
 
 /// Largest array length a declaration or constructor may request.
 const MAX_ARRAY_LEN: u32 = 4096;
@@ -160,12 +178,37 @@ pub(crate) enum ArraySuffix {
     Unsized,
 }
 
+/// Builtin identifiers mentioned anywhere in the token stream.
+#[derive(Default)]
+struct BuiltinUses {
+    point_size: bool,
+    vertex_id: bool,
+    instance_id: bool,
+    frag_coord: bool,
+    front_facing: bool,
+    point_coord: bool,
+    frag_depth: bool,
+    frag_depth_ext: bool,
+    max_vertex_attribs: bool,
+    max_texture_image_units: bool,
+    max_combined_texture_image_units: bool,
+    max_draw_buffers: bool,
+    max_vertex_uniform_vectors: bool,
+    max_fragment_uniform_vectors: bool,
+    max_varying_vectors: bool,
+    depth_range: bool,
+    /// Constant indices written through `gl_FragData[i]`.
+    frag_data: Vec<usize>,
+    /// Index of the closing `Tok::Eof`.
+    token_end: usize,
+}
+
 pub(crate) struct Compiler {
     pub toks: Cursor,
     pub b: Builder,
     pub version: Version,
     pub stage: ShaderStage,
-    pub functions: HashMap<String, Vec<Function>>,
+    pub functions: Vec<(String, Vec<Function>)>,
     pub frames: Vec<Frame>,
     pub loops: Vec<LoopFrame>,
     /// Loops and switches in lexical order, for `break` target resolution.
@@ -180,7 +223,7 @@ pub(crate) struct Compiler {
     pub uniform_f32: u16,
     pub sampler_count: u8,
     /// Sampler uniforms: name -> (first texture unit, kind, reflection type, array length).
-    pub samplers: HashMap<String, SamplerBinding>,
+    pub samplers: Vec<(String, SamplerBinding)>,
     pub uses_discard: bool,
     /// Fragment color outputs: variable name and first `StoreOutput` slot.
     pub color_out: Vec<(String, u16)>,
@@ -197,8 +240,8 @@ pub(crate) struct Compiler {
     pub frag_depth: Option<u16>,
     /// True when the fragment stage writes `gl_FragDepth` / `gl_FragDepthEXT`.
     pub writes_frag_depth: bool,
-    /// Registers that hold a `uint` / `uvec*` value, so `>>` lowers to `BitOp::UShr`.
-    pub unsigned: HashSet<u16>,
+    /// Bitset of registers that hold a `uint` / `uvec*` value, so `>>` lowers to `BitOp::UShr`.
+    pub unsigned: Vec<u64>,
     /// Current statement/expression nesting, capped at `MAX_PARSE_DEPTH`.
     depth: usize,
     /// Body tokens times trips the remaining unrolled loops may still compile.
@@ -212,22 +255,22 @@ impl Compiler {
             b: Builder::new(),
             version,
             stage,
-            functions: HashMap::with_capacity(4),
+            functions: Vec::with_capacity(4),
             frames: Vec::new(),
             loops: Vec::new(),
             break_stack: Vec::new(),
             switch_frames: Vec::new(),
             cleared: Vec::new(),
-            attribs: Vec::with_capacity(4),
+            attribs: Vec::new(),
             uniforms: Vec::with_capacity(8),
-            varyings: Vec::with_capacity(4),
+            varyings: Vec::new(),
             uniform_f32: 0,
             sampler_count: 0,
-            samplers: HashMap::with_capacity(4),
+            samplers: Vec::new(),
             uses_discard: false,
             color_out: Vec::new(),
             frag_data: Vec::new(),
-            varying_out: Vec::with_capacity(4),
+            varying_out: Vec::new(),
             attrib_index: 0,
             varying_slots: 0,
             point_size: false,
@@ -235,7 +278,7 @@ impl Compiler {
             frag_coord: false,
             frag_depth: None,
             writes_frag_depth: false,
-            unsigned: HashSet::new(),
+            unsigned: Vec::new(),
             depth: 0,
             unroll_tokens_remaining: UNROLL_TOKEN_BUDGET,
         }
@@ -272,7 +315,13 @@ impl Compiler {
     }
 
     fn mark_unsigned(&mut self, v: &Val) {
-        self.unsigned.extend(v.lanes().iter().copied());
+        for &r in v.lanes() {
+            let word = usize::from(r) >> 6;
+            if word >= self.unsigned.len() {
+                self.unsigned.resize(word + 1, 0);
+            }
+            self.unsigned[word] |= 1u64 << (r & 63);
+        }
     }
 
     /// Tags `v` only when it owns fresh registers: a constant is shared by bit pattern with
@@ -284,13 +333,50 @@ impl Compiler {
     }
 
     fn clear_unsigned(&mut self, v: &Val) {
-        for r in v.lanes() {
-            self.unsigned.remove(r);
+        for &r in v.lanes() {
+            if let Some(word) = self.unsigned.get_mut(usize::from(r) >> 6) {
+                *word &= !(1u64 << (r & 63));
+            }
         }
     }
 
     fn is_unsigned(&self, v: &Val) -> bool {
-        v.lanes().iter().all(|r| self.unsigned.contains(r))
+        v.lanes().iter().all(|&r| {
+            self.unsigned
+                .get(usize::from(r) >> 6)
+                .is_some_and(|word| (word >> (r & 63)) & 1 != 0)
+        })
+    }
+
+    /// Advances past a non-Eof token without cloning it.
+    fn advance(&mut self) {
+        self.toks.pos += 1;
+    }
+
+    /// `Cursor::skip_balanced` without cloning every token it walks.
+    fn skip_balanced_toks(&mut self, open: &Tok, close: &Tok) -> Result<usize, String> {
+        if *self.toks.peek() != *open {
+            return Err(format!("expected {}, found {}", describe(open), describe(self.toks.peek())));
+        }
+        let mut i = self.toks.pos + 1;
+        let mut depth = 1;
+        loop {
+            let t = self.toks.tok(i);
+            if *t == Tok::Eof {
+                self.toks.pos = i;
+                return Err(format!("unclosed {}", describe(open)));
+            }
+            if *t == *open {
+                depth += 1;
+            } else if *t == *close {
+                depth -= 1;
+                if depth == 0 {
+                    self.toks.pos = i + 1;
+                    return Ok(i);
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Tags a freshly computed integer result whose GLSL type follows an unsigned operand, so
@@ -351,31 +437,44 @@ impl Compiler {
 
     /// Fragment inputs that appear only in their declaration are not statically used, so
     /// GLSL ES 1.00 §4.3.5 and 3.00 §4.3.4 let them link without a matching vertex output.
-    fn active_varyings(&self) -> Vec<VaryingDesc> {
+    fn active_varyings(&mut self) -> Vec<VaryingDesc> {
         if self.stage != ShaderStage::Fragment {
-            return self.varyings.clone();
+            return std::mem::take(&mut self.varyings);
         }
         if self.varyings.is_empty() {
             return Vec::new();
         }
-        let names: HashSet<&str> = self.varyings.iter().map(|v| v.name.as_str()).collect();
-        let mut counts: HashMap<&str, usize> = HashMap::with_capacity(names.len());
+        // Typical shaders fit the fixed array; larger declarations fall back to a `Vec`.
+        let mut stack_counts = [0u32; MAX_VARYING_SLOTS];
+        let mut heap_counts = Vec::new();
+        let counts: &mut [u32] = if self.varyings.len() <= MAX_VARYING_SLOTS {
+            &mut stack_counts[..self.varyings.len()]
+        } else {
+            heap_counts.resize(self.varyings.len(), 0);
+            &mut heap_counts[..]
+        };
         let mut i = 0;
         loop {
             match self.toks.tok(i) {
                 Tok::Eof => break,
-                Tok::Ident(s) if names.contains(s.as_str()) => {
-                    *counts.entry(s.as_str()).or_insert(0) += 1;
+                Tok::Ident(s) => {
+                    for (v, count) in self.varyings.iter().zip(counts.iter_mut()) {
+                        if v.name == *s {
+                            *count += 1;
+                        }
+                    }
                 }
                 _ => {}
             }
             i += 1;
         }
-        self.varyings
-            .iter()
-            .filter(|v| counts.get(v.name.as_str()).copied().unwrap_or(0) > 1)
-            .cloned()
-            .collect()
+        let mut active = Vec::with_capacity(self.varyings.len());
+        for (v, count) in self.varyings.drain(..).zip(counts.iter()) {
+            if *count > 1 {
+                active.push(v);
+            }
+        }
+        active
     }
 
     fn color_output_count(&self) -> u8 {
@@ -385,7 +484,29 @@ impl Compiler {
     }
 
     pub(crate) fn find_function(&self, name: &str, params: usize) -> Option<Function> {
-        self.functions.get(name)?.iter().find(|f| f.params.len() == params).cloned()
+        self.function_overloads(name)?.iter().find(|f| f.params.len() == params).cloned()
+    }
+
+    fn function_overloads(&self, name: &str) -> Option<&[Function]> {
+        self.functions.iter().find(|(n, _)| n == name).map(|(_, fs)| fs.as_slice())
+    }
+
+    fn find_sampler(&self, name: &str) -> Option<SamplerBinding> {
+        self.samplers.iter().find(|(n, _)| n == name).map(|(_, binding)| *binding)
+    }
+
+    /// Replaces an existing sampler binding of `name` and returns it, or pushes a new one.
+    fn set_sampler(&mut self, name: String, binding: SamplerBinding) -> Option<SamplerBinding> {
+        if let Some((_, existing)) = self.samplers.iter_mut().find(|(n, _)| *n == name) {
+            return Some(std::mem::replace(existing, binding));
+        }
+        self.samplers.push((name, binding));
+        None
+    }
+
+    fn remove_sampler(&mut self, name: &str) -> Option<SamplerBinding> {
+        let index = self.samplers.iter().position(|(n, _)| n == name)?;
+        Some(self.samplers.remove(index).1)
     }
 
     // -- Top-level collection ---------------------------------------------------------------
@@ -404,8 +525,8 @@ impl Compiler {
             let start = self.toks.pos;
             let quals = self.qualifiers()?;
             if quals.invariant && matches!(self.toks.peek(), Tok::Ident(_)) && *self.toks.peek_at(1) == Tok::Semi {
-                self.toks.bump();
-                self.toks.bump();
+                self.advance();
+                self.advance();
                 continue;
             }
             if self.toks.is_ident("struct") {
@@ -416,38 +537,55 @@ impl Compiler {
                 self.uniform_block(&quals)?;
                 continue;
             }
-            let type_name = self.toks.expect_ident()?;
-            if let Some(kind) = sampler_kind(&type_name) {
+            let mut type_buf = [0u8; MAX_STACK_IDENT];
+            let type_owned;
+            let type_name: &str = match self.toks.peek() {
+                Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
+                    let len = s.len();
+                    type_buf[..len].copy_from_slice(s.as_bytes());
+                    self.advance();
+                    match std::str::from_utf8(&type_buf[..len]) {
+                        Ok(word) => word,
+                        Err(_) => unreachable!(),
+                    }
+                }
+                Tok::Ident(_) => {
+                    type_owned = self.toks.expect_ident()?;
+                    &type_owned
+                }
+                _ => return self.toks.expect_ident().map(|_| ()),
+            };
+            if let Some(kind) = sampler_kind(type_name) {
                 if !quals.uniform {
                     return Err(format!("'{type_name}' can only be a uniform"));
                 }
                 if sampler_requires_es3(kind) {
-                    self.require_es3_sampler(&type_name)?;
+                    self.require_es3_sampler(type_name)?;
                 }
                 self.sampler_uniform_declaration(kind)?;
                 continue;
             }
-            let ty = if type_name == "void" { None } else { Some(self.type_named(&type_name)?) };
+            let ty = if type_name == "void" { None } else { Some(self.type_named(type_name)?) };
             if matches!(self.toks.peek(), Tok::Ident(_)) && *self.toks.peek_at(1) == Tok::LParen {
-                self.function(ty, Self::is_unsigned_name(&type_name))?;
+                self.function(ty, Self::is_unsigned_name(type_name))?;
                 continue;
             }
             let ty = ty.ok_or("variables cannot be void")?;
             if quals.uniform {
-                self.uniform_declaration(&type_name, &ty, &quals)?;
+                self.uniform_declaration(type_name, &ty, &quals)?;
             } else if quals.attribute || (quals.input && self.stage == ShaderStage::Vertex) {
                 self.require_es1_only_attribute()?;
-                self.attribute_declaration(&type_name, &ty, &quals)?;
+                self.attribute_declaration(type_name, &ty, &quals)?;
             } else if (quals.varying && self.stage == ShaderStage::Vertex)
                 || (quals.output && self.stage == ShaderStage::Vertex)
             {
-                self.varying_out_declaration(&type_name, &ty, &quals)?;
+                self.varying_out_declaration(type_name, &ty, &quals)?;
             } else if (quals.varying && self.stage == ShaderStage::Fragment)
                 || (quals.input && self.stage == ShaderStage::Fragment)
             {
-                self.varying_in_declaration(&type_name, &ty, &quals)?;
+                self.varying_in_declaration(type_name, &ty, &quals)?;
             } else if quals.output && self.stage == ShaderStage::Fragment {
-                self.color_output_declaration(&type_name, &ty, &quals)?;
+                self.color_output_declaration(type_name, &ty, &quals)?;
             } else {
                 self.toks.pos = start;
                 self.declaration()?;
@@ -469,7 +607,7 @@ impl Compiler {
         self.toks.expect(&Tok::LParen)?;
         let mut params = Vec::new();
         if self.toks.is_ident("void") && *self.toks.peek_at(1) == Tok::RParen {
-            self.toks.bump();
+            self.advance();
         }
         while *self.toks.peek() != Tok::RParen && !self.toks.at_end() {
             let mut qual = ParamQual::In;
@@ -480,13 +618,30 @@ impl Compiler {
                     Tok::Ident(q) if matches!(q.as_str(), "in" | "const" | "highp" | "mediump" | "lowp") => {}
                     _ => break,
                 }
-                self.toks.bump();
+                self.advance();
             }
-            let type_name = self.toks.expect_ident()?;
-            let sampler = sampler_kind(&type_name);
+            let mut type_buf = [0u8; MAX_STACK_IDENT];
+            let type_owned;
+            let type_name: &str = match self.toks.peek() {
+                Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
+                    let len = s.len();
+                    type_buf[..len].copy_from_slice(s.as_bytes());
+                    self.advance();
+                    match std::str::from_utf8(&type_buf[..len]) {
+                        Ok(word) => word,
+                        Err(_) => unreachable!(),
+                    }
+                }
+                Tok::Ident(_) => {
+                    type_owned = self.toks.expect_ident()?;
+                    &type_owned
+                }
+                _ => return self.toks.expect_ident().map(|_| ()),
+            };
+            let sampler = sampler_kind(type_name);
             if let Some(kind) = sampler {
                 if sampler_requires_es3(kind) {
-                    self.require_es3_sampler(&type_name)?;
+                    self.require_es3_sampler(type_name)?;
                 }
             }
             if sampler.is_some() && qual != ParamQual::In {
@@ -495,14 +650,14 @@ impl Compiler {
             if sampler.is_some() && *self.toks.peek() == Tok::LBracket {
                 return Err(format!("a '{type_name}' parameter cannot be an array"));
             }
-            let ty = if sampler.is_some() { Ty::INT } else { self.type_named(&type_name)? };
+            let ty = if sampler.is_some() { Ty::INT } else { self.type_named(type_name)? };
             let ty = self.with_array(ty)?;
             let name = match self.toks.peek() {
                 Tok::Ident(_) => self.toks.expect_ident()?,
                 _ => String::new(),
             };
             let ty = self.with_array(ty)?;
-            let unsigned = Self::is_unsigned_name(&type_name);
+            let unsigned = Self::is_unsigned_name(type_name);
             params.push(Param { name, ty, qual, sampler, unsigned });
             if !self.toks.eat(&Tok::Comma) {
                 break;
@@ -513,11 +668,14 @@ impl Compiler {
             return Ok(()); // a prototype
         }
         let body = self.toks.pos;
-        let end = self.toks.skip_balanced(&Tok::LBrace, &Tok::RBrace)?;
-        self.functions
-            .entry(name.clone())
-            .or_default()
-            .push(Function { name, ret, ret_unsigned, params, body, end });
+        let end = self.skip_balanced_toks(&Tok::LBrace, &Tok::RBrace)?;
+        let key = name.clone();
+        let f = Function { name, ret, ret_unsigned, params, body, end };
+        if let Some((_, overloads)) = self.functions.iter_mut().find(|(n, _)| *n == key) {
+            overloads.push(f);
+        } else {
+            self.functions.push((key, vec![f]));
+        }
         Ok(())
     }
 
@@ -790,7 +948,7 @@ impl Compiler {
         let count = u8::try_from(len).map_err(|_| format!("sampler array '{name}' is too large"))?;
         self.sampler_count = self.sampler_count.checked_add(count).ok_or("too many samplers")?;
         let gl = sampler_gl_type(kind);
-        self.samplers.insert(name.to_string(), (slot, kind, gl, len));
+        self.set_sampler(name.to_string(), (slot, kind, gl, len));
         self.uniforms.push(UniformDesc {
             name: name.to_string(),
             ty: gl,
@@ -939,7 +1097,8 @@ impl Compiler {
     // -- Builtins ---------------------------------------------------------------------------
 
     fn predeclare(&mut self) -> Result<(), String> {
-        self.predeclare_builtin_constants()?;
+        let mut uses = self.scan_builtin_uses();
+        self.predeclare_builtin_constants(&uses)?;
         match self.stage {
             ShaderStage::Vertex => {
                 let pos = self.b.alloc(&Ty::vec(4));
@@ -951,33 +1110,38 @@ impl Compiler {
                     self.b.emit(Op::Mov { dst, src });
                 }
                 self.b.bind("gl_Position".into(), Binding { val: pos, mutable: true, depth: 0 });
-                if self.uses_ident("gl_PointSize") {
+                if uses.point_size {
                     self.point_size = true;
                     let size = self.b.alloc(&Ty::FLOAT);
                     self.b.bind("gl_PointSize".into(), Binding { val: size, mutable: true, depth: 0 });
                 }
-                if self.uses_ident("gl_VertexID") {
+                if uses.vertex_id {
                     let v = self.b.load_builtin(builtin_id::VERTEX_ID);
                     self.b.declare("gl_VertexID".into(), v.retyped(Ty::INT), false);
                 }
-                if self.uses_ident("gl_InstanceID") {
+                if uses.instance_id {
                     let v = self.b.load_builtin(builtin_id::INSTANCE_ID);
                     self.b.declare("gl_InstanceID".into(), v.retyped(Ty::INT), false);
                 }
             }
             ShaderStage::Fragment => {
-                if self.uses_ident("gl_FragCoord") {
+                if uses.frag_coord {
                     self.frag_coord = true;
-                    let lanes: Vec<Val> = (0..4).map(|i| self.b.load_builtin(builtin_id::FRAG_COORD_X + i as u8)).collect();
+                    let lanes = [
+                        self.b.load_builtin(builtin_id::FRAG_COORD_X),
+                        self.b.load_builtin(builtin_id::FRAG_COORD_Y),
+                        self.b.load_builtin(builtin_id::FRAG_COORD_Z),
+                        self.b.load_builtin(builtin_id::FRAG_COORD_W),
+                    ];
                     let coord = self.b.join(&Ty::vec(4), &lanes)?;
                     self.b.declare("gl_FragCoord".into(), coord, false);
                 }
-                if self.uses_ident("gl_FrontFacing") {
+                if uses.front_facing {
                     let v = self.b.load_builtin(builtin_id::FRONT_FACING);
                     let v = self.b.convert(&v, Kind::Bool);
                     self.b.declare("gl_FrontFacing".into(), v, false);
                 }
-                if self.uses_ident("gl_PointCoord") {
+                if uses.point_coord {
                     let x = self.b.load_builtin(builtin_id::POINT_COORD_X);
                     let y = self.b.load_builtin(builtin_id::POINT_COORD_Y);
                     let coord = self.b.join(&Ty::vec(2), &[x, y])?;
@@ -985,8 +1149,12 @@ impl Compiler {
                 }
                 // `gl_FragDepth` (ES 3.00) and `gl_FragDepthEXT` (`EXT_frag_depth`) are the same
                 // write-only float output, stored to `frag_out::DEPTH` when `main` exits.
-                for name in ["gl_FragDepth", "gl_FragDepthEXT"] {
-                    if !self.writes_ident(name) {
+                let depth_names = [
+                    ("gl_FragDepth", uses.frag_depth),
+                    ("gl_FragDepthEXT", uses.frag_depth_ext),
+                ];
+                for (name, present) in depth_names {
+                    if !present || !self.may_write(0, uses.token_end, name) {
                         continue;
                     }
                     let reg = match self.frag_depth {
@@ -1001,7 +1169,9 @@ impl Compiler {
                     let value = self.b.scalar_at(reg);
                     self.b.bind(name.to_string(), Binding { val: value, mutable: true, depth: 0 });
                 }
-                let frag_data = self.scan_frag_data();
+                let mut frag_data = std::mem::take(&mut uses.frag_data);
+                frag_data.sort_unstable();
+                frag_data.dedup();
                 if frag_data.is_empty() && self.color_out.is_empty() && self.version == Version::Essl100 {
                     let out = self.b.alloc(&Ty::vec(4));
                     self.b.bind("gl_FragColor".into(), Binding { val: out, mutable: true, depth: 0 });
@@ -1018,23 +1188,27 @@ impl Compiler {
     }
 
     /// Declares the ES 3.00 implementation limits and `gl_DepthRange` when the source uses them.
-    fn predeclare_builtin_constants(&mut self) -> Result<(), String> {
+    fn predeclare_builtin_constants(&mut self, uses: &BuiltinUses) -> Result<(), String> {
         let limits = [
-            ("gl_MaxVertexAttribs", (MAX_ATTRIB_SLOTS / 4) as f32),
-            ("gl_MaxTextureImageUnits", MAX_SAMPLERS as f32),
-            ("gl_MaxCombinedTextureImageUnits", MAX_SAMPLERS as f32),
-            ("gl_MaxDrawBuffers", MAX_MRT_OUTPUTS as f32),
-            ("gl_MaxVertexUniformVectors", 256.0),
-            ("gl_MaxFragmentUniformVectors", 224.0),
-            ("gl_MaxVaryingVectors", (MAX_VARYING_SLOTS / 4) as f32),
+            ("gl_MaxVertexAttribs", (MAX_ATTRIB_SLOTS / 4) as f32, uses.max_vertex_attribs),
+            ("gl_MaxTextureImageUnits", MAX_SAMPLERS as f32, uses.max_texture_image_units),
+            (
+                "gl_MaxCombinedTextureImageUnits",
+                MAX_SAMPLERS as f32,
+                uses.max_combined_texture_image_units,
+            ),
+            ("gl_MaxDrawBuffers", MAX_MRT_OUTPUTS as f32, uses.max_draw_buffers),
+            ("gl_MaxVertexUniformVectors", 256.0, uses.max_vertex_uniform_vectors),
+            ("gl_MaxFragmentUniformVectors", 224.0, uses.max_fragment_uniform_vectors),
+            ("gl_MaxVaryingVectors", (MAX_VARYING_SLOTS / 4) as f32, uses.max_varying_vectors),
         ];
-        for (name, value) in limits {
-            if self.uses_ident(name) {
+        for (name, value, used) in limits {
+            if used {
                 let v = self.b.constant(Kind::Int, value);
                 self.b.declare(name.to_string(), v, false);
             }
         }
-        if self.uses_ident("gl_DepthRange") {
+        if uses.depth_range {
             let ty = match self.b.struct_named("gl_DepthRangeParameters") {
                 Some(ty) => ty,
                 None => self.b.define_struct(
@@ -1056,40 +1230,44 @@ impl Compiler {
         Ok(())
     }
 
-    fn uses_ident(&self, name: &str) -> bool {
-        (0..)
-            .map(|i| self.toks.tok(i))
-            .take_while(|t| **t != Tok::Eof)
-            .any(|t| matches!(t, Tok::Ident(s) if s == name))
-    }
-
-    /// True when the source assigns `name` anywhere, including `++`/`--` and `out` arguments.
-    fn writes_ident(&self, name: &str) -> bool {
-        let end = (0..).take_while(|&i| *self.toks.tok(i) != Tok::Eof).count();
-        self.may_write(0, end, name)
-    }
-
-    /// The constant indices of `gl_FragData[i]` the source writes.
-    fn scan_frag_data(&self) -> Vec<usize> {
-        let index_at = |i: usize| match (self.toks.tok(i + 1), self.toks.tok(i + 2)) {
-            (Tok::LBracket, Tok::Int(n)) => Some(*n as usize),
-            _ => None,
-        };
-        let mut out = Vec::new();
-        for i in 0.. {
+    /// Collects builtin identifiers, `gl_FragData` indices and the token end in one pass.
+    fn scan_builtin_uses(&self) -> BuiltinUses {
+        let mut uses = BuiltinUses::default();
+        let mut i = 0;
+        loop {
             match self.toks.tok(i) {
-                Tok::Eof => break,
-                Tok::Ident(s) if s == "gl_FragData" => {
-                    if let Some(n) = index_at(i) {
-                        out.push(n);
-                    }
+                Tok::Eof => {
+                    uses.token_end = i;
+                    return uses;
                 }
+                Tok::Ident(s) => match s.as_str() {
+                    "gl_PointSize" => uses.point_size = true,
+                    "gl_VertexID" => uses.vertex_id = true,
+                    "gl_InstanceID" => uses.instance_id = true,
+                    "gl_FragCoord" => uses.frag_coord = true,
+                    "gl_FrontFacing" => uses.front_facing = true,
+                    "gl_PointCoord" => uses.point_coord = true,
+                    "gl_FragDepth" => uses.frag_depth = true,
+                    "gl_FragDepthEXT" => uses.frag_depth_ext = true,
+                    "gl_MaxVertexAttribs" => uses.max_vertex_attribs = true,
+                    "gl_MaxTextureImageUnits" => uses.max_texture_image_units = true,
+                    "gl_MaxCombinedTextureImageUnits" => uses.max_combined_texture_image_units = true,
+                    "gl_MaxDrawBuffers" => uses.max_draw_buffers = true,
+                    "gl_MaxVertexUniformVectors" => uses.max_vertex_uniform_vectors = true,
+                    "gl_MaxFragmentUniformVectors" => uses.max_fragment_uniform_vectors = true,
+                    "gl_MaxVaryingVectors" => uses.max_varying_vectors = true,
+                    "gl_DepthRange" => uses.depth_range = true,
+                    "gl_FragData" => {
+                        if let (Tok::LBracket, Tok::Int(n)) = (self.toks.tok(i + 1), self.toks.tok(i + 2)) {
+                            uses.frag_data.push(*n as usize);
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
+            i += 1;
         }
-        out.sort_unstable();
-        out.dedup();
-        out
     }
 
     fn store_stage_outputs(&mut self) -> Result<(), String> {
@@ -1140,7 +1318,7 @@ impl Compiler {
     // -- Declarations and qualifiers --------------------------------------------------------
 
     pub(crate) fn struct_declaration(&mut self) -> Result<(), String> {
-        self.toks.bump();
+        self.advance();
         let name = self.toks.expect_ident()?;
         self.toks.expect(&Tok::LBrace)?;
         let mut fields = Vec::new();
@@ -1221,34 +1399,34 @@ impl Compiler {
                 7 => q.flat = true,
                 8 => q.invariant = true,
                 10 => {
-                    self.toks.bump();
+                    self.advance();
                     self.layout_qualifier(&mut q)?;
                     continue;
                 }
                 _ => {}
             }
-            self.toks.bump();
+            self.advance();
         }
     }
 
     fn layout_qualifier(&mut self, q: &mut Qualifiers) -> Result<(), String> {
         self.toks.expect(&Tok::LParen)?;
         loop {
-            let word = self.toks.expect_ident()?;
-            match word.as_str() {
-                "std140" => q.std140 = true,
-                "location" => {
-                    self.toks.expect(&Tok::Eq)?;
-                    let v = self.expr()?;
-                    let location = self.b.const_int(&v).ok_or("layout location must be a constant")?;
-                    q.location = Some(u32::try_from(location).map_err(|_| "negative layout location")?);
+            if self.toks.eat_ident("std140") {
+                q.std140 = true;
+            } else if self.toks.eat_ident("location") {
+                self.toks.expect(&Tok::Eq)?;
+                let v = self.expr()?;
+                let location = self.b.const_int(&v).ok_or("layout location must be a constant")?;
+                q.location = Some(u32::try_from(location).map_err(|_| "negative layout location")?);
+            } else if matches!(self.toks.peek(), Tok::Ident(_)) {
+                // Unknown layout qualifiers (`index`, `binding`, ...) are accepted and ignored.
+                self.advance();
+                if self.toks.eat(&Tok::Eq) {
+                    self.expr()?;
                 }
-                _ => {
-                    // Unknown layout qualifiers (`index`, `binding`, ...) are accepted and ignored.
-                    if self.toks.eat(&Tok::Eq) {
-                        self.expr()?;
-                    }
-                }
+            } else {
+                return self.toks.expect_ident().map(|_| ());
             }
             if !self.toks.eat(&Tok::Comma) {
                 break;
@@ -1363,13 +1541,22 @@ impl Compiler {
 
     pub(crate) fn skip_to_semi(&mut self) {
         let mut depth = 0i32;
-        while !self.toks.at_end() {
-            match self.toks.bump() {
+        let mut i = self.toks.pos;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Eof => {
+                    self.toks.pos = i;
+                    return;
+                }
                 Tok::LParen | Tok::LBrace | Tok::LBracket => depth += 1,
                 Tok::RParen | Tok::RBrace | Tok::RBracket => depth -= 1,
-                Tok::Semi if depth <= 0 => return,
+                Tok::Semi if depth <= 0 => {
+                    self.toks.pos = i + 1;
+                    return;
+                }
                 _ => {}
             }
+            i += 1;
         }
     }
 
@@ -1629,7 +1816,7 @@ impl Compiler {
                 _ => None,
             };
             if let Some(op) = op {
-                self.toks.bump();
+                self.advance();
                 let rhs = self.assign()?;
                 match op {
                     AssignOp::Plain => self.b.store(&place, &rhs)?,
@@ -1653,7 +1840,7 @@ impl Compiler {
                 _ => None,
             };
             if let Some(up) = step {
-                self.toks.bump();
+                self.advance();
                 let current = self.b.load(&place)?;
                 let old = self.b.copy(&current);
                 self.step(&place, up)?;
@@ -1680,7 +1867,7 @@ impl Compiler {
         }
         let binding = binding.clone();
         let mut place = self.b.place(binding, name)?;
-        self.toks.bump();
+        self.advance();
         let mut bad_swizzle: Option<String> = None;
         loop {
             if self.toks.eat(&Tok::Dot) {
@@ -1691,17 +1878,18 @@ impl Compiler {
                 let sel = match self.toks.peek() {
                     Tok::Ident(s) => s.as_str(),
                     _ => {
-                        let tok = self.toks.bump();
-                        return Err(err_expected_ident(&tok));
+                        let msg = err_expected_ident(self.toks.peek());
+                        self.advance();
+                        return Err(msg);
                     }
                 };
                 if self.b.struct_def(&place.ty()).is_some() {
                     let next = self.b.place_field(&place, sel);
-                    self.toks.bump();
+                    self.advance();
                     place = next?;
                 } else {
                     let next = self.b.place_swizzle(&place, sel);
-                    self.toks.bump();
+                    self.advance();
                     match next {
                         Ok(next) => place = next,
                         // A repeated component is only an error on an assignment target, so
@@ -1734,7 +1922,7 @@ impl Compiler {
         if self.stage != ShaderStage::Fragment {
             return Err("gl_FragData is only available in fragment shaders".into());
         }
-        self.toks.bump();
+        self.advance();
         self.toks.expect(&Tok::LBracket)?;
         let index = self.expr()?;
         self.toks.expect(&Tok::RBracket)?;
@@ -1834,7 +2022,7 @@ impl Compiler {
                 Tok::NotEq => Cmp::Ne,
                 _ => return Ok(lhs),
             };
-            self.toks.bump();
+            self.advance();
             let rhs = self.relational()?;
             if lhs.ty != rhs.ty && !(lhs.ty.is_scalar() && rhs.ty.is_scalar()) {
                 return Err(err_compare_types(&lhs.ty, &rhs.ty));
@@ -1867,7 +2055,7 @@ impl Compiler {
                 Tok::Ge => Cmp::Ge,
                 _ => return Ok(lhs),
             };
-            self.toks.bump();
+            self.advance();
             let rhs = self.shift()?;
             if !lhs.ty.is_scalar() || !rhs.ty.is_scalar() {
                 return Err(err_relational_scalars());
@@ -1884,7 +2072,7 @@ impl Compiler {
                 Tok::Shr => BitOp::Shr,
                 _ => return Ok(lhs),
             };
-            self.toks.bump();
+            self.advance();
             self.require_es3("the '<<' and '>>' operators")?;
             let rhs = self.additive()?;
             lhs = self.bitwise_typed(op, &lhs, &rhs)?;
@@ -1899,7 +2087,7 @@ impl Compiler {
                 Tok::Minus => Arith::Sub,
                 _ => return Ok(lhs),
             };
-            self.toks.bump();
+            self.advance();
             let rhs = self.multiplicative()?;
             let v = self.b.arith(op, &lhs, &rhs)?;
             lhs = self.keep_unsigned(v, &[&lhs, &rhs]);
@@ -1913,14 +2101,14 @@ impl Compiler {
                 Tok::Star => Arith::Mul,
                 Tok::Slash => Arith::Div,
                 Tok::Percent => {
-                    self.toks.bump();
+                    self.advance();
                     let rhs = self.unary()?;
                     lhs = self.remainder(&lhs, &rhs)?;
                     continue;
                 }
                 _ => return Ok(lhs),
             };
-            self.toks.bump();
+            self.advance();
             let rhs = self.unary()?;
             let v = self.b.arith(op, &lhs, &rhs)?;
             lhs = self.keep_unsigned(v, &[&lhs, &rhs]);
@@ -1955,29 +2143,29 @@ impl Compiler {
         };
         match kind {
             1 => {
-                self.toks.bump();
+                self.advance();
                 let v = self.unary()?;
                 let n = self.b.neg(&v)?;
                 Ok(self.keep_unsigned(n, &[&v]))
             }
             2 => {
-                self.toks.bump();
+                self.advance();
                 self.unary()
             }
             3 => {
-                self.toks.bump();
+                self.advance();
                 let v = self.unary()?;
                 self.b.not(&v)
             }
             4 => {
-                self.toks.bump();
+                self.advance();
                 self.require_es3("the '~' operator")?;
                 let v = self.unary()?;
                 let ones = self.b.constant(Kind::Int, -1.0);
                 self.bitwise_typed(BitOp::Xor, &v, &ones)
             }
             5 | 6 => {
-                self.toks.bump();
+                self.advance();
                 let place = self.required_place(|| "'++' or '--'".to_string())?;
                 self.step(&place, kind == 5)?;
                 self.b.load(&place)
@@ -1996,7 +2184,7 @@ impl Compiler {
         loop {
             match self.toks.peek() {
                 Tok::Dot => {
-                    self.toks.bump();
+                    self.advance();
                     if self.toks.is_ident("length") && *self.toks.peek_at(1) == Tok::LParen {
                         self.toks.pos += 2;
                         self.toks.expect(&Tok::RParen)?;
@@ -2008,8 +2196,9 @@ impl Compiler {
                     let sel = match self.toks.peek() {
                         Tok::Ident(s) => s.as_str(),
                         _ => {
-                            let tok = self.toks.bump();
-                            return Err(err_expected_ident(&tok));
+                            let msg = err_expected_ident(self.toks.peek());
+                            self.advance();
+                            return Err(msg);
                         }
                     };
                     let next = if self.b.struct_def(&v.ty).is_some() {
@@ -2017,11 +2206,11 @@ impl Compiler {
                     } else {
                         self.b.swizzle(&v, sel)
                     };
-                    self.toks.bump();
+                    self.advance();
                     v = next?;
                 }
                 Tok::LBracket => {
-                    self.toks.bump();
+                    self.advance();
                     let index = self.expr()?;
                     self.toks.expect(&Tok::RBracket)?;
                     let elem = self.b.index(&v, &index)?;
@@ -2036,6 +2225,16 @@ impl Compiler {
     fn primary(&mut self) -> Result<Val, String> {
         if let Tok::Ident(name) = self.toks.peek() {
             if *self.toks.peek_at(1) == Tok::LParen {
+                if name.len() <= MAX_STACK_IDENT {
+                    let mut buf = [0u8; MAX_STACK_IDENT];
+                    let len = name.len();
+                    buf[..len].copy_from_slice(name.as_bytes());
+                    self.advance();
+                    self.toks.expect(&Tok::LParen)?;
+                    if let Ok(word) = std::str::from_utf8(&buf[..len]) {
+                        return self.call(word);
+                    }
+                }
                 let name = self.toks.expect_ident()?;
                 self.toks.expect(&Tok::LParen)?;
                 return self.call(&name);
@@ -2044,43 +2243,50 @@ impl Compiler {
                 let name = self.toks.expect_ident()?;
                 return self.array_constructor(&name);
             }
-            match name.as_str() {
-                "true" => {
-                    self.toks.bump();
-                    return Ok(self.b.const_bool(true));
-                }
-                "false" => {
-                    self.toks.bump();
-                    return Ok(self.b.const_bool(false));
-                }
-                _ => {}
+            if name == "true" {
+                self.advance();
+                return Ok(self.b.const_bool(true));
+            }
+            if name == "false" {
+                self.advance();
+                return Ok(self.b.const_bool(false));
             }
             if let Some(binding) = self.b.lookup_ref(name) {
                 let value = binding.value();
-                self.toks.bump();
+                self.advance();
                 return Ok(value);
             }
-            let name = self.toks.expect_ident()?;
-            return Err(unknown_identifier(&name));
+            let msg = unknown_identifier(name);
+            self.advance();
+            return Err(msg);
         }
-        match self.toks.bump() {
-            Tok::Int(n) => {
-                let v = self.b.constant(Kind::Int, n as f32);
-                // The lexer drops a `u` suffix; a hex/octal literal past `i32::MAX` is unsigned.
-                if n > i64::from(i32::MAX) {
-                    self.mark_unsigned(&v);
-                }
-                Ok(v)
+        if let Tok::Int(n) = self.toks.peek() {
+            let n = *n;
+            self.advance();
+            let v = self.b.constant(Kind::Int, n as f32);
+            // The lexer drops a `u` suffix; a hex/octal literal past `i32::MAX` is unsigned.
+            if n > i64::from(i32::MAX) {
+                self.mark_unsigned(&v);
             }
-            Tok::Float(n) => Ok(self.b.const_f32(n)),
-            Tok::LParen => {
-                let v = self.expr()?;
-                self.toks.expect(&Tok::RParen)?;
-                Ok(v)
-            }
-            Tok::Ident(name) => Err(unknown_identifier(&name)),
-            other => Err(err_unexpected_expr(&other)),
+            return Ok(v);
         }
+        if let Tok::Float(n) = self.toks.peek() {
+            let n = *n;
+            self.advance();
+            return Ok(self.b.const_f32(n));
+        }
+        if *self.toks.peek() == Tok::LParen {
+            self.advance();
+            let v = self.expr()?;
+            self.toks.expect(&Tok::RParen)?;
+            return Ok(v);
+        }
+        let msg = match self.toks.peek() {
+            Tok::Ident(name) => unknown_identifier(name),
+            other => err_unexpected_expr(other),
+        };
+        self.advance();
+        Err(msg)
     }
 
     fn array_constructor(&mut self, name: &str) -> Result<Val, String> {
@@ -2153,7 +2359,7 @@ impl Compiler {
             }
             return Ok(v);
         }
-        if self.functions.contains_key(name) {
+        if self.function_overloads(name).is_some() {
             return self.user_call(name);
         }
         if is_texture_function(name) {
@@ -2282,8 +2488,30 @@ impl Compiler {
         if TEXTURE_ES3.contains(&name) && self.version != Version::Essl300 {
             return Err(err_builtin_needs_es3(name));
         }
-        let sampler_name = self.toks.expect_ident()?;
-        let (slot, kind) = self.resolve_sampler(&sampler_name)?;
+        let mut sampler_buf = [0u8; MAX_STACK_IDENT];
+        let sampler_owned;
+        let sampler_name: &str = match self.toks.peek() {
+            Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
+                let len = s.len();
+                sampler_buf[..len].copy_from_slice(s.as_bytes());
+                self.advance();
+                match std::str::from_utf8(&sampler_buf[..len]) {
+                    Ok(word) => word,
+                    Err(_) => unreachable!(),
+                }
+            }
+            Tok::Ident(_) => {
+                sampler_owned = self.toks.expect_ident()?;
+                &sampler_owned
+            }
+            _ => {
+                if let Err(e) = self.toks.expect_ident() {
+                    return Err(e);
+                }
+                unreachable!()
+            }
+        };
+        let (slot, kind) = self.resolve_sampler(sampler_name)?;
         let mut args = Vec::with_capacity(4);
         while self.toks.eat(&Tok::Comma) {
             args.push(self.assign()?);
@@ -2297,8 +2525,7 @@ impl Compiler {
     }
 
     fn resolve_sampler(&mut self, name: &str) -> Result<(u8, SamplerKind), String> {
-        let (base, kind, _, len) =
-            self.samplers.get(name).copied().ok_or_else(|| err_unknown_sampler(name))?;
+        let (base, kind, _, len) = self.find_sampler(name).ok_or_else(|| err_unknown_sampler(name))?;
         let mut slot = base;
         if self.toks.eat(&Tok::LBracket) {
             let index = self.expr()?;
@@ -2314,10 +2541,10 @@ impl Compiler {
 
     /// Comma-separated arguments up to and including `)`.
     fn value_args(&mut self) -> Result<Vec<Val>, String> {
-        let mut args = Vec::with_capacity(4);
         if self.toks.eat(&Tok::RParen) {
-            return Ok(args);
+            return Ok(Vec::new());
         }
+        let mut args = Vec::with_capacity(4);
         loop {
             args.push(self.assign()?);
             if !self.toks.eat(&Tok::Comma) {
@@ -2331,7 +2558,7 @@ impl Compiler {
     fn user_call(&mut self, name: &str) -> Result<Val, String> {
         let count = self.argument_count();
         let (candidate_idx, candidate) = {
-            let overloads = self.functions.get(name).ok_or_else(|| err_unknown_function(name))?;
+            let overloads = self.function_overloads(name).ok_or_else(|| err_unknown_function(name))?;
             let idx = overloads
                 .iter()
                 .position(|f| f.params.len() == count)
@@ -2360,14 +2587,13 @@ impl Compiler {
         }
         self.toks.expect(&Tok::RParen)?;
         let chosen_idx = {
-            let overloads = self.functions.get(name).ok_or_else(|| err_unknown_function(name))?;
+            let overloads = self.function_overloads(name).ok_or_else(|| err_unknown_function(name))?;
             pick_overload_index(overloads, &args).ok_or_else(|| err_no_overload_match(name, &args))?
         };
         let f = if chosen_idx == candidate_idx {
             candidate
         } else {
-            self.functions
-                .get(name)
+            self.function_overloads(name)
                 .and_then(|overloads| overloads.get(chosen_idx))
                 .cloned()
                 .ok_or_else(|| err_no_overload_arity(name, count))?
@@ -2410,10 +2636,9 @@ impl Compiler {
             return Err(err_call_depth());
         }
         self.b.begin_inline()?;
-        let assigned: Vec<bool> = f.params.iter().map(|p| self.may_write(f.body + 1, f.end, &p.name)).collect();
         let saved_floor = self.b.enter_function();
         let mut saved_samplers: Vec<(String, Option<SamplerBinding>)> = Vec::new();
-        for ((param, arg), assigned) in f.params.iter().zip(args).zip(assigned) {
+        for (param, arg) in f.params.iter().zip(args) {
             if param.name.is_empty() {
                 continue;
             }
@@ -2421,7 +2646,7 @@ impl Compiler {
             if let Some(kind) = param.sampler {
                 if let Arg::Sampler(slot) = arg {
                     let entry = (slot, kind, sampler_gl_type(kind), 1);
-                    let previous = self.samplers.insert(param.name.clone(), entry);
+                    let previous = self.set_sampler(param.name.clone(), entry);
                     saved_samplers.push((param.name.clone(), previous));
                 }
                 continue;
@@ -2432,7 +2657,7 @@ impl Compiler {
                         .b
                         .coerce(&v, &param.ty)
                         .map_err(|e| format!("argument '{}' of '{}': {e}", param.name, f.name))?;
-                    let mutable = assigned;
+                    let mutable = self.may_write(f.body + 1, f.end, &param.name);
                     let owned = mutable || v.origin == Origin::Fresh;
                     let binding = self.b.declare(param.name.clone(), v, mutable);
                     if param.unsigned {
@@ -2483,10 +2708,10 @@ impl Compiler {
         for (name, previous) in saved_samplers.into_iter().rev() {
             match previous {
                 Some(entry) => {
-                    self.samplers.insert(name, entry);
+                    self.set_sampler(name, entry);
                 }
                 None => {
-                    self.samplers.remove(&name);
+                    self.remove_sampler(&name);
                 }
             }
         }
@@ -2562,8 +2787,7 @@ impl Compiler {
                         return false;
                     };
                     return self
-                        .functions
-                        .get(callee)
+                        .function_overloads(callee)
                         .is_some_and(|fs| fs.iter().any(|f| f.params.iter().any(|p| p.qual != ParamQual::In)));
                 }
                 Tok::LParen => depth -= 1,
@@ -2900,7 +3124,9 @@ const UNROLL_TOKEN_BUDGET: usize = 16_384;
 struct Unroll {
     name: String,
     kind: Kind,
-    values: Vec<f32>,
+    /// Trip values as `f32` bits, inline so unrolling allocates no `Vec`.
+    values: [u32; MAX_UNROLL],
+    count: usize,
     /// Token index of the body statement.
     body: usize,
 }
@@ -2991,7 +3217,7 @@ impl Compiler {
         match kind {
             1 => self.block(),
             2 => {
-                self.toks.bump();
+                self.advance();
                 Ok(())
             }
             3 => self.if_stmt(),
@@ -3003,7 +3229,7 @@ impl Compiler {
             9 => self.loop_exit(true),
             10 => self.loop_exit(false),
             11 => {
-                self.toks.bump();
+                self.advance();
                 self.toks.expect(&Tok::Semi)?;
                 if self.stage != ShaderStage::Fragment {
                     return Err(err_discard_stage());
@@ -3041,8 +3267,22 @@ impl Compiler {
         if quals.uniform || quals.input || quals.output || quals.attribute || quals.varying {
             return Err("storage qualifiers are only allowed at global scope".into());
         }
-        let type_name = self.toks.expect_ident()?;
-        let base = self.type_named(&type_name)?;
+        let (base, unsigned, signed_int) = match self.toks.peek() {
+            Tok::Ident(type_name) => {
+                let unsigned = Self::is_unsigned_name(type_name);
+                let signed_int = Self::is_signed_int_name(type_name);
+                let base = match self.type_named(type_name) {
+                    Ok(base) => base,
+                    Err(e) => {
+                        self.advance();
+                        return Err(e);
+                    }
+                };
+                self.advance();
+                (base, unsigned, signed_int)
+            }
+            _ => return self.toks.expect_ident().map(|_| ()),
+        };
         loop {
             let name = self.toks.expect_ident()?;
             let suffix = self.array_suffix()?;
@@ -3061,11 +3301,11 @@ impl Compiler {
             let mutable = !quals.constant;
             let owned = mutable || val.origin == Origin::Fresh;
             let binding = self.b.declare(name, val, mutable);
-            if Self::is_unsigned_name(&type_name) {
+            if unsigned {
                 if owned {
                     self.mark_unsigned(&binding.val);
                 }
-            } else if Self::is_signed_int_name(&type_name) {
+            } else if signed_int {
                 self.clear_unsigned(&binding.val);
             }
             if !self.toks.eat(&Tok::Comma) {
@@ -3082,7 +3322,7 @@ impl Compiler {
     }
 
     fn if_stmt(&mut self) -> Result<(), String> {
-        self.toks.bump();
+        self.advance();
         let cond = self.condition()?;
         let mut branch = self.b.begin_if(cond);
         self.scoped_stmt()?;
@@ -3102,7 +3342,7 @@ impl Compiler {
     }
 
     fn for_stmt(&mut self) -> Result<(), String> {
-        self.toks.bump();
+        self.advance();
         self.toks.expect(&Tok::LParen)?;
         if let Some(unroll) = self.unroll_plan() {
             return self.unrolled(unroll);
@@ -3209,7 +3449,8 @@ impl Compiler {
             return None;
         }
 
-        let mut values = Vec::new();
+        let mut values = [0u32; MAX_UNROLL];
+        let mut count = 0usize;
         let mut v = start;
         loop {
             let enter = match cmp {
@@ -3223,10 +3464,11 @@ impl Compiler {
             if !enter {
                 break;
             }
-            if values.len() == MAX_UNROLL {
+            if count == MAX_UNROLL {
                 return None;
             }
-            values.push(v);
+            values[count] = v.to_bits();
+            count += 1;
             v += step;
         }
 
@@ -3236,18 +3478,19 @@ impl Compiler {
             Tok::Ident(s) => s == "break" || s == "continue" || (s == "return" && !self.frames.is_empty()),
             _ => false,
         });
-        let cost = (end - body).saturating_mul(values.len());
+        let cost = (end - body).saturating_mul(count);
         let too_big = cost > self.unroll_tokens_remaining;
-        if values.is_empty() || exits || too_big || self.may_write(body, end, name) {
+        if count == 0 || exits || too_big || self.may_write(body, end, name) {
             return None;
         }
         self.unroll_tokens_remaining -= cost;
-        Some(Unroll { name: name.clone(), kind, values, body })
+        Some(Unroll { name: name.clone(), kind, values, count, body })
     }
 
     /// Compiles the body once per trip, with the loop variable as a constant.
     fn unrolled(&mut self, unroll: Unroll) -> Result<(), String> {
-        for v in unroll.values {
+        for i in 0..unroll.count {
+            let v = f32::from_bits(unroll.values[i]);
             self.toks.pos = unroll.body;
             self.b.push_scope();
             let c = self.b.constant(unroll.kind, v);
@@ -3260,7 +3503,7 @@ impl Compiler {
     }
 
     fn while_stmt(&mut self) -> Result<(), String> {
-        self.toks.bump();
+        self.advance();
         let close = self.closing_paren(self.toks.pos + 1)?;
         let (looping, continues) = self.loop_flags(close + 1)?;
         let top = self.b.loop_top();
@@ -3282,7 +3525,7 @@ impl Compiler {
 
     /// `do body while (cond);` runs as `go = true; while (go) { body; go = cond; }`.
     fn do_stmt(&mut self) -> Result<(), String> {
-        self.toks.bump();
+        self.advance();
         let (looping, continues) = self.loop_flags(self.toks.pos)?;
         let go = self.b.new_flag(true);
         let top = self.b.loop_top();
@@ -3312,7 +3555,7 @@ impl Compiler {
     /// `switch (expr) { case C: ... default: ... }` lowered to per-lane flag masks.
     fn switch_stmt(&mut self) -> Result<(), String> {
         self.require_es3("a switch statement")?;
-        self.toks.bump();
+        self.advance();
         self.toks.expect(&Tok::LParen)?;
         let scrutinee = self.expr()?;
         self.toks.expect(&Tok::RParen)?;
@@ -3323,7 +3566,7 @@ impl Compiler {
         if *self.toks.peek() != Tok::LBrace {
             return Err("expected '{' after 'switch (...)'".into());
         }
-        let close = self.toks.skip_balanced(&Tok::LBrace, &Tok::RBrace)?;
+        let close = self.skip_balanced_toks(&Tok::LBrace, &Tok::RBrace)?;
         self.toks.pos = open + 1;
         let (labels, any_case) = self.scan_cases(open, close, &scrutinee)?;
         self.toks.pos = open;
@@ -3474,10 +3717,21 @@ impl Compiler {
     /// The `looping` flag, if the body can `break`, and whether it can `continue`.
     fn loop_flags(&mut self, body_at: usize) -> Result<(Option<u16>, bool), String> {
         let end = self.statement_end(body_at);
-        let has = |c: &Compiler, word: &str| (body_at..end).any(|i| matches!(c.toks.tok(i), Tok::Ident(s) if s == word));
-        let breaks = has(self, "break") || (!self.frames.is_empty() && has(self, "return"));
-        let continues = has(self, "continue");
-        Ok((breaks.then(|| self.b.new_flag(true)), continues))
+        let mut has_break = false;
+        let mut has_continue = false;
+        let mut has_return = false;
+        for i in body_at..end {
+            if let Tok::Ident(s) = self.toks.tok(i) {
+                match s.as_str() {
+                    "break" => has_break = true,
+                    "continue" => has_continue = true,
+                    "return" => has_return = true,
+                    _ => {}
+                }
+            }
+        }
+        let breaks = has_break || (!self.frames.is_empty() && has_return);
+        Ok((breaks.then(|| self.b.new_flag(true)), has_continue))
     }
 
     /// The token index just past the statement starting at `at`.
@@ -3544,7 +3798,7 @@ impl Compiler {
 
     fn loop_exit(&mut self, is_break: bool) -> Result<(), String> {
         let word = if is_break { "break" } else { "continue" };
-        self.toks.bump();
+        self.advance();
         self.toks.expect(&Tok::Semi)?;
         let break_base = self.frames.last().map_or(0, |f| f.break_base);
         let top = self.break_stack.get(break_base..).and_then(|s| s.last()).copied();
@@ -3567,7 +3821,7 @@ impl Compiler {
     }
 
     fn return_stmt(&mut self) -> Result<(), String> {
-        self.toks.bump();
+        self.advance();
         let value = if *self.toks.peek() == Tok::Semi { None } else { Some(self.expr()?) };
         self.toks.expect(&Tok::Semi)?;
         if self.frames.is_empty() {
@@ -3962,6 +4216,19 @@ void main() {
         let w = fs.reflection.uniforms.iter().find(|u| u.name == "u_weights").expect("u_weights");
         assert_eq!(w.array_len, 4);
         assert!(fs.ops.iter().any(|op| matches!(op, Op::Select { .. })));
+    }
+
+    /// More varying declarations than `MAX_VARYING_SLOTS` still filter by static use.
+    #[test]
+    fn fragment_varyings_past_the_slot_limit_filter_by_use() {
+        let mut src = String::from("precision highp float;\n");
+        for i in 0..70 {
+            src.push_str(&format!("varying float v{i};\n"));
+        }
+        src.push_str("void main(){ gl_FragColor = vec4(v69, 0.0, 0.0, 1.0); }\n");
+        let fs = ok(&src, ShaderStage::Fragment, GlApi::WebGl1);
+        assert_eq!(fs.reflection.varyings.len(), 1);
+        assert_eq!(fs.reflection.varyings[0].name, "v69");
     }
 
     #[test]
