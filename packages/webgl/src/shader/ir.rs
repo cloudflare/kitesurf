@@ -8,7 +8,7 @@
 use core::mem::size_of;
 
 use crate::math::Lane4;
-use crate::shader::vm::fast_op::FastOp;
+use crate::shader::vm::fast_op::{FastOp, Tag};
 
 /// Maximum mask-stack depth in the VM (base mask + 63 nested control-flow levels).
 pub const MASK_STACK_DEPTH: usize = 64;
@@ -638,11 +638,14 @@ impl CompiledShader {
         self.fast_ops.as_ref().map_or(self.ops.len(), |fast| fast.len())
     }
 
-    /// True when the body reads neighbouring lanes through `dFdx`/`dFdy`/`fwidth`.
-    /// A compacted shader keeps its wide `ops` whenever it contains one of those ops, because
-    /// `try_lower` refuses the `RareMath` tag, so the empty stream proves their absence.
+    /// True when the body reads neighbouring lanes through `dFdx`/`dFdy`/`fwidth`. A compacted
+    /// shader lowers those ops to the packed `Deriv` tag and empties `ops`, so scan both streams.
     pub fn uses_explicit_derivatives(&self) -> bool {
         uses_explicit_derivatives(&self.ops)
+            || self
+                .fast_ops
+                .as_deref()
+                .is_some_and(|ops| ops.iter().any(|op| op.tag() == Tag::Deriv))
     }
 
     /// Replaces `ops` with its self-contained lowering when the whole program fits the packed

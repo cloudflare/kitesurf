@@ -147,7 +147,7 @@ impl Tag {
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.
 /// Every accessor is a shift, so the dispatch loop keeps one register live across the jump table.
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastOp(u64);
 
 const _: () = assert!(core::mem::size_of::<FastOp>() == 8);
@@ -166,7 +166,7 @@ impl FastOp {
     }
 
     #[inline(always)]
-    pub(super) fn tag(self) -> u8 {
+    pub(crate) fn tag(self) -> u8 {
         self.0 as u8
     }
 
@@ -1255,12 +1255,12 @@ pub(super) fn compile(ops: &[Op], out: &mut Vec<FastOp>) -> bool {
 }
 
 /// True when the packed op still needs its original `Op` at run time: the cold escape hatches,
-/// which re-read it, and an unknown `VecBin`/`VecUn` opcode. Masked ALU forms rebuild their wide
-/// op from the packed fields, so they stay compactable.
+/// which re-read it, and an unknown `VecBin`/`VecUn` opcode. Masked ALU forms and derivatives
+/// rebuild from the packed fields, so they stay compactable.
 #[inline(always)]
 fn needs_wide(fast: &FastOp) -> bool {
     match fast.tag() {
-        Tag::Slow | Tag::Sample | Tag::RareMath | Tag::Deriv => true,
+        Tag::Slow | Tag::Sample | Tag::RareMath => true,
         // `VecBin`/`VecUn` keep their opcode in `e`; every variant below the last has an inline
         // body in `run`, so only an unknown (future) opcode falls back to the wide stream.
         Tag::VecBin => u16::from(fast.e()) > VecBinOp::DivR as u16,
@@ -1775,13 +1775,21 @@ fn exec_vec_load(
     count: u8,
 ) {
     let mut regs = FastRegs(regs);
-    for k in 0..count {
+    unroll4!(count, |k| {
         let v = match inputs.get(slot + usize::from(k)) {
             Some(v) => *v,
             None => Lane16::zero(),
         };
-        regs.wr(dst + u16::from(k), v);
-    }
+        regs.wr(dst + k, v);
+    }, {
+        for k in 0..count {
+            let v = match inputs.get(slot + usize::from(k)) {
+                Some(v) => *v,
+                None => Lane16::zero(),
+            };
+            regs.wr(dst + u16::from(k), v);
+        }
+    });
 }
 
 /// Writes `count` contiguous registers to their output slots with the scalar `StoreOutput` lane
@@ -1891,6 +1899,12 @@ fn exec_vec_op_fast(
             cond: op.rb(),
             t: op.rc(),
             f: op.rd(),
+        },
+        Tag::VecUn => Op::VecUn {
+            op: un_from(op.re()),
+            count: op.d(),
+            dst: op.ra(),
+            src: op.rb(),
         },
         Tag::VecMixS => Op::VecMixS {
             dst: op.ra(),
@@ -2471,15 +2485,6 @@ fn exec_math_fast(
                 exec_rare_math(&mut regs[..], original, ctx.deriv_scale);
             }
         }
-        Tag::Deriv => {
-            let src = regs[usize::from(op.b())];
-            let v = match op.c() {
-                0 => src.dfdx(),
-                1 => src.dfdy(),
-                _ => src.fwidth(),
-            };
-            regs[usize::from(op.a())] = scale_deriv(v, ctx.deriv_scale);
-        }
         Tag::BitBin => exec_bit_bin(&mut regs[..], op.d(), op.ra(), op.rb(), op.rc()),
         _ => {}
     }
@@ -2887,22 +2892,22 @@ fn exec_vec_bin_fast(
     let count = op.rd();
     macro_rules! bin_loop {
         ($method:ident) => {
-            for i in 0..count {
+            unroll4!(count, |i| {
                 let b = regs.rd(op.rb() + i);
                 let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc() + i) };
                 let v = b.$method(c);
                 regs.wr(op.ra() + i, v);
-            }
+            }, {});
         };
     }
     macro_rules! bin_loop_rev {
         ($f:expr) => {
-            for i in 0..count {
+            unroll4!(count, |i| {
                 let l = regs.rd(op.rc() + i);
                 let r = if op.rb() == op.rc() { l } else { regs.rd(op.rb() + i) };
                 let v = $f(l, r);
                 regs.wr(op.ra() + i, v);
-            }
+            }, {});
         };
     }
     match op.re() {
@@ -2950,12 +2955,12 @@ fn exec_vec_bin_fast(
         }
         x if x == VecBinOp::Step as u16 => {
             if count <= 4 {
-                for i in 0..count {
+                unroll4!(count, |i| {
                     let c = regs.rd(op.rc() + i);
                     let b = if op.rb() == op.rc() { c } else { regs.rd(op.rb() + i) };
                     let v = c.ge(b).and(Lane16::splat_f32(1.0));
                     regs.wr(op.ra() + i, v);
-                }
+                }, {});
                 return;
             }
         }
@@ -3075,12 +3080,14 @@ fn exec_vec_un_fast(
 ) {
     let mut regs = FastRegs(regs);
     macro_rules! un_loop {
-        ($method:ident) => {
-            for i in 0..op.rd() {
+        ($method:ident) => {{
+            unroll4!(op.rd(), |i| {
                 let v = regs.rd(op.rb() + i).$method();
                 regs.wr(op.ra() + i, v);
-            }
-        };
+            }, {
+                exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+            });
+        }};
     }
     // The transcendentals run per live quad over the fixed file, so the op is matched
     // once and the register reads need no bounds checks.
@@ -3528,7 +3535,16 @@ fn exec_cold_fast(
         Tag::Sample2DLod | Tag::TexelFetch2D => {
             exec_sampler_other_fast(regs, ctx, active, all_active, op);
         }
-        Tag::RareMath | Tag::Deriv | Tag::BitBin => exec_math_fast(regs, ctx, slow_ops, op),
+        Tag::RareMath | Tag::BitBin => exec_math_fast(regs, ctx, slow_ops, op),
+        Tag::Deriv => {
+            let src = regs[usize::from(op.b())];
+            let v = match op.c() {
+                0 => src.dfdx(),
+                1 => src.dfdy(),
+                _ => src.fwidth(),
+            };
+            regs[usize::from(op.a())] = scale_deriv(v, ctx.deriv_scale);
+        }
         Tag::LoadUniformIndexed => exec_load_uniform_indexed(
             regs, ctx.uniforms, op.a(), op.b(), op.imm(), op.c(), op.d(),
         ),
@@ -5614,8 +5630,8 @@ mod tests {
         vec![Lane16::from_array(specials), Lane16::from_array(second), test_inputs()[2]]
     }
 
-    /// Runs a raw shader (fast stream rebuilt by `sync_fast`) and a wide copy past the register
-    /// cap through the VM, asserting bit-exact outputs and surviving masks at one `deriv_scale`.
+    /// Runs a raw shader (fast stream rebuilt by `sync_fast`) and its compacted twin against a
+    /// wide copy past the register cap, asserting bit-exact outputs and masks at one `deriv_scale`.
     fn assert_raw_parity_masks(
         ops: Vec<Op>,
         num_regs: usize,
@@ -5624,6 +5640,13 @@ mod tests {
         deriv_scale: f32,
     ) {
         let fast_shader = compiled(ops.clone(), num_regs, consts.clone());
+        let mut compacted_shader = compiled(ops.clone(), num_regs, consts.clone());
+        compacted_shader.compact_for_program();
+        assert!(compacted_shader.fast_ops.is_some(), "derivative program compacts");
+        assert!(
+            compacted_shader.uses_explicit_derivatives(),
+            "derivative flag survives compaction"
+        );
         let wide_shader = compiled(ops, 300, consts);
         let builtins = FragmentBuiltins {
             frag_coord_x: Lane16::from_array(core::array::from_fn(|i| (i % 8) as f32 + 0.5)),
@@ -5636,23 +5659,10 @@ mod tests {
         };
         let inputs = derivative_inputs();
         for &active in masks {
-            let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
             let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
-            let mut vm_fast = ShaderVm::new();
             let mut vm_wide = ShaderVm::new();
-            vm_fast.set_deriv_scale(deriv_scale);
             vm_wide.set_deriv_scale(deriv_scale);
-            vm_fast.init_draw(&fast_shader, &[], &NullSampler);
             vm_wide.init_draw(&wide_shader, &[], &NullSampler);
-            let mf = vm_fast.exec_fragment(
-                &fast_shader,
-                &[],
-                &NullSampler,
-                &builtins,
-                &inputs,
-                active,
-                &mut out_fast,
-            );
             let mw = vm_wide.exec_fragment(
                 &wide_shader,
                 &[],
@@ -5662,14 +5672,33 @@ mod tests {
                 active,
                 &mut out_wide,
             );
-            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
-            for slot in 0..MAX_MRT_OUTPUTS {
-                for lane in 0..4 {
-                    assert_eq!(
-                        out_fast[slot][lane].to_array().map(f32::to_bits),
-                        out_wide[slot][lane].to_array().map(f32::to_bits),
-                        "slot {slot} lane {lane} scale {deriv_scale}"
-                    );
+            for (label, shader) in [("raw", &fast_shader), ("compacted", &compacted_shader)] {
+                let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+                let mut vm_fast = ShaderVm::new();
+                vm_fast.set_deriv_scale(deriv_scale);
+                vm_fast.init_draw(shader, &[], &NullSampler);
+                let mf = vm_fast.exec_fragment(
+                    shader,
+                    &[],
+                    &NullSampler,
+                    &builtins,
+                    &inputs,
+                    active,
+                    &mut out_fast,
+                );
+                assert_eq!(
+                    mf.to_array().map(f32::to_bits),
+                    mw.to_array().map(f32::to_bits),
+                    "{label}"
+                );
+                for slot in 0..MAX_MRT_OUTPUTS {
+                    for lane in 0..4 {
+                        assert_eq!(
+                            out_fast[slot][lane].to_array().map(f32::to_bits),
+                            out_wide[slot][lane].to_array().map(f32::to_bits),
+                            "{label} slot {slot} lane {lane} scale {deriv_scale}"
+                        );
+                    }
                 }
             }
         }
@@ -5677,7 +5706,7 @@ mod tests {
 
     /// `DfDx`/`DfDy`/`Fwidth` encode as one packed `Deriv` op that matches the wide interpreter
     /// for full, partial and dead-quad masks, aliased `dst == src`, IEEE edge lanes and both
-    /// derivative scales, while staying out of `try_lower` so `uses_explicit_derivatives` holds.
+    /// derivative scales, and still lower and compact while reporting explicit derivatives.
     #[test]
     fn derivative_ops_match_the_wide_stream() {
         for op in [
@@ -5690,13 +5719,12 @@ mod tests {
                 op,
                 Op::StoreOutput { slot: 0, src: 1 },
             ];
-            let fast = try_lower(&ops);
-            assert!(fast.is_none(), "derivatives keep the wide stream for reflection flags");
+            let fast = try_lower(&ops).expect("derivative lowers into the packed stream");
+            assert_eq!(fast[1].tag(), Tag::Deriv);
             let mut packed = Vec::new();
             assert!(super::compile(&ops, &mut packed), "{op:?} encodes");
-            assert_eq!(packed.len(), ops.len(), "derivative stream stays unfused");
-            assert_eq!(packed[1].tag(), Tag::Deriv);
-            assert!(packed.iter().all(|o| o.tag() != Tag::RareMath));
+            assert_eq!(packed.as_slice(), &*fast, "compile and try_lower agree");
+            assert!(fast.iter().all(|o| o.tag() != Tag::RareMath));
             assert_raw_parity_masks(ops.clone(), 4, Vec::new(), &parity_masks(), 1.0);
             assert_raw_parity_masks(ops.clone(), 4, Vec::new(), &parity_masks(), 0.5);
 
@@ -5707,13 +5735,17 @@ mod tests {
                 _ => Op::Fwidth { dst: 0, src: 0 },
             };
             ops[2] = Op::StoreOutput { slot: 0, src: 0 };
+            let mut compacted = compiled(ops.clone(), 4, Vec::new());
+            compacted.compact_for_program();
+            assert!(compacted.fast_ops.is_some(), "{op:?} aliased compacts");
+            assert!(compacted.uses_explicit_derivatives(), "{op:?} aliased keeps the flag");
             let mut packed = Vec::new();
             assert!(super::compile(&ops, &mut packed), "{op:?} aliased encodes");
             assert_raw_parity_masks(ops, 4, Vec::new(), &parity_masks(), 1.0);
         }
 
         // A vec2 derivative shader (two scalar ops per call) and a derivative next to a fusible
-        // pair: `compile` keeps the stream unfused so `vm::run` takes the packed loop.
+        // pair: `try_lower` fuses the `Mul`/`Fract` pair and keeps all three `Deriv` ops.
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
@@ -5727,11 +5759,16 @@ mod tests {
             Op::StoreOutput { slot: 2, src: 4 },
             Op::StoreOutput { slot: 3, src: 6 },
         ];
+        let fast = try_lower(&ops).expect("vec2 derivative program lowers");
         let mut packed = Vec::new();
         assert!(super::compile(&ops, &mut packed), "vec2 derivative program encodes");
-        assert_eq!(packed.len(), ops.len(), "escape ops keep original indices");
-        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Deriv).count(), 3);
-        assert!(!packed.iter().any(|o| o.tag() == Tag::MulFract));
+        assert_eq!(packed.as_slice(), &*fast, "compile and try_lower agree");
+        assert_eq!(fast.iter().filter(|o| o.tag() == Tag::Deriv).count(), 3);
+        assert_eq!(fast.iter().filter(|o| o.tag() == Tag::MulFract).count(), 1);
+        let mut compacted = compiled(ops.clone(), 8, Vec::new());
+        compacted.compact_for_program();
+        assert!(compacted.fast_ops.is_some(), "vec2 derivative program compacts");
+        assert!(compacted.uses_explicit_derivatives(), "vec2 derivative flag survives compaction");
         assert_raw_parity_masks(ops, 8, Vec::new(), &parity_masks(), 1.0);
         assert_raw_parity_masks(
             vec![
@@ -5786,9 +5823,9 @@ mod tests {
         }
     }
 
-    /// The exact `webgl.sprite-batch` shader compiles into a packed stream (with `Tag::Deriv` for
-    /// `fwidth`) and the VM takes `fast_op::run` for it, matching the wide interpreter bit for
-    /// bit on full, partial and dead-quad masks and both derivative scales.
+    /// The exact `webgl.sprite-batch` shader compacts into a fused packed stream (with `Tag::Deriv`
+    /// for `fwidth`) that the VM runs directly, matching the wide interpreter bit for bit on
+    /// full, partial and dead-quad masks and both derivative scales.
     #[test]
     fn sprite_batch_shader_compiles_to_fast_op_and_matches_wide_vm() {
         use crate::shader::compile_and_link;
@@ -5829,12 +5866,13 @@ void main() {
 
         let mut fast = prog.fs.clone();
         fast.compact_for_program();
-        assert!(fast.fast_ops.is_none(), "derivatives keep the wide stream");
+        assert!(fast.ops.is_empty(), "compaction empties the wide stream");
+        let packed = fast.fast_ops.as_deref().expect("derivatives compact into fast ops");
         assert!(fast.uses_explicit_derivatives(), "reflection flag survives compaction");
-        let mut packed = Vec::new();
-        assert!(super::compile(&fast.ops, &mut packed), "SPRITE_FS compiles to fast ops");
-        assert_eq!(packed.len(), fast.ops.len(), "escape ops keep original indices");
+        assert_eq!(packed.len(), 22, "the Mul/MulAdd and MulAdd/Sin pairs fuse");
         assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Deriv).count(), 1);
+        assert!(packed.iter().any(|o| o.tag() == Tag::MulMulAdd));
+        assert!(packed.iter().any(|o| o.tag() == Tag::MulAddUnary));
         assert!(!packed.iter().any(|o| matches!(o.tag(), Tag::Slow | Tag::RareMath | Tag::Sample)));
         let tags: Vec<u8> = packed.iter().map(|o| o.tag()).collect();
         assert_eq!(
@@ -5846,8 +5884,7 @@ void main() {
                 Tag::LoadBuiltin,
                 Tag::VecBinS,
                 Tag::VecBinS,
-                Tag::Mul,
-                Tag::MulAdd,
+                Tag::MulMulAdd,
                 Tag::Sqrt,
                 Tag::Deriv,
                 Tag::Max,
@@ -5856,8 +5893,7 @@ void main() {
                 Tag::Clamp,
                 Tag::Sample2D,
                 Tag::Mul,
-                Tag::MulAdd,
-                Tag::UnaryMath,
+                Tag::MulAddUnary,
                 Tag::MulAdd,
                 Tag::VecBin,
                 Tag::VecBinS,
@@ -5896,9 +5932,8 @@ void main() {
                 vm_wide.set_deriv_scale(deriv_scale);
                 vm_fast.init_draw(&fast, &[], &sampler);
                 vm_wide.init_draw(&wide, &[], &sampler);
-                assert!(vm_fast.fast_ok, "SPRITE_FS runs the packed interpreter");
-                assert_eq!(vm_fast.fast_ops.len(), fast.ops.len());
-                assert!(vm_fast.fast_ops.iter().any(|o| o.tag() == Tag::Deriv));
+                assert!(fast.fast_ops.is_some(), "SPRITE_FS runs its compacted stream");
+                assert_eq!(fast.fast_ops.as_ref().unwrap().len(), 22);
                 let mf = vm_fast.exec_fragment(
                     &fast,
                     &[],
@@ -5933,6 +5968,30 @@ void main() {
                 }
             }
         }
+    }
+
+    /// Unrolled vector lanes match the wide stream for counts up to four, and counts above four
+    /// fall back to the wide body without changing results.
+    #[test]
+    fn vector_ops_cover_unrolled_counts_and_large_fallbacks() {
+        use crate::shader::ir::{VecBinOp, VecUnOp};
+        let ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecLoadInput { dst: 3, slot: 0, count: 3 },
+            Op::VecLoadInput { dst: 6, slot: 0, count: 5 },
+            Op::VecBin { op: VecBinOp::Add, count: 5, dst: 11, a: 3, b: 6 },
+            Op::VecBinS { op: VecBinOp::SubR, count: 5, dst: 16, a: 11, s: 0 },
+            Op::VecUn { op: VecUnOp::Floor, count: 5, dst: 21, src: 16 },
+            Op::VecUn { op: VecUnOp::Fract, count: 5, dst: 26, src: 16 },
+            Op::VecUn { op: VecUnOp::Sqrt, count: 5, dst: 31, src: 11 },
+            Op::StoreOutput { slot: 0, src: 21 },
+            Op::StoreOutput { slot: 1, src: 22 },
+            Op::StoreOutput { slot: 2, src: 26 },
+            Op::StoreOutput { slot: 3, src: 31 },
+        ];
+        assert_parity_masks(ops, 40, Vec::new(), &parity_masks());
     }
 
     /// The packed streams of the suite's looped and hash-heavy shaders stay bit-exact to their
