@@ -297,12 +297,6 @@ fn index_clamp(v: f32, len: u16) -> usize {
     k as usize
 }
 
-/// Writes one all-zero register, outlined so a zeroing loop keeps no bounds check in its body.
-#[inline(never)]
-fn zero_lane(slot: &mut Lane16) {
-    *slot = Lane16::zero();
-}
-
 fn write_quad(regs: &mut [Lane16], dst: u16, q: usize, out: [Lane4; 4]) {
     let Some(window) = regs.get_mut(usize::from(dst)..).and_then(|r| r.get_mut(..4)) else {
         return;
@@ -356,7 +350,7 @@ pub struct ShaderVm {
 impl ShaderVm {
     pub fn new() -> Self {
         Self {
-            regs: Vec::with_capacity(256),
+            regs: vec![Lane16::zero(); FAST_REG_CAP],
             masks: LaneMasks::new(),
             fast_ops: Vec::new(),
             fast_key: None,
@@ -369,11 +363,14 @@ impl ShaderVm {
 
     /// Scales `dFdx`/`dFdy`/`fwidth` for the packing the next run shades: `0.5` while
     /// adjacent lanes are two pixels apart, `1.0` on the per-pixel and tight packings.
+    #[inline(always)]
     pub fn set_deriv_scale(&mut self, scale: f32) {
         self.deriv_scale = scale;
     }
 
     /// Rebuilds `fast_ops` when the shader's op stream changed since the last call.
+    #[cold]
+    #[inline(never)]
     fn sync_fast(&mut self, shader: &CompiledShader) {
         // Key on the optimizer's monotonic id, never a `Vec` pointer: a deleted program's
         // allocation can be reused at the same address and length by an unrelated shader.
@@ -393,10 +390,18 @@ impl ShaderVm {
     }
 
     /// Grows to `n` slots, zeroing only new ones: a redraw never clears the register file.
+    #[inline(always)]
     fn ensure_regs(&mut self, n: usize) {
         if self.regs.len() < n {
-            self.regs.resize(n, Lane16::zero());
+            self.grow_regs(n);
         }
+    }
+
+    /// Outlined register-file growth; only shaders past `FAST_REG_CAP` reach it after startup.
+    #[cold]
+    #[inline(never)]
+    fn grow_regs(&mut self, n: usize) {
+        self.regs.resize(n, Lane16::zero());
     }
 
     /// Loads constants and uniforms and runs the hoisted `setup_ops` once per draw.
@@ -453,50 +458,35 @@ impl ShaderVm {
         inputs: &[Lane16],
         outputs: &mut [Lane16],
     ) {
-        self.ensure_regs(FAST_REG_CAP.max(shader.num_regs));
+        let num_regs = shader.num_regs;
+        if num_regs > FAST_REG_CAP {
+            self.ensure_regs(num_regs);
+        }
         // A compacted shader runs its own packed stream; a raw one rebuilds the VM cache.
         let fast = match shader.fast_ops.as_deref() {
             Some(fast) => Some(fast),
             None => {
-                self.sync_fast(shader);
+                if shader.id == 0 || self.fast_key != Some(shader.id) {
+                    self.sync_fast(shader);
+                }
                 if self.fast_ok { Some(self.fast_ops.as_slice()) } else { None }
             }
         };
-        for slot in outputs.iter_mut() {
-            zero_lane(slot);
-        }
+        outputs.fill(Lane16::zero());
         let mut outs = Outs { vert: Some(outputs), frag: None };
         // A stage that loads no builtin skips the table, so `Op::LoadBuiltin` would read zero;
         // `optimize_and_verify` sets `builtin_mask` from every load the program really has.
-        if shader.reflection.builtin_mask == 0 {
-            let ctx = Ctx {
-                uniforms,
-                samplers,
-                builtins: &[],
-                inputs,
-                const_pool: &shader.const_pool,
-                fragment: false,
-                deriv_scale: 1.0,
-            };
-            run(
-                &mut self.regs,
-                shader.num_regs,
-                &mut self.masks,
-                fast,
-                &ctx,
-                &mut outs,
-                &shader.ops,
-                self.all_ones,
-            );
-            return;
-        }
-        self.builtins.fill(Lane16::zero());
-        self.builtins[builtin_id::VERTEX_ID as usize] = builtins.vertex_id;
-        self.builtins[builtin_id::INSTANCE_ID as usize] = builtins.instance_id;
+        let mask = shader.reflection.builtin_mask;
+        let table: &[Lane16] = if mask == 0 {
+            &[]
+        } else {
+            fill_vertex_builtins(&mut self.builtins, mask, builtins);
+            &self.builtins
+        };
         let ctx = Ctx {
             uniforms,
             samplers,
-            builtins: &self.builtins,
+            builtins: table,
             inputs,
             const_pool: &shader.const_pool,
             fragment: false,
@@ -504,7 +494,7 @@ impl ShaderVm {
         };
         run(
             &mut self.regs,
-            shader.num_regs,
+            num_regs,
             &mut self.masks,
             fast,
             &ctx,
@@ -526,50 +516,33 @@ impl ShaderVm {
         active_mask: Lane16,
         outputs: &mut [[Lane16; 4]],
     ) -> Lane16 {
-        self.ensure_regs(FAST_REG_CAP.max(shader.num_regs));
+        let num_regs = shader.num_regs;
+        if num_regs > FAST_REG_CAP {
+            self.ensure_regs(num_regs);
+        }
         // A compacted shader runs its own packed stream; a raw one rebuilds the VM cache.
         let fast = match shader.fast_ops.as_deref() {
             Some(fast) => Some(fast),
             None => {
-                self.sync_fast(shader);
+                if shader.id == 0 || self.fast_key != Some(shader.id) {
+                    self.sync_fast(shader);
+                }
                 if self.fast_ok { Some(self.fast_ops.as_slice()) } else { None }
             }
         };
         let mut outs = Outs { vert: None, frag: Some(outputs) };
         // See `exec_vertex`: a stage with no builtin load never builds the per-lane table.
-        if shader.reflection.builtin_mask == 0 {
-            let ctx = Ctx {
-                uniforms,
-                samplers,
-                builtins: &[],
-                inputs,
-                const_pool: &shader.const_pool,
-                fragment: true,
-                deriv_scale: self.deriv_scale,
-            };
-            return run(
-                &mut self.regs,
-                shader.num_regs,
-                &mut self.masks,
-                fast,
-                &ctx,
-                &mut outs,
-                &shader.ops,
-                active_mask,
-            );
-        }
-        self.builtins.fill(Lane16::zero());
-        self.builtins[builtin_id::FRAG_COORD_X as usize] = builtins.frag_coord_x;
-        self.builtins[builtin_id::FRAG_COORD_Y as usize] = builtins.frag_coord_y;
-        self.builtins[builtin_id::FRAG_COORD_Z as usize] = builtins.frag_coord_z;
-        self.builtins[builtin_id::FRAG_COORD_W as usize] = builtins.frag_coord_w;
-        self.builtins[builtin_id::FRONT_FACING as usize] = builtins.front_facing;
-        self.builtins[builtin_id::POINT_COORD_X as usize] = builtins.point_coord_x;
-        self.builtins[builtin_id::POINT_COORD_Y as usize] = builtins.point_coord_y;
+        let mask = shader.reflection.builtin_mask;
+        let table: &[Lane16] = if mask == 0 {
+            &[]
+        } else {
+            fill_fragment_builtins(&mut self.builtins, mask, builtins);
+            &self.builtins
+        };
         let ctx = Ctx {
             uniforms,
             samplers,
-            builtins: &self.builtins,
+            builtins: table,
             inputs,
             const_pool: &shader.const_pool,
             fragment: true,
@@ -577,7 +550,7 @@ impl ShaderVm {
         };
         run(
             &mut self.regs,
-            shader.num_regs,
+            num_regs,
             &mut self.masks,
             fast,
             &ctx,
@@ -585,6 +558,74 @@ impl ShaderVm {
             &shader.ops,
             active_mask,
         )
+    }
+}
+
+/// Copies only the fragment builtin slots `mask` says the stage loads. Unset slots are never
+/// read because the VM trusts `builtin_mask`; vertex-only slots loaded by a hand-built shader
+/// stay zero.
+#[inline(always)]
+fn fill_fragment_builtins(table: &mut [Lane16; BUILTIN_SLOTS], mask: u16, b: &FragmentBuiltins) {
+    if mask & (1u16 << builtin_id::FRAG_COORD_X) != 0 {
+        table[usize::from(builtin_id::FRAG_COORD_X)] = b.frag_coord_x;
+    }
+    if mask & (1u16 << builtin_id::FRAG_COORD_Y) != 0 {
+        table[usize::from(builtin_id::FRAG_COORD_Y)] = b.frag_coord_y;
+    }
+    if mask & (1u16 << builtin_id::FRAG_COORD_Z) != 0 {
+        table[usize::from(builtin_id::FRAG_COORD_Z)] = b.frag_coord_z;
+    }
+    if mask & (1u16 << builtin_id::FRAG_COORD_W) != 0 {
+        table[usize::from(builtin_id::FRAG_COORD_W)] = b.frag_coord_w;
+    }
+    if mask & (1u16 << builtin_id::FRONT_FACING) != 0 {
+        table[usize::from(builtin_id::FRONT_FACING)] = b.front_facing;
+    }
+    if mask & (1u16 << builtin_id::POINT_COORD_X) != 0 {
+        table[usize::from(builtin_id::POINT_COORD_X)] = b.point_coord_x;
+    }
+    if mask & (1u16 << builtin_id::POINT_COORD_Y) != 0 {
+        table[usize::from(builtin_id::POINT_COORD_Y)] = b.point_coord_y;
+    }
+    if mask & (1u16 << builtin_id::VERTEX_ID) != 0 {
+        table[usize::from(builtin_id::VERTEX_ID)] = Lane16::zero();
+    }
+    if mask & (1u16 << builtin_id::INSTANCE_ID) != 0 {
+        table[usize::from(builtin_id::INSTANCE_ID)] = Lane16::zero();
+    }
+}
+
+/// Copies only the vertex builtin slots `mask` says the stage loads; fragment-only slots loaded
+/// by a hand-built shader stay zero.
+#[inline(always)]
+fn fill_vertex_builtins(table: &mut [Lane16; BUILTIN_SLOTS], mask: u16, b: &VertexBuiltins) {
+    if mask & (1u16 << builtin_id::VERTEX_ID) != 0 {
+        table[usize::from(builtin_id::VERTEX_ID)] = b.vertex_id;
+    }
+    if mask & (1u16 << builtin_id::INSTANCE_ID) != 0 {
+        table[usize::from(builtin_id::INSTANCE_ID)] = b.instance_id;
+    }
+    const FRAG_MASK: u16 = (1u16 << builtin_id::FRAG_COORD_X)
+        | (1u16 << builtin_id::FRAG_COORD_Y)
+        | (1u16 << builtin_id::FRAG_COORD_Z)
+        | (1u16 << builtin_id::FRAG_COORD_W)
+        | (1u16 << builtin_id::FRONT_FACING)
+        | (1u16 << builtin_id::POINT_COORD_X)
+        | (1u16 << builtin_id::POINT_COORD_Y);
+    if mask & FRAG_MASK != 0 {
+        for id in [
+            builtin_id::FRAG_COORD_X,
+            builtin_id::FRAG_COORD_Y,
+            builtin_id::FRAG_COORD_Z,
+            builtin_id::FRAG_COORD_W,
+            builtin_id::FRONT_FACING,
+            builtin_id::POINT_COORD_X,
+            builtin_id::POINT_COORD_Y,
+        ] {
+            if mask & (1u16 << id) != 0 {
+                table[usize::from(id)] = Lane16::zero();
+            }
+        }
     }
 }
 
