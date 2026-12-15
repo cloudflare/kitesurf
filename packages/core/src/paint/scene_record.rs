@@ -2293,127 +2293,47 @@ fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
     out.extend_from_slice(chunk);
 }
 
-// Buffers QOI output in a small stack chunk so encoding never zero-fills a frame-sized heap buffer.
-struct QoiChunkWriter<'a> {
-    out: &'a mut Vec<u8>,
-    buf: [u8; QOI_CHUNK_BYTES],
-    pos: usize,
-}
-
-impl QoiChunkWriter<'_> {
-    #[inline]
-    fn flush(&mut self) {
-        if let Some(slice) = self.buf.get(..self.pos) {
-            flush_chunk(self.out, slice);
-        }
-        self.pos = 0;
-    }
-
-    #[inline]
-    fn room(&mut self, need: usize) {
-        if self.pos + need > QOI_CHUNK_BYTES {
-            self.flush();
-        }
-    }
-
-    #[inline]
-    fn extend(&mut self, bytes: &[u8]) {
-        if bytes.len() > QOI_CHUNK_BYTES {
-            self.flush();
-            flush_chunk(self.out, bytes);
-            return;
-        }
-        self.room(bytes.len());
-        for (k, &b) in bytes.iter().enumerate() {
-            self.buf[(self.pos + k) & (QOI_CHUNK_BYTES - 1)] = b;
-        }
-        self.pos += bytes.len();
-    }
-}
-
-// Counts pixels equal to `prev_u32` up to `cap`: scalar head for short runs, then
-// SIMD chunks (unrolled so no loop-carried vector spills across the stack check).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+// Counts consecutive pixels equal to `prev_u32` after the caller matched the first one.
+// Scalar head keeps short runs off SIMD; the chunk loop handles long uniform runs.
 #[inline(always)]
-fn qoi_scan_chunk(
-    rest: &[u8],
-    prev_v: core::arch::wasm32::v128,
-    matched: usize,
-    cap: usize,
-) -> Option<(usize, &[u8])> {
-    use core::arch::wasm32::{i32x4_bitmask, i32x4_eq, v128, v128_load};
-    if matched + 4 > cap {
-        return None;
-    }
-    let (chunk, tail) = rest.split_first_chunk::<16>()?;
-    // SAFETY: `chunk` is exactly 16 bytes, and `v128_load` uses an unaligned read.
-    let v: v128 = unsafe { v128_load(chunk.as_ptr().cast()) };
-    if i32x4_bitmask(i32x4_eq(v, prev_v)) == 0b1111 {
-        Some((matched + 4, tail))
-    } else {
-        None
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-macro_rules! qoi_scan_step {
-    ($label:lifetime, $rest:ident, $prev_v:ident, $matched:ident, $cap:ident) => {
-        match qoi_scan_chunk($rest, $prev_v, $matched, $cap) {
-            Some((next_matched, next_rest)) => {
-                $matched = next_matched;
-                $rest = next_rest;
-            }
-            None => break $label,
-        }
-    };
-}
-
-#[inline(always)]
-fn qoi_run_scan(rest: &[u8], prev_u32: u32, cap: usize) -> (usize, &[u8]) {
-    let mut rest = rest;
-    let mut matched = 0usize;
-    let head = cap.min(3);
+fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8]) {
+    let mut matched = 1usize;
+    let head = 3usize;
     while matched < head {
-        let Some((px, tail)) = rest.split_first_chunk::<4>() else {
-            break;
+        let Some((px, tail)) = rem.split_first_chunk::<4>() else {
+            return (matched, rem);
         };
         if u32::from_le_bytes(*px) != prev_u32 {
-            break;
+            return (matched, rem);
         }
         matched += 1;
-        rest = tail;
-    }
-    if matched < head || matched == cap {
-        return (matched, rest);
+        rem = tail;
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        use core::arch::wasm32::i32x4_splat;
+        use core::arch::wasm32::{i32x4_bitmask, i32x4_eq, i32x4_splat, u64x2};
         let prev_v = i32x4_splat(prev_u32 as i32);
-        'scan: {
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
-            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+        loop {
+            let Some((chunk, tail)) = rem.split_first_chunk::<16>() else {
+                break;
+            };
+            let ws = chunk.as_chunks::<8>().0;
+            let v = u64x2(u64::from_le_bytes(ws[0]), u64::from_le_bytes(ws[1]));
+            let mask = i32x4_bitmask(i32x4_eq(v, prev_v));
+            if mask != 0b1111 {
+                let k = mask.trailing_ones() as usize;
+                matched += k;
+                let (_, rest) = rem.split_at(k * 4);
+                return (matched, rest);
+            }
+            matched += 4;
+            rem = tail;
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         let prev64 = (prev_u32 as u64) | ((prev_u32 as u64) << 32);
-        while matched + 4 <= cap {
-            let Some((chunk, tail)) = rest.split_first_chunk::<16>() else {
-                break;
-            };
+        while let Some((chunk, tail)) = rem.split_first_chunk::<16>() {
             let ws = chunk.as_chunks::<8>().0;
             let a = u64::from_le_bytes(ws[0]);
             let b = u64::from_le_bytes(ws[1]);
@@ -2421,20 +2341,17 @@ fn qoi_run_scan(rest: &[u8], prev_u32: u32, cap: usize) -> (usize, &[u8]) {
                 break;
             }
             matched += 4;
-            rest = tail;
+            rem = tail;
         }
     }
-    while matched < cap {
-        let Some((px, tail)) = rest.split_first_chunk::<4>() else {
-            break;
-        };
+    while let Some((px, tail)) = rem.split_first_chunk::<4>() {
         if u32::from_le_bytes(*px) != prev_u32 {
             break;
         }
         matched += 1;
-        rest = tail;
+        rem = tail;
     }
-    (matched, rest)
+    (matched, rem)
 }
 
 /// Appends QOI bytes for RGBA8 pixels to `out`, or leaves it untouched and returns false.
@@ -2465,36 +2382,47 @@ pub(crate) fn encode_qoi_rgba_into(
         return false;
     }
     let start = out.len();
-    let mut writer = QoiChunkWriter {
-        out,
-        buf: [0u8; QOI_CHUNK_BYTES],
-        pos: 0,
-    };
-    let mut header = [0u8; QOI_HEADER_BYTES];
-    header[0..4].copy_from_slice(b"qoif");
-    header[4..8].copy_from_slice(&width.to_be_bytes());
-    header[8..12].copy_from_slice(&height.to_be_bytes());
-    header[12] = 4;
-    header[13] = 0;
-    writer.extend(&header);
-    let mut pos = QOI_HEADER_BYTES;
+    let mut buf = [0u8; QOI_CHUNK_BYTES];
+    buf[0..4].copy_from_slice(b"qoif");
+    buf[4..8].copy_from_slice(&width.to_be_bytes());
+    buf[8..12].copy_from_slice(&height.to_be_bytes());
+    buf[12] = 4;
+    buf[13] = 0;
+    let mut fill = QOI_HEADER_BYTES;
     let mut index = [0u32; 64];
     let mut prev_u32 = u32::from_le_bytes([0, 0, 0, 255]);
-    let mut run = 0u8;
+    let mut prev_r = 0u8;
+    let mut prev_g = 0u8;
+    let mut prev_b = 0u8;
+    let mut prev_a = 255u8;
+    let max_run = QOI_MAX_RUN as usize;
     let mut rest = rgba;
     while let Some((px, tail)) = rest.split_first_chunk::<4>() {
         let px_u32 = u32::from_le_bytes(*px);
         if px_u32 == prev_u32 {
-            let cap = (QOI_MAX_RUN - run) as usize;
-            let (n, next) = qoi_run_scan(rest, prev_u32, cap);
+            let (n, next) = qoi_run_scan(tail, prev_u32);
             rest = next;
-            run += n as u8;
-            if run == QOI_MAX_RUN {
-                writer.room(1);
-                writer.buf[writer.pos & (QOI_CHUNK_BYTES - 1)] = QOI_OP_RUN | (run - 1);
-                writer.pos += 1;
-                pos += 1;
-                run = 0;
+            let mut rem = n;
+            while rem >= max_run {
+                if fill > QOI_CHUNK_BYTES - 1 {
+                    if let Some(slice) = buf.get(..fill) {
+                        flush_chunk(out, slice);
+                    }
+                    fill = 0;
+                }
+                buf[fill] = QOI_OP_RUN | (QOI_MAX_RUN - 1);
+                fill += 1;
+                rem -= max_run;
+            }
+            if rem > 0 {
+                if fill > QOI_CHUNK_BYTES - 1 {
+                    if let Some(slice) = buf.get(..fill) {
+                        flush_chunk(out, slice);
+                    }
+                    fill = 0;
+                }
+                buf[fill] = QOI_OP_RUN | (rem as u8 - 1);
+                fill += 1;
             }
             continue;
         }
@@ -2508,92 +2436,82 @@ pub(crate) fn encode_qoi_rgba_into(
             + (px_u32 >> 24) * 11) as usize
             & 63;
         // Abort on noise: the caller ships the pixels raw instead of paying for the scan.
-        let at = if writer.pos + 7 > QOI_CHUNK_BYTES {
-            if pos > limit {
-                writer.out.truncate(start);
+        if fill > QOI_CHUNK_BYTES - 5 {
+            if out.len() - start + fill > limit {
+                out.truncate(start);
                 return false;
             }
-            writer.flush();
-            0
-        } else {
-            writer.pos
-        };
-        let mut at = at.min(QOI_CHUNK_BYTES - 7);
-        if run > 0 {
-            writer.buf[at] = QOI_OP_RUN | (run - 1);
-            at += 1;
-            pos += 1;
-            run = 0;
+            if let Some(slice) = buf.get(..fill) {
+                flush_chunk(out, slice);
+            }
+            fill = 0;
         }
-        let at = at.min(QOI_CHUNK_BYTES - 6);
+        let at = fill;
         if index[slot] == px_u32 {
-            writer.buf[at] = slot as u8;
-            writer.pos = at + 1;
-            pos += 1;
+            buf[at] = slot as u8;
+            fill = at + 1;
         } else {
             index[slot] = px_u32;
-            let pr = prev_u32 as u8;
-            let pg = (prev_u32 >> 8) as u8;
-            let pb = (prev_u32 >> 16) as u8;
-            let pa = (prev_u32 >> 24) as u8;
-            if a == pa {
+            if a == prev_a {
                 // Deltas wrap like the reference encoder, so 255 -> 0 costs one byte, not four.
-                let dr = r.wrapping_sub(pr);
-                let dg = g.wrapping_sub(pg);
-                let db = b.wrapping_sub(pb);
+                let dr = r.wrapping_sub(prev_r);
+                let dg = g.wrapping_sub(prev_g);
+                let db = b.wrapping_sub(prev_b);
                 let dr2 = dr.wrapping_add(2);
                 let dg2 = dg.wrapping_add(2);
                 let db2 = db.wrapping_add(2);
                 if (dr2 | dg2 | db2) < 4 {
-                    writer.buf[at] = QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2;
-                    writer.pos = at + 1;
-                    pos += 1;
+                    buf[at] = QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2;
+                    fill = at + 1;
                 } else {
                     let vg = dg.wrapping_add(32);
                     let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
                     let db_dg = db.wrapping_sub(dg).wrapping_add(8);
                     if vg < 64 && (dr_dg | db_dg) < 16 {
-                        let word =
-                            (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
-                        writer.buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
-                        writer.pos = at + 2;
-                        pos += 2;
+                        let word = (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
+                        buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
+                        fill = at + 2;
                     } else {
                         let word = (QOI_OP_RGB as u32)
                             | (r as u32) << 8
                             | (g as u32) << 16
                             | (b as u32) << 24;
-                        writer.buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                        writer.pos = at + 4;
-                        pos += 4;
+                        buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                        fill = at + 4;
                     }
                 }
             } else {
-                let word = (QOI_OP_RGBA as u32)
-                    | (r as u32) << 8
-                    | (g as u32) << 16
-                    | (b as u32) << 24;
-                writer.buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                writer.buf[at + 4] = a;
-                writer.pos = at + 5;
-                pos += 5;
+                let word =
+                    (QOI_OP_RGBA as u32) | (r as u32) << 8 | (g as u32) << 16 | (b as u32) << 24;
+                buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                buf[at + 4] = a;
+                fill = at + 5;
             }
         }
         prev_u32 = px_u32;
+        prev_r = r;
+        prev_g = g;
+        prev_b = b;
+        prev_a = a;
         rest = tail;
     }
-    if run > 0 {
-        writer.room(1);
-        writer.buf[writer.pos & (QOI_CHUNK_BYTES - 1)] = QOI_OP_RUN | (run - 1);
-        writer.pos += 1;
-        pos += 1;
-    }
-    if pos > limit {
-        writer.out.truncate(start);
+    if out.len() - start + fill > limit {
+        out.truncate(start);
         return false;
     }
-    writer.extend(&[0, 0, 0, 0, 0, 0, 0, 1]);
-    writer.flush();
+    if fill > QOI_CHUNK_BYTES - 8 {
+        if let Some(slice) = buf.get(..fill) {
+            flush_chunk(out, slice);
+        }
+        fill = 0;
+    }
+    if let Some(slice) = buf.get_mut(fill..fill + 8) {
+        slice.copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    }
+    fill += 8;
+    if let Some(slice) = buf.get(..fill) {
+        flush_chunk(out, slice);
+    }
     true
 }
 
@@ -3118,6 +3036,293 @@ mod tests {
         let qoi = encode_qoi_rgba(rgba, w, h).expect("pattern should compress");
         let decoded = crate::paint::scene_replay::decode_qoi_rgba(&qoi, w, h).expect("decode");
         assert_eq!(decoded, rgba, "{w}x{h} must round-trip bit-exactly");
+    }
+
+    fn reference_qoi_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let px_bytes = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        if px_bytes != rgba.len() {
+            return None;
+        }
+        let limit = rgba.len() / 4 * 3;
+        if limit < QOI_HEADER_BYTES {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"qoif");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[4, 0]);
+        let mut pos = QOI_HEADER_BYTES;
+        let mut index = [0u32; 64];
+        let mut prev = u32::from_le_bytes([0, 0, 0, 255]);
+        let mut run = 0u8;
+        let mut rest = rgba;
+        while let Some((px, tail)) = rest.split_first_chunk::<4>() {
+            let px_u32 = u32::from_le_bytes(*px);
+            rest = tail;
+            if px_u32 == prev {
+                run += 1;
+                if run == QOI_MAX_RUN {
+                    out.push(QOI_OP_RUN | (run - 1));
+                    pos += 1;
+                    run = 0;
+                }
+                continue;
+            }
+            let r = px_u32 as u8;
+            let g = (px_u32 >> 8) as u8;
+            let b = (px_u32 >> 16) as u8;
+            let a = (px_u32 >> 24) as u8;
+            let slot = ((px_u32 & 0xff) * 3
+                + ((px_u32 >> 8) & 0xff) * 5
+                + ((px_u32 >> 16) & 0xff) * 7
+                + (px_u32 >> 24) * 11) as usize
+                & 63;
+            if run > 0 {
+                out.push(QOI_OP_RUN | (run - 1));
+                pos += 1;
+                run = 0;
+            }
+            if index[slot] == px_u32 {
+                out.push(slot as u8);
+                pos += 1;
+            } else {
+                index[slot] = px_u32;
+                let pr = prev as u8;
+                let pg = (prev >> 8) as u8;
+                let pb = (prev >> 16) as u8;
+                let pa = (prev >> 24) as u8;
+                if a == pa {
+                    let dr = r.wrapping_sub(pr);
+                    let dg = g.wrapping_sub(pg);
+                    let db = b.wrapping_sub(pb);
+                    let dr2 = dr.wrapping_add(2);
+                    let dg2 = dg.wrapping_add(2);
+                    let db2 = db.wrapping_add(2);
+                    if (dr2 | dg2 | db2) < 4 {
+                        out.push(QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2);
+                        pos += 1;
+                    } else {
+                        let vg = dg.wrapping_add(32);
+                        let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
+                        let db_dg = db.wrapping_sub(dg).wrapping_add(8);
+                        if vg < 64 && (dr_dg | db_dg) < 16 {
+                            out.push(QOI_OP_LUMA | vg);
+                            out.push((dr_dg << 4) | db_dg);
+                            pos += 2;
+                        } else {
+                            out.extend_from_slice(&[QOI_OP_RGB, r, g, b]);
+                            pos += 4;
+                        }
+                    }
+                } else {
+                    out.extend_from_slice(&[QOI_OP_RGBA, r, g, b, a]);
+                    pos += 5;
+                }
+            }
+            prev = px_u32;
+        }
+        if run > 0 {
+            out.push(QOI_OP_RUN | (run - 1));
+            pos += 1;
+        }
+        if pos > limit {
+            return None;
+        }
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        Some(out)
+    }
+
+    fn qoi_opcode_counts(qoi: &[u8]) -> [usize; 6] {
+        let mut counts = [0usize; 6];
+        let mut i = QOI_HEADER_BYTES;
+        let end = qoi.len() - QOI_END_MARKER_BYTES;
+        while i < end {
+            let b = qoi[i];
+            let len = match b {
+                QOI_OP_RGB => {
+                    counts[3] += 1;
+                    4
+                }
+                QOI_OP_RGBA => {
+                    counts[4] += 1;
+                    5
+                }
+                _ => match b & QOI_TAG_MASK {
+                    0 => {
+                        counts[0] += 1;
+                        1
+                    }
+                    QOI_OP_DIFF => {
+                        counts[1] += 1;
+                        1
+                    }
+                    QOI_OP_LUMA => {
+                        counts[2] += 1;
+                        2
+                    }
+                    _ => {
+                        counts[5] += 1;
+                        1
+                    }
+                },
+            };
+            i += len;
+        }
+        counts
+    }
+
+    #[test]
+    fn qoi_matches_reference_bytes_across_op_families() {
+        let mut corpus: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        for (w, h) in [(0, 4), (4, 0), (1, 1), (1, 2), (1, 3), (1, 4)] {
+            corpus.push((w, h, qoi_pattern(w, h, |_, _| [17, 34, 51, 255])));
+        }
+        for (w, h) in [
+            (1, 5),
+            (1, 7),
+            (2, 3),
+            (3, 3),
+            (17, 19),
+            (31, 7),
+            (64, 5),
+            (5, 64),
+        ] {
+            corpus.push((w, h, qoi_pattern(w, h, |_, _| [17, 34, 51, 255])));
+            corpus.push((w, h, qoi_pattern(w, h, |_, _| [17, 34, 51, 7])));
+            corpus.push((
+                w,
+                h,
+                qoi_pattern(w, h, |x, y| {
+                    [100 + (x & 1) as u8, 100 + (y & 1) as u8, 100, 255]
+                }),
+            ));
+            corpus.push((
+                w,
+                h,
+                qoi_pattern(w, h, |x, y| {
+                    let v = (x * 3 + y * 5) as u8;
+                    [v, v, v, 255]
+                }),
+            ));
+            corpus.push((
+                w,
+                h,
+                qoi_pattern(w, h, |x, y| {
+                    [(x * 37) as u8, (y * 53) as u8, (x * y) as u8, 255]
+                }),
+            ));
+            corpus.push((
+                w,
+                h,
+                qoi_pattern(w, h, |x, y| {
+                    [
+                        (x * 37) as u8,
+                        (y * 53) as u8,
+                        (x + y) as u8,
+                        (x * 7 + y * 11) as u8,
+                    ]
+                }),
+            ));
+            corpus.push((
+                w,
+                h,
+                qoi_pattern(w, h, |x, y| match (x + y * 2) % 5 {
+                    0 | 2 => [10, 20, 30, 255],
+                    1 => [200, 100, 50, 255],
+                    3 => [0, 0, 0, 0],
+                    _ => [77, 88, 99, 128],
+                }),
+            ));
+            corpus.push((
+                w,
+                h,
+                qoi_pattern(w, h, |x, y| {
+                    let phase = (x + y * w) % 211;
+                    if phase < 125 {
+                        [1, 2, 3, 255]
+                    } else if phase < 130 {
+                        [1, 2, 4, 255]
+                    } else if phase < 190 {
+                        [50, 60, 70, 200]
+                    } else {
+                        [x as u8, y as u8, 9, 255]
+                    }
+                }),
+            ));
+        }
+        // Run boundary cases at the start, middle, and end of the frame.
+        for run_len in [61u32, 62, 63, 123, 124, 125, 186, 187] {
+            for (pre, post) in [(0, 9), (7, 9), (7, 0)] {
+                let w = pre + run_len + post;
+                corpus.push((
+                    w,
+                    1,
+                    qoi_pattern(w, 1, |x, _| {
+                        if x < pre {
+                            [(x * 13) as u8, 0, 0, 255]
+                        } else if x < pre + run_len {
+                            [40, 50, 60, 255]
+                        } else {
+                            [(x * 17) as u8, 200, 10, 255]
+                        }
+                    }),
+                ));
+            }
+        }
+        let mut opcodes = [0usize; 6];
+        for (w, h, rgba) in &corpus {
+            let expected = reference_qoi_rgba(rgba, *w, *h);
+            let actual = encode_qoi_rgba(rgba, *w, *h);
+            assert_eq!(actual, expected, "QOI mismatch for {w}x{h}");
+            if let Some(qoi) = &actual {
+                assert_eq!(
+                    crate::paint::scene_replay::decode_qoi_rgba(qoi, *w, *h).as_deref(),
+                    Some(rgba.as_slice()),
+                    "{w}x{h} must round-trip bit-exactly"
+                );
+                for (total, count) in opcodes.iter_mut().zip(qoi_opcode_counts(qoi)) {
+                    *total += count;
+                }
+            }
+        }
+        assert!(
+            opcodes.iter().all(|&count| count > 0),
+            "missing opcode families: {opcodes:?}"
+        );
+        let noise = noise_pixels(128 * 128 * 4);
+        assert_eq!(
+            encode_qoi_rgba(&noise, 128, 128),
+            reference_qoi_rgba(&noise, 128, 128)
+        );
+        assert!(encode_qoi_rgba(&noise, 128, 128).is_none());
+    }
+
+    #[test]
+    fn qoi_encoder_appends_and_preserves_out_on_reject() {
+        let pixels = qoi_pattern(64, 64, |x, y| [(x / 2) as u8, (y / 2) as u8, 7, 255]);
+        let expected = encode_qoi_rgba(&pixels, 64, 64).unwrap();
+        let mut out = vec![9u8, 8, 7];
+        assert!(encode_qoi_rgba_into(&pixels, 64, 64, &mut out));
+        assert_eq!(&out[..3], &[9, 8, 7]);
+        assert_eq!(&out[3..], expected.as_slice());
+        let noise = noise_pixels(128 * 128 * 4);
+        let mut rejected = vec![9u8, 8, 7];
+        assert!(!encode_qoi_rgba_into(&noise, 128, 128, &mut rejected));
+        assert_eq!(rejected.as_slice(), &[9, 8, 7]);
+        let tiny = qoi_pattern(1, 1, |_, _| [1, 2, 3, 4]);
+        let mut small = vec![9u8, 8, 7];
+        assert!(!encode_qoi_rgba_into(&tiny, 1, 1, &mut small));
+        assert_eq!(small.as_slice(), &[9, 8, 7]);
+        let mut wrong = vec![9u8, 8, 7];
+        assert!(!encode_qoi_rgba_into(&tiny, 2, 1, &mut wrong));
+        assert_eq!(wrong.as_slice(), &[9, 8, 7]);
     }
 
     #[test]
