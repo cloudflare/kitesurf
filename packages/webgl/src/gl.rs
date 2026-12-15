@@ -3156,6 +3156,7 @@ impl GlContext {
     }
 
     #[inline(never)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn compile_shader(&mut self, id: u32) -> bool {
         let Some(shader) = self.shaders.get(&id) else {
             self.set_error(constants::INVALID_VALUE);
@@ -9331,6 +9332,7 @@ impl GlContext {
     }
 
     /// `glReadPixels` for every stored format/type, honoring `PACK_*` state.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn read_pixels_typed(
         &mut self,
         x: i32,
