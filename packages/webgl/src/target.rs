@@ -542,30 +542,11 @@ fn to_u8_srgb(v: f32) -> u8 {
     to_u8(srgb_encode(v))
 }
 
-/// Encodes one linear channel from its raw bits to an sRGB byte.
+/// Packs linear RGBA into sRGB bytes: RGB encoded, alpha linear.
 #[cold]
 #[inline(never)]
-fn srgb_byte(bits: u32) -> u8 {
-    to_u8_srgb(f32::from_bits(bits))
-}
-
-/// Packs linear RGBA bits into sRGB bytes: RGB encoded, alpha linear.
-#[cold]
-#[inline(never)]
-fn srgb_pack(r_bits: u32, g_bits: u32, b_bits: u32, a_bits: u32) -> [u8; 4] {
-    [srgb_byte(r_bits), srgb_byte(g_bits), srgb_byte(b_bits), to_u8_bits(a_bits)]
-}
-
-/// Reads an `f32` bit pattern through a reference so callers keep it in GPRs.
-#[inline(never)]
-fn f32_bits(value: &f32) -> u32 {
-    value.to_bits()
-}
-
-/// Converts one normalized channel from raw bits to a byte.
-#[inline(never)]
-fn to_u8_bits(bits: u32) -> u8 {
-    to_u8(f32::from_bits(bits))
+fn srgb_pack(rgba: [f32; 4]) -> [u8; 4] {
+    [to_u8_srgb(rgba[0]), to_u8_srgb(rgba[1]), to_u8_srgb(rgba[2]), to_u8(rgba[3])]
 }
 
 /// 256-entry IEEE sRGB -> linear table, built once on first use.
@@ -716,13 +697,7 @@ impl ColorPlane {
             Self::Rgba8(px) if px.srgb => {
                 if color_mask == [true; 4] {
                     let Some(dst) = px.bytes.get_mut(base..base + 4) else { return };
-                    let packed = srgb_pack(
-                        rgba[0].to_bits(),
-                        rgba[1].to_bits(),
-                        rgba[2].to_bits(),
-                        rgba[3].to_bits(),
-                    );
-                    for (slot, value) in dst.iter_mut().zip(packed) {
+                    for (slot, value) in dst.iter_mut().zip(srgb_pack(rgba)) {
                         *slot = value;
                     }
                     return;
@@ -881,13 +856,12 @@ impl TileClean {
         Self::assign(&mut self.color0, Self::words(tiles_x, tiles_y), true);
     }
 
-    /// Marks every depth tile clean at `bits` (clamped to 0..1), after a whole-plane clear.
-    #[inline(never)]
-    fn set_depth_all(&mut self, width: u32, height: u32, bits: u32) {
+    /// Marks every depth tile clean at `val` (clamped to 0..1), after a whole-plane clear.
+    fn set_depth_all(&mut self, width: u32, height: u32, val: f32) {
         let (tiles_x, tiles_y) = Self::grid(width, height);
         self.tiles_x = tiles_x;
         self.tiles_y = tiles_y;
-        self.depth_val = f32::from_bits(bits).clamp(0.0, 1.0);
+        self.depth_val = val.clamp(0.0, 1.0);
         Self::assign(&mut self.depth, Self::words(tiles_x, tiles_y), true);
     }
 
@@ -1010,36 +984,6 @@ impl HzBlock {
     }
 }
 
-/// Builds a depth plane filled with the `f32` whose raw bits are `bits`.
-#[inline(never)]
-fn depth_plane(count: usize, bits: u32) -> Vec<f32> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    out.push(f32::from_bits(bits));
-    while out.len() < count {
-        let take = (count - out.len()).min(out.len());
-        out.extend_from_within(..take);
-    }
-    out
-}
-
-/// Builds a Hi-Z block vector whose every bound is the clear value `1.0`.
-#[inline(never)]
-fn hiz_blocks(count: usize) -> Vec<HzBlock> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    out.push(HzBlock::splat(1.0));
-    while out.len() < count {
-        let take = (count - out.len()).min(out.len());
-        out.extend_from_within(..take);
-    }
-    out
-}
-
 /// Off-screen framebuffer with up to `MAX_MRT_OUTPUTS` color planes, depth and stencil.
 #[derive(Clone, Debug)]
 pub struct RenderTarget {
@@ -1079,7 +1023,7 @@ impl RenderTarget {
     /// Fresh Hi-Z storage: every block bound is the depth clear value `1.0`.
     fn hiz_fresh(width: u32, height: u32) -> (Vec<HzBlock>, Vec<u64>) {
         let (tiles_x, tiles_y) = TileClean::grid(width, height);
-        let blocks = hiz_blocks(tiles_x * tiles_y);
+        let blocks = vec![HzBlock::splat(1.0); tiles_x * tiles_y];
         let valid = vec![!0u64; TileClean::words(tiles_x, tiles_y)];
         (blocks, valid)
     }
@@ -1090,20 +1034,9 @@ impl RenderTarget {
     }
 
     /// Marks every grid tile's Hi-Z bound as the whole-plane clear value.
-    fn set_hiz_all(&mut self) {
+    fn set_hiz_all(&mut self, value: f32) {
         self.hiz_valid.fill(!0);
-        let value = self.clean.depth_val;
-        let blocks = &mut self.hiz_blocks;
-        let Some(first) = blocks.first_mut() else { return };
-        *first = HzBlock::splat(value);
-        let n = blocks.len();
-        let mut filled = 1usize;
-        while filled < n {
-            let take = filled.min(n - filled);
-            let (a, b) = blocks.split_at_mut(filled);
-            b[..take].copy_from_slice(&a[..take]);
-            filled += take;
-        }
+        self.hiz_blocks.fill(HzBlock::splat(value));
     }
 
     /// Allocates a target, rejecting either dimension above `MAX_TARGET_DIM` (0x0 allowed).
@@ -1129,7 +1062,7 @@ impl RenderTarget {
             width,
             height,
             colors,
-            depth: if has_depth { Some(depth_plane(count, 1.0f32.to_bits())) } else { None },
+            depth: if has_depth { Some(vec![1.0; count]) } else { None },
             stencil: if has_stencil { Some(vec![0; count]) } else { None },
             clean,
             frame_dirty,
@@ -1164,7 +1097,7 @@ impl RenderTarget {
             width,
             height,
             colors,
-            depth: if has_depth { Some(depth_plane(count, 1.0f32.to_bits())) } else { None },
+            depth: if has_depth { Some(vec![1.0; count]) } else { None },
             stencil: if has_stencil { Some(vec![0; count]) } else { None },
             clean: TileClean::fresh(width, height, color0, has_depth, has_stencil),
             frame_dirty,
@@ -1188,7 +1121,7 @@ impl RenderTarget {
         }
         let count = plane_len(width, height, 1);
         if self.depth.is_some() {
-            self.depth = Some(depth_plane(count, 1.0f32.to_bits()));
+            self.depth = Some(vec![1.0; count]);
         }
         if self.stencil.is_some() {
             self.stencil = Some(vec![0; count]);
@@ -1318,12 +1251,12 @@ impl RenderTarget {
         if !self.clean.depth_deferred {
             return;
         }
-        let value_bits = f32_bits(&self.clean.depth_val);
+        let value = self.clean.depth_val;
         let (w, h) = (self.width, self.height);
         let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
         let clean = &self.clean.depth;
         if let Some(buf) = self.depth.as_mut() {
-            fill_clean_tiles(buf, w, h, tiles_x, tiles_y, clean, value_bits);
+            fill_clean_tiles(buf, w, h, tiles_x, tiles_y, clean, value);
         }
         self.clean.depth_deferred = false;
     }
@@ -1354,12 +1287,12 @@ impl RenderTarget {
         if !self.clean.depth_deferred {
             return;
         }
-        let value_bits = f32_bits(&self.clean.depth_val);
+        let value = self.clean.depth_val;
         let (w, h) = (self.width, self.height);
         let clean = &self.clean.depth;
         let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
         if let Some(buf) = self.depth.as_mut() {
-            fill_clean_tiles_in_rect(buf, w, h, tiles_x, tiles_y, clean, rect, value_bits);
+            fill_clean_tiles_in_rect(buf, w, h, tiles_x, tiles_y, clean, rect, value);
         }
     }
 
@@ -1594,16 +1527,12 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
             Some(Some(ColorPlane::Rgba8(px))) if !px.srgb
         );
         if mask != [true; 4] || !linear_rgba8 {
-            let r_bits = f32_bits(&rgba[0]);
-            let g_bits = f32_bits(&rgba[1]);
-            let b_bits = f32_bits(&rgba[2]);
-            let a_bits = f32_bits(&rgba[3]);
             self.clear_color_attachment_slow(
                 attachment,
-                r_bits,
-                g_bits,
-                b_bits,
-                a_bits,
+                rgba[0],
+                rgba[1],
+                rgba[2],
+                rgba[3],
                 mask,
                 rect.x,
                 rect.y,
@@ -1635,13 +1564,14 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
         whole: bool,
     ) {
         let packed = packed.to_le_bytes();
+        let rect = Rect { x, y, w, h };
         let Some(Some(ColorPlane::Rgba8(px))) = self.colors.get_mut(attachment) else {
             return;
         };
         if attachment == 0 && whole {
             self.clean.set_color0_all(width, height, packed);
         }
-        fill_rgba8_rect(&mut px.bytes, width, height, x, y, w, h, packed);
+        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
         if attachment == 0 && !whole {
             self.clean.invalidate_color0();
         }
@@ -1656,10 +1586,10 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
     fn clear_color_attachment_slow(
         &mut self,
         attachment: usize,
-        r_bits: u32,
-        g_bits: u32,
-        b_bits: u32,
-        a_bits: u32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
         mask: [bool; 4],
         x: i32,
         y: i32,
@@ -1667,6 +1597,8 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
         h: i32,
         whole: bool,
     ) {
+        let rgba = [r, g, b, a];
+        let rect = Rect { x, y, w, h };
         let width = self.width;
         let height = self.height;
         let mut color0_clean = None;
@@ -1675,33 +1607,28 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
             match plane {
                 ColorPlane::Rgba8(px) if px.srgb => {
                     // An sRGB plane stores encoded RGB, so a linear clear must encode too.
-                    clear_color_rgba8_srgb(
-                        &mut px.bytes, width, height, x, y, w, h, r_bits, g_bits, b_bits,
-                        a_bits, mask,
-                    );
+                    clear_color_rgba8_srgb(&mut px.bytes, width, height, rect, rgba, mask);
                 }
                 ColorPlane::Rgba8(px) => {
-                    let packed = [
-                        to_u8_bits(r_bits),
-                        to_u8_bits(g_bits),
-                        to_u8_bits(b_bits),
-                        to_u8_bits(a_bits),
-                    ];
+                    let packed = rgba.map(to_u8);
                     if mask == [true; 4] {
-                        fill_rgba8_rect(&mut px.bytes, width, height, x, y, w, h, packed);
+                        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
                         if whole {
                             color0_clean = Some(packed);
                         }
                     } else {
                         clear_color_rgba8_masked(
-                            &mut px.bytes, width, height, x, y, w, h, packed, mask,
+                            &mut px.bytes,
+                            width,
+                            height,
+                            rect,
+                            packed,
+                            mask,
                         );
                     }
                 }
                 ColorPlane::Rgba32F(buf) => {
-                    clear_color_rgba32f(
-                        buf, width, height, x, y, w, h, r_bits, g_bits, b_bits, a_bits, mask,
-                    );
+                    clear_color_rgba32f(buf, width, height, rect, rgba, mask)
                 }
             }
         }
@@ -1726,27 +1653,18 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
         if self.depth.is_none() || !rect_fits_plane(width, height, rect) {
             return;
         }
-        let depth_bits = depth.to_bits();
         if gl_scissor.is_none() {
             // A whole-plane clear only records the value; `load_tile` fills clean tiles from
             // it and `materialize_depth` writes the backing plane when a reader needs it.
-            self.clean.set_depth_all(width, height, depth_bits);
+            self.clean.set_depth_all(width, height, depth);
             self.clean.depth_deferred = true;
-            self.set_hiz_all();
+            let value = self.clean.depth_val;
+            self.set_hiz_all(value);
             return;
         }
         self.materialize_depth();
         if let Some(buf) = self.depth.as_mut() {
-            fill_plane(
-                buf,
-                width,
-                height,
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                clamp01_bits(depth_bits),
-            );
+            fill_plane(buf, width, height, rect.x, rect.y, rect.w, rect.h, depth.clamp(0.0, 1.0));
         }
         self.clean.invalidate_depth();
         self.invalidate_hiz();
@@ -2654,257 +2572,10 @@ fn fill_alpha_255(bytes: &mut [u8]) {
     }
 }
 
-/// Writes the first up-to-four `f32` lanes of `row` from raw bit patterns.
-#[inline(never)]
-fn seed_f32_4(row: &mut [f32], b0: u32, b1: u32, b2: u32, b3: u32) {
-    if let Some(slot) = row.get_mut(0) {
-        *slot = f32::from_bits(b0);
-    }
-    if let Some(slot) = row.get_mut(1) {
-        *slot = f32::from_bits(b1);
-    }
-    if let Some(slot) = row.get_mut(2) {
-        *slot = f32::from_bits(b2);
-    }
-    if let Some(slot) = row.get_mut(3) {
-        *slot = f32::from_bits(b3);
-    }
-}
-
-/// Seeds only the enabled lanes of `row`'s first pixel from raw bit patterns.
-#[inline(never)]
-fn seed_f32_masked(row: &mut [f32], b0: u32, b1: u32, b2: u32, b3: u32, mask: u32) {
-    if mask & 1 != 0 {
-        if let Some(slot) = row.get_mut(0) {
-            *slot = f32::from_bits(b0);
-        }
-    }
-    if mask & 2 != 0 {
-        if let Some(slot) = row.get_mut(1) {
-            *slot = f32::from_bits(b1);
-        }
-    }
-    if mask & 4 != 0 {
-        if let Some(slot) = row.get_mut(2) {
-            *slot = f32::from_bits(b2);
-        }
-    }
-    if mask & 8 != 0 {
-        if let Some(slot) = row.get_mut(3) {
-            *slot = f32::from_bits(b3);
-        }
-    }
-}
-
-/// Repeats the four-lane `f32` pattern stored in `dst[0..4]` across `dst`.
-#[inline(never)]
-fn fill_f32_seeded(dst: &mut [f32]) {
-    let n = dst.len();
-    if n < 4 {
-        return;
-    }
-    let chunks = n / 4;
-    let mut c = 0usize;
-    while c < chunks {
-        let p = [dst[0], dst[1], dst[2], dst[3]];
-        let base = c * 4;
-        if let Some(chunk) = dst.get_mut(base..base + 4) {
-            chunk.copy_from_slice(&p);
-        }
-        c += 1;
-    }
-    let rem = n - chunks * 4;
-    if rem > 0 {
-        let v = dst[0];
-        let base = chunks * 4;
-        if let Some(t) = dst.get_mut(base) {
-            *t = v;
-        }
-        if rem > 1 {
-            if let Some(t) = dst.get_mut(base + 1) {
-                *t = v;
-            }
-        }
-        if rem > 2 {
-            if let Some(t) = dst.get_mut(base + 2) {
-                *t = v;
-            }
-        }
-    }
-}
-
-/// Applies the enabled channels of the `f32` pattern in `dst[0..4]` to every pixel.
-#[inline(never)]
-fn fill_f32_masked_seeded(dst: &mut [f32], mask: u32) {
-    let n = dst.len();
-    let pixels = n / 4;
-    let mut k = 0usize;
-    while k < 4 {
-        if mask & (1 << k) != 0 {
-            let mut i = 0usize;
-            while i < pixels {
-                let Some(v) = dst.get(k).copied() else { break };
-                if let Some(t) = dst.get_mut(i * 4 + k) {
-                    *t = v;
-                }
-                i += 1;
-            }
-        }
-        k += 1;
-    }
-    let rem = n - pixels * 4;
-    if rem > 0 {
-        let base = pixels * 4;
-        let mut j = 0usize;
-        while j < rem {
-            if mask & (1 << j) != 0 {
-                let Some(v) = dst.get(j).copied() else { break };
-                if let Some(t) = dst.get_mut(base + j) {
-                    *t = v;
-                }
-            }
-            j += 1;
-        }
-    }
-}
-
-/// Seeds the first up-to-sixteen bytes of `buf` with the packed pixel repeated.
-#[inline(never)]
-fn seed_u8_16(buf: &mut [u8], packed: [u8; 4]) {
-    let n = buf.len();
-    if n < 4 {
-        if let Some(slot) = buf.get_mut(0) {
-            *slot = packed[0];
-        }
-        if n > 1 {
-            if let Some(slot) = buf.get_mut(1) {
-                *slot = packed[1];
-            }
-        }
-        if n > 2 {
-            if let Some(slot) = buf.get_mut(2) {
-                *slot = packed[2];
-            }
-        }
-        return;
-    }
-    if let Some(dst) = buf.get_mut(0..4) {
-        dst.copy_from_slice(&packed);
-    }
-    if n >= 8 {
-        if let Some(dst) = buf.get_mut(4..8) {
-            dst.copy_from_slice(&packed);
-        }
-    }
-    if n >= 12 {
-        if let Some(dst) = buf.get_mut(8..12) {
-            dst.copy_from_slice(&packed);
-        }
-    }
-    if n >= 16 {
-        if let Some(dst) = buf.get_mut(12..16) {
-            dst.copy_from_slice(&packed);
-        }
-    }
-}
-
-/// Repeats the sixteen-byte pixel pattern stored in `dst[0..16]` across `dst`.
-#[inline(never)]
-fn fill_u8_seeded(dst: &mut [u8]) {
-    let n = dst.len();
-    if n < 16 {
-        return;
-    }
-    let chunks = n / 16;
-    let mut c = 0usize;
-    while c < chunks {
-        let p = [
-            dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7], dst[8], dst[9],
-            dst[10], dst[11], dst[12], dst[13], dst[14], dst[15],
-        ];
-        let base = c * 16;
-        if let Some(chunk) = dst.get_mut(base..base + 16) {
-            chunk.copy_from_slice(&p);
-        }
-        c += 1;
-    }
-    let rem = n - chunks * 16;
-    if rem >= 4 {
-        let p = [dst[0], dst[1], dst[2], dst[3]];
-        let base = chunks * 16;
-        if let Some(chunk) = dst.get_mut(base..base + 4) {
-            chunk.copy_from_slice(&p);
-        }
-        if rem >= 8 {
-            if let Some(chunk) = dst.get_mut(base + 4..base + 8) {
-                chunk.copy_from_slice(&p);
-            }
-        }
-        if rem >= 12 {
-            if let Some(chunk) = dst.get_mut(base + 8..base + 12) {
-                chunk.copy_from_slice(&p);
-            }
-        }
-    }
-}
-
-/// Clamps raw `f32` bits to 0..1 without keeping an XMM value in the caller.
-#[inline(never)]
-fn clamp01_bits(bits: u32) -> u32 {
-    f32::from_bits(bits).clamp(0.0, 1.0).to_bits()
-}
-
-/// Fill behavior of a deferred-clear scalar plane, carrying values as raw bits.
-trait PlaneScalar: Copy {
-    type Repr: Copy;
-    fn fill_slice_bits(bits: Self::Repr, buf: &mut [Self]);
-    fn fill_rect_rows_bits(bits: Self::Repr, buf: &mut [Self], width: u32, rect: Rect);
-}
-
-impl PlaneScalar for u8 {
-    type Repr = u8;
-
-    fn fill_slice_bits(bits: u8, buf: &mut [u8]) {
-        buf.fill(bits);
-    }
-
-    fn fill_rect_rows_bits(bits: u8, buf: &mut [u8], width: u32, rect: Rect) {
-        for py in rect.y..rect.y + rect.h {
-            let (start, end) = row_span(width, rect, py, 1);
-            if let Some(row) = buf.get_mut(start..end) {
-                row.fill(bits);
-            }
-        }
-    }
-}
-
-impl PlaneScalar for f32 {
-    type Repr = u32;
-
-    fn fill_slice_bits(bits: u32, buf: &mut [f32]) {
-        if buf.is_empty() {
-            return;
-        }
-        seed_f32_4(buf, bits, bits, bits, bits);
-        if buf.len() >= 4 {
-            fill_f32_seeded(buf);
-        }
-    }
-
-    fn fill_rect_rows_bits(bits: u32, buf: &mut [f32], width: u32, rect: Rect) {
-        for py in rect.y..rect.y + rect.h {
-            let (start, end) = row_span(width, rect, py, 1);
-            if let Some(row) = buf.get_mut(start..end) {
-                Self::fill_slice_bits(bits, row);
-            }
-        }
-    }
-}
-
 /// Fills `rect` of a one-element-per-pixel plane, one `fill` per row otherwise.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn fill_plane<T: PlaneScalar>(
+fn fill_plane<T: Copy>(
     buf: &mut [T],
     width: u32,
     height: u32,
@@ -2912,14 +2583,19 @@ fn fill_plane<T: PlaneScalar>(
     y: i32,
     w: i32,
     h: i32,
-    value: T::Repr,
+    value: T,
 ) {
     let rect = Rect { x, y, w, h };
     if is_full_rect(width, height, rect) {
-        T::fill_slice_bits(value, buf);
+        buf.fill(value);
         return;
     }
-    T::fill_rect_rows_bits(value, buf, width, rect);
+    for py in y..y + h {
+        let (start, end) = row_span(width, rect, py, 1);
+        if let Some(row) = buf.get_mut(start..end) {
+            row.fill(value);
+        }
+    }
 }
 
 /// Applies a masked stencil clear to the scissored rect of a stencil plane.
@@ -2953,43 +2629,14 @@ fn clean_bit(bits: &[u64], index: usize) -> bool {
     bits.get(index / 64).is_some_and(|word| (word >> (index % 64)) & 1 != 0)
 }
 
-/// Fill behavior of a deferred-clear plane row, carrying the value as raw bits.
-trait CleanScalar: Copy {
-    type Repr: Copy;
-    fn fill_row(value: Self::Repr, row: &mut [Self]);
-}
-
-impl CleanScalar for u8 {
-    type Repr = u8;
-
-    fn fill_row(value: u8, row: &mut [u8]) {
-        row.fill(value);
-    }
-}
-
-impl CleanScalar for f32 {
-    type Repr = u32;
-
-    fn fill_row(bits: u32, row: &mut [f32]) {
-        let len = row.len();
-        if len == 0 {
-            return;
-        }
-        seed_f32_4(row, bits, bits, bits, bits);
-        if len >= 4 {
-            fill_f32_seeded(row);
-        }
-    }
-}
-
 /// Fills one 32x32 grid tile of a scalar plane, clamped to the plane's edge.
-fn fill_clean_tile<T: CleanScalar>(
+fn fill_clean_tile<T: Copy>(
     buf: &mut [T],
     width: u32,
     height: u32,
     tx: usize,
     ty: usize,
-    value: T::Repr,
+    value: T,
 ) {
     let x0 = tx * TILE_CLEAN_SIZE;
     let y0 = ty * TILE_CLEAN_SIZE;
@@ -3001,20 +2648,20 @@ fn fill_clean_tile<T: CleanScalar>(
     for y in y0..y1 {
         let start = y * width as usize + x0;
         if let Some(row) = buf.get_mut(start..start + (x1 - x0)) {
-            T::fill_row(value, row);
+            row.fill(value);
         }
     }
 }
 
 /// Fills every clean grid tile of a scalar plane with the deferred clear value.
-fn fill_clean_tiles<T: CleanScalar>(
+fn fill_clean_tiles<T: Copy>(
     buf: &mut [T],
     width: u32,
     height: u32,
     tiles_x: usize,
     tiles_y: usize,
     clean: &[u64],
-    value: T::Repr,
+    value: T,
 ) {
     for ty in 0..tiles_y {
         for tx in 0..tiles_x {
@@ -3027,7 +2674,7 @@ fn fill_clean_tiles<T: CleanScalar>(
 
 /// Fills the clean grid tiles of a scalar plane that a pixel rect touches.
 #[allow(clippy::too_many_arguments)]
-fn fill_clean_tiles_in_rect<T: CleanScalar>(
+fn fill_clean_tiles_in_rect<T: Copy>(
     buf: &mut [T],
     width: u32,
     height: u32,
@@ -3035,7 +2682,7 @@ fn fill_clean_tiles_in_rect<T: CleanScalar>(
     tiles_y: usize,
     clean: &[u64],
     rect: Rect,
-    value: T::Repr,
+    value: T,
 ) {
     if tiles_x == 0 || tiles_y == 0 || rect.is_empty() {
         return;
@@ -3055,18 +2702,13 @@ fn fill_clean_tiles_in_rect<T: CleanScalar>(
 
 /// Fills the scissored `rect` of an RGBA8 plane with an unmasked pre-packed pixel.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn fill_rgba8_rect(
     buf: &mut [u8],
     width: u32,
     height: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: Rect,
     packed: [u8; 4],
 ) {
-    let rect = Rect { x, y, w, h };
     if !rect_fits_plane(width, height, rect) {
         return;
     }
@@ -3074,8 +2716,8 @@ fn fill_rgba8_rect(
         fill_rgba8(buf, packed);
         return;
     }
-    for py in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, py, 4);
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
         if let Some(row) = buf.get_mut(start..end) {
             fill_rgba8(row, packed);
         }
@@ -3087,35 +2729,27 @@ fn fill_rgba8_rect(
 fn fill_rgba8(buf: &mut [u8], packed: [u8; 4]) {
     if packed[0] == packed[1] && packed[1] == packed[2] && packed[2] == packed[3] {
         buf.fill(packed[0]);
-    } else if !buf.is_empty() {
-        seed_u8_16(buf, packed);
-        if buf.len() >= 16 {
-            fill_u8_seeded(buf);
-        }
+    } else {
+        buf.as_chunks_mut::<4>().0.fill(packed);
     }
 }
 
 /// Fills the scissored `rect` of an RGBA8 plane, honoring a partial channel mask.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn clear_color_rgba8_masked(
     buf: &mut [u8],
     width: u32,
     height: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+    rect: Rect,
     packed: [u8; 4],
     mask: [bool; 4],
 ) {
-    let rect = Rect { x, y, w, h };
     if !rect_fits_plane(width, height, rect) {
         return;
     }
-    for py in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, py, 4);
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
         let Some(row) = buf.get_mut(start..end) else { continue };
         for px in row.chunks_exact_mut(4) {
             for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
@@ -3130,80 +2764,56 @@ fn clear_color_rgba8_masked(
 /// Clears the scissored `rect` of an sRGB RGBA8 plane, encoding linear RGB first.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn clear_color_rgba8_srgb(
     buf: &mut [u8],
     width: u32,
     height: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    r_bits: u32,
-    g_bits: u32,
-    b_bits: u32,
-    a_bits: u32,
+    rect: Rect,
+    rgba: [f32; 4],
     mask: [bool; 4],
 ) {
-    let packed = srgb_pack(r_bits, g_bits, b_bits, a_bits);
+    let packed = srgb_pack(rgba);
     if mask == [true; 4] {
-        fill_rgba8_rect(buf, width, height, x, y, w, h, packed);
+        fill_rgba8_rect(buf, width, height, rect, packed);
     } else {
-        clear_color_rgba8_masked(buf, width, height, x, y, w, h, packed, mask);
+        clear_color_rgba8_masked(buf, width, height, rect, packed, mask);
     }
 }
 
 /// Fills the scissored `rect` of an RGBA32F plane, honoring the per-channel mask.
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn clear_color_rgba32f(
     buf: &mut [f32],
     width: u32,
     height: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    r_bits: u32,
-    g_bits: u32,
-    b_bits: u32,
-    a_bits: u32,
+    rect: Rect,
+    rgba: [f32; 4],
     mask: [bool; 4],
 ) {
-    let rect = Rect { x, y, w, h };
     if !rect_fits_plane(width, height, rect) {
         return;
     }
-    let mask_bits = u32::from(mask[0])
-        | (u32::from(mask[1]) << 1)
-        | (u32::from(mask[2]) << 2)
-        | (u32::from(mask[3]) << 3);
-    if mask_bits == 15 {
+    if mask == [true; 4] {
         if is_full_rect(width, height, rect) {
-            if buf.len() >= 4 {
-                seed_f32_4(buf, r_bits, g_bits, b_bits, a_bits);
-                fill_f32_seeded(buf);
-            }
+            buf.as_chunks_mut::<4>().0.fill(rgba);
             return;
         }
-        for py in rect.y..rect.y + rect.h {
-            let (start, end) = row_span(width, rect, py, 4);
-            if let Some(row) = buf.get_mut(start..end) {
-                if row.len() >= 4 {
-                    seed_f32_4(row, r_bits, g_bits, b_bits, a_bits);
-                    fill_f32_seeded(row);
-                }
-            }
+        for y in rect.y..rect.y + rect.h {
+            let (start, end) = row_span(width, rect, y, 4);
+            let Some(row) = buf.get_mut(start..end) else { continue };
+            row.as_chunks_mut::<4>().0.fill(rgba);
         }
         return;
     }
-    for py in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, py, 4);
-        if let Some(row) = buf.get_mut(start..end) {
-            if !row.is_empty() {
-                seed_f32_masked(row, r_bits, g_bits, b_bits, a_bits, mask_bits);
-                fill_f32_masked_seeded(row, mask_bits);
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        let Some(row) = buf.get_mut(start..end) else { continue };
+        for px in row.chunks_exact_mut(4) {
+            for ((slot, value), enabled) in px.iter_mut().zip(rgba).zip(mask) {
+                if enabled {
+                    *slot = value;
+                }
             }
         }
     }
