@@ -68,18 +68,6 @@ impl Coef {
     const ZERO: Self =
         Self { bias: 0.0, terms: [CoefTerm { slot: 0, k: 0.0 }; MAX_COEF_TERMS], len: 0 };
 
-    fn constant(bias: f32) -> Self {
-        Self { bias, ..Self::ZERO }
-    }
-
-    /// One per-instance attribute scalar, read as a coefficient.
-    fn symbol(slot: u16) -> Self {
-        let mut coef = Self::ZERO;
-        coef.terms[0] = CoefTerm { slot, k: 1.0 };
-        coef.len = 1;
-        coef
-    }
-
     fn terms(&self) -> &[CoefTerm] {
         let len = usize::from(self.len).min(MAX_COEF_TERMS);
         &self.terms[..len]
@@ -89,13 +77,13 @@ impl Coef {
         self.len == 0
     }
 
-    fn neg(&self) -> Self {
-        let mut out = Self { bias: -self.bias, ..Self::ZERO };
-        out.len = self.len;
-        for (dst, term) in out.terms.iter_mut().zip(self.terms()) {
+    /// Negates `other` into this zeroed coefficient, keeping its active term count.
+    fn neg_into(&mut self, other: &Self) {
+        self.bias = -other.bias;
+        self.len = other.len;
+        for (dst, term) in self.terms.iter_mut().zip(other.terms()) {
             *dst = CoefTerm { k: -term.k, ..*term };
         }
-        out
     }
 
     /// Compacts away the terms whose weight is zero. Such a term adds `±0.0` to the sum for
@@ -114,50 +102,58 @@ impl Coef {
         self.len = write as u8;
     }
 
-    /// Adds two coefficients; a form spanning more than `MAX_COEF_TERMS` scalars is refused.
-    fn add(&self, other: &Self) -> Option<Self> {
-        let mut out = Self { bias: self.bias + other.bias, ..Self::ZERO };
-        for term in self.terms().iter().chain(other.terms()) {
-            let existing = out.terms().iter().position(|slot| slot.slot == term.slot);
+    /// Adds two coefficients into this zeroed one; a form spanning more than `MAX_COEF_TERMS`
+    /// scalars is refused.
+    fn add_into(&mut self, a: &Self, b: &Self) -> bool {
+        self.bias = a.bias + b.bias;
+        self.len = 0;
+        for term in a.terms().iter().chain(b.terms()) {
+            let existing = self.terms().iter().position(|slot| slot.slot == term.slot);
             match existing {
                 Some(index) => {
-                    if let Some(slot) = out.terms.get_mut(index) {
+                    if let Some(slot) = self.terms.get_mut(index) {
                         slot.k += term.k;
                     }
                 }
                 None => {
-                    if usize::from(out.len) >= MAX_COEF_TERMS {
-                        return None;
+                    if usize::from(self.len) >= MAX_COEF_TERMS {
+                        return false;
                     }
-                    if let Some(slot) = out.terms.get_mut(usize::from(out.len)) {
+                    if let Some(slot) = self.terms.get_mut(usize::from(self.len)) {
                         *slot = *term;
                     }
-                    out.len += 1;
+                    self.len += 1;
                 }
             }
         }
-        out.retain_nonzero();
-        Some(out)
+        self.retain_nonzero();
+        true
     }
 
-    /// Scales one side by the other; two instance-dependent factors have no affine form.
-    fn mul(&self, other: &Self) -> Option<Self> {
-        let (scale, form) = if other.is_constant() {
-            (other.bias, self)
-        } else if self.is_constant() {
-            (self.bias, other)
+    /// Scales one side by the other into this zeroed coefficient; two instance-dependent
+    /// factors have no affine form.
+    fn mul_into(&mut self, a: &Self, b: &Self) -> bool {
+        let (other, form) = if b.is_constant() {
+            (b, a)
+        } else if a.is_constant() {
+            (a, b)
         } else {
-            return None;
+            return false;
         };
-        let mut out = Self { bias: form.bias * scale, ..Self::ZERO };
-        out.len = form.len;
-        for (dst, term) in out.terms.iter_mut().zip(form.terms()) {
-            *dst = CoefTerm { k: term.k * scale, ..*term };
+        self.terms = form.terms;
+        let scale = other.bias;
+        self.bias = form.bias * scale;
+        self.len = form.len;
+        for term in self.terms.iter_mut() {
+            term.k *= scale;
         }
-        out.retain_nonzero();
-        Some(out)
+        self.retain_nonzero();
+        true
     }
 }
+
+/// Fallback coefficient for out-of-range pool indices, so `get` never copies a `Coef`.
+static ZERO_COEF: Coef = Coef::ZERO;
 
 /// Interned coefficients for one symbolic run, so a term and a step carry a small index.
 #[derive(Debug)]
@@ -178,20 +174,51 @@ impl CoefPool {
         self.coefs.push(Coef::ZERO);
     }
 
-    fn intern(&mut self, coef: Coef) -> u32 {
-        if let Some(index) = self.coefs.iter().position(|existing| *existing == coef) {
-            return index as u32;
+    /// Pushes a zero coefficient and returns its index, for an in-place fill before `intern_last`.
+    fn push_zero(&mut self) -> usize {
+        let index = self.coefs.len();
+        self.coefs.push(Coef::ZERO);
+        index
+    }
+
+    /// Returns the last pushed coefficient's index, popping it when an earlier equal one exists.
+    #[inline(never)]
+    fn intern_last(&mut self, len: usize) -> u32 {
+        let found = match self.coefs.split_last() {
+            Some((candidate, existing)) => existing.iter().position(|other| other == candidate),
+            None => None,
+        };
+        match found {
+            Some(index) => {
+                self.coefs.pop();
+                index as u32
+            }
+            None => len as u32,
         }
-        self.coefs.push(coef);
-        (self.coefs.len() - 1) as u32
     }
 
-    fn get(&self, index: u32) -> Coef {
-        self.coefs.get(index as usize).copied().unwrap_or(Coef::ZERO)
+    fn get(&self, index: u32) -> &Coef {
+        self.coefs.get(index as usize).unwrap_or(&ZERO_COEF)
     }
 
+    #[inline(never)]
     fn constant(&mut self, bias: f32) -> u32 {
-        self.intern(Coef::constant(bias))
+        let index = self.push_zero();
+        if let Some(coef) = self.coefs.last_mut() {
+            coef.bias = bias;
+        }
+        self.intern_last(index)
+    }
+
+    /// One per-instance attribute scalar, read as a coefficient.
+    #[inline(never)]
+    fn symbol(&mut self, slot: u16) -> u32 {
+        let index = self.push_zero();
+        if let Some(coef) = self.coefs.last_mut() {
+            coef.terms[0] = CoefTerm { slot, k: 1.0 };
+            coef.len = 1;
+        }
+        self.intern_last(index)
     }
 
     /// The folded value of a uniform-only coefficient.
@@ -200,19 +227,49 @@ impl CoefPool {
         coef.is_constant().then_some(coef.bias)
     }
 
+    #[inline(never)]
     fn add(&mut self, a: u32, b: u32) -> Option<u32> {
-        let sum = self.get(a).add(&self.get(b))?;
-        Some(self.intern(sum))
+        let index = self.push_zero();
+        let ok = {
+            let (existing, tail) = self.coefs.split_at_mut(index);
+            let a = existing.get(a as usize).unwrap_or(&ZERO_COEF);
+            let b = existing.get(b as usize).unwrap_or(&ZERO_COEF);
+            tail.first_mut().is_some_and(|out| out.add_into(a, b))
+        };
+        if !ok {
+            self.coefs.pop();
+            return None;
+        }
+        Some(self.intern_last(index))
     }
 
+    #[inline(never)]
     fn neg(&mut self, a: u32) -> u32 {
-        let negated = self.get(a).neg();
-        self.intern(negated)
+        let index = self.push_zero();
+        {
+            let (existing, tail) = self.coefs.split_at_mut(index);
+            let a = existing.get(a as usize).unwrap_or(&ZERO_COEF);
+            if let Some(out) = tail.first_mut() {
+                out.neg_into(a);
+            }
+        }
+        self.intern_last(index)
     }
 
+    #[inline(never)]
     fn mul(&mut self, a: u32, b: u32) -> Option<u32> {
-        let product = self.get(a).mul(&self.get(b))?;
-        Some(self.intern(product))
+        let index = self.push_zero();
+        let ok = {
+            let (existing, tail) = self.coefs.split_at_mut(index);
+            let a = existing.get(a as usize).unwrap_or(&ZERO_COEF);
+            let b = existing.get(b as usize).unwrap_or(&ZERO_COEF);
+            tail.first_mut().is_some_and(|out| out.mul_into(a, b))
+        };
+        if !ok {
+            self.coefs.pop();
+            return None;
+        }
+        Some(self.intern_last(index))
     }
 }
 
@@ -504,14 +561,15 @@ enum Step {
 struct Builder<'a> {
     pool: &'a CoefPool,
     coefs: Vec<Lane16>,
-    forms: Vec<Coef>,
+    forms: Vec<&'a Coef>,
     patches: Vec<(u32, u32)>,
 }
 
 impl Builder<'_> {
     /// Appends one coefficient and returns its `coefs` index.
     fn push(&mut self, index: u32) -> u32 {
-        let coef = self.pool.get(index);
+        let pool = self.pool;
+        let coef = pool.get(index);
         let slot = self.coefs.len() as u32;
         // A per-instance form starts at its value with every instance scalar zero, so an
         // unbound plan still executes the right shape.
@@ -1627,7 +1685,7 @@ impl Eval<'_> {
         // A `divisor > 0` attribute is constant across one instance, so it folds into the
         // coefficients `bind_instance` evaluates instead of becoming a polynomial monomial.
         let value = if self.inst_attr_mask & (1u64 << slot) != 0 {
-            Poly { bias: coefs.intern(Coef::symbol(slot)), terms: Vec::new() }
+            Poly { bias: coefs.symbol(slot), terms: Vec::new() }
         } else {
             let k = coefs.constant(1.0);
             Poly { bias: 0, terms: vec![Term { a: slot, b: NO_SLOT, k }] }

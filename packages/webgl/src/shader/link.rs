@@ -8,14 +8,98 @@
 //! `StoreOutput` slots are shifted past `vert_out::VARYING_BASE`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use crate::shader::ir::{
-    vert_out, AttribDesc, GlType, Op, RawShader, ShaderStage, VaryingDesc, MAX_VARYING_SLOTS,
+    vert_out, AttribDesc, GlType, Op, RawShader, ShaderReflection, ShaderStage, VaryingDesc,
+    MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
 /// Maximum vertex attribute locations WebGL guarantees.
 const MAX_ATTRIB_LOCATIONS: u32 = 16;
+
+/// Writes `prefix + name + suffix` to `err` and returns `false` for a failed link step.
+#[inline(never)]
+fn set_error_named(err: &mut String, prefix: &str, name: &str, suffix: &str) -> bool {
+    err.clear();
+    err.push_str(prefix);
+    err.push_str(name);
+    err.push_str(suffix);
+    false
+}
+
+/// Writes an attribute location-range error to `err` and returns `false`.
+#[inline(never)]
+fn fail_attribute_range(err: &mut String, name: &str, location: u32, count: u32) -> bool {
+    err.clear();
+    let _ = write!(
+        err,
+        "attribute '{}' location {location} is out of range for {count} location(s)",
+        name
+    );
+    false
+}
+
+/// Writes a duplicate attribute location error to `err` and returns `false`.
+#[inline(never)]
+fn fail_shared_location(err: &mut String, location: u32) -> bool {
+    err.clear();
+    let _ = write!(err, "two attributes share location {location}");
+    false
+}
+
+/// Writes a bound attribute location-range error to `err` and returns `false`.
+#[inline(never)]
+fn fail_bound_range(err: &mut String, name: &str, location: u32, count: u32) -> bool {
+    err.clear();
+    let _ = write!(
+        err,
+        "bindAttribLocation('{name}') location {location} is out of range for {count} location(s)"
+    );
+    false
+}
+
+/// Writes a bound attribute location-taken error to `err` and returns `false`.
+#[inline(never)]
+fn fail_bound_taken(err: &mut String, name: &str, location: u32) -> bool {
+    err.clear();
+    let _ = write!(err, "bindAttribLocation('{name}') location {location} is already taken");
+    false
+}
+
+/// Writes a varying type-mismatch error to `err` and returns `false`.
+#[inline(never)]
+fn fail_varying_type(err: &mut String, name: &str, v_ty: GlType, f_ty: GlType) -> bool {
+    err.clear();
+    let _ = write!(
+        err,
+        "varying '{}' is {:?} in the vertex shader but {:?} in the fragment shader",
+        name, v_ty, f_ty
+    );
+    false
+}
+
+/// Writes a too-many-varying-slots error to `err` and returns `false`.
+#[inline(never)]
+fn fail_varying_slots(err: &mut String) -> bool {
+    err.clear();
+    let _ = write!(err, "varyings need more than {MAX_VARYING_SLOTS} scalar slots");
+    false
+}
+
+/// An empty stage used to construct a `LinkedProgram` without a large stack temporary.
+fn empty_shader() -> RawShader {
+    RawShader {
+        stage: ShaderStage::Vertex,
+        ops: Vec::new(),
+        num_regs: 0,
+        const_inits: Vec::new(),
+        uniform_inits: Vec::new(),
+        one_reg: 0,
+        reflection: ShaderReflection::default(),
+    }
+}
 
 /// One varying present in both stages, after compaction.
 #[derive(Clone, Debug)]
@@ -85,36 +169,60 @@ pub fn link_raw_capturing(
     bound_attribs: &[(String, u32)],
     transform_feedback_varyings: &[String],
 ) -> Result<LinkedProgram, String> {
-    if vs.stage != ShaderStage::Vertex {
-        return Err("the first stage must be a vertex shader".into());
+    let mut program = Box::new(LinkedProgram {
+        vs_uniform_f32s: 0,
+        fs_uniform_f32s: 0,
+        vs: empty_shader(),
+        fs: empty_shader(),
+        attributes: Vec::new(),
+        uniforms: Vec::new(),
+        varyings: Vec::new(),
+        total_varying_slots: 0,
+        flat_varying_mask: 0,
+    });
+    // Replacing the empty defaults and forgetting them drops no heap state and lets LLVM
+    // write both stages straight into the boxed program.
+    core::mem::forget(core::mem::replace(&mut program.vs, vs));
+    core::mem::forget(core::mem::replace(&mut program.fs, fs));
+    let mut error = Box::new(String::new());
+    let mut ok = true;
+    if program.vs.stage != ShaderStage::Vertex {
+        error.push_str("the first stage must be a vertex shader");
+        ok = false;
+    } else if program.fs.stage != ShaderStage::Fragment {
+        error.push_str("the second stage must be a fragment shader");
+        ok = false;
     }
-    if fs.stage != ShaderStage::Fragment {
-        return Err("the second stage must be a fragment shader".into());
+    if ok {
+        ok = link_attributes(&mut program.vs, bound_attribs, &mut program.attributes, &mut error);
     }
-    let mut vs = vs;
-    let mut fs = fs;
-    let attributes = link_attributes(&mut vs, bound_attribs)?;
-    let (mut varyings, mut total_varying_slots, mut flat_varying_mask) = link_varyings(&mut vs, &mut fs)?;
-    prune_unread_varyings(
-        &mut vs,
-        &mut fs,
-        &mut varyings,
-        &mut total_varying_slots,
-        &mut flat_varying_mask,
-        transform_feedback_varyings,
-    );
-    let uniforms = merge_uniforms(&vs, &fs)?;
-    Ok(LinkedProgram {
-        vs_uniform_f32s: vs.reflection.uniform_f32_count,
-        fs_uniform_f32s: fs.reflection.uniform_f32_count,
-        vs,
-        fs,
-        attributes,
-        uniforms,
-        varyings,
-        total_varying_slots,
-        flat_varying_mask,
-    })
+    if ok {
+        ok = link_varyings(
+            &mut program.vs,
+            &mut program.fs,
+            &mut program.varyings,
+            &mut program.total_varying_slots,
+            &mut program.flat_varying_mask,
+            &mut error,
+        );
+    }
+    if ok {
+        prune_unread_varyings(
+            &mut program.vs,
+            &mut program.fs,
+            &mut program.varyings,
+            &mut program.total_varying_slots,
+            &mut program.flat_varying_mask,
+            transform_feedback_varyings,
+        );
+        ok = merge_uniforms(&program.vs, &program.fs, &mut program.uniforms, &mut error);
+    }
+    if !ok {
+        return Err(core::mem::take(&mut *error));
+    }
+    program.vs_uniform_f32s = program.vs.reflection.uniform_f32_count;
+    program.fs_uniform_f32s = program.fs.reflection.uniform_f32_count;
+    Ok(*program)
 }
 
 /// Locations a vertex attribute consumes: one per matrix column, otherwise one.
@@ -129,17 +237,22 @@ fn attribute_locations(ty: GlType) -> u32 {
 
 /// Resolves attribute locations, then rewrites vertex `LoadInput` slots to `location * 4`.
 #[inline(never)]
-fn link_attributes(vs: &mut RawShader, bound: &[(String, u32)]) -> Result<Vec<LinkedAttrib>, String> {
+fn link_attributes(
+    vs: &mut RawShader,
+    bound: &[(String, u32)],
+    out: &mut Vec<LinkedAttrib>,
+    err: &mut String,
+) -> bool {
     let mut used: HashSet<u32> = HashSet::new();
     for a in &vs.reflection.attributes {
         let Some(location) = a.location else { continue };
         let count = attribute_locations(a.ty);
         if location.checked_add(count).is_none_or(|end| end > MAX_ATTRIB_LOCATIONS) {
-            return Err(format!("attribute '{}' location {location} is out of range for {count} location(s)", a.name));
+            return fail_attribute_range(err, &a.name, location, count);
         }
         for l in location..location + count {
             if !used.insert(l) {
-                return Err(format!("two attributes share location {l}"));
+                return fail_shared_location(err, l);
             }
         }
     }
@@ -152,16 +265,17 @@ fn link_attributes(vs: &mut RawShader, bound: &[(String, u32)]) -> Result<Vec<Li
         }
         let count = attribute_locations(a.ty);
         if location.checked_add(count).is_none_or(|end| end > MAX_ATTRIB_LOCATIONS) {
-            return Err(format!("bindAttribLocation('{name}') location {location} is out of range for {count} location(s)"));
+            return fail_bound_range(err, name, *location, count);
         }
         for l in *location..location + count {
             if !used.insert(l) {
-                return Err(format!("bindAttribLocation('{name}') location {l} is already taken"));
+                return fail_bound_taken(err, name, l);
             }
         }
     }
 
-    let mut out = Vec::with_capacity(vs.reflection.attributes.len());
+    out.clear();
+    out.reserve(vs.reflection.attributes.len());
     let mut remap: HashMap<u16, u16> = HashMap::new();
     for a in &vs.reflection.attributes {
         let count = attribute_locations(a.ty);
@@ -169,9 +283,19 @@ fn link_attributes(vs: &mut RawShader, bound: &[(String, u32)]) -> Result<Vec<Li
             Some(location) => location,
             None => match bound.iter().find(|(name, _)| name == &a.name) {
                 Some((_, location)) => *location,
-                None => (0..=MAX_ATTRIB_LOCATIONS.saturating_sub(count))
+                None => match (0..=MAX_ATTRIB_LOCATIONS.saturating_sub(count))
                     .find(|l| (0..count).all(|k| !used.contains(&(l + k))))
-                    .ok_or_else(|| format!("no free attribute location for '{}'", a.name))?,
+                {
+                    Some(location) => location,
+                    None => {
+                        return set_error_named(
+                            err,
+                            "no free attribute location for '",
+                            &a.name,
+                            "'",
+                        );
+                    }
+                },
             },
         };
         for l in location..location + count {
@@ -193,31 +317,27 @@ fn link_attributes(vs: &mut RawShader, bound: &[(String, u32)]) -> Result<Vec<Li
     }
 
     // Keep reflection consistent with the rewritten bytecode.
-    for (desc, linked) in vs.reflection.attributes.iter_mut().zip(&out) {
+    for (desc, linked) in vs.reflection.attributes.iter_mut().zip(out.iter()) {
         desc.slot_start = linked.vs_slot;
         desc.location = Some(linked.location);
     }
-    Ok(out)
+    true
 }
 
 /// Matches fragment inputs to vertex outputs and compacts both into `0..total`.
 #[inline(never)]
-fn link_varyings(vs: &mut RawShader, fs: &mut RawShader) -> Result<(Vec<LinkedVarying>, u16, u64), String> {
-    let mut out: Vec<LinkedVarying> = Vec::with_capacity(vs.reflection.varyings.len());
-    let mut matched_fs: Vec<bool> = vec![false; fs.reflection.varyings.len()];
+fn link_varyings(
+    vs: &mut RawShader,
+    fs: &mut RawShader,
+    out: &mut Vec<LinkedVarying>,
+    total: &mut u16,
+    flat_mask_out: &mut u64,
+    err: &mut String,
+) -> bool {
+    out.clear();
+    out.reserve(vs.reflection.varyings.len());
     // Recorded before compaction rewrites `fs.ops`, which can move loads into other ranges.
     let loaded_slots = loaded_input_slots(fs);
-    let loaded_fs: Vec<bool> = fs
-        .reflection
-        .varyings
-        .iter()
-        .map(|f| {
-            let count = (f.ty.scalar_count() as u32 * f.array_len.max(1)) as u16;
-            let end = f.slot_start.saturating_add(count);
-            (f.slot_start..end)
-                .any(|slot| loaded_slots.get(slot as usize).copied().unwrap_or(false))
-        })
-        .collect();
     let mut linked_vs: Vec<Option<(u16, bool)>> = vec![None; vs.reflection.varyings.len()];
     let mut linked_fs: Vec<Option<(u16, bool)>> = vec![None; fs.reflection.varyings.len()];
     let mut vs_remap: HashMap<u16, Option<u16>> = HashMap::new();
@@ -232,7 +352,7 @@ fn link_varyings(vs: &mut RawShader, fs: &mut RawShader) -> Result<(Vec<LinkedVa
             .varyings
             .iter()
             .enumerate()
-            .position(|(i, f)| !matched_fs[i] && same_varying_key(v, f))
+            .position(|(i, f)| linked_fs[i].is_none() && same_varying_key(v, f))
         else {
             // Unmatched vertex outputs are legal in GLSL ES and dropped so DCE removes them.
             for k in 0..count {
@@ -240,22 +360,16 @@ fn link_varyings(vs: &mut RawShader, fs: &mut RawShader) -> Result<(Vec<LinkedVa
             }
             continue;
         };
-        matched_fs[index] = true;
         let f = &fs.reflection.varyings[index];
         if v.ty != f.ty || v.array_len != f.array_len {
-            return Err(format!(
-                "varying '{}' is {:?} in the vertex shader but {:?} in the fragment shader",
-                v.name, v.ty, f.ty
-            ));
+            return fail_varying_type(err, &v.name, v.ty, f.ty);
         }
         if next_slot + count > MAX_VARYING_SLOTS as u16 {
-            return Err(format!("varyings need more than {MAX_VARYING_SLOTS} scalar slots"));
+            return fail_varying_slots(err);
         }
         let flat = v.flat || f.flat;
         if flat {
-            for i in next_slot..next_slot + count {
-                flat_mask |= 1u64 << i;
-            }
+            flat_mask |= slot_range_mask(next_slot, count);
         }
         for k in 0..count {
             vs_remap.insert(
@@ -284,10 +398,18 @@ fn link_varyings(vs: &mut RawShader, fs: &mut RawShader) -> Result<(Vec<LinkedVa
         .varyings
         .iter()
         .enumerate()
-        .find(|(i, _)| !matched_fs[*i] && loaded_fs[*i])
+        .find(|(i, f)| {
+            let count = (f.ty.scalar_count() as u32 * f.array_len.max(1)) as u16;
+            linked_fs[*i].is_none() && loaded_slots & slot_range_mask(f.slot_start, count) != 0
+        })
         .map(|(_, f)| f)
     {
-        return Err(format!("fragment input '{}' has no matching vertex output", f.name));
+        return set_error_named(
+            err,
+            "fragment input '",
+            &f.name,
+            "' has no matching vertex output",
+        );
     }
 
     // Single-pass remap avoids aliasing when compacted slots overlap original ranges.
@@ -324,17 +446,30 @@ fn link_varyings(vs: &mut RawShader, fs: &mut RawShader) -> Result<(Vec<LinkedVa
             desc.flat = *flat;
         }
     }
-    Ok((out, next_slot, flat_mask))
+    *total = next_slot;
+    *flat_mask_out = flat_mask;
+    true
+}
+
+/// Bitmask of the scalar slots in `start..start + count`, clamped to `MAX_VARYING_SLOTS`.
+fn slot_range_mask(start: u16, count: u16) -> u64 {
+    let start = usize::from(start);
+    if start >= MAX_VARYING_SLOTS {
+        return 0;
+    }
+    let count = usize::from(count).min(MAX_VARYING_SLOTS - start);
+    let bits = if count == MAX_VARYING_SLOTS { u64::MAX } else { (1u64 << count) - 1 };
+    bits << start
 }
 
 /// Marks every varying slot some fragment op loads, in one pass over `fs.ops`.
 #[inline(never)]
-fn loaded_input_slots(fs: &RawShader) -> [bool; MAX_VARYING_SLOTS] {
-    let mut slots = [false; MAX_VARYING_SLOTS];
+fn loaded_input_slots(fs: &RawShader) -> u64 {
+    let mut slots = 0u64;
     for op in &fs.ops {
         if let Op::LoadInput { slot, .. } = *op {
-            if let Some(entry) = slots.get_mut(slot as usize) {
-                *entry = true;
+            if usize::from(slot) < MAX_VARYING_SLOTS {
+                slots |= 1u64 << slot;
             }
         }
     }
@@ -354,12 +489,7 @@ fn loaded_varying_slots(fs: &RawShader, live: &[bool]) -> u64 {
             }
             _ => continue,
         };
-        for k in 0..count {
-            let slot = slot + k;
-            if (slot as usize) < MAX_VARYING_SLOTS {
-                slots |= 1u64 << slot;
-            }
-        }
+        slots |= slot_range_mask(slot, count);
     }
     slots
 }
@@ -377,7 +507,7 @@ fn prune_unread_varyings(
     captured: &[String],
 ) {
     let live = loaded_varying_slots(fs, &opt::live_registers(&fs.ops, fs.num_regs as usize));
-    let reads = |v: &LinkedVarying| (0..v.scalar_count).any(|k| live & (1u64 << (v.fs_slot + k)) != 0);
+    let reads = |v: &LinkedVarying| live & slot_range_mask(v.fs_slot, v.scalar_count) != 0;
     let captured_by_tf = |v: &LinkedVarying| captured.iter().any(|name| name == &v.name);
     if varyings.iter().all(|v| reads(v) || captured_by_tf(v)) {
         return;
@@ -395,9 +525,9 @@ fn prune_unread_varyings(
         for k in 0..v.scalar_count {
             vs_remap.insert(vert_out::VARYING_BASE + v.vs_slot + k, vert_out::VARYING_BASE + next + k);
             fs_remap.insert(v.fs_slot + k, next + k);
-            if v.flat {
-                flat |= 1u64 << (next + k);
-            }
+        }
+        if v.flat {
+            flat |= slot_range_mask(next, v.scalar_count);
         }
         v.vs_slot = next;
         v.fs_slot = next;
@@ -468,8 +598,14 @@ fn same_varying_key(v: &VaryingDesc, f: &VaryingDesc) -> bool {
 }
 
 #[inline(never)]
-fn merge_uniforms(vs: &RawShader, fs: &RawShader) -> Result<Vec<LinkedUniform>, String> {
-    let mut out: Vec<LinkedUniform> = Vec::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
+fn merge_uniforms(
+    vs: &RawShader,
+    fs: &RawShader,
+    out: &mut Vec<LinkedUniform>,
+    err: &mut String,
+) -> bool {
+    out.clear();
+    out.reserve(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
     let mut by_key: HashMap<&str, usize> =
         HashMap::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
     for u in &vs.reflection.uniforms {
@@ -494,7 +630,12 @@ fn merge_uniforms(vs: &RawShader, fs: &RawShader) -> Result<Vec<LinkedUniform>, 
         if let Some(&index) = by_key.get(key) {
             let existing = &mut out[index];
             if existing.ty != u.ty || existing.array_len != u.array_len {
-                return Err(format!("uniform '{}' has different types in the two stages", u.name));
+                return set_error_named(
+                    err,
+                    "uniform '",
+                    &u.name,
+                    "' has different types in the two stages",
+                );
             }
             existing.fs_offset = Some(u.offset);
             existing.fs_sampler = u.sampler_slot;
@@ -523,7 +664,7 @@ fn merge_uniforms(vs: &RawShader, fs: &RawShader) -> Result<Vec<LinkedUniform>, 
             });
         }
     }
-    Ok(out)
+    true
 }
 
 /// Uniform arrays reflect as `name`; accept a `name[0]` spelling as the same uniform.

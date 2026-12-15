@@ -4170,6 +4170,7 @@ fn eliminate_dead_ops(ops: Vec<Op>, num_regs: usize, refs: &mut RegRefs) -> Vec<
 /// Registers some surviving op reads, transitively: the closure from every op dead-op
 /// elimination must keep. The linker uses it to tell a varying the fragment body reads from one
 /// only dead code touches, since every `in` declaration emits its loads.
+#[inline(never)]
 pub fn live_registers(ops: &[Op], num_regs: usize) -> Vec<bool> {
     let mut refs = RegRefs::default();
     liveness(ops, num_regs, &mut refs);
