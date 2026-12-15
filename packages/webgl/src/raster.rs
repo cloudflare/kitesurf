@@ -1126,6 +1126,12 @@ struct Batch {
     /// Coarse-VRS group centre barycentrics scratch for its four sub-quads.
     vrs_c1: [f32; 4],
     vrs_c2: [f32; 4],
+    /// Staged quad-centre barycentrics for the current VRS slot, indexed by lane.
+    vrs_stage_c1: [f32; 4],
+    vrs_stage_c2: [f32; 4],
+    /// Flat VRS quad index of the first staged lane and how many lanes are staged.
+    vrs_stage_start: usize,
+    vrs_stage_len: usize,
     fs_in: Vec<Lane16>,
     /// Fragment outputs: `MAX_MRT_OUTPUTS` color vec4s plus the depth vec4 at index 4.
     outs: [[Lane16; 4]; MAX_OUTS],
@@ -1182,6 +1188,10 @@ impl Default for Batch {
             vrs_depth: [Lane4::zero(); VRS_QUADS],
             vrs_c1: [0.0; 4],
             vrs_c2: [0.0; 4],
+            vrs_stage_c1: [0.0; 4],
+            vrs_stage_c2: [0.0; 4],
+            vrs_stage_start: 0,
+            vrs_stage_len: 0,
             fs_in: Vec::new(),
             outs: [[Lane16::zero(); 4]; MAX_OUTS],
             builtins: Box::new(zero_builtins()),
@@ -1200,6 +1210,8 @@ impl Batch {
     fn reset(&mut self, stride: usize) {
         self.quads = 0;
         self.vrs_quads = 0;
+        self.vrs_stage_start = 0;
+        self.vrs_stage_len = 0;
         self.cov = 0;
         self.early_ok = 0;
         self.front = true;
@@ -1238,14 +1250,6 @@ impl Batch {
 #[inline(always)]
 fn quad_key(qx: i32, qy: i32) -> u64 {
     ((qx as u32 as u64) << 32) | (qy as u32 as u64)
-}
-
-/// Replaces one lane of a quad vector, so a VRS batch can fill its 16 lanes one at a time.
-#[inline(always)]
-fn with_lane4(v: Lane4, lane: usize, x: f32) -> Lane4 {
-    let l = lane & 3;
-    let mask = Lane4::mask_from_bools([l == 0, l == 1, l == 2, l == 3]);
-    Lane4::select(mask, Lane4::splat_f32(x), v)
 }
 
 /// AoS form of one VRS quad centre's fast blend: `src * mul + dst * factor`, or the
@@ -1537,6 +1541,10 @@ impl Rasterizer {
                 vrs_depth: [Lane4::zero(); VRS_QUADS],
                 vrs_c1: [0.0; 4],
                 vrs_c2: [0.0; 4],
+                vrs_stage_c1: [0.0; 4],
+                vrs_stage_c2: [0.0; 4],
+                vrs_stage_start: 0,
+                vrs_stage_len: 0,
                 fs_in: Vec::new(),
                 outs: [[Lane16::zero(); 4]; MAX_OUTS],
                 builtins: Box::new(FragmentBuiltins {
@@ -2437,6 +2445,15 @@ fn sanitize_depth_lane(z: Lane4) -> Lane4 {
     Lane4::select(finite, clamped, one)
 }
 
+/// Four-lane `sanitize_depth` plus a bitmask of non-finite input lanes.
+#[inline(always)]
+fn sanitize_depth_lane_masked(z: Lane4) -> (Lane4, u32) {
+    let one = Lane4::splat_f32(1.0);
+    let finite = z.abs().lt(Lane4::splat_f32(f32::INFINITY));
+    let clamped = z.max(Lane4::zero()).min(one);
+    (Lane4::select(finite, clamped, one), (!finite.bitmask()) & 0xF)
+}
+
 fn stencil_face(state: &DrawState, front: bool) -> &StencilFace {
     if front {
         &state.stencil.front
@@ -2568,6 +2585,33 @@ fn write_pixel_color_slow(
     plane.write_rgba(idx, out, mask);
 }
 
+/// Direct linear-RGBA8 `Add` `SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA` blend for one pixel,
+/// matching `blend_rgba` then `ColorPlane::write_rgba` bit for bit.
+#[inline(always)]
+fn blend_linear_src_alpha_px(
+    dst: [u8; 4],
+    src: [f32; 4],
+    alpha_src: bool,
+    alpha_one: bool,
+) -> [u8; 4] {
+    let d = div_255(Lane4::from_u8x4(dst));
+    let s = Lane4::from_f32s(src[0], src[1], src[2], src[3]);
+    let sa = Lane4::splat_f32(src[3]);
+    let inv = Lane4::splat_f32(1.0).sub(sa);
+    let blended = s.mul(sa).add(d.mul(inv));
+    let out = if alpha_src {
+        blended
+    } else {
+        let alpha = if alpha_one {
+            sa.mul(Lane4::splat_f32(1.0)).add(d.mul(inv))
+        } else {
+            sa.mul(Lane4::zero()).add(d.mul(Lane4::splat_f32(1.0)))
+        };
+        Lane4::select(Lane4::mask_from_bools([true, true, true, false]), blended, alpha)
+    };
+    out.to_u8x4()
+}
+
 /// Writes one color output `i` of a fragment that already passed the tests.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -2584,8 +2628,8 @@ fn write_pixel_color(
     if !state.blend.enabled && state.color_mask == [true; 4] {
         let Some(att) = state.draw_buffers.get(i).copied().flatten() else { return };
         let Some(Some(plane)) = target.colors.get_mut(att) else { return };
-        if let ColorPlane::Rgba8(px) = &mut *plane {
-            if !px.srgb {
+        match &mut *plane {
+            ColorPlane::Rgba8(px) if !px.srgb => {
                 let packed = force_alpha_packed(
                     pack_u8x4([r, g, b, a]),
                     state.force_opaque_alpha,
@@ -2597,6 +2641,48 @@ fn write_pixel_color(
                     }
                 }
                 return;
+            }
+            ColorPlane::Rgba32F(floats) => {
+                let out = force_alpha([r, g, b, a], state.force_opaque_alpha);
+                let base = idx * 4;
+                if let Some(dst) = floats.get_mut(base..base + 4) {
+                    for (slot, value) in dst.iter_mut().zip(out) {
+                        *slot = value;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+    } else if state.blend.enabled
+        && state.color_mask == [true; 4]
+        && state.blend.eq_rgb == BlendEquation::Add
+        && state.blend.eq_alpha == BlendEquation::Add
+        && state.blend.src_rgb == BlendFactor::SrcAlpha
+        && state.blend.dst_rgb == BlendFactor::OneMinusSrcAlpha
+    {
+        let alpha_src = state.blend.src_alpha == BlendFactor::SrcAlpha
+            && state.blend.dst_alpha == BlendFactor::OneMinusSrcAlpha;
+        let alpha_one = state.blend.src_alpha == BlendFactor::One
+            && state.blend.dst_alpha == BlendFactor::OneMinusSrcAlpha;
+        let alpha_keep = state.blend.src_alpha == BlendFactor::Zero
+            && state.blend.dst_alpha == BlendFactor::One;
+        if alpha_src || alpha_one || alpha_keep {
+            let Some(att) = state.draw_buffers.get(i).copied().flatten() else { return };
+            let Some(Some(plane)) = target.colors.get_mut(att) else { return };
+            if let ColorPlane::Rgba8(px) = &mut *plane {
+                if !px.srgb {
+                    let base = idx * 4;
+                    if let Some(dst) = px.bytes.get_mut(base..base + 4) {
+                        let mut cur = [0u8; 4];
+                        cur.copy_from_slice(dst);
+                        let out =
+                            blend_linear_src_alpha_px(cur, [r, g, b, a], alpha_src, alpha_one);
+                        let out = force_alpha_packed(out, state.force_opaque_alpha);
+                        dst.copy_from_slice(&out);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -3139,6 +3225,7 @@ fn note_block_quad(
     z1: f32,
     z2: f32,
     z3: f32,
+    non_finite: u32,
     m: u32,
 ) -> bool {
     let mut tainted = false;
@@ -3160,14 +3247,13 @@ fn note_block_quad(
         let b = (((ly >> 3) << 2) | (lx >> 3)) as usize & 15;
         let bit = ((ly & 7) * 8 + (lx & 7)) as u32;
         written[b] |= 1u64 << bit;
-        if !z.is_finite() {
+        if non_finite & (1 << i) != 0 {
             // Stored as 1.0, which can exceed the inherited bound; force a taint.
             written_z[b] = f32::INFINITY;
             tainted = true;
             continue;
         }
         // The bound must cover the depth the flush actually stored, not the raw interpolation.
-        let z = sanitize_depth(z);
         if z > written_z[b] {
             written_z[b] = z;
         }
@@ -5135,6 +5221,7 @@ impl<'a> Raster<'a> {
     /// Marks the batch as spanning triangles when the previous triangle left quads queued.
     #[inline(always)]
     fn begin_tri(&mut self) {
+        debug_assert_eq!(self.batch.vrs_stage_len, 0, "VRS stage must be flushed before a tri");
         self.batch.multi_tri |= self.pending_len() > 0;
     }
 
@@ -5507,6 +5594,7 @@ impl<'a> Raster<'a> {
             }
             qy += 2;
         }
+        self.finish_staged_vrs(tri);
     }
 
     #[inline(never)]
@@ -5575,6 +5663,7 @@ impl<'a> Raster<'a> {
                     && (tri.front_facing != self.batch.front
                         || (self.batch.multi_tri && self.pending_has_quad(qx, qy)))))
         {
+            self.finish_staged_vrs(tri);
             self.flush();
         }
         let px = [qx, qx + 1, qx, qx + 1];
@@ -5810,6 +5899,81 @@ impl<'a> Raster<'a> {
         ok_bits
     }
 
+    /// Flushes staged 2x2 VRS quads into their shared `Lane4` slot with one vector
+    /// interpolation per varying and one reciprocal divide. Partial slots preserve lanes
+    /// written by an earlier triangle.
+    #[inline(never)]
+    fn finish_vrs_stage(&mut self, tri: &PreparedTri, src: &[f32]) {
+        let len = self.batch.vrs_stage_len;
+        if len == 0 {
+            return;
+        }
+        let start = self.batch.vrs_stage_start;
+        let slot = (start >> 2) & QUAD_MASK;
+        let lo = start & 3;
+        let hi = lo + len;
+        let c1 = self.batch.vrs_stage_c1;
+        let c2 = self.batch.vrs_stage_c2;
+        let bc1 = Lane4::from_f32s(c1[0], c1[1], c1[2], c1[3]);
+        let bc2 = Lane4::from_f32s(c2[0], c2[1], c2[2], c2[3]);
+        let iw = tri.inv_w;
+        let raw_inv_w = Lane4::splat_f32(iw[0])
+            .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
+            .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
+        // Non-positive reciprocals clamp, while NaN keeps its lane as the scalar check did.
+        let inv_w = Lane4::select(
+            raw_inv_w.le(Lane4::zero()),
+            Lane4::splat_f32(f32::MIN_POSITIVE),
+            raw_inv_w,
+        );
+        let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+        let pw1 = bc1.mul(inv_inv_w);
+        let pw2 = bc2.mul(inv_inv_w);
+        let zt = tri.z;
+        let depth = Lane4::splat_f32(zt[0])
+            .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
+            .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
+            .add(Lane4::splat_f32(tri.depth_bias));
+        self.batch.vrs_stage_len = 0;
+        if lo == 0 && len == 4 {
+            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+                let [a, d1, d2] = v else { continue };
+                out.0[slot] = Lane4::splat_f32(*a)
+                    .add(Lane4::splat_f32(*d1).mul(pw1))
+                    .add(Lane4::splat_f32(*d2).mul(pw2));
+            }
+            self.batch.depth[slot] = depth;
+            return;
+        }
+        let keep = Lane4::mask_from_bools([
+            lo == 0 && hi > 0,
+            lo <= 1 && hi > 1,
+            lo <= 2 && hi > 2,
+            lo <= 3 && hi > 3,
+        ]);
+        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+            let [a, d1, d2] = v else { continue };
+            let val = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
+            out.0[slot] = Lane4::select(keep, val, out.0[slot]);
+        }
+        self.batch.depth[slot] = Lane4::select(keep, depth, self.batch.depth[slot]);
+    }
+
+    /// Flushes any staged 2x2 VRS quads for `tri` from the draw's varying arena.
+    #[inline(always)]
+    fn finish_staged_vrs(&mut self, tri: &PreparedTri) {
+        if self.batch.vrs_stage_len == 0 {
+            return;
+        }
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        if let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) {
+            self.finish_vrs_stage(tri, src);
+        }
+    }
+
     /// Queues one 2x2 quad as a single centre sample in lane `q` of the 16-lane VRS batch.
     /// Coverage and depth stay full resolution: the four pixels and their own depths are
     /// recorded so the flush writes each one after the shader broadcasts the centre colour.
@@ -5835,29 +5999,23 @@ impl<'a> Raster<'a> {
         if q >= VRS_QUADS {
             return;
         }
-        let slot = q >> 2;
         let lane = q & 3;
+        debug_assert!(
+            self.batch.vrs_stage_len == 0
+                || (self.batch.vrs_stage_start & 3) + self.batch.vrs_stage_len == lane,
+            "staged VRS lanes must stay aligned"
+        );
+        if self.batch.vrs_stage_len == 0 {
+            self.batch.vrs_stage_start = q;
+        }
         // The quad centre is the average of the four sample points, exact for affine weights.
         let w1s = w1.to_f32s();
         let w2s = w2.to_f32s();
         let c1 = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
         let c2 = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
-        let iw = tri.inv_w;
-        let mut inv_w = iw[0] + c1 * (iw[1] - iw[0]) + c2 * (iw[2] - iw[0]);
-        if inv_w <= 0.0 {
-            inv_w = f32::MIN_POSITIVE;
-        }
-        let inv_inv_w = 1.0 / inv_w;
-        let pw1 = c1 * inv_inv_w;
-        let pw2 = c2 * inv_inv_w;
-        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-            let [a, d1, d2] = v else { continue };
-            let val = a + pw1 * d1 + pw2 * d2;
-            out.0[slot] = with_lane4(out.0[slot], lane, val);
-        }
-        let zt = tri.z;
-        let zc = zt[0] + c1 * (zt[1] - zt[0]) + c2 * (zt[2] - zt[0]) + tri.depth_bias;
-        self.batch.depth[slot] = with_lane4(self.batch.depth[slot], lane, zc);
+        self.batch.vrs_stage_c1[lane] = c1;
+        self.batch.vrs_stage_c2[lane] = c2;
+        self.batch.vrs_stage_len += 1;
         // `gl_FragCoord` is excluded by the VRS gate, so no per-quad builtin needs packing.
         self.batch.vrs_qx[q] = qx;
         self.batch.vrs_qy[q] = qy;
@@ -5870,6 +6028,9 @@ impl<'a> Raster<'a> {
         #[cfg(test)]
         {
             self.vrs_quads_pushed += 1;
+        }
+        if lane == 3 {
+            self.finish_vrs_stage(tri, src);
         }
         if self.batch.vrs_quads == VRS_QUADS {
             self.flush();
@@ -6979,6 +7140,7 @@ impl<'a> Raster<'a> {
             }
             qy += 2;
         }
+        self.finish_staged_vrs(tri);
         self.tighten_hiz(tri);
     }
 
@@ -7083,6 +7245,7 @@ impl<'a> Raster<'a> {
             }
             // Coverage needs no edge values, so the same-pixel flush runs before any vector.
             if self.batch.multi_tri && self.pending_has_quad(qx, qy) {
+                self.finish_staged_vrs(tri);
                 self.flush();
             }
             let xs = quad_xs(qx, &self.zless);
@@ -7123,6 +7286,7 @@ impl<'a> Raster<'a> {
             }
         }
         if self.batch.multi_tri && self.pending_has_quad(qx, qy) {
+            self.finish_staged_vrs(tri);
             self.flush();
         }
         let xs = quad_xs(qx, &self.zless);
@@ -7229,6 +7393,7 @@ impl<'a> Raster<'a> {
                 && ((cov_a != 0 && self.pending_has_quad(qx, qy))
                     || (cov_b != 0 && self.pending_has_quad(qxb, qy)))
             {
+                self.finish_staged_vrs(tri);
                 self.flush();
             }
             let (cur_a, cur_b) = match self.load_depth_pair(qx, qy) {
@@ -7445,6 +7610,7 @@ impl<'a> Raster<'a> {
             qy += 2;
             rows -= 1;
         }
+        self.finish_staged_vrs(tri);
     }
 
     /// Full-tile untested: all 1024 pixels are covered, so each quad is 0xF. Opaque
@@ -7907,6 +8073,7 @@ impl<'a> Raster<'a> {
     /// across the call; `sink` is never read.
     #[inline(never)]
     fn flush(&mut self) {
+        debug_assert_eq!(self.batch.vrs_stage_len, 0, "VRS stage must be flushed before flush");
         self.zless.sink = self.zless.sink.wrapping_add(1);
         if self.vrs {
             if self.batch.vrs_quads == 0 {
@@ -8030,19 +8197,16 @@ impl<'a> Raster<'a> {
                 }
                 let px0 = batch.vrs_qx[q];
                 let py0 = batch.vrs_qy[q];
+                let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
+                    + (px0 - tile.x) as usize)
+                    & TILE_MASK;
+                let at1 = (at0 + 1) & TILE_MASK;
+                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+                let at3 = (at2 + 1) & TILE_MASK;
                 if write_depth {
-                    let zs = batch.vrs_depth[q].to_f32s();
-                    let (r0, r1, r2, r3) = (zs[0], zs[1], zs[2], zs[3]);
-                    let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
-                        + (px0 - tile.x) as usize)
-                        & TILE_MASK;
-                    let at1 = (at0 + 1) & TILE_MASK;
-                    let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
-                    let at3 = (at2 + 1) & TILE_MASK;
-                    let z0 = sanitize_depth(r0);
-                    let z1 = sanitize_depth(r1);
-                    let z2 = sanitize_depth(r2);
-                    let z3 = sanitize_depth(r3);
+                    let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
+                    let zs = zl.to_f32s();
+                    let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
                     if m == 0xF {
                         cache.depth[at0] = z0;
                         cache.depth[at1] = z1;
@@ -8069,20 +8233,15 @@ impl<'a> Raster<'a> {
                             px0,
                             py0,
                             tile,
-                            r0,
-                            r1,
-                            r2,
-                            r3,
+                            z0,
+                            z1,
+                            z2,
+                            z3,
+                            non_finite,
                             u32::from(m),
                         );
                     }
                 }
-                let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
-                    + (px0 - tile.x) as usize)
-                    & TILE_MASK;
-                let at1 = (at0 + 1) & TILE_MASK;
-                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
-                let at3 = (at2 + 1) & TILE_MASK;
                 // A fast-blend draw applies the same 4-wide formula as the per-quad
                 // flush to the shaded centre, so only the centre sample itself differs.
                 if kind != BlendFastKind::None {
@@ -8318,6 +8477,8 @@ impl<'a> Raster<'a> {
     fn reset_batch(&mut self) {
         self.batch.quads = 0;
         self.batch.vrs_quads = 0;
+        self.batch.vrs_stage_start = 0;
+        self.batch.vrs_stage_len = 0;
         self.batch.cov = 0;
         self.batch.early_ok = 0;
         self.batch.multi_tri = false;
@@ -15974,5 +16135,429 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
         let generic = render_untested(&solid, &generic_state(st), &verts, 64, 64);
         assert_identical(&fast, &generic);
         assert_eq!(pixel(&fast, 32, 32), [255, 0, 0, 255]);
+    }
+
+    fn vrs_test_tri(inv_w: [f32; 3], z: [f32; 3]) -> PreparedTri {
+        PreparedTri {
+            pos: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            z,
+            inv_w,
+            inv_area: 1.0,
+            depth_bias: 0.0,
+            min: [0, 0],
+            max: [32, 32],
+            front_facing: true,
+            vary_base: 0,
+        }
+    }
+
+    /// Scalar reference for one 2x2 VRS quad centre, matching the pre-staging formula.
+    fn vrs_scalar_center(
+        tri: &PreparedTri,
+        w1: Lane4,
+        w2: Lane4,
+        src: &[f32],
+    ) -> (Vec<f32>, f32) {
+        let w1s = w1.to_f32s();
+        let w2s = w2.to_f32s();
+        let c1 = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
+        let c2 = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
+        let iw = tri.inv_w;
+        let mut inv_w = iw[0] + c1 * (iw[1] - iw[0]) + c2 * (iw[2] - iw[0]);
+        if inv_w <= 0.0 {
+            inv_w = f32::MIN_POSITIVE;
+        }
+        let inv_inv_w = 1.0 / inv_w;
+        let pw1 = c1 * inv_inv_w;
+        let pw2 = c2 * inv_inv_w;
+        let mut vals = Vec::new();
+        for v in src.chunks_exact(3) {
+            let [a, d1, d2] = v else { continue };
+            vals.push(a + pw1 * d1 + pw2 * d2);
+        }
+        let zt = tri.z;
+        let zc = zt[0] + c1 * (zt[1] - zt[0]) + c2 * (zt[2] - zt[0]) + tri.depth_bias;
+        (vals, zc)
+    }
+
+    fn assert_f32_same(got: f32, want: f32, what: &str) {
+        if want.is_nan() {
+            assert!(got.is_nan(), "{what}: got {got}, want NaN");
+        } else {
+            assert_eq!(got.to_bits(), want.to_bits(), "{what}: got {got}, want {want}");
+        }
+    }
+
+    fn fill_vrs_sentinel(raster: &mut Raster<'_>, vary_stride: usize) {
+        for v in 0..vary_stride {
+            for slot in 0..QUADS_PER_BATCH {
+                raster.batch.fs_in[v].0[slot] =
+                    Lane4::from_f32s(100.0, 101.0, 102.0, 103.0);
+            }
+        }
+        for slot in 0..QUADS_PER_BATCH {
+            raster.batch.depth[slot] = Lane4::from_f32s(-7.0, -8.0, -9.0, -10.0);
+        }
+    }
+
+    fn with_vrs_raster(vary: &[f32], vary_stride: usize, f: impl FnOnce(&mut Raster<'_>)) {
+        let prog = red();
+        let st = state(32, 32);
+        let mut t = target(32, 32);
+        let mut batch = Box::new(Batch::default());
+        batch.reset(vary_stride);
+        let mut vm = ShaderVm::new();
+        let mut hiz = HizState::default();
+        let mut consts = VrsConsts::default();
+        let mut tile = Rect { x: 0, y: 0, w: 32, h: 32 };
+        let samplers = NullSampler;
+        let mut ctx = Box::new(DrawCtx {
+            program: &prog,
+            fs_uniforms: &[],
+            samplers: &samplers,
+            state: &st,
+            clip: Rect { x: 0, y: 0, w: 32, h: 32 },
+            height: 32.0,
+            vary_stride,
+            flat_mask: 0,
+            uses_discard: false,
+            fast_color: None,
+            fast_rgba: None,
+            fast_packed: None,
+            color_outputs: 1,
+            writes_color: true,
+            has_depth: false,
+            has_stencil: false,
+            cache: CachePlan::default(),
+            builtin_mask: 0,
+            needs_depth: false,
+            has_pixel_test: false,
+            opaque_direct_color: false,
+            color_is_rgba8: true,
+            force_opaque_alpha: false,
+            line_batching: false,
+            frag_depth: false,
+            vrs_2x2: false,
+        });
+        let mut raster = Raster::new(
+            &mut ctx,
+            &[],
+            vary,
+            &mut batch,
+            &mut t,
+            None,
+            &mut vm,
+            None,
+            &mut hiz,
+            &mut consts,
+            &mut tile,
+        );
+        raster.vrs = true;
+        raster.vrs_coarse = false;
+        f(&mut raster);
+    }
+
+    #[test]
+    fn vrs_staged_quads_match_scalar_for_partial_and_full_slots() {
+        let stride = 2usize;
+        let src = [0.25f32, 0.5, -0.125, 0.75, -0.25, 0.375];
+        let vary = src;
+        let tri = vrs_test_tri([0.5, 1.5, 0.25], [-0.5, 0.5, 0.25]);
+        let ws = |i: usize| {
+            let x = i as f32 * 0.125;
+            (
+                Lane4::from_f32s(0.1 + x, 0.2 - x, 0.3 + x * 0.5, 0.4 - x * 0.25),
+                Lane4::from_f32s(0.6 - x, 0.5 + x, 0.45 - x * 0.5, 0.35 + x * 0.25),
+            )
+        };
+        for n in [1usize, 2, 3, 4, 5, 16] {
+            with_vrs_raster(&vary, stride, |raster| {
+                fill_vrs_sentinel(raster, stride);
+                let mut exp_v =
+                    vec![[[100.0f32, 101.0, 102.0, 103.0]; QUADS_PER_BATCH]; stride];
+                let mut exp_depth = [[-7.0f32, -8.0, -9.0, -10.0]; QUADS_PER_BATCH];
+                for i in 0..n {
+                    let (w1, w2) = ws(i);
+                    let z = Lane4::from_f32s(-0.1 + i as f32 * 0.01, 0.2, 0.3, 0.4);
+                    raster.push_vrs_quad(
+                        &tri,
+                        i as i32 * 2,
+                        i as i32 * 2,
+                        0xF,
+                        0xF,
+                        w1,
+                        w2,
+                        z,
+                        &src,
+                    );
+                    let (vals, zc) = vrs_scalar_center(&tri, w1, w2, &src);
+                    let slot = (i >> 2) & QUAD_MASK;
+                    let lane = i & 3;
+                    for (v, val) in vals.iter().enumerate() {
+                        exp_v[v][slot][lane] = *val;
+                    }
+                    exp_depth[slot][lane] = zc;
+                }
+                raster.finish_staged_vrs(&tri);
+                for v in 0..stride {
+                    for slot in 0..QUADS_PER_BATCH {
+                        let got = raster.batch.fs_in[v].0[slot].to_f32s();
+                        for lane in 0..4 {
+                            assert_f32_same(
+                                got[lane],
+                                exp_v[v][slot][lane],
+                                &format!("n={n} v={v} slot={slot} lane={lane}"),
+                            );
+                        }
+                    }
+                }
+                for slot in 0..QUADS_PER_BATCH {
+                    let got = raster.batch.depth[slot].to_f32s();
+                    for lane in 0..4 {
+                        assert_f32_same(
+                            got[lane],
+                            exp_depth[slot][lane],
+                            &format!("n={n} depth slot={slot} lane={lane}"),
+                        );
+                    }
+                }
+                if n == 16 {
+                    assert_eq!(raster.batch.vrs_quads, 0, "a full batch flushes");
+                } else {
+                    assert_eq!(raster.batch.vrs_quads, n);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn vrs_staged_quads_preserve_lanes_across_two_triangles_in_one_slot() {
+        let stride = 1usize;
+        let src1 = [0.2f32, 0.4, -0.3];
+        let src2 = [0.9f32, -0.6, 0.25];
+        let mut vary = Vec::new();
+        vary.extend_from_slice(&src1);
+        vary.extend_from_slice(&src2);
+        let mut tri1 = vrs_test_tri([0.5, 1.25, 0.75], [-0.4, 0.2, 0.6]);
+        tri1.vary_base = 0;
+        let mut tri2 = vrs_test_tri([1.5, 0.25, 2.0], [0.3, -0.5, 0.1]);
+        tri2.vary_base = src1.len();
+        with_vrs_raster(&vary, stride, |raster| {
+            fill_vrs_sentinel(raster, stride);
+            let mut exp_v = [[[100.0f32, 101.0, 102.0, 103.0]; QUADS_PER_BATCH]; 1];
+            let mut exp_depth = [[-7.0f32, -8.0, -9.0, -10.0]; QUADS_PER_BATCH];
+            let mut push =
+                |raster: &mut Raster<'_>, tri: &PreparedTri, count: usize, start: usize| {
+                    let src = &vary[tri.vary_base..tri.vary_base + 3 * stride];
+                    for i in 0..count {
+                        let q = start + i;
+                        let k = q as f32;
+                        let w1 = Lane4::from_f32s(
+                            0.15 + k * 0.03,
+                            0.25 - k * 0.02,
+                            0.35 + k * 0.01,
+                            0.45 - k * 0.04,
+                        );
+                        let w2 = Lane4::from_f32s(
+                            0.55 - k * 0.02,
+                            0.65 + k * 0.03,
+                            0.75 - k * 0.01,
+                            0.85 + k * 0.02,
+                        );
+                        let z = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
+                        raster.push_vrs_quad(
+                            tri,
+                            q as i32 * 2,
+                            0,
+                            0xF,
+                            0xF,
+                            w1,
+                            w2,
+                            z,
+                            src,
+                        );
+                        let (vals, zc) = vrs_scalar_center(tri, w1, w2, src);
+                        let slot = (q >> 2) & QUAD_MASK;
+                        let lane = q & 3;
+                        exp_v[0][slot][lane] = vals[0];
+                        exp_depth[slot][lane] = zc;
+                    }
+                    raster.finish_staged_vrs(tri);
+                };
+            push(raster, &tri1, 2, 0);
+            push(raster, &tri2, 3, 2);
+            assert_eq!(raster.batch.vrs_quads, 5);
+            assert_eq!(raster.batch.cov & 0x1F, 0x1F);
+            for slot in 0..QUADS_PER_BATCH {
+                let got = raster.batch.fs_in[0].0[slot].to_f32s();
+                for lane in 0..4 {
+                    assert_f32_same(
+                        got[lane],
+                        exp_v[0][slot][lane],
+                        &format!("slot={slot} lane={lane}"),
+                    );
+                }
+                let got_z = raster.batch.depth[slot].to_f32s();
+                for lane in 0..4 {
+                    assert_f32_same(
+                        got_z[lane],
+                        exp_depth[slot][lane],
+                        &format!("depth slot={slot} lane={lane}"),
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn vrs_staged_quad_matches_scalar_for_non_positive_and_nan_inv_w() {
+        let stride = 1usize;
+        let src = [0.4f32, 0.7, -0.5];
+        let vary = src;
+        let cases = [
+            ("non_positive", vrs_test_tri([0.0, -1.0, -2.0], [-0.2, 0.3, 0.4])),
+            ("crosses_zero", vrs_test_tri([0.5, -1.0, 0.75], [0.1, -0.4, 0.2])),
+            ("nan", vrs_test_tri([f32::NAN, 0.5, 1.0], [0.0, 0.5, -0.5])),
+        ];
+        for (name, tri) in cases {
+            with_vrs_raster(&vary, stride, |raster| {
+                fill_vrs_sentinel(raster, stride);
+                let w1 = Lane4::splat_f32(1.0);
+                let w2 = Lane4::splat_f32(1.0);
+                let z = Lane4::from_f32s(-0.3, 0.1, 0.5, 0.2);
+                for i in 0..3 {
+                    raster.push_vrs_quad(&tri, i * 2, 0, 0xF, 0xF, w1, w2, z, &src);
+                }
+                raster.finish_staged_vrs(&tri);
+                let (vals, zc) = vrs_scalar_center(&tri, w1, w2, &src);
+                let got = raster.batch.fs_in[0].0[0].to_f32s();
+                for lane in 0..3 {
+                    assert_f32_same(got[lane], vals[0], &format!("{name} lane {lane}"));
+                }
+                let got_z = raster.batch.depth[0].to_f32s();
+                for lane in 0..3 {
+                    assert_f32_same(got_z[lane], zc, &format!("{name} z lane {lane}"));
+                }
+                assert_f32_same(got[3], 103.0, &format!("{name} untouched lane"));
+            });
+        }
+    }
+
+    #[test]
+    fn write_pixel_color_rgba32f_and_blended_rgba8_match_slow() {
+        let (w, h) = (8u32, 4u32);
+        let n = (w * h) as usize;
+        let colors = [
+            [0.25, 0.5, 0.75, 0.125],
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
+            [2.5, -3.0, 1e30, 0.0],
+            [1.0, 0.0, 0.5, 1.0],
+        ];
+        for force in [false, true] {
+            for att in [0usize, 1] {
+                let mut st = state(w, h);
+                st.force_opaque_alpha = force;
+                st.draw_buffers = [None, None, None, None];
+                st.draw_buffers[att] = Some(att);
+                let make = || {
+                    let mut t = target(w, h);
+                    t.colors[att] = Some(ColorPlane::new_rgba32f(w, h));
+                    t
+                };
+                let mut fast = make();
+                let mut slow = make();
+                for idx in 0..n {
+                    let c = colors[idx % colors.len()];
+                    write_pixel_color(&st, &mut fast, idx, att, c[0], c[1], c[2], c[3]);
+                    write_pixel_color_slow(
+                        &st,
+                        &mut slow,
+                        idx,
+                        att,
+                        c[0].to_bits(),
+                        c[1].to_bits(),
+                        c[2].to_bits(),
+                        c[3].to_bits(),
+                    );
+                }
+                match (
+                    fast.colors[att].as_ref().unwrap(),
+                    slow.colors[att].as_ref().unwrap(),
+                ) {
+                    (ColorPlane::Rgba32F(a), ColorPlane::Rgba32F(b)) => {
+                        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                            assert_eq!(
+                                x.to_bits(),
+                                y.to_bits(),
+                                "force={force} att={att} lane {i}"
+                            );
+                        }
+                    }
+                    _ => panic!("expected Rgba32F planes"),
+                }
+            }
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut initial = Vec::with_capacity(n * 4);
+        for _ in 0..n * 4 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            initial.push((seed >> 24) as u8);
+        }
+        let blends = [
+            ("src_alpha", src_alpha_blend(false)),
+            ("alpha_one", src_alpha_blend(true)),
+            ("keep_alpha", src_alpha_keep_alpha_blend()),
+            ("non_common_premult", premult_blend()),
+            (
+                "reverse_subtract",
+                BlendState {
+                    enabled: true,
+                    src_rgb: BlendFactor::SrcAlpha,
+                    dst_rgb: BlendFactor::OneMinusSrcAlpha,
+                    src_alpha: BlendFactor::SrcAlpha,
+                    dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                    eq_rgb: BlendEquation::ReverseSubtract,
+                    eq_alpha: BlendEquation::ReverseSubtract,
+                    ..BlendState::default()
+                },
+            ),
+        ];
+        for (name, blend) in blends {
+            for force in [false, true] {
+                let mut st = state(w, h);
+                st.blend = blend;
+                st.force_opaque_alpha = force;
+                let make = || {
+                    let mut t = target(w, h);
+                    let mut plane = ColorPlane::new_rgba8(w, h);
+                    if let ColorPlane::Rgba8(px) = &mut plane {
+                        px.bytes.copy_from_slice(&initial);
+                    }
+                    t.colors[0] = Some(plane);
+                    t
+                };
+                let mut fast = make();
+                let mut slow = make();
+                for idx in 0..n {
+                    let c = colors[idx % colors.len()];
+                    write_pixel_color(&st, &mut fast, idx, 0, c[0], c[1], c[2], c[3]);
+                    write_pixel_color_slow(
+                        &st,
+                        &mut slow,
+                        idx,
+                        0,
+                        c[0].to_bits(),
+                        c[1].to_bits(),
+                        c[2].to_bits(),
+                        c[3].to_bits(),
+                    );
+                }
+                let bytes = |t: &RenderTarget| match t.colors[0].as_ref().unwrap() {
+                    ColorPlane::Rgba8(px) => px.bytes.clone(),
+                    _ => panic!("expected Rgba8"),
+                };
+                assert_eq!(bytes(&fast), bytes(&slow), "blend {name} force={force}");
+            }
+        }
     }
 }
