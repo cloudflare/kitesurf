@@ -44,6 +44,11 @@ const MAX_BACK_JUMPS: u32 = 4096;
 /// `ArgDot3` `score` operand meaning "seed from `base` and scan `1..count`".
 const SELF_SEED_SCORE: u16 = u16::MAX;
 
+/// Rotation applied to loop-carried dot3 accumulator halves. It keeps the state as two i64
+/// locals across the loop back edge, so TurboFan keeps it in GPRs instead of a v128 that would
+/// be spilled by the loop's stack check.
+const BEST_HALF_ROT: u32 = 13;
+
 pub(crate) mod fast_op;
 
 use fast_op::FastOp;
@@ -589,23 +594,105 @@ impl Default for ShaderVm {
     }
 }
 
-/// One unary transcendental over a single 2x2 quad, keyed by its packed opcode.
+/// Matches `math::TRIG_FAST_LIMIT`: angles past this bound take the exact scalar path.
+const TRIG_FAST_LIMIT: f32 = 65_536.0;
+
+/// Every lane inside the fast trig range, matching `math::trig_fast_v128`.
 #[inline(always)]
-fn un_lane(code: u8, x: Lane4) -> Lane4 {
-    match code {
-        0 => x.sin(),
-        1 => x.cos(),
-        2 => x.exp2(),
-        3 => x.log2(),
-        4 => x.asin(),
-        5 => x.acos(),
-        6 => x.tanh(),
-        7 => x.tan(),
-        8 => x.atan(),
-        9 => x.sinh(),
-        10 => x.cosh(),
-        11 => x.exp(),
-        _ => x.log(),
+fn trig_fast_lane4(x: Lane4) -> bool {
+    x.abs().le(Lane4::splat_f32(TRIG_FAST_LIMIT)).mask_all()
+}
+
+/// Exact `sin` of a quad outside the fast trig range, matching `math::sin_cos_exact_v128`'s sin
+/// half bit for bit. The input crosses as GPR halves and the call returns in xmm1, so no vector
+/// is live across the libm calls.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn sin_exact_lane4(lo: u64, hi: u64) -> Lane4 {
+    lane4_from_halves(lo, hi).sin()
+}
+
+/// Exact `cos` of a quad outside the fast trig range, matching `math::sin_cos_exact_v128`'s cos
+/// half bit for bit.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn cos_exact_lane4(lo: u64, hi: u64) -> Lane4 {
+    lane4_from_halves(lo, hi).cos()
+}
+
+/// Scalar libm wrappers for the exact `tan` path; each crosses in GPRs so no vector register is
+/// live across a call.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn sin_bits(x: u32) -> u32 {
+    f32::from_bits(x).sin().to_bits()
+}
+
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn cos_bits(x: u32) -> u32 {
+    f32::from_bits(x).cos().to_bits()
+}
+
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn div_bits(a: u32, b: u32) -> u32 {
+    (f32::from_bits(a) / f32::from_bits(b)).to_bits()
+}
+
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn tan_bits(x: u32) -> u32 {
+    div_bits(sin_bits(x), cos_bits(x))
+}
+
+/// Exact `tan` of a quad outside the fast trig range, matching `Lane4::tan`'s scalar fallback
+/// lane for lane. The four results stay in GPR slots until the final vector is built.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn tan_exact_lane4(lo: u64, hi: u64) -> Lane4 {
+    Lane4::from_bits([
+        tan_bits(lo as u32),
+        tan_bits((lo >> 32) as u32),
+        tan_bits(hi as u32),
+        tan_bits((hi >> 32) as u32),
+    ])
+}
+
+/// `log` over one quad, outlined so the cold unary switch keeps no vector live across its frame.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn log_lane4(lo: u64, hi: u64) -> Lane4 {
+    lane4_from_halves(lo, hi).log()
+}
+
+/// One unary transcendental over a single 2x2 quad, keyed by its packed opcode. Outlined and
+/// shared by both register files so the cold switch does not hold a constant vector set per
+/// monomorphization.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn un_lane(code: u32, lo: u64, hi: u64) -> Lane4 {
+    match code as u8 {
+        0 => lane4_from_halves(lo, hi).sin(),
+        1 => lane4_from_halves(lo, hi).cos(),
+        2 => lane4_from_halves(lo, hi).exp2(),
+        3 => lane4_from_halves(lo, hi).log2(),
+        4 => lane4_from_halves(lo, hi).asin(),
+        5 => lane4_from_halves(lo, hi).acos(),
+        6 => lane4_from_halves(lo, hi).tanh(),
+        7 => {
+            let x = lane4_from_halves(lo, hi);
+            if trig_fast_lane4(x) {
+                x.tan()
+            } else {
+                tan_exact_lane4(lo, hi)
+            }
+        }
+        8 => lane4_from_halves(lo, hi).atan(),
+        9 => lane4_from_halves(lo, hi).sinh(),
+        10 => lane4_from_halves(lo, hi).cosh(),
+        11 => lane4_from_halves(lo, hi).exp(),
+        _ => log_lane4(lo, hi),
     }
 }
 
@@ -693,7 +780,8 @@ fn exec_unary_cold<R: RegFile>(regs: &mut R, code: u8, dst: u16, src: u16, activ
             continue;
         }
         let v = regs.get_q4(src, q);
-        regs.set_q4(dst, q, un_lane(code, v));
+        let (lo, hi) = lane4_halves(v);
+        regs.set_q4(dst, q, un_lane(u32::from(code), lo, hi));
     }
 }
 
@@ -714,17 +802,34 @@ fn exec_unary_transcendental<R: RegFile>(
     }
 }
 
+/// One quad of `SinCos`: the paired fast path in range and exact scalars outside it, written
+/// straight into the two destination quads. The input crosses as GPR halves so no vector is live
+/// across the entry stack check or the exact calls.
+#[inline(never)]
+fn sincos_quad<R: RegFile>(regs: &mut R, dst_sin: u16, dst_cos: u16, q: u8, lo: u64, hi: u64) {
+    let a = lane4_from_halves(lo, hi);
+    if trig_fast_lane4(a) {
+        let (s, c) = a.sin_cos();
+        regs.set_q4(dst_sin, q, s);
+        regs.set_q4(dst_cos, q, c);
+    } else {
+        let s = sin_exact_lane4(lo, hi);
+        regs.set_q4(dst_sin, q, s);
+        let c = cos_exact_lane4(lo, hi);
+        regs.set_q4(dst_cos, q, c);
+    }
+}
+
 /// `Sin` and `Cos` of one source, sharing a single argument reduction per live quad.
 #[inline(never)]
 fn exec_sincos<R: RegFile>(regs: &mut R, dst_sin: u16, dst_cos: u16, src: u16, active: &Lane16) {
-    for q in 0..4u8 {
-        if !active.0[usize::from(q)].mask_any() {
-            continue;
+    for_quads!(q, {
+        if active.0[q].mask_any() {
+            let v = regs.get_q4(src, q as u8);
+            let (lo, hi) = lane4_halves(v);
+            sincos_quad(regs, dst_sin, dst_cos, q as u8, lo, hi);
         }
-        let (s, c) = regs.get_q4(src, q).sin_cos();
-        regs.set_q4(dst_sin, q, s);
-        regs.set_q4(dst_cos, q, c);
-    }
+    });
 }
 
 /// One quad of `pow` or `atan2`, outlined so the four-quad loop does not hold either
@@ -1229,41 +1334,50 @@ fn exec_bit_bin(regs: &mut [Lane16], op: u8, dst: u16, a: u16, b: u16) {
     });
 }
 
-/// One `BitUnOp` over the 32 bits of an integer lane, matching `int_binop`'s `f32 -> i32` model.
-#[inline(always)]
-fn bit_un_apply(op: BitUnOp, src: Lane16) -> Lane16 {
-    src.map1(move |l| {
-        l.int_binop(l, |p, _| match op {
-            BitUnOp::BitCount => p.count_ones() as i32,
-            BitUnOp::FindLsb => {
-                if p == 0 {
-                    -1
-                } else {
-                    p.trailing_zeros() as i32
-                }
+/// One quad of a `BitUnOp` over the 32 bits of an integer lane, matching `int_binop`'s
+/// `f32 -> i32` model. Outlined with GPR-half inputs and an xmm1 return, so the four calls in
+/// `exec_bit_un` keep no vector live across a call.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn bit_un_lane(op: u32, lo: u64, hi: u64) -> Lane4 {
+    let l = lane4_from_halves(lo, hi);
+    let op = match op {
+        0 => BitUnOp::BitCount,
+        1 => BitUnOp::FindLsb,
+        2 => BitUnOp::FindMsb,
+        3 => BitUnOp::FindMsbU,
+        _ => BitUnOp::BitfieldReverse,
+    };
+    l.int_binop(l, |p, _| match op {
+        BitUnOp::BitCount => p.count_ones() as i32,
+        BitUnOp::FindLsb => {
+            if p == 0 {
+                -1
+            } else {
+                p.trailing_zeros() as i32
             }
-            // GLES 3.00: -1 for 0 and -1, else the top one bit of a positive value or the top
-            // zero bit of a negative one. The frontend only emits this for signed ints.
-            BitUnOp::FindMsb => {
-                if p == 0 {
-                    -1
-                } else if p > 0 {
-                    31 - p.leading_zeros() as i32
-                } else {
-                    31 - (!p).leading_zeros() as i32
-                }
+        }
+        // GLES 3.00: -1 for 0 and -1, else the top one bit of a positive value or the top
+        // zero bit of a negative one. The frontend only emits this for signed ints.
+        BitUnOp::FindMsb => {
+            if p == 0 {
+                -1
+            } else if p > 0 {
+                31 - p.leading_zeros() as i32
+            } else {
+                31 - (!p).leading_zeros() as i32
             }
-            // GLES 3.00 `findMSB` on a `uint`: the top set bit of the 32-bit pattern, `-1` for 0.
-            BitUnOp::FindMsbU => {
-                let u = p as u32;
-                if u == 0 {
-                    -1
-                } else {
-                    31 - u.leading_zeros() as i32
-                }
+        }
+        // GLES 3.00 `findMSB` on a `uint`: the top set bit of the 32-bit pattern, `-1` for 0.
+        BitUnOp::FindMsbU => {
+            let u = p as u32;
+            if u == 0 {
+                -1
+            } else {
+                31 - u.leading_zeros() as i32
             }
-            BitUnOp::BitfieldReverse => p.reverse_bits(),
-        })
+        }
+        BitUnOp::BitfieldReverse => p.reverse_bits(),
     })
 }
 
@@ -1308,7 +1422,12 @@ fn bitfield_insert_lane(base: f32, insert: f32, offset: i32, bits: i32) -> f32 {
 /// One whole-register bit intrinsic over every lane.
 #[inline(never)]
 fn exec_bit_un(regs: &mut [Lane16], op: BitUnOp, dst: u16, src: u16) {
-    wr(regs, dst, bit_un_apply(op, rd(regs, src)));
+    let code = op as u32;
+    for_quads!(q, {
+        let v = rd_lane4(regs, src, q);
+        let (lo, hi) = lane4_halves(v);
+        wr_lane4(regs, dst, q, bit_un_lane(code, lo, hi));
+    });
 }
 
 /// `bitfieldExtract`/`bitfieldInsert` over every lane; the offset and bits are scalar registers.
@@ -1707,16 +1826,29 @@ fn try_vec_masked_mov(
     Some(())
 }
 
+/// One register of the checked masked-move loop; the caller's loop keeps no vector across its
+/// stack check.
+#[inline(never)]
+fn vec_masked_mov_step(regs: &mut [Lane16], dst_src: u32, active: &Lane16, flags: u32) {
+    let dst = dst_src as u16;
+    let src = (dst_src >> 16) as u16;
+    let k = (flags & 0xff) as u16;
+    let all_active = flags & 0x100 != 0;
+    let v = rd(regs, src.wrapping_add(k));
+    let d = dst.wrapping_add(k);
+    let old = rd(regs, d);
+    wr(regs, d, if all_active { v } else { Lane16::select(*active, v, old) });
+}
+
 #[cold]
 #[inline(never)]
 fn vec_masked_mov_checked(
     regs: &mut [Lane16], dst: u16, src: u16, count: u8, active: &Lane16, all_active: bool,
 ) {
+    let dst_src = u32::from(dst) | (u32::from(src) << 16);
+    let flags = if all_active { 0x100 } else { 0 };
     for k in 0..u16::from(count) {
-        let v = rd(regs, src.wrapping_add(k));
-        let d = dst.wrapping_add(k);
-        let old = rd(regs, d);
-        wr(regs, d, if all_active { v } else { Lane16::select(*active, v, old) });
+        vec_masked_mov_step(regs, dst_src, active, flags | u32::from(k));
     }
 }
 
@@ -1752,16 +1884,21 @@ fn try_vec_bin(
     Some(())
 }
 
+/// One register of the checked binary loop; the caller's loop keeps no vector across its stack
+/// check.
+#[inline(never)]
+fn vec_bin_step(
+    regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, b: u16, k: u16,
+) {
+    let v = bin_apply(op, rd(regs, a.wrapping_add(k)), rd(regs, b.wrapping_add(k)));
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_bin_checked(regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, b: u16, count: u8) {
     for k in 0..u16::from(count) {
-        let v = bin_apply(
-            op,
-            rd(regs, a.wrapping_add(k)),
-            rd(regs, b.wrapping_add(k)),
-        );
-        wr(regs, dst.wrapping_add(k), v);
+        vec_bin_step(regs, op, dst, a, b, k);
     }
 }
 
@@ -1795,15 +1932,47 @@ fn try_vec_bin_s(
     Some(())
 }
 
+/// One register of the checked scalar-binary loop. The scalar snapshot crosses in eight GPR
+/// halves, so the caller's loop keeps no vector live across its stack check.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_bin_s_step(
+    regs: &mut [Lane16],
+    op: VecBinOp,
+    dst: u16,
+    a: u16,
+    k: u16,
+    s0l: u64,
+    s0h: u64,
+    s1l: u64,
+    s1h: u64,
+    s2l: u64,
+    s2h: u64,
+    s3l: u64,
+    s3h: u64,
+) {
+    let sv = Lane16([
+        lane4_from_halves(s0l, s0h),
+        lane4_from_halves(s1l, s1h),
+        lane4_from_halves(s2l, s2h),
+        lane4_from_halves(s3l, s3h),
+    ]);
+    let v = bin_apply(op, rd(regs, a.wrapping_add(k)), sv);
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_bin_s_checked(
     regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, s: u16, count: u8,
 ) {
     let sv = rd(regs, s);
+    let (s0l, s0h) = lane4_halves(sv.0[0]);
+    let (s1l, s1h) = lane4_halves(sv.0[1]);
+    let (s2l, s2h) = lane4_halves(sv.0[2]);
+    let (s3l, s3h) = lane4_halves(sv.0[3]);
     for k in 0..u16::from(count) {
-        let v = bin_apply(op, rd(regs, a.wrapping_add(k)), sv);
-        wr(regs, dst.wrapping_add(k), v);
+        vec_bin_s_step(regs, op, dst, a, k, s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h);
     }
 }
 
@@ -1938,15 +2107,46 @@ fn try_vec_fmadd_s(
     Some(())
 }
 
+/// One register of the checked scalar-fmadd loop.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_fmadd_s_step(
+    regs: &mut [Lane16],
+    dst: u16,
+    a: u16,
+    c: u16,
+    k: u16,
+    s0l: u64,
+    s0h: u64,
+    s1l: u64,
+    s1h: u64,
+    s2l: u64,
+    s2h: u64,
+    s3l: u64,
+    s3h: u64,
+) {
+    let sv = Lane16([
+        lane4_from_halves(s0l, s0h),
+        lane4_from_halves(s1l, s1h),
+        lane4_from_halves(s2l, s2h),
+        lane4_from_halves(s3l, s3h),
+    ]);
+    let v = rd(regs, a.wrapping_add(k)).mul_add(sv, rd(regs, c.wrapping_add(k)));
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_fmadd_s_checked(
     regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8,
 ) {
     let sv = rd(regs, s);
+    let (s0l, s0h) = lane4_halves(sv.0[0]);
+    let (s1l, s1h) = lane4_halves(sv.0[1]);
+    let (s2l, s2h) = lane4_halves(sv.0[2]);
+    let (s3l, s3h) = lane4_halves(sv.0[3]);
     for k in 0..u16::from(count) {
-        let v = rd(regs, a.wrapping_add(k)).mul_add(sv, rd(regs, c.wrapping_add(k)));
-        wr(regs, dst.wrapping_add(k), v);
+        vec_fmadd_s_step(regs, dst, a, c, k, s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h);
     }
 }
 
@@ -2104,15 +2304,24 @@ fn try_vec_fmadd(
     Some(())
 }
 
+/// One register of the checked fmadd loop; the caller's loop keeps no vector across its stack
+/// check.
+#[inline(never)]
+fn vec_fmadd_step(
+    regs: &mut [Lane16], dst: u16, a: u16, b: u16, c: u16, k: u16,
+) {
+    let v = rd(regs, a.wrapping_add(k))
+        .mul_add(rd(regs, b.wrapping_add(k)), rd(regs, c.wrapping_add(k)));
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_fmadd_checked(
     regs: &mut [Lane16], dst: u16, a: u16, b: u16, c: u16, count: u8,
 ) {
     for k in 0..u16::from(count) {
-        let v = rd(regs, a.wrapping_add(k))
-            .mul_add(rd(regs, b.wrapping_add(k)), rd(regs, c.wrapping_add(k)));
-        wr(regs, dst.wrapping_add(k), v);
+        vec_fmadd_step(regs, dst, a, b, c, k);
     }
 }
 
@@ -2151,15 +2360,46 @@ fn try_vec_fmsub_s(
     Some(())
 }
 
+/// One register of the checked scalar-fmsub loop.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_fmsub_s_step(
+    regs: &mut [Lane16],
+    dst: u16,
+    a: u16,
+    c: u16,
+    k: u16,
+    s0l: u64,
+    s0h: u64,
+    s1l: u64,
+    s1h: u64,
+    s2l: u64,
+    s2h: u64,
+    s3l: u64,
+    s3h: u64,
+) {
+    let sv = Lane16([
+        lane4_from_halves(s0l, s0h),
+        lane4_from_halves(s1l, s1h),
+        lane4_from_halves(s2l, s2h),
+        lane4_from_halves(s3l, s3h),
+    ]);
+    let v = rd(regs, a.wrapping_add(k)).mul_sub(sv, rd(regs, c.wrapping_add(k)));
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_fmsub_s_checked(
     regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8,
 ) {
     let sv = rd(regs, s);
+    let (s0l, s0h) = lane4_halves(sv.0[0]);
+    let (s1l, s1h) = lane4_halves(sv.0[1]);
+    let (s2l, s2h) = lane4_halves(sv.0[2]);
+    let (s3l, s3h) = lane4_halves(sv.0[3]);
     for k in 0..u16::from(count) {
-        let v = rd(regs, a.wrapping_add(k)).mul_sub(sv, rd(regs, c.wrapping_add(k)));
-        wr(regs, dst.wrapping_add(k), v);
+        vec_fmsub_s_step(regs, dst, a, c, k, s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h);
     }
 }
 
@@ -2198,19 +2438,50 @@ fn try_vec_select(
     Some(())
 }
 
+/// One register of the checked select loop.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_select_step(
+    regs: &mut [Lane16],
+    dst: u16,
+    t: u16,
+    f: u16,
+    k: u16,
+    c0l: u64,
+    c0h: u64,
+    c1l: u64,
+    c1h: u64,
+    c2l: u64,
+    c2h: u64,
+    c3l: u64,
+    c3h: u64,
+) {
+    let cv = Lane16([
+        lane4_from_halves(c0l, c0h),
+        lane4_from_halves(c1l, c1h),
+        lane4_from_halves(c2l, c2h),
+        lane4_from_halves(c3l, c3h),
+    ]);
+    let v = Lane16::select(
+        cv,
+        rd(regs, t.wrapping_add(k)),
+        rd(regs, f.wrapping_add(k)),
+    );
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_select_checked(
     regs: &mut [Lane16], dst: u16, cond: u16, t: u16, f: u16, count: u8,
 ) {
     let cv = rd(regs, cond);
+    let (c0l, c0h) = lane4_halves(cv.0[0]);
+    let (c1l, c1h) = lane4_halves(cv.0[1]);
+    let (c2l, c2h) = lane4_halves(cv.0[2]);
+    let (c3l, c3h) = lane4_halves(cv.0[3]);
     for k in 0..u16::from(count) {
-        let v = Lane16::select(
-            cv,
-            rd(regs, t.wrapping_add(k)),
-            rd(regs, f.wrapping_add(k)),
-        );
-        wr(regs, dst.wrapping_add(k), v);
+        vec_select_step(regs, dst, t, f, k, c0l, c0h, c1l, c1h, c2l, c2h, c3l, c3h);
     }
 }
 
@@ -2249,16 +2520,47 @@ fn try_vec_mix_s(
     Some(())
 }
 
+/// One register of the checked mix loop.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_mix_s_step(
+    regs: &mut [Lane16],
+    dst: u16,
+    a: u16,
+    b: u16,
+    k: u16,
+    t0l: u64,
+    t0h: u64,
+    t1l: u64,
+    t1h: u64,
+    t2l: u64,
+    t2h: u64,
+    t3l: u64,
+    t3h: u64,
+) {
+    let tv = Lane16([
+        lane4_from_halves(t0l, t0h),
+        lane4_from_halves(t1l, t1h),
+        lane4_from_halves(t2l, t2h),
+        lane4_from_halves(t3l, t3h),
+    ]);
+    let av = rd(regs, a.wrapping_add(k));
+    let v = rd(regs, b.wrapping_add(k)).sub(av).mul_add(tv, av);
+    wr(regs, dst.wrapping_add(k), v);
+}
+
 #[cold]
 #[inline(never)]
 fn vec_mix_s_checked(
     regs: &mut [Lane16], dst: u16, a: u16, b: u16, t: u16, count: u8,
 ) {
     let tv = rd(regs, t);
+    let (t0l, t0h) = lane4_halves(tv.0[0]);
+    let (t1l, t1h) = lane4_halves(tv.0[1]);
+    let (t2l, t2h) = lane4_halves(tv.0[2]);
+    let (t3l, t3h) = lane4_halves(tv.0[3]);
     for k in 0..u16::from(count) {
-        let av = rd(regs, a.wrapping_add(k));
-        let v = rd(regs, b.wrapping_add(k)).sub(av).mul_add(tv, av);
-        wr(regs, dst.wrapping_add(k), v);
+        vec_mix_s_step(regs, dst, a, b, k, t0l, t0h, t1l, t1h, t2l, t2h, t3l, t3h);
     }
 }
 
@@ -2499,6 +2801,37 @@ fn vec_store_output(
     }
 }
 
+/// One register of the checked store-output loop; the caller's loop keeps no vector across its
+/// stack check.
+#[inline(never)]
+fn vec_store_output_step(
+    regs: &[Lane16],
+    outs: &mut Outs<'_>,
+    active: &Lane16,
+    flags: u32,
+    src_slot: u32,
+) {
+    let k = (flags & 0xff) as u16;
+    let all_active = flags & 0x100 != 0;
+    let fragment = flags & 0x200 != 0;
+    let value = rd(regs, (src_slot as u16).wrapping_add(k));
+    let slot = usize::from((src_slot >> 16) as u16) + usize::from(k);
+    if fragment {
+        if slot < MAX_OUTS * 4 {
+            if let Some(out) = outs.frag.as_mut().and_then(|out| out.get_mut(slot / 4)) {
+                let old = out[slot % 4];
+                let next =
+                    if all_active { value } else { Lane16::select(*active, value, old) };
+                out[slot % 4] = next;
+            }
+        }
+    } else if let Some(v_out) = outs.vert.as_mut() {
+        if let Some(out) = v_out.get_mut(slot) {
+            *out = value;
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -2512,23 +2845,11 @@ fn vec_store_output_checked(
     slot: u16,
     count: u8,
 ) {
+    let src_slot = u32::from(src) | (u32::from(slot) << 16);
+    let flags =
+        (if all_active { 0x100 } else { 0 }) | (if fragment { 0x200 } else { 0 });
     for k in 0..u16::from(count) {
-        let value = rd(regs, src.wrapping_add(k));
-        let slot = usize::from(slot) + usize::from(k);
-        if fragment {
-            if slot < MAX_OUTS * 4 {
-                if let Some(out) = outs.frag.as_mut().and_then(|out| out.get_mut(slot / 4)) {
-                    let old = out[slot % 4];
-                    let next =
-                        if all_active { value } else { Lane16::select(*active, value, old) };
-                    out[slot % 4] = next;
-                }
-            }
-        } else if let Some(v_out) = outs.vert.as_mut() {
-            if let Some(out) = v_out.get_mut(slot) {
-                *out = value;
-            }
-        }
+        vec_store_output_step(regs, outs, active, flags | u32::from(k), src_slot);
     }
 }
 
@@ -3063,6 +3384,30 @@ fn try_smoothstep(
     Some(())
 }
 
+/// One register of the checked smoothstep loop; the caller's loop keeps no vector across its
+/// stack check.
+#[inline(never)]
+fn smoothstep_step(
+    regs: &mut [Lane16],
+    dst: u16,
+    x: u16,
+    e0: u16,
+    e1: u16,
+    k: u16,
+    flags: u8,
+) {
+    let precomputed = flags & 0b1000 != 0;
+    let xv = rd(regs, if flags & 0b100 != 0 { x } else { x.wrapping_add(k) });
+    let e0v = rd(regs, if flags & 0b1 != 0 { e0 } else { e0.wrapping_add(k) });
+    let e1v = rd(regs, if flags & 0b10 != 0 { e1 } else { e1.wrapping_add(k) });
+    let num = xv.sub(e0v);
+    let raw = if precomputed { num.mul(e1v) } else { num.div(e1v.sub(e0v)) };
+    let t = raw.max(Lane16::splat_f32(0.0)).min(Lane16::splat_f32(1.0));
+    let two = Lane16::splat_f32(2.0);
+    let three = Lane16::splat_f32(3.0);
+    wr(regs, dst.wrapping_add(k), t.mul(t).mul(three.sub(two.mul(t))));
+}
+
 #[cold]
 #[inline(never)]
 fn smoothstep_lanes_checked(
@@ -3074,17 +3419,8 @@ fn smoothstep_lanes_checked(
     count: u8,
     flags: u8,
 ) {
-    let precomputed = flags & 0b1000 != 0;
     for k in 0..u16::from(count) {
-        let xv = rd(regs, if flags & 0b100 != 0 { x } else { x.wrapping_add(k) });
-        let e0v = rd(regs, if flags & 0b1 != 0 { e0 } else { e0.wrapping_add(k) });
-        let e1v = rd(regs, if flags & 0b10 != 0 { e1 } else { e1.wrapping_add(k) });
-        let num = xv.sub(e0v);
-        let raw = if precomputed { num.mul(e1v) } else { num.div(e1v.sub(e0v)) };
-        let t = raw.max(Lane16::splat_f32(0.0)).min(Lane16::splat_f32(1.0));
-        let two = Lane16::splat_f32(2.0);
-        let three = Lane16::splat_f32(3.0);
-        wr(regs, dst.wrapping_add(k), t.mul(t).mul(three.sub(two.mul(t))));
+        smoothstep_step(regs, dst, x, e0, e1, k, flags);
     }
 }
 
@@ -3831,6 +4167,46 @@ fn dot3_windows<'a, const N: usize>(
     Some(Dot3Windows { dir, cands, score, dst })
 }
 
+/// One candidate of the arg-dot3 scan: updates the three destination quads in place and returns
+/// the new best dot product. The `C` ABI returns `Lane4` in xmm1, so the caller's loop keeps
+/// only GPR state across its stack check.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn arg_dot3_cand(
+    dir: &[Lane16; 3],
+    cand: &[Lane16; 3],
+    dst: &mut [Lane16; 3],
+    q_cmp: u32,
+    best_lo: u64,
+    best_hi: u64,
+) -> Lane4 {
+    let q = (q_cmp & 3) as usize;
+    let cmp = (q_cmp >> 8) as u8;
+    let (d0, d1, d2) = (dir[0].0[q], dir[1].0[q], dir[2].0[q]);
+    let (u, v, wv) = (cand[0].0[q], cand[1].0[q], cand[2].0[q]);
+    let best = lane4_from_halves(best_lo, best_hi);
+    let dot = d0.mul(u).add(d1.mul(v)).add(d2.mul(wv));
+    let mask = cmp_mask4_code(cmp, dot, best);
+    let next = Lane4::select(mask, dot, best);
+    dst[0].0[q] = Lane4::select(mask, u, dst[0].0[q]);
+    dst[1].0[q] = Lane4::select(mask, v, dst[1].0[q]);
+    dst[2].0[q] = Lane4::select(mask, wv, dst[2].0[q]);
+    next
+}
+
+/// `cmp_mask4` keyed by the `CmpOp` byte, for helpers that take scalar operands.
+#[inline(always)]
+fn cmp_mask4_code(op: u8, a: Lane4, b: Lane4) -> Lane4 {
+    match op {
+        0 => a.lt(b),
+        1 => a.le(b),
+        2 => a.gt(b),
+        3 => a.ge(b),
+        4 => a.eq(b),
+        _ => a.ne(b),
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn arg_dot3_quad(
@@ -3847,37 +4223,40 @@ fn arg_dot3_quad(
     if !active.0[q].mask_any() {
         return;
     }
-    let (d0, d1, d2) = (dir[0].0[q], dir[1].0[q], dir[2].0[q]);
-    let (mut a0, mut a1, mut a2, mut best, rest);
-    if seeded {
+    let q_cmp = (q as u32) | (u32::from(cmp as u8) << 8);
+    let (rest, best) = if seeded {
         let Some((seed, rest_slice)) = cands.split_first() else { return };
-        rest = rest_slice;
-        a0 = seed[0].0[q];
-        a1 = seed[1].0[q];
-        a2 = seed[2].0[q];
-        best = d0.mul(a0).add(d1.mul(a1)).add(d2.mul(a2));
+        let (d0, d1, d2) = (dir[0].0[q], dir[1].0[q], dir[2].0[q]);
+        let (a0, a1, a2) = (seed[0].0[q], seed[1].0[q], seed[2].0[q]);
+        dst[0].0[q] = a0;
+        dst[1].0[q] = a1;
+        dst[2].0[q] = a2;
+        (rest_slice, d0.mul(a0).add(d1.mul(a1)).add(d2.mul(a2)))
     } else {
-        rest = cands;
-        best = match score {
+        let best = match score {
             Some(s) => s.0[q],
             None => Lane4::zero(),
         };
-        a0 = dst[0].0[q];
-        a1 = dst[1].0[q];
-        a2 = dst[2].0[q];
-    }
+        (cands, best)
+    };
+    let (best_lo, best_hi) = lane4_halves(best);
+    let (mut best_lo, mut best_hi) = (
+        best_lo.rotate_left(BEST_HALF_ROT),
+        best_hi.rotate_left(BEST_HALF_ROT),
+    );
     for cand in rest {
-        let (u, v, wv) = (cand[0].0[q], cand[1].0[q], cand[2].0[q]);
-        let dot = d0.mul(u).add(d1.mul(v)).add(d2.mul(wv));
-        let mask = cmp_mask4(cmp, dot, best);
-        best = Lane4::select(mask, dot, best);
-        a0 = Lane4::select(mask, u, a0);
-        a1 = Lane4::select(mask, v, a1);
-        a2 = Lane4::select(mask, wv, a2);
+        let next = arg_dot3_cand(
+            dir,
+            cand,
+            dst,
+            q_cmp,
+            best_lo.rotate_right(BEST_HALF_ROT),
+            best_hi.rotate_right(BEST_HALF_ROT),
+        );
+        let (lo, hi) = lane4_halves(next);
+        best_lo = lo.rotate_left(BEST_HALF_ROT);
+        best_hi = hi.rotate_left(BEST_HALF_ROT);
     }
-    dst[0].0[q] = a0;
-    dst[1].0[q] = a1;
-    dst[2].0[q] = a2;
 }
 
 /// Outlined `Op::ArgDot3` body for the rare seed/comparison forms: one `Lane4` per live quad,
@@ -3912,21 +4291,38 @@ fn exec_arg_dot3_general(
 /// check never spills XMM registers.
 #[inline(always)]
 fn lane4_from_halves(lo: u64, hi: u64) -> Lane4 {
-    Lane4::from_f32s(
-        f32::from_bits(lo as u32),
-        f32::from_bits((lo >> 32) as u32),
-        f32::from_bits(hi as u32),
-        f32::from_bits((hi >> 32) as u32),
-    )
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        Lane4(core::arch::wasm32::i64x2(lo as i64, hi as i64))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        Lane4::from_f32s(
+            f32::from_bits(lo as u32),
+            f32::from_bits((lo >> 32) as u32),
+            f32::from_bits(hi as u32),
+            f32::from_bits((hi >> 32) as u32),
+        )
+    }
 }
 
 #[inline(always)]
 fn lane4_halves(v: Lane4) -> (u64, u64) {
-    let [b0, b1, b2, b3] = v.to_bits();
-    (
-        u64::from(b0) | (u64::from(b1) << 32),
-        u64::from(b2) | (u64::from(b3) << 32),
-    )
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        (
+            core::arch::wasm32::i64x2_extract_lane::<0>(v.0) as u64,
+            core::arch::wasm32::i64x2_extract_lane::<1>(v.0) as u64,
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let [b0, b1, b2, b3] = v.to_bits();
+        (
+            u64::from(b0) | (u64::from(b1) << 32),
+            u64::from(b2) | (u64::from(b3) << 32),
+        )
+    }
 }
 
 #[inline(always)]
@@ -4080,6 +4476,28 @@ fn exec_arg_dot3_checked(
     });
 }
 
+/// One candidate of the reduce-dot3 scan; the `C` ABI returns the updated accumulator in xmm1.
+#[inline(never)]
+#[allow(improper_ctypes_definitions)]
+extern "C" fn reduce_dot3_cand(
+    dir: &[Lane16; 3],
+    cand: &[Lane16; 3],
+    q_min: u32,
+    acc_lo: u64,
+    acc_hi: u64,
+) -> Lane4 {
+    let q = (q_min & 3) as usize;
+    let is_min = q_min & 0x100 != 0;
+    let (x, y, z) = (dir[0].0[q], dir[1].0[q], dir[2].0[q]);
+    let dot = x
+        .mul(cand[0].0[q])
+        .add(y.mul(cand[1].0[q]))
+        .add(z.mul(cand[2].0[q]));
+    let acc = lane4_from_halves(acc_lo, acc_hi);
+    let mask = if is_min { Lane4::all_ones() } else { Lane4::zero() };
+    Lane4::select(mask, acc.min(dot), acc.max(dot))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn reduce_dot3_quad(
@@ -4094,21 +4512,34 @@ fn reduce_dot3_quad(
     if !active.0[q].mask_any() {
         return;
     }
-    let (x, y, z) = (dir[0].0[q], dir[1].0[q], dir[2].0[q]);
     let Some((first, rest)) = cands.split_first() else { return };
-    let mut acc = x
+    let (x, y, z) = (dir[0].0[q], dir[1].0[q], dir[2].0[q]);
+    let acc = x
         .mul(first[0].0[q])
         .add(y.mul(first[1].0[q]))
         .add(z.mul(first[2].0[q]));
-    let mask = if is_min { Lane4::all_ones() } else { Lane4::zero() };
+    let q_min = (q as u32) | (if is_min { 0x100 } else { 0 });
+    let (acc_lo, acc_hi) = lane4_halves(acc);
+    let (mut acc_lo, mut acc_hi) = (
+        acc_lo.rotate_left(BEST_HALF_ROT),
+        acc_hi.rotate_left(BEST_HALF_ROT),
+    );
     for cand in rest {
-        let dot = x
-            .mul(cand[0].0[q])
-            .add(y.mul(cand[1].0[q]))
-            .add(z.mul(cand[2].0[q]));
-        acc = Lane4::select(mask, acc.min(dot), acc.max(dot));
+        let next = reduce_dot3_cand(
+            dir,
+            cand,
+            q_min,
+            acc_lo.rotate_right(BEST_HALF_ROT),
+            acc_hi.rotate_right(BEST_HALF_ROT),
+        );
+        let (lo, hi) = lane4_halves(next);
+        acc_lo = lo.rotate_left(BEST_HALF_ROT);
+        acc_hi = hi.rotate_left(BEST_HALF_ROT);
     }
-    dst[0].0[q] = acc;
+    dst[0].0[q] = lane4_from_halves(
+        acc_lo.rotate_right(BEST_HALF_ROT),
+        acc_hi.rotate_right(BEST_HALF_ROT),
+    );
 }
 
 /// Outlined `Op::ReduceDot3` body: per-quad min/max over `count` candidate dot products.
