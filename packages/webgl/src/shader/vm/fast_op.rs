@@ -13,8 +13,8 @@ use super::{
     exec_discard, exec_divergent_return, exec_rare_math, exec_reduce_dot3, exec_sample,
     exec_sample_lod_fast, exec_sincos, exec_slow_op, exec_texel_fetch_fast,
     exec_unary_transcendental, exec_vec_op, index_clamp, merge_frag_return, push_depth,
-    reflect3_lanes, smoothstep_lanes, st, st_set, write_batch, Ctx, FastRegs, LaneMasks, Outs,
-    RegFile, FAST_REG_CAP, SELF_SEED_SCORE,
+    reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set, write_batch, Ctx, FastRegs,
+    LaneMasks, Outs, RegFile, FAST_REG_CAP, SELF_SEED_SCORE,
 };
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{CmpOp, Op, VecBinOp, VecUnOp};
@@ -141,6 +141,7 @@ impl Tag {
     pub(crate) const DivLt: u8 = 113;
     pub(crate) const MaxMin: u8 = 114;
     pub(crate) const MulMulAddExitVecBin2: u8 = 115;
+    pub(crate) const Deriv: u8 = 116;
 }
 
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.
@@ -367,10 +368,10 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         | Op::TexelFetch2DArray { .. }
         | Op::TexelFetch3D { .. }
         | Op::TextureSize3D { .. } => Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx)),
-        Op::DfDx { .. }
-        | Op::DfDy { .. }
-        | Op::Fwidth { .. }
-        | Op::Mod { .. }
+        Op::DfDx { dst, src } => rr(Tag::Deriv, dst, src, 0, 0, 0, 0),
+        Op::DfDy { dst, src } => rr(Tag::Deriv, dst, src, 1, 0, 0, 0),
+        Op::Fwidth { dst, src } => rr(Tag::Deriv, dst, src, 2, 0, 0, 0),
+        Op::Mod { .. }
         | Op::FloorMod { .. }
         | Op::Sign { .. }
         | Op::Trunc { .. }
@@ -1235,6 +1236,12 @@ pub(super) fn compile(ops: &[Op], out: &mut Vec<FastOp>) -> bool {
         out.clear();
         return false;
     }
+    // Escape ops index the wide stream by original op index, so keep this stream unfused:
+    // `vm::run` only calls the packed loop when its length matches the wide op count.
+    if raw.iter().any(needs_wide) {
+        *out = raw;
+        return true;
+    }
     match fuse_ops(&raw) {
         Some(fused) => {
             *out = fused;
@@ -1253,7 +1260,7 @@ pub(super) fn compile(ops: &[Op], out: &mut Vec<FastOp>) -> bool {
 #[inline(always)]
 fn needs_wide(fast: &FastOp) -> bool {
     match fast.tag() {
-        Tag::Slow | Tag::Sample | Tag::RareMath => true,
+        Tag::Slow | Tag::Sample | Tag::RareMath | Tag::Deriv => true,
         // `VecBin`/`VecUn` keep their opcode in `e`; every variant below the last has an inline
         // body in `run`, so only an unknown (future) opcode falls back to the wide stream.
         Tag::VecBin => u16::from(fast.e()) > VecBinOp::DivR as u16,
@@ -2464,6 +2471,15 @@ fn exec_math_fast(
                 exec_rare_math(&mut regs[..], original, ctx.deriv_scale);
             }
         }
+        Tag::Deriv => {
+            let src = regs[usize::from(op.b())];
+            let v = match op.c() {
+                0 => src.dfdx(),
+                1 => src.dfdy(),
+                _ => src.fwidth(),
+            };
+            regs[usize::from(op.a())] = scale_deriv(v, ctx.deriv_scale);
+        }
         Tag::BitBin => exec_bit_bin(&mut regs[..], op.d(), op.ra(), op.rb(), op.rc()),
         _ => {}
     }
@@ -3512,7 +3528,7 @@ fn exec_cold_fast(
         Tag::Sample2DLod | Tag::TexelFetch2D => {
             exec_sampler_other_fast(regs, ctx, active, all_active, op);
         }
-        Tag::RareMath | Tag::BitBin => exec_math_fast(regs, ctx, slow_ops, op),
+        Tag::RareMath | Tag::Deriv | Tag::BitBin => exec_math_fast(regs, ctx, slow_ops, op),
         Tag::LoadUniformIndexed => exec_load_uniform_indexed(
             regs, ctx.uniforms, op.a(), op.b(), op.imm(), op.c(), op.d(),
         ),
@@ -3642,6 +3658,7 @@ pub(super) fn run(
             | Tag::Sample2DLod
             | Tag::TexelFetch2D
             | Tag::RareMath
+            | Tag::Deriv
             | Tag::BitBin
             | Tag::LoadUniformIndexed
             | Tag::LoadRegIndexed
@@ -5567,6 +5584,355 @@ mod tests {
         let (tags, _) = lowered_tags(&ops);
         assert_eq!(tags[1], Tag::MulAddUnaryMulFract, "{tags:?}");
         assert_parity_masks(ops, 16, vec![(10, 70_000.0)], &parity_masks());
+    }
+
+    /// Inputs with negative, signed-zero, subnormal, huge and NaN lanes, so the derivative ops
+    /// are compared on every IEEE edge the wide interpreter sees.
+    fn derivative_inputs() -> Vec<Lane16> {
+        let specials = [
+            -1.5f32,
+            2.25,
+            -0.0,
+            0.0,
+            f32::NAN,
+            3.5,
+            -7.25,
+            1.0,
+            -f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE,
+            1e30,
+            -1e30,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.5,
+            -0.5,
+        ];
+        let second = [
+            0.25f32, -0.75, 1.5, -2.0, -3.25, 4.0, -5.5, 6.75, -7.0, 8.0, -9.0, 10.0, -11.0,
+            12.0, -13.0, 14.0,
+        ];
+        vec![Lane16::from_array(specials), Lane16::from_array(second), test_inputs()[2]]
+    }
+
+    /// Runs a raw shader (fast stream rebuilt by `sync_fast`) and a wide copy past the register
+    /// cap through the VM, asserting bit-exact outputs and surviving masks at one `deriv_scale`.
+    fn assert_raw_parity_masks(
+        ops: Vec<Op>,
+        num_regs: usize,
+        consts: Vec<(u16, f32)>,
+        masks: &[Lane16],
+        deriv_scale: f32,
+    ) {
+        let fast_shader = compiled(ops.clone(), num_regs, consts.clone());
+        let wide_shader = compiled(ops, 300, consts);
+        let builtins = FragmentBuiltins {
+            frag_coord_x: Lane16::from_array(core::array::from_fn(|i| (i % 8) as f32 + 0.5)),
+            frag_coord_y: Lane16::from_array(core::array::from_fn(|i| (i / 8) as f32 + 0.5)),
+            frag_coord_z: Lane16::zero(),
+            frag_coord_w: Lane16::splat_f32(1.0),
+            front_facing: Lane16::all_ones(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let inputs = derivative_inputs();
+        for &active in masks {
+            let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut vm_fast = ShaderVm::new();
+            let mut vm_wide = ShaderVm::new();
+            vm_fast.set_deriv_scale(deriv_scale);
+            vm_wide.set_deriv_scale(deriv_scale);
+            vm_fast.init_draw(&fast_shader, &[], &NullSampler);
+            vm_wide.init_draw(&wide_shader, &[], &NullSampler);
+            let mf = vm_fast.exec_fragment(
+                &fast_shader,
+                &[],
+                &NullSampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_fast,
+            );
+            let mw = vm_wide.exec_fragment(
+                &wide_shader,
+                &[],
+                &NullSampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_wide,
+            );
+            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            for slot in 0..MAX_MRT_OUTPUTS {
+                for lane in 0..4 {
+                    assert_eq!(
+                        out_fast[slot][lane].to_array().map(f32::to_bits),
+                        out_wide[slot][lane].to_array().map(f32::to_bits),
+                        "slot {slot} lane {lane} scale {deriv_scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `DfDx`/`DfDy`/`Fwidth` encode as one packed `Deriv` op that matches the wide interpreter
+    /// for full, partial and dead-quad masks, aliased `dst == src`, IEEE edge lanes and both
+    /// derivative scales, while staying out of `try_lower` so `uses_explicit_derivatives` holds.
+    #[test]
+    fn derivative_ops_match_the_wide_stream() {
+        for op in [
+            Op::DfDx { dst: 1, src: 0 },
+            Op::DfDy { dst: 1, src: 0 },
+            Op::Fwidth { dst: 1, src: 0 },
+        ] {
+            let mut ops = vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                op,
+                Op::StoreOutput { slot: 0, src: 1 },
+            ];
+            let fast = try_lower(&ops);
+            assert!(fast.is_none(), "derivatives keep the wide stream for reflection flags");
+            let mut packed = Vec::new();
+            assert!(super::compile(&ops, &mut packed), "{op:?} encodes");
+            assert_eq!(packed.len(), ops.len(), "derivative stream stays unfused");
+            assert_eq!(packed[1].tag(), Tag::Deriv);
+            assert!(packed.iter().all(|o| o.tag() != Tag::RareMath));
+            assert_raw_parity_masks(ops.clone(), 4, Vec::new(), &parity_masks(), 1.0);
+            assert_raw_parity_masks(ops.clone(), 4, Vec::new(), &parity_masks(), 0.5);
+
+            // Aliased `dst == src` reads the old lane values before storing the derivative.
+            ops[1] = match op {
+                Op::DfDx { .. } => Op::DfDx { dst: 0, src: 0 },
+                Op::DfDy { .. } => Op::DfDy { dst: 0, src: 0 },
+                _ => Op::Fwidth { dst: 0, src: 0 },
+            };
+            ops[2] = Op::StoreOutput { slot: 0, src: 0 };
+            let mut packed = Vec::new();
+            assert!(super::compile(&ops, &mut packed), "{op:?} aliased encodes");
+            assert_raw_parity_masks(ops, 4, Vec::new(), &parity_masks(), 1.0);
+        }
+
+        // A vec2 derivative shader (two scalar ops per call) and a derivative next to a fusible
+        // pair: `compile` keeps the stream unfused so `vm::run` takes the packed loop.
+        let ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::DfDx { dst: 2, src: 0 },
+            Op::DfDy { dst: 3, src: 1 },
+            Op::Fwidth { dst: 4, src: 0 },
+            Op::Mul { dst: 5, a: 0, b: 1 },
+            Op::Fract { dst: 6, src: 5 },
+            Op::StoreOutput { slot: 0, src: 2 },
+            Op::StoreOutput { slot: 1, src: 3 },
+            Op::StoreOutput { slot: 2, src: 4 },
+            Op::StoreOutput { slot: 3, src: 6 },
+        ];
+        let mut packed = Vec::new();
+        assert!(super::compile(&ops, &mut packed), "vec2 derivative program encodes");
+        assert_eq!(packed.len(), ops.len(), "escape ops keep original indices");
+        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Deriv).count(), 3);
+        assert!(!packed.iter().any(|o| o.tag() == Tag::MulFract));
+        assert_raw_parity_masks(ops, 8, Vec::new(), &parity_masks(), 1.0);
+        assert_raw_parity_masks(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoadInput { dst: 1, slot: 1 },
+                Op::DfDx { dst: 2, src: 0 },
+                Op::DfDy { dst: 3, src: 1 },
+                Op::Fwidth { dst: 4, src: 0 },
+                Op::Mul { dst: 5, a: 0, b: 1 },
+                Op::Fract { dst: 6, src: 5 },
+                Op::StoreOutput { slot: 0, src: 2 },
+                Op::StoreOutput { slot: 1, src: 3 },
+                Op::StoreOutput { slot: 2, src: 4 },
+                Op::StoreOutput { slot: 3, src: 6 },
+            ],
+            8,
+            Vec::new(),
+            &parity_masks(),
+            0.5,
+        );
+    }
+
+    /// Deterministic sampler whose RGB varies with `u`/`v`, so `SPRITE_FS` parity covers the
+    /// texture read alongside `fwidth`, `sin` and the alpha blend.
+    struct GradientSampler;
+
+    impl crate::shader::ir::TextureSampler for GradientSampler {
+        fn sample_2d(&self, _sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            let half = Lane4::splat_f32(0.5);
+            [
+                u.mul(half).add(half),
+                v.mul(half).add(half),
+                u.mul(v).add(half),
+                Lane4::splat_f32(1.0),
+            ]
+        }
+
+        fn sample_2d_lod(&self, sampler: u8, u: Lane4, v: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            self.sample_2d(sampler, u, v)
+        }
+
+        fn sample_cube(&self, _sampler: u8, _x: Lane4, _y: Lane4, _z: Lane4) -> [Lane4; 4] {
+            [Lane4::zero(); 4]
+        }
+
+        fn texel_fetch_2d(&self, _sampler: u8, _x: Lane4, _y: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            [Lane4::zero(); 4]
+        }
+
+        fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {
+            (1.0, 1.0)
+        }
+    }
+
+    /// The exact `webgl.sprite-batch` shader compiles into a packed stream (with `Tag::Deriv` for
+    /// `fwidth`) and the VM takes `fast_op::run` for it, matching the wide interpreter bit for
+    /// bit on full, partial and dead-quad masks and both derivative scales.
+    #[test]
+    fn sprite_batch_shader_compiles_to_fast_op_and_matches_wide_vm() {
+        use crate::shader::compile_and_link;
+        use crate::shader::ir::GlApi;
+        const SPRITE_VS: &str = r#"attribute vec2 aPos;
+attribute vec2 aUv;
+attribute vec4 aColor;
+varying vec2 vUv;
+varying vec4 vColor;
+void main() {
+  vUv = aUv;
+  vColor = aColor;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+        const SPRITE_FS: &str = r#"precision highp float;
+varying vec2 vUv;
+varying vec4 vColor;
+uniform sampler2D uSprite;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  float edge = max(fwidth(r), 0.001);
+  float alpha = clamp((1.0 - r) / edge, 0.0, 1.0);
+  vec4 tex = texture2D(uSprite, vUv);
+  float glow = 0.8 + 0.2 * sin(gl_FragCoord.x * 0.05 + gl_FragCoord.y * 0.04);
+  vec3 col = vColor.rgb * tex.rgb * glow;
+  gl_FragColor = vec4(col, vColor.a) * alpha;
+}"#;
+        let prog = compile_and_link(
+            SPRITE_VS,
+            SPRITE_FS,
+            GlApi::WebGl1,
+            &[("aPos".into(), 0), ("aUv".into(), 1), ("aColor".into(), 2)],
+        )
+        .expect("SPRITE_FS compiles and links");
+        assert!(prog.fs.uses_explicit_derivatives(), "fwidth is detected");
+        assert!(prog.fs.reflection.needs_quad_neighbours);
+
+        let mut fast = prog.fs.clone();
+        fast.compact_for_program();
+        assert!(fast.fast_ops.is_none(), "derivatives keep the wide stream");
+        assert!(fast.uses_explicit_derivatives(), "reflection flag survives compaction");
+        let mut packed = Vec::new();
+        assert!(super::compile(&fast.ops, &mut packed), "SPRITE_FS compiles to fast ops");
+        assert_eq!(packed.len(), fast.ops.len(), "escape ops keep original indices");
+        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Deriv).count(), 1);
+        assert!(!packed.iter().any(|o| matches!(o.tag(), Tag::Slow | Tag::RareMath | Tag::Sample)));
+        let tags: Vec<u8> = packed.iter().map(|o| o.tag()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                Tag::VecLoadInput,
+                Tag::VecLoadInput,
+                Tag::LoadBuiltin,
+                Tag::LoadBuiltin,
+                Tag::VecBinS,
+                Tag::VecBinS,
+                Tag::Mul,
+                Tag::MulAdd,
+                Tag::Sqrt,
+                Tag::Deriv,
+                Tag::Max,
+                Tag::Sub,
+                Tag::Div,
+                Tag::Clamp,
+                Tag::Sample2D,
+                Tag::Mul,
+                Tag::MulAdd,
+                Tag::UnaryMath,
+                Tag::MulAdd,
+                Tag::VecBin,
+                Tag::VecBinS,
+                Tag::VecBinS,
+                Tag::Mul,
+                Tag::ReturnVec4,
+            ]
+        );
+
+        let mut wide = prog.fs;
+        wide.num_regs = 300;
+        let inputs: Vec<Lane16> = (0..usize::from(prog.total_varying_slots))
+            .map(|slot| {
+                Lane16::from_array(core::array::from_fn(|i| {
+                    ((i * 5 + slot * 7) % 19) as f32 / 19.0
+                }))
+            })
+            .collect();
+        let builtins = FragmentBuiltins {
+            frag_coord_x: Lane16::from_array(core::array::from_fn(|i| (i % 8) as f32 + 0.5)),
+            frag_coord_y: Lane16::from_array(core::array::from_fn(|i| (i / 8) as f32 + 0.5)),
+            frag_coord_z: Lane16::zero(),
+            frag_coord_w: Lane16::splat_f32(1.0),
+            front_facing: Lane16::all_ones(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let sampler = GradientSampler;
+        for deriv_scale in [1.0f32, 0.5] {
+            for &active in &parity_masks() {
+                let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+                let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+                let mut vm_fast = ShaderVm::new();
+                let mut vm_wide = ShaderVm::new();
+                vm_fast.set_deriv_scale(deriv_scale);
+                vm_wide.set_deriv_scale(deriv_scale);
+                vm_fast.init_draw(&fast, &[], &sampler);
+                vm_wide.init_draw(&wide, &[], &sampler);
+                assert!(vm_fast.fast_ok, "SPRITE_FS runs the packed interpreter");
+                assert_eq!(vm_fast.fast_ops.len(), fast.ops.len());
+                assert!(vm_fast.fast_ops.iter().any(|o| o.tag() == Tag::Deriv));
+                let mf = vm_fast.exec_fragment(
+                    &fast,
+                    &[],
+                    &sampler,
+                    &builtins,
+                    &inputs,
+                    active,
+                    &mut out_fast,
+                );
+                let mw = vm_wide.exec_fragment(
+                    &wide,
+                    &[],
+                    &sampler,
+                    &builtins,
+                    &inputs,
+                    active,
+                    &mut out_wide,
+                );
+                assert_eq!(
+                    mf.to_array().map(f32::to_bits),
+                    mw.to_array().map(f32::to_bits),
+                    "scale {deriv_scale}"
+                );
+                for slot in 0..MAX_MRT_OUTPUTS {
+                    for lane in 0..4 {
+                        assert_eq!(
+                            out_fast[slot][lane].to_array().map(f32::to_bits),
+                            out_wide[slot][lane].to_array().map(f32::to_bits),
+                            "slot {slot} lane {lane} scale {deriv_scale}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The packed streams of the suite's looped and hash-heavy shaders stay bit-exact to their
