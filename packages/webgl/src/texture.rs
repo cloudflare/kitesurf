@@ -9,11 +9,12 @@ use crate::shader::ir::{TextureSampler, MAX_SAMPLERS};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    f32x4_add, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_mul,
-    f32x4_replace_lane, f32x4_splat, i16x8_add, i16x8_mul, i16x8_splat, i16x8_sub, i32x4, i32x4_add,
-    i32x4_extract_lane, i32x4_lt, i32x4_max, i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl,
-    i32x4_shuffle, i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
-    u32x4, u32x4_lt, u32x4_shr, u32x4_splat, v128, v128_and, v128_or,
+    f32x4, f32x4_add, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_mul,
+    f32x4_nearest, f32x4_replace_lane, f32x4_splat, i16x8_add, i16x8_mul, i16x8_splat, i16x8_sub,
+    i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_lt, i32x4_max, i32x4_min, i32x4_mul,
+    i32x4_ne, i32x4_shl, i32x4_shuffle, i32x4_splat, i32x4_sub, u16x8_extend_high_u8x16,
+    u16x8_extend_low_u8x16, u32x4, u32x4_extend_low_u16x8, u32x4_lt, u32x4_shr, u32x4_splat, v128,
+    v128_and, v128_or,
 };
 
 #[cfg(all(
@@ -1188,6 +1189,37 @@ impl Texture {
         height: u32,
         rgba: &[u8],
     ) {
+        if width <= MAX_TEXTURE_DIM && height <= MAX_TEXTURE_DIM && level < MAX_MIP_LEVELS {
+            let (w, h) = (width as usize, height as usize);
+            let count = w * h * 4;
+            if rgba.len() >= count {
+                let mut reused = false;
+                if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+                    let format_ok = l.format == TexFormat::Rgba8 || l.format.is_srgb();
+                    if l.width == width
+                        && l.height == height
+                        && l.depth == 1
+                        && format_ok
+                    {
+                        if let TexelData::U8(dst) = &mut l.data {
+                            if dst.len() == count {
+                                for row in 0..h {
+                                    let src = (h - 1 - row) * w * 4;
+                                    let dst_row = row * w * 4;
+                                    dst[dst_row..dst_row + w * 4]
+                                        .copy_from_slice(&rgba[src..src + w * 4]);
+                                }
+                                reused = true;
+                            }
+                        }
+                    }
+                }
+                if reused {
+                    self.is_float = false;
+                    return;
+                }
+            }
+        }
         // An FBO writeback into an sRGB level keeps its tag, or sampling skips the decode.
         let tag = self.srgb_level_tag(face, level);
         let unpack = UnpackParams { flip_y: true, ..UnpackParams::default() };
@@ -1222,6 +1254,30 @@ impl Texture {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
             return;
         }
+        let mut reused = false;
+        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+            if l.width == width
+                && l.height == height
+                && l.depth == 1
+                && l.format == TexFormat::Rgba32F
+            {
+                if let TexelData::F32(dst) = &mut l.data {
+                    if dst.len() == count {
+                        for row in 0..h {
+                            let src = (h - 1 - row) * w * 4;
+                            let dst_row = row * w * 4;
+                            dst[dst_row..dst_row + w * 4]
+                                .copy_from_slice(&rgba[src..src + w * 4]);
+                        }
+                        reused = true;
+                    }
+                }
+            }
+        }
+        if reused {
+            self.is_float = true;
+            return;
+        }
         let mut flipped = Vec::with_capacity(count);
         for row in 0..h {
             let src = (h - 1 - row) * w * 4;
@@ -1244,10 +1300,50 @@ impl Texture {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
             return;
         }
+        let mut reused = false;
+        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+            if l.width == width
+                && l.height == height
+                && l.depth == 1
+                && l.format == TexFormat::Rgba16F
+            {
+                if let TexelData::F16(dst) = &mut l.data {
+                    if dst.len() == count {
+                        encode_f16_flipped(dst, rgba, w, h);
+                        reused = true;
+                    }
+                }
+            }
+        }
+        if reused {
+            self.is_float = true;
+            return;
+        }
+        self.upload_rgba16f_flipped_alloc(face, level, width, height, w, h, rgba);
+    }
+
+    /// Cold first-upload path for [`upload_rgba16f_flipped`], kept out of the reuse path.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rgba16f_flipped_alloc(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        w: usize,
+        h: usize,
+        rgba: &[f32],
+    ) {
+        let count = w * h * 4;
         let mut half = Vec::with_capacity(count);
         for row in 0..h {
             let src = (h - 1 - row) * w * 4;
-            half.extend(rgba[src..src + w * 4].iter().map(|v| f32_to_f16(*v)));
+            for chunk in rgba[src..src + w * 4].chunks_exact(4) {
+                let h4 = f32_to_f16_x4([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                half.extend_from_slice(&h4);
+            }
         }
         let _ = self.store_f16_level(face, level, width, height, half);
     }
@@ -1264,6 +1360,29 @@ impl Texture {
         let (w, h) = (width as usize, height as usize);
         let texels = w * h;
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || depth.len() < texels {
+            return;
+        }
+        let mut reused = false;
+        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+            if l.width == width
+                && l.height == height
+                && l.depth == 1
+                && l.format == TexFormat::Depth32F
+            {
+                if let TexelData::Depth(dst) = &mut l.data {
+                    if dst.len() == texels {
+                        for row in 0..h {
+                            let src = (h - 1 - row) * w;
+                            let dst_row = row * w;
+                            dst[dst_row..dst_row + w].copy_from_slice(&depth[src..src + w]);
+                        }
+                        reused = true;
+                    }
+                }
+            }
+        }
+        if reused {
+            self.is_float = true;
             return;
         }
         let mut flipped = Vec::with_capacity(texels);
@@ -4582,11 +4701,12 @@ fn sample_2d_16_bound(
     } else {
         any_fast_level(level, state)
     };
-    // HDR colour and depth shadow maps are F32 storage: one reachable level takes the
+    // HDR colour and depth shadow maps are F32/F16 storage: one reachable level takes the
     // same integer taps and SIMD bilerp instead of four scalar `sample_level` calls.
     if single
         && state.min_filter == state.mag_filter
-        && sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+        && (sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+            || sample_f16_level_4quads(level, state, state.mag_filter, u, v, qm, out))
     {
         return;
     }
@@ -6471,11 +6591,21 @@ impl TextureSampler for BoundSamplers<'_> {
             return;
         };
         if let Some((levels, _)) = tex.level_window(0, state) {
-            // A single-level F32 texture (shadow map, HDR target) has one reachable level
+            // A single-level F32/F16 texture (shadow map, HDR target) has one reachable level
             // for every LOD; with matching filters it takes the 16-wide float kernel.
             if levels.len() <= 1 && state.min_filter == state.mag_filter {
                 if let Some(level) = levels.first() {
-                    if sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out) {
+                    if sample_f32_level_4quads(level, state, state.mag_filter, u, v, qm, out)
+                        || sample_f16_level_4quads(
+                            level,
+                            state,
+                            state.mag_filter,
+                            u,
+                            v,
+                            qm,
+                            out,
+                        )
+                    {
                         return;
                     }
                 }
@@ -7226,6 +7356,21 @@ fn normal_map_stats(pixels: impl Iterator<Item = (u8, u8, u8)>) -> bool {
     high_ratio && mean_blue >= 195
 }
 
+/// Encodes one top-down RGBA plane into an existing bottom-up F16 level in place.
+#[inline(never)]
+fn encode_f16_flipped(dst: &mut [u16], rgba: &[f32], w: usize, h: usize) {
+    let row_floats = w * 4;
+    for row in 0..h {
+        let src = (h - 1 - row) * row_floats;
+        let src_row = &rgba[src..src + row_floats];
+        let dst_row = &mut dst[row * row_floats..(row + 1) * row_floats];
+        for (out_chunk, in_chunk) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+            let h4 = f32_to_f16_x4([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
+            out_chunk.copy_from_slice(&h4);
+        }
+    }
+}
+
 /// Decodes a 16-bit IEEE-754 half float into `f32`.
 pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
@@ -7275,6 +7420,143 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
         return sign | ((half_exp as u16) << 10);
     }
     sign | ((half_exp as u16) << 10) | half_mant as u16
+}
+
+/// Decodes four packed half-float channels in a v128; returns the f32 lane bits.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(improper_ctypes_definitions)]
+#[inline(never)]
+extern "C" fn f16_to_f32_x4_bits(raw: v128) -> v128 {
+    let raw = u32x4_extend_low_u16x8(raw);
+    let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+    let abs = v128_and(raw, i32x4_splat(0x7fff));
+    let exp = u32x4_shr(abs, 10);
+    let mant = v128_and(raw, i32x4_splat(0x03ff));
+    let normal = v128_or(
+        sign,
+        i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+    );
+    let sub_scale = f32x4_splat(1.0 / 16_777_216.0);
+    let sub = v128_or(sign, f32x4_mul(f32x4_convert_i32x4(mant), sub_scale));
+    let inf = v128_or(sign, i32x4_splat(0x7f80_0000));
+    let special = lane_select_i32(
+        inf,
+        i32x4_splat(0x7fc0_0000),
+        i32x4_eq(mant, i32x4_splat(0)),
+    );
+    let low = lane_select_i32(sub, normal, i32x4_eq(exp, i32x4_splat(0)));
+    lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(31)))
+}
+
+/// Decodes four half-float channels to f32 lanes; bit-identical to `f16_to_f32`.
+#[inline(always)]
+fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let lo = u32::from(h[0]) | (u32::from(h[1]) << 16);
+        let hi = u32::from(h[2]) | (u32::from(h[3]) << 16);
+        Lane4(f16_to_f32_x4_bits(i32x4(lo as i32, hi as i32, 0, 0)))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        Lane4::from_bits(h.map(f16_to_f32_bits))
+    }
+}
+
+/// Branchless scalar mirror of the SIMD half-to-float bit mapping.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn f16_to_f32_bits(h: u16) -> u32 {
+    let raw = u32::from(h);
+    let sign = (raw & 0x8000) << 16;
+    let abs = raw & 0x7fff;
+    let exp = abs >> 10;
+    let mant = raw & 0x03ff;
+    let normal = sign | ((abs << 13) + 0x3800_0000);
+    let sub = sign | ((mant as f32) * (1.0 / 16_777_216.0)).to_bits();
+    let special = if mant == 0 { sign | 0x7f80_0000 } else { 0x7fc0_0000 };
+    if exp == 31 {
+        special
+    } else if exp == 0 {
+        sub
+    } else {
+        normal
+    }
+}
+
+/// Encodes four f32 lanes as half floats; bit-identical to `f32_to_f16`.
+#[inline(always)]
+fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let bits = f32x4(v[0], v[1], v[2], v[3]);
+        let sign = v128_and(u32x4_shr(bits, 16), i32x4_splat(0x8000));
+        let exp = v128_and(u32x4_shr(bits, 23), i32x4_splat(0xff));
+        let mant = v128_and(bits, i32x4_splat(0x007f_ffff));
+        let rebias = i32x4_sub(exp, i32x4_splat(112));
+        let rounded = i32x4_add(
+            i32x4_add(mant, i32x4_splat(0x0fff)),
+            v128_and(u32x4_shr(mant, 13), i32x4_splat(1)),
+        );
+        let half_mant = u32x4_shr(rounded, 13);
+        let carry = v128_and(u32x4_shr(half_mant, 10), i32x4_splat(1));
+        let half_exp = i32x4_add(rebias, carry);
+        let normal_raw = v128_or(
+            v128_or(sign, i32x4_shl(half_exp, 10)),
+            v128_and(half_mant, i32x4_splat(0x03ff)),
+        );
+        let normal = lane_select_i32(
+            normal_raw,
+            v128_or(sign, i32x4_splat(0x7c00)),
+            i32x4_lt(half_exp, i32x4_splat(0x1f)),
+        );
+        let abs_bits = v128_and(bits, i32x4_splat(0x7fff_ffff));
+        let scaled = f32x4_mul(abs_bits, f32x4_splat(16_777_216.0));
+        let sub = v128_or(sign, crate::math::trunc_i32_bounded_v128(f32x4_nearest(scaled)));
+        let special = v128_or(
+            sign,
+            v128_or(
+                i32x4_splat(0x7c00),
+                v128_and(i32x4_ne(mant, i32x4_splat(0)), i32x4_splat(0x0200)),
+            ),
+        );
+        let low = lane_select_i32(sub, normal, i32x4_lt(exp, i32x4_splat(113)));
+        let res = lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(255)));
+        [
+            i32x4_extract_lane::<0>(res) as u16,
+            i32x4_extract_lane::<1>(res) as u16,
+            i32x4_extract_lane::<2>(res) as u16,
+            i32x4_extract_lane::<3>(res) as u16,
+        ]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.map(|x| f32_to_f16_bits(x.to_bits()))
+    }
+}
+
+/// Branchless scalar mirror of the SIMD float-to-half bit mapping.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn f32_to_f16_bits(bits: u32) -> u16 {
+    let sign = (bits >> 16) & 0x8000;
+    let exp = (bits >> 23) & 0xff;
+    let mant = bits & 0x007f_ffff;
+    let rebias = exp as i32 - 112;
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    let half_mant = rounded >> 13;
+    let carry = (half_mant >> 10) & 1;
+    let half_exp = rebias + carry as i32;
+    let normal_raw = sign | ((half_exp as u32) << 10) | (half_mant & 0x03ff);
+    let normal = if half_exp < 0x1f { normal_raw } else { sign | 0x7c00 };
+    let scaled = f32::from_bits(bits & 0x7fff_ffff) * 16_777_216.0;
+    let sub = sign | (scaled.round_ties_even() as i32 as u32);
+    let special = sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    if exp == 255 {
+        special as u16
+    } else if exp < 113 {
+        sub as u16
+    } else {
+        normal as u16
+    }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -10236,6 +10518,214 @@ fn sample_f32_linear_lanes_into(
     }
 }
 
+/// One Rgba16F level's pixels with the taps and gather its 4-quad kernel needs.
+#[derive(Clone, Copy)]
+struct F16Level<'a> {
+    pixels: &'a [[u16; 4]],
+    w: u32,
+    h: u32,
+    pot: bool,
+    ws: AxisWrap,
+    wt: AxisWrap,
+}
+
+/// One Rgba16F level's pixels with the tap rules, or `None` for other storage or empty levels.
+#[inline(always)]
+fn f16_level<'a>(level: &'a MipLevel, state: &SamplerState) -> Option<F16Level<'a>> {
+    let (w, h) = (level.width, level.height);
+    if w == 0 || h == 0 || level.format != TexFormat::Rgba16F || level.is_srgb() {
+        return None;
+    }
+    let TexelData::F16(data) = &level.data else { return None };
+    let pixels = data.as_chunks::<4>().0;
+    if pixels.len() < (w as usize).saturating_mul(h as usize) {
+        return None;
+    }
+    Some(F16Level {
+        pixels,
+        w,
+        h,
+        pot: w.is_power_of_two() && h.is_power_of_two(),
+        ws: axis_wrap(w, state.wrap_s),
+        wt: axis_wrap(h, state.wrap_t),
+    })
+}
+
+/// Reads one RGBA16F texel at an index inside the level, zero when the slice is shorter.
+#[inline(always)]
+fn f16_lane_at(pixels: &[[u16; 4]], index: usize, last: usize) -> Lane4 {
+    // Valid taps are already inside `0..=last`; the clamp keeps the lookup on the fast path.
+    match pixels.get(index.min(last)) {
+        Some(px) => f16_to_f32_x4(*px),
+        None => Lane4::zero(),
+    }
+}
+
+/// One RGBA16F linear lane: decode four corner texels and bilerp them in `Lane4`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_linear_lane(
+    pixels: &[[u16; 4]],
+    p00: usize,
+    p10: usize,
+    p01: usize,
+    p11: usize,
+    fx: f32,
+    fy: f32,
+    last: usize,
+) -> Lane4 {
+    if last >= pixels.len() {
+        return Lane4::zero();
+    }
+    let texel = |index: usize| f16_lane_at(pixels, index, last);
+    let c00 = texel(p00);
+    let c10 = texel(p10);
+    let top = c00.add(c10.sub(c00).mul(Lane4::splat_f32(fx)));
+    let c01 = texel(p01);
+    let c11 = texel(p11);
+    let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fx)));
+    top.add(bot.sub(top).mul(Lane4::splat_f32(fy)))
+}
+
+/// Writes one nearest RGBA16F quad transposed into `out`, from materialized tap offsets.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_nearest_quad_into(
+    pixels: &[[u16; 4]],
+    idx: &[usize; 4],
+    last: usize,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    if last >= pixels.len() {
+        return;
+    }
+    let mut lanes = [Lane4::zero(); 4];
+    for l in 0..4 {
+        lanes[l] = f16_lane_at(pixels, idx[l], last);
+    }
+    let quad = Lane4::transpose4(lanes);
+    out[0].0[q] = quad[0];
+    out[1].0[q] = quad[1];
+    out[2].0[q] = quad[2];
+    out[3].0[q] = quad[3];
+}
+
+/// Writes one linear RGBA16F quad transposed into `out`, from materialized tap offsets.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_linear_quad_into(
+    pixels: &[[u16; 4]],
+    p00: &[usize; 4],
+    p10: &[usize; 4],
+    p01: &[usize; 4],
+    p11: &[usize; 4],
+    fx: &[f32; 4],
+    fy: &[f32; 4],
+    last: usize,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    let mut lanes = [Lane4::zero(); 4];
+    for l in 0..4 {
+        lanes[l] = sample_f16_linear_lane(
+            pixels, p00[l], p10[l], p01[l], p11[l], fx[l], fy[l], last,
+        );
+    }
+    let quad = Lane4::transpose4(lanes);
+    out[0].0[q] = quad[0];
+    out[1].0[q] = quad[1];
+    out[2].0[q] = quad[2];
+    out[3].0[q] = quad[3];
+}
+
+/// Samples one Rgba16F level for every active quad with `filter`; false when the level is not
+/// Rgba16F storage or an axis needs the exact scalar wrap. Same taps and bilerp as the F32
+/// kernel, with 4-wide half decode and one transpose per quad.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_level_4quads(
+    level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let Some(level) = f16_level(level, state) else { return false };
+    let (pixels, w, pot) = (level.pixels, level.w as usize, level.pot);
+    let count = w.saturating_mul(level.h as usize);
+    if count == 0 || pixels.len() != count {
+        return false;
+    }
+    let shift = level.w.trailing_zeros();
+    let (rs, rt) = (TapRule::from_axis(level.ws), TapRule::from_axis(level.wt));
+    for q in 0..4 {
+        if qm != 0xF && qm & (1 << q) == 0 {
+            continue;
+        }
+        if !sample_f16_level_quad_into(
+            pixels, count, w, pot, shift, rs, rt, filter, u.0[q], v.0[q], out, q,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// One quad of [`sample_f16_level_4quads`], with taps gathered once and bilerp in `Lane4`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_level_quad_into(
+    pixels: &[[u16; 4]],
+    count: usize,
+    w: usize,
+    pot: bool,
+    shift: u32,
+    rs: TapRule,
+    rt: TapRule,
+    filter: FilterMode,
+    u: Lane4,
+    v: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let last = count.wrapping_sub(1);
+    let offsets = |xs: Tap4, ys: Tap4| {
+        if pot { nearest_offsets(xs, ys, shift, last) } else { row_offsets(xs, ys, w) }
+    };
+    match filter {
+        FilterMode::Nearest => {
+            let (Some(xs), Some(ys)) = (nearest_rule_4(rs, u), nearest_rule_4(rt, v)) else {
+                return false;
+            };
+            let idx = offsets(xs, ys);
+            // The guard proves `last < pixels.len()`, so the tap gathers need no checks.
+            if last >= pixels.len() {
+                return false;
+            }
+            sample_f16_nearest_quad_into(pixels, &idx, last, out, q);
+        }
+        FilterMode::Linear => {
+            let (Some(x), Some(y)) = (fast_taps_rule(rs, u), fast_taps_rule(rt, v)) else {
+                return false;
+            };
+            let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
+            let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
+            let (fx, fy) = (x.2.to_f32s(), y.2.to_f32s());
+            // The guard proves `last < pixels.len()`, so the tap gathers need no checks.
+            if last >= pixels.len() {
+                return false;
+            }
+            sample_f16_linear_quad_into(
+                pixels, &p00, &p10, &p01, &p11, &fx, &fy, last, out, q,
+            );
+        }
+    }
+    true
+}
+
 /// Hot linear U8 path for `Clamp`/`PotRepeat` axes: integer taps, no modulo, no traps.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -12651,6 +13141,84 @@ mod tests {
     }
 
     #[test]
+    fn f16_to_f32_x4_matches_scalar_for_every_half_bit_pattern() {
+        for base in (0..=0xffffu32).step_by(4) {
+            let h = [
+                base as u16,
+                (base + 1) as u16,
+                (base + 2) as u16,
+                (base + 3) as u16,
+            ];
+            let got = f16_to_f32_x4(h).to_bits();
+            for i in 0..4 {
+                let want = f16_to_f32(h[i]);
+                assert_eq!(got[i], want.to_bits(), "half {:#06x}", h[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn f32_to_f16_x4_matches_scalar_across_edge_and_half_values() {
+        let mut values = vec![
+            0.0f32,
+            -0.0,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x007f_ffff),
+            2.0f32.powi(-24),
+            -2.0f32.powi(-24),
+            2.0f32.powi(-25),
+            2.0f32.powi(-26),
+            2.0f32.powi(-14),
+            2.0f32.powi(-15),
+            0.5,
+            1.0,
+            1.5,
+            -1.0,
+            -1.5,
+            65504.0,
+            65519.0,
+            65520.0,
+            65536.0,
+            f32::MAX,
+            f32::MIN,
+            -65504.0,
+            -65520.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7fc0_0001),
+            f32::from_bits(0xffc0_0001),
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 3.0 * 2.0f32.powi(-11),
+            1.0 - 2.0f32.powi(-11),
+            1.0 - 2.0f32.powi(-12),
+        ];
+        for bits in 0..=0xffffu32 {
+            values.push(f16_to_f32(bits as u16));
+        }
+        let mut state = 0x1234_5678u32;
+        for _ in 0..4096 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            values.push(f32::from_bits(state));
+        }
+        for chunk in values.chunks(4) {
+            let mut v = [0.0f32; 4];
+            v[..chunk.len()].copy_from_slice(chunk);
+            let got = f32_to_f16_x4(v);
+            for (i, &value) in chunk.iter().enumerate() {
+                assert_eq!(
+                    got[i],
+                    f32_to_f16(value),
+                    "f32 bits {:#010x}",
+                    value.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rgba16f_levels_store_half_floats_at_eight_bytes_per_texel() {
         let mut tex = Texture::new(TextureTarget::Tex2D);
         tex.allocate_storage_fmt(1, 2048, 1024, TexFormat::Rgba16F).expect("storage");
@@ -13710,6 +14278,29 @@ mod tests {
             depth: 1,
             format: TexFormat::Rgba32F,
             data: TexelData::F32(floats),
+        });
+    }
+
+    /// Pushes one textured `Rgba16F` level, encoded through `f32_to_f16`.
+    fn push_f16_level(tex: &mut Texture, width: u32, height: u32) {
+        let mut halves = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let rgba = [
+                    (x as f32) * 0.0625 - 0.5,
+                    (y as f32) * 0.0625,
+                    ((x + y) % 4) as f32 * 0.25,
+                    if (x + y) % 3 == 0 { 0.0 } else { 1.0 },
+                ];
+                halves.extend(rgba.map(f32_to_f16));
+            }
+        }
+        tex.faces[0].push(MipLevel {
+            width,
+            height,
+            depth: 1,
+            format: TexFormat::Rgba16F,
+            data: TexelData::F16(halves),
         });
     }
 
@@ -15099,6 +15690,103 @@ mod tests {
         tex.upload_depth_f32_flipped(0, 40, w, h, &plane);
         tex.upload_depth_f32_flipped(0, 1, w, h, &plane[..plane.len() - 1]);
         assert_eq!(tex.mip_count(), 1);
+    }
+
+    #[test]
+    fn flipped_uploads_reuse_existing_level_buffers_on_repeated_frames() {
+        let (w, h) = (4u32, 3u32);
+        let first8 = plane_rgba8(w, h);
+        let second8: Vec<u8> = first8.iter().map(|v| v.wrapping_add(17)).collect();
+
+        let mut rgba8 = Texture::new(TextureTarget::Tex2D);
+        rgba8.upload_2d_flipped(0, 0, w, h, &first8);
+        let TexelData::U8(d0) = &rgba8.faces[0][0].data else { panic!("expected U8") };
+        let ptr8 = d0.as_ptr() as usize;
+        rgba8.upload_2d_flipped(0, 0, w, h, &second8);
+        let TexelData::U8(d1) = &rgba8.faces[0][0].data else { panic!("expected U8") };
+        assert_eq!(d1.as_ptr() as usize, ptr8, "rgba8 buffer reused");
+        assert_eq!(rgba8.level_format(0, 0), Some(TexFormat::Rgba8));
+        assert!(!rgba8.is_float);
+        let mut back8 = vec![0u8; second8.len()];
+        assert!(rgba8.copy_level_rgba8_flipped(0, 0, &mut back8));
+        assert_eq!(back8, second8);
+
+        let mut srgb = Texture::new(TextureTarget::Tex2D);
+        srgb.upload_2d(
+            0,
+            0,
+            w,
+            h,
+            TexFormat::Srgb8Alpha8,
+            TexDataType::UnsignedByte,
+            Some(&first8),
+            UnpackParams::default(),
+        )
+        .expect("srgb upload");
+        let TexelData::U8(s0) = &srgb.faces[0][0].data else { panic!("expected U8") };
+        let sptr = s0.as_ptr() as usize;
+        srgb.upload_2d_flipped(0, 0, w, h, &second8);
+        let TexelData::U8(s1) = &srgb.faces[0][0].data else { panic!("expected U8") };
+        assert_eq!(s1.as_ptr() as usize, sptr, "srgb buffer reused");
+        assert_eq!(srgb.level_format(0, 0), Some(TexFormat::Srgb8Alpha8));
+
+        let firstf = plane_rgba32f(w, h);
+        let secondf: Vec<f32> = firstf.iter().map(|v| v + 3.0).collect();
+        let mut rgba32 = Texture::new(TextureTarget::Tex2D);
+        rgba32.upload_rgba32f_flipped(0, 0, w, h, &firstf);
+        let TexelData::F32(f0) = &rgba32.faces[0][0].data else { panic!("expected F32") };
+        let ptrf = f0.as_ptr() as usize;
+        rgba32.upload_rgba32f_flipped(0, 0, w, h, &secondf);
+        let TexelData::F32(f1) = &rgba32.faces[0][0].data else { panic!("expected F32") };
+        assert_eq!(f1.as_ptr() as usize, ptrf, "rgba32f buffer reused");
+        assert_eq!(rgba32.level_format(0, 0), Some(TexFormat::Rgba32F));
+        assert!(rgba32.is_float);
+        let mut backf = vec![0.0f32; secondf.len()];
+        assert!(rgba32.copy_level_rgba32f_flipped(0, 0, &mut backf));
+        assert_eq!(backf, secondf);
+
+        let mut rgba16 = Texture::new(TextureTarget::Tex2D);
+        rgba16.upload_rgba16f_flipped(0, 0, w, h, &firstf);
+        let TexelData::F16(h0) = &rgba16.faces[0][0].data else { panic!("expected F16") };
+        let ptrh = h0.as_ptr() as usize;
+        rgba16.upload_rgba16f_flipped(0, 0, w, h, &secondf);
+        let TexelData::F16(h1) = &rgba16.faces[0][0].data else { panic!("expected F16") };
+        assert_eq!(h1.as_ptr() as usize, ptrh, "rgba16f buffer reused");
+        assert_eq!(rgba16.level_format(0, 0), Some(TexFormat::Rgba16F));
+        assert!(rgba16.is_float);
+        let want_half: Vec<u16> = (0..h)
+            .rev()
+            .flat_map(|row| {
+                let src = (row * w * 4) as usize;
+                secondf[src..src + (w * 4) as usize]
+                    .iter()
+                    .map(|v| f32_to_f16(*v))
+            })
+            .collect();
+        assert_eq!(h1.as_slice(), want_half.as_slice());
+        let mut back16 = vec![0.0f32; secondf.len()];
+        assert!(rgba16.copy_level_rgba32f_flipped(0, 0, &mut back16));
+        assert_eq!(back16, secondf);
+
+        let firstd: Vec<f32> = (0..(w * h)).map(|i| i as f32 * 0.125).collect();
+        let secondd: Vec<f32> = firstd.iter().map(|v| v + 1.5).collect();
+        let mut depth = Texture::new(TextureTarget::Tex2D);
+        depth.upload_depth_f32_flipped(0, 0, w, h, &firstd);
+        let TexelData::Depth(d0) = &depth.faces[0][0].data else { panic!("expected Depth") };
+        let ptrd = d0.as_ptr() as usize;
+        depth.upload_depth_f32_flipped(0, 0, w, h, &secondd);
+        let TexelData::Depth(d1) = &depth.faces[0][0].data else { panic!("expected Depth") };
+        assert_eq!(d1.as_ptr() as usize, ptrd, "depth buffer reused");
+        assert_eq!(depth.level_format(0, 0), Some(TexFormat::Depth32F));
+        assert!(depth.is_float);
+        let mut backd = vec![0.0f32; secondd.len()];
+        assert!(depth.copy_level_depth_f32_flipped(0, 0, &mut backd));
+        assert_eq!(backd, secondd);
+
+        // Negative control: a new size replaces the level instead of reusing its buffer.
+        rgba16.upload_rgba16f_flipped(0, 0, 3, 2, &[1.0f32; 3 * 2 * 4]);
+        assert_eq!(rgba16.level_dims(0, 0), Some((3, 2)));
+        assert_eq!(rgba16.level_bytes(0, 0), 3 * 2 * 4 * 2);
     }
 
     #[test]
@@ -18237,6 +18925,142 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Single-level RGBA16F batches stay bit-exact to the scalar sampler on POT and NPOT sizes.
+    #[test]
+    fn sample_f16_level_4quads_matches_scalar_for_pot_and_npot_levels() {
+        let us = [
+            [0.13f32, 0.37, 0.61, 0.89],
+            [0.02, 0.51, 0.99, 0.25],
+            [-1.2, 1.7, 2.5, -3.9],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let (u, v) = (lanes16(&us), lanes16(&vs));
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge, WrapMode::MirroredRepeat];
+        for (w, h) in [(8u32, 8u32), (5, 3), (7, 2)] {
+            let mut tex = Texture::new(TextureTarget::Tex2D);
+            push_f16_level(&mut tex, w, h);
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                for wrap_s in wraps {
+                    for wrap_t in wraps {
+                        let state = SamplerState {
+                            min_filter: filter,
+                            mag_filter: filter,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s,
+                            wrap_t,
+                            ..SamplerState::default()
+                        };
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        let mut batch = [Lane16::zero(); 4];
+                        bound.sample_2d_16(0, &u, &v, &Lane16::all_ones(), &mut batch);
+                        let level = &tex.faces[0][0];
+                        let tol = if wrap_s == WrapMode::MirroredRepeat
+                            || wrap_t == WrapMode::MirroredRepeat
+                        {
+                            1e-5
+                        } else {
+                            0.0
+                        };
+                        for q in 0..4 {
+                            for l in 0..4 {
+                                let want =
+                                    sample_level(level, us[q][l], vs[q][l], filter, wrap_s, wrap_t);
+                                for (c, &value) in want.iter().enumerate() {
+                                    assert_close(
+                                        batch[c].0[q].to_f32s()[l],
+                                        value,
+                                        tol,
+                                        &format!(
+                                            "f16 {w}x{h} {filter:?} {wrap_s:?} {wrap_t:?} \
+                                             q{q} l{l} c{c}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-RGBA16F levels and mipmapped F16 chains keep the scalar path and match it.
+    #[test]
+    fn sample_f16_level_4quads_rejects_other_formats_and_mipmapped_chains() {
+        let us = [
+            [0.13f32, 0.37, 0.61, 0.89],
+            [0.02, 0.51, 0.99, 0.25],
+            [-1.2, 1.7, 2.5, -3.9],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let vs = [
+            [0.21f32, 0.43, 0.67, 0.93],
+            [0.99, 0.01, 0.5, 0.75],
+            [1.3, -2.1, 0.0, 4.4],
+            [0.5, 0.5, 0.5, 0.5],
+        ];
+        let (u, v) = (lanes16(&us), lanes16(&vs));
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            ..SamplerState::default()
+        };
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        push_f16_level(&mut tex, 8, 8);
+        let mut out = [Lane16::zero(); 4];
+        let mut wrong = tex.faces[0][0].clone();
+        wrong.format = TexFormat::Rgba8;
+        assert!(!sample_f16_level_4quads(
+            &wrong,
+            &state,
+            FilterMode::Linear,
+            &u,
+            &v,
+            0xF,
+            &mut out
+        ));
+        let mut srgb = tex.faces[0][0].clone();
+        srgb.format = TexFormat::Srgb8Alpha8;
+        assert!(!sample_f16_level_4quads(
+            &srgb,
+            &state,
+            FilterMode::Linear,
+            &u,
+            &v,
+            0xF,
+            &mut out
+        ));
+
+        let mut mip = Texture::new(TextureTarget::Tex2D);
+        push_f16_level(&mut mip, 8, 8);
+        push_f16_level(&mut mip, 4, 4);
+        for mip_filter in [MipFilterMode::Nearest, MipFilterMode::Linear] {
+            let mip_state = SamplerState { mip_filter, ..state };
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &mip, mip_state));
+            let mut batch = [Lane16::zero(); 4];
+            bound.sample_2d_16(0, &u, &v, &Lane16::all_ones(), &mut batch);
+            for q in 0..4 {
+                let want = mip.sample_2d(&mip_state, u.0[q], v.0[q]);
+                for c in 0..4 {
+                    assert_eq!(
+                        batch[c].0[q].to_bits(),
+                        want[c].to_bits(),
+                        "{mip_filter:?} q{q} c{c}"
+                    );
                 }
             }
         }
