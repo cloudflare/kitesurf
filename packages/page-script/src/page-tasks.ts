@@ -48,6 +48,9 @@ let activeTimerDeadline: number | undefined;
 const RAF_FRAME_MS = 16;
 const RAF_FRAME_SLACK_MS = 4;
 const RAF_BACKSTOP_STALE_MS = 1_000;
+// The backstop waits out the last frame's measured cost, capped so one slow frame cannot
+// delay the next timer beyond two frames.
+const RAF_BACKSTOP_YIELD_CAP_MS = 32;
 
 const IDLE_CALLBACK_BUDGET_MS = 50;
 
@@ -90,7 +93,7 @@ let engineClearTimeout: ((id: any) => void) | null = null;
 
 function scheduleRafBackstop(): void {
   if (rafQueue.size === 0) return;
-  const delay = Math.max(rafBackstopMs(), lastPumpMs * 2);
+  const delay = Math.max(rafBackstopMs(), Math.min(lastPumpMs, RAF_BACKSTOP_YIELD_CAP_MS));
   if (rafTimer !== null) {
     if (Date.now() - rafArmedAt <= delay + RAF_BACKSTOP_STALE_MS) return;
     try {
@@ -183,7 +186,8 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     const nextSelfFrame = pumpStartedAt + RAF_FRAME_MS;
     const frameEndedAt = Date.now();
     rafBatchDueAt = frameEndedAt < nextFromStart ? nextFromStart : frameEndedAt + RAF_FRAME_MS;
-    // Keep jitter slack for external frame drivers only; self-driven rAF stays on the 16ms cadence.
+    // Keep jitter slack for external frame drivers only; self-driven rAF stays on 16ms cadence
+    // when ahead of budget and starts a frame late when already overdue.
     if (rafQueue.size > 0) {
       rafNextFrameAt = frameEndedAt < nextSelfFrame ? nextSelfFrame : frameEndedAt + RAF_FRAME_MS;
     }

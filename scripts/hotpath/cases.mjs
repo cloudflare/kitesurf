@@ -8,6 +8,7 @@ import { registerBridgeCases } from "./bridge-cases.mjs";
 import { registerJsCases } from "./js-cases.mjs";
 import { registerLayoutCases } from "./layout-cases.mjs";
 import { registerStringCases } from "./string-cases.mjs";
+import { registerWebglCases } from "./webgl-cases.mjs";
 import wasm from "./core.wasm";
 import article from "./article.html";
 import sans from "./sans";
@@ -185,5 +186,6 @@ export default {
     registerStringCases({ run, create, check, laidOut });
     registerBridgeCases({ run, check });
     registerBoaCases(b, core, { profile, drain: () => memory().hotpath, check });
+    registerWebglCases({ run });
   },
 };

@@ -1,0 +1,400 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+import { expect, test } from "./harness";
+import { decodePng } from "./png";
+import { setContent } from "./set-content";
+
+const CANVAS_HTML = `<!doctype html><body><canvas id="gl" width="64" height="64"></canvas></body>`;
+
+test("WebGL 1 renders a red triangle, answers spec queries, and resets on resize", async ({
+  page,
+}) => {
+  await setContent(page, CANVAS_HTML);
+  const out = await page.evaluate(() => {
+    const canvas = document.getElementById("gl");
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error("canvas is missing");
+    const gl = canvas.getContext("webgl");
+    if (!gl) throw new Error("WebGL 1 context is unavailable");
+
+    const compile = (type: number, source: string): WebGLShader => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("createShader failed");
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    };
+
+    const vs = compile(
+      gl.VERTEX_SHADER,
+      `attribute vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`,
+    );
+    const fs = compile(
+      gl.FRAGMENT_SHADER,
+      `precision mediump float;
+void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`,
+    );
+    const shaderType = Number(gl.getShaderParameter(vs, gl.SHADER_TYPE));
+    const program = gl.createProgram();
+    if (!program) throw new Error("createProgram failed");
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    const attachedShaders = Number(gl.getProgramParameter(program, gl.ATTACHED_SHADERS));
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+
+    const buffer = gl.createBuffer();
+    if (!buffer) throw new Error("createBuffer failed");
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-0.8, -0.8, 0.8, -0.8, 0.0, 0.8]),
+      gl.STATIC_DRAW,
+    );
+    const position = gl.getAttribLocation(program, "a_pos");
+    if (position < 0) throw new Error("missing a_pos attribute");
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    gl.useProgram(program);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    const pixel = new Uint8Array(4);
+    gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    const error = gl.getError();
+
+    canvas.width = canvas.width;
+    const resetPixel = new Uint8Array(4);
+    gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, resetPixel);
+    const resetError = gl.getError();
+
+    return {
+      vertexShader: gl.VERTEX_SHADER,
+      shaderType,
+      attachedShaders,
+      omitsCreateVertexArray: typeof Reflect.get(gl, "createVertexArray") === "undefined",
+      pixel: Array.from(pixel),
+      error,
+      resetPixel: Array.from(resetPixel),
+      resetError,
+    };
+  });
+
+  expect(out.shaderType).toBe(out.vertexShader);
+  expect(out.attachedShaders).toBe(2);
+  expect(out.omitsCreateVertexArray).toBe(true);
+  expect(out.pixel).toEqual([255, 0, 0, 255]);
+  expect(out.error).toBe(0);
+  expect(out.resetPixel).toEqual([0, 0, 0, 0]);
+  expect(out.resetError).toBe(0);
+}, 120_000);
+
+test("WebGL 2 samples RGBA16F, compares a shadow map, and slices a UBO range", async ({ page }) => {
+  await setContent(page, CANVAS_HTML);
+  const out = await page.evaluate(() => {
+    const canvas = document.getElementById("gl");
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error("canvas is missing");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) throw new Error("WebGL 2 context is unavailable");
+
+    const compile = (type: number, source: string): WebGLShader => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("createShader failed");
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    };
+
+    const vs = compile(
+      gl.VERTEX_SHADER,
+      `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`,
+    );
+    const fs = compile(
+      gl.FRAGMENT_SHADER,
+      `#version 300 es
+precision highp float;
+uniform sampler2D u_half;
+uniform highp sampler2DShadow u_shadow;
+uniform Scene { vec4 u_gain; };
+in vec2 v_uv;
+out vec4 fragColor;
+void main() {
+  vec4 base = texture(u_half, v_uv);
+  vec4 gain = u_gain;
+  float ref = v_uv.x < 0.5 ? 0.25 : 0.75;
+  float lit = texture(u_shadow, vec3(v_uv, ref));
+  fragColor = vec4(base.rgb * gain.rgb * lit, 1.0);
+}`,
+    );
+    const program = gl.createProgram();
+    if (!program) throw new Error("createProgram failed");
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+    gl.useProgram(program);
+
+    // Half-float RGBA16F texels: [0.5, 0.25, 0.75, 1.0] repeated over a 2x2 level.
+    const halfTex = gl.createTexture();
+    if (!halfTex) throw new Error("createTexture failed");
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, halfTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const halfBits = new Uint16Array(16);
+    for (let i = 0; i < 4; i++) {
+      halfBits[i * 4] = 0x3800;
+      halfBits[i * 4 + 1] = 0x3400;
+      halfBits[i * 4 + 2] = 0x3a00;
+      halfBits[i * 4 + 3] = 0x3c00;
+    }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 2, 2, 0, gl.RGBA, gl.HALF_FLOAT, halfBits);
+
+    // Depth 0.5 everywhere; LEQUAL lights ref <= 0.5 and shadows ref > 0.5.
+    const shadowTex = gl.createTexture();
+    if (!shadowTex) throw new Error("createTexture failed");
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, shadowTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.DEPTH_COMPONENT24,
+      2,
+      2,
+      0,
+      gl.DEPTH_COMPONENT,
+      gl.UNSIGNED_SHORT,
+      new Uint16Array([0x8000, 0x8000, 0x8000, 0x8000]),
+    );
+
+    const halfLoc = gl.getUniformLocation(program, "u_half");
+    const shadowLoc = gl.getUniformLocation(program, "u_shadow");
+    if (!halfLoc || !shadowLoc) throw new Error("missing sampler uniform");
+    gl.uniform1i(halfLoc, 0);
+    gl.uniform1i(shadowLoc, 1);
+
+    // A zeroed vec4 at offset 0, then gain 1.0 at offset 16; the block reads the slice.
+    const ubo = gl.createBuffer();
+    if (!ubo) throw new Error("createBuffer failed");
+    gl.bindBuffer(gl.UNIFORM_BUFFER, ubo);
+    gl.bufferData(gl.UNIFORM_BUFFER, new Float32Array([0, 0, 0, 0, 1, 1, 1, 1]), gl.STATIC_DRAW);
+    const blockIndex = gl.getUniformBlockIndex(program, "Scene");
+    if (blockIndex < 0) throw new Error("missing Scene uniform block");
+    gl.uniformBlockBinding(program, blockIndex, 0);
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, ubo, 16, 16);
+
+    const buffer = gl.createBuffer();
+    if (!buffer) throw new Error("createBuffer failed");
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+      gl.STATIC_DRAW,
+    );
+    const position = gl.getAttribLocation(program, "a_pos");
+    if (position < 0) throw new Error("missing a_pos attribute");
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    const lit = new Uint8Array(4);
+    gl.readPixels(16, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, lit);
+    const shadowed = new Uint8Array(4);
+    gl.readPixels(48, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, shadowed);
+    return {
+      blockIndex,
+      litPixel: Array.from(lit),
+      shadowedPixel: Array.from(shadowed),
+      error: gl.getError(),
+    };
+  });
+
+  expect(out.blockIndex).toBe(0);
+  expect(out.litPixel).toEqual([128, 64, 191, 255]);
+  expect(out.shadowedPixel).toEqual([0, 0, 0, 255]);
+  expect(out.error).toBe(0);
+}, 120_000);
+
+test("a detached 2D canvas uploads as a WebGL texture", async ({ page }) => {
+  await setContent(page, CANVAS_HTML);
+  const out = await page.evaluate(() => {
+    const canvas = document.getElementById("gl");
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error("canvas is missing");
+    const gl = canvas.getContext("webgl");
+    if (!gl) throw new Error("WebGL 1 context is unavailable");
+
+    const source = document.createElement("canvas");
+    source.width = 16;
+    source.height = 16;
+    const sourceContext = source.getContext("2d");
+    if (!sourceContext) throw new Error("source 2D context is unavailable");
+    sourceContext.fillStyle = "#00ff00";
+    sourceContext.fillRect(0, 0, 16, 16);
+
+    const compile = (type: number, sourceText: string): WebGLShader => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("createShader failed");
+      gl.shaderSource(shader, sourceText);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    };
+
+    const vs = compile(
+      gl.VERTEX_SHADER,
+      `attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }`,
+    );
+    const fs = compile(
+      gl.FRAGMENT_SHADER,
+      `precision mediump float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_tex, v_uv); }`,
+    );
+    const program = gl.createProgram();
+    if (!program) throw new Error("createProgram failed");
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+
+    const texture = gl.createTexture();
+    if (!texture) throw new Error("createTexture failed");
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+
+    const buffer = gl.createBuffer();
+    if (!buffer) throw new Error("createBuffer failed");
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([
+        -1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, -1, 1, 0, 1, 1, -1, 1, 0, 1, 1, 1, 1,
+      ]),
+      gl.STATIC_DRAW,
+    );
+    const position = gl.getAttribLocation(program, "a_pos");
+    const uv = gl.getAttribLocation(program, "a_uv");
+    if (position < 0 || uv < 0) throw new Error("missing quad attribute");
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(uv);
+    gl.vertexAttribPointer(uv, 2, gl.FLOAT, false, 16, 8);
+    const texLoc = gl.getUniformLocation(program, "u_tex");
+    if (!texLoc) throw new Error("missing u_tex uniform");
+    gl.useProgram(program);
+    gl.uniform1i(texLoc, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    const pixel = new Uint8Array(4);
+    gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    return { pixel: Array.from(pixel), error: gl.getError() };
+  });
+
+  expect(out.pixel).toEqual([0, 255, 0, 255]);
+  expect(out.error).toBe(0);
+}, 120_000);
+
+test("Page.captureScreenshot captures a WebGL canvas as a PNG", async ({ page, cdpSession }) => {
+  await page.setViewport({ width: 64, height: 64 });
+  await setContent(
+    page,
+    `<!doctype html><style>html,body{margin:0}canvas{display:block}</style>
+     <canvas id="gl" width="64" height="64"></canvas>`,
+  );
+  await page.evaluate(() => {
+    const canvas = document.getElementById("gl");
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error("canvas is missing");
+    const gl = canvas.getContext("webgl");
+    if (!gl) throw new Error("WebGL 1 context is unavailable");
+
+    const compile = (type: number, source: string): WebGLShader => {
+      const shader = gl.createShader(type);
+      if (!shader) throw new Error("createShader failed");
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+      }
+      return shader;
+    };
+
+    const vs = compile(
+      gl.VERTEX_SHADER,
+      `attribute vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`,
+    );
+    const fs = compile(
+      gl.FRAGMENT_SHADER,
+      `precision mediump float;
+void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }`,
+    );
+    const program = gl.createProgram();
+    if (!program) throw new Error("createProgram failed");
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+
+    const buffer = gl.createBuffer();
+    if (!buffer) throw new Error("createBuffer failed");
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const position = gl.getAttribLocation(program, "a_pos");
+    if (position < 0) throw new Error("missing a_pos attribute");
+    gl.enableVertexAttribArray(position);
+    gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
+    gl.useProgram(program);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  });
+
+  const screenshot = await cdpSession.send("Page.captureScreenshot", { format: "png" });
+  const bytes = Buffer.from(screenshot.data, "base64");
+  expect(bytes.length).toBeGreaterThan(8);
+  expect([...bytes.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const png = await decodePng(new Uint8Array(bytes));
+  expect([png.width, png.height]).toEqual([64, 64]);
+  const center = (32 * png.width + 32) * 4;
+  expect([...png.data.slice(center, center + 4)]).toEqual([255, 0, 0, 255]);
+}, 120_000);

@@ -1,0 +1,1567 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// Boa hands typed arrays to the shim as proxies that are not ArrayBuffer views. These cover the
+// bridge unwrap/write hooks: uploads read the proxy's bytes once, and readbacks copy the result
+// back into its backing store.
+
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+
+const bridge = vi.hoisted(() => ({
+  unwrap: undefined as ((value: unknown) => Uint8Array | undefined) | undefined,
+  write: undefined as
+    | ((value: unknown, byteOffset: number, data: Uint8Array) => boolean)
+    | undefined,
+  copy: undefined as
+    | ((
+        value: unknown,
+        kind: number,
+        elemOffset: number,
+        elemCount: number,
+        dst: Uint8Array,
+        dstByteOffset: number,
+      ) => number)
+    | undefined,
+  texImage2DBoa: undefined as
+    | ((
+        ...args: [
+          nodeId: number,
+          target: number,
+          level: number,
+          internalFormat: number,
+          width: number,
+          height: number,
+          format: number,
+          type: number,
+          value: unknown,
+          elemOffset: number,
+        ]
+      ) => number)
+    | undefined,
+  texSubImage2DBoa: undefined as
+    | ((
+        ...args: [
+          nodeId: number,
+          target: number,
+          level: number,
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+          format: number,
+          type: number,
+          value: unknown,
+          elemOffset: number,
+        ]
+      ) => number)
+    | undefined,
+  decodeImageBytes: undefined as ((bytes: Uint8Array) => Uint8Array) | undefined,
+  canvasPixels: new Uint8Array(0),
+  clearedCanvasIds: [] as number[],
+  execs: [] as Uint8Array[],
+  readPixels: new Uint8Array(0),
+  bufferSubData: new Uint8Array(0),
+  bufferSubDataLengths: [] as number[],
+  uniformUiv: [] as { components: number; values: Uint32Array }[],
+  copyTexSubImage3D: [] as number[][],
+  bindings: new Map<number, number>(),
+  createIds: [] as number[],
+  nextObjectId: 1,
+  binding: undefined as
+    | {
+        gl: unknown;
+        nodeId: number;
+        flush: () => void;
+        markDrawn: () => void;
+        extractHandle: (value: unknown) => number;
+      }
+    | undefined,
+  presents: 0,
+  resizes: [] as number[][],
+  getVertexAttrib: undefined as
+    | ((nodeId: number, index: number, pname: number) => unknown)
+    | undefined,
+  getVertexAttribOffset: undefined as
+    | ((nodeId: number, index: number, pname: number) => number)
+    | undefined,
+  getUniform: undefined as
+    | ((nodeId: number, program: number, location: number) => unknown)
+    | undefined,
+  execRc: 0,
+  presentRc: 0,
+  endFrames: 0,
+  attachment: { name: 0, type: 0 },
+}));
+
+vi.mock("../src/state.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/state.js")>();
+  return {
+    ...actual,
+    get dom() {
+      return {
+        webglCreate: () => true,
+        webglResize: (nodeId: number, width: number, height: number) => {
+          bridge.resizes.push([nodeId, width, height]);
+        },
+        webglExec: (_nodeId: number, bytes: Uint8Array) => {
+          bridge.execs.push(bytes.slice());
+          return bridge.execRc;
+        },
+        webglPresent: () => {
+          bridge.presents += 1;
+          return bridge.presentRc;
+        },
+        webglEndFrame: () => {
+          bridge.endFrames += 1;
+        },
+        webglRelease: () => {},
+        clearCanvasPixels: (nodeId: number) => {
+          bridge.clearedCanvasIds.push(nodeId);
+        },
+        canvasGetImageData: () => bridge.canvasPixels,
+        canvasIsOriginClean: () => true,
+        canvasApplyOps: () => 1,
+        webglCreateObject: (_nodeId: number, _kind: number, _extra: number) => {
+          const id = bridge.nextObjectId++;
+          bridge.createIds.push(id);
+          return id;
+        },
+        webglDeleteObject: () => {},
+        webglGetParameter: (_nodeId: number, pname: number) => bridge.bindings.get(pname) ?? 0,
+        webglGetFramebufferAttachmentParameter: (
+          _nodeId: number,
+          _target: number,
+          _attachment: number,
+          pname: number,
+        ) => {
+          if (pname === 0x8cd1) return bridge.attachment.name;
+          if (pname === 0x8cd0) return bridge.attachment.type;
+          return 0;
+        },
+        get webglGetVertexAttrib() {
+          return bridge.getVertexAttrib;
+        },
+        get webglGetVertexAttribOffset() {
+          return bridge.getVertexAttribOffset;
+        },
+        get webglGetUniform() {
+          return bridge.getUniform;
+        },
+        webglGetError: () => 0,
+        webglReadPixels: () => bridge.readPixels.slice(),
+        webglGetBufferSubData: (
+          _nodeId: number,
+          _target: number,
+          _srcByteOffset: number,
+          length: number,
+        ) => {
+          bridge.bufferSubDataLengths.push(length);
+          return bridge.bufferSubData.slice();
+        },
+        get webglUnwrapBuffer() {
+          return bridge.unwrap;
+        },
+        get webglWriteBuffer() {
+          return bridge.write;
+        },
+        get webglCopyBoaBuffer() {
+          return bridge.copy;
+        },
+        get webglTexImage2DBoa() {
+          return bridge.texImage2DBoa;
+        },
+        get webglTexSubImage2DBoa() {
+          return bridge.texSubImage2DBoa;
+        },
+        get decodeImageBytes() {
+          return bridge.decodeImageBytes;
+        },
+        webglUniformUiv: (
+          _nodeId: number,
+          _location: number,
+          components: number,
+          values: Uint32Array,
+        ) => {
+          bridge.uniformUiv.push({ components, values: values.slice() });
+        },
+        // eslint-disable-next-line max-params -- mirrors the WebGL copy signature.
+        webglCopyTexSubImage3D: (
+          _nodeId: number,
+          target: number,
+          level: number,
+          xoffset: number,
+          yoffset: number,
+          zoffset: number,
+          x: number,
+          y: number,
+          width: number,
+          height: number,
+        ) => {
+          bridge.copyTexSubImage3D.push([
+            target,
+            level,
+            xoffset,
+            yoffset,
+            zoffset,
+            x,
+            y,
+            width,
+            height,
+          ]);
+        },
+        webglGetUniformLocation: () => 0,
+        webglGetShaderParameter: () => 0,
+        webglGetProgramParameter: () => 0,
+        webglBindFastPath: (
+          gl: unknown,
+          nodeId: number,
+          flush: () => void,
+          markDrawn: () => void,
+          extractHandle: (value: unknown) => number,
+        ) => {
+          bridge.binding = { gl, nodeId, flush, markDrawn, extractHandle };
+        },
+      };
+    },
+  };
+});
+
+import type { DocumentImpl } from "../src/document.js";
+import { createImageBitmap, makeCanvas2DContext } from "../src/canvas2d.js";
+import { HTMLCanvasElement } from "../src/element/canvas.js";
+import { elementAttributes } from "../src/element/element.js";
+import { InternalElementCtorToken } from "../src/element/html-element.js";
+import { KsEvent, KsProgressEvent } from "../src/events/event.js";
+import { KsFile } from "../src/file-input.js";
+import { getInternalState } from "../src/internal-state.js";
+import { canvas2dCache } from "../src/registries.js";
+import { installWindow, type ShimWindow } from "../src/window.js";
+import {
+  WEBGL_BOA_COPY_KIND,
+  WEBGL_CMD_INITIAL_BYTES,
+  WEBGL_CMD_OP,
+  WEBGL_CMD_SHRINK_THRESHOLD,
+  WebGlCmdBuf,
+} from "../src/webgl-cmd.js";
+import { makeWebGLContext, WebGL2RenderingContext, WebGLRenderingContext } from "../src/webgl.js";
+
+// A non-ArrayBuffer.isView object that forwards to a real byte store, like a Boa typed array
+// proxy. It exposes only the properties the bridge reads, so a per-element loop would see
+// undefined values.
+class BoaBuffer implements ArrayLike<number> {
+  readonly BYTES_PER_ELEMENT: number;
+  readonly byteLength: number;
+  readonly length: number;
+  [index: number]: number;
+
+  constructor(store: Uint8Array, tag: string) {
+    this.BYTES_PER_ELEMENT = tag === "Uint8Array" ? 1 : 4;
+    this.byteLength = store.byteLength;
+    this.length = store.byteLength / this.BYTES_PER_ELEMENT;
+    Object.defineProperty(this, Symbol.toStringTag, { value: tag, configurable: true });
+  }
+}
+
+function unwrapTo(store: Uint8Array, proxy: BoaBuffer): void {
+  bridge.unwrap = (value) => (value === proxy ? store : undefined);
+}
+
+function writeTo(store: Uint8Array, proxy: BoaBuffer): void {
+  bridge.write = (value, byteOffset, data) => {
+    if (value !== proxy) return false;
+    store.set(data, byteOffset);
+    return true;
+  };
+}
+
+function context(): WebGL2RenderingContext {
+  const ctx = makeWebGLContext({ _id: 1, width: 4, height: 4 }, "webgl2", {});
+  if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
+  return ctx;
+}
+
+type BoaStore = { bytes: Uint8Array; per: number; kind: number };
+
+const boaStores: { proxy: object; store: BoaStore }[] = [];
+let boaTraps = 0;
+let copyCalls = 0;
+let copyFailures = 0;
+
+function boaStoreOf(value: unknown): BoaStore | undefined {
+  for (const item of boaStores) if (item.proxy === value) return item.store;
+  return undefined;
+}
+
+// The mock `webglCopyBoaBuffer`: the same contract the handle implements, including the
+// `-(needed + 2)` reply that makes the shim reserve room and copy once more.
+function copyBoa(
+  value: unknown,
+  kind: number,
+  elemOffset: number,
+  elemCount: number,
+  dst: Uint8Array,
+  dstByteOffset: number,
+): number {
+  copyCalls += 1;
+  const store = boaStoreOf(value);
+  if (!store) return -1;
+  if (kind !== 0 && kind !== store.kind) return -1;
+  const start = elemOffset * store.per;
+  const available = Math.max(0, store.bytes.length - start);
+  const wanted = elemCount < 0 ? available : Math.min(available, elemCount * store.per);
+  if (copyFailures > 0) {
+    copyFailures -= 1;
+    return -(wanted + 2);
+  }
+  if (dstByteOffset + wanted > dst.length) return -(wanted + 2);
+  dst.set(store.bytes.subarray(start, start + wanted), dstByteOffset);
+  return wanted;
+}
+
+// A Boa typed array as the shim receives one: the bytes sit behind the bridge, so every property
+// read crosses into the page. Each trap counts and then throws, so a leak fails the test.
+class OpaqueBoaArray implements ArrayLike<number> {
+  [index: number]: number;
+
+  constructor(bytes: Uint8Array, per: number, kind: number) {
+    boaStores.push({ proxy: this, store: { bytes, per, kind } });
+  }
+
+  get length(): number {
+    boaTraps += 1;
+    throw new Error("Boa proxy trap: length");
+  }
+
+  get BYTES_PER_ELEMENT(): number {
+    boaTraps += 1;
+    throw new Error("Boa proxy trap: BYTES_PER_ELEMENT");
+  }
+
+  get [Symbol.toStringTag](): string {
+    boaTraps += 1;
+    throw new Error("Boa proxy trap: Symbol.toStringTag");
+  }
+}
+
+function encode(run: (ctx: WebGL2RenderingContext) => void): Uint8Array {
+  bridge.execs.length = 0;
+  const ctx = context();
+  run(ctx);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+  return bridge.execs[0];
+}
+
+/** The bytes a typed array views, which is what a Boa proxy hands the bridge. */
+function viewOf(view: ArrayBufferView): Uint8Array {
+  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+}
+
+function webgl1Context(): WebGLRenderingContext {
+  const ctx = makeWebGLContext({ _id: 2, width: 4, height: 4 }, "webgl", {});
+  if (!(ctx instanceof WebGLRenderingContext)) throw new Error("context creation failed");
+  return ctx;
+}
+
+let win: ShimWindow;
+let savedEvent: PropertyDescriptor | undefined;
+let savedProgressEvent: PropertyDescriptor | undefined;
+
+beforeEach(() => {
+  savedEvent = Object.getOwnPropertyDescriptor(globalThis, "Event");
+  savedProgressEvent = Object.getOwnPropertyDescriptor(globalThis, "ProgressEvent");
+  Reflect.set(globalThis, "Event", KsEvent);
+  Reflect.set(globalThis, "ProgressEvent", KsProgressEvent);
+  win = installWindow({} as DocumentImpl).window;
+
+  bridge.unwrap = undefined;
+  bridge.write = undefined;
+  bridge.copy = undefined;
+  bridge.texImage2DBoa = undefined;
+  bridge.texSubImage2DBoa = undefined;
+  bridge.decodeImageBytes = undefined;
+  bridge.canvasPixels = new Uint8Array(0);
+  bridge.clearedCanvasIds.length = 0;
+  bridge.execs.length = 0;
+  bridge.readPixels = new Uint8Array(0);
+  bridge.bufferSubData = new Uint8Array(0);
+  bridge.bufferSubDataLengths.length = 0;
+  bridge.uniformUiv.length = 0;
+  bridge.copyTexSubImage3D.length = 0;
+  bridge.bindings.clear();
+  bridge.createIds.length = 0;
+  bridge.nextObjectId = 1;
+  bridge.binding = undefined;
+  bridge.presents = 0;
+  bridge.resizes.length = 0;
+  bridge.getVertexAttrib = undefined;
+  bridge.getVertexAttribOffset = undefined;
+  bridge.getUniform = undefined;
+  bridge.execRc = 0;
+  bridge.presentRc = 0;
+  bridge.endFrames = 0;
+  bridge.attachment = { name: 0, type: 0 };
+  boaStores.length = 0;
+  boaTraps = 0;
+  copyCalls = 0;
+  copyFailures = 0;
+});
+
+afterEach(() => {
+  if (savedEvent) Object.defineProperty(globalThis, "Event", savedEvent);
+  else Reflect.deleteProperty(globalThis, "Event");
+  if (savedProgressEvent) Object.defineProperty(globalThis, "ProgressEvent", savedProgressEvent);
+  else Reflect.deleteProperty(globalThis, "ProgressEvent");
+  vi.restoreAllMocks();
+});
+
+const progressEventCtor = (): typeof KsProgressEvent => win.ProgressEvent as typeof KsProgressEvent;
+
+it("constructs a ProgressEvent from its init dictionary", () => {
+  const ctor = progressEventCtor();
+  const event = new ctor("progress", { lengthComputable: true, loaded: 50, total: 100 });
+  expect(event).toBeInstanceOf(win.Event);
+  expect(event.type).toBe("progress");
+  expect(event.lengthComputable).toBe(true);
+  expect(event.loaded).toBe(50);
+  expect(event.total).toBe(100);
+});
+
+it("defaults a ProgressEvent to a zero-length transfer", () => {
+  const ctor = progressEventCtor();
+  const event = new ctor("progress");
+  expect(event.lengthComputable).toBe(false);
+  expect(event.loaded).toBe(0);
+  expect(event.total).toBe(0);
+});
+
+it("clamps negative and fractional ProgressEvent counts", () => {
+  const ctor = progressEventCtor();
+  const event = new ctor("progress", { loaded: -4, total: 2.9 });
+  expect(event.loaded).toBe(0);
+  expect(event.total).toBe(2);
+});
+
+it("uploads a Boa Uint8Array proxy's exact bytes with bufferData", () => {
+  const store = new Uint8Array([1, 2, 3, 4]);
+  const proxy = new BoaBuffer(store, "Uint8Array");
+  unwrapTo(store, proxy);
+  const ctx = context();
+
+  ctx.bufferData(34962, proxy);
+  ctx.flush();
+
+  expect(bridge.execs).toHaveLength(1);
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.BUFFER_DATA);
+  expect(view.getUint32(1, true)).toBe(34962);
+  expect(view.getUint32(5, true)).toBe(4);
+  expect([...bytes.subarray(9, 13)]).toEqual([1, 2, 3, 4]);
+});
+
+it("reads a Boa Float32Array proxy without a per-element loop with uniformMatrix4fv", () => {
+  const floats = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  const store = new Uint8Array(floats.buffer, floats.byteOffset, floats.byteLength);
+  const proxy = new BoaBuffer(store, "Float32Array");
+  unwrapTo(store, proxy);
+  const ctx = context();
+
+  ctx.uniformMatrix4fv({}, false, proxy);
+  ctx.flush();
+
+  expect(bridge.execs).toHaveLength(1);
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.UNIFORM_MATRIX4FV);
+  expect(view.getInt32(1, true)).toBe(-1);
+  expect(bytes[5]).toBe(0);
+  expect(view.getUint32(6, true)).toBe(16);
+  expect([...bytes.subarray(10)]).toEqual([...store]);
+});
+
+it("copies a Boa matrix into the command buffer with no proxy trap and identical bytes", () => {
+  const floats = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  const proxy = new OpaqueBoaArray(viewOf(floats), 4, WEBGL_BOA_COPY_KIND.FLOAT32);
+  bridge.copy = copyBoa;
+
+  const direct = encode((ctx) => ctx.uniformMatrix4fv({}, false, proxy));
+  const plain = encode((ctx) => ctx.uniformMatrix4fv({}, false, floats));
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(1);
+  const view = new DataView(direct.buffer, direct.byteOffset, direct.byteLength);
+  expect(direct[0]).toBe(WEBGL_CMD_OP.UNIFORM_MATRIX4FV);
+  expect(view.getInt32(1, true)).toBe(-1);
+  expect(direct[5]).toBe(0);
+  expect(view.getUint32(6, true)).toBe(16);
+  expect([...direct.subarray(10)]).toEqual([...viewOf(floats)]);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("copies a Boa vector sub-range with no proxy trap and identical bytes", () => {
+  const floats = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  const proxy = new OpaqueBoaArray(viewOf(floats), 4, WEBGL_BOA_COPY_KIND.FLOAT32);
+  bridge.copy = copyBoa;
+
+  const direct = encode((ctx) => ctx.uniform3fv({}, proxy, 1, 3));
+  const plain = encode((ctx) => ctx.uniform3fv({}, floats, 1, 3));
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(1);
+  expect(direct[0]).toBe(WEBGL_CMD_OP.UNIFORM3FV);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("copies a Boa Int32Array uniform with no proxy trap and identical bytes", () => {
+  const ints = new Int32Array([-1, 2, -3, 4]);
+  const proxy = new OpaqueBoaArray(viewOf(ints), 4, WEBGL_BOA_COPY_KIND.INT32);
+  bridge.copy = copyBoa;
+
+  const direct = encode((ctx) => ctx.uniform1iv({}, proxy));
+  const plain = encode((ctx) => ctx.uniform1iv({}, ints));
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(1);
+  expect(direct[0]).toBe(WEBGL_CMD_OP.UNIFORM1IV);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("copies Boa buffer bytes with no proxy trap and identical bytes", () => {
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+  const proxy = new OpaqueBoaArray(bytes, 1, WEBGL_BOA_COPY_KIND.BYTES);
+  bridge.copy = copyBoa;
+
+  const direct = encode((ctx) => ctx.bufferData(34962, proxy));
+  const plain = encode((ctx) => ctx.bufferData(34962, bytes));
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(1);
+  expect(direct[0]).toBe(WEBGL_CMD_OP.BUFFER_DATA);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("copies Boa bufferSubData bytes with no proxy trap and identical bytes", () => {
+  const bytes = new Uint8Array([9, 8, 7]);
+  const proxy = new OpaqueBoaArray(bytes, 1, WEBGL_BOA_COPY_KIND.BYTES);
+  bridge.copy = copyBoa;
+
+  const direct = encode((ctx) => ctx.bufferSubData(34962, 4, proxy));
+  const plain = encode((ctx) => ctx.bufferSubData(34962, 4, bytes));
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(1);
+  expect(direct[0]).toBe(WEBGL_CMD_OP.BUFFER_SUB_DATA);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("copies a Boa Uint32Array uniform into the bridge with no proxy trap", () => {
+  const uints = new Uint32Array([7, 8, 9, 10]);
+  const proxy = new OpaqueBoaArray(viewOf(uints), 4, WEBGL_BOA_COPY_KIND.UINT32);
+  bridge.copy = copyBoa;
+  const ctx = context();
+
+  ctx.uniform1uiv({}, proxy);
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(1);
+  expect(bridge.uniformUiv).toHaveLength(1);
+  expect(bridge.uniformUiv[0].components).toBe(1);
+  expect([...bridge.uniformUiv[0].values]).toEqual([7, 8, 9, 10]);
+});
+
+it("grows the command buffer once when the Boa copy reports it needs room", () => {
+  const floats = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+  const proxy = new OpaqueBoaArray(viewOf(floats), 4, WEBGL_BOA_COPY_KIND.FLOAT32);
+  bridge.copy = copyBoa;
+  copyFailures = 1;
+
+  const direct = encode((ctx) => ctx.uniformMatrix4fv({}, false, proxy));
+  const plain = encode((ctx) => ctx.uniformMatrix4fv({}, false, floats));
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(2);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("retries a Boa copy after the command buffer reallocates", () => {
+  const fill = new Uint8Array(4030);
+  const bytes = new Uint8Array(5000).map((_, index) => index & 0xff);
+  const proxy = new OpaqueBoaArray(bytes, 1, WEBGL_BOA_COPY_KIND.BYTES);
+  bridge.copy = copyBoa;
+  copyFailures = 1;
+
+  const direct = encode((ctx) => {
+    ctx.bufferData(34962, fill);
+    ctx.bufferData(34963, proxy);
+  });
+  const plain = encode((ctx) => {
+    ctx.bufferData(34962, fill);
+    ctx.bufferData(34963, bytes);
+  });
+
+  expect(boaTraps).toBe(0);
+  expect(copyCalls).toBe(2);
+  expect(direct.length).toBe(4039 + 9 + 5000);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("falls back to the JavaScript path when the Boa copy rejects the value", () => {
+  bridge.copy = copyBoa;
+  const arrayLike = { length: 3, 0: 1, 1: 2, 2: 3 };
+
+  const direct = encode((ctx) => ctx.uniform3fv({}, arrayLike));
+  const plain = encode((ctx) => ctx.uniform3fv({}, new Float32Array([1, 2, 3])));
+
+  expect(copyCalls).toBe(1);
+  expect(direct[0]).toBe(WEBGL_CMD_OP.UNIFORM3FV);
+  expect([...direct]).toEqual([...plain]);
+});
+
+it("writes readPixels bytes into a Boa proxy's backing store", () => {
+  const store = new Uint8Array(8);
+  const proxy = new BoaBuffer(store, "Uint8Array");
+  unwrapTo(store, proxy);
+  writeTo(store, proxy);
+  bridge.readPixels = new Uint8Array([9, 8, 7, 6]);
+  const ctx = context();
+
+  ctx.readPixels(0, 0, 2, 2, 6408, 5121, proxy, 1);
+
+  expect([...store]).toEqual([0, 9, 8, 7, 6, 0, 0, 0]);
+});
+
+it("writes getBufferSubData bytes into a Boa proxy's backing store", () => {
+  const store = new Uint8Array(8);
+  const proxy = new BoaBuffer(store, "Uint8Array");
+  unwrapTo(store, proxy);
+  writeTo(store, proxy);
+  bridge.bufferSubData = new Uint8Array([5, 6, 7]);
+  const ctx = context();
+
+  ctx.getBufferSubData(34962, 0, proxy, 2, 3);
+
+  expect(bridge.bufferSubDataLengths).toEqual([3]);
+  expect([...store]).toEqual([0, 0, 5, 6, 7, 0, 0, 0]);
+});
+
+it("does not throw when readPixels has no write bridge", () => {
+  const store = new Uint8Array(4);
+  const proxy = new BoaBuffer(store, "Uint8Array");
+  unwrapTo(store, proxy);
+  bridge.readPixels = new Uint8Array([1, 2, 3, 4]);
+  const ctx = context();
+
+  expect(() => ctx.readPixels(0, 0, 2, 2, 6408, 5121, proxy, 0)).not.toThrow();
+  expect([...store]).toEqual([0, 0, 0, 0]);
+});
+
+const WEBGL2_ONLY_METHODS = [
+  "texStorage2D",
+  "texStorage3D",
+  "createVertexArray",
+  "bindVertexArray",
+  "deleteVertexArray",
+  "isVertexArray",
+  "getIndexedParameter",
+  "drawBuffers",
+  "drawArraysInstanced",
+  "drawElementsInstanced",
+  "vertexAttribDivisor",
+  "copyTexSubImage3D",
+  "texImage3D",
+  "createSampler",
+  "createQuery",
+  "fenceSync",
+  "getBufferSubData",
+  "copyBufferSubData",
+  "drawRangeElements",
+  "blitFramebuffer",
+  "uniformBlockBinding",
+  "getUniformBlockIndex",
+  "getActiveUniforms",
+  "vertexAttribIPointer",
+  "uniform1ui",
+  "uniformMatrix2x3fv",
+  "getFragDataLocation",
+] as const;
+
+it("keeps the WebGL 2-only methods off a WebGL 1 context", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+
+  expect(gl1).toBeInstanceOf(WebGLRenderingContext);
+  expect(gl1).not.toBeInstanceOf(WebGL2RenderingContext);
+  expect(gl2).toBeInstanceOf(WebGL2RenderingContext);
+  expect(gl2).not.toBeInstanceOf(WebGLRenderingContext);
+
+  for (const name of WEBGL2_ONLY_METHODS) {
+    expect(name in gl1).toBe(false);
+    expect(Reflect.get(gl1, name)).toBeUndefined();
+    expect(typeof Reflect.get(gl2, name)).toBe("function");
+  }
+
+  // The methods both versions share stay reachable on both.
+  expect(typeof gl1.drawArrays).toBe("function");
+  expect(typeof gl2.drawArrays).toBe("function");
+  expect(typeof gl1.getParameter).toBe("function");
+  expect(typeof gl2.getParameter).toBe("function");
+});
+
+type VertexArrayObjectExtension = {
+  createVertexArrayOES(): object | null;
+  bindVertexArrayOES(array: unknown): void;
+};
+
+type InstancedArraysExtension = {
+  drawArraysInstancedANGLE(mode: number, first: number, count: number, instances: number): void;
+};
+
+type DrawBuffersExtension = {
+  drawBuffersWEBGL(buffers: ArrayLike<number>): void;
+};
+
+function extension<T>(gl: WebGLRenderingContext, name: string): T {
+  const ext = gl.getExtension(name);
+  if (ext === null) throw new Error(`missing ${name}`);
+  return ext as T;
+}
+
+// The context classes install their constants at runtime, so the class type does not declare them.
+function constant(gl: WebGLRenderingContext | WebGL2RenderingContext, name: string): number {
+  const value = Reflect.get(gl, name);
+  if (typeof value !== "number") throw new Error(`missing ${name}`);
+  return value;
+}
+
+it("runs the WebGL 1 vertex array and instancing extensions", () => {
+  const gl1 = webgl1Context();
+  const vaoExt = extension<VertexArrayObjectExtension>(gl1, "OES_vertex_array_object");
+  const instancedExt = extension<InstancedArraysExtension>(gl1, "ANGLE_instanced_arrays");
+  const drawBuffersExt = extension<DrawBuffersExtension>(gl1, "WEBGL_draw_buffers");
+
+  const vao = vaoExt.createVertexArrayOES();
+  expect(vao).not.toBeNull();
+  vaoExt.bindVertexArrayOES(vao);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.BIND_VERTEX_ARRAY);
+
+  bridge.execs.length = 0;
+  instancedExt.drawArraysInstancedANGLE(4, 0, 3, 2);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.DRAW_ARRAYS_INSTANCED);
+
+  bridge.execs.length = 0;
+  drawBuffersExt.drawBuffersWEBGL([0x8ce0]);
+  gl1.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.DRAW_BUFFERS);
+});
+
+it("answers the float color buffer extensions per WebGL version", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+
+  const colorBufferFloat = gl1.getExtension("WEBGL_color_buffer_float") as Record<
+    string,
+    number
+  > | null;
+  if (!colorBufferFloat) throw new Error("missing WEBGL_color_buffer_float");
+  expect(colorBufferFloat.RGBA32F_EXT).toBe(0x8814);
+  expect(colorBufferFloat.RGB32F_EXT).toBe(0x8815);
+  expect(colorBufferFloat.FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT).toBe(0x8211);
+  expect(colorBufferFloat.UNSIGNED_NORMALIZED_EXT).toBe(0x8c17);
+
+  // WebGL 2 keeps only the EXT_color_buffer_float spelling of the same capability.
+  expect(gl2.getExtension("WEBGL_color_buffer_float")).toBeNull();
+  expect(gl2.getExtension("EXT_color_buffer_float")).not.toBeNull();
+  expect(gl1.getSupportedExtensions()).toContain("WEBGL_color_buffer_float");
+  expect(gl2.getSupportedExtensions()).not.toContain("WEBGL_color_buffer_float");
+
+  expect(gl1.getExtension("EXT_float_blend")).not.toBeNull();
+  expect(gl2.getExtension("EXT_float_blend")).not.toBeNull();
+});
+
+it("reports fresh clear, blend and depth-range state from getParameter", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+  const colorClear = constant(gl1, "COLOR_CLEAR_VALUE");
+  const blendColor = constant(gl1, "BLEND_COLOR");
+  const depthRange = constant(gl1, "DEPTH_RANGE");
+
+  expect(gl1.getParameter(colorClear)).toEqual(new Float32Array([0, 0, 0, 0]));
+  expect(gl1.getParameter(blendColor)).toEqual(new Float32Array([0, 0, 0, 0]));
+  expect(gl1.getParameter(depthRange)).toEqual(new Float32Array([0, 1]));
+  expect(gl2.getParameter(constant(gl2, "COLOR_CLEAR_VALUE"))).toEqual(
+    new Float32Array([0, 0, 0, 0]),
+  );
+
+  gl1.clearColor(0.25, 0.5, 0.75, 1);
+  gl1.blendColor(0.5, 0.25, 0.125, 0.75);
+  gl1.depthRange(0.25, 0.5);
+  expect(gl1.getParameter(colorClear)).toEqual(new Float32Array([0.25, 0.5, 0.75, 1]));
+  expect(gl1.getParameter(blendColor)).toEqual(new Float32Array([0.5, 0.25, 0.125, 0.75]));
+  expect(gl1.getParameter(depthRange)).toEqual(new Float32Array([0.25, 0.5]));
+});
+
+it("copies a framebuffer region into a 3D texture through the bridge", () => {
+  const gl2 = context();
+
+  gl2.copyTexSubImage3D(0x806f, 1, 2, 3, 4, 5, 6, 7, 8);
+
+  expect(bridge.copyTexSubImage3D).toEqual([[0x806f, 1, 2, 3, 4, 5, 6, 7, 8]]);
+});
+
+it("reports default-block uniform values instead of null", () => {
+  const gl2 = context();
+  const offset = constant(gl2, "UNIFORM_OFFSET");
+  const blockIndex = constant(gl2, "UNIFORM_BLOCK_INDEX");
+  const arrayStride = constant(gl2, "UNIFORM_ARRAY_STRIDE");
+  const matrixStride = constant(gl2, "UNIFORM_MATRIX_STRIDE");
+  const rowMajor = constant(gl2, "UNIFORM_IS_ROW_MAJOR");
+
+  expect(gl2.getActiveUniforms(null, [0, 1], offset)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(null, [0, 1], blockIndex)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(null, [0, 1], arrayStride)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(null, [0, 1], matrixStride)).toEqual([-1, -1]);
+  expect(gl2.getActiveUniforms(null, [0, 1], rowMajor)).toEqual([false, false]);
+
+  const activeUniforms = constant(gl2, "UNIFORM_BLOCK_ACTIVE_UNIFORMS");
+  const dataSize = constant(gl2, "UNIFORM_BLOCK_DATA_SIZE");
+  const binding = constant(gl2, "UNIFORM_BLOCK_BINDING");
+  const indices = constant(gl2, "UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES");
+  const vertexShader = constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER");
+  const fragmentShader = constant(gl2, "UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER");
+
+  expect(gl2.getActiveUniformBlockParameter(null, 0, activeUniforms)).toBe(0);
+  expect(gl2.getActiveUniformBlockParameter(null, 0, dataSize)).toBe(0);
+  expect(gl2.getActiveUniformBlockParameter(null, 0, binding)).toBe(0);
+  expect(gl2.getActiveUniformBlockParameter(null, 0, indices)).toEqual(new Uint32Array(0));
+  expect(gl2.getActiveUniformBlockParameter(null, 0, vertexShader)).toBe(true);
+  expect(gl2.getActiveUniformBlockParameter(null, 0, fragmentShader)).toBe(true);
+});
+
+it("registers a live context with the Boa fast path and answers its callbacks", () => {
+  const ctx = context();
+  const binding = bridge.binding;
+  if (!binding) throw new Error("webglBindFastPath was not called");
+  expect(binding.gl).toBe(ctx);
+  expect(binding.nodeId).toBe(1);
+
+  ctx.enable(3042);
+  expect(bridge.execs).toHaveLength(0);
+  binding.flush();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.ENABLE);
+
+  const location = ctx.getUniformLocation({}, "u");
+  expect(binding.extractHandle(location)).toBe((1 << 28) | 0);
+  expect(binding.extractHandle({})).toBe(-2);
+  expect(binding.extractHandle(null)).toBe(-1);
+  expect(binding.extractHandle(undefined)).toBe(-1);
+
+  vi.useFakeTimers();
+  try {
+    binding.markDrawn();
+    binding.markDrawn();
+    expect(bridge.presents).toBe(0);
+    vi.advanceTimersByTime(1000);
+    expect(bridge.presents).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("encodes every wrapper kind the fast path binds", () => {
+  const ctx = context();
+  const binding = bridge.binding;
+  if (!binding) throw new Error("webglBindFastPath was not called");
+
+  const program = ctx.createProgram();
+  const buffer = ctx.createBuffer();
+  const texture = ctx.createTexture();
+  const vao = ctx.createVertexArray();
+  if (!program || !buffer || !texture || !vao) throw new Error("object creation failed");
+
+  const [programId, bufferId, textureId, vaoId] = bridge.createIds;
+  expect(binding.extractHandle(program)).toBe((2 << 28) | programId);
+  expect(binding.extractHandle(buffer)).toBe((3 << 28) | bufferId);
+  expect(binding.extractHandle(texture)).toBe((4 << 28) | textureId);
+  expect(binding.extractHandle(vao)).toBe((5 << 28) | vaoId);
+});
+
+it("answers binding queries from Rust when the fast path changed them", () => {
+  const ctx = context();
+  const program = ctx.createProgram();
+  const other = ctx.createProgram();
+  const buffer = ctx.createBuffer();
+  const elementBuffer = ctx.createBuffer();
+  const texture = ctx.createTexture();
+  const cube = ctx.createTexture();
+  const vao = ctx.createVertexArray();
+  if (!program || !other || !buffer || !elementBuffer || !texture || !cube || !vao) {
+    throw new Error("object creation failed");
+  }
+  const [, otherId, bufferId, elementBufferId, textureId, cubeId, vaoId] = bridge.createIds;
+
+  const currentProgram = constant(ctx, "CURRENT_PROGRAM");
+  const arrayBuffer = constant(ctx, "ARRAY_BUFFER_BINDING");
+  const elementArrayBuffer = constant(ctx, "ELEMENT_ARRAY_BUFFER_BINDING");
+  const activeTexture = constant(ctx, "ACTIVE_TEXTURE");
+  const texture2d = constant(ctx, "TEXTURE_BINDING_2D");
+  const textureCube = constant(ctx, "TEXTURE_BINDING_CUBE_MAP");
+  const vertexArray = constant(ctx, "VERTEX_ARRAY_BINDING");
+  const texture0 = constant(ctx, "TEXTURE0");
+
+  // State the shim never saw: only Rust applied these bindings.
+  bridge.bindings.set(currentProgram, otherId);
+  bridge.bindings.set(arrayBuffer, bufferId);
+  bridge.bindings.set(elementArrayBuffer, elementBufferId);
+  bridge.bindings.set(activeTexture, texture0 + 2);
+  bridge.bindings.set(texture2d, textureId);
+  bridge.bindings.set(textureCube, cubeId);
+  bridge.bindings.set(vertexArray, vaoId);
+
+  expect(ctx.getParameter(currentProgram)).toBe(other);
+  expect(ctx.getParameter(currentProgram)).not.toBe(program);
+  expect(ctx.getParameter(arrayBuffer)).toBe(buffer);
+  expect(ctx.getParameter(elementArrayBuffer)).toBe(elementBuffer);
+  expect(ctx.getParameter(activeTexture)).toBe(texture0 + 2);
+  expect(ctx.getParameter(texture2d)).toBe(texture);
+  expect(ctx.getParameter(textureCube)).toBe(cube);
+  expect(ctx.getParameter(vertexArray)).toBe(vao);
+
+  // A deleted wrapper no longer maps from its stale GL name.
+  ctx.deleteProgram(other);
+  expect(bridge.bindings.get(currentProgram)).toBe(otherId);
+  expect(ctx.getParameter(currentProgram)).toBeNull();
+});
+
+it("answers vertex attribute queries from Rust when the fast path changed them", () => {
+  const ctx = context();
+  const buffer = ctx.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  const bufferId = bridge.createIds[0];
+
+  const bufferBinding = constant(ctx, "VERTEX_ATTRIB_ARRAY_BUFFER_BINDING");
+  const current = constant(ctx, "CURRENT_VERTEX_ATTRIB");
+  const size = constant(ctx, "VERTEX_ATTRIB_ARRAY_SIZE");
+  const normalized = constant(ctx, "VERTEX_ATTRIB_ARRAY_NORMALIZED");
+
+  bridge.getVertexAttrib = (_nodeId, _index, pname) => {
+    if (pname === bufferBinding) return bufferId;
+    if (pname === current) return new Float32Array([0.25, 0.5, 0.75, 1]);
+    if (pname === size) return 3;
+    if (pname === normalized) return true;
+    return null;
+  };
+
+  // The binding maps Rust's GL name back to the live wrapper, not the stale shadow.
+  expect(ctx.getVertexAttrib(0, bufferBinding)).toBe(buffer);
+  expect(ctx.getVertexAttrib(0, current)).toEqual(new Float32Array([0.25, 0.5, 0.75, 1]));
+  expect(ctx.getVertexAttrib(0, size)).toBe(3);
+  expect(ctx.getVertexAttrib(0, normalized)).toBe(true);
+});
+
+it("maps a missing or stale vertex attribute buffer binding to null", () => {
+  const ctx = context();
+  const bufferBinding = constant(ctx, "VERTEX_ATTRIB_ARRAY_BUFFER_BINDING");
+
+  bridge.getVertexAttrib = () => 0;
+  expect(ctx.getVertexAttrib(0, bufferBinding)).toBeNull();
+
+  bridge.getVertexAttrib = () => 99;
+  expect(ctx.getVertexAttrib(0, bufferBinding)).toBeNull();
+});
+
+it("wraps a plain current vertex attribute list as Float32Array", () => {
+  const ctx = context();
+  const current = constant(ctx, "CURRENT_VERTEX_ATTRIB");
+  bridge.getVertexAttrib = () => [1, 2, 3, 4];
+
+  const value = ctx.getVertexAttrib(0, current);
+  expect(value).toBeInstanceOf(Float32Array);
+  expect(value).toEqual(new Float32Array([1, 2, 3, 4]));
+});
+
+it("answers vertex attribute offsets from Rust", () => {
+  const ctx = context();
+  const pointer = constant(ctx, "VERTEX_ATTRIB_ARRAY_POINTER");
+  bridge.getVertexAttribOffset = (_nodeId, index, pname) => (pname === pointer ? index * 4 : 0);
+
+  expect(ctx.getVertexAttribOffset(2, pointer)).toBe(8);
+  expect(ctx.getVertexAttribOffset(0, pointer)).toBe(0);
+});
+
+it("queues vertexAttribPointer calls without flushing the bridge", () => {
+  const ctx = context();
+  const buffer = ctx.createBuffer();
+  if (!buffer) throw new Error("buffer creation failed");
+  ctx.bindBuffer(constant(ctx, "ARRAY_BUFFER"), buffer);
+  const type = constant(ctx, "FLOAT");
+
+  for (let index = 0; index < 50; index += 1) {
+    ctx.vertexAttribPointer(index % 16, 3, type, false, 0, 0);
+  }
+  expect(bridge.execs).toHaveLength(0);
+
+  // Without a Rust readback the shadow binding still answers the attribute query.
+  expect(ctx.getVertexAttrib(0, constant(ctx, "VERTEX_ATTRIB_ARRAY_BUFFER_BINDING"))).toBe(buffer);
+  expect(bridge.execs).toHaveLength(0);
+
+  ctx.drawArrays(constant(ctx, "TRIANGLES"), 0, 3);
+  expect(bridge.execs).toHaveLength(0);
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+});
+
+it("reads uniform values from Rust for a live program and location", () => {
+  const ctx = context();
+  const program = ctx.createProgram();
+  const location = ctx.getUniformLocation(program, "u");
+  if (!program || !location) throw new Error("uniform setup failed");
+  const programId = bridge.createIds[0];
+
+  bridge.getUniform = (_nodeId, prog, loc) => {
+    if (prog !== programId || loc !== 0) return null;
+    return new Float32Array([1, 2, 3, 4]);
+  };
+  expect(ctx.getUniform(program, location)).toEqual(new Float32Array([1, 2, 3, 4]));
+
+  bridge.getUniform = () => new Int32Array([1, 0, 1, 0]);
+  expect(ctx.getUniform(program, location)).toEqual(new Int32Array([1, 0, 1, 0]));
+});
+
+it("returns null for a uniform read on a foreign program or location", () => {
+  const ctx = context();
+  const program = ctx.createProgram();
+  const location = ctx.getUniformLocation(program, "u");
+  if (!program || !location) throw new Error("uniform setup failed");
+
+  let calls = 0;
+  bridge.getUniform = () => {
+    calls += 1;
+    return new Float32Array([1, 2, 3, 4]);
+  };
+
+  expect(ctx.getUniform({}, location)).toBeNull();
+  expect(ctx.getUniform(program, {})).toBeNull();
+  expect(calls).toBe(0);
+});
+
+it("falls back to the shadow attribute state without a Rust query", () => {
+  const ctx = context();
+  const size = constant(ctx, "VERTEX_ATTRIB_ARRAY_SIZE");
+  const pointer = constant(ctx, "VERTEX_ATTRIB_ARRAY_POINTER");
+  const current = constant(ctx, "CURRENT_VERTEX_ATTRIB");
+
+  expect(ctx.getVertexAttrib(0, size)).toBe(4);
+  expect(ctx.getVertexAttrib(0, current)).toEqual(new Float32Array([0, 0, 0, 1]));
+  expect(ctx.getVertexAttribOffset(0, pointer)).toBe(0);
+  expect(ctx.getUniform({}, {})).toBeNull();
+});
+
+it("ignores out-of-range vertex attribute indexes without allocating shadow state", () => {
+  const ctx = context();
+  const current = constant(ctx, "CURRENT_VERTEX_ATTRIB");
+  const type = constant(ctx, "FLOAT");
+
+  expect(() => ctx.vertexAttrib4f(1e9, 0, 0, 0, 1)).not.toThrow();
+  expect(() => ctx.vertexAttrib4f(-1, 0, 0, 0, 1)).not.toThrow();
+  expect(() => ctx.vertexAttribPointer(1e9, 4, type, false, 0, 0)).not.toThrow();
+  // The out-of-range commands still reach Rust, which latches INVALID_VALUE there.
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+
+  // Negative control: index 15 is the last valid attribute and keeps its shadow record.
+  ctx.vertexAttrib4f(15, 1, 2, 3, 4);
+  expect(ctx.getVertexAttrib(15, current)).toEqual(new Float32Array([1, 2, 3, 4]));
+  expect(ctx.getVertexAttrib(0, current)).toEqual(new Float32Array([0, 0, 0, 1]));
+  // 16 is the first invalid index: it never grows the shadow array either.
+  expect(ctx.getVertexAttrib(16, current)).toBeNull();
+  expect(ctx.getVertexAttrib(1e9, current)).toBeNull();
+});
+
+// A canvas host that records the context events the shim dispatches at it.
+function canvasWithEvents(id: number): {
+  canvas: { _id: number; width: number; height: number; dispatchEvent: (e: unknown) => boolean };
+  events: string[];
+} {
+  const events: string[] = [];
+  return {
+    events,
+    canvas: {
+      _id: id,
+      width: 4,
+      height: 4,
+      dispatchEvent: (event: unknown) => {
+        events.push((event as { type: string }).type);
+        return true;
+      },
+    },
+  };
+}
+
+it("reports a lost context when webglExec says Rust dropped it", () => {
+  const { canvas, events } = canvasWithEvents(7);
+  const ctx = makeWebGLContext(canvas, "webgl2", {});
+  if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
+
+  bridge.execRc = -3;
+  ctx.drawArrays(constant(ctx, "TRIANGLES"), 0, 3);
+  ctx.flush();
+
+  expect(events).toEqual(["webglcontextlost"]);
+  expect(ctx.isContextLost()).toBe(true);
+  expect(ctx.getError()).toBe(constant(ctx, "CONTEXT_LOST_WEBGL"));
+  expect(ctx.getError()).toBe(constant(ctx, "NO_ERROR"));
+});
+
+it("reports a lost context when webglPresent says Rust dropped it", () => {
+  const { canvas, events } = canvasWithEvents(8);
+  const ctx = makeWebGLContext(canvas, "webgl2", {});
+  if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
+
+  bridge.presentRc = -3;
+  ctx.__ksPresent();
+
+  expect(events).toEqual(["webglcontextlost"]);
+  expect(ctx.isContextLost()).toBe(true);
+  expect(ctx.getError()).toBe(constant(ctx, "CONTEXT_LOST_WEBGL"));
+  expect(ctx.getError()).toBe(constant(ctx, "NO_ERROR"));
+});
+
+it("evicts a deleted buffer and texture from live tracking", () => {
+  const ctx = context();
+  const buffer = ctx.createBuffer();
+  const texture = ctx.createTexture();
+  if (!buffer || !texture) throw new Error("object creation failed");
+  expect(ctx.isBuffer(buffer)).toBe(true);
+  expect(ctx.isTexture(texture)).toBe(true);
+
+  ctx.deleteBuffer(buffer);
+  ctx.deleteTexture(texture);
+
+  expect(ctx.isBuffer(buffer)).toBe(false);
+  expect(ctx.isTexture(texture)).toBe(false);
+});
+
+it("returns the attached texture or renderbuffer for FRAMEBUFFER_ATTACHMENT_OBJECT_NAME", () => {
+  const ctx = context();
+  const texture = ctx.createTexture();
+  const renderbuffer = ctx.createRenderbuffer();
+  if (!texture || !renderbuffer) throw new Error("object creation failed");
+  const [textureName, renderbufferName] = bridge.createIds;
+  const target = constant(ctx, "FRAMEBUFFER");
+  const attachment = constant(ctx, "COLOR_ATTACHMENT0");
+  const pname = constant(ctx, "FRAMEBUFFER_ATTACHMENT_OBJECT_NAME");
+  const read = () => ctx.getFramebufferAttachmentParameter(target, attachment, pname);
+
+  bridge.attachment = { name: textureName, type: constant(ctx, "TEXTURE") };
+  expect(read()).toBe(texture);
+
+  bridge.attachment = { name: renderbufferName, type: constant(ctx, "RENDERBUFFER") };
+  expect(read()).toBe(renderbuffer);
+
+  // Negative control: an unattached slot reports handle 0, which is null, never a wrapper.
+  bridge.attachment = { name: 0, type: constant(ctx, "TEXTURE") };
+  expect(read()).toBeNull();
+});
+
+it("uploads an ImageBitmap's pixels through texImage2D instead of dropping them", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const bitmap = {
+    width: 2,
+    height: 2,
+    close() {},
+    get [Symbol.toStringTag](): string {
+      return "ImageBitmap";
+    },
+  };
+  const drawn: unknown[] = [];
+  const scratch = {
+    _id: 91,
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      drawImage: (source: unknown) => drawn.push(source),
+      getImageData: (_x: number, _y: number, w: number, h: number) => {
+        const data = new Uint8ClampedArray(w * h * 4);
+        data.fill(200);
+        return { width: w, height: h, data };
+      },
+    }),
+  };
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Reflect.set(globalThis, "document", {
+    createElement: (tag: string) => (tag === "canvas" ? scratch : null),
+  });
+  try {
+    gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, bitmap);
+    gl.flush();
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "document", saved);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+
+  expect(drawn).toEqual([bitmap]);
+  expect(bridge.execs).toHaveLength(1);
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.TEX_IMAGE_2D);
+  expect(view.getInt32(13, true)).toBe(2);
+  expect(view.getInt32(17, true)).toBe(2);
+  expect(bytes[29]).toBe(1);
+  expect(view.getUint32(30, true)).toBe(16);
+  expect([...bytes.subarray(34)]).toEqual(new Array(16).fill(200));
+});
+
+it("does not treat a plain {width, height, close} object as an ImageBitmap", () => {
+  const gl = context();
+  gl.texImage2D(
+    constant(gl, "TEXTURE_2D"),
+    0,
+    constant(gl, "RGBA"),
+    constant(gl, "RGBA"),
+    constant(gl, "UNSIGNED_BYTE"),
+    { width: 2, height: 2, close() {} },
+  );
+  gl.flush();
+
+  const bytes = bridge.execs[0];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  expect(bytes[0]).toBe(WEBGL_CMD_OP.TEX_IMAGE_2D);
+  expect(view.getInt32(13, true)).toBe(0);
+  expect(view.getInt32(17, true)).toBe(0);
+  expect(bytes[29]).toBe(0);
+});
+
+it("matches extension names case-insensitively and scopes them by WebGL version", () => {
+  const gl1 = webgl1Context();
+  const gl2 = context();
+
+  const half = gl1.getExtension("oes_texture_half_float") as Record<string, number> | null;
+  if (!half) throw new Error("missing OES_texture_half_float");
+  expect(half.HALF_FLOAT_OES).toBe(0x8d61);
+  expect(gl1.getExtension("OES_texture_half_float")).toBe(half);
+  expect(gl2.getExtension("oes_texture_half_float")).toBeNull();
+
+  expect(gl1.getExtension("EXT_color_buffer_float")).toBeNull();
+  expect(gl2.getExtension("EXT_color_buffer_float")).not.toBeNull();
+
+  // WebGL 2 promotes these to core, so it must not advertise or return them.
+  for (const name of [
+    "OES_vertex_array_object",
+    "ANGLE_instanced_arrays",
+    "WEBGL_draw_buffers",
+    "OES_element_index_uint",
+    "EXT_sRGB",
+    "WEBGL_depth_texture",
+  ]) {
+    expect(gl1.getExtension(name)).not.toBeNull();
+    expect(gl2.getExtension(name)).toBeNull();
+    expect(gl1.getSupportedExtensions()).toContain(name);
+    expect(gl2.getSupportedExtensions()).not.toContain(name);
+  }
+  // Canonical mixed-case names survive the case-insensitive lookup.
+  expect(gl1.getSupportedExtensions()).toContain("OES_vertex_array_object");
+});
+
+it("flushes finish() and the read hook without ending the frame", () => {
+  const ctx = context();
+  const blend = constant(ctx, "BLEND");
+
+  ctx.enable(blend);
+  ctx.finish();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.presents).toBe(0);
+  expect(bridge.endFrames).toBe(0);
+
+  // Negative control: the frame boundary still presents and ends the frame.
+  ctx.__ksPresent();
+  expect(bridge.presents).toBe(1);
+  expect(bridge.endFrames).toBe(1);
+
+  ctx.enable(blend);
+  bridge.execs.length = 0;
+  ctx.__ksFlushForRead();
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.presents).toBe(1);
+  expect(bridge.endFrames).toBe(1);
+});
+
+it("reports SHADER_TYPE and ATTACHED_SHADERS as integer enums", () => {
+  const ctx = context();
+  const vertexShader = constant(ctx, "VERTEX_SHADER");
+  const fragmentShader = constant(ctx, "FRAGMENT_SHADER");
+  const shaderType = constant(ctx, "SHADER_TYPE");
+  const attachedShaders = constant(ctx, "ATTACHED_SHADERS");
+  const vs = ctx.createShader(vertexShader);
+  const fs = ctx.createShader(fragmentShader);
+  const program = ctx.createProgram();
+  if (!vs || !fs || !program) throw new Error("object creation failed");
+
+  const reportedVs = ctx.getShaderParameter(vs, shaderType);
+  expect(reportedVs).toBe(vertexShader);
+  expect(typeof reportedVs).toBe("number");
+  expect(ctx.getShaderParameter(fs, shaderType)).toBe(fragmentShader);
+  expect(ctx.getProgramParameter(program, attachedShaders)).toBe(0);
+  ctx.attachShader(program, vs);
+  expect(ctx.getProgramParameter(program, attachedShaders)).toBe(1);
+  ctx.attachShader(program, fs);
+  expect(ctx.getProgramParameter(program, attachedShaders)).toBe(2);
+  ctx.detachShader(program, vs);
+  expect(ctx.getProgramParameter(program, attachedShaders)).toBe(1);
+
+  // Negative control: status queries still return booleans, not integers.
+  expect(ctx.getShaderParameter(vs, constant(ctx, "COMPILE_STATUS"))).toBe(false);
+  expect(ctx.getProgramParameter(program, constant(ctx, "LINK_STATUS"))).toBe(false);
+});
+
+it("resets WebGL when canvas.width or height is assigned its current value", () => {
+  const attrs = new Map<string, string>();
+  const savedGet = elementAttributes.get;
+  const savedSet = elementAttributes.set;
+  Reflect.set(elementAttributes, "get", (name: unknown) =>
+    typeof name === "string" ? (attrs.get(name) ?? null) : null,
+  );
+  Reflect.set(elementAttributes, "set", (name: unknown, value: unknown) => {
+    if (typeof name === "string") attrs.set(name, String(value));
+  });
+  try {
+    const canvas = new HTMLCanvasElement(
+      11,
+      { nodeType: 1, nodeName: "CANVAS", localName: "canvas", nodeValue: null },
+      InternalElementCtorToken,
+    );
+    canvas.width = 4;
+    canvas.height = 4;
+    const ctx = makeWebGLContext(canvas, "webgl2", {});
+    if (!ctx) throw new Error("context creation failed");
+    Object.defineProperty(canvas, "__ksWebglCtx", { value: ctx, configurable: true });
+    bridge.resizes.length = 0;
+
+    canvas.width = canvas.width;
+    expect(bridge.resizes).toEqual([[11, 4, 4]]);
+    canvas.height = canvas.height;
+    expect(bridge.resizes).toEqual([
+      [11, 4, 4],
+      [11, 4, 4],
+    ]);
+
+    // Negative control: a changed dimension also resizes the drawing buffer.
+    canvas.width = 8;
+    expect(bridge.resizes.at(-1)).toEqual([11, 8, 4]);
+  } finally {
+    Reflect.set(elementAttributes, "get", savedGet);
+    Reflect.set(elementAttributes, "set", savedSet);
+  }
+});
+
+it("keeps a 4.5 MiB texImage2D header and payload in one batch", () => {
+  const ctx = context();
+  const texture2d = constant(ctx, "TEXTURE_2D");
+  const rgba = constant(ctx, "RGBA");
+  const unsignedByte = constant(ctx, "UNSIGNED_BYTE");
+  const texture = ctx.createTexture();
+  if (!texture) throw new Error("texture creation failed");
+  const textureId = bridge.createIds[0];
+  const payload = new Uint8Array(4.5 * 1024 * 1024);
+  payload[0] = 11;
+  payload[payload.length - 1] = 22;
+
+  ctx.bindTexture(texture2d, texture);
+  ctx.texImage2D(texture2d, 0, rgba, 3, 2, 0, rgba, unsignedByte, payload);
+
+  expect(bridge.execs).toHaveLength(1);
+  const first = bridge.execs[0];
+  const firstView = new DataView(first.buffer, first.byteOffset, first.byteLength);
+  expect(first.length).toBe(9);
+  expect(first[0]).toBe(WEBGL_CMD_OP.BIND_TEXTURE);
+  expect(firstView.getUint32(1, true)).toBe(texture2d);
+  expect(firstView.getUint32(5, true)).toBe(textureId);
+
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(2);
+  const second = bridge.execs[1];
+  const secondView = new DataView(second.buffer, second.byteOffset, second.byteLength);
+  expect(second.length).toBe(34 + payload.length);
+  expect(second[0]).toBe(WEBGL_CMD_OP.TEX_IMAGE_2D);
+  expect(secondView.getUint32(1, true)).toBe(texture2d);
+  expect(secondView.getInt32(5, true)).toBe(0);
+  expect(secondView.getUint32(9, true)).toBe(rgba);
+  expect(secondView.getInt32(13, true)).toBe(3);
+  expect(secondView.getInt32(17, true)).toBe(2);
+  expect(secondView.getUint32(21, true)).toBe(rgba);
+  expect(secondView.getUint32(25, true)).toBe(unsignedByte);
+  expect(second[29]).toBe(1);
+  expect(secondView.getUint32(30, true)).toBe(payload.length);
+  expect(second[34]).toBe(11);
+  expect(second[second.length - 1]).toBe(22);
+});
+
+it("shrinks the command buffer after a large upload flushes", () => {
+  const batches: Uint8Array[] = [];
+  const cmd = new WebGlCmdBuf((bytes) => batches.push(bytes.slice()));
+  const payload = new Uint8Array(4.5 * 1024 * 1024);
+
+  cmd.texImage2D(3553, 0, 6408, 3, 2, 6408, 5121, payload);
+  expect(cmd.capacity).toBeGreaterThan(WEBGL_CMD_SHRINK_THRESHOLD);
+  cmd.flush();
+
+  expect(batches).toHaveLength(1);
+  expect(batches[0].length).toBe(34 + payload.length);
+  expect(cmd.capacity).toBe(WEBGL_CMD_INITIAL_BYTES);
+  expect(cmd.capacity).toBeLessThanOrEqual(WEBGL_CMD_SHRINK_THRESHOLD);
+});
+
+it("uploads a Boa texture directly without proxy traps and flushes queued commands first", () => {
+  const ctx = context();
+  const texture2d = constant(ctx, "TEXTURE_2D");
+  const rgba = constant(ctx, "RGBA");
+  const unsignedByte = constant(ctx, "UNSIGNED_BYTE");
+  const proxy = new OpaqueBoaArray(new Uint8Array(16), 1, WEBGL_BOA_COPY_KIND.BYTES);
+  const calls: unknown[][] = [];
+  bridge.texImage2DBoa = (...args) => {
+    calls.push(args);
+    return 1;
+  };
+
+  ctx.bindTexture(texture2d, null);
+  ctx.texImage2D(texture2d, 0, rgba, 2, 2, 0, rgba, unsignedByte, proxy);
+
+  expect(boaTraps).toBe(0);
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.BIND_TEXTURE);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].slice(0, 8)).toEqual([1, texture2d, 0, rgba, 2, 2, rgba, unsignedByte]);
+  expect(calls[0][8]).toBe(proxy);
+  expect(calls[0][9]).toBe(0);
+
+  ctx.flush();
+  expect(bridge.execs).toHaveLength(1);
+});
+
+it("forwards a Boa sub-image upload directly and flushes queued commands first", () => {
+  const ctx = context();
+  const proxy = new OpaqueBoaArray(new Uint8Array(16), 1, WEBGL_BOA_COPY_KIND.BYTES);
+  const calls: unknown[][] = [];
+  bridge.texSubImage2DBoa = (...args) => {
+    calls.push(args);
+    return 1;
+  };
+
+  ctx.pixelStorei(37440, 1);
+  ctx.texSubImage2D(3553, 0, 1, 2, 2, 2, 6408, 5121, proxy, 3);
+
+  expect(boaTraps).toBe(0);
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.PIXEL_STOREI);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].slice(0, 9)).toEqual([1, 3553, 0, 1, 2, 2, 2, 6408, 5121]);
+  expect(calls[0][9]).toBe(proxy);
+  expect(calls[0][10]).toBe(3);
+});
+
+it("reports a lost context when webglTexImage2DBoa says Rust dropped it", () => {
+  const { canvas, events } = canvasWithEvents(9);
+  const ctx = makeWebGLContext(canvas, "webgl2", {});
+  if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
+  const proxy = new OpaqueBoaArray(new Uint8Array(16), 1, WEBGL_BOA_COPY_KIND.BYTES);
+  bridge.texImage2DBoa = () => -3;
+
+  ctx.texImage2D(3553, 0, 6408, 2, 2, 0, 6408, 5121, proxy);
+
+  expect(events).toEqual(["webglcontextlost"]);
+  expect(ctx.isContextLost()).toBe(true);
+});
+
+it("returns getImageData pixels as a view over the bridge buffer", () => {
+  const bytes = new Uint8Array(4 * 4 * 4);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i & 0xff;
+  bridge.canvasPixels = bytes;
+  const canvas = { _id: 41, width: 4, height: 4 };
+  canvas2dCache.set(41, { deref: () => canvas });
+  try {
+    const ctx = makeCanvas2DContext(canvas);
+    const image = ctx.getImageData(0, 0, 4, 4);
+    expect(Reflect.get(image, "width")).toBe(4);
+    expect(Reflect.get(image, "height")).toBe(4);
+    const data: unknown = Reflect.get(image, "data");
+    if (!(data instanceof Uint8ClampedArray)) throw new Error("missing image pixels");
+    expect(data.buffer).toBe(bytes.buffer);
+    expect(data.byteOffset).toBe(bytes.byteOffset);
+    expect(data.byteLength).toBe(bytes.byteLength);
+    expect([...data]).toEqual([...bytes]);
+  } finally {
+    canvas2dCache.delete(41);
+  }
+});
+
+it("decodes a Blob through decodeImageBytes and releases the hidden canvas on close", async () => {
+  const source = new Uint8Array([1, 2, 3, 4, 5, 6]);
+  const packed = new Uint8Array(2 * 2 * 4 + 8);
+  for (let i = 0; i < 16; i++) packed[i] = 200 + i;
+  const view = new DataView(packed.buffer);
+  view.setUint32(16, 2, true);
+  view.setUint32(20, 2, true);
+  const seen: Uint8Array[] = [];
+  bridge.decodeImageBytes = (bytes) => {
+    seen.push(bytes);
+    return packed;
+  };
+
+  const bitmap = await createImageBitmap(new Blob([source]));
+  expect(seen).toHaveLength(1);
+  expect([...seen[0]]).toEqual([...source]);
+  expect(bitmap.width).toBe(2);
+  expect(bitmap.height).toBe(2);
+
+  const captured: Uint8ClampedArray[] = [];
+  const tempCanvas = {
+    _id: 77,
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      putImageData: (image: { data: Uint8ClampedArray }) => captured.push(image.data),
+      __ksFlushForRead() {},
+    }),
+  };
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Reflect.set(globalThis, "document", { createElement: () => tempCanvas });
+  vi.useFakeTimers();
+  const canvas = { _id: 78, width: 4, height: 4 };
+  canvas2dCache.set(78, { deref: () => canvas });
+  try {
+    const ctx = makeCanvas2DContext(canvas);
+    ctx.drawImage(bitmap, 0, 0);
+    expect(captured).toHaveLength(1);
+    expect([...captured[0]]).toEqual([...packed.subarray(0, 16)]);
+    bitmap.close();
+    expect(bridge.clearedCanvasIds).toContain(77);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    getInternalState().pendingCanvasPushes.clear();
+    canvas2dCache.delete(78);
+    if (saved) Object.defineProperty(globalThis, "document", saved);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
+});
+
+it("unwraps a Boa buffer part before constructing a Blob", async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const proxy = new OpaqueBoaArray(bytes, 1, WEBGL_BOA_COPY_KIND.BYTES);
+  bridge.unwrap = (value) => (value === proxy ? bytes : undefined);
+
+  const file: KsFile = Reflect.construct(KsFile, [[proxy], "a.bin"]);
+  const buffer = new Uint8Array(await file.arrayBuffer());
+
+  expect([...buffer]).toEqual([1, 2, 3, 4]);
+});

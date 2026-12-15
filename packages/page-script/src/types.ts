@@ -157,6 +157,7 @@ export interface PageScriptGlobals extends DomShimGlobals {
   MessageEvent: BuildDocumentResult["MessageEvent"];
   ErrorEvent: BuildDocumentResult["ErrorEvent"];
   CustomEvent?: BuildDocumentResult["CustomEvent"];
+  ProgressEvent?: BuildDocumentResult["ProgressEvent"];
   PromiseRejectionEvent?: BuildDocumentResult["PromiseRejectionEvent"];
   FormData?: BuildDocumentResult["FormData"];
   Animation?: BuildDocumentResult["Animation"];
@@ -169,6 +170,25 @@ export interface PageScriptGlobals extends DomShimGlobals {
   CanvasRenderingContext2D?: BuildDocumentResult["CanvasRenderingContext2D"];
   CanvasGradient?: BuildDocumentResult["CanvasGradient"];
   CanvasPattern?: BuildDocumentResult["CanvasPattern"];
+  // Real dom-shim WebGL constructors (globals.ts installs them from buildDocument), so
+  // `gl instanceof WebGL2RenderingContext` and `WebGLRenderingContext.RGBA` are real.
+  WebGLRenderingContext?: BuildDocumentResult["WebGLRenderingContext"];
+  WebGL2RenderingContext?: BuildDocumentResult["WebGL2RenderingContext"];
+  WebGLBuffer?: BuildDocumentResult["WebGLBuffer"];
+  WebGLTexture?: BuildDocumentResult["WebGLTexture"];
+  WebGLFramebuffer?: BuildDocumentResult["WebGLFramebuffer"];
+  WebGLRenderbuffer?: BuildDocumentResult["WebGLRenderbuffer"];
+  WebGLProgram?: BuildDocumentResult["WebGLProgram"];
+  WebGLShader?: BuildDocumentResult["WebGLShader"];
+  WebGLUniformLocation?: BuildDocumentResult["WebGLUniformLocation"];
+  WebGLVertexArrayObject?: BuildDocumentResult["WebGLVertexArrayObject"];
+  WebGLSampler?: BuildDocumentResult["WebGLSampler"];
+  WebGLQuery?: BuildDocumentResult["WebGLQuery"];
+  WebGLSync?: BuildDocumentResult["WebGLSync"];
+  WebGLTransformFeedback?: BuildDocumentResult["WebGLTransformFeedback"];
+  WebGLActiveInfo?: BuildDocumentResult["WebGLActiveInfo"];
+  WebGLShaderPrecisionFormat?: BuildDocumentResult["WebGLShaderPrecisionFormat"];
+  WebGLContextEvent?: BuildDocumentResult["WebGLContextEvent"];
   DOMParser?: BuildDocumentResult["DOMParser"];
   XMLSerializer?: BuildDocumentResult["XMLSerializer"];
   StaticRange?: BuildDocumentResult["StaticRange"];

@@ -1,0 +1,5010 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! IR-matched native fragment kernels. The rasterizer recognizes a whole fragment
+//! program once per draw and evaluates it with SIMD lanes, so the hot tile loops run
+//! no `ShaderVm` dispatch and no register-file load/store. Recognition is
+//! conservative: any op outside a supported shape returns `None` and the VM runs.
+
+use crate::math::{Lane4, Lane16};
+use crate::shader::ir::{CmpOp, CompiledShader, Op, TextureSampler, TrivialFragment, VecBinOp};
+use crate::shader::CompiledProgram;
+use crate::texture::Fast2DUnit;
+
+/// Where a textured kernel's modulation color comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ColorMod {
+    /// No modulation: the sample is written unchanged.
+    None,
+    /// A literal `vec4`.
+    Constant([f32; 4]),
+    /// A `vec4` uniform starting at `offset`.
+    Uniform { offset: u16 },
+    /// A `vec4` interpolated varying starting at `slot`.
+    Varying { slot: u16 },
+    /// The sampled RGB with a literal alpha, as `vec4(texture2D(..).rgb, a)` writes.
+    SampleRgbConstAlpha(f32),
+    /// `sample * scale + bias`, per channel; `fused` when the IR used one `MulAdd`.
+    Affine { scale: [Leaf; 4], bias: [Leaf; 4], fused: bool },
+}
+
+/// A fragment program the rasterizer can evaluate without the VM.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NativeFragKernel {
+    /// Writes depth only: every color output is masked off.
+    DepthOnly,
+    /// Writes an interpolated 3- or 4-component varying; `alpha_const` fills a vec3 alpha.
+    VaryingColor { slot: u16, has_alpha: bool, alpha_const: f32 },
+    /// Writes `texture2D(sampler, v_uv)`, optionally multiplied by `color`.
+    TexturedModulated { uv_slot: u16, sampler: u8, color: ColorMod },
+    /// Samples a 2D texture at `normalize(v_normal).xy * uv_scale + uv_bias`.
+    NormalMappedTex2D {
+        normal_slot: u16,
+        uv_scale: [f32; 2],
+        uv_bias: [f32; 2],
+        neg: [bool; 2],
+        fused: bool,
+        sampler: u8,
+        color: ColorMod,
+    },
+    /// Runs a recognized straight-line body as native SIMD micro-ops.
+    Micro(MicroTape),
+}
+
+impl NativeFragKernel {
+    /// True for a kernel that writes color, so the flush must pack `outs[0]`.
+    pub(crate) fn writes_color(self) -> bool {
+        !matches!(self, Self::DepthOnly)
+    }
+
+    /// Evaluates the kernel for one 16-lane batch into `outs[0]`. `inputs` are the
+    /// interpolated varying registers the VM would load. Returns false when a slot
+    /// the kernel needs is missing, so the caller can fall back to the VM.
+    pub(crate) fn eval_color(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+    ) -> bool {
+        match self {
+            Self::DepthOnly => true,
+            Self::VaryingColor { slot, has_alpha, alpha_const } => {
+                let s = *slot as usize;
+                // A `varying vec3` allocates three scalar slots; only the alpha form needs four.
+                let need = if *has_alpha { 4 } else { 3 };
+                let Some(src) = inputs.get(s..s + need) else { return false };
+                let (Some(&c0), Some(&c1), Some(&c2)) =
+                    (src.first(), src.get(1), src.get(2))
+                else {
+                    return false;
+                };
+                let alpha = if *has_alpha {
+                    let Some(&a) = src.get(3) else { return false };
+                    a
+                } else {
+                    Lane16::splat_f32(*alpha_const)
+                };
+                let Some(out) = outs.first_mut() else { return false };
+                out[0] = c0;
+                out[1] = c1;
+                out[2] = c2;
+                out[3] = alpha;
+                true
+            }
+            Self::TexturedModulated { uv_slot, sampler, color } => {
+                let s = *uv_slot as usize;
+                let Some(uv) = inputs
+                    .get(s..s + 2)
+                    .and_then(|v| <&[Lane16; 2]>::try_from(v).ok())
+                else {
+                    return false;
+                };
+                let Some(out) = outs.first_mut() else { return false };
+                samplers.sample_2d_16(*sampler, &uv[0], &uv[1], &active, out);
+                apply_color_mod_in_place(color, inputs, uniforms, out)
+            }
+            Self::NormalMappedTex2D {
+                normal_slot,
+                uv_scale,
+                uv_bias,
+                neg,
+                fused,
+                sampler,
+                color,
+            } => eval_normal_mapped_tex2d(
+                inputs,
+                uniforms,
+                samplers,
+                *normal_slot as usize,
+                *uv_scale,
+                *uv_bias,
+                *neg,
+                *fused,
+                *sampler,
+                color,
+                &active,
+                outs,
+            ),
+            Self::Micro(tape) => {
+                // A discard tape needs `eval_color_discard`; falling back keeps discards exact.
+                if tape.has_discard() {
+                    return false;
+                }
+                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None)
+            }
+        }
+    }
+
+    /// True when the kernel retires lanes through a tape discard op.
+    #[allow(dead_code)]
+    pub(crate) fn uses_discard(&self) -> bool {
+        matches!(self, Self::Micro(tape) if tape.has_discard())
+    }
+
+    /// Evaluates the kernel and reports the active lanes retired by `discard` in `discard_mask`,
+    /// where bit `lane` is set for each active lane the shader discards.
+    #[allow(dead_code)]
+    pub(crate) fn eval_color_discard(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+        discard_mask: &mut u16,
+    ) -> bool {
+        *discard_mask = 0;
+        match self {
+            Self::Micro(tape) => eval_tape_owned(
+                tape,
+                inputs,
+                uniforms,
+                samplers,
+                active,
+                outs,
+                Some(discard_mask),
+            ),
+            _ => self.eval_color(inputs, uniforms, samplers, active, outs),
+        }
+    }
+}
+
+/// Normal-mapped textured kernel, outlined so its UV array stays off `eval_color`'s frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_normal_mapped_tex2d(
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    normal_slot: usize,
+    uv_scale: [f32; 2],
+    uv_bias: [f32; 2],
+    neg: [bool; 2],
+    fused: bool,
+    sampler: u8,
+    color: &ColorMod,
+    active: &Lane16,
+    outs: &mut [[Lane16; 4]],
+) -> bool {
+    let Some(n) = inputs
+        .get(normal_slot..normal_slot + 3)
+        .and_then(|v| <&[Lane16; 3]>::try_from(v).ok())
+    else {
+        return false;
+    };
+    let (x, y, z) = (n[0], n[1], n[2]);
+    let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
+    let inv = d.max(Lane16::splat_f32(1e-8)).rsqrt();
+    let mut uv = [x.mul(inv), y.mul(inv)];
+    for k in 0..2 {
+        let base = if neg[k] { uv[k].neg() } else { uv[k] };
+        let scale = Lane16::splat_f32(uv_scale[k]);
+        let bias = Lane16::splat_f32(uv_bias[k]);
+        uv[k] = if fused { base.mul_add(scale, bias) } else { base.mul(scale).add(bias) };
+    }
+    let Some(out) = outs.first_mut() else { return false };
+    samplers.sample_2d_16(sampler, &uv[0], &uv[1], active, out);
+    apply_color_mod_in_place(color, inputs, uniforms, out)
+}
+
+/// Resolves one affine factor to its 16 lanes; `None` when the source slot is missing.
+fn resolve_leaf(leaf: Leaf, inputs: &[Lane16], uniforms: &[f32]) -> Option<Lane16> {
+    match leaf {
+        Leaf::Const(bits) => Some(Lane16::splat_f32(f32::from_bits(bits))),
+        Leaf::Uniform(idx) => uniforms.get(idx as usize).map(|v| Lane16::splat_f32(*v)),
+        Leaf::Input(slot) => inputs.get(slot as usize).copied(),
+    }
+}
+
+/// Applies a recognized `ColorMod` to sampled RGBA in place; false when a varying slot is missing.
+#[inline(always)]
+fn apply_color_mod_in_place(
+    mod_: &ColorMod,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    out: &mut [Lane16; 4],
+) -> bool {
+    match mod_ {
+        ColorMod::None => {}
+        ColorMod::Constant(c) => {
+            for (ch, dst) in out.iter_mut().enumerate() {
+                *dst = dst.mul(Lane16::splat_f32(c[ch]));
+            }
+        }
+        ColorMod::Uniform { offset } => {
+            let o = *offset as usize;
+            for (ch, dst) in out.iter_mut().enumerate() {
+                let m = uniforms.get(o + ch).copied().unwrap_or(0.0);
+                *dst = dst.mul(Lane16::splat_f32(m));
+            }
+        }
+        ColorMod::Varying { slot } => {
+            let m = *slot as usize;
+            let Some(mods) = inputs.get(m..m + 4) else { return false };
+            for (ch, dst) in out.iter_mut().enumerate() {
+                let Some(modifier) = mods.get(ch) else { return false };
+                *dst = dst.mul(*modifier);
+            }
+        }
+        ColorMod::SampleRgbConstAlpha(alpha) => {
+            out[3] = Lane16::splat_f32(*alpha);
+        }
+        ColorMod::Affine { scale, bias, fused } => {
+            for (ch, dst) in out.iter_mut().enumerate() {
+                let Some(s) = resolve_leaf(scale[ch], inputs, uniforms) else { return false };
+                let Some(b) = resolve_leaf(bias[ch], inputs, uniforms) else { return false };
+                *dst = if *fused { dst.mul_add(s, b) } else { dst.mul(s).add(b) };
+            }
+        }
+    }
+    true
+}
+
+/// Recognizes the whole fragment stage. `writes_color` is false when every color
+/// output is masked, which makes the fragment program irrelevant to the result.
+/// Discard shaders stay on the VM unless `recognize_opts` opts in.
+pub(crate) fn recognize(program: &CompiledProgram, writes_color: bool) -> Option<NativeFragKernel> {
+    recognize_opts(program, writes_color, false)
+}
+
+/// Recognizes the whole fragment stage; `allow_discard` permits a tape carrying `discard`.
+pub(crate) fn recognize_opts(
+    program: &CompiledProgram,
+    writes_color: bool,
+    allow_discard: bool,
+) -> Option<NativeFragKernel> {
+    let fs = &program.fs;
+    let refl = &fs.reflection;
+    if refl.writes_frag_depth {
+        return None;
+    }
+    if refl.uses_discard && (!allow_discard || !writes_color) {
+        return None;
+    }
+    if !writes_color {
+        return Some(NativeFragKernel::DepthOnly);
+    }
+    if let Some(trivial) = refl.trivial {
+        if !refl.uses_discard {
+            match trivial {
+                TrivialFragment::VaryingColor { varying_slot } => {
+                    return Some(NativeFragKernel::VaryingColor {
+                        slot: varying_slot,
+                        has_alpha: true,
+                        alpha_const: 1.0,
+                    });
+                }
+                TrivialFragment::Sampled2D { sampler_slot, uv_varying_slot } => {
+                    return Some(NativeFragKernel::TexturedModulated {
+                        uv_slot: uv_varying_slot,
+                        sampler: sampler_slot,
+                        color: ColorMod::None,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    // Reflection is authoritative and survives compaction; the wide stream only
+    // exists for shaders `compact_for_program` could not lower.
+    if !fs.ops.is_empty() {
+        if !refl.uses_discard {
+            if let Some(kernel) = recognize_ops(fs) {
+                return Some(kernel);
+            }
+        }
+        return recognize_tape(fs, allow_discard);
+    }
+    None
+}
+
+/// A leaf source a kernel can splat: an interpolated varying, a literal, or a uniform.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Leaf {
+    Input(u16),
+    Const(u32),
+    Uniform(u16),
+}
+
+/// Resolved UV source for a sample: a varying pair or a normal-mapped projection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UvSource {
+    Varying(u16),
+    NormalMapped {
+        normal_slot: u16,
+        uv_scale: [f32; 2],
+        uv_bias: [f32; 2],
+        neg: [bool; 2],
+        fused: bool,
+    },
+}
+
+/// One tracked register: a leaf, a normalized varying component, or a sample channel.
+#[derive(Clone, Copy)]
+enum Val {
+    Leaf(Leaf),
+    Normal { normal_slot: u16, axis: u8, neg: bool },
+    NormalScaled { normal_slot: u16, axis: u8, neg: bool, scale: f32 },
+    NormalUv {
+        normal_slot: u16,
+        axis: u8,
+        neg: bool,
+        scale: f32,
+        bias: f32,
+        fused: bool,
+    },
+    Sample { sampler: u8, uv: UvSource, channel: u8 },
+    Scaled { sampler: u8, uv: UvSource, channel: u8, factor: Leaf },
+    Affine { sampler: u8, uv: UvSource, channel: u8, scale: Leaf, bias: Leaf, fused: bool },
+}
+
+/// True for any op that ends a straight-line block or retires lanes.
+fn is_control(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Jump { .. }
+            | Op::LoopPush { .. }
+            | Op::LoopLt { .. }
+            | Op::LoopLtAnd { .. }
+            | Op::LoopEnd { .. }
+            | Op::MaskPush { .. }
+            | Op::IfCmp { .. }
+            | Op::MaskElse { .. }
+            | Op::MaskPop
+            | Op::ExitIf { .. }
+            | Op::ExitIfCmp { .. }
+            | Op::EndIfExit { .. }
+            | Op::ReturnVec4 { .. }
+            | Op::Discard
+    )
+}
+
+/// Writes `value` into a register; later writes overwrite it, as the register file does.
+fn store_reg(src: &mut [Option<Val>], idx: usize, value: Val) -> bool {
+    match src.get_mut(idx) {
+        Some(slot) => {
+            *slot = Some(value);
+            true
+        }
+        None => false,
+    }
+}
+
+fn get_reg(src: &[Option<Val>], idx: u16) -> Option<Val> {
+    src.get(idx as usize).copied().flatten()
+}
+
+fn const_f32(v: Val) -> Option<f32> {
+    match v {
+        Val::Leaf(Leaf::Const(bits)) => Some(f32::from_bits(bits)),
+        _ => None,
+    }
+}
+
+fn combine_mul(a: Val, b: Val) -> Option<Val> {
+    let scaled = |s: Val, f: Val| match (s, f) {
+        (Val::Sample { sampler, uv, channel }, Val::Leaf(factor)) => {
+            Some(Val::Scaled { sampler, uv, channel, factor })
+        }
+        _ => None,
+    };
+    if let Some(value) = scaled(a, b).or_else(|| scaled(b, a)) {
+        return Some(value);
+    }
+    let normal_scaled = |n: Val, c: Val| match n {
+        Val::Normal { normal_slot, axis, neg } => {
+            let scale = const_f32(c)?;
+            Some(Val::NormalScaled { normal_slot, axis, neg, scale })
+        }
+        _ => None,
+    };
+    normal_scaled(a, b).or_else(|| normal_scaled(b, a))
+}
+
+/// Builds `sample * scale + bias` from one `MulAdd`, matching the VM's fused evaluation.
+fn combine_affine(a: Val, b: Val, c: Val) -> Option<Val> {
+    let (Val::Sample { sampler, uv, channel }, Val::Leaf(scale), Val::Leaf(bias)) = (a, b, c)
+    else {
+        return None;
+    };
+    Some(Val::Affine { sampler, uv, channel, scale, bias, fused: true })
+}
+
+/// Builds an unfused `sample * scale + bias` from a `Mul` result plus a `Leaf` bias.
+fn combine_add(a: Val, b: Val) -> Option<Val> {
+    match (a, b) {
+        (Val::Scaled { sampler, uv, channel, factor }, Val::Leaf(bias)) => {
+            Some(Val::Affine { sampler, uv, channel, scale: factor, bias, fused: false })
+        }
+        _ => None,
+    }
+}
+
+fn mul_val(a: Val, b: Val) -> Option<Val> {
+    if let Some(value) = combine_mul(a, b) {
+        return Some(value);
+    }
+    let normal_scaled = |n: Val, c: Val| match n {
+        Val::Normal { normal_slot, axis, neg } => {
+            let scale = const_f32(c)?;
+            Some(Val::NormalScaled { normal_slot, axis, neg, scale })
+        }
+        _ => None,
+    };
+    normal_scaled(a, b).or_else(|| normal_scaled(b, a))
+}
+
+fn add_val(a: Val, b: Val) -> Option<Val> {
+    if let Some(value) = combine_add(a, b) {
+        return Some(value);
+    }
+    match (a, b) {
+        (
+            Val::NormalScaled { normal_slot, axis, neg, scale },
+            Val::Leaf(Leaf::Const(bits)),
+        )
+        | (
+            Val::Leaf(Leaf::Const(bits)),
+            Val::NormalScaled { normal_slot, axis, neg, scale },
+        ) => {
+            let bias = f32::from_bits(bits);
+            Some(Val::NormalUv { normal_slot, axis, neg, scale, bias, fused: false })
+        }
+        _ => None,
+    }
+}
+
+fn mul_add_val(a: Val, b: Val, c: Val) -> Option<Val> {
+    if let Some(value) = combine_affine(a, b, c) {
+        return Some(value);
+    }
+    let fused = |n: Val, s: Val, c: Val| match n {
+        Val::Normal { normal_slot, axis, neg } => {
+            let scale = const_f32(s)?;
+            let bias = const_f32(c)?;
+            Some(Val::NormalUv { normal_slot, axis, neg, scale, bias, fused: true })
+        }
+        _ => None,
+    };
+    fused(a, b, c).or_else(|| fused(b, a, c))
+}
+
+/// Resolves the two UV registers to a varying pair or a normal-mapped projection.
+fn uv_source_of(src: &[Option<Val>], u: u16, v: u16) -> Option<UvSource> {
+    if let (Some(Val::Leaf(Leaf::Input(su))), Some(Val::Leaf(Leaf::Input(sv)))) =
+        (get_reg(src, u), get_reg(src, v))
+    {
+        if sv == su.wrapping_add(1) {
+            return Some(UvSource::Varying(su));
+        }
+    }
+    let (
+        Some(Val::NormalUv {
+            normal_slot: ns_u,
+            axis: ax_u,
+            neg: neg_u,
+            scale: sc_u,
+            bias: bi_u,
+            fused: f_u,
+        }),
+        Some(Val::NormalUv {
+            normal_slot: ns_v,
+            axis: ax_v,
+            neg: neg_v,
+            scale: sc_v,
+            bias: bi_v,
+            fused: f_v,
+        }),
+    ) = (get_reg(src, u), get_reg(src, v))
+    else {
+        return None;
+    };
+    if ns_u != ns_v || ax_u != 0 || ax_v != 1 || f_u != f_v {
+        return None;
+    }
+    Some(UvSource::NormalMapped {
+        normal_slot: ns_u,
+        uv_scale: [sc_u, sc_v],
+        uv_bias: [bi_u, bi_v],
+        neg: [neg_u, neg_v],
+        fused: f_u,
+    })
+}
+
+fn textured_kernel(uv: UvSource, sampler: u8, color: ColorMod) -> NativeFragKernel {
+    match uv {
+        UvSource::Varying(uv_slot) => {
+            NativeFragKernel::TexturedModulated { uv_slot, sampler, color }
+        }
+        UvSource::NormalMapped { normal_slot, uv_scale, uv_bias, neg, fused } => {
+            NativeFragKernel::NormalMappedTex2D {
+                normal_slot,
+                uv_scale,
+                uv_bias,
+                neg,
+                fused,
+                sampler,
+                color,
+            }
+        }
+    }
+}
+
+/// Builds a `ColorMod` from the per-channel factors of a modulated sample.
+fn color_mod_of(factors: [Leaf; 4]) -> Option<ColorMod> {
+    let mut constant = [0.0f32; 4];
+    let mut all_const = true;
+    for (ch, leaf) in factors.iter().enumerate() {
+        match *leaf {
+            Leaf::Const(bits) => constant[ch] = f32::from_bits(bits),
+            _ => all_const = false,
+        }
+    }
+    if all_const {
+        return Some(ColorMod::Constant(constant));
+    }
+    if let [Leaf::Uniform(u0), Leaf::Uniform(u1), Leaf::Uniform(u2), Leaf::Uniform(u3)] = factors {
+        if u1 == u0.wrapping_add(1) && u2 == u1.wrapping_add(1) && u3 == u2.wrapping_add(1) {
+            return Some(ColorMod::Uniform { offset: u0 });
+        }
+        return None;
+    }
+    if let [Leaf::Input(s0), Leaf::Input(s1), Leaf::Input(s2), Leaf::Input(s3)] = factors {
+        if s1 == s0.wrapping_add(1) && s2 == s1.wrapping_add(1) && s3 == s2.wrapping_add(1) {
+            return Some(ColorMod::Varying { slot: s0 });
+        }
+    }
+    None
+}
+
+/// Analyzes a wide fragment stream that reflection did not classify.
+fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
+    // A `gl_FragColor = ...` shader ends in one lane-retiring `ReturnVec4`, not control flow.
+    let body = match fs.ops.split_last() {
+        Some((Op::ReturnVec4 { .. }, body)) => body,
+        _ => &fs.ops[..],
+    };
+    if body.iter().chain(fs.setup_ops.iter()).any(is_control) {
+        return None;
+    }
+    let mut src: Vec<Option<Val>> = vec![None; fs.num_regs];
+    for &(reg, v) in &fs.const_inits {
+        if !store_reg(&mut src, reg as usize, Val::Leaf(Leaf::Const(v.to_bits()))) {
+            return None;
+        }
+    }
+    for &(reg, idx) in &fs.uniform_inits {
+        if !store_reg(&mut src, reg as usize, Val::Leaf(Leaf::Uniform(idx))) {
+            return None;
+        }
+    }
+    let mut stores: [Option<Val>; 4] = [None; 4];
+    for op in fs.setup_ops.iter().chain(fs.ops.iter()) {
+        match *op {
+            Op::LoadInput { dst, slot } => {
+                if !store_reg(&mut src, dst as usize, Val::Leaf(Leaf::Input(slot))) {
+                    return None;
+                }
+            }
+            Op::VecLoadInput { dst, slot, count } => {
+                for c in 0..count as u16 {
+                    let value = Val::Leaf(Leaf::Input(slot.wrapping_add(c)));
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::LoadConst { dst, idx } => {
+                let bits = *fs.const_pool.get(idx as usize)?;
+                if !store_reg(&mut src, dst as usize, Val::Leaf(Leaf::Const(bits))) {
+                    return None;
+                }
+            }
+            Op::Mov { dst, src: from } | Op::MaskedMov { dst, src: from } => {
+                let value = get_reg(&src, from)?;
+                if !store_reg(&mut src, dst as usize, value) {
+                    return None;
+                }
+            }
+            Op::VecMov { count, dst, src: from } | Op::VecMaskedMov { count, dst, src: from } => {
+                for c in 0..count as u16 {
+                    let value = get_reg(&src, from.wrapping_add(c))?;
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::Sample2D { dst, sampler, u, v } => {
+                let uv = uv_source_of(&src, u, v)?;
+                for c in 0..4u16 {
+                    let value = Val::Sample { sampler, uv, channel: c as u8 };
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::Norm3 { dst, src: base } => {
+                let Some(Val::Leaf(Leaf::Input(slot0))) = get_reg(&src, base) else {
+                    return None;
+                };
+                for k in 1..3u16 {
+                    let Some(Val::Leaf(Leaf::Input(slot))) = get_reg(&src, base + k) else {
+                        return None;
+                    };
+                    if slot != slot0.wrapping_add(k) {
+                        return None;
+                    }
+                }
+                for k in 0..3u16 {
+                    let value = Val::Normal { normal_slot: slot0, axis: k as u8, neg: false };
+                    if !store_reg(&mut src, dst.wrapping_add(k) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::Neg { dst, src: from } => {
+                let value = match get_reg(&src, from)? {
+                    Val::Normal { normal_slot, axis, neg } => {
+                        Val::Normal { normal_slot, axis, neg: !neg }
+                    }
+                    Val::NormalScaled { normal_slot, axis, neg, scale } => {
+                        Val::NormalScaled { normal_slot, axis, neg: !neg, scale }
+                    }
+                    Val::NormalUv { normal_slot, axis, neg, scale, bias, fused } => {
+                        Val::NormalUv { normal_slot, axis, neg: !neg, scale, bias, fused }
+                    }
+                    _ => return None,
+                };
+                if !store_reg(&mut src, dst as usize, value) {
+                    return None;
+                }
+            }
+            Op::Mul { dst, a, b } => {
+                let value = mul_val(get_reg(&src, a)?, get_reg(&src, b)?)?;
+                if !store_reg(&mut src, dst as usize, value) {
+                    return None;
+                }
+            }
+            Op::Add { dst, a, b } => {
+                let value = add_val(get_reg(&src, a)?, get_reg(&src, b)?)?;
+                if !store_reg(&mut src, dst as usize, value) {
+                    return None;
+                }
+            }
+            Op::MulAdd { dst, a, b, c } => {
+                let value = mul_add_val(get_reg(&src, a)?, get_reg(&src, b)?, get_reg(&src, c)?)?;
+                if !store_reg(&mut src, dst as usize, value) {
+                    return None;
+                }
+            }
+            Op::VecFmadd { count, dst, a, b, c } => {
+                for l in 0..count as u16 {
+                    let value = mul_add_val(
+                        get_reg(&src, a.wrapping_add(l))?,
+                        get_reg(&src, b.wrapping_add(l))?,
+                        get_reg(&src, c.wrapping_add(l))?,
+                    )?;
+                    if !store_reg(&mut src, dst.wrapping_add(l) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::VecFmaddS { count, dst, a, s, c } => {
+                let factor = get_reg(&src, s)?;
+                for l in 0..count as u16 {
+                    let value = mul_add_val(
+                        get_reg(&src, a.wrapping_add(l))?,
+                        factor,
+                        get_reg(&src, c.wrapping_add(l))?,
+                    )?;
+                    if !store_reg(&mut src, dst.wrapping_add(l) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::VecBin { op: VecBinOp::Mul, count, dst, a, b } => {
+                for c in 0..count as u16 {
+                    let value = mul_val(
+                        get_reg(&src, a.wrapping_add(c))?,
+                        get_reg(&src, b.wrapping_add(c))?,
+                    )?;
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::VecBin { op: VecBinOp::Add, count, dst, a, b } => {
+                for c in 0..count as u16 {
+                    let value = add_val(
+                        get_reg(&src, a.wrapping_add(c))?,
+                        get_reg(&src, b.wrapping_add(c))?,
+                    )?;
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::VecBinS { op: VecBinOp::Mul, count, dst, a, s } => {
+                let factor = get_reg(&src, s)?;
+                for c in 0..count as u16 {
+                    let value = mul_val(get_reg(&src, a.wrapping_add(c))?, factor)?;
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::VecBinS { op: VecBinOp::Add, count, dst, a, s } => {
+                let factor = get_reg(&src, s)?;
+                for c in 0..count as u16 {
+                    let value = add_val(get_reg(&src, a.wrapping_add(c))?, factor)?;
+                    if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
+                        return None;
+                    }
+                }
+            }
+            Op::StoreOutput { slot, src: from } => {
+                let value = get_reg(&src, from)?;
+                let slot = stores.get_mut(slot as usize)?;
+                if slot.is_some() {
+                    return None;
+                }
+                *slot = Some(value);
+            }
+            Op::ReturnVec4 { src: base } => {
+                for (c, slot) in stores.iter_mut().enumerate() {
+                    if slot.is_some() {
+                        return None;
+                    }
+                    *slot = Some(get_reg(&src, base.wrapping_add(c as u16))?);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut values = [Val::Leaf(Leaf::Const(0)); 4];
+    for (i, slot) in stores.iter().enumerate() {
+        values[i] = (*slot)?;
+    }
+    classify_values(values)
+}
+
+fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
+    // A contiguous varying write, optionally with a constant alpha in the fourth channel.
+    if let [
+        Val::Leaf(Leaf::Input(s0)),
+        Val::Leaf(Leaf::Input(s1)),
+        Val::Leaf(Leaf::Input(s2)),
+        Val::Leaf(Leaf::Input(s3)),
+    ] = values
+    {
+        if s1 == s0.wrapping_add(1) && s2 == s1.wrapping_add(1) && s3 == s2.wrapping_add(1) {
+            return Some(NativeFragKernel::VaryingColor {
+                slot: s0,
+                has_alpha: true,
+                alpha_const: 1.0,
+            });
+        }
+    }
+    if let [
+        Val::Leaf(Leaf::Input(s0)),
+        Val::Leaf(Leaf::Input(s1)),
+        Val::Leaf(Leaf::Input(s2)),
+        Val::Leaf(Leaf::Const(bits)),
+    ] = values
+    {
+        if s1 == s0.wrapping_add(1) && s2 == s1.wrapping_add(1) {
+            return Some(NativeFragKernel::VaryingColor {
+                slot: s0,
+                has_alpha: false,
+                alpha_const: f32::from_bits(bits),
+            });
+        }
+    }
+    // `vec4(texture2D(t, uv).rgb, a)`: three sampled channels plus a literal alpha.
+    if let [
+        Val::Sample { sampler, uv, channel: 0 },
+        Val::Sample { sampler: s1, uv: uv1, channel: 1 },
+        Val::Sample { sampler: s2, uv: uv2, channel: 2 },
+        Val::Leaf(Leaf::Const(bits)),
+    ] = values
+    {
+        if s1 == sampler && uv1 == uv && s2 == sampler && uv2 == uv {
+            return Some(textured_kernel(
+                uv,
+                sampler,
+                ColorMod::SampleRgbConstAlpha(f32::from_bits(bits)),
+            ));
+        }
+    }
+    let mut sample = None;
+    let mut all_sample = true;
+    let mut all_scaled = true;
+    let mut all_affine = true;
+    let mut factors = [Leaf::Const(0); 4];
+    let mut scales = [Leaf::Const(0); 4];
+    let mut biases = [Leaf::Const(0); 4];
+    let mut affine_fused = None;
+    for (ch, value) in values.iter().enumerate() {
+        match *value {
+            Val::Sample { sampler, uv, channel } if channel as usize == ch => {
+                all_scaled = false;
+                all_affine = false;
+                sample = Some((sampler, uv));
+            }
+            Val::Scaled { sampler, uv, channel, factor } if channel as usize == ch => {
+                all_sample = false;
+                all_affine = false;
+                factors[ch] = factor;
+                match sample {
+                    Some((s, prev)) if (s, prev) != (sampler, uv) => return None,
+                    _ => sample = Some((sampler, uv)),
+                }
+            }
+            Val::Affine { sampler, uv, channel, scale, bias, fused }
+                if channel as usize == ch =>
+            {
+                all_sample = false;
+                all_scaled = false;
+                scales[ch] = scale;
+                biases[ch] = bias;
+                match affine_fused {
+                    Some(previous) if previous != fused => return None,
+                    _ => affine_fused = Some(fused),
+                }
+                match sample {
+                    Some((s, prev)) if (s, prev) != (sampler, uv) => return None,
+                    _ => sample = Some((sampler, uv)),
+                }
+            }
+            _ => return None,
+        }
+    }
+    let (sampler, uv) = sample?;
+    if all_sample {
+        return Some(textured_kernel(uv, sampler, ColorMod::None));
+    }
+    if all_scaled {
+        let color = color_mod_of(factors)?;
+        return Some(textured_kernel(uv, sampler, color));
+    }
+    if all_affine {
+        let fused = affine_fused?;
+        let color = ColorMod::Affine { scale: scales, bias: biases, fused };
+        return Some(textured_kernel(uv, sampler, color));
+    }
+    None
+}
+
+// ---------------------------------------------------------------- micro tape
+// A recognized body becomes a straight-line tape of fused SIMD micro-ops over 16 lanes.
+// Every micro-op calls the same `Lane16` method the VM calls, so results are bit-identical.
+// No bytecode dispatch, no mask stack, no register-file bounds checks.
+
+/// Operand source kinds, stored in the top two bits of an operand byte.
+const SRC_TEMP: u8 = 0;
+const SRC_INPUT: u8 = 1;
+const SRC_UNIFORM: u8 = 2;
+const SRC_CONST: u8 = 3;
+
+/// Tape temporary count; operand indices mask with it so no bounds check runs.
+const MAX_TEMPS: usize = 32;
+/// Longest tape a kernel stores; covers Aquarium's specialized `diffuse_fog` stage.
+const MAX_TAPE_OPS: usize = 64;
+/// Most texture samples a tape may carry; covers the nine-tap bloom blur.
+const MAX_TAPE_SAMPLES: u8 = 12;
+/// Largest window of literal constants a tape can address.
+const MAX_TAPE_CONSTS: usize = 8;
+/// Distinct scalar UV offsets a shifted sample op can reference.
+const MAX_UV_DELTAS: usize = 8;
+/// Delta table byte reserved for coordinates with no UV offset; no real operand encodes it.
+const ZERO_DELTA_BYTE: u8 = u8::MAX;
+/// `RawOp::imm` bit marking a fused sample op that carries UV offsets or uses the UV path.
+const UV_PATH_BIT: u8 = 1 << 5;
+/// `MicroTape::flags` bits.
+const FLAG_NEEDS_SCRATCH: u8 = 1;
+const FLAG_HAS_FUSED: u8 = 2;
+
+const K_MOV: u8 = 0;
+const K_NEG: u8 = 1;
+const K_ADD: u8 = 2;
+const K_SUB: u8 = 3;
+const K_MUL: u8 = 4;
+const K_MULADD: u8 = 5;
+const K_DIV: u8 = 6;
+const K_MAX: u8 = 7;
+const K_MIN: u8 = 8;
+const K_CMP: u8 = 9;
+const K_SELECT: u8 = 10;
+const K_CLAMP: u8 = 11;
+const K_POW: u8 = 12;
+const K_DOT3: u8 = 13;
+const K_NORM3: u8 = 14;
+const K_VADD: u8 = 15;
+const K_VSUB: u8 = 16;
+const K_VMUL: u8 = 17;
+const K_VMULS: u8 = 18;
+const K_VFMADD: u8 = 19;
+const K_VFMADDS: u8 = 20;
+const K_SAMPLE2D: u8 = 21;
+const K_AND: u8 = 22;
+const K_DISCARD_IF: u8 = 23;
+const K_DISCARD_CMP: u8 = 24;
+const K_SQRT: u8 = 25;
+const K_RSQRT: u8 = 26;
+/// Loads a contiguous input, uniform or literal run into temporaries.
+const K_LOAD: u8 = 27;
+/// Samples 2D and multiplies the sampled channels by a scalar weight.
+const K_SAMPLE2D_MULS: u8 = 28;
+/// Samples 2D and accumulates `sample * weight` into the destination run in place.
+const K_SAMPLE2D_MADD: u8 = 29;
+/// Adds or subtracts two 3-lane runs and normalizes the result; `c` holds the sub flag.
+const K_NORM3_BIN: u8 = 30;
+/// Computes a 3-component dot product and takes its maximum with a scalar operand.
+const K_DOT3_MAX: u8 = 31;
+
+/// One native SIMD micro-op. `kind` holds the opcode in its low five bits and `width - 1` in
+/// bits 5-6; `dst` names a temporary run base. `a`, `b` and `c` are operand bytes, except
+/// `K_SAMPLE2D` puts its sampler unit and `K_CMP`/`K_DISCARD_CMP` their comparison in `c`.
+/// Fused sample ops split their 4-bit sampler slot across `kind` bit 7 and `dst` bits 5-7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MicroOp {
+    kind: u8,
+    dst: u8,
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+impl MicroOp {
+    const NONE: Self = Self { kind: 0, dst: 0, a: 0, b: 0, c: 0 };
+}
+
+/// A whole recognized fragment body as straight-line SIMD micro-ops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MicroTape {
+    ops: [MicroOp; MAX_TAPE_OPS],
+    len: u8,
+    consts: [f32; MAX_TAPE_CONSTS],
+    /// Highest varying slot read plus one; a batch with fewer slots falls back to the VM.
+    inputs: u8,
+    /// Highest uniform index read plus one; a batch with fewer uniforms falls back to the VM.
+    uniforms: u8,
+    /// True when the ops include a lane discard.
+    discard: bool,
+    /// Highest temporary index written plus one, clamped to `MAX_TEMPS`.
+    num_temps: u8,
+    /// Packed `FLAG_*` bits: scratch reservation and fused dispatch.
+    flags: u8,
+    /// The four color output operands.
+    out: [u8; 4],
+    /// Scalar UV delta operand bytes for shifted sample ops.
+    uv_deltas: [u8; MAX_UV_DELTAS],
+    /// Number of entries used in `uv_deltas`.
+    uv_delta_count: u8,
+    /// Packed UV delta nibbles per shifted sample op: low nibble u, high nibble v.
+    uv_ops: [u8; MAX_TAPE_SAMPLES as usize],
+}
+
+impl MicroTape {
+    fn has_discard(&self) -> bool {
+        self.discard
+    }
+
+    fn needs_scratch(&self) -> bool {
+        self.flags & FLAG_NEEDS_SCRATCH != 0
+    }
+
+    fn has_fused(&self) -> bool {
+        self.flags & FLAG_HAS_FUSED != 0
+    }
+}
+
+/// Where one IR register's value lives inside the tape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RVal {
+    /// A temporary produced by the op that wrote this IR register.
+    Temp(u16),
+    Input(u16),
+    Uniform(u16),
+    /// Slot in the compact constant window.
+    Const(u16),
+    /// An operand the op does not read.
+    Unused,
+}
+
+/// One recognized IR op before temporaries are assigned. Each operand keeps one source per
+/// lane, so a multi-lane read may span different producers (e.g. `normalize(vec3(x, y, 1.0))`).
+#[derive(Clone, Copy, Debug)]
+struct RawOp {
+    kind: u8,
+    width: u8,
+    dst: u16,
+    lanes: u8,
+    a: [RVal; 4],
+    b: [RVal; 4],
+    c: [RVal; 4],
+    /// Accumulator lanes for `K_SAMPLE2D_MADD`, unused otherwise.
+    d: [RVal; 4],
+    /// Scalar UV offset sources for shifted sample ops, unused otherwise.
+    du: RVal,
+    dv: RVal,
+    /// Sampler unit for sample ops or flags for fused ops.
+    imm: u8,
+}
+
+/// Marks an operand the op does not read.
+const NO_REG: u16 = u16::MAX;
+
+fn src_of(regs: &[Option<RVal>], reg: u16) -> Option<RVal> {
+    regs.get(reg as usize).copied().flatten()
+}
+
+/// Appends one micro-op, first binding its destination run to fresh temporaries.
+#[allow(clippy::too_many_arguments)]
+fn emit_op(
+    raw: &mut Vec<RawOp>,
+    regs: &mut [Option<RVal>],
+    kind: u8,
+    width: u8,
+    dst: u16,
+    lanes: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+) -> Option<()> {
+    let ol = operand_lanes(kind, width);
+    let take = |r: u16, n: u8| -> Option<[RVal; 4]> {
+        let mut out = [RVal::Unused; 4];
+        if r == NO_REG {
+            return Some(out);
+        }
+        for (k, slot) in out.iter_mut().enumerate().take(n as usize) {
+            *slot = src_of(regs, r + k as u16)?;
+        }
+        Some(out)
+    };
+    let (av, bv, cv) = (take(a, ol[0])?, take(b, ol[1])?, take(c, ol[2])?);
+    if raw.len() >= MAX_TAPE_OPS {
+        return None;
+    }
+    for k in 0..lanes as u16 {
+        *regs.get_mut(dst as usize + k as usize)? = Some(RVal::Temp(dst + k));
+    }
+    raw.push(RawOp {
+        kind,
+        width,
+        dst,
+        lanes,
+        a: av,
+        b: bv,
+        c: cv,
+        d: [RVal::Unused; 4],
+        du: RVal::Unused,
+        dv: RVal::Unused,
+        imm: 0,
+    });
+    Some(())
+}
+
+/// Number of consecutive operand lanes each operand of `kind` reads.
+fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
+    match kind {
+        K_DOT3 => [3, 3, 0, 0],
+        K_NORM3 => [3, 0, 0, 0],
+        K_VADD | K_VSUB | K_VMUL => [width, width, 0, 0],
+        K_VMULS => [width, 1, 0, 0],
+        K_VFMADD => [width, width, width, 0],
+        K_VFMADDS => [width, 1, width, 0],
+        K_LOAD => [width, 0, 0, 0],
+        K_SAMPLE2D | K_CMP | K_AND | K_DISCARD_CMP => [1, 1, 0, 0],
+        K_SAMPLE2D_MULS => [1, 1, 1, 0],
+        K_SAMPLE2D_MADD => [1, 1, 1, width],
+        K_NORM3_BIN => [3, 3, 0, 0],
+        K_DOT3_MAX => [3, 3, 1, 0],
+        K_DISCARD_IF => [1, 0, 0, 0],
+        _ => [1, 1, 1, 0],
+    }
+}
+
+/// Collects the temporaries one op reads, for the last-use pass.
+fn raw_reads(op: &RawOp, out: &mut [u16; 16]) -> usize {
+    let mut n = 0;
+    let ol = operand_lanes(op.kind, op.width);
+    for (vals, lanes) in [(&op.a, ol[0]), (&op.b, ol[1]), (&op.c, ol[2]), (&op.d, ol[3])] {
+        for &v in &vals[..lanes as usize] {
+            if let RVal::Temp(r) = v {
+                if n < out.len() {
+                    out[n] = r;
+                    n += 1;
+                }
+            }
+        }
+    }
+    for v in [op.du, op.dv] {
+        if let RVal::Temp(r) = v {
+            if n < out.len() {
+                out[n] = r;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Encodes one operand, widening the varying and uniform coverage the caller must satisfy.
+fn enc_src(
+    v: RVal,
+    lanes: u8,
+    map: &[u8],
+    inputs: &mut u8,
+    uniforms: &mut u8,
+) -> Option<u8> {
+    match v {
+        RVal::Temp(r) => {
+            let p = *map.get(r as usize)?;
+            if p == u8::MAX || usize::from(p) + usize::from(lanes) > MAX_TEMPS {
+                return None;
+            }
+            Some((SRC_TEMP << 6) | p)
+        }
+        RVal::Input(slot) => {
+            let top = slot.checked_add(u16::from(lanes) - 1)?;
+            if top >= 64 {
+                return None;
+            }
+            *inputs = (*inputs).max((top + 1) as u8);
+            Some((SRC_INPUT << 6) | slot as u8)
+        }
+        RVal::Uniform(idx) => {
+            let top = idx.checked_add(u16::from(lanes) - 1)?;
+            if top >= 64 {
+                return None;
+            }
+            *uniforms = (*uniforms).max((top + 1) as u8);
+            Some((SRC_UNIFORM << 6) | idx as u8)
+        }
+        RVal::Const(slot) => {
+            let top = usize::from(slot) + usize::from(lanes);
+            (top <= MAX_TAPE_CONSTS).then_some((SRC_CONST << 6) | slot as u8)
+        }
+        RVal::Unused => Some(0),
+    }
+}
+
+/// True when every lane of a multi-lane operand already sits in one addressable run.
+fn run_is_contiguous(vals: &[RVal; 4], lanes: u8, map: &[u8]) -> Option<u8> {
+    let lanes = lanes as usize;
+    match vals[0] {
+        RVal::Temp(base) => {
+            let p = *map.get(base as usize)?;
+            if p == u8::MAX || usize::from(p) + lanes > MAX_TEMPS {
+                return None;
+            }
+            for (k, &v) in vals.iter().enumerate().take(lanes).skip(1) {
+                let RVal::Temp(r) = v else { return None };
+                if r != base + k as u16 || map.get(r as usize).copied() != Some(p + k as u8) {
+                    return None;
+                }
+            }
+            Some((SRC_TEMP << 6) | p)
+        }
+        RVal::Input(slot) => {
+            for (k, &v) in vals.iter().enumerate().take(lanes).skip(1) {
+                if v != RVal::Input(slot + k as u16) {
+                    return None;
+                }
+            }
+            (slot as usize + lanes <= 64).then_some((SRC_INPUT << 6) | slot as u8)
+        }
+        RVal::Uniform(idx) => {
+            for (k, &v) in vals.iter().enumerate().take(lanes).skip(1) {
+                if v != RVal::Uniform(idx + k as u16) {
+                    return None;
+                }
+            }
+            (idx as usize + lanes <= 64).then_some((SRC_UNIFORM << 6) | idx as u8)
+        }
+        RVal::Const(slot) => {
+            for (k, &v) in vals.iter().enumerate().take(lanes).skip(1) {
+                if v != RVal::Const(slot + k as u16) {
+                    return None;
+                }
+            }
+            (usize::from(slot) + lanes <= MAX_TAPE_CONSTS)
+                .then_some((SRC_CONST << 6) | slot as u8)
+        }
+        RVal::Unused => None,
+    }
+}
+
+/// Bitmasks of the few non-temp sources a tape hoists into temp slots at its start.
+struct Hoist {
+    input: u64,
+    uniform: u64,
+    constant: u8,
+    uniform_base: u8,
+    constant_base: u8,
+}
+
+impl Hoist {
+    const NONE: Self =
+        Self { input: 0, uniform: 0, constant: 0, uniform_base: 0, constant_base: 0 };
+
+    fn new(input: u64, uniform: u64, constant: u8) -> Self {
+        let uniform_base = input.count_ones() as u8;
+        let constant_base = uniform_base + uniform.count_ones() as u8;
+        Self { input, uniform, constant, uniform_base, constant_base }
+    }
+
+    fn slot(&self, v: RVal) -> Option<u8> {
+        let (mask, idx, base) = match v {
+            RVal::Input(s) if (s as usize) < 64 => (self.input, u32::from(s), 0),
+            RVal::Uniform(i) if (i as usize) < 64 => {
+                (self.uniform, u32::from(i), self.uniform_base)
+            }
+            RVal::Const(c) if (c as usize) < MAX_TAPE_CONSTS => {
+                (u64::from(self.constant), u32::from(c), self.constant_base)
+            }
+            _ => return None,
+        };
+        if mask & (1u64 << idx) == 0 {
+            return None;
+        }
+        let below = mask & ((1u64 << idx) - 1);
+        Some(base + below.count_ones() as u8)
+    }
+
+    fn encode(&self, vals: &[RVal; 4], lanes: u8) -> Option<u8> {
+        let base = self.slot(vals[0])?;
+        for (k, &v) in vals.iter().enumerate().take(lanes as usize).skip(1) {
+            let want = match vals[0] {
+                RVal::Input(s) => RVal::Input(s + k as u16),
+                RVal::Uniform(i) => RVal::Uniform(i + k as u16),
+                RVal::Const(c) => RVal::Const(c + k as u16),
+                _ => return None,
+            };
+            if v != want || self.slot(want)? != base + k as u8 {
+                return None;
+            }
+        }
+        Some((SRC_TEMP << 6) | base)
+    }
+}
+
+fn mark_source(v: RVal, input: &mut u64, uniform: &mut u64, constant: &mut u8) {
+    match v {
+        RVal::Input(s) if (s as usize) < 64 => *input |= 1u64 << s,
+        RVal::Uniform(i) if (i as usize) < 64 => *uniform |= 1u64 << i,
+        RVal::Const(c) if (c as usize) < MAX_TAPE_CONSTS => *constant |= 1u8 << c,
+        _ => {}
+    }
+}
+
+/// Scans raw ops for the source bitmasks and whether hoisting is worth its load ops.
+#[inline(never)]
+fn source_masks(raw: &[RawOp]) -> (u64, u64, u8, bool) {
+    let (mut input, mut uniform, mut constant) = (0u64, 0u64, 0u8);
+    let (mut any_uv, mut any_other) = (false, false);
+    for op in raw {
+        let ol = operand_lanes(op.kind, op.width);
+        for (vals, lanes) in [(&op.a, ol[0]), (&op.b, ol[1]), (&op.c, ol[2]), (&op.d, ol[3])] {
+            for &v in &vals[..lanes as usize] {
+                mark_source(v, &mut input, &mut uniform, &mut constant);
+            }
+        }
+        for v in [op.du, op.dv] {
+            mark_source(v, &mut input, &mut uniform, &mut constant);
+        }
+        if matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
+            if op.imm & UV_PATH_BIT != 0 {
+                any_uv = true;
+            }
+        } else {
+            any_other = true;
+        }
+    }
+    // Sample-only tapes read uniforms and constants as cheap broadcasts, so hoisting them
+    // into full temp registers costs more than it saves and disables the input UV fast path.
+    let skip_hoist = any_uv && !any_other;
+    (input, uniform, constant, skip_hoist)
+}
+
+/// Appends one micro-op to the tape being built.
+#[inline(always)]
+fn push_op(tape: &mut MicroTape, op_len: &mut usize, op: MicroOp) -> Option<()> {
+    if *op_len >= MAX_TAPE_OPS {
+        return None;
+    }
+    tape.ops[*op_len] = op;
+    *op_len += 1;
+    Some(())
+}
+
+/// Encodes one scalar operand, using its hoisted temp slot when present.
+fn enc_scalar(
+    v: RVal,
+    map: &[u8],
+    hoist: &Hoist,
+    inputs: &mut u8,
+    uniforms: &mut u8,
+) -> Option<u8> {
+    if let Some(slot) = hoist.slot(v) {
+        return Some((SRC_TEMP << 6) | slot);
+    }
+    enc_src(v, 1, map, inputs, uniforms)
+}
+
+/// Encodes a multi-lane operand, gathering lanes from different producers into one temp run.
+#[allow(clippy::too_many_arguments)]
+fn enc_run(
+    vals: &[RVal; 4],
+    lanes: u8,
+    map: &[u8],
+    hoist: &Hoist,
+    inputs: &mut u8,
+    uniforms: &mut u8,
+    used: &mut u32,
+    tape: &mut MicroTape,
+    op_len: &mut usize,
+) -> Option<u8> {
+    if lanes == 0 {
+        return Some(0);
+    }
+    if let Some(encoded) = hoist.encode(vals, lanes) {
+        return Some(encoded);
+    }
+    if lanes == 1 {
+        return enc_scalar(vals[0], map, hoist, inputs, uniforms);
+    }
+    if let Some(encoded) = run_is_contiguous(vals, lanes, map) {
+        let top = match vals[0] {
+            RVal::Input(slot) | RVal::Uniform(slot) => slot + u16::from(lanes) - 1,
+            _ => 0,
+        };
+        match vals[0] {
+            RVal::Input(_) => {
+                if top >= 64 {
+                    return None;
+                }
+                *inputs = (*inputs).max((top + 1) as u8);
+            }
+            RVal::Uniform(_) => {
+                if top >= 64 {
+                    return None;
+                }
+                *uniforms = (*uniforms).max((top + 1) as u8);
+            }
+            _ => {}
+        }
+        return Some(encoded);
+    }
+    let dst = alloc_run(*used, lanes)?;
+    *used |= run_mask(dst, lanes);
+    for (k, &v) in vals.iter().enumerate().take(lanes as usize) {
+        let src = enc_scalar(v, map, hoist, inputs, uniforms)?;
+        push_op(tape, op_len, MicroOp { kind: K_MOV, dst: dst + k as u8, a: src, b: 0, c: 0 })?;
+    }
+    Some((SRC_TEMP << 6) | dst)
+}
+
+/// True when two half-open register runs share no register.
+fn runs_disjoint(a: u16, an: u16, b: u16, bn: u16) -> bool {
+    a + an <= b || b + bn <= a
+}
+
+/// True when a raw op after `start` or a tape output reads `reg` before redefining it.
+fn reg_live_after(raw: &[RawOp], out_vals: &[RVal; 4], start: usize, reg: u16) -> bool {
+    let mut reads = [0u16; 16];
+    for op in &raw[start..] {
+        let n = raw_reads(op, &mut reads);
+        if reads[..n].contains(&reg) {
+            return true;
+        }
+        if reg >= op.dst && reg < op.dst + u16::from(op.lanes) {
+            return false;
+        }
+    }
+    out_vals.iter().any(|v| matches!(v, RVal::Temp(r) if *r == reg))
+}
+
+/// Fuses `Sample2D` plus a scalar weight mul/madd when the sample run dies at the consumer.
+fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
+    let mut i = 0;
+    while i + 1 < raw.len() {
+        let sample = raw[i];
+        let consumer = raw[i + 1];
+        let madd = consumer.kind == K_VFMADDS;
+        let muls = consumer.kind == K_VMULS;
+        if sample.kind != K_SAMPLE2D
+            || sample.width != 4
+            || sample.lanes != 4
+            || sample.imm >= 8
+            || !(madd || muls)
+        {
+            i += 1;
+            continue;
+        }
+        let width = consumer.width;
+        if width == 0 || width > 4 || consumer.lanes != width {
+            i += 1;
+            continue;
+        }
+        let wn = u16::from(width);
+        let sbase = sample.dst;
+        let dst = consumer.dst;
+        let sample_lanes =
+            (0..wn).all(|k| consumer.a[k as usize] == RVal::Temp(sbase + k));
+        let dst_clear = runs_disjoint(dst, wn, sbase, 4);
+        let weight_clear = !matches!(consumer.b[0], RVal::Temp(r) if sbase <= r && r < sbase + 4);
+        let sample_clear = (sbase..sbase + 4).all(|r| !reg_live_after(raw, out_vals, i + 2, r));
+        let mut acc_ok = true;
+        let mut acc_base = 0u16;
+        if madd {
+            match consumer.c[0] {
+                RVal::Temp(r) => acc_base = r,
+                _ => acc_ok = false,
+            }
+            if acc_ok {
+                acc_ok = (0..wn).all(|k| consumer.c[k as usize] == RVal::Temp(acc_base + k));
+            }
+            if acc_ok {
+                let same = acc_base == dst;
+                let disjoint = runs_disjoint(acc_base, wn, dst, wn)
+                    && runs_disjoint(acc_base, wn, sbase, 4);
+                let acc_clear =
+                    (acc_base..acc_base + wn).all(|r| !reg_live_after(raw, out_vals, i + 2, r));
+                acc_ok = (same || disjoint) && acc_clear;
+            }
+        }
+        if !(sample_lanes && dst_clear && weight_clear && sample_clear && acc_ok) {
+            i += 1;
+            continue;
+        }
+        let fused = RawOp {
+            kind: if madd { K_SAMPLE2D_MADD } else { K_SAMPLE2D_MULS },
+            width,
+            dst,
+            lanes: consumer.lanes,
+            a: sample.a,
+            b: sample.b,
+            c: consumer.b,
+            d: if madd { consumer.c } else { [RVal::Unused; 4] },
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: sample.imm,
+        };
+        raw[i] = fused;
+        raw.remove(i + 1);
+        i += 1;
+    }
+}
+
+/// Fuses `VADD`/`VSUB` + `Norm3` and `Dot3` + `Max` when the intermediate run dies.
+fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
+    let mut i = 0;
+    while i + 1 < raw.len() {
+        let first = raw[i];
+        let second = raw[i + 1];
+        if matches!(first.kind, K_VADD | K_VSUB)
+            && first.width == 3
+            && first.lanes == 3
+            && second.kind == K_NORM3
+            && second.width == 3
+            && second.lanes == 3
+        {
+            let lanes_ok =
+                (0..3).all(|k| second.a[k] == RVal::Temp(first.dst + k as u16));
+            let dead = (0..3)
+                .all(|r| !reg_live_after(raw, out_vals, i + 2, first.dst + r));
+            if lanes_ok && dead {
+                raw[i] = RawOp {
+                    kind: K_NORM3_BIN,
+                    width: 3,
+                    dst: second.dst,
+                    lanes: 3,
+                    a: first.a,
+                    b: first.b,
+                    c: [RVal::Unused; 4],
+                    d: [RVal::Unused; 4],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: u8::from(first.kind == K_VSUB),
+                };
+                raw.remove(i + 1);
+                i += 1;
+                continue;
+            }
+        }
+        if first.kind == K_DOT3
+            && first.width == 3
+            && first.lanes == 1
+            && second.kind == K_MAX
+            && second.width == 1
+            && second.lanes == 1
+            && second.a[0] == RVal::Temp(first.dst)
+            && !matches!(second.b[0], RVal::Temp(r) if r == first.dst)
+            && !reg_live_after(raw, out_vals, i + 2, first.dst)
+        {
+            raw[i] = RawOp {
+                kind: K_DOT3_MAX,
+                width: 3,
+                dst: second.dst,
+                lanes: 1,
+                a: first.a,
+                b: first.b,
+                c: second.b,
+                d: [RVal::Unused; 4],
+                du: RVal::Unused,
+                dv: RVal::Unused,
+                imm: 0,
+            };
+            raw.remove(i + 1);
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// True when a raw op writes `reg`.
+fn op_writes(op: &RawOp, reg: u16) -> bool {
+    reg >= op.dst && reg < op.dst + u16::from(op.lanes)
+}
+
+/// Index of the last op before `before` that writes `reg`.
+fn last_write(raw: &[RawOp], before: usize, reg: u16) -> Option<usize> {
+    (0..before).rev().find(|&i| op_writes(&raw[i], reg))
+}
+
+/// True when an op in `start..end` writes `reg`.
+fn written_between(raw: &[RawOp], start: usize, end: usize, reg: u16) -> bool {
+    raw[start..end].iter().any(|op| op_writes(op, reg))
+}
+
+/// Resolves a `Neg` temp source to its operand; `None` when it is not a plain negation.
+fn neg_source(raw: &[RawOp], before: usize, v: RVal) -> Option<RVal> {
+    let RVal::Temp(s) = v else { return None };
+    let d = last_write(raw, before, s)?;
+    let op = &raw[d];
+    if op.kind != K_NEG || op.width != 1 || op.lanes != 1 || op.dst != s {
+        return None;
+    }
+    let x = op.a[0];
+    if x == RVal::Unused || x == RVal::Temp(s) {
+        return None;
+    }
+    if let RVal::Temp(r) = x {
+        if written_between(raw, d + 1, before, r) {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+#[derive(Clone, Copy)]
+struct UvCoord {
+    base: RVal,
+    delta: RVal,
+    sub: bool,
+}
+
+/// Resolves a sample coordinate to a base source plus an optional scalar offset.
+fn resolve_uv_coord(raw: &[RawOp], i: usize, v: RVal) -> Option<UvCoord> {
+    if v == RVal::Unused {
+        return None;
+    }
+    let RVal::Temp(t) = v else {
+        return Some(UvCoord { base: v, delta: RVal::Unused, sub: false });
+    };
+    let plain = UvCoord { base: v, delta: RVal::Unused, sub: false };
+    let Some(d) = last_write(raw, i, t) else { return Some(plain) };
+    let op = &raw[d];
+    if op.kind == K_NEG && op.width == 1 && op.lanes == 1 && op.dst == t {
+        return None;
+    }
+    if !matches!(op.kind, K_ADD | K_SUB) || op.width != 1 || op.lanes != 1 || op.dst != t {
+        return Some(plain);
+    }
+    let base = op.a[0];
+    let mut delta = op.b[0];
+    if base == RVal::Unused
+        || delta == RVal::Unused
+        || base == RVal::Temp(t)
+        || delta == RVal::Temp(t)
+    {
+        return None;
+    }
+    for operand in [base, delta] {
+        if let RVal::Temp(r) = operand {
+            if written_between(raw, d + 1, i, r) {
+                return None;
+            }
+        }
+    }
+    let mut sub = op.kind == K_SUB;
+    if let Some(x) = neg_source(raw, i, delta) {
+        if x == RVal::Temp(t) || x == RVal::Unused {
+            return None;
+        }
+        if let RVal::Temp(r) = x {
+            if written_between(raw, d + 1, i, r) {
+                return None;
+            }
+        }
+        delta = x;
+        sub = !sub;
+    }
+    Some(UvCoord { base, delta, sub })
+}
+
+/// Resolves the `(u, v)` sample coordinates, fusing a 2-lane `VADD`/`VSUB` offset pair as
+/// well as scalar offset ops.
+#[inline(never)]
+fn resolve_uv_pair(raw: &[RawOp], i: usize, u_src: RVal, v_src: RVal) -> Option<(UvCoord, UvCoord)> {
+    if let (RVal::Temp(tu), RVal::Temp(tv)) = (u_src, v_src) {
+        if tu != tv && (tu == tv.wrapping_add(1) || tv == tu.wrapping_add(1)) {
+            let base_t = tu.min(tv);
+            if let Some(d) = last_write(raw, i, base_t) {
+                let op = raw[d];
+                let vector =
+                    matches!(op.kind, K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
+                if vector && op.dst == base_t && last_write(raw, i, base_t + 1) == Some(d) {
+                    let u_lane = if tu == base_t { 0 } else { 1 };
+                    let v_lane = 1 - u_lane;
+                    let mut coords = [UvCoord {
+                        base: RVal::Unused,
+                        delta: RVal::Unused,
+                        sub: false,
+                    }; 2];
+                    for (lane, slot) in coords.iter_mut().enumerate() {
+                        let base = op.a[lane];
+                        let mut delta = op.b[lane];
+                        if base == RVal::Unused || delta == RVal::Unused {
+                            return None;
+                        }
+                        for operand in [base, delta] {
+                            if let RVal::Temp(r) = operand {
+                                if r == base_t || r == base_t + 1 {
+                                    return None;
+                                }
+                                if written_between(raw, d + 1, i, r) {
+                                    return None;
+                                }
+                            }
+                        }
+                        let mut sub = op.kind == K_VSUB;
+                        if let Some(x) = neg_source(raw, i, delta) {
+                            if x == RVal::Unused {
+                                return None;
+                            }
+                            if let RVal::Temp(r) = x {
+                                if r == base_t || r == base_t + 1 {
+                                    return None;
+                                }
+                                if written_between(raw, d + 1, i, r) {
+                                    return None;
+                                }
+                            }
+                            delta = x;
+                            sub = !sub;
+                        }
+                        *slot = UvCoord { base, delta, sub };
+                    }
+                    return Some((coords[u_lane], coords[v_lane]));
+                }
+            }
+        }
+    }
+    let u = resolve_uv_coord(raw, i, u_src)?;
+    let v = resolve_uv_coord(raw, i, v_src)?;
+    Some((u, v))
+}
+
+/// True when any lane of a run written at `base` is read after `start`.
+fn run_live_after(raw: &[RawOp], out_vals: &[RVal; 4], start: usize, base: u16, lanes: u8) -> bool {
+    (0..u16::from(lanes)).any(|k| reg_live_after(raw, out_vals, start, base + k))
+}
+
+/// Fuses scalar or 2-lane vector UV offset arithmetic into fused sample ops and drops dead
+/// offset ops.
+fn fuse_uv_offsets(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
+    let mut deltas: [RVal; MAX_UV_DELTAS] = [RVal::Unused; MAX_UV_DELTAS];
+    let mut num_deltas = 0usize;
+    let mut has_zero = false;
+    let mut any_shifted = false;
+    let mut resolved: Vec<(usize, UvCoord, UvCoord)> = Vec::new();
+    for i in 0..raw.len() {
+        let op = raw[i];
+        let fused = matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD);
+        if !fused || op.width == 0 || op.width > 4 || op.lanes != op.width {
+            continue;
+        }
+        let Some((u, v)) = resolve_uv_pair(raw, i, op.a[0], op.b[0]) else {
+            continue;
+        };
+        if u.delta != RVal::Unused || v.delta != RVal::Unused {
+            any_shifted = true;
+        }
+        resolved.push((i, u, v));
+    }
+    if !any_shifted {
+        return;
+    }
+    for (i, u, v) in resolved {
+        if u.delta == RVal::Unused && v.delta == RVal::Unused {
+            continue;
+        }
+        let mut need = 0usize;
+        for delta in [u.delta, v.delta] {
+            if delta != RVal::Unused && !deltas[..num_deltas].contains(&delta) {
+                need += 1;
+            }
+        }
+        let need_zero = (u.delta == RVal::Unused || v.delta == RVal::Unused) && !has_zero;
+        if need_zero {
+            need += 1;
+        }
+        if num_deltas + need > MAX_UV_DELTAS {
+            continue;
+        }
+        for delta in [u.delta, v.delta] {
+            if delta != RVal::Unused && !deltas[..num_deltas].contains(&delta) {
+                deltas[num_deltas] = delta;
+                num_deltas += 1;
+            }
+        }
+        if need_zero {
+            has_zero = true;
+            num_deltas += 1;
+        }
+        raw[i].a[0] = u.base;
+        raw[i].b[0] = v.base;
+        raw[i].du = u.delta;
+        raw[i].dv = v.delta;
+        raw[i].imm |= UV_PATH_BIT;
+        if u.delta != RVal::Unused && u.sub {
+            raw[i].imm |= 8;
+        }
+        if v.delta != RVal::Unused && v.sub {
+            raw[i].imm |= 16;
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = 0;
+        while i < raw.len() {
+            let op = raw[i];
+            let scalar =
+                matches!(op.kind, K_ADD | K_SUB | K_NEG) && op.width == 1 && op.lanes == 1;
+            let vector = matches!(op.kind, K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
+            if (scalar || vector)
+                && !run_live_after(raw, out_vals, i + 1, op.dst, op.lanes)
+            {
+                raw.remove(i);
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Marks each read whose value dies at its op.
+#[inline(never)]
+fn mark_dead_reads(raw: &[RawOp], num_regs: usize, out_vals: &[RVal; 4]) -> Vec<u16> {
+    let mut next = vec![usize::MAX; num_regs];
+    for v in out_vals {
+        if let RVal::Temp(r) = v {
+            if let Some(slot) = next.get_mut(*r as usize) {
+                *slot = raw.len();
+            }
+        }
+    }
+    let mut dead = vec![0u16; raw.len()];
+    let mut reads = [0u16; 16];
+    for i in (0..raw.len()).rev() {
+        let op = &raw[i];
+        let n = raw_reads(op, &mut reads);
+        for (bit, &r) in reads[..n].iter().enumerate() {
+            if next.get(r as usize).copied() == Some(usize::MAX) {
+                dead[i] |= 1 << bit;
+            }
+            if let Some(slot) = next.get_mut(r as usize) {
+                *slot = i;
+            }
+        }
+        for k in 0..op.lanes as u16 {
+            if let Some(slot) = next.get_mut((op.dst + k) as usize) {
+                *slot = usize::MAX;
+            }
+        }
+    }
+    dead
+}
+
+/// Emits one K_LOAD per contiguous run of up to four set source bits.
+#[inline(never)]
+fn emit_hoist_group(
+    tag: u8,
+    mut mask: u64,
+    tape: &mut MicroTape,
+    op_len: &mut usize,
+    next_slot: &mut u8,
+) -> Option<()> {
+    while mask != 0 {
+        let start = mask.trailing_zeros() as usize;
+        let run = (!(mask >> start)).trailing_zeros() as usize;
+        let count = run.min(4);
+        if tag == SRC_INPUT {
+            tape.inputs = tape.inputs.max((start + count) as u8);
+        } else if tag == SRC_UNIFORM {
+            tape.uniforms = tape.uniforms.max((start + count) as u8);
+        }
+        let width_bits = (count as u8 - 1) & 3;
+        push_op(
+            tape,
+            op_len,
+            MicroOp {
+                kind: K_LOAD | (width_bits << 5),
+                dst: *next_slot,
+                a: (tag << 6) | start as u8,
+                b: 0,
+                c: 0,
+            },
+        )?;
+        *next_slot += count as u8;
+        mask &= !(((1u64 << count) - 1) << start);
+    }
+    Some(())
+}
+
+/// Emits the hoisted source load ops and returns the next free temp slot.
+#[inline(never)]
+fn emit_hoist_ops(tape: &mut MicroTape, op_len: &mut usize, hoist: &Hoist) -> Option<u8> {
+    let mut next_slot = 0u8;
+    emit_hoist_group(SRC_INPUT, hoist.input, tape, op_len, &mut next_slot)?;
+    emit_hoist_group(SRC_UNIFORM, hoist.uniform, tape, op_len, &mut next_slot)?;
+    emit_hoist_group(SRC_CONST, u64::from(hoist.constant), tape, op_len, &mut next_slot)?;
+    Some(next_slot)
+}
+
+/// Adds or finds one UV delta operand byte in the tape's compact table.
+fn delta_slot(
+    deltas: &mut [u8; MAX_UV_DELTAS],
+    count: &mut usize,
+    byte: u8,
+) -> Option<u8> {
+    for (i, &d) in deltas.iter().enumerate().take(*count) {
+        if d == byte {
+            return Some(i as u8);
+        }
+    }
+    if *count >= MAX_UV_DELTAS {
+        return None;
+    }
+    deltas[*count] = byte;
+    let id = *count as u8;
+    *count += 1;
+    Some(id)
+}
+
+/// Encodes every raw op into `tape`, resolving operands through the temp map and hoist slots.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_tape_ops(
+    raw: &[RawOp],
+    dead: &[u16],
+    num_regs: usize,
+    out_vals: [RVal; 4],
+    hoist: &Hoist,
+    tape: &mut MicroTape,
+    op_len: &mut usize,
+    used: &mut u32,
+) -> Option<()> {
+    let mut map = vec![u8::MAX; num_regs];
+    let mut reads = [0u16; 16];
+    let mut inputs = tape.inputs;
+    let mut uniforms = tape.uniforms;
+    let mut uv_count = 0usize;
+    let mut delta_count = 0usize;
+    for (i, op) in raw.iter().enumerate() {
+        let lanes = operand_lanes(op.kind, op.width);
+        let a = enc_run(
+            &op.a,
+            lanes[0],
+            &map,
+            hoist,
+            &mut inputs,
+            &mut uniforms,
+            used,
+            tape,
+            op_len,
+        )?;
+        let b = enc_run(
+            &op.b,
+            lanes[1],
+            &map,
+            hoist,
+            &mut inputs,
+            &mut uniforms,
+            used,
+            tape,
+            op_len,
+        )?;
+        let c = enc_run(
+            &op.c,
+            lanes[2],
+            &map,
+            hoist,
+            &mut inputs,
+            &mut uniforms,
+            used,
+            tape,
+            op_len,
+        )?;
+        let fused_sample = matches!(op.kind, K_SAMPLE2D_MADD | K_SAMPLE2D_MULS);
+        let uv = fused_sample && op.imm & UV_PATH_BIT != 0;
+        if uv {
+            let mut coord = |delta: RVal, sub: bool| -> Option<u8> {
+                let byte = if delta == RVal::Unused {
+                    ZERO_DELTA_BYTE
+                } else {
+                    enc_scalar(delta, &map, hoist, &mut inputs, &mut uniforms)?
+                };
+                let id = delta_slot(&mut tape.uv_deltas, &mut delta_count, byte)?;
+                Some(id | if delta != RVal::Unused && sub { 8 } else { 0 })
+            };
+            let un = coord(op.du, op.imm & 8 != 0)?;
+            let vn = coord(op.dv, op.imm & 16 != 0)?;
+            if uv_count >= MAX_TAPE_SAMPLES as usize {
+                return None;
+            }
+            tape.uv_ops[uv_count] = un | (vn << 4);
+            uv_count += 1;
+        }
+        let base = if op.kind == K_SAMPLE2D_MADD {
+            let acc = run_is_contiguous(&op.d, lanes[3], &map)?;
+            if acc >= 64 {
+                return None;
+            }
+            acc
+        } else {
+            alloc_run(*used, op.lanes)?
+        };
+        // Allocate before releasing, so a source never shares a run with its own result.
+        for k in 0..op.lanes as u16 {
+            if let Some(slot) = map.get_mut(op.dst as usize + k as usize) {
+                if *slot != u8::MAX {
+                    *used &= !(1u32 << *slot);
+                }
+            }
+        }
+        let width_bits = op.width.saturating_sub(1) & 3;
+        let c_byte = if matches!(op.kind, K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_NORM3_BIN) {
+            op.imm
+        } else {
+            c
+        };
+        let kind = op.kind | (width_bits << 5) | if uv { 1u8 << 7 } else { 0 };
+        let dst_bits = if fused_sample { base | ((op.imm & 7) << 5) } else { base };
+        push_op(tape, op_len, MicroOp { kind, dst: dst_bits, a, b, c: c_byte })?;
+        if !fused_sample {
+            *used |= run_mask(base, op.lanes);
+            for k in 0..op.lanes as u16 {
+                *map.get_mut(op.dst as usize + k as usize)? = base + k as u8;
+            }
+        }
+        let n = raw_reads(op, &mut reads);
+        for (bit, &r) in reads[..n].iter().enumerate() {
+            if dead[i] & (1 << bit) == 0 {
+                continue;
+            }
+            if let Some(slot) = map.get_mut(r as usize) {
+                if *slot != u8::MAX {
+                    *used &= !(1u32 << *slot);
+                    *slot = u8::MAX;
+                }
+            }
+        }
+        if fused_sample {
+            // Bind the result after releasing sources, which may share an IR register.
+            *used |= run_mask(base, op.lanes);
+            for k in 0..op.lanes as u16 {
+                *map.get_mut(op.dst as usize + k as usize)? = base + k as u8;
+            }
+        }
+    }
+    for (ch, value) in out_vals.into_iter().enumerate() {
+        tape.out[ch] = enc_src(value, 1, &map, &mut inputs, &mut uniforms)?;
+    }
+    tape.inputs = inputs;
+    tape.uniforms = uniforms;
+    let mut max_temp = 1u8;
+    let mut needs_scratch = false;
+    let mut has_fused = false;
+    for op in &tape.ops[..*op_len] {
+        let kind = op.kind & 0x1f;
+        let width = usize::from((op.kind >> 5) & 3) + 1;
+        let dst = op.dst & (MAX_TEMPS as u8 - 1);
+        let lanes = match kind {
+            K_DISCARD_IF | K_DISCARD_CMP => 0,
+            K_DOT3 | K_DOT3_MAX => 1,
+            K_NORM3 | K_NORM3_BIN => 3,
+            K_SAMPLE2D => 4,
+            K_SAMPLE2D_MADD | K_SAMPLE2D_MULS => width as u8,
+            K_VADD | K_VSUB | K_VMUL | K_VMULS | K_VFMADD | K_VFMADDS | K_LOAD => width as u8,
+            _ => 1,
+        };
+        if lanes > 0 {
+            max_temp = max_temp.max(dst.saturating_add(lanes).min(MAX_TEMPS as u8));
+        }
+        if matches!(kind, K_SAMPLE2D_MADD | K_SAMPLE2D_MULS) {
+            has_fused = true;
+            if op.kind & 0x80 != 0 || (op.a < 64 && op.b < 64) {
+                needs_scratch = true;
+            }
+        }
+    }
+    // Fused sample ops reserve the last four temp slots, so a tape that cannot fit its
+    // scratch lanes inside MAX_TEMPS stays on the VM.
+    if needs_scratch && max_temp > (MAX_TEMPS - 4) as u8 {
+        return None;
+    }
+    tape.len = *op_len as u8;
+    tape.num_temps = max_temp;
+    if needs_scratch {
+        tape.flags |= FLAG_NEEDS_SCRATCH;
+    }
+    if has_fused {
+        tape.flags |= FLAG_HAS_FUSED;
+    }
+    tape.uv_delta_count = delta_count as u8;
+    Some(())
+}
+
+/// Assigns temporaries to the raw ops and packs them into `tape`.
+fn encode_tape(
+    raw: &[RawOp],
+    num_regs: usize,
+    out_vals: [RVal; 4],
+    tape: &mut MicroTape,
+) -> Option<()> {
+    let dead = mark_dead_reads(raw, num_regs, &out_vals);
+    let (in_mask, un_mask, co_mask, skip_hoist) = source_masks(raw);
+    let source_count = in_mask.count_ones() + un_mask.count_ones() + co_mask.count_ones();
+    let hoist = if source_count > 0 && source_count <= 8 && !skip_hoist {
+        Hoist::new(in_mask, un_mask, co_mask)
+    } else {
+        Hoist::NONE
+    };
+    let mut op_len = 0usize;
+    let mut used: u32 = 0;
+    if hoist.input != 0 || hoist.uniform != 0 || hoist.constant != 0 {
+        let next_slot = emit_hoist_ops(tape, &mut op_len, &hoist)?;
+        used = if next_slot >= 32 { u32::MAX } else { (1u32 << next_slot) - 1 };
+    }
+    encode_tape_ops(raw, &dead, num_regs, out_vals, &hoist, tape, &mut op_len, &mut used)
+}
+
+/// First run of `lanes` consecutive free temporaries.
+fn alloc_run(used: u32, lanes: u8) -> Option<u8> {
+    if lanes == 0 {
+        return Some(0);
+    }
+    let lanes = lanes as usize;
+    if lanes > MAX_TEMPS {
+        return None;
+    }
+    (0..=MAX_TEMPS - lanes).find(|&base| used & run_mask(base as u8, lanes as u8) == 0).map(
+        |base| base as u8,
+    )
+}
+
+fn run_mask(base: u8, lanes: u8) -> u32 {
+    if lanes == 0 {
+        0
+    } else {
+        ((1u32 << lanes) - 1) << base
+    }
+}
+
+/// Appends one constant value to the compact window and returns its slot.
+fn alloc_const(
+    consts: &mut [f32; MAX_TAPE_CONSTS],
+    next: &mut u8,
+    value: f32,
+) -> Option<u16> {
+    let slot = usize::from(*next);
+    if slot >= MAX_TAPE_CONSTS {
+        return None;
+    }
+    consts[slot] = value;
+    *next += 1;
+    Some(slot as u16)
+}
+
+/// Appends one non-control IR op to the raw tape.
+fn emit_ir_op(
+    op: &Op,
+    fs: &CompiledShader,
+    regs: &mut [Option<RVal>],
+    raw: &mut Vec<RawOp>,
+    consts: &mut [f32; MAX_TAPE_CONSTS],
+    next_const: &mut u8,
+    samples: &mut u8,
+) -> Option<()> {
+    match *op {
+        Op::LoadInput { dst, slot } => *regs.get_mut(dst as usize)? = Some(RVal::Input(slot)),
+        Op::VecLoadInput { dst, slot, count } => {
+            for k in 0..count as u16 {
+                *regs.get_mut(dst as usize + k as usize)? = Some(RVal::Input(slot + k));
+            }
+        }
+        Op::LoadConst { dst, idx } => {
+            let bits = *fs.const_pool.get(idx as usize)?;
+            let slot = alloc_const(consts, next_const, f32::from_bits(bits))?;
+            *regs.get_mut(dst as usize)? = Some(RVal::Const(slot));
+        }
+        Op::Mov { dst, src } => {
+            let v = src_of(regs, src)?;
+            *regs.get_mut(dst as usize)? = Some(v);
+        }
+        Op::VecMov { count, dst, src } => {
+            for k in 0..count as u16 {
+                let v = src_of(regs, src + k)?;
+                *regs.get_mut(dst as usize + k as usize)? = Some(v);
+            }
+        }
+        Op::Neg { dst, src } => {
+            emit_op(raw, regs, K_NEG, 1, dst, 1, src, NO_REG, NO_REG)?;
+        }
+        Op::Add { dst, a, b } => {
+            emit_op(raw, regs, K_ADD, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Sub { dst, a, b } => {
+            emit_op(raw, regs, K_SUB, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Mul { dst, a, b } => {
+            emit_op(raw, regs, K_MUL, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Div { dst, a, b } => {
+            emit_op(raw, regs, K_DIV, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::MulAdd { dst, a, b, c } => {
+            emit_op(raw, regs, K_MULADD, 1, dst, 1, a, b, c)?;
+        }
+        Op::Max { dst, a, b } => {
+            emit_op(raw, regs, K_MAX, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Min { dst, a, b } => {
+            emit_op(raw, regs, K_MIN, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Gt { dst, a, b }
+        | Op::Lt { dst, a, b }
+        | Op::Le { dst, a, b }
+        | Op::Ge { dst, a, b }
+        | Op::Eq { dst, a, b }
+        | Op::Ne { dst, a, b } => {
+            emit_op(raw, regs, K_CMP, 1, dst, 1, a, b, NO_REG)?;
+            let code = match *op {
+                Op::Gt { .. } => CmpOp::Gt as u8,
+                Op::Lt { .. } => CmpOp::Lt as u8,
+                Op::Le { .. } => CmpOp::Le as u8,
+                Op::Ge { .. } => CmpOp::Ge as u8,
+                Op::Eq { .. } => CmpOp::Eq as u8,
+                _ => CmpOp::Ne as u8,
+            };
+            if let Some(last) = raw.last_mut() {
+                last.imm = code;
+            }
+        }
+        Op::And { dst, a, b } => {
+            emit_op(raw, regs, K_AND, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Select { dst, cond, t, f } => {
+            emit_op(raw, regs, K_SELECT, 1, dst, 1, cond, t, f)?;
+        }
+        Op::Clamp { dst, x, lo, hi } => {
+            emit_op(raw, regs, K_CLAMP, 1, dst, 1, x, lo, hi)?;
+        }
+        Op::Pow { dst, a, b } => {
+            emit_op(raw, regs, K_POW, 1, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Sqrt { dst, src } => {
+            emit_op(raw, regs, K_SQRT, 1, dst, 1, src, NO_REG, NO_REG)?;
+        }
+        Op::Rsqrt { dst, src } => {
+            emit_op(raw, regs, K_RSQRT, 1, dst, 1, src, NO_REG, NO_REG)?;
+        }
+        Op::Dot3 { dst, a, b } => {
+            emit_op(raw, regs, K_DOT3, 3, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Norm3 { dst, src } => {
+            emit_op(raw, regs, K_NORM3, 3, dst, 3, src, NO_REG, NO_REG)?;
+        }
+        Op::VecBin { op, count, dst, a, b } => {
+            let kind = match op {
+                VecBinOp::Add => K_VADD,
+                VecBinOp::Sub => K_VSUB,
+                VecBinOp::Mul => K_VMUL,
+                _ => return None,
+            };
+            emit_op(raw, regs, kind, count, dst, count, a, b, NO_REG)?;
+        }
+        Op::VecBinS { op, count, dst, a, s } => {
+            if op != VecBinOp::Mul {
+                return None;
+            }
+            emit_op(raw, regs, K_VMULS, count, dst, count, a, s, NO_REG)?;
+        }
+        Op::VecFmadd { count, dst, a, b, c } => {
+            emit_op(raw, regs, K_VFMADD, count, dst, count, a, b, c)?;
+        }
+        Op::VecFmaddS { count, dst, a, s, c } => {
+            emit_op(raw, regs, K_VFMADDS, count, dst, count, a, s, c)?;
+        }
+        Op::Sample2D { dst, sampler, u, v } => {
+            *samples += 1;
+            emit_op(raw, regs, K_SAMPLE2D, 4, dst, 4, u, v, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = sampler;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Recognizes a straight-line fragment body as a native micro tape. Anything the tape cannot
+/// reproduce exactly returns `None`, so the VM keeps the shader.
+fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFragKernel> {
+    let (ret, body) = match fs.ops.split_last() {
+        Some((Op::ReturnVec4 { src }, body)) => (*src, body),
+        _ => return None,
+    };
+    let mut consts = [0.0f32; MAX_TAPE_CONSTS];
+    let mut next_const = 0u8;
+    let mut regs: Vec<Option<RVal>> = vec![None; fs.num_regs];
+    // Sorted register ids keep runs of adjacent literal registers adjacent in the window.
+    let mut inits: Vec<(u16, f32)> = fs.const_inits.clone();
+    inits.sort_by_key(|&(r, _)| r);
+    for (r, value) in inits {
+        let slot = alloc_const(&mut consts, &mut next_const, value)?;
+        *regs.get_mut(r as usize)? = Some(RVal::Const(slot));
+    }
+    for &(r, idx) in &fs.uniform_inits {
+        *regs.get_mut(r as usize)? = Some(RVal::Uniform(idx));
+    }
+    let mut raw: Vec<RawOp> = Vec::new();
+    let mut samples = 0u8;
+    let mut discards = 0u8;
+    for op in &fs.setup_ops {
+        if is_control(op) {
+            return None;
+        }
+        emit_ir_op(op, fs, &mut regs, &mut raw, &mut consts, &mut next_const, &mut samples)?;
+    }
+    let mut pc = 0usize;
+    while pc < body.len() {
+        let op = &body[pc];
+        if allow_discard && matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. }) {
+            let is_discard = matches!(body.get(pc + 1), Some(Op::Discard))
+                && matches!(body.get(pc + 2), Some(Op::MaskPop));
+            if !is_discard {
+                return None;
+            }
+            match *op {
+                Op::MaskPush { cond, skip } if skip as usize == pc + 2 => {
+                    emit_op(&mut raw, &mut regs, K_DISCARD_IF, 1, 0, 0, cond, NO_REG, NO_REG)?;
+                }
+                Op::IfCmp { op: cmp, a, b, skip } if skip as usize == pc + 2 => {
+                    emit_op(&mut raw, &mut regs, K_DISCARD_CMP, 1, 0, 0, a, b, NO_REG)?;
+                    if let Some(last) = raw.last_mut() {
+                        last.imm = cmp as u8;
+                    }
+                }
+                _ => return None,
+            }
+            discards += 1;
+            pc += 3;
+            continue;
+        }
+        if is_control(op) {
+            return None;
+        }
+        emit_ir_op(op, fs, &mut regs, &mut raw, &mut consts, &mut next_const, &mut samples)?;
+        pc += 1;
+    }
+    if samples > MAX_TAPE_SAMPLES {
+        return None;
+    }
+    let mut out_vals = [RVal::Unused; 4];
+    for (ch, slot) in out_vals.iter_mut().enumerate() {
+        *slot = src_of(&regs, ret.wrapping_add(ch as u16))?;
+    }
+    fuse_sample2d(&mut raw, &out_vals);
+    fuse_uv_offsets(&mut raw, &out_vals);
+    fuse_lit_ops(&mut raw, &out_vals);
+    let mut tape = MicroTape {
+        ops: [MicroOp::NONE; MAX_TAPE_OPS],
+        len: 0,
+        consts,
+        inputs: 0,
+        uniforms: 0,
+        discard: false,
+        num_temps: 1,
+        flags: 0,
+        out: [0; 4],
+        uv_deltas: [0; MAX_UV_DELTAS],
+        uv_delta_count: 0,
+        uv_ops: [0; MAX_TAPE_SAMPLES as usize],
+    };
+    encode_tape(&raw, fs.num_regs, out_vals, &mut tape)?;
+    tape.discard = discards > 0;
+    Some(NativeFragKernel::Micro(tape))
+}
+
+const CMP_LT: u8 = CmpOp::Lt as u8;
+const CMP_LE: u8 = CmpOp::Le as u8;
+const CMP_GT: u8 = CmpOp::Gt as u8;
+const CMP_GE: u8 = CmpOp::Ge as u8;
+const CMP_EQ: u8 = CmpOp::Eq as u8;
+
+fn cmp_lane16(code: u8, a: Lane16, b: Lane16) -> Lane16 {
+    match code {
+        CMP_LT => a.lt(b),
+        CMP_LE => a.le(b),
+        CMP_GT => a.gt(b),
+        CMP_GE => a.ge(b),
+        CMP_EQ => a.eq(b),
+        _ => a.ne(b),
+    }
+}
+
+/// Converts a 16-lane mask into a 16-bit lane bitmask.
+#[inline(always)]
+fn lane16_bits(v: Lane16) -> u16 {
+    let mut bits = 0u16;
+    for q in 0..4 {
+        bits |= (v.0[q & 3].bitmask() as u16) << (q * 4);
+    }
+    bits
+}
+
+/// Resolves one operand lane. The input miss is unreachable after `eval_tape`'s slot check,
+/// so it reuses a temp lane instead of materializing a spilled zero constant.
+#[inline(always)]
+fn lane_at<const N: usize>(
+    src: u8,
+    off: usize,
+    regs: &[Lane16; N],
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> Lane16 {
+    if src < 64 {
+        return regs[((src as usize) + off) & (N - 1)];
+    }
+    match src >> 6 {
+        SRC_INPUT => inputs.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
+            Lane16::splat_f32(f32::from_bits((src as u32) ^ (off as u32)))
+        }),
+        SRC_UNIFORM => Lane16::splat_f32(
+            uniforms.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
+                f32::from_bits((src as u32) ^ (off as u32))
+            }),
+        ),
+        _ => Lane16::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
+    }
+}
+
+/// Resolves one quad of an operand lane, keeping per-quad ops at low register pressure.
+#[inline(always)]
+fn lane_at_q<const N: usize>(
+    src: u8,
+    off: usize,
+    q: usize,
+    regs: &[Lane16; N],
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> Lane4 {
+    if src < 64 {
+        return regs[((src as usize) + off) & (N - 1)].0[q & 3];
+    }
+    match src >> 6 {
+        SRC_INPUT => inputs.get((src as usize & 63) + off).map_or_else(
+            || {
+                Lane4::splat_f32(f32::from_bits(
+                    (src as u32) ^ (off as u32) ^ (q as u32),
+                ))
+            },
+            |v| v.0[q & 3],
+        ),
+        SRC_UNIFORM => Lane4::splat_f32(
+            uniforms.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
+                f32::from_bits((src as u32) ^ (off as u32) ^ (q as u32))
+            }),
+        ),
+        _ => Lane4::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
+    }
+}
+
+/// Borrows `u`/`v` and the four output lanes straight out of `regs` when both inputs are
+/// temporary registers outside the output window, so a sample writes in place.
+fn sample_window<const N: usize>(
+    regs: &mut [Lane16; N],
+    dst: usize,
+    u_src: u8,
+    v_src: u8,
+) -> Option<(&Lane16, &Lane16, &mut [Lane16; 4])> {
+    if u_src >> 6 != SRC_TEMP || v_src >> 6 != SRC_TEMP || dst + 4 > N {
+        return None;
+    }
+    let u = u_src as usize & (MAX_TEMPS - 1);
+    let v = v_src as usize & (MAX_TEMPS - 1);
+    if u >= N || v >= N || (dst..dst + 4).contains(&u) || (dst..dst + 4).contains(&v) {
+        return None;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (window, tail) = rest.split_at_mut(4);
+    let out: &mut [Lane16; 4] = window.try_into().ok()?;
+    let u_ref = if u < dst { head.get(u)? } else { tail.get(u - dst - 4)? };
+    let v_ref = if v < dst { head.get(v)? } else { tail.get(v - dst - 4)? };
+    Some((u_ref, v_ref, out))
+}
+
+/// Rare or call-heavy tape ops live in outlined helpers so the dispatch loop keeps few
+/// `Lane16` values live across its arms.
+#[inline(never)]
+fn tape_sample2d<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+) {
+    let mask = N - 1;
+    let dst = op.dst as usize & mask;
+    if let Some((u, v, out)) = sample_window(regs, dst, op.a, op.b) {
+        samplers.sample_2d_16(op.c, u, v, active, out);
+        return;
+    }
+    tape_sample2d_slow(regs, dst, op, inputs, uniforms, consts, samplers, active);
+}
+
+/// Slow sample path for input, uniform, const or overlapping-destination operands.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_slow<const N: usize>(
+    regs: &mut [Lane16; N],
+    dst: usize,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+) {
+    let u = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    let v = lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts);
+    if let Some(out) = regs.get_mut(dst..dst + 4).and_then(|s| s.try_into().ok()) {
+        samplers.sample_2d_16(op.c, &u, &v, active, out);
+        return;
+    }
+    tape_sample2d_wrapped(regs, dst, op, &u, &v, samplers, active);
+}
+
+/// Wraps the four sampled lanes across the end of a small temporary file.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_wrapped<const N: usize>(
+    regs: &mut [Lane16; N],
+    dst: usize,
+    op: &MicroOp,
+    u: &Lane16,
+    v: &Lane16,
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+) {
+    let mask = N - 1;
+    let mut sampled = [Lane16::zero(); 4];
+    samplers.sample_2d_16(op.c, u, v, active, &mut sampled);
+    for k in 0..4 {
+        regs[(dst + k) & mask] = sampled[k];
+    }
+}
+
+/// Sampler slot packed into a fused sample op's `dst` bits 5-7.
+fn fused_sampler(op: &MicroOp) -> u8 {
+    op.dst >> 5
+}
+
+/// Samples one fused tap on the resolved unit when the run has one, so a multi-tap shader
+/// resolves the level, filter and wrap once instead of once per tap.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_16_with(
+    unit: Option<&Fast2DUnit<'_>>,
+    samplers: &dyn TextureSampler,
+    sampler: u8,
+    u: &Lane16,
+    v: &Lane16,
+    active: &Lane16,
+    out: &mut [Lane16; 4],
+) {
+    match unit {
+        Some(unit) => unit.sample_into(u, v, active, out),
+        None => samplers.sample_2d_16(sampler, u, v, active, out),
+    }
+}
+
+#[inline(always)]
+fn fused_lane<const FMA: bool>(sample: Lane16, w: Lane16, acc: Lane16) -> Lane16 {
+    if FMA {
+        sample.mul_add(w, acc)
+    } else {
+        sample.mul(w)
+    }
+}
+
+#[inline(always)]
+fn fused_fold<const N: usize, const FMA: bool>(
+    regs: &mut [Lane16; N],
+    dst: usize,
+    src: usize,
+    w: Lane16,
+) {
+    let mask = N - 1;
+    let acc = regs[dst & mask];
+    regs[dst & mask] = fused_lane::<FMA>(regs[src & mask], w, acc);
+}
+
+/// Fused sample-plus-mul/madd hot path: samples into the four scratch lanes at the end
+/// of `regs`, then folds the sampled channels into `dst` in place.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_fused<const N: usize, const FMA: bool>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    unit: Option<&Fast2DUnit<'_>>,
+) {
+    let width = usize::from((op.kind >> 5) & 3) + 1;
+    let dst = (op.dst as usize & 31) & (N - 1);
+    let scratch = N - 4;
+    if op.a < 64 && op.b < 64 {
+        let u = op.a as usize & (MAX_TEMPS - 1);
+        let v = op.b as usize & (MAX_TEMPS - 1);
+        let (before, out_slice) = regs.split_at_mut(scratch);
+        let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else { return };
+        let (Some(u_ref), Some(v_ref)) = (before.get(u), before.get(v)) else { return };
+        sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
+    } else if op.a >> 6 == SRC_INPUT && op.b >> 6 == SRC_INPUT {
+        let Some(u_ref) = inputs.get((op.a & 63) as usize) else { return };
+        let Some(v_ref) = inputs.get((op.b & 63) as usize) else { return };
+        let (_, out_slice) = regs.split_at_mut(scratch);
+        let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else { return };
+        sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
+    } else {
+        tape_sample2d_fused_slow::<N, FMA>(regs, op, inputs, uniforms, consts, samplers, active);
+        return;
+    }
+    let w = scalar_lane::<N>(op.c, regs, inputs, uniforms, consts);
+    fused_fold::<N, FMA>(regs, dst, scratch, w);
+    if width > 1 {
+        fused_fold::<N, FMA>(regs, dst + 1, scratch + 1, w);
+    }
+    if width > 2 {
+        fused_fold::<N, FMA>(regs, dst + 2, scratch + 2, w);
+    }
+    if width > 3 {
+        fused_fold::<N, FMA>(regs, dst + 3, scratch + 3, w);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_muls<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    unit: Option<&Fast2DUnit<'_>>,
+) {
+    tape_sample2d_fused::<N, false>(regs, op, inputs, uniforms, consts, samplers, active, unit);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_madd<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    unit: Option<&Fast2DUnit<'_>>,
+) {
+    tape_sample2d_fused::<N, true>(regs, op, inputs, uniforms, consts, samplers, active, unit);
+}
+
+/// Resolved scalar UV offsets for one tape evaluation.
+struct UvDeltas {
+    /// Raw scalar values for delta ids 0..MAX_UV_DELTAS-1; the no-delta entry holds -0.0.
+    scalar: [f32; MAX_UV_DELTAS],
+    /// Bit `i` set when delta slot `i` is a uniform, constant or the no-delta sentinel.
+    scalar_mask: u8,
+    /// True when every delta slot the tape uses is a uniform, constant or sentinel.
+    all_scalar: bool,
+}
+
+impl UvDeltas {
+    fn resolve(tape: &MicroTape, uniforms: &[f32]) -> Self {
+        let mut out = Self {
+            scalar: [0.0; MAX_UV_DELTAS],
+            scalar_mask: 0,
+            all_scalar: true,
+        };
+        let count = usize::from(tape.uv_delta_count).min(MAX_UV_DELTAS);
+        for i in 0..count {
+            let src = tape.uv_deltas[i];
+            if src == ZERO_DELTA_BYTE {
+                // Adding -0.0 is the bit-exact identity for finite, zero and infinite lanes.
+                out.scalar[i] = -0.0;
+                out.scalar_mask |= 1 << i;
+                continue;
+            }
+            match src >> 6 {
+                SRC_UNIFORM => {
+                    out.scalar[i] = uniforms
+                        .get((src & 63) as usize)
+                        .copied()
+                        .unwrap_or(f32::from_bits(u32::from(src)));
+                    out.scalar_mask |= 1 << i;
+                }
+                SRC_CONST => {
+                    out.scalar[i] = tape.consts[(src as usize) & (MAX_TAPE_CONSTS - 1)];
+                    out.scalar_mask |= 1 << i;
+                }
+                _ => out.all_scalar = false,
+            }
+        }
+        out
+    }
+}
+
+/// Applies one packed scalar offset nibble to a coordinate without branching on sign:
+/// the sign bit flips the scalar sign and the no-delta entry holds -0.0 as the identity.
+#[inline(always)]
+fn apply_scalar_offset(base: Lane16, packed: u8, scalar: &[f32; MAX_UV_DELTAS]) -> Lane16 {
+    let id = packed & 7;
+    let sign = u32::from((packed >> 3) & 1) << 31;
+    let off = Lane16::splat_f32(f32::from_bits(scalar[id as usize].to_bits() ^ sign));
+    base.add(off)
+}
+
+/// Resolves one scalar coordinate source to a 16-lane value.
+#[inline(always)]
+fn uv_base<const N: usize>(
+    src: u8,
+    regs: &[Lane16; N],
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> Lane16 {
+    let tag = src >> 6;
+    if tag == SRC_INPUT {
+        inputs
+            .get((src & 63) as usize)
+            .copied()
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(src))))
+    } else if tag == SRC_UNIFORM {
+        Lane16::splat_f32(
+            uniforms
+                .get((src & 63) as usize)
+                .copied()
+                .unwrap_or_else(|| f32::from_bits(u32::from(src))),
+        )
+    } else if tag == SRC_CONST {
+        Lane16::splat_f32(consts[(src as usize) & (MAX_TAPE_CONSTS - 1)])
+    } else {
+        regs[(src as usize) & (N - 1)]
+    }
+}
+
+/// Resolves one scalar operand, checking constants and uniforms before inputs and temps.
+#[inline(always)]
+fn scalar_lane<const N: usize>(
+    src: u8,
+    regs: &[Lane16; N],
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> Lane16 {
+    let tag = src >> 6;
+    if tag == SRC_CONST {
+        Lane16::splat_f32(consts[(src as usize) & (MAX_TAPE_CONSTS - 1)])
+    } else if tag == SRC_UNIFORM {
+        Lane16::splat_f32(
+            uniforms
+                .get((src & 63) as usize)
+                .copied()
+                .unwrap_or_else(|| f32::from_bits(u32::from(src))),
+        )
+    } else if tag == SRC_INPUT {
+        inputs
+            .get((src & 63) as usize)
+            .copied()
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(src))))
+    } else {
+        regs[(src as usize) & (N - 1)]
+    }
+}
+
+/// Resolves one shifted UV coordinate: base plus or minus an optional scalar delta.
+fn uv_coord<const N: usize>(
+    src: u8,
+    delta_id: u8,
+    regs: &[Lane16; N],
+    tape: &MicroTape,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    deltas: &UvDeltas,
+) -> Lane16 {
+    let base = uv_base::<N>(src, regs, inputs, uniforms, &tape.consts);
+    let id = delta_id & 7;
+    if deltas.scalar_mask & (1 << id) != 0 {
+        let off = Lane16::splat_f32(deltas.scalar[id as usize]);
+        return if delta_id & 8 != 0 { base.sub(off) } else { base.add(off) };
+    }
+    let d = lane_at::<N>(tape.uv_deltas[id as usize], 0, regs, inputs, uniforms, &tape.consts);
+    if delta_id & 8 != 0 {
+        base.sub(d)
+    } else {
+        base.add(d)
+    }
+}
+
+/// Fused shifted-sample hot path: resolves the offset UVs, samples into the scratch lanes,
+/// then folds the sampled channels into `dst` in place.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_uv<const N: usize, const FMA: bool>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    packed: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    tape: &MicroTape,
+    deltas: &UvDeltas,
+    unit: Option<&Fast2DUnit<'_>>,
+) {
+    let width = usize::from((op.kind >> 5) & 3) + 1;
+    let dst = (op.dst as usize & 31) & (N - 1);
+    let (u, v) = if deltas.all_scalar
+        && op.a >> 6 == SRC_INPUT
+        && op.b >> 6 == SRC_INPUT
+    {
+        let u_base = inputs
+            .get((op.a & 63) as usize)
+            .copied()
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(op.a))));
+        let v_base = inputs
+            .get((op.b & 63) as usize)
+            .copied()
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(op.b))));
+        (
+            apply_scalar_offset(u_base, packed & 0x0f, &deltas.scalar),
+            apply_scalar_offset(v_base, packed >> 4, &deltas.scalar),
+        )
+    } else {
+        (
+            uv_coord::<N>(op.a, packed & 0x0f, regs, tape, inputs, uniforms, deltas),
+            uv_coord::<N>(op.b, packed >> 4, regs, tape, inputs, uniforms, deltas),
+        )
+    };
+    {
+        let (_, scratch) = regs.split_at_mut(N - 4);
+        let Some(out) = <&mut [Lane16; 4]>::try_from(scratch).ok() else { return };
+        sample_2d_16_with(unit, samplers, fused_sampler(op), &u, &v, active, out);
+    }
+    let w = scalar_lane::<N>(op.c, regs, inputs, uniforms, &tape.consts);
+    let scratch = N - 4;
+    fused_fold::<N, FMA>(regs, dst, scratch, w);
+    if width > 1 {
+        fused_fold::<N, FMA>(regs, dst + 1, scratch + 1, w);
+    }
+    if width > 2 {
+        fused_fold::<N, FMA>(regs, dst + 2, scratch + 2, w);
+    }
+    if width > 3 {
+        fused_fold::<N, FMA>(regs, dst + 3, scratch + 3, w);
+    }
+}
+
+/// Cold fused-sample path for uniform, constant or mixed UV operands.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_fused_slow<const N: usize, const FMA: bool>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+) {
+    let mask = N - 1;
+    let width = usize::from((op.kind >> 5) & 3) + 1;
+    let dst = op.dst as usize & mask;
+    let u = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    let v = lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts);
+    let w = lane_at::<N>(op.c, 0, regs, inputs, uniforms, consts);
+    let mut sampled = [Lane16::zero(); 4];
+    samplers.sample_2d_16(fused_sampler(op), &u, &v, active, &mut sampled);
+    for k in 0..width {
+        let idx = (dst + k) & mask;
+        let acc = regs[idx];
+        regs[idx] = fused_lane::<FMA>(sampled[k], w, acc);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_muls_uv<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    packed: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    tape: &MicroTape,
+    deltas: &UvDeltas,
+    unit: Option<&Fast2DUnit<'_>>,
+) {
+    tape_sample2d_uv::<N, false>(
+        regs, op, packed, inputs, uniforms, samplers, active, tape, deltas, unit,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_madd_uv<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    packed: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    tape: &MicroTape,
+    deltas: &UvDeltas,
+    unit: Option<&Fast2DUnit<'_>>,
+) {
+    tape_sample2d_uv::<N, true>(
+        regs, op, packed, inputs, uniforms, samplers, active, tape, deltas, unit,
+    );
+}
+
+#[inline(never)]
+fn tape_discard_if<const N: usize>(
+    regs: &[Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    active: &Lane16,
+    discard_mask: &mut u16,
+) {
+    let cond = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    *discard_mask |= lane16_bits(cond.and(*active));
+}
+
+#[inline(never)]
+fn tape_discard_cmp<const N: usize>(
+    regs: &[Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    active: &Lane16,
+    discard_mask: &mut u16,
+) {
+    let a = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    let b = lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts);
+    let cond = cmp_lane16(op.c, a, b);
+    *discard_mask |= lane16_bits(cond.and(*active));
+}
+
+#[inline(never)]
+fn tape_select<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let cond = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    let t = lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts);
+    let f = lane_at::<N>(op.c, 0, regs, inputs, uniforms, consts);
+    regs[op.dst as usize & (N - 1)] = Lane16::select(cond, t, f);
+}
+
+/// Computes one quad of `pow`, outlined so only one quad's polynomial is live.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_pow_quad<const N: usize>(
+    regs: &mut [Lane16; N],
+    dst: usize,
+    q: usize,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let a = lane_at_q::<N>(op.a, 0, q, regs, inputs, uniforms, consts);
+    let b = lane_at_q::<N>(op.b, 0, q, regs, inputs, uniforms, consts);
+    regs[dst].0[q] = a.pow(b);
+}
+
+#[inline(never)]
+fn tape_pow<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = N - 1;
+    let dst = op.dst as usize & mask;
+    for q in 0..4 {
+        tape_pow_quad(regs, dst, q, op, inputs, uniforms, consts);
+    }
+}
+
+#[inline(never)]
+fn tape_sqrt<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let a = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    let value = if op.kind & 0x1f == K_SQRT { a.sqrt() } else { a.rsqrt() };
+    regs[op.dst as usize & (N - 1)] = value;
+}
+
+#[inline(never)]
+fn tape_dot3<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let dst = op.dst as usize & (N - 1);
+    regs[dst] = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts)
+        .mul(lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts));
+    let term = lane_at::<N>(op.a, 1, regs, inputs, uniforms, consts)
+        .mul(lane_at::<N>(op.b, 1, regs, inputs, uniforms, consts));
+    regs[dst] = regs[dst].add(term);
+    let term = lane_at::<N>(op.a, 2, regs, inputs, uniforms, consts)
+        .mul(lane_at::<N>(op.b, 2, regs, inputs, uniforms, consts));
+    regs[dst] = regs[dst].add(term);
+}
+
+#[inline(never)]
+fn tape_norm3<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = N - 1;
+    let dst = op.dst as usize & mask;
+    let x = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts);
+    let y = lane_at::<N>(op.a, 1, regs, inputs, uniforms, consts);
+    let z = lane_at::<N>(op.a, 2, regs, inputs, uniforms, consts);
+    let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
+    let inv = d.max(Lane16::splat_f32(1e-8)).rsqrt();
+    regs[dst] = x.mul(inv);
+    regs[(dst + 1) & mask] = y.mul(inv);
+    regs[(dst + 2) & mask] = z.mul(inv);
+}
+
+/// Normalizes `regs[dst..dst+3]` in place after the components were stored there.
+#[inline(always)]
+fn norm3_finish<const N: usize>(regs: &mut [Lane16; N], dst: usize) {
+    let mask = N - 1;
+    let x = regs[dst];
+    let y = regs[(dst + 1) & mask];
+    let z = regs[(dst + 2) & mask];
+    let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
+    let inv = d.max(Lane16::splat_f32(1e-8)).rsqrt();
+    regs[dst] = x.mul(inv);
+    regs[(dst + 1) & mask] = y.mul(inv);
+    regs[(dst + 2) & mask] = z.mul(inv);
+}
+
+#[inline(never)]
+fn tape_norm3_bin<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = N - 1;
+    let dst = op.dst as usize & mask;
+    let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
+    let sign = Lane16::splat_f32(f32::from_bits(sign_bits));
+    regs[dst] = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts)
+        .add(lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts).xor(sign));
+    regs[(dst + 1) & mask] = lane_at::<N>(op.a, 1, regs, inputs, uniforms, consts)
+        .add(lane_at::<N>(op.b, 1, regs, inputs, uniforms, consts).xor(sign));
+    regs[(dst + 2) & mask] = lane_at::<N>(op.a, 2, regs, inputs, uniforms, consts)
+        .add(lane_at::<N>(op.b, 2, regs, inputs, uniforms, consts).xor(sign));
+    norm3_finish(regs, dst);
+}
+
+/// Computes a 3-component dot product then clamps it with the scalar operand.
+#[inline(never)]
+fn tape_dot3_max<const N: usize>(
+    regs: &mut [Lane16; N],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let dst = op.dst as usize & (N - 1);
+    regs[dst] = lane_at::<N>(op.a, 0, regs, inputs, uniforms, consts)
+        .mul(lane_at::<N>(op.b, 0, regs, inputs, uniforms, consts));
+    let term = lane_at::<N>(op.a, 1, regs, inputs, uniforms, consts)
+        .mul(lane_at::<N>(op.b, 1, regs, inputs, uniforms, consts));
+    regs[dst] = regs[dst].add(term);
+    let term = lane_at::<N>(op.a, 2, regs, inputs, uniforms, consts)
+        .mul(lane_at::<N>(op.b, 2, regs, inputs, uniforms, consts));
+    let dot = regs[dst].add(term);
+    let cap = lane_at::<N>(op.c, 0, regs, inputs, uniforms, consts);
+    regs[dst] = dot.max(cap);
+}
+
+/// Evaluates a tape over all 16 lanes at once, loading each operand only in the arm that
+/// reads it so at most two Lane16 values stay live on x86-64.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tape_ops<const N: usize, const FUSED: bool>(
+    tape: &MicroTape,
+    ops: &[MicroOp],
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    outs: &mut [[Lane16; 4]],
+    mut discard_mask: Option<&mut u16>,
+) -> bool {
+    let mask = N - 1;
+    let consts = &tape.consts;
+    let mut regs = [Lane16::zero(); N];
+    let at = |src: u8, off: usize, regs: &[Lane16; N]| {
+        lane_at(src, off, regs, inputs, uniforms, consts)
+    };
+    let uv_deltas = UvDeltas::resolve(tape, uniforms);
+    let mut uv_i = 0usize;
+    // A fused sample op resolves its unit once per run of taps that share it, so a 9-tap blur
+    // reuses one level, filter and wrap resolution instead of repeating it per tap.
+    let mut fast_unit: Option<(u8, Option<Fast2DUnit<'_>>)> = None;
+    for op in ops {
+        let kind = op.kind & 0x1f;
+        if FUSED && kind.wrapping_sub(K_SAMPLE2D_MULS) < 2 {
+            let sampler = fused_sampler(op);
+            if fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
+                fast_unit = Some((sampler, samplers.fast_2d_unit(sampler)));
+            }
+            let unit = fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
+            if kind == K_SAMPLE2D_MADD {
+                if op.kind & 0x80 != 0 {
+                    let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
+                    uv_i += 1;
+                    tape_sample2d_madd_uv(
+                        &mut regs,
+                        op,
+                        packed,
+                        inputs,
+                        uniforms,
+                        samplers,
+                        active,
+                        tape,
+                        &uv_deltas,
+                        unit,
+                    );
+                } else {
+                    tape_sample2d_madd(
+                        &mut regs,
+                        op,
+                        inputs,
+                        uniforms,
+                        consts,
+                        samplers,
+                        active,
+                        unit,
+                    );
+                }
+            } else if op.kind & 0x80 != 0 {
+                let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
+                uv_i += 1;
+                tape_sample2d_muls_uv(
+                    &mut regs,
+                    op,
+                    packed,
+                    inputs,
+                    uniforms,
+                    samplers,
+                    active,
+                    tape,
+                    &uv_deltas,
+                    unit,
+                );
+            } else {
+                tape_sample2d_muls(&mut regs, op, inputs, uniforms, consts, samplers, active, unit);
+            }
+            continue;
+        }
+        let width = usize::from((op.kind >> 5) & 3) + 1;
+        let dst = op.dst as usize & mask;
+        match kind {
+            K_SAMPLE2D => {
+                tape_sample2d(&mut regs, op, inputs, uniforms, consts, samplers, active);
+            }
+            K_DISCARD_IF => {
+                if let Some(m) = discard_mask.as_deref_mut() {
+                    tape_discard_if(&regs, op, inputs, uniforms, consts, active, m);
+                }
+            }
+            K_DISCARD_CMP => {
+                if let Some(m) = discard_mask.as_deref_mut() {
+                    tape_discard_cmp(&regs, op, inputs, uniforms, consts, active, m);
+                }
+            }
+            K_MOV => regs[dst] = at(op.a, 0, &regs),
+            K_LOAD => {
+                for k in 0..width {
+                    regs[(dst + k) & mask] = at(op.a, k, &regs);
+                }
+            }
+            K_NEG => regs[dst] = at(op.a, 0, &regs).neg(),
+            K_ADD => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.add(b);
+            }
+            K_SUB => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.sub(b);
+            }
+            K_MUL => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.mul(b);
+            }
+            K_MULADD => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                let c = at(op.c, 0, &regs);
+                regs[dst] = a.mul_add(b, c);
+            }
+            K_DIV => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.div(b);
+            }
+            K_MAX => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.max(b);
+            }
+            K_MIN => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.min(b);
+            }
+            K_CMP => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = cmp_lane16(op.c, a, b);
+            }
+            K_AND => {
+                let a = at(op.a, 0, &regs);
+                let b = at(op.b, 0, &regs);
+                regs[dst] = a.and(b);
+            }
+            K_SELECT => tape_select(&mut regs, op, inputs, uniforms, consts),
+            K_CLAMP => {
+                let x = at(op.a, 0, &regs);
+                let lo = at(op.b, 0, &regs);
+                let mut value = x.max(lo);
+                let hi = at(op.c, 0, &regs);
+                value = value.min(hi);
+                regs[dst] = value;
+            }
+            K_POW => tape_pow(&mut regs, op, inputs, uniforms, consts),
+            K_SQRT | K_RSQRT => tape_sqrt(&mut regs, op, inputs, uniforms, consts),
+            K_DOT3 => tape_dot3(&mut regs, op, inputs, uniforms, consts),
+            K_DOT3_MAX => tape_dot3_max(&mut regs, op, inputs, uniforms, consts),
+            K_NORM3 => tape_norm3(&mut regs, op, inputs, uniforms, consts),
+            K_NORM3_BIN => tape_norm3_bin(&mut regs, op, inputs, uniforms, consts),
+            K_VADD | K_VSUB | K_VMUL => {
+                for k in 0..width {
+                    let x = at(op.a, k, &regs);
+                    let y = at(op.b, k, &regs);
+                    let v = match kind {
+                        K_VADD => x.add(y),
+                        K_VSUB => x.sub(y),
+                        _ => x.mul(y),
+                    };
+                    regs[(dst + k) & mask] = v;
+                }
+            }
+            K_VMULS => {
+                let s = at(op.b, 0, &regs);
+                for k in 0..width {
+                    let v = at(op.a, k, &regs).mul(s);
+                    regs[(dst + k) & mask] = v;
+                }
+            }
+            K_VFMADD => {
+                for k in 0..width {
+                    let x = at(op.a, k, &regs);
+                    let y = at(op.b, k, &regs);
+                    let z = at(op.c, k, &regs);
+                    regs[(dst + k) & mask] = x.mul_add(y, z);
+                }
+            }
+            K_VFMADDS => {
+                let s = at(op.b, 0, &regs);
+                for k in 0..width {
+                    let x = at(op.a, k, &regs);
+                    let z = at(op.c, k, &regs);
+                    regs[(dst + k) & mask] = x.mul_add(s, z);
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Some(out) = outs.first_mut() else { return false };
+    for (ch, slot) in out.iter_mut().enumerate() {
+        *slot = at(tape.out[ch], 0, &regs);
+    }
+    true
+}
+
+/// Evaluates a tape with a by-value active mask, keeping callers off an address-taken copy.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tape_owned(
+    tape: &MicroTape,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    active: Lane16,
+    outs: &mut [[Lane16; 4]],
+    discard_mask: Option<&mut u16>,
+) -> bool {
+    eval_tape(tape, inputs, uniforms, samplers, &active, outs, discard_mask)
+}
+
+/// Evaluates a tape for one 16-lane batch into `outs[0]`.
+#[inline(always)]
+fn eval_tape(
+    tape: &MicroTape,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    outs: &mut [[Lane16; 4]],
+    mut discard_mask: Option<&mut u16>,
+) -> bool {
+    if usize::from(tape.inputs) > inputs.len()
+        || usize::from(tape.uniforms) > uniforms.len()
+    {
+        return false;
+    }
+    let ops = tape.ops.get(..tape.len as usize).unwrap_or(&tape.ops);
+    let need = usize::from(tape.num_temps) + if tape.needs_scratch() { 4 } else { 0 };
+    if need <= 16 {
+        let mask = discard_mask.as_deref_mut();
+        if tape.has_fused() {
+            eval_tape_ops::<16, true>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+        } else {
+            eval_tape_ops::<16, false>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+        }
+    } else {
+        let mask = discard_mask.as_deref_mut();
+        if tape.has_fused() {
+            eval_tape_ops::<32, true>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+        } else {
+            eval_tape_ops::<32, false>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Lane4;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler, ShaderStage, TextureSampler};
+    use crate::shader::vm::{FragmentBuiltins, ShaderVm};
+
+    fn program(vs: &str, fs: &str) -> CompiledProgram {
+        compile_and_link(vs, fs, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    const VS_VARY: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec4 a_color;
+varying vec4 v_color;
+void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    #[test]
+    fn varying_color_is_recognized_from_reflection() {
+        let prog = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; }",
+        );
+        assert_eq!(
+            recognize(&prog, true),
+            Some(NativeFragKernel::VaryingColor { slot: 0, has_alpha: true, alpha_const: 1.0 })
+        );
+    }
+
+    #[test]
+    fn masked_color_is_depth_only() {
+        let prog = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; }",
+        );
+        assert_eq!(recognize(&prog, false), Some(NativeFragKernel::DepthOnly));
+    }
+
+    #[test]
+    fn discard_and_frag_depth_are_not_native() {
+        let discard = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\nvoid main() { if (v_color.a < 0.5) discard; gl_FragColor = v_color; }",
+        );
+        assert_eq!(recognize(&discard, false), None);
+        let depth = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; gl_FragDepth = 0.5; }",
+        );
+        assert_eq!(recognize(&depth, true), None);
+    }
+
+    #[test]
+    fn textured_modulated_is_recognized_from_the_wide_stream() {
+        const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec4 u_tint;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
+"#;
+        let prog = program(VS, FS);
+        assert_eq!(prog.fs.reflection.trivial, None, "modulated shader is not trivial");
+        assert_eq!(
+            recognize(&prog, true),
+            Some(NativeFragKernel::TexturedModulated {
+                uv_slot: 0,
+                sampler: 0,
+                color: ColorMod::Uniform { offset: 0 },
+            })
+        );
+    }
+
+    const VS_VEC3: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_color;
+varying vec3 v_rgb;
+void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    #[test]
+    fn vec3_varying_color_gets_a_constant_alpha() {
+        let prog = program(
+            VS_VEC3,
+            "precision highp float;\nvarying vec3 v_rgb;\nvoid main() { gl_FragColor = vec4(v_rgb, 1.0); }",
+        );
+        assert_eq!(prog.fs.reflection.trivial, None);
+        assert_eq!(
+            recognize(&prog, true),
+            Some(NativeFragKernel::VaryingColor { slot: 0, has_alpha: false, alpha_const: 1.0 })
+        );
+    }
+
+    #[test]
+    fn vec3_varying_color_evaluates_from_three_slots() {
+        let prog = program(
+            VS_VEC3,
+            "precision highp float;\nvarying vec3 v_rgb;\nvoid main() { gl_FragColor = vec4(v_rgb, 1.0); }",
+        );
+        assert_eq!(prog.total_varying_slots, 3, "a vec3 varying allocates three scalar slots");
+        let kernel = recognize(&prog, true).expect("kernel");
+        // Exactly the slots `Batch::fs_in` holds, so a fourth read would fall back to the VM.
+        let inputs = [
+            Lane16::splat_f32(0.25),
+            Lane16::splat_f32(0.5),
+            Lane16::splat_f32(0.75),
+        ];
+        let mut outs = [[Lane16::zero(); 4]; 1];
+        let ran = kernel.eval_color(&inputs, &[], &NullSampler, Lane16::all_ones(), &mut outs);
+        assert!(ran, "a three-slot vec3 kernel must run instead of falling back to the VM");
+        assert_eq!(outs[0][0].to_array()[0], 0.25);
+        assert_eq!(outs[0][1].to_array()[0], 0.5);
+        assert_eq!(outs[0][2].to_array()[0], 0.75);
+        assert_eq!(outs[0][3].to_array()[0], 1.0);
+    }
+
+    #[test]
+    fn vec4_varying_color_evaluates_from_four_slots() {
+        let prog = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\nvoid main() { gl_FragColor = v_color; }",
+        );
+        let kernel = recognize(&prog, true).expect("kernel");
+        let inputs = [
+            Lane16::splat_f32(0.1),
+            Lane16::splat_f32(0.2),
+            Lane16::splat_f32(0.3),
+            Lane16::splat_f32(0.4),
+        ];
+        let mut outs = [[Lane16::zero(); 4]; 1];
+        assert!(kernel.eval_color(&inputs, &[], &NullSampler, Lane16::all_ones(), &mut outs));
+        assert_eq!(outs[0][3].to_array()[0], 0.4, "the alpha form reads the fourth slot");
+    }
+
+    #[test]
+    fn plain_sample_without_reflection_falls_back_to_the_stream() {
+        const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_tex, v_uv); }
+"#;
+        let mut prog = program(VS, FS);
+        prog.fs.reflection.trivial = None;
+        assert_eq!(
+            recognize(&prog, true),
+            Some(NativeFragKernel::TexturedModulated {
+                uv_slot: 0,
+                sampler: 0,
+                color: ColorMod::None,
+            })
+        );
+    }
+
+    const VS_LIT: &str = r#"
+precision highp float;
+attribute vec3 aPos;
+attribute vec3 aNormal;
+uniform mat4 uMvp;
+uniform mat3 uNormalMat;
+varying vec3 vNormal;
+varying vec3 vWorld;
+void main() {
+  vNormal = uNormalMat * aNormal;
+  vWorld = aPos;
+  gl_Position = uMvp * vec4(aPos, 1.0);
+}
+"#;
+
+    const FS_LIT: &str = r#"
+precision mediump float;
+varying vec3 vNormal;
+varying vec3 vWorld;
+uniform vec3 uEye;
+uniform vec3 uLightPos;
+uniform vec3 uBaseColor;
+uniform float uShininess;
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 L = normalize(uLightPos - vWorld);
+  vec3 V = normalize(uEye - vWorld);
+  vec3 H = normalize(L + V);
+  float diff = max(dot(N, L), 0.0);
+  float spec = pow(max(dot(N, H), 0.0), uShininess);
+  vec3 col = uBaseColor * (0.15 + 0.85 * diff) + vec3(1.0, 0.98, 0.92) * spec;
+  gl_FragColor = vec4(col, 1.0);
+}
+"#;
+
+    /// Deterministic 2D sampler, so a differential run never depends on texture storage.
+    struct GradientSampler;
+
+    impl TextureSampler for GradientSampler {
+        fn sample_2d(&self, _sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            let (us, vs) = (u.to_f32s(), v.to_f32s());
+            let mut px = [[0.0f32; 4]; 4];
+            for (l, row) in px.iter_mut().enumerate() {
+                let (a, b) = (us[l], vs[l]);
+                let f = |x: f32| x - x.floor();
+                *row = [
+                    f(a * 7.0 + 0.13),
+                    f(b * 5.0 + 0.27),
+                    f(a * b * 3.0 + 0.41),
+                    f(a + b + 0.5),
+                ];
+            }
+            let mut out = [Lane4::zero(); 4];
+            for (ch, dst) in out.iter_mut().enumerate() {
+                *dst = Lane4::from_f32s(px[0][ch], px[1][ch], px[2][ch], px[3][ch]);
+            }
+            out
+        }
+
+        fn sample_2d_lod(&self, s: u8, u: Lane4, v: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            self.sample_2d(s, u, v)
+        }
+
+        fn sample_cube(&self, s: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+            self.sample_2d(s, x, y.add(z))
+        }
+
+        fn texel_fetch_2d(&self, s: u8, x: Lane4, y: Lane4, _lod: Lane4) -> [Lane4; 4] {
+            self.sample_2d(s, x, y)
+        }
+
+        fn texture_size_2d(&self, _slot: u8, _lod: i32) -> (f32, f32) {
+            (8.0, 8.0)
+        }
+    }
+
+    const AQ_VS: &str = r#"
+uniform mat4 viewProjection;
+uniform vec3 lightWorldPos;
+uniform mat4 world;
+uniform mat4 viewInverse;
+uniform mat4 worldInverseTranspose;
+attribute vec4 position;
+attribute vec3 normal;
+attribute vec2 texCoord;
+varying vec4 v_position;
+varying vec2 v_texCoord;
+varying vec3 v_normal;
+varying vec3 v_surfaceToLight;
+varying vec3 v_surfaceToView;
+void main() {
+  v_texCoord = texCoord;
+  v_position = (viewProjection * world * position);
+  v_normal = (worldInverseTranspose * vec4(normal, 0)).xyz;
+  v_surfaceToLight = lightWorldPos - (world * position).xyz;
+  v_surfaceToView = (viewInverse[3] - (world * position)).xyz;
+  gl_Position = v_position;
+}
+"#;
+
+    const AQ_FS_NOFOG: &str = r#"
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+uniform vec4 lightColor;
+varying vec4 v_position;
+varying vec2 v_texCoord;
+varying vec3 v_normal;
+varying vec3 v_surfaceToLight;
+varying vec3 v_surfaceToView;
+uniform vec4 ambient;
+uniform sampler2D diffuse;
+uniform vec4 specular;
+uniform float shininess;
+uniform float specularFactor;
+vec4 lit(float l ,float h, float m) {
+  return vec4(1.0,
+              max(l, 0.0),
+              (l > 0.0) ? pow(max(0.0, h), m) : 0.0,
+              1.0);
+}
+void main() {
+  vec4 diffuseColor = texture2D(diffuse, v_texCoord);
+  vec3 normal = normalize(v_normal);
+  vec3 surfaceToLight = normalize(v_surfaceToLight);
+  vec3 surfaceToView = normalize(v_surfaceToView);
+  vec3 halfVector = normalize(surfaceToLight + surfaceToView);
+  vec4 litR = lit(dot(normal, surfaceToLight),
+                    dot(normal, halfVector), shininess);
+  vec4 outColor = vec4((
+  lightColor * (diffuseColor * litR.y + diffuseColor * ambient +
+                specular * litR.z * specularFactor)).rgb,
+      diffuseColor.a);
+  gl_FragColor = outColor;
+}
+"#;
+
+    const AQ_FS_FOG: &str = r#"
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+  precision highp float;
+#else
+  precision mediump float;
+#endif
+uniform vec4 lightColor;
+varying vec4 v_position;
+varying vec2 v_texCoord;
+varying vec3 v_normal;
+varying vec3 v_surfaceToLight;
+varying vec3 v_surfaceToView;
+uniform vec4 ambient;
+uniform sampler2D diffuse;
+uniform vec4 specular;
+uniform float shininess;
+uniform float specularFactor;
+uniform float fogPower;
+uniform float fogMult;
+uniform float fogOffset;
+uniform vec4 fogColor;
+vec4 lit(float l ,float h, float m) {
+  return vec4(1.0,
+              max(l, 0.0),
+              (l > 0.0) ? pow(max(0.0, h), m) : 0.0,
+              1.0);
+}
+void main() {
+  vec4 diffuseColor = texture2D(diffuse, v_texCoord);
+  vec3 normal = normalize(v_normal);
+  vec3 surfaceToLight = normalize(v_surfaceToLight);
+  vec3 surfaceToView = normalize(v_surfaceToView);
+  vec3 halfVector = normalize(surfaceToLight + surfaceToView);
+  vec4 litR = lit(dot(normal, surfaceToLight),
+                    dot(normal, halfVector), shininess);
+  vec4 outColor = vec4((
+  lightColor * (diffuseColor * litR.y + diffuseColor * ambient +
+                specular * litR.z * specularFactor)).rgb,
+      diffuseColor.a);
+  outColor = mix(outColor, vec4(fogColor.rgb, diffuseColor.a),
+   clamp(pow((v_position.z / v_position.w), fogPower) * fogMult - fogOffset,0.0,1.0));
+  gl_FragColor = outColor;
+}
+"#;
+
+    const THREE_VS: &str = r#"
+precision highp float;
+attribute vec3 position;
+attribute vec3 normal;
+attribute vec2 uv;
+uniform mat4 modelViewMatrix;
+uniform mat4 projectionMatrix;
+uniform mat3 normalMatrix;
+varying vec3 vNormal;
+varying vec3 vViewPosition;
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  vNormal = normalize(normalMatrix * normal);
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  vViewPosition = -mvPosition.xyz;
+  gl_Position = projectionMatrix * mvPosition;
+}
+"#;
+
+    const THREE_FS: &str = r#"
+precision highp float;
+uniform vec3 diffuse;
+uniform vec3 specular;
+uniform float shininess;
+uniform vec3 ambientLightColor;
+uniform vec3 directionalLightColor;
+uniform vec3 directionalLightDirection;
+uniform sampler2D map;
+varying vec3 vNormal;
+varying vec3 vViewPosition;
+varying vec2 vUv;
+void main() {
+  vec4 mapColor = texture2D(map, vUv);
+  vec3 normal = normalize(vNormal);
+  vec3 lightDir = normalize(-directionalLightDirection);
+  float ndotl = max(dot(normal, lightDir), 0.0);
+  vec3 halfDir = normalize(lightDir + normalize(vViewPosition));
+  float spec = pow(max(dot(normal, halfDir), 0.0), shininess);
+  vec3 outgoing = ambientLightColor * diffuse * mapColor.rgb
+    + directionalLightColor * diffuse * mapColor.rgb * ndotl
+    + directionalLightColor * specular * spec;
+  gl_FragColor = vec4(outgoing, mapColor.a);
+}
+"#;
+
+    const THREE_FS_LAMBERT: &str = r#"
+precision highp float;
+uniform vec3 diffuse;
+uniform vec3 ambientLightColor;
+uniform vec3 directionalLightColor;
+uniform vec3 directionalLightDirection;
+uniform sampler2D map;
+varying vec3 vNormal;
+varying vec2 vUv;
+void main() {
+  vec4 mapColor = texture2D(map, vUv);
+  vec3 normal = normalize(vNormal);
+  vec3 lightDir = normalize(-directionalLightDirection);
+  float ndotl = max(dot(normal, lightDir), 0.0);
+  vec3 outgoing = ambientLightColor * diffuse * mapColor.rgb
+    + directionalLightColor * diffuse * mapColor.rgb * ndotl;
+  gl_FragColor = vec4(outgoing, mapColor.a);
+}
+"#;
+
+    /// xorshift32, so every differential run uses the same inputs.
+    struct Rng(u32);
+
+    impl Rng {
+        fn f32(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            (self.0 >> 8) as f32 / 16_777_216.0 * 4.0 - 2.0
+        }
+    }
+
+    fn builtins() -> FragmentBuiltins {
+        let z = Lane16::zero();
+        FragmentBuiltins {
+            frag_coord_x: z,
+            frag_coord_y: z,
+            frag_coord_z: z,
+            frag_coord_w: z,
+            front_facing: z,
+            point_coord_x: z,
+            point_coord_y: z,
+        }
+    }
+
+    /// Fills every fragment uniform with a plausible value; `shininess`/`fogPower` stay positive.
+    fn uniforms_for(prog: &CompiledProgram, rng: &mut Rng) -> Vec<f32> {
+        let mut u = vec![0.0f32; prog.fs_uniform_f32s as usize];
+        for d in &prog.uniforms {
+            let Some(off) = d.fs_offset else { continue };
+            if d.ty.is_sampler() {
+                continue;
+            }
+            for k in 0..d.ty.scalar_count() {
+                let v = match d.name.as_str() {
+                    "uShininess" | "shininess" => 8.0 + rng.f32().abs(),
+                    "specularFactor" | "fogMult" => rng.f32().abs(),
+                    "fogPower" => 1.0 + rng.f32().abs(),
+                    "fogOffset" => rng.f32() * 0.25,
+                    _ => rng.f32() * 0.5 + 0.5,
+                };
+                u[off as usize + k] = v;
+            }
+        }
+        u
+    }
+
+    fn inputs_for(prog: &CompiledProgram, rng: &mut Rng) -> Vec<Lane16> {
+        (0..prog.total_varying_slots as usize)
+            .map(|i| {
+                let mut lanes = [0.0f32; 16];
+                for (l, lane) in lanes.iter_mut().enumerate() {
+                    // Every fourth lane is zero, which exercises zero-length normals.
+                    *lane = if (i + l) % 4 == 0 { 0.0 } else { rng.f32() };
+                }
+                Lane16::from_array(lanes)
+            })
+            .collect()
+    }
+
+    /// Bit pattern of every lane, so a differential assertion can demand exact equality.
+    fn bits(v: Lane16) -> [u32; 16] {
+        v.to_array().map(f32::to_bits)
+    }
+
+    /// A 256x256 POT RGBA8 texture with a non-repeating pattern, so REPEAT and CLAMP differ.
+    fn blur_texture() -> crate::texture::Texture {
+        use crate::texture::{TexDataType, TexFormat, Texture, TextureTarget, UnpackParams};
+        let mut bytes = Vec::with_capacity(256 * 256 * 4);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                bytes.extend_from_slice(&[
+                    (x * 7 + y * 13) as u8,
+                    (x * 29 + y * 3) as u8,
+                    (x ^ (y * 5)) as u8,
+                    255,
+                ]);
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d(
+            0,
+            0,
+            256,
+            256,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("upload");
+        tex
+    }
+
+    /// The same bound units with the resolved-unit fast path turned off, so a tape test can
+    /// compare direct accumulation against the scratch-array path bit for bit. Also counts
+    /// resolutions, which proves a tap run resolves its unit once instead of once per tap.
+    struct Probe<'a> {
+        inner: &'a crate::texture::BoundSamplers<'a>,
+        resolves: core::cell::Cell<u32>,
+        disable: bool,
+    }
+
+    impl<'a> Probe<'a> {
+        fn new(inner: &'a crate::texture::BoundSamplers<'a>, disable: bool) -> Self {
+            Self { inner, resolves: core::cell::Cell::new(0), disable }
+        }
+    }
+
+    impl TextureSampler for Probe<'_> {
+        fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
+            self.resolves.set(self.resolves.get() + 1);
+            if self.disable {
+                None
+            } else {
+                self.inner.fast_2d_unit(sampler)
+            }
+        }
+
+        fn sample_2d_16(
+            &self, sampler: u8, u: &Lane16, v: &Lane16, active: &Lane16, out: &mut [Lane16; 4],
+        ) {
+            self.inner.sample_2d_16(sampler, u, v, active, out);
+        }
+
+        fn sample_2d(&self, sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            self.inner.sample_2d(sampler, u, v)
+        }
+
+        fn sample_2d_lod(&self, sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4] {
+            self.inner.sample_2d_lod(sampler, u, v, lod)
+        }
+
+        fn sample_cube(&self, sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+            self.inner.sample_cube(sampler, x, y, z)
+        }
+
+        fn texel_fetch_2d(&self, sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
+            self.inner.texel_fetch_2d(sampler, x, y, lod)
+        }
+
+        fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
+            self.inner.texture_size_2d(sampler, lod)
+        }
+    }
+
+    /// Nine-tap blur tapes accumulate through the resolved unit for `REPEAT` and
+    /// `CLAMP_TO_EDGE`, and stay bit-identical to the scratch-array path.
+    #[test]
+    fn blur9_taps_use_the_resolved_unit_and_match_the_scratch_path() {
+        use crate::texture::{resolve_fast_2d, BoundSamplers, SamplerState, WrapMode};
+        const FS: &str = r#"
+precision mediump float;
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+varying vec2 v_uv;
+void main() {
+  vec4 s = texture2D(uTex, v_uv) * 0.2;
+  s += texture2D(uTex, v_uv + vec2(uTexel.x, 0.0)) * 0.1;
+  s += texture2D(uTex, v_uv - vec2(uTexel.x, 0.0)) * 0.1;
+  s += texture2D(uTex, v_uv + vec2(0.0, uTexel.y)) * 0.1;
+  s += texture2D(uTex, v_uv - vec2(0.0, uTexel.y)) * 0.1;
+  s += texture2D(uTex, v_uv + uTexel) * 0.1;
+  s += texture2D(uTex, v_uv - uTexel) * 0.1;
+  s += texture2D(uTex, v_uv + vec2(uTexel.x, -uTexel.y)) * 0.1;
+  s += texture2D(uTex, v_uv + vec2(-uTexel.x, uTexel.y)) * 0.1;
+  gl_FragColor = vec4(s.rgb, 1.0);
+}
+"#;
+        let prog = program(VS_UV, FS);
+        let kernel = recognize(&prog, true).expect("blur9 is a native kernel");
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!("blur9 is a micro tape") };
+        let ops = &tape.ops[..tape.len as usize];
+        let taps = ops
+            .iter()
+            .filter(|op| matches!(op.kind & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
+            .count();
+        assert_eq!(taps, 9, "blur9 fuses every tap");
+        let packed = ops.iter().filter(|op| op.kind & 0x80 != 0).count();
+        assert_eq!(packed, 8, "eight offset taps ride the packed-UV path");
+        assert_eq!(taps - packed, 1, "the base tap has no offset to pack");
+
+        let tex = blur_texture();
+        let mut rng = Rng(0x51ed_270b);
+        let mut vm = ShaderVm::new();
+        for wrap in [WrapMode::Repeat, WrapMode::ClampToEdge] {
+            let state = SamplerState {
+                wrap_s: wrap,
+                wrap_t: wrap,
+                ..SamplerState::default()
+            };
+            assert!(
+                resolve_fast_2d(&tex, &state).is_some(),
+                "{wrap:?} must resolve to a fast POT unit"
+            );
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, state));
+            let fast = Probe::new(&bound, false);
+            let plain = Probe::new(&bound, true);
+            for _ in 0..24 {
+                let uniforms = uniforms_for(&prog, &mut rng);
+                let inputs = inputs_for(&prog, &mut rng);
+                let active = Lane16::all_ones();
+                let mut fast_out = [[Lane16::zero(); 4]; 1];
+                let mut slow_out = [[Lane16::zero(); 4]; 1];
+                let before = fast.resolves.get();
+                assert!(kernel.eval_color(&inputs, &uniforms, &fast, active, &mut fast_out));
+                assert_eq!(
+                    fast.resolves.get() - before,
+                    1,
+                    "{wrap:?} resolves one unit per tap run, not one per tap"
+                );
+                let slow_before = plain.resolves.get();
+                assert!(kernel.eval_color(&inputs, &uniforms, &plain, active, &mut slow_out));
+                assert_eq!(
+                    plain.resolves.get() - slow_before,
+                    1,
+                    "the control asks once per run and is told no"
+                );
+                for ch in 0..4 {
+                    assert_eq!(
+                        bits(fast_out[0][ch]),
+                        bits(slow_out[0][ch]),
+                        "{wrap:?} channel {ch} differs from the scratch path"
+                    );
+                }
+                // The VM resolves each quad on its own, so it is the independent reference.
+                vm.init_draw(&prog.fs, &uniforms, &bound);
+                let mut vm_out = [[Lane16::zero(); 4]; 1];
+                vm.exec_fragment(
+                    &prog.fs,
+                    &uniforms,
+                    &bound,
+                    &builtins(),
+                    &inputs,
+                    active,
+                    &mut vm_out,
+                );
+                for ch in 0..3 {
+                    assert_eq!(
+                        bits(fast_out[0][ch]),
+                        bits(vm_out[0][ch]),
+                        "{wrap:?} channel {ch} differs from the VM"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs the native kernel and the VM on one batch and compares every output bit.
+    fn parity(vs: &str, fs: &str, rounds: u32) -> NativeFragKernel {
+        let prog = program(vs, fs);
+        parity_compiled(&prog, rounds)
+    }
+
+    fn parity_compiled(prog: &CompiledProgram, rounds: u32) -> NativeFragKernel {
+        let kernel = parity_any_compiled(prog, rounds);
+        assert!(matches!(kernel, NativeFragKernel::Micro(_)), "expected a micro tape");
+        kernel
+    }
+
+    /// Runs the native kernel and the VM on one batch and compares every output bit.
+    fn parity_any_compiled(prog: &CompiledProgram, rounds: u32) -> NativeFragKernel {
+        let kernel = recognize(prog, true).expect("recognized");
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x9e37_79b9);
+        let mut vm = ShaderVm::new();
+        for _ in 0..rounds {
+            let uniforms = uniforms_for(prog, &mut rng);
+            let inputs = inputs_for(prog, &mut rng);
+            vm.init_draw(&prog.fs, &uniforms, &sampler);
+            let mut vm_out = [[Lane16::zero(); 4]; 1];
+            let active = Lane16::all_ones();
+            vm.exec_fragment(
+                &prog.fs,
+                &uniforms,
+                &sampler,
+                &builtins(),
+                &inputs,
+                active,
+                &mut vm_out,
+            );
+            let mut native_out = [[Lane16::zero(); 4]; 1];
+            assert!(kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut native_out));
+            for ch in 0..4 {
+                assert_eq!(
+                    bits(native_out[0][ch]),
+                    bits(vm_out[0][ch]),
+                    "channel {ch} differs from the VM"
+                );
+            }
+        }
+        kernel
+    }
+
+    #[test]
+    fn micro_tape_tracks_temp_bounds() {
+        let lit = recognize(&program(VS_LIT, FS_LIT), true).expect("lit");
+        let NativeFragKernel::Micro(lit) = lit else { unreachable!() };
+        assert!(lit.num_temps <= 16, "lit_sphere_3d num_temps={}", lit.num_temps);
+        let fog = recognize(&program(AQ_VS, AQ_FS_FOG), true).expect("fog");
+        let NativeFragKernel::Micro(fog) = fog else { unreachable!() };
+        assert!(fog.num_temps <= 16, "diffuse_fog num_temps={}", fog.num_temps);
+    }
+
+    #[test]
+    fn micro_tape_stays_compact() {
+        let size = core::mem::size_of::<NativeFragKernel>();
+        println!("size_of::<NativeFragKernel>() = {size}");
+        // 64 five-byte micro-ops plus the constant window and output operands.
+        assert!(size <= 384, "kernel is {size} bytes");
+    }
+
+    #[test]
+    fn lit_sphere_is_a_micro_tape_and_matches_the_vm() {
+        let kernel = parity(VS_LIT, FS_LIT, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        assert!(!tape.has_fused(), "lit_sphere has no fused sample ops");
+    }
+
+    #[test]
+    fn aquarium_diffuse_is_a_micro_tape_and_matches_the_vm() {
+        parity(AQ_VS, AQ_FS_NOFOG, 64);
+        parity(AQ_VS, AQ_FS_FOG, 64);
+    }
+
+    #[test]
+    fn threejs_lambert_and_blinn_phong_are_micro_tapes() {
+        parity(THREE_VS, THREE_FS_LAMBERT, 64);
+        parity(THREE_VS, THREE_FS, 64);
+    }
+
+    #[test]
+    fn sqrt_and_length_are_micro_tapes_and_match_the_vm() {
+        const FS_LEN: &str = r#"
+precision highp float;
+varying vec3 vNormal;
+varying vec3 vWorld;
+void main() {
+  vec3 n = normalize(vNormal);
+  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);
+  gl_FragColor = vec4(n * d, length(vWorld));
+}
+"#;
+        parity(VS_LIT, FS_LEN, 64);
+    }
+
+    #[test]
+    fn a_specialized_fog_stage_still_matches_the_vm() {
+        // `specialize_uniforms` folds a known uniform branch into literals; the tape must
+        // recognize and reproduce the folded stage as well as the raw one.
+        let vs = crate::shader::glsl::compile_stage(AQ_VS, ShaderStage::Vertex, GlApi::WebGl1)
+            .expect("vs compiles");
+        let fs = crate::shader::glsl::compile_stage(AQ_FS_FOG, ShaderStage::Fragment, GlApi::WebGl1)
+            .expect("fs compiles");
+        let linked = crate::shader::link::link_raw(vs, fs, &[]).expect("links");
+        let shininess = linked
+            .uniforms
+            .iter()
+            .find(|u| u.name == "shininess")
+            .and_then(|u| u.fs_offset)
+            .expect("shininess offset");
+        let specialized = crate::shader::opt::specialize_uniforms(
+            &linked.fs,
+            &[(u32::from(shininess), 24.0)],
+        )
+        .expect("specializes");
+        let prog = CompiledProgram {
+            fs: specialized,
+            vs: crate::shader::opt::optimize_and_verify(linked.vs).expect("vs optimizes"),
+            attributes: linked.attributes,
+            uniforms: linked.uniforms,
+            varyings: linked.varyings,
+            total_varying_slots: linked.total_varying_slots,
+            vs_uniform_f32s: linked.vs_uniform_f32s,
+            fs_uniform_f32s: linked.fs_uniform_f32s,
+            flat_varying_mask: linked.flat_varying_mask,
+        };
+        let kernel = recognize(&prog, true).expect("specialized stage is recognized");
+        assert!(matches!(kernel, NativeFragKernel::Micro(_)));
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x5bd1_e995);
+        let mut vm = ShaderVm::new();
+        for _ in 0..32 {
+            let uniforms = uniforms_for(&prog, &mut rng);
+            let inputs = inputs_for(&prog, &mut rng);
+            vm.init_draw(&prog.fs, &uniforms, &sampler);
+            let active = Lane16::all_ones();
+            let mut vm_out = [[Lane16::zero(); 4]; 1];
+            vm.exec_fragment(
+                &prog.fs,
+                &uniforms,
+                &sampler,
+                &builtins(),
+                &inputs,
+                active,
+                &mut vm_out,
+            );
+            let mut native_out = [[Lane16::zero(); 4]; 1];
+            assert!(kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut native_out));
+            for ch in 0..4 {
+                assert_eq!(bits(native_out[0][ch]), bits(vm_out[0][ch]), "channel {ch}");
+            }
+        }
+    }
+
+    #[test]
+    fn specialized_aquarium_diffuse_fog_is_a_micro_tape_and_matches_the_vm() {
+        let vs = crate::shader::glsl::compile_stage(AQ_VS, ShaderStage::Vertex, GlApi::WebGl1)
+            .expect("vs compiles");
+        let fs =
+            crate::shader::glsl::compile_stage(AQ_FS_FOG, ShaderStage::Fragment, GlApi::WebGl1)
+                .expect("fs compiles");
+        let linked = crate::shader::link::link_raw(vs, fs, &[]).expect("links");
+        let slot = |name: &str| {
+            linked
+                .uniforms
+                .iter()
+                .find(|u| u.name == name)
+                .and_then(|u| u.fs_offset)
+                .expect(name)
+        };
+        let (shininess, fog_power) = (slot("shininess"), slot("fogPower"));
+        let specialized = crate::shader::opt::specialize_uniforms(
+            &linked.fs,
+            &[(u32::from(shininess), 50.0), (u32::from(fog_power), 14.5)],
+        )
+        .expect("specializes");
+        let prog = CompiledProgram {
+            fs: specialized,
+            vs: crate::shader::opt::optimize_and_verify(linked.vs).expect("vs optimizes"),
+            attributes: linked.attributes,
+            uniforms: linked.uniforms,
+            varyings: linked.varyings,
+            total_varying_slots: linked.total_varying_slots,
+            vs_uniform_f32s: linked.vs_uniform_f32s,
+            fs_uniform_f32s: linked.fs_uniform_f32s,
+            flat_varying_mask: linked.flat_varying_mask,
+        };
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        assert!(usize::from(tape.len) <= MAX_TAPE_OPS, "tape length fits the 64-op cap");
+    }
+
+    #[test]
+    fn matcap_style_normal_mapped_tex2d_matches_the_vm() {
+        const FS_MATCAP: &str = r#"
+precision highp float;
+uniform sampler2D u_matcap;
+varying vec3 vNormal;
+void main() {
+  vec3 vn = normalize(vNormal);
+  vec2 uv = vec2(vn.x, -vn.y) * 0.49 + vec2(0.5);
+  gl_FragColor = texture2D(u_matcap, uv);
+}
+"#;
+        let prog = program(VS_LIT, FS_MATCAP);
+        assert_eq!(
+            recognize(&prog, true),
+            Some(NativeFragKernel::NormalMappedTex2D {
+                normal_slot: 0,
+                uv_scale: [0.49, 0.49],
+                uv_bias: [0.5, 0.5],
+                neg: [false, true],
+                fused: true,
+                sampler: 0,
+                color: ColorMod::None,
+            })
+        );
+        parity_any_compiled(&prog, 64);
+
+        const FS_PLAIN: &str = r#"
+precision highp float;
+uniform sampler2D u_matcap;
+varying vec3 vNormal;
+void main() {
+  vec2 uv = normalize(vNormal).xy * 0.5 + 0.5;
+  gl_FragColor = texture2D(u_matcap, uv);
+}
+"#;
+        let plain = program(VS_LIT, FS_PLAIN);
+        assert_eq!(
+            recognize(&plain, true),
+            Some(NativeFragKernel::NormalMappedTex2D {
+                normal_slot: 0,
+                uv_scale: [0.5, 0.5],
+                uv_bias: [0.5, 0.5],
+                neg: [false, false],
+                fused: false,
+                sampler: 0,
+                color: ColorMod::None,
+            })
+        );
+        parity_any_compiled(&plain, 64);
+
+        const FS_TINT: &str = r#"
+precision highp float;
+uniform sampler2D u_matcap;
+uniform vec4 u_tint;
+varying vec3 vNormal;
+void main() {
+  vec2 uv = normalize(vNormal).xy * vec2(0.5, -0.5) + vec2(0.5, 0.5);
+  gl_FragColor = texture2D(u_matcap, uv) * u_tint;
+}
+"#;
+        let tint = program(VS_LIT, FS_TINT);
+        assert_eq!(
+            recognize(&tint, true),
+            Some(NativeFragKernel::NormalMappedTex2D {
+                normal_slot: 0,
+                uv_scale: [0.5, -0.5],
+                uv_bias: [0.5, 0.5],
+                neg: [false, false],
+                fused: true,
+                sampler: 0,
+                color: ColorMod::Uniform { offset: 0 },
+            })
+        );
+        parity_any_compiled(&tint, 64);
+    }
+
+    #[test]
+    fn textured_tape_with_a_pre_sample_temp_matches_the_vm() {
+        const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_normal;
+attribute vec2 a_uv;
+varying vec3 v_normal;
+varying vec2 v_uv;
+void main() {
+  v_normal = a_normal;
+  v_uv = a_uv;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec3 v_normal;
+varying vec2 v_uv;
+void main() {
+  vec3 n = normalize(v_normal);
+  vec4 t = texture2D(u_tex, v_uv);
+  gl_FragColor = t + vec4(n, 1.0);
+}
+"#;
+        parity(VS, FS, 64);
+    }
+
+    #[test]
+    fn eval_color_discard_leaves_non_discard_kernels_unchanged() {
+        let prog = program(VS_LIT, FS_LIT);
+        let kernel = recognize(&prog, true).expect("recognized");
+        assert!(!kernel.uses_discard());
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x1234_5678);
+        let uniforms = uniforms_for(&prog, &mut rng);
+        let inputs = inputs_for(&prog, &mut rng);
+        let active = Lane16::all_ones();
+        let mut plain = [[Lane16::zero(); 4]; 1];
+        let mut with_mask = [[Lane16::zero(); 4]; 1];
+        assert!(kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut plain));
+        let mut discard_mask = 0xFFFF;
+        assert!(kernel.eval_color_discard(
+            &inputs,
+            &uniforms,
+            &sampler,
+            active,
+            &mut with_mask,
+            &mut discard_mask
+        ));
+        assert_eq!(discard_mask, 0);
+        for ch in 0..4 {
+            assert_eq!(bits(plain[0][ch]), bits(with_mask[0][ch]));
+        }
+    }
+
+    const VS_CLIP: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_normal;
+attribute vec3 a_local;
+varying vec3 v_normal;
+varying vec3 v_local;
+void main() {
+  v_normal = a_normal;
+  v_local = a_local;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+
+    const FS_CLIP_CAP: &str = r#"
+precision highp float;
+varying vec3 v_normal;
+varying vec3 v_local;
+uniform float u_clip;
+uniform float u_cap;
+void main() {
+  if (u_cap < 0.5 && v_local.y > u_clip) discard;
+  vec3 n = normalize(v_normal);
+  float diff = max(dot(n, vec3(-0.4, 0.8, 1.0)), 0.0);
+  gl_FragColor = vec4(n * diff, 1.0);
+}
+"#;
+
+    const FS_CLIP_CMP: &str = r#"
+precision highp float;
+varying vec3 v_normal;
+varying vec3 v_local;
+uniform float u_clip;
+void main() {
+  if (v_local.y > u_clip) discard;
+  vec3 n = normalize(v_normal);
+  float diff = max(dot(n, vec3(-0.4, 0.8, 1.0)), 0.0);
+  gl_FragColor = vec4(n * diff, 1.0);
+}
+"#;
+
+    fn mask_from_bits(bits: u16) -> Lane16 {
+        Lane16(core::array::from_fn(|q| {
+            Lane4::from_bits(core::array::from_fn(|l| {
+                if bits & (1 << (q * 4 + l)) != 0 {
+                    u32::MAX
+                } else {
+                    0
+                }
+            }))
+        }))
+    }
+
+    fn discard_parity(prog: &CompiledProgram, cap: Option<f32>, rounds: u32) {
+        assert_eq!(recognize(prog, true), None, "default recognize must reject discard");
+        assert_eq!(
+            recognize_opts(prog, false, true),
+            None,
+            "a masked-color discard shader must stay on the VM"
+        );
+        let kernel = recognize_opts(prog, true, true).expect("discard kernel recognized");
+        assert!(matches!(kernel, NativeFragKernel::Micro(_)), "expected a micro tape");
+        assert!(kernel.uses_discard());
+        let cap_offset = prog
+            .uniforms
+            .iter()
+            .find(|u| u.name == "u_cap")
+            .and_then(|u| u.fs_offset)
+            .map(|o| o as usize);
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x6a09_e667);
+        let mut vm = ShaderVm::new();
+        for round in 0..rounds {
+            let mut uniforms = uniforms_for(prog, &mut rng);
+            if let (Some(off), Some(value)) = (cap_offset, cap) {
+                uniforms[off] = value;
+            }
+            let inputs = inputs_for(prog, &mut rng);
+            let active =
+                if round % 3 == 0 { mask_from_bits(0x3653) } else { Lane16::all_ones() };
+            vm.init_draw(&prog.fs, &uniforms, &sampler);
+            let mut vm_out = [[Lane16::zero(); 4]; 1];
+            let alive = vm.exec_fragment(
+                &prog.fs,
+                &uniforms,
+                &sampler,
+                &builtins(),
+                &inputs,
+                active,
+                &mut vm_out,
+            );
+            let mut native_out = [[Lane16::zero(); 4]; 1];
+            let mut discard_mask = 0u16;
+            assert!(kernel.eval_color_discard(
+                &inputs,
+                &uniforms,
+                &sampler,
+                active,
+                &mut native_out,
+                &mut discard_mask
+            ));
+            let mut ignored = [[Lane16::zero(); 4]; 1];
+            assert!(
+                !kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut ignored),
+                "eval_color must not drop discards"
+            );
+            let active_bits = lane16_bits(active);
+            let want_discard = active_bits & !lane16_bits(alive);
+            assert_eq!(discard_mask, want_discard, "discard mask differs from the VM");
+            let native = [
+                bits(native_out[0][0]),
+                bits(native_out[0][1]),
+                bits(native_out[0][2]),
+                bits(native_out[0][3]),
+            ];
+            let expected = [
+                bits(vm_out[0][0]),
+                bits(vm_out[0][1]),
+                bits(vm_out[0][2]),
+                bits(vm_out[0][3]),
+            ];
+            for ch in 0..4 {
+                for lane in 0..16 {
+                    let survivor = active_bits & (1 << lane) != 0 && discard_mask & (1 << lane) == 0;
+                    if survivor {
+                        assert_eq!(
+                            native[ch][lane], expected[ch][lane],
+                            "channel {ch} lane {lane} differs from the VM"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_style_discard_matches_the_vm() {
+        let prog = program(VS_CLIP, FS_CLIP_CAP);
+        discard_parity(&prog, Some(0.0), 64);
+        discard_parity(&prog, Some(1.0), 16);
+    }
+
+    #[test]
+    fn if_cmp_discard_matches_the_vm() {
+        let prog = program(VS_CLIP, FS_CLIP_CMP);
+        discard_parity(&prog, None, 64);
+    }
+
+    /// A batch's color must not depend on which other lanes in it are covered, because the
+    /// rasterizer writes only the active lanes of each batch.
+    #[test]
+    fn micro_tape_color_is_independent_of_the_active_mask() {
+        let prog = program(AQ_VS, AQ_FS_FOG);
+        let kernel = recognize(&prog, true).expect("recognized");
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x1234_5678);
+        let uniforms = uniforms_for(&prog, &mut rng);
+        let inputs = inputs_for(&prog, &mut rng);
+        let partial = Lane16::from_array([
+            -1.0, -1.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, -1.0, -1.0, 0.0,
+            0.0,
+        ]);
+        let mut whole = [[Lane16::zero(); 4]; 1];
+        assert!(kernel.eval_color(
+            &inputs,
+            &uniforms,
+            &sampler,
+            Lane16::all_ones(),
+            &mut whole
+        ));
+        let mut part = [[Lane16::zero(); 4]; 1];
+        assert!(kernel.eval_color(&inputs, &uniforms, &sampler, partial, &mut part));
+        for ch in 0..4 {
+            assert_eq!(bits(whole[0][ch]), bits(part[0][ch]), "channel {ch}");
+        }
+    }
+
+    const VS_UV: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    const VS_FULLSCREEN: &str = r#"
+precision highp float;
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+
+    const FS_BLUR9: &str = r#"precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uTexel;
+void main() {
+  vec4 s = texture2D(uTex, vUv) * 0.2;
+  s += texture2D(uTex, vUv + vec2(uTexel.x, 0.0)) * 0.1;
+  s += texture2D(uTex, vUv - vec2(uTexel.x, 0.0)) * 0.1;
+  s += texture2D(uTex, vUv + vec2(0.0, uTexel.y)) * 0.1;
+  s += texture2D(uTex, vUv - vec2(0.0, uTexel.y)) * 0.1;
+  s += texture2D(uTex, vUv + uTexel) * 0.1;
+  s += texture2D(uTex, vUv - uTexel) * 0.1;
+  s += texture2D(uTex, vUv + vec2(uTexel.x, -uTexel.y)) * 0.1;
+  s += texture2D(uTex, vUv + vec2(-uTexel.x, uTexel.y)) * 0.1;
+  gl_FragColor = vec4(s.rgb, 1.0);
+}
+"#;
+
+    #[test]
+    fn multi_tap_blur9_is_a_micro_tape_and_matches_the_vm() {
+        let prog = program(VS_FULLSCREEN, FS_BLUR9);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        assert_eq!(tape.len, 9, "nine-tap blur absorbs all UV offsets into nine sample ops");
+        assert!(tape.num_temps <= 16);
+        assert!(usize::from(tape.num_temps) <= MAX_TEMPS - 4);
+        assert!(tape.needs_scratch(), "fused taps reserve the scratch lanes");
+        assert!(tape.has_fused());
+        let ops = &tape.ops[..tape.len as usize];
+        let fused_muls = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MULS).count();
+        let fused_madd = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MADD).count();
+        assert_eq!((fused_muls, fused_madd), (1, 8), "one mul tap and eight madd taps fuse");
+        let uv_path = ops.iter().filter(|op| op.kind & 0x80 != 0).count();
+        assert_eq!(uv_path, 8, "the eight shifted taps take the shifted-sample path");
+        assert_eq!(
+            tape.uv_deltas[..2].iter().filter(|&&d| d != 0).count(),
+            2,
+            "the two texel offsets share one delta entry each"
+        );
+    }
+
+    const BLUR_FS_WEBGL: &str = r#"precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uOff1;
+uniform vec2 uOff2;
+uniform vec2 uOff3;
+uniform vec2 uOff4;
+void main() {
+  vec4 s = texture2D(uTex, vUv) * 0.2042;
+  s += texture2D(uTex, vUv + uOff1) * 0.1802;
+  s += texture2D(uTex, vUv - uOff1) * 0.1802;
+  s += texture2D(uTex, vUv + uOff2) * 0.1238;
+  s += texture2D(uTex, vUv - uOff2) * 0.1238;
+  s += texture2D(uTex, vUv + uOff3) * 0.0663;
+  s += texture2D(uTex, vUv - uOff3) * 0.0663;
+  s += texture2D(uTex, vUv + uOff4) * 0.0276;
+  s += texture2D(uTex, vUv - uOff4) * 0.0276;
+  gl_FragColor = vec4(s.rgb, 1.0);
+}
+"#;
+
+    #[test]
+    fn webgl_blur9_case_is_a_micro_tape_and_matches_the_vm() {
+        let prog = program(VS_FULLSCREEN, BLUR_FS_WEBGL);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let ops = &tape.ops[..tape.len as usize];
+        assert_eq!(tape.len, 9, "all eight shifted taps fuse into the nine sample ops");
+        assert!(tape.needs_scratch());
+        assert!(tape.has_fused());
+        assert!(usize::from(tape.num_temps) <= MAX_TEMPS - 4);
+        let fused_muls = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MULS).count();
+        let fused_madd = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MADD).count();
+        assert_eq!((fused_muls, fused_madd), (1, 8), "one mul tap and eight madd taps fuse");
+        let uv_path = ops.iter().filter(|op| op.kind & 0x80 != 0).count();
+        assert_eq!(uv_path, 8, "the eight shifted taps take the shifted-sample path");
+        assert_eq!(tape.uv_delta_count, 8, "all eight scalar UV offsets fit");
+    }
+
+    #[test]
+    fn scalar_offset_preserves_negative_zero_and_signs() {
+        let mut scalar = [0.0f32; MAX_UV_DELTAS];
+        scalar[0] = -0.0;
+        scalar[1] = 2.0;
+        let base = Lane16::splat_f32(-0.0);
+        let out = apply_scalar_offset(base, 0, &scalar);
+        assert_eq!(bits(out), bits(base), "no-delta must not turn -0.0 into +0.0");
+        let plus = apply_scalar_offset(Lane16::splat_f32(1.0), 1, &scalar);
+        let minus = apply_scalar_offset(Lane16::splat_f32(1.0), 1 | 8, &scalar);
+        assert_eq!(plus.to_array()[0], 3.0);
+        assert_eq!(minus.to_array()[0], -1.0);
+    }
+
+    #[test]
+    fn temp_uv_delta_takes_the_general_path_and_matches_the_vm() {
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+  float dx = max(v_uv.x, 0.25);
+  float dy = min(v_uv.y, 0.75);
+  vec4 t = texture2D(u_tex, v_uv + vec2(dx, dy)) * 0.5;
+  gl_FragColor = vec4(t.rgb, 1.0);
+}
+"#;
+        let prog = program(VS_UV, FS);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let deltas = UvDeltas::resolve(&tape, &[0.0; 8]);
+        assert!(!deltas.all_scalar, "a temp offset must not use the scalar fast path");
+        assert!(tape.uv_delta_count > 0, "the temp offset still fuses as a UV delta");
+    }
+
+    #[test]
+    fn more_than_twelve_samples_stays_on_the_vm() {
+        let mut fs = String::from(
+            "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_a;\n\
+             void main() {\n  vec4 s = vec4(0.0);\n",
+        );
+        for k in 0..13 {
+            fs.push_str(&format!(
+                "  s += texture2D(u_a, v_uv + vec2({:.2}, 0.0)) * 0.1;\n",
+                k as f32 * 0.01
+            ));
+        }
+        fs.push_str("  gl_FragColor = s;\n}\n");
+        let prog = program(VS_UV, &fs);
+        assert_eq!(recognize(&prog, true), None, "13 taps exceed the sample cap");
+    }
+
+    #[test]
+    fn micro_tape_never_matches_unsupported_bodies() {
+        const VS_N: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec3 a_normal;
+varying vec3 v_normal;
+void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        // `discard` and `gl_FragCoord` keep the VM.
+        let discard = program(
+            VS_N,
+            "precision highp float;\nvarying vec3 v_normal;\nuniform float u_k;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);\n  if (d * u_k < 0.2) discard;\n  gl_FragColor = vec4(n * d, 1.0);\n}",
+        );
+        assert_eq!(recognize(&discard, true), None, "discard must not match");
+        let frag_coord = program(
+            VS_N,
+            "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = vec4(n * gl_FragCoord.x, 1.0);\n}",
+        );
+        assert_eq!(recognize(&frag_coord, true), None, "gl_FragCoord must not match");
+        // Two taps now share the micro tape; their parity is covered by the blur9 test.
+        let two_taps = program(
+            VS_UV,
+            "precision highp float;\nuniform sampler2D u_a;\nuniform sampler2D u_b;\nvarying vec2 v_uv;\nvoid main() { gl_FragColor = texture2D(u_a, v_uv) * texture2D(u_b, v_uv); }",
+        );
+        assert!(
+            matches!(recognize(&two_taps, true), Some(NativeFragKernel::Micro(_))),
+            "two taps match the tape"
+        );
+        // Math the tape cannot reproduce exactly: `tan`, `smoothstep`, `textureCube`.
+        let tan = program(
+            VS_N,
+            "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);\n  gl_FragColor = vec4(n * tan(d), 1.0);\n}",
+        );
+        assert_eq!(recognize(&tan, true), None, "tan must not match");
+        let smooth = program(
+            VS_N,
+            "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);\n  gl_FragColor = vec4(n * smoothstep(0.1, 0.9, d), 1.0);\n}",
+        );
+        assert_eq!(recognize(&smooth, true), None, "smoothstep must not match");
+        let cube = program(
+            VS_N,
+            "precision highp float;\nuniform samplerCube u_c;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = textureCube(u_c, n) * n.x;\n}",
+        );
+        assert_eq!(recognize(&cube, true), None, "textureCube must not match");
+        // A body that reads a slot the batch does not carry falls back instead of reading zero.
+        let prog = program(AQ_VS, AQ_FS_FOG);
+        let kernel = recognize(&prog, true).expect("recognized");
+        let short = vec![Lane16::zero(); 2];
+        let mut outs = [[Lane16::zero(); 4]; 1];
+        assert!(!kernel.eval_color(&short, &[], &NullSampler, Lane16::all_ones(), &mut outs));
+    }
+
+    #[test]
+    fn sample_temp_read_later_stays_unfused_and_matches_the_vm() {
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+  vec4 t = texture2D(u_tex, v_uv);
+  vec4 a = t * 0.5;
+  gl_FragColor = vec4(a.rgb, t.a);
+}
+"#;
+        let prog = program(VS_UV, FS);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(ops.iter().any(|op| op.kind & 0x1f == K_SAMPLE2D), "sample must stay unfused");
+        assert!(
+            !ops.iter().any(|op| matches!(op.kind & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)),
+            "a later read of the sample temp forbids fusion"
+        );
+    }
+
+    #[test]
+    fn lit_sphere_fuses_norm3_and_dot3_ops() {
+        let prog = program(VS_LIT, FS_LIT);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        assert_eq!(tape.len, 11, "lit_sphere fuses sub/norm3 and dot3/max pairs");
+        let ops = &tape.ops[..tape.len as usize];
+        let norm3_bin = ops.iter().filter(|op| op.kind & 0x1f == K_NORM3_BIN).count();
+        let dot3_max = ops.iter().filter(|op| op.kind & 0x1f == K_DOT3_MAX).count();
+        assert_eq!((norm3_bin, dot3_max), (3, 2));
+    }
+
+    #[test]
+    fn shifted_sample_matches_vm_when_offset_is_also_read() {
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_off;
+varying vec2 v_uv;
+void main() {
+  vec2 uv = vec2(v_uv.x + u_off.x, v_uv.y + u_off.y);
+  vec4 t = texture2D(u_tex, uv) * 0.5;
+  gl_FragColor = vec4(t.rgb, uv.x);
+}
+"#;
+        let prog = program(VS_UV, FS);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(
+            ops.iter().any(|op| op.kind & 0x1f == K_SAMPLE2D_MULS),
+            "the sample and weight still fuse when the offset temp is read later"
+        );
+    }
+
+    fn scalar_raw(kind: u8, dst: u16, a: RVal, b: RVal) -> RawOp {
+        RawOp {
+            kind,
+            width: 1,
+            dst,
+            lanes: 1,
+            a: [a, RVal::Unused, RVal::Unused, RVal::Unused],
+            b: [b, RVal::Unused, RVal::Unused, RVal::Unused],
+            c: [RVal::Unused; 4],
+            d: [RVal::Unused; 4],
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: 0,
+        }
+    }
+
+    fn fused_sample_raw(dst: u16, u: RVal, v: RVal) -> RawOp {
+        RawOp {
+            kind: K_SAMPLE2D_MULS,
+            width: 3,
+            dst,
+            lanes: 3,
+            a: [u, RVal::Unused, RVal::Unused, RVal::Unused],
+            b: [v, RVal::Unused, RVal::Unused, RVal::Unused],
+            c: [RVal::Const(0), RVal::Unused, RVal::Unused, RVal::Unused],
+            d: [RVal::Unused; 4],
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: 0,
+        }
+    }
+
+    #[test]
+    fn single_use_uv_offset_fuses_into_the_sample() {
+        let out_vals = [RVal::Unused; 4];
+        let mut raw = vec![
+            scalar_raw(K_ADD, 10, RVal::Input(0), RVal::Uniform(0)),
+            fused_sample_raw(12, RVal::Temp(10), RVal::Input(1)),
+        ];
+        fuse_uv_offsets(&mut raw, &out_vals);
+        assert_eq!(raw.len(), 1, "the dead offset op is dropped");
+        assert_eq!(raw[0].a[0], RVal::Input(0));
+        assert_eq!(raw[0].b[0], RVal::Input(1));
+        assert_eq!(raw[0].du, RVal::Uniform(0));
+        assert_eq!(raw[0].dv, RVal::Unused);
+        assert_eq!(raw[0].imm & UV_PATH_BIT, UV_PATH_BIT);
+        assert_eq!(raw[0].imm & 8, 0, "an add offset has no subtract bit");
+    }
+
+    #[test]
+    fn overwritten_offset_base_does_not_fuse() {
+        let out_vals = [RVal::Unused; 4];
+        let reload = RawOp {
+            kind: K_LOAD,
+            width: 1,
+            dst: 5,
+            lanes: 1,
+            a: [RVal::Input(0), RVal::Unused, RVal::Unused, RVal::Unused],
+            b: [RVal::Unused; 4],
+            c: [RVal::Unused; 4],
+            d: [RVal::Unused; 4],
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: 0,
+        };
+        let mut raw = vec![
+            scalar_raw(K_ADD, 10, RVal::Temp(5), RVal::Uniform(0)),
+            reload,
+            fused_sample_raw(12, RVal::Temp(10), RVal::Input(1)),
+        ];
+        fuse_uv_offsets(&mut raw, &out_vals);
+        let sample = raw
+            .iter()
+            .find(|op| matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
+            .expect("sample stays");
+        assert_eq!(sample.a[0], RVal::Temp(10), "a clobbered base forbids fusion");
+        assert_eq!(sample.du, RVal::Unused);
+        assert_eq!(sample.imm & UV_PATH_BIT, 0);
+    }
+
+    #[test]
+    fn eight_distinct_uv_deltas_fuse_into_shifted_samples() {
+        let out_vals = [RVal::Unused; 4];
+        let mut raw = Vec::new();
+        for k in 0..8u16 {
+            let pair = k % 4;
+            let kind = if k < 4 { K_ADD } else { K_SUB };
+            raw.push(scalar_raw(kind, 10 + 2 * k, RVal::Input(0), RVal::Uniform(2 * pair)));
+            raw.push(scalar_raw(
+                kind,
+                11 + 2 * k,
+                RVal::Input(1),
+                RVal::Uniform(2 * pair + 1),
+            ));
+            raw.push(fused_sample_raw(40, RVal::Temp(10 + 2 * k), RVal::Temp(11 + 2 * k)));
+        }
+        fuse_uv_offsets(&mut raw, &out_vals);
+        assert_eq!(raw.len(), 8, "all sixteen offset ops are dropped");
+        assert!(raw.iter().all(|op| op.imm & UV_PATH_BIT != 0), "all eight samples fuse");
+        assert!(raw.iter().all(|op| op.du != RVal::Unused && op.dv != RVal::Unused));
+    }
+
+    #[test]
+    fn more_than_eight_distinct_uv_deltas_stay_unfused() {
+        let out_vals = [RVal::Unused; 4];
+        let mut raw = Vec::new();
+        for k in 0..8u16 {
+            let pair = k % 4;
+            let kind = if k < 4 { K_ADD } else { K_SUB };
+            raw.push(scalar_raw(kind, 10 + 2 * k, RVal::Input(0), RVal::Uniform(2 * pair)));
+            raw.push(scalar_raw(
+                kind,
+                11 + 2 * k,
+                RVal::Input(1),
+                RVal::Uniform(2 * pair + 1),
+            ));
+            raw.push(fused_sample_raw(40, RVal::Temp(10 + 2 * k), RVal::Temp(11 + 2 * k)));
+        }
+        raw.push(scalar_raw(K_ADD, 30, RVal::Input(0), RVal::Uniform(8)));
+        raw.push(fused_sample_raw(41, RVal::Temp(30), RVal::Input(1)));
+        fuse_uv_offsets(&mut raw, &out_vals);
+        let unfused = raw
+            .iter()
+            .filter(|op| {
+                matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
+                    && op.imm & UV_PATH_BIT == 0
+            })
+            .count();
+        assert_eq!(unfused, 1, "the ninth distinct delta leaves its sample unfused");
+    }
+
+    #[test]
+    fn zero_delta_sentinel_shares_one_delta_slot() {
+        let out_vals = [RVal::Unused; 4];
+        let mut raw = Vec::new();
+        for k in 0..8u16 {
+            raw.push(scalar_raw(K_ADD, 10 + k, RVal::Input(0), RVal::Uniform(k)));
+            raw.push(fused_sample_raw(30, RVal::Temp(10 + k), RVal::Input(1)));
+        }
+        fuse_uv_offsets(&mut raw, &out_vals);
+        let unfused = raw
+            .iter()
+            .filter(|op| {
+                matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
+                    && op.imm & UV_PATH_BIT == 0
+            })
+            .count();
+        assert_eq!(unfused, 1, "the no-delta sentinel leaves room for seven real deltas");
+    }
+
+    #[test]
+    fn micro_tape_benchmark() {
+        if cfg!(debug_assertions) {
+            return;
+        }
+        let cases: [(&str, &str, &str); 3] = [
+            ("const_only", VS_LIT, "precision highp float;\nuniform vec3 uBaseColor;\nvoid main() { gl_FragColor = vec4(uBaseColor, 1.0); }"),
+            ("lit_sphere_3d", VS_LIT, FS_LIT),
+            ("diffuse_fog", AQ_VS, AQ_FS_FOG),
+        ];
+        for (name, vs, fs) in cases {
+            let prog = program(vs, fs);
+            let kernel = recognize(&prog, true).expect("recognized");
+            let sampler = GradientSampler;
+            let mut rng = Rng(0x2545_f491);
+            let uniforms = uniforms_for(&prog, &mut rng);
+            let inputs = inputs_for(&prog, &mut rng);
+            let mut vm = ShaderVm::new();
+            vm.init_draw(&prog.fs, &uniforms, &sampler);
+            let b = builtins();
+            let mut vm_out = [[Lane16::zero(); 4]; 1];
+            let mut native_out = [[Lane16::zero(); 4]; 1];
+            let active = Lane16::all_ones();
+            const BATCHES: u32 = 200_000;
+            let start = std::time::Instant::now();
+            for _ in 0..BATCHES {
+                vm.exec_fragment(&prog.fs, &uniforms, &sampler, &b, &inputs, active, &mut vm_out);
+            }
+            let vm_time = start.elapsed();
+            let start = std::time::Instant::now();
+            for _ in 0..BATCHES {
+                let ran =
+                    kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut native_out);
+                core::hint::black_box(ran);
+            }
+            let native_time = start.elapsed();
+            let ops = match kernel {
+                NativeFragKernel::Micro(t) => t.len,
+                _ => 0,
+            };
+            println!(
+                "{name} ({ops} ops): vm {vm_time:?} native {native_time:?} speedup {:.2}x",
+                vm_time.as_secs_f64() / native_time.as_secs_f64()
+            );
+        }
+    }
+}

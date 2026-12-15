@@ -150,6 +150,7 @@ js_test(
         "//packages/core:Cargo.toml",
         "//packages/renderer-core:Cargo.toml",
         "//packages/scene-host-wasm:Cargo.toml",
+        "//packages/webgl:Cargo.toml",
         "//scripts/wasm-bindgen:Cargo.toml",
         "@cargo_vendor//:vendor",
         "@cargo_vendor//:vendor.json",

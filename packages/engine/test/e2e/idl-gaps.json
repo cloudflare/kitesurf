@@ -719,7 +719,6 @@
   "ProcessingInstruction.prototype: class string is \"[object Text]\"",
   "ProcessingInstruction: length is 0, expected 1",
   "ProcessingInstruction: name is \"Text\"",
-  "ProgressEvent: missing interface",
   "Range.prototype: does not inherit from NodeRange.prototype",
   "Range: interface object does not inherit from NodeRange",
   "SVGMatrix: missing window alias of DOMMatrix",

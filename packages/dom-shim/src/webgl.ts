@@ -1,0 +1,4132 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+// WebGL 1 and WebGL 2 contexts backed by the wasm software rasterizer. State changes travel as
+// one binary command buffer per flush, and reads go through the DomHandle's own webgl* methods.
+// The wrapper objects below stay off the page-visible prototypes' state: a page can create and
+// delete them, but only this module maps one back to its GL name.
+
+import type * as Idl from "./idl/types.generated.js";
+import { dom, ksGlobal, ksGlobalByKey } from "./state.js";
+import { getInternalState } from "./internal-state.js";
+import { canvas2dCache } from "./registries.js";
+import { ksInternals } from "./internals.js";
+import { KsEvent } from "./events/event.js";
+import { WEBGL1_CONSTANTS, WEBGL2_CONSTANTS, installWebGlConstants } from "./webgl-constants.js";
+import { WEBGL_BOA_COPY_KIND, WEBGL_CMD_OP, WebGlCmdBuf } from "./webgl-cmd.js";
+import {
+  flushCanvasSource,
+  isImageBitmapOriginClean,
+  isImageOriginClean,
+  readImageBitmapPixels,
+} from "./canvas2d.js";
+
+const C1 = WEBGL1_CONSTANTS;
+const C2 = WEBGL2_CONSTANTS;
+
+/** The WebGL methods the wasm DomHandle exposes, as the shim calls them. */
+export interface WebGlDomBridge {
+  webglCreate(
+    nodeId: number,
+    width: number,
+    height: number,
+    webgl2: boolean,
+    alpha: boolean,
+    depth: boolean,
+    stencil: boolean,
+    premultipliedAlpha: boolean,
+    preserveDrawingBuffer: boolean,
+  ): boolean;
+  webglResize(nodeId: number, width: number, height: number): void;
+  webglExec(nodeId: number, cmds: Uint8Array): number;
+  webglPresent(nodeId: number): number;
+  webglEndFrame(nodeId: number): void;
+  webglRelease(nodeId: number): void;
+  webglCreateObject(nodeId: number, kind: number, extra: number): number;
+  webglDeleteObject(nodeId: number, kind: number, id: number): void;
+  webglShaderSource(nodeId: number, shader: number, source: string): void;
+  webglCompileShader(nodeId: number, shader: number): void;
+  webglAttachShader(nodeId: number, program: number, shader: number): void;
+  webglDetachShader(nodeId: number, program: number, shader: number): void;
+  webglBindAttribLocation(nodeId: number, program: number, index: number, name: string): void;
+  webglLinkProgram(nodeId: number, program: number): void;
+  webglValidateProgram(nodeId: number, program: number): void;
+  webglTexParameterf(nodeId: number, target: number, pname: number, param: number): void;
+  webglSamplerParameterf(nodeId: number, sampler: number, pname: number, param: number): void;
+  webglCopyTexImage2D(
+    nodeId: number,
+    target: number,
+    level: number,
+    internal: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    border: number,
+  ): void;
+  webglCopyTexSubImage3D(
+    nodeId: number,
+    target: number,
+    level: number,
+    xoffset: number,
+    yoffset: number,
+    zoffset: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): void;
+  webglClearBufferiv(nodeId: number, buffer: number, drawbuffer: number, values: Int32Array): void;
+  webglClearBufferuiv(
+    nodeId: number,
+    buffer: number,
+    drawbuffer: number,
+    values: Uint32Array,
+  ): void;
+  webglClearBufferfi(
+    nodeId: number,
+    buffer: number,
+    drawbuffer: number,
+    depth: number,
+    stencil: number,
+  ): void;
+  webglUniformUiv(nodeId: number, location: number, components: number, values: Uint32Array): void;
+  webglUniformMatrixNonSq(
+    nodeId: number,
+    location: number,
+    cols: number,
+    rows: number,
+    transpose: boolean,
+    values: Float32Array,
+  ): void;
+  webglVertexAttribI4(
+    nodeId: number,
+    index: number,
+    unsigned: boolean,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+  ): void;
+  webglDrawRangeElements(
+    nodeId: number,
+    mode: number,
+    start: number,
+    end: number,
+    count: number,
+    type: number,
+    offset: number,
+  ): void;
+  webglGetError(nodeId: number): number;
+  webglIsEnabled(nodeId: number, cap: number): boolean;
+  webglGetParameter(nodeId: number, pname: number): unknown;
+  webglGetVertexAttrib?(nodeId: number, index: number, pname: number): unknown;
+  webglGetVertexAttribOffset?(nodeId: number, index: number, pname: number): number;
+  webglGetUniform?(nodeId: number, program: number, location: number): unknown;
+  webglGetShaderParameter(nodeId: number, shader: number, pname: number): number;
+  webglGetShaderInfoLog(nodeId: number, shader: number): string;
+  webglGetShaderSource(nodeId: number, shader: number): string;
+  webglGetProgramParameter(nodeId: number, program: number, pname: number): number;
+  webglGetProgramInfoLog(nodeId: number, program: number): string;
+  webglGetUniformLocation(nodeId: number, program: number, name: string): number;
+  webglGetAttribLocation(nodeId: number, program: number, name: string): number;
+  webglGetActiveUniform(
+    nodeId: number,
+    program: number,
+    index: number,
+  ): { name: string; size: number; type: number } | null;
+  webglGetActiveAttrib(
+    nodeId: number,
+    program: number,
+    index: number,
+  ): { name: string; size: number; type: number } | null;
+  webglGetUniformBlockIndex(nodeId: number, program: number, name: string): number;
+  webglGetActiveUniformBlockName(nodeId: number, program: number, index: number): string;
+  webglCheckFramebufferStatus(nodeId: number, target: number): number;
+  webglGetSupportedExtensions(nodeId: number): string[];
+  webglGetShaderPrecisionFormat(
+    nodeId: number,
+    shaderType: number,
+    precisionType: number,
+  ): { rangeMin: number; rangeMax: number; precision: number } | null;
+  webglGetContextAttributes(nodeId: number): Record<string, unknown> | null;
+  webglIsContextLost(nodeId: number): boolean;
+  webglForceContextLoss(nodeId: number): void;
+  webglRestoreContext(nodeId: number): void;
+  webglGetTexParameter(nodeId: number, target: number, pname: number): number;
+  webglGetBufferParameter(nodeId: number, target: number, pname: number): number;
+  webglGetRenderbufferParameter(nodeId: number, target: number, pname: number): number;
+  webglGetFramebufferAttachmentParameter(
+    nodeId: number,
+    target: number,
+    attachment: number,
+    pname: number,
+  ): number;
+  webglGetBufferSubData(
+    nodeId: number,
+    target: number,
+    srcByteOffset: number,
+    length: number,
+  ): Uint8Array;
+  webglReadPixels(
+    nodeId: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    format: number,
+    type: number,
+  ): Uint8Array;
+  /** The bytes a Boa-backed buffer source views, or undefined for anything else. */
+  webglUnwrapBuffer?(value: unknown): Uint8Array | undefined;
+  /** Copies `data` into a Boa-backed buffer source at `byteOffset`. */
+  webglWriteBuffer?(value: unknown, byteOffset: number, data: Uint8Array): boolean;
+  /**
+   * Copies a Boa typed array's elements straight into `dst`: the byte count on success, -1 when
+   * `value` is not a matching Boa view, and `-(needed + 2)` when `dst` has no room.
+   */
+  webglCopyBoaBuffer?(
+    value: unknown,
+    expectedKind: number,
+    elemOffset: number,
+    elemCount: number,
+    dst: Uint8Array,
+    dstByteOffset: number,
+  ): number;
+  /** Uploads a Boa typed array straight to a 2D texture: 1 handled, 0 fall back, <0 error. */
+  webglTexImage2DBoa?(
+    nodeId: number,
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    format: number,
+    type: number,
+    value: unknown,
+    elemOffset: number,
+  ): number;
+  webglTexSubImage2DBoa?(
+    nodeId: number,
+    target: number,
+    level: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    format: number,
+    type: number,
+    value: unknown,
+    elemOffset: number,
+  ): number;
+  webglUploadDomImage(
+    nodeId: number,
+    target: number,
+    level: number,
+    internalFormat: number,
+    format: number,
+    type: number,
+    sub: boolean,
+    xoffset: number,
+    yoffset: number,
+    srcNodeId: number,
+  ): boolean;
+  /** Resolves whether a node is a `<canvas>` or `<img>` and its authoritative `src`. */
+  canvasSourceInfo?(nodeId: number): { kind: "canvas" | "img"; src: string } | null;
+  /** Whether a canvas node's pixels are origin-clean. */
+  canvasIsOriginClean?(nodeId: number): boolean;
+  /** Marks a WebGL context tainted so readback and export refuse its pixels. */
+  webglMarkTainted?(nodeId: number): void;
+  /** Registers a live context: `flush` drains queued command bytes, `markDrawn` schedules
+   * the present, and `extractHandle` encodes a wrapper argument as `(kind << 28) | name`
+   * (-1 inactive, -2 not a wrapper). */
+  webglBindFastPath?(
+    gl: WebGlContextBase,
+    nodeId: number,
+    flush: () => void,
+    markDrawn: () => void,
+    extractHandle: (value: unknown) => number,
+  ): void;
+}
+
+// The generated DomHandle type does not carry the webgl* methods until its bindings regenerate.
+function bridge(): WebGlDomBridge {
+  const handle: unknown = dom;
+  return handle as WebGlDomBridge;
+}
+
+const WebGLDOMException = ksGlobal.DOMException;
+
+function securityError(): Error {
+  const message = "The operation is insecure.";
+  if (typeof WebGLDOMException === "function") {
+    try {
+      return new WebGLDOMException(message, "SecurityError");
+    } catch {}
+  }
+  return Object.assign(new Error(message), { name: "SecurityError" });
+}
+
+const PUSH_MIN_INTERVAL_MS = 66;
+
+function pushMinIntervalMs(): number {
+  const value = Number(ksInternals.canvasPushMs) | 0;
+  return value > 0 ? value : PUSH_MIN_INTERVAL_MS;
+}
+
+// A paint-neutral mutation: the renderer records another frame without a DOM change.
+function bumpPaintNeutral(nodeId?: number): void {
+  try {
+    const state = getInternalState();
+    state.mutationSeq = (state.mutationSeq | 0) + 1;
+    state.lastMutationAt = Date.now();
+    state.paintNeutralSeq = (state.paintNeutralSeq | 0) + 1;
+    if (typeof nodeId === "number" && nodeId >= 0 && state.damageNodes) {
+      state.damageNodes.add(nodeId | 0);
+    }
+  } catch {}
+}
+
+const CTOR = Symbol("kitesurfWebGlConstructor");
+
+// The object kinds `webglCreateObject` accepts.
+const KIND_BUFFER = 1;
+const KIND_SHADER = 2;
+const KIND_PROGRAM = 3;
+const KIND_TEXTURE = 4;
+const KIND_FRAMEBUFFER = 5;
+const KIND_RENDERBUFFER = 6;
+const KIND_VERTEX_ARRAY = 7;
+const KIND_SAMPLER = 8;
+
+// The rasterizer's `MAX_VERTEX_ATTRIBS`: index 16 and above is INVALID_VALUE, never shadow state.
+const MAX_VERTEX_ATTRIBS = 16;
+
+const UNMASKED_VENDOR_WEBGL = 0x9245;
+const UNMASKED_RENDERER_WEBGL = 0x9246;
+const MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84ff;
+const TEXTURE_MAX_ANISOTROPY_EXT = 0x84fe;
+const VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE = 0x88fe;
+const COLOR_ATTACHMENT0_WEBGL = 0x8ce0;
+const MAX_COLOR_ATTACHMENTS_WEBGL = 0x8cdf;
+const MAX_DRAW_BUFFERS_WEBGL = 0x8824;
+// WebGL 1 enums the shared constant table only lists under WebGL 2.
+const FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE = 0x8cd0;
+const FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = 0x8cd1;
+
+const toInt = (value: unknown): number => Number(value) | 0;
+
+function defineTag(ctor: { prototype: object }, name: string): void {
+  try {
+    Object.defineProperty(ctor.prototype, Symbol.toStringTag, {
+      value: name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {}
+}
+
+// One GL object: its wasm name and the kind its delete call needs. The name stays in a private
+// field, so page code cannot read or replace it.
+class WebGlHandle {
+  #name: number;
+  #kind: number;
+  constructor(token: symbol, kind: number, name: number) {
+    if (token !== CTOR) throw new TypeError("Illegal constructor");
+    this.#kind = kind;
+    this.#name = name | 0;
+  }
+  static nameOf(handle: WebGlHandle): number {
+    return handle.#name;
+  }
+  static kindOf(handle: WebGlHandle): number {
+    return handle.#kind;
+  }
+}
+
+/** The GL name behind a wrapper, or 0 for null and for anything that is not a wrapper. */
+function nameOf(value: unknown): number {
+  return value instanceof WebGlHandle ? WebGlHandle.nameOf(value) : 0;
+}
+
+export class WebGLBuffer extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_BUFFER, name);
+  }
+}
+
+export class WebGLTexture extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_TEXTURE, name);
+  }
+}
+
+export class WebGLFramebuffer extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_FRAMEBUFFER, name);
+  }
+}
+
+export class WebGLRenderbuffer extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_RENDERBUFFER, name);
+  }
+}
+
+export class WebGLProgram extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_PROGRAM, name);
+  }
+}
+
+export class WebGLShader extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_SHADER, name);
+  }
+}
+
+export class WebGLVertexArrayObject extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_VERTEX_ARRAY, name);
+  }
+}
+
+export class WebGLSampler extends WebGlHandle {
+  constructor(token: symbol, name: number) {
+    super(token, KIND_SAMPLER, name);
+  }
+}
+
+// Query, sync and transform-feedback objects have no wasm side: the software rasterizer has no
+// asynchronous pipeline to observe, so they answer as already complete.
+export class WebGLQuery extends WebGlHandle {
+  constructor(token: symbol) {
+    super(token, 0, 0);
+  }
+}
+
+export class WebGLSync extends WebGlHandle {
+  constructor(token: symbol) {
+    super(token, 0, 0);
+  }
+}
+
+export class WebGLTransformFeedback extends WebGlHandle {
+  constructor(token: symbol) {
+    super(token, 0, 0);
+  }
+}
+
+export class WebGLUniformLocation {
+  #location: number;
+  constructor(token: symbol, location: number) {
+    if (token !== CTOR) throw new TypeError("Illegal constructor");
+    this.#location = location | 0;
+  }
+  static locationOf(value: unknown): number {
+    return value instanceof WebGLUniformLocation ? value.#location : -1;
+  }
+}
+
+export class WebGLActiveInfo {
+  #name: string;
+  #size: number;
+  #type: number;
+  constructor(token: symbol, name: string, size: number, type: number) {
+    if (token !== CTOR) throw new TypeError("Illegal constructor");
+    this.#name = name;
+    this.#size = size | 0;
+    this.#type = type | 0;
+  }
+  get name(): string {
+    return this.#name;
+  }
+  get size(): number {
+    return this.#size;
+  }
+  get type(): number {
+    return this.#type;
+  }
+}
+
+export class WebGLShaderPrecisionFormat {
+  #rangeMin: number;
+  #rangeMax: number;
+  #precision: number;
+  constructor(token: symbol, rangeMin: number, rangeMax: number, precision: number) {
+    if (token !== CTOR) throw new TypeError("Illegal constructor");
+    this.#rangeMin = rangeMin | 0;
+    this.#rangeMax = rangeMax | 0;
+    this.#precision = precision | 0;
+  }
+  get rangeMin(): number {
+    return this.#rangeMin;
+  }
+  get rangeMax(): number {
+    return this.#rangeMax;
+  }
+  get precision(): number {
+    return this.#precision;
+  }
+}
+
+export interface WebGLContextEventInit extends Idl.EventInit {
+  statusMessage?: string;
+}
+
+export class WebGLContextEvent extends KsEvent {
+  #statusMessage: string;
+  constructor(type: string, init?: WebGLContextEventInit) {
+    super(type, init);
+    this.#statusMessage = init && typeof init.statusMessage === "string" ? init.statusMessage : "";
+  }
+  get statusMessage(): string {
+    return this.#statusMessage;
+  }
+}
+
+/** The canvas members a context reads: its wasm node id and its current CSS pixel size. */
+export interface WebGLCanvasHost {
+  readonly _id: number;
+  width: number;
+  height: number;
+  readonly isConnected?: boolean;
+  dispatchEvent?(event: unknown): boolean;
+}
+
+/** The element size of a view, so `srcOffset`/`dstOffset` can be converted to bytes. */
+function elementBytesOf(view: ArrayBufferView): number {
+  const per: unknown = Reflect.get(view, "BYTES_PER_ELEMENT");
+  return typeof per === "number" && per > 0 ? per : 1;
+}
+
+type AttribState = {
+  enabled: boolean;
+  size: number;
+  type: number;
+  stride: number;
+  offset: number;
+  normalized: boolean;
+  integer: boolean;
+  divisor: number;
+  buffer: WebGLBuffer | null;
+  value: [number, number, number, number];
+};
+
+function newAttrib(): AttribState {
+  return {
+    enabled: false,
+    size: 4,
+    type: C1.FLOAT,
+    stride: 0,
+    offset: 0,
+    normalized: false,
+    integer: false,
+    divisor: 0,
+    buffer: null,
+    value: [0, 0, 0, 1],
+  };
+}
+
+// `CURRENT_VERTEX_ATTRIB` comes back as a typed array from Rust; accept an array-like too so an
+// older bridge that serializes a plain list still yields the WebGL return type.
+function floatArrayOf(raw: unknown): Float32Array {
+  if (raw instanceof Float32Array) return raw;
+  if (typeof raw === "object" && raw !== null && "length" in raw) {
+    return Float32Array.from(raw as ArrayLike<number>);
+  }
+  return new Float32Array(0);
+}
+
+/** The bytes a Boa-backed buffer source views, or null for real views and unusable values. */
+function unwrapBuffer(value: unknown): Uint8Array | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (ArrayBuffer.isView(value) || Array.isArray(value)) return null;
+  try {
+    const raw = bridge().webglUnwrapBuffer?.(value);
+    return raw instanceof Uint8Array ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+type TypedArrayCtor<T extends ArrayBufferView> = new (
+  buffer: ArrayBufferLike,
+  byteOffset: number,
+  length: number,
+) => T;
+
+// Boa hands typed arrays to the shim as proxies, so a matching element type can read the bytes
+// once instead of looping over every index through the proxy.
+function unwrappedView<T extends ArrayBufferView>(
+  value: unknown,
+  bytesPerElement: number,
+  tag: string,
+  make: TypedArrayCtor<T>,
+): T | null {
+  const raw = unwrapBuffer(value);
+  if (!raw) return null;
+  if ((Number(Reflect.get(value as object, "BYTES_PER_ELEMENT")) || 1) !== bytesPerElement) {
+    return null;
+  }
+  let name = "";
+  try {
+    name = Object.prototype.toString.call(value);
+  } catch {
+    return null;
+  }
+  if (name !== `[object ${tag}]`) return null;
+  if (raw.byteOffset % bytesPerElement !== 0) return null;
+  try {
+    return new make(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / bytesPerElement));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True for an object that may be a Boa typed array: not a real view or array, and no property
+ * read, so a matching Boa argument never crosses the bridge before the copy.
+ */
+function isBoaArgument(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !ArrayBuffer.isView(value) &&
+    !Array.isArray(value)
+  );
+}
+
+/** `webglCopyBoaBuffer` through the bridge, or -1 when the handle has no such method. */
+function copyBoaPayload(
+  value: unknown,
+  expectedKind: number,
+  elemOffset: number,
+  elemCount: number,
+  dst: Uint8Array,
+  dstByteOffset: number,
+): number {
+  const handle = bridge();
+  const copy = handle.webglCopyBoaBuffer;
+  if (typeof copy !== "function") return -1;
+  try {
+    return copy.call(handle, value, expectedKind, elemOffset, elemCount, dst, dstByteOffset) | 0;
+  } catch {
+    return -1;
+  }
+}
+
+/** The element offset a Boa copy takes; WebGL counts `srcOffset` in elements of the view. */
+function boaElemOffset(srcOffset?: number): number {
+  return Math.max(0, toInt(srcOffset));
+}
+
+/** The element count a Boa copy takes; -1 runs to the end of the view. */
+function boaElemCount(srcLength?: number): number {
+  return srcLength === undefined ? -1 : Math.max(0, toInt(srcLength));
+}
+
+// One scratch for the bridge calls that take a typed array: the bytes are copied once, then
+// viewed as the element type the call needs. It grows only when a copy asks for more room,
+// and drops back to the base size after a large copy so it never pins megabytes on the heap.
+const BOA_SCRATCH_BYTES = 4096;
+const BOA_SCRATCH_MAX_BYTES = 64 * 1024;
+let boaScratch = new Uint8Array(BOA_SCRATCH_BYTES);
+
+/** Releases a large Boa copy buffer once the bridge call that needed it returns. */
+function releaseBoaScratch(): void {
+  if (boaScratch.byteLength > BOA_SCRATCH_MAX_BYTES) {
+    boaScratch = new Uint8Array(BOA_SCRATCH_BYTES);
+  }
+}
+
+/** Copies a Boa argument into the scratch and returns its byte count, or -1 for no direct copy. */
+function copyBoaBytes(
+  value: unknown,
+  expectedKind: number,
+  elemOffset: number,
+  elemCount: number,
+): number {
+  let copied = copyBoaPayload(value, expectedKind, elemOffset, elemCount, boaScratch, 0);
+  if (copied === -1) return -1;
+  if (copied <= -2) {
+    boaScratch = new Uint8Array(-(copied + 2));
+    copied = copyBoaPayload(value, expectedKind, elemOffset, elemCount, boaScratch, 0);
+  }
+  return copied < 0 ? -1 : copied;
+}
+
+/** A float view of a uniform argument, honoring WebGL 2's element-counted sub-range. */
+function floatView(values: unknown, srcOffset?: number, srcLength?: number): Float32Array {
+  const list = values as ArrayLike<number> | null | undefined;
+  if (!list || typeof list.length !== "number") return new Float32Array(0);
+  const offset = Math.max(0, toInt(srcOffset));
+  const length =
+    srcLength === undefined
+      ? Math.max(0, list.length - offset)
+      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+  if (list instanceof Float32Array && offset + length === list.length && offset === 0) return list;
+  const direct = unwrappedView(values, 4, "Float32Array", Float32Array);
+  if (direct) return direct.subarray(offset, offset + length);
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) out[i] = Number(list[offset + i]) || 0;
+  return out;
+}
+
+function intView(values: unknown, srcOffset?: number, srcLength?: number): Int32Array {
+  const list = values as ArrayLike<number> | null | undefined;
+  if (!list || typeof list.length !== "number") return new Int32Array(0);
+  const offset = Math.max(0, toInt(srcOffset));
+  const length =
+    srcLength === undefined
+      ? Math.max(0, list.length - offset)
+      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+  const direct = unwrappedView(values, 4, "Int32Array", Int32Array);
+  if (direct) return direct.subarray(offset, offset + length);
+  const out = new Int32Array(length);
+  for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]);
+  return out;
+}
+
+function uintView(values: unknown, srcOffset?: number, srcLength?: number): Uint32Array {
+  const list = values as ArrayLike<number> | null | undefined;
+  if (!list || typeof list.length !== "number") return new Uint32Array(0);
+  const offset = Math.max(0, toInt(srcOffset));
+  const length =
+    srcLength === undefined
+      ? Math.max(0, list.length - offset)
+      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+  const direct = unwrappedView(values, 4, "Uint32Array", Uint32Array);
+  if (direct) return direct.subarray(offset, offset + length);
+  const out = new Uint32Array(length);
+  for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]) >>> 0;
+  return out;
+}
+
+/** The bytes of a buffer or pixel argument, or null for `null` and for unusable values. */
+function bytesOf(data: unknown, srcOffset?: number, srcLength?: number): Uint8Array | null {
+  if (data === null || data === undefined) return null;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    const view = data;
+    const per = elementBytesOf(view);
+    const offset = Math.max(0, toInt(srcOffset)) * per;
+    const available = Math.max(0, view.byteLength - offset);
+    const wanted =
+      srcLength === undefined
+        ? available
+        : Math.min(available, Math.max(0, toInt(srcLength)) * per);
+    return new Uint8Array(view.buffer, view.byteOffset + offset, wanted);
+  }
+  if (typeof data === "object" && data !== null) {
+    const raw = unwrapBuffer(data);
+    if (raw) {
+      const per = Number(Reflect.get(data, "BYTES_PER_ELEMENT")) || 1;
+      const offset = Math.max(0, toInt(srcOffset)) * per;
+      const available = Math.max(0, raw.byteLength - offset);
+      const wanted =
+        srcLength === undefined
+          ? available
+          : Math.min(available, Math.max(0, toInt(srcLength)) * per);
+      return raw.subarray(offset, offset + wanted);
+    }
+  }
+  if (Array.isArray(data)) {
+    const out = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) out[i] = toInt(data[i]) & 0xff;
+    return out;
+  }
+  return null;
+}
+
+type ImageDataLike = { readonly width: number; readonly height: number; readonly data: unknown };
+
+function imageDataOf(value: unknown): ImageDataLike | null {
+  if (typeof value !== "object" || value === null) return null;
+  const source = Reflect.get(value, "data");
+  let data: unknown = source;
+  if (!ArrayBuffer.isView(source)) {
+    const raw = typeof source === "object" && source !== null ? unwrapBuffer(source) : null;
+    if (!raw) return null;
+    data = raw;
+  }
+  const width = Reflect.get(value, "width");
+  const height = Reflect.get(value, "height");
+  if (typeof width !== "number" || typeof height !== "number") return null;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { width, height, data };
+}
+
+const IMAGE_BITMAP_TAG = "[object ImageBitmap]";
+
+/** True for a page-realm ImageBitmap: the shim's class, or an object tagged as one. */
+function isImageBitmap(value: unknown): value is object {
+  if (typeof value !== "object" || value === null) return false;
+  const ctor = ksGlobalByKey.ImageBitmap;
+  if (typeof ctor === "function") {
+    try {
+      if (value instanceof ctor) return true;
+    } catch {}
+  }
+  try {
+    return Object.prototype.toString.call(value) === IMAGE_BITMAP_TAG;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The straight RGBA8 pixels of an ImageBitmap. Its bytes live behind canvas2d's module-private
+ * state, so draw it into a scratch 2D canvas and read that back; the canvas is cleared after.
+ */
+function bitmapPixels(bitmap: object): { width: number; height: number; data: Uint8Array } | null {
+  const direct = readImageBitmapPixels(bitmap);
+  if (direct) return direct;
+  const width = Math.trunc(Number(Reflect.get(bitmap, "width")));
+  const height = Math.trunc(Number(Reflect.get(bitmap, "height")));
+  if (!(width > 0) || !(height > 0)) return null;
+  const doc: unknown = ksGlobalByKey.document;
+  if (typeof doc !== "object" || doc === null) return null;
+  const create: unknown = Reflect.get(doc, "createElement");
+  if (typeof create !== "function") return null;
+  let canvas: unknown;
+  try {
+    canvas = Reflect.apply(create, doc, ["canvas"]);
+  } catch {
+    return null;
+  }
+  const id = nodeIdOf(canvas);
+  try {
+    if (typeof canvas !== "object" || canvas === null) return null;
+    Reflect.set(canvas, "width", width);
+    Reflect.set(canvas, "height", height);
+    const getContext: unknown = Reflect.get(canvas, "getContext");
+    if (typeof getContext !== "function") return null;
+    const ctx: unknown = Reflect.apply(getContext, canvas, ["2d"]);
+    if (typeof ctx !== "object" || ctx === null) return null;
+    const draw: unknown = Reflect.get(ctx, "drawImage");
+    if (typeof draw !== "function") return null;
+    Reflect.apply(draw, ctx, [bitmap, 0, 0]);
+    const read: unknown = Reflect.get(ctx, "getImageData");
+    if (typeof read !== "function") return null;
+    const image = imageDataOf(Reflect.apply(read, ctx, [0, 0, width, height]));
+    if (!image) return null;
+    const data = image.data;
+    if (!ArrayBuffer.isView(data)) return null;
+    return {
+      width: image.width,
+      height: image.height,
+      data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (id >= 0) {
+      try {
+        dom.clearCanvasPixels(id);
+      } catch {}
+    }
+  }
+}
+
+function nodeIdOf(value: unknown): number {
+  if (typeof value !== "object" || value === null) return -1;
+  const id = Reflect.get(value, "_id");
+  return typeof id === "number" && id >= 0 ? id : -1;
+}
+
+// The wrapper kinds the Rust fast path decodes from `(kind << 28) | name`.
+const HANDLE_KIND_LOCATION = 1;
+const HANDLE_KIND_PROGRAM = 2;
+const HANDLE_KIND_BUFFER = 3;
+const HANDLE_KIND_TEXTURE = 4;
+const HANDLE_KIND_VERTEX_ARRAY = 5;
+const HANDLE_SHIFT = 28;
+const HANDLE_NAME_MASK = (1 << HANDLE_SHIFT) - 1;
+
+function encodeHandle(kind: number, name: number): number {
+  return (kind << HANDLE_SHIFT) | (name & HANDLE_NAME_MASK);
+}
+
+/** The `(kind << 28) | name` a wrapper argument carries: -1 inactive, -2 not a wrapper. */
+function extractHandle(value: unknown): number {
+  if (value === null || value === undefined) return -1;
+  if (value instanceof WebGLUniformLocation) {
+    const location = WebGLUniformLocation.locationOf(value);
+    return location >= 0 ? encodeHandle(HANDLE_KIND_LOCATION, location) : -2;
+  }
+  if (value instanceof WebGLProgram) {
+    return encodeHandle(HANDLE_KIND_PROGRAM, WebGlHandle.nameOf(value));
+  }
+  if (value instanceof WebGLBuffer)
+    return encodeHandle(HANDLE_KIND_BUFFER, WebGlHandle.nameOf(value));
+  if (value instanceof WebGLTexture) {
+    return encodeHandle(HANDLE_KIND_TEXTURE, WebGlHandle.nameOf(value));
+  }
+  if (value instanceof WebGLVertexArrayObject) {
+    return encodeHandle(HANDLE_KIND_VERTEX_ARRAY, WebGlHandle.nameOf(value));
+  }
+  return -2;
+}
+
+// The extensions this shim answers with a real object; the wasm side may report more.
+const EXTENSION_NAMES = [
+  "OES_vertex_array_object",
+  "ANGLE_instanced_arrays",
+  "WEBGL_draw_buffers",
+  "OES_texture_float",
+  "OES_texture_half_float",
+  "OES_texture_float_linear",
+  "OES_texture_half_float_linear",
+  "OES_element_index_uint",
+  "OES_standard_derivatives",
+  "EXT_shader_texture_lod",
+  "EXT_frag_depth",
+  "EXT_sRGB",
+  "EXT_blend_minmax",
+  "EXT_float_blend",
+  "EXT_color_buffer_float",
+  "EXT_color_buffer_half_float",
+  "WEBGL_color_buffer_float",
+  "WEBGL_depth_texture",
+  "WEBGL_lose_context",
+  "WEBGL_debug_renderer_info",
+  "EXT_texture_filter_anisotropic",
+];
+
+// WebGL 2 promotes these to core, so a WebGL 2 context answers null for them.
+const WEBGL1_ONLY_EXTENSIONS = new Set([
+  "oes_vertex_array_object",
+  "angle_instanced_arrays",
+  "webgl_draw_buffers",
+  "oes_texture_float",
+  "oes_texture_half_float",
+  "oes_element_index_uint",
+  "oes_standard_derivatives",
+  "ext_shader_texture_lod",
+  "ext_frag_depth",
+  "ext_srgb",
+  "ext_blend_minmax",
+  "ext_color_buffer_half_float",
+  "webgl_depth_texture",
+  "webgl_color_buffer_float",
+]);
+
+// The one extension WebGL 2 adds; a WebGL 1 context answers null for it.
+const WEBGL2_ONLY_EXTENSIONS = new Set(["ext_color_buffer_float"]);
+
+/** Whether `name` exists in this WebGL version; both sets hold lowercase names. */
+function extensionAllowed(name: string, webgl2: boolean): boolean {
+  const key = name.toLowerCase();
+  return webgl2 ? !WEBGL1_ONLY_EXTENSIONS.has(key) : !WEBGL2_ONLY_EXTENSIONS.has(key);
+}
+
+// The state and primitives both context interfaces share. WebGL 2 is a separate class, which
+// cannot read this class's #private fields, so it reaches them through this record.
+interface WebGlShared {
+  readonly id: number;
+  readonly cmd: WebGlCmdBuf;
+  readonly live: Set<object>;
+  readonly samplers: Map<number, WebGLSampler | null>;
+  readonly uniformBuffers: Map<number, WebGLBuffer | null>;
+  attribBuffer(): WebGLBuffer | null;
+  vertexArray: WebGLVertexArrayObject | null;
+  transformFeedback: WebGLTransformFeedback | null;
+  syncReady(): boolean;
+  markDrawn(): void;
+  create(kind: number, extra: number): number;
+  destroy(object: unknown, kind: number): void;
+  register<T extends object>(object: T): T;
+  attrib(index: number): AttribState | null;
+  forget(object: unknown): void;
+  createVertexArray(): WebGLVertexArrayObject | null;
+  deleteVertexArray(array: unknown): void;
+  isVertexArray(array: unknown): boolean;
+  bindVertexArray(array: unknown): void;
+  drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void;
+  drawElementsInstanced(
+    mode: number,
+    count: number,
+    type: number,
+    offset: number,
+    instanceCount: number,
+  ): void;
+  vertexAttribDivisor(index: number, divisor: number): void;
+  drawBuffers(buffers: ArrayLike<number>): void;
+}
+
+// The shared implementation: every WebGL 1 method and the state both interfaces need. The WebGL 2
+// interface is a sibling that adds the methods WebGL 1 only exposes through extensions.
+class WebGlContextBase {
+  #id: number;
+  #canvas: WebGLCanvasHost;
+  #webgl2: boolean;
+  #cmd: WebGlCmdBuf;
+  #width = 0;
+  #height = 0;
+  #lost = false;
+  #drawn = false;
+  // One CONTEXT_LOST_WEBGL is owed to the page after the context dies, then getError is clean.
+  #lostErrorPending = false;
+  #attrs: Record<string, unknown>;
+  #extensions = new Map<string, object | null>();
+  #live = new Set<object>();
+  #timer: ReturnType<typeof setTimeout> | null = null;
+  // The wrappers this context created, so a GL name read back from Rust maps to its object.
+  #handlesById = new Map<number, WebGlHandle>();
+  // Texture and renderbuffer GL names overlap, so each kind keeps its own handle index.
+  #textures = new Map<number, WebGLTexture>();
+  #renderbuffers = new Map<number, WebGLRenderbuffer>();
+  #framebuffer: WebGLFramebuffer | null = null;
+  #readFramebuffer: WebGLFramebuffer | null = null;
+  #renderbuffer: WebGLRenderbuffer | null = null;
+  #vertexArray: WebGLVertexArrayObject | null = null;
+  #transformFeedback: WebGLTransformFeedback | null = null;
+  #samplers = new Map<number, WebGLSampler | null>();
+  #uniformBuffers = new Map<number, WebGLBuffer | null>();
+  // The ARRAY_BUFFER binding this context saw. getVertexAttrib reads live Rust state, so the
+  // shadow only backs a mock bridge that lacks webglGetVertexAttrib.
+  #arrayBuffer: WebGLBuffer | null = null;
+  #attribs: AttribState[] = [];
+  #clearColorValue = [0, 0, 0, 0];
+  #blendColorValue = [0, 0, 0, 0];
+  #depthRangeValue = [0, 1];
+  #shaderSources = new WeakMap<object, string>();
+  #shaderTypes = new WeakMap<object, number>();
+  #attached = new WeakMap<object, Set<object>>();
+  #pushNow: () => void;
+  #shared: WebGlShared | null = null;
+
+  constructor(
+    token: symbol,
+    canvas: WebGLCanvasHost,
+    attrs: Record<string, unknown>,
+    webgl2: boolean,
+  ) {
+    if (token !== CTOR) throw new TypeError("Illegal constructor");
+    this.#canvas = canvas;
+    this.#id = canvas._id;
+    this.#webgl2 = webgl2;
+    this.#attrs = attrs;
+    this.#cmd = new WebGlCmdBuf((bytes) => {
+      if (this.#lost) return;
+      let rc = 0;
+      try {
+        rc = bridge().webglExec(this.#id, bytes) | 0;
+      } catch {
+        return;
+      }
+      // -1: Rust no longer holds the context; -3: it caught a panic and dropped it.
+      if (rc === -1 || rc === -3) this.#loseContext();
+    });
+    this.#pushNow = () => {
+      getInternalState().pendingCanvasPushes.delete(this.#pushNow);
+      this.#present();
+    };
+    // The Boa fast path runs whitelisted calls against the wasm context directly. Flush first
+    // so V8's queued bytes keep their order, and resize there too because the fast path never
+    // reads canvas.width itself.
+    try {
+      bridge().webglBindFastPath?.(
+        this,
+        this.#id,
+        () => {
+          this.#ensureSize();
+          this.#flush();
+        },
+        () => this.#markDrawn(),
+        extractHandle,
+      );
+    } catch {}
+  }
+
+  /** The canvas this context draws into. */
+  get canvas(): WebGLCanvasHost {
+    return this.#canvas;
+  }
+
+  get drawingBufferWidth(): number {
+    this.#ensureSize();
+    return this.#width;
+  }
+
+  get drawingBufferHeight(): number {
+    this.#ensureSize();
+    return this.#height;
+  }
+
+  /** The shared state a WebGL 2 context reaches, because it cannot read this class's #private. */
+  get __ksBase(): WebGlShared {
+    this.#shared ??= this.#makeShared();
+    return this.#shared;
+  }
+
+  // ---- internals --------------------------------------------------------
+
+  #ensureSize(): void {
+    const width = Math.max(1, Math.floor(Number(this.#canvas.width) || 300));
+    const height = Math.max(1, Math.floor(Number(this.#canvas.height) || 150));
+    if (width === this.#width && height === this.#height) return;
+    this.#width = width;
+    this.#height = height;
+    if (this.#lost) return;
+    try {
+      bridge().webglResize(this.#id, width, height);
+    } catch {}
+  }
+
+  #flush(): void {
+    if (this.#lost) {
+      this.#cmd.reset();
+      return;
+    }
+    this.#cmd.flush();
+  }
+
+  // Flushes queued commands before a call that reads wasm state or bypasses the queue.
+  #syncReady(): boolean {
+    this.#ensureSize();
+    if (this.#lost) {
+      this.#cmd.reset();
+      return false;
+    }
+    this.#cmd.flush();
+    return true;
+  }
+
+  #b(): WebGlCmdBuf {
+    this.#ensureSize();
+    return this.#cmd;
+  }
+
+  // The Boa fast path for a uniform vector or matrix: the proxy's bytes go straight into the
+  // command buffer, so no element is ever read through a property trap.
+  #boaFloats(
+    op: number,
+    location: number,
+    transpose: number,
+    data: unknown,
+    srcOffset?: number,
+    srcLength?: number,
+  ): boolean {
+    if (!isBoaArgument(data)) return false;
+    return this.#b().tryUniformFloats(
+      copyBoaPayload,
+      op,
+      location,
+      transpose,
+      data,
+      boaElemOffset(srcOffset),
+      boaElemCount(srcLength),
+    );
+  }
+
+  // The same fast path for the integer vectors, whose elements are Int32Array values.
+  #boaInts(
+    op: number,
+    location: number,
+    data: unknown,
+    srcOffset?: number,
+    srcLength?: number,
+  ): boolean {
+    if (!isBoaArgument(data)) return false;
+    return this.#b().tryUniformInts(
+      copyBoaPayload,
+      op,
+      location,
+      data,
+      boaElemOffset(srcOffset),
+      boaElemCount(srcLength),
+    );
+  }
+
+  // The record a WebGL 2 context reads the shared state through. Every member stays lazy, so the
+  // record is built on first use and always reads the live field.
+  #makeShared(): WebGlShared {
+    const self = this;
+    return {
+      get id() {
+        return self.#id;
+      },
+      get cmd() {
+        return self.#b();
+      },
+      get live() {
+        return self.#live;
+      },
+      get samplers() {
+        return self.#samplers;
+      },
+      get uniformBuffers() {
+        return self.#uniformBuffers;
+      },
+      attribBuffer: () => self.#attribBuffer(),
+      get vertexArray() {
+        return self.#vertexArray;
+      },
+      set vertexArray(value) {
+        self.#vertexArray = value;
+      },
+      get transformFeedback() {
+        return self.#transformFeedback;
+      },
+      set transformFeedback(value) {
+        self.#transformFeedback = value;
+      },
+      syncReady: () => self.#syncReady(),
+      markDrawn: () => self.#markDrawn(),
+      create: (kind, extra) => self.#create(kind, extra),
+      destroy: (object, kind) => self.#destroy(object, kind),
+      register: <T extends object>(object: T) => self.#register(object),
+      attrib: (index) => self.#attrib(index),
+      forget: (object) => self.#forget(object),
+      createVertexArray: () => self.#createVertexArray(),
+      deleteVertexArray: (array) => self.#deleteVertexArray(array),
+      isVertexArray: (array) => self.#isVertexArray(array),
+      bindVertexArray: (array) => self.#bindVertexArray(array),
+      drawArraysInstanced: (mode, first, count, instanceCount) =>
+        self.#drawArraysInstanced(mode, first, count, instanceCount),
+      drawElementsInstanced: (mode, count, type, offset, instanceCount) =>
+        self.#drawElementsInstanced(mode, count, type, offset, instanceCount),
+      vertexAttribDivisor: (index, divisor) => self.#vertexAttribDivisor(index, divisor),
+      drawBuffers: (buffers) => self.#drawBuffers(buffers),
+    };
+  }
+
+  #isLive(): boolean {
+    const entry = canvas2dCache.get(this.#id);
+    return !!entry && entry.deref() === this.#canvas;
+  }
+
+  #present(): void {
+    this.#ensureSize();
+    this.#flush();
+    if (this.#lost) return;
+    let rc = 0;
+    try {
+      rc = bridge().webglPresent(this.#id) | 0;
+      if (rc === -3) this.#loseContext();
+      else bridge().webglEndFrame(this.#id);
+      this.#drawn = false;
+    } catch {}
+    if (this.#lost) return;
+    bumpPaintNeutral(this.#id);
+  }
+
+  #markDrawn(): void {
+    this.#drawn = true;
+    try {
+      const pending = getInternalState().pendingCanvasPushes;
+      if (!pending.has(this.#pushNow)) {
+        pending.add(this.#pushNow);
+        bumpPaintNeutral();
+      }
+    } catch {}
+    if (this.#timer !== null) return;
+    const wait = pushMinIntervalMs();
+    try {
+      this.#timer = setTimeout(() => {
+        this.#timer = null;
+        this.#pushNow();
+      }, wait);
+    } catch {
+      this.#pushNow();
+    }
+  }
+
+  #create(kind: number, extra: number): number {
+    if (!this.#syncReady()) return 0;
+    try {
+      return bridge().webglCreateObject(this.#id, kind, extra) | 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  #register<T extends object>(object: T): T {
+    this.#live.add(object);
+    return object;
+  }
+
+  // Registers a named wrapper in the live set and in the GL-name index Rust queries use.
+  #track<T extends WebGlHandle>(object: T): T {
+    const name = WebGlHandle.nameOf(object);
+    if (name > 0) this.#handlesById.set(name, object);
+    return this.#register(object);
+  }
+
+  // Textures and renderbuffers answer framebuffer-attachment queries by their own GL name.
+  #trackTexture(texture: WebGLTexture): WebGLTexture {
+    const name = WebGlHandle.nameOf(texture);
+    if (name > 0) this.#textures.set(name, texture);
+    return this.#track(texture);
+  }
+
+  #trackRenderbuffer(renderbuffer: WebGLRenderbuffer): WebGLRenderbuffer {
+    const name = WebGlHandle.nameOf(renderbuffer);
+    if (name > 0) this.#renderbuffers.set(name, renderbuffer);
+    return this.#register(renderbuffer);
+  }
+
+  // Drops a wrapper from the live set and the GL-name indexes without a wasm delete call.
+  #forget(object: unknown): void {
+    if (!(object instanceof WebGlHandle)) return;
+    this.#live.delete(object);
+    const name = WebGlHandle.nameOf(object);
+    if (name <= 0) return;
+    if (this.#handlesById.get(name) === object) this.#handlesById.delete(name);
+    if (object instanceof WebGLTexture && this.#textures.get(name) === object) {
+      this.#textures.delete(name);
+    }
+    if (object instanceof WebGLRenderbuffer && this.#renderbuffers.get(name) === object) {
+      this.#renderbuffers.delete(name);
+    }
+  }
+
+  #destroy(object: unknown, kind: number): void {
+    if (!(object instanceof WebGlHandle)) return;
+    this.#forget(object);
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglDeleteObject(this.#id, kind, WebGlHandle.nameOf(object));
+    } catch {}
+  }
+
+  // The live integer state Rust holds, which the fast path may have updated without V8.
+  #glParameter(pname: number): number {
+    try {
+      return Number(bridge().webglGetParameter(this.#id, pname)) | 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  // The wrapper bound to a handle parameter, read back from Rust's live GL name.
+  #binding(pname: number): WebGlHandle | null {
+    return this.#handlesById.get(this.#glParameter(pname)) ?? null;
+  }
+
+  // Live Rust binding when the bridge reports a numeric handle id, or undefined for stubs.
+  #liveBinding(pname: number): WebGlHandle | null | undefined {
+    try {
+      const raw = bridge().webglGetParameter(this.#id, pname);
+      if (typeof raw !== "number") return undefined;
+      return this.#handlesById.get(raw | 0) ?? null;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Live Rust float-vector parameter, falling back to undefined when a mock bridge returns null.
+  #liveFloatParameter(pname: number): Float32Array | null {
+    try {
+      const raw = bridge().webglGetParameter(this.#id, pname);
+      if (raw instanceof Float32Array) return raw;
+      if (Array.isArray(raw)) return new Float32Array(raw.map((v) => Number(v)));
+    } catch {}
+    return null;
+  }
+
+  // The ARRAY_BUFFER binding this context saw, without flushing the queued draw state.
+  #attribBuffer(): WebGLBuffer | null {
+    return this.#arrayBuffer;
+  }
+
+  // The shadow record for one attribute index, or null outside MAX_VERTEX_ATTRIBS so an
+  // out-of-range index reaches Rust, which latches INVALID_VALUE.
+  #attrib(index: number): AttribState | null {
+    const at = toInt(index);
+    if (at < 0 || at >= MAX_VERTEX_ATTRIBS) return null;
+    while (this.#attribs.length <= at) this.#attribs.push(newAttrib());
+    return this.#attribs[at];
+  }
+
+  // A <canvas> source may still hold queued 2D or WebGL commands; drain them before the read.
+  #flushSourceForRead(source: unknown): void {
+    if (source === this.#canvas) return;
+    flushCanvasSource(source);
+  }
+
+  #markTainted(): void {
+    try {
+      bridge().webglMarkTainted?.(this.#id);
+    } catch {}
+  }
+
+  // Rejects an <img> or <canvas> source whose pixels are not origin-clean before upload.
+  #checkSourceOriginClean(id: number): void {
+    const handle = bridge();
+    let info: { kind: "canvas" | "img"; src: string } | null = null;
+    try {
+      info = handle.canvasSourceInfo?.(id) ?? null;
+    } catch {
+      info = null;
+    }
+    if (!info) return;
+    if (info.kind === "canvas") {
+      let clean = true;
+      try {
+        clean = handle.canvasIsOriginClean?.(id) !== false;
+      } catch {
+        clean = true;
+      }
+      if (!clean) {
+        this.#markTainted();
+        throw securityError();
+      }
+      return;
+    }
+    if (info.kind === "img" && !isImageOriginClean(id, info.src)) {
+      this.#markTainted();
+      throw securityError();
+    }
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  #upload(
+    target: number,
+    level: number,
+    internalFormat: number,
+    format: number,
+    type: number,
+    sub: boolean,
+    x: number,
+    y: number,
+    source: unknown,
+  ): void {
+    const id = nodeIdOf(source);
+    if (id >= 0) {
+      if (!this.#syncReady()) return;
+      // Flush pending 2D or WebGL commands on a <canvas> source before Rust reads its pixels.
+      this.#flushSourceForRead(source);
+      this.#checkSourceOriginClean(id);
+      try {
+        bridge().webglUploadDomImage(
+          this.#id,
+          target,
+          level,
+          internalFormat,
+          format,
+          type,
+          sub,
+          x,
+          y,
+          id,
+        );
+      } catch {}
+      return;
+    }
+    if (isImageBitmap(source)) {
+      if (!isImageBitmapOriginClean(source)) {
+        this.#markTainted();
+        throw securityError();
+      }
+      const pixels = bitmapPixels(source);
+      const cmd = this.#b();
+      if (pixels) {
+        if (sub) {
+          cmd.texSubImage2D(
+            target,
+            level,
+            x,
+            y,
+            pixels.width,
+            pixels.height,
+            format,
+            type,
+            pixels.data,
+          );
+        } else {
+          cmd.texImage2D(
+            target,
+            level,
+            internalFormat,
+            pixels.width,
+            pixels.height,
+            format,
+            type,
+            pixels.data,
+          );
+        }
+        return;
+      }
+      // A closed or unreadable bitmap uploads no pixels rather than a blank level.
+      if (sub) return;
+      cmd.texImage2D(target, level, internalFormat, 0, 0, format, type, null);
+      return;
+    }
+    const image = imageDataOf(source);
+    const cmd = this.#b();
+    if (image) {
+      const data = image.data as ArrayBufferView;
+      const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      if (sub) {
+        cmd.texSubImage2D(target, level, x, y, image.width, image.height, format, type, bytes);
+      } else {
+        cmd.texImage2D(
+          target,
+          level,
+          internalFormat,
+          image.width,
+          image.height,
+          format,
+          type,
+          bytes,
+        );
+      }
+      return;
+    }
+    if (sub) return;
+    cmd.texImage2D(target, level, internalFormat, 0, 0, format, type, null);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  #texImage2DBoa(
+    target: number,
+    level: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    format: number,
+    type: number,
+    data: unknown,
+    srcOffset: number,
+  ): boolean {
+    if (!isBoaArgument(data)) return false;
+    const handle = bridge();
+    const upload = handle.webglTexImage2DBoa;
+    if (typeof upload !== "function") return false;
+    this.#flush();
+    if (this.#lost) return true;
+    let rc = 0;
+    try {
+      rc =
+        upload.call(
+          handle,
+          this.#id,
+          target,
+          level,
+          internalFormat,
+          width,
+          height,
+          format,
+          type,
+          data,
+          srcOffset,
+        ) | 0;
+    } catch {
+      return false;
+    }
+    if (rc === 1) return true;
+    if (rc === 0) return false;
+    if (rc === -1 || rc === -3) this.#loseContext();
+    return true;
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  #texSubImage2DBoa(
+    target: number,
+    level: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    format: number,
+    type: number,
+    data: unknown,
+    srcOffset: number,
+  ): boolean {
+    if (!isBoaArgument(data)) return false;
+    const handle = bridge();
+    const upload = handle.webglTexSubImage2DBoa;
+    if (typeof upload !== "function") return false;
+    this.#flush();
+    if (this.#lost) return true;
+    let rc = 0;
+    try {
+      rc =
+        upload.call(
+          handle,
+          this.#id,
+          target,
+          level,
+          x,
+          y,
+          width,
+          height,
+          format,
+          type,
+          data,
+          srcOffset,
+        ) | 0;
+    } catch {
+      return false;
+    }
+    if (rc === 1) return true;
+    if (rc === 0) return false;
+    if (rc === -1 || rc === -3) this.#loseContext();
+    return true;
+  }
+
+  // ---- WebGL 1: context -------------------------------------------------
+
+  getContextAttributes(): Record<string, unknown> {
+    try {
+      const attrs = bridge().webglGetContextAttributes(this.#id);
+      if (attrs) return attrs;
+    } catch {}
+    return { ...this.#attrs };
+  }
+
+  isContextLost(): boolean {
+    if (this.#lost) return true;
+    try {
+      return !!bridge().webglIsContextLost(this.#id);
+    } catch {
+      return false;
+    }
+  }
+
+  getSupportedExtensions(): string[] {
+    // Canonical mixed-case names, filtered to the extensions this WebGL version has.
+    const names = new Set<string>();
+    for (const name of EXTENSION_NAMES) {
+      if (extensionAllowed(name, this.#webgl2)) names.add(name);
+    }
+    try {
+      for (const name of bridge().webglGetSupportedExtensions(this.#id)) {
+        if (extensionAllowed(name, this.#webgl2)) names.add(name);
+      }
+    } catch {}
+    return [...names];
+  }
+
+  getExtension(name: unknown): object | null {
+    // WebGL matches extension names ASCII case-insensitively, and one object backs every case.
+    const key = String(name ?? "").toLowerCase();
+    if (key === "") return null;
+    const cached = this.#extensions.get(key);
+    if (cached !== undefined) return cached;
+    const extension = this.#makeExtension(key);
+    this.#extensions.set(key, extension);
+    return extension;
+  }
+
+  #makeExtension(name: string): object | null {
+    if (!extensionAllowed(name, this.#webgl2)) return null;
+    const self = this;
+    const empty = (): object => ({});
+    switch (name) {
+      case "oes_vertex_array_object":
+        return {
+          VERTEX_ARRAY_BINDING_OES: 0x85b5,
+          createVertexArrayOES(): object | null {
+            return self.#createVertexArray();
+          },
+          deleteVertexArrayOES(array: unknown): void {
+            self.#deleteVertexArray(array);
+          },
+          isVertexArrayOES(array: unknown): boolean {
+            return self.#isVertexArray(array);
+          },
+          bindVertexArrayOES(array: unknown): void {
+            self.#bindVertexArray(array);
+          },
+        };
+      case "angle_instanced_arrays":
+        return {
+          VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE,
+          drawArraysInstancedANGLE(
+            mode: number,
+            first: number,
+            count: number,
+            instances: number,
+          ): void {
+            self.#drawArraysInstanced(mode, first, count, instances);
+          },
+          drawElementsInstancedANGLE(
+            mode: number,
+            count: number,
+            type: number,
+            offset: number,
+            instances: number,
+          ): void {
+            self.#drawElementsInstanced(mode, count, type, offset, instances);
+          },
+          vertexAttribDivisorANGLE(index: number, divisor: number): void {
+            self.#vertexAttribDivisor(index, divisor);
+          },
+        };
+      case "webgl_draw_buffers":
+        return {
+          COLOR_ATTACHMENT0_WEBGL,
+          MAX_COLOR_ATTACHMENTS_WEBGL,
+          MAX_DRAW_BUFFERS_WEBGL,
+          drawBuffersWEBGL(buffers: unknown): void {
+            self.#drawBuffers(buffers as ArrayLike<number>);
+          },
+        };
+      case "webgl_lose_context":
+        return {
+          loseContext(): void {
+            self.forceContextLoss();
+          },
+          restoreContext(): void {
+            self.restoreContext();
+          },
+        };
+      case "webgl_debug_renderer_info":
+        return { UNMASKED_VENDOR_WEBGL, UNMASKED_RENDERER_WEBGL };
+      case "ext_texture_filter_anisotropic":
+        return { MAX_TEXTURE_MAX_ANISOTROPY_EXT, TEXTURE_MAX_ANISOTROPY_EXT };
+      case "ext_blend_minmax":
+        return { MIN_EXT: 0x8007, MAX_EXT: 0x8008 };
+      case "webgl_color_buffer_float":
+        return {
+          RGBA32F_EXT: 0x8814,
+          RGB32F_EXT: 0x8815,
+          FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211,
+          UNSIGNED_NORMALIZED_EXT: 0x8c17,
+        };
+      case "ext_float_blend":
+        return empty();
+      case "oes_standard_derivatives":
+        return { FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8b8b };
+      case "ext_srgb":
+        return { SRGB_EXT: 0x8c40, SRGB_ALPHA_EXT: 0x8c42, SRGB8_ALPHA8_EXT: 0x8c43 };
+      case "webgl_depth_texture":
+        return { UNSIGNED_INT_24_8_WEBGL: 0x84fa };
+      case "oes_texture_half_float":
+        return { HALF_FLOAT_OES: 0x8d61 };
+      case "oes_texture_float":
+      case "oes_texture_float_linear":
+      case "oes_texture_half_float_linear":
+      case "oes_element_index_uint":
+      case "ext_shader_texture_lod":
+      case "ext_frag_depth":
+      case "ext_color_buffer_float":
+      case "ext_color_buffer_half_float":
+        return empty();
+      default:
+        return null;
+    }
+  }
+
+  // Rust dropped the context under us: report it once and tell the page, like forceContextLoss.
+  #loseContext(): void {
+    if (this.#lost) return;
+    this.#lost = true;
+    this.#lostErrorPending = true;
+    this.#cmd.reset();
+    this.#dispatch("webglcontextlost", true);
+  }
+
+  forceContextLoss(): void {
+    if (this.#lost) return;
+    this.#lost = true;
+    this.#lostErrorPending = true;
+    this.#cmd.reset();
+    try {
+      bridge().webglForceContextLoss(this.#id);
+    } catch {}
+    this.#dispatch("webglcontextlost", true);
+  }
+
+  restoreContext(): void {
+    if (!this.#lost) return;
+    this.#lost = false;
+    this.#lostErrorPending = false;
+    try {
+      bridge().webglRestoreContext(this.#id);
+    } catch {}
+    this.#dispatch("webglcontextrestored", false);
+  }
+
+  #dispatch(type: string, cancelable: boolean): void {
+    const target = this.#canvas;
+    if (typeof target.dispatchEvent !== "function") return;
+    try {
+      target.dispatchEvent(new WebGLContextEvent(type, { cancelable }));
+    } catch {}
+  }
+
+  // ---- WebGL 1: state ---------------------------------------------------
+
+  activeTexture(texture: number): void {
+    this.#b().activeTexture(texture);
+  }
+
+  attachShader(program: unknown, shader: unknown): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglAttachShader(this.#id, nameOf(program), nameOf(shader));
+    } catch {}
+    if (program instanceof WebGlHandle && shader instanceof WebGlHandle) {
+      let set = this.#attached.get(program);
+      if (!set) {
+        set = new Set();
+        this.#attached.set(program, set);
+      }
+      set.add(shader);
+    }
+  }
+
+  bindAttribLocation(program: unknown, index: number, name: string): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglBindAttribLocation(this.#id, nameOf(program), toInt(index), String(name));
+    } catch {}
+  }
+
+  bindBuffer(target: number, buffer: unknown): void {
+    const value = buffer instanceof WebGLBuffer ? buffer : null;
+    const name = toInt(target);
+    if (name === C1.ARRAY_BUFFER) this.#arrayBuffer = value;
+    if (this.#webgl2 && name !== C1.ARRAY_BUFFER && name !== C1.ELEMENT_ARRAY_BUFFER) {
+      this.#uniformBuffers.set(name, value);
+    }
+    this.#b().bindBuffer(name, nameOf(value));
+  }
+
+  bindFramebuffer(target: number, framebuffer: unknown): void {
+    const value = framebuffer instanceof WebGLFramebuffer ? framebuffer : null;
+    if (this.#webgl2 && target === C2.READ_FRAMEBUFFER) this.#readFramebuffer = value;
+    else if (this.#webgl2 && target === C2.DRAW_FRAMEBUFFER) this.#framebuffer = value;
+    else {
+      this.#framebuffer = value;
+      this.#readFramebuffer = value;
+    }
+    this.#b().bindFramebuffer(target, nameOf(value));
+  }
+
+  bindRenderbuffer(target: number, renderbuffer: unknown): void {
+    this.#renderbuffer = renderbuffer instanceof WebGLRenderbuffer ? renderbuffer : null;
+    this.#b().bindRenderbuffer(target, nameOf(this.#renderbuffer));
+  }
+
+  bindTexture(target: number, texture: unknown): void {
+    const value = texture instanceof WebGLTexture ? texture : null;
+    this.#b().bindTexture(target, nameOf(value));
+  }
+
+  blendColor(red: number, green: number, blue: number, alpha: number): void {
+    this.#blendColorValue = [Number(red), Number(green), Number(blue), Number(alpha)];
+    this.#b().blendColor(red, green, blue, alpha);
+  }
+
+  blendEquation(mode: number): void {
+    this.#b().blendEquation(mode);
+  }
+
+  blendEquationSeparate(modeRgb: number, modeAlpha: number): void {
+    this.#b().blendEquationSeparate(modeRgb, modeAlpha);
+  }
+
+  blendFunc(sfactor: number, dfactor: number): void {
+    this.#b().blendFunc(sfactor, dfactor);
+  }
+
+  blendFuncSeparate(srcRgb: number, dstRgb: number, srcAlpha: number, dstAlpha: number): void {
+    this.#b().blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
+  }
+
+  bufferData(
+    target: number,
+    data: unknown,
+    usage?: number,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const cmd = this.#b();
+    if (typeof data === "number") {
+      cmd.bufferDataZeroed(target, data);
+      return;
+    }
+    const direct =
+      isBoaArgument(data) &&
+      cmd.tryBufferData(
+        copyBoaPayload,
+        target,
+        data,
+        boaElemOffset(srcOffset),
+        boaElemCount(srcLength),
+      );
+    if (direct) return;
+    const bytes = bytesOf(data, srcOffset, srcLength);
+    if (!bytes) {
+      cmd.bufferDataZeroed(target, 0);
+      return;
+    }
+    cmd.bufferData(target, bytes);
+  }
+
+  bufferSubData(
+    target: number,
+    offset: number,
+    data: unknown,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const cmd = this.#b();
+    const at = Math.max(0, toInt(offset));
+    const direct =
+      isBoaArgument(data) &&
+      cmd.tryBufferSubData(
+        copyBoaPayload,
+        target,
+        at,
+        data,
+        boaElemOffset(srcOffset),
+        boaElemCount(srcLength),
+      );
+    if (direct) return;
+    const bytes = bytesOf(data, srcOffset, srcLength);
+    if (!bytes) return;
+    cmd.bufferSubData(target, at, bytes);
+  }
+
+  checkFramebufferStatus(target: number): number {
+    if (!this.#syncReady()) return C1.FRAMEBUFFER_COMPLETE;
+    try {
+      return bridge().webglCheckFramebufferStatus(this.#id, toInt(target));
+    } catch {
+      return C1.FRAMEBUFFER_COMPLETE;
+    }
+  }
+
+  clear(mask: number): void {
+    this.#b().clear(mask);
+    this.#markDrawn();
+  }
+
+  clearColor(red: number, green: number, blue: number, alpha: number): void {
+    this.#clearColorValue = [Number(red), Number(green), Number(blue), Number(alpha)];
+    this.#b().clearColor(red, green, blue, alpha);
+  }
+
+  clearDepth(depth: number): void {
+    this.#b().clearDepth(depth);
+  }
+
+  clearStencil(stencil: number): void {
+    this.#b().clearStencil(stencil);
+  }
+
+  colorMask(red: unknown, green: unknown, blue: unknown, alpha: unknown): void {
+    this.#b().colorMask(!!red, !!green, !!blue, !!alpha);
+  }
+
+  compileShader(shader: unknown): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglCompileShader(this.#id, nameOf(shader));
+    } catch {}
+  }
+
+  // Compressed texture formats have no software decoder here: the call is accepted and the
+  // texture keeps its previous storage rather than reporting an error the page cannot fix.
+  compressedTexImage2D(): void {}
+
+  compressedTexSubImage2D(): void {}
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  copyTexImage2D(
+    target: number,
+    level: number,
+    internalFormat: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    border: number,
+  ): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglCopyTexImage2D(
+        this.#id,
+        toInt(target),
+        toInt(level),
+        toInt(internalFormat),
+        toInt(x),
+        toInt(y),
+        toInt(width),
+        toInt(height),
+        toInt(border),
+      );
+    } catch {}
+    this.#markDrawn();
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  copyTexSubImage2D(
+    target: number,
+    level: number,
+    xoffset: number,
+    yoffset: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): void {
+    this.#b().copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+    this.#markDrawn();
+  }
+
+  createBuffer(): WebGLBuffer | null {
+    return this.#track(new WebGLBuffer(CTOR, this.#create(KIND_BUFFER, 0)));
+  }
+
+  createFramebuffer(): WebGLFramebuffer | null {
+    return this.#register(new WebGLFramebuffer(CTOR, this.#create(KIND_FRAMEBUFFER, 0)));
+  }
+
+  createProgram(): WebGLProgram | null {
+    return this.#track(new WebGLProgram(CTOR, this.#create(KIND_PROGRAM, 0)));
+  }
+
+  createRenderbuffer(): WebGLRenderbuffer | null {
+    return this.#trackRenderbuffer(new WebGLRenderbuffer(CTOR, this.#create(KIND_RENDERBUFFER, 0)));
+  }
+
+  createShader(type: number): WebGLShader | null {
+    const shader = new WebGLShader(CTOR, this.#create(KIND_SHADER, toInt(type)));
+    this.#shaderTypes.set(shader, toInt(type));
+    return this.#register(shader);
+  }
+
+  createTexture(): WebGLTexture | null {
+    return this.#trackTexture(new WebGLTexture(CTOR, this.#create(KIND_TEXTURE, 0)));
+  }
+
+  cullFace(mode: number): void {
+    this.#b().cullFace(mode);
+  }
+
+  deleteBuffer(buffer: unknown): void {
+    if (buffer === this.#arrayBuffer) this.#arrayBuffer = null;
+    this.#destroy(buffer, KIND_BUFFER);
+  }
+
+  deleteFramebuffer(framebuffer: unknown): void {
+    if (framebuffer === this.#framebuffer) this.#framebuffer = null;
+    if (framebuffer === this.#readFramebuffer) this.#readFramebuffer = null;
+    this.#destroy(framebuffer, KIND_FRAMEBUFFER);
+  }
+
+  deleteProgram(program: unknown): void {
+    this.#destroy(program, KIND_PROGRAM);
+  }
+
+  deleteRenderbuffer(renderbuffer: unknown): void {
+    if (renderbuffer === this.#renderbuffer) this.#renderbuffer = null;
+    this.#destroy(renderbuffer, KIND_RENDERBUFFER);
+  }
+
+  deleteShader(shader: unknown): void {
+    this.#destroy(shader, KIND_SHADER);
+  }
+
+  deleteTexture(texture: unknown): void {
+    this.#destroy(texture, KIND_TEXTURE);
+  }
+
+  depthFunc(func: number): void {
+    this.#b().depthFunc(func);
+  }
+
+  depthMask(flag: unknown): void {
+    this.#b().depthMask(!!flag);
+  }
+
+  depthRange(zNear: number, zFar: number): void {
+    this.#depthRangeValue = [Number(zNear), Number(zFar)];
+    this.#b().depthRange(zNear, zFar);
+  }
+
+  detachShader(program: unknown, shader: unknown): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglDetachShader(this.#id, nameOf(program), nameOf(shader));
+    } catch {}
+    if (program instanceof WebGlHandle && shader instanceof WebGlHandle) {
+      this.#attached.get(program)?.delete(shader);
+    }
+  }
+
+  disable(cap: number): void {
+    this.#b().disable(cap);
+  }
+
+  disableVertexAttribArray(index: number): void {
+    const attrib = this.#attrib(index);
+    if (attrib) attrib.enabled = false;
+    this.#b().disableVertexAttribArray(index);
+  }
+
+  drawArrays(mode: number, first: number, count: number): void {
+    this.#b().drawArrays(mode, first, count);
+    this.#markDrawn();
+  }
+
+  drawElements(mode: number, count: number, type: number, offset: number): void {
+    this.#b().drawElements(mode, count, type, offset);
+    this.#markDrawn();
+  }
+
+  enable(cap: number): void {
+    this.#b().enable(cap);
+  }
+
+  enableVertexAttribArray(index: number): void {
+    const attrib = this.#attrib(index);
+    if (attrib) attrib.enabled = true;
+    this.#b().enableVertexAttribArray(index);
+  }
+
+  finish(): void {
+    // Commands execute synchronously in Rust; ending the frame here would clear the buffer.
+    this.#flush();
+  }
+
+  flush(): void {
+    this.#flush();
+  }
+
+  framebufferRenderbuffer(
+    target: number,
+    attachment: number,
+    renderbufferTarget: number,
+    renderbuffer: unknown,
+  ): void {
+    this.#b().framebufferRenderbuffer(target, attachment, renderbufferTarget, nameOf(renderbuffer));
+  }
+
+  framebufferTexture2D(
+    target: number,
+    attachment: number,
+    textarget: number,
+    texture: unknown,
+    level: number,
+  ): void {
+    this.#b().framebufferTexture2D(target, attachment, textarget, nameOf(texture), level);
+  }
+
+  frontFace(mode: number): void {
+    this.#b().frontFace(mode);
+  }
+
+  generateMipmap(target: number): void {
+    this.#b().generateMipmap(target);
+  }
+
+  getActiveAttrib(program: unknown, index: number): WebGLActiveInfo | null {
+    if (!this.#syncReady()) return null;
+    try {
+      const info = bridge().webglGetActiveAttrib(this.#id, nameOf(program), toInt(index));
+      return info ? new WebGLActiveInfo(CTOR, info.name, info.size, info.type) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getActiveUniform(program: unknown, index: number): WebGLActiveInfo | null {
+    if (!this.#syncReady()) return null;
+    try {
+      const info = bridge().webglGetActiveUniform(this.#id, nameOf(program), toInt(index));
+      return info ? new WebGLActiveInfo(CTOR, info.name, info.size, info.type) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getAttachedShaders(program: unknown): WebGLShader[] | null {
+    if (!(program instanceof WebGlHandle)) return null;
+    const set = this.#attached.get(program);
+    if (!set) return [];
+    const out: WebGLShader[] = [];
+    for (const shader of set) {
+      if (shader instanceof WebGLShader && this.#live.has(shader)) out.push(shader);
+    }
+    return out;
+  }
+
+  getAttribLocation(program: unknown, name: string): number {
+    if (!this.#syncReady()) return -1;
+    try {
+      return bridge().webglGetAttribLocation(this.#id, nameOf(program), String(name)) | 0;
+    } catch {
+      return -1;
+    }
+  }
+
+  getBufferParameter(target: number, pname: number): number {
+    if (!this.#syncReady()) return 0;
+    try {
+      return bridge().webglGetBufferParameter(this.#id, toInt(target), toInt(pname)) | 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  getError(): number {
+    if (!this.#lost) {
+      // The flush itself can discover the loss, so `#lost` is read again before Rust answers.
+      this.#ensureSize();
+      this.#cmd.flush();
+    }
+    if (this.#lost) {
+      this.#cmd.reset();
+      if (!this.#lostErrorPending) return C1.NO_ERROR;
+      this.#lostErrorPending = false;
+      return C1.CONTEXT_LOST_WEBGL;
+    }
+    try {
+      return bridge().webglGetError(this.#id) | 0;
+    } catch {
+      return C1.NO_ERROR;
+    }
+  }
+
+  getFramebufferAttachmentParameter(
+    target: number,
+    attachment: number,
+    pname: number,
+  ): number | WebGLTexture | WebGLRenderbuffer | null {
+    const name = toInt(pname);
+    const objectName = name === FRAMEBUFFER_ATTACHMENT_OBJECT_NAME;
+    if (!this.#syncReady()) return objectName ? null : 0;
+    try {
+      const handle =
+        bridge().webglGetFramebufferAttachmentParameter(
+          this.#id,
+          toInt(target),
+          toInt(attachment),
+          name,
+        ) | 0;
+      if (!objectName) return handle;
+      if (handle === 0) return null;
+      const type =
+        bridge().webglGetFramebufferAttachmentParameter(
+          this.#id,
+          toInt(target),
+          toInt(attachment),
+          FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,
+        ) | 0;
+      if (type === C1.TEXTURE) return this.#textures.get(handle) ?? null;
+      if (type === C1.RENDERBUFFER) return this.#renderbuffers.get(handle) ?? null;
+      return null;
+    } catch {
+      return objectName ? null : 0;
+    }
+  }
+
+  getParameter(pname: number): unknown {
+    if (!this.#syncReady()) return null;
+    const name = toInt(pname);
+    if (name === C1.CURRENT_PROGRAM) return this.#binding(name);
+    if (name === C1.ARRAY_BUFFER_BINDING) return this.#binding(name);
+    if (name === C1.ELEMENT_ARRAY_BUFFER_BINDING) return this.#binding(name);
+    if (name === C1.FRAMEBUFFER_BINDING) return this.#framebuffer;
+    if (name === C1.RENDERBUFFER_BINDING) return this.#renderbuffer;
+    if (name === C1.TEXTURE_BINDING_2D) return this.#binding(name);
+    if (name === C1.TEXTURE_BINDING_CUBE_MAP) return this.#binding(name);
+    if (name === C1.VENDOR) return "Kitesurf";
+    if (name === C1.RENDERER) return "Kitesurf Software WebGL";
+    if (name === C1.VERSION) return this.#webgl2 ? "WebGL 2.0 (Kitesurf)" : "WebGL 1.0 (Kitesurf)";
+    if (name === C1.COLOR_CLEAR_VALUE) {
+      const live = this.#liveFloatParameter(name);
+      return live ?? new Float32Array(this.#clearColorValue);
+    }
+    if (name === C1.BLEND_COLOR) {
+      const live = this.#liveFloatParameter(name);
+      return live ?? new Float32Array(this.#blendColorValue);
+    }
+    if (name === C1.DEPTH_RANGE) {
+      const live = this.#liveFloatParameter(name);
+      return live ?? new Float32Array(this.#depthRangeValue);
+    }
+    if (name === C1.SHADING_LANGUAGE_VERSION) {
+      return this.#webgl2 ? "WebGL GLSL ES 3.00" : "WebGL GLSL ES 1.00";
+    }
+    if (name === UNMASKED_VENDOR_WEBGL) return "Kitesurf";
+    if (name === UNMASKED_RENDERER_WEBGL) return "Kitesurf Software WebGL";
+    if (name === C2.VERTEX_ARRAY_BINDING) {
+      const live = this.#liveBinding(name);
+      return live !== undefined ? live : this.#vertexArray;
+    }
+    if (this.#webgl2) {
+      if (name === C2.DRAW_FRAMEBUFFER_BINDING) return this.#framebuffer;
+      if (name === C2.READ_FRAMEBUFFER_BINDING) return this.#readFramebuffer;
+      if (name === C2.TEXTURE_BINDING_3D) return this.#binding(name);
+      if (name === C2.TEXTURE_BINDING_2D_ARRAY) return this.#binding(name);
+      if (name === C2.SAMPLER_BINDING) {
+        return this.#samplers.get(this.#glParameter(C2.ACTIVE_TEXTURE) - C1.TEXTURE0) ?? null;
+      }
+      if (name === C2.UNIFORM_BUFFER_BINDING) {
+        return this.#uniformBuffers.get(C2.UNIFORM_BUFFER) ?? null;
+      }
+      if (name === C2.COPY_READ_BUFFER_BINDING) {
+        return this.#uniformBuffers.get(C2.COPY_READ_BUFFER) ?? null;
+      }
+      if (name === C2.COPY_WRITE_BUFFER_BINDING) {
+        return this.#uniformBuffers.get(C2.COPY_WRITE_BUFFER) ?? null;
+      }
+      if (name === C2.PIXEL_PACK_BUFFER_BINDING) {
+        return this.#uniformBuffers.get(C2.PIXEL_PACK_BUFFER) ?? null;
+      }
+      if (name === C2.PIXEL_UNPACK_BUFFER_BINDING) {
+        return this.#uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER) ?? null;
+      }
+      if (name === C2.TRANSFORM_FEEDBACK_BINDING) return this.#transformFeedback;
+      if (name === C2.TRANSFORM_FEEDBACK_BUFFER_BINDING) {
+        return this.#uniformBuffers.get(C2.TRANSFORM_FEEDBACK_BUFFER) ?? null;
+      }
+    }
+    try {
+      return bridge().webglGetParameter(this.#id, name);
+    } catch {
+      return null;
+    }
+  }
+
+  getProgramInfoLog(program: unknown): string {
+    if (!this.#syncReady()) return "";
+    try {
+      return bridge().webglGetProgramInfoLog(this.#id, nameOf(program));
+    } catch {
+      return "";
+    }
+  }
+
+  getProgramParameter(program: unknown, pname: number): unknown {
+    if (!this.#syncReady()) return null;
+    const name = toInt(pname);
+    if (name === C1.ATTACHED_SHADERS) {
+      if (!(program instanceof WebGLProgram)) return null;
+      return this.#attached.get(program)?.size ?? 0;
+    }
+    try {
+      const value = bridge().webglGetProgramParameter(this.#id, nameOf(program), name) | 0;
+      if (name === C1.LINK_STATUS || name === C1.VALIDATE_STATUS || name === C1.DELETE_STATUS) {
+        return !!value;
+      }
+      return value;
+    } catch {
+      return null;
+    }
+  }
+
+  getRenderbufferParameter(target: number, pname: number): number {
+    if (!this.#syncReady()) return 0;
+    try {
+      return bridge().webglGetRenderbufferParameter(this.#id, toInt(target), toInt(pname)) | 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  getShaderInfoLog(shader: unknown): string {
+    if (!this.#syncReady()) return "";
+    try {
+      return bridge().webglGetShaderInfoLog(this.#id, nameOf(shader));
+    } catch {
+      return "";
+    }
+  }
+
+  getShaderParameter(shader: unknown, pname: number): unknown {
+    if (!this.#syncReady()) return null;
+    const name = toInt(pname);
+    if (name === C1.SHADER_TYPE) {
+      if (!(shader instanceof WebGLShader)) return null;
+      return this.#shaderTypes.get(shader) ?? 0;
+    }
+    try {
+      const value = bridge().webglGetShaderParameter(this.#id, nameOf(shader), name) | 0;
+      if (name === C1.COMPILE_STATUS || name === C1.DELETE_STATUS) return !!value;
+      return value;
+    } catch {
+      return null;
+    }
+  }
+
+  getShaderPrecisionFormat(
+    shaderType: number,
+    precisionType: number,
+  ): WebGLShaderPrecisionFormat | null {
+    if (!this.#syncReady()) return null;
+    try {
+      const info = bridge().webglGetShaderPrecisionFormat(
+        this.#id,
+        toInt(shaderType),
+        toInt(precisionType),
+      );
+      if (info)
+        return new WebGLShaderPrecisionFormat(CTOR, info.rangeMin, info.rangeMax, info.precision);
+    } catch {}
+    return new WebGLShaderPrecisionFormat(CTOR, 127, 127, 23);
+  }
+
+  getShaderSource(shader: unknown): string {
+    if (shader instanceof WebGlHandle) {
+      const source = this.#shaderSources.get(shader);
+      if (typeof source === "string") return source;
+    }
+    if (!this.#syncReady()) return "";
+    try {
+      return bridge().webglGetShaderSource(this.#id, nameOf(shader));
+    } catch {
+      return "";
+    }
+  }
+
+  getTexParameter(target: number, pname: number): number {
+    if (!this.#syncReady()) return 0;
+    try {
+      return bridge().webglGetTexParameter(this.#id, toInt(target), toInt(pname)) | 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  getUniform(program: unknown, location: unknown): unknown {
+    if (!(program instanceof WebGLProgram) || !this.#live.has(program)) return null;
+    if (!(location instanceof WebGLUniformLocation)) return null;
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (loc < 0) return null;
+    const query = bridge().webglGetUniform;
+    if (!query) return null;
+    this.#flush();
+    try {
+      return query(this.#id, WebGlHandle.nameOf(program), loc);
+    } catch {
+      return null;
+    }
+  }
+
+  getUniformLocation(program: unknown, name: string): WebGLUniformLocation | null {
+    if (!this.#syncReady()) return null;
+    try {
+      const location = bridge().webglGetUniformLocation(this.#id, nameOf(program), String(name));
+      return location >= 0 ? new WebGLUniformLocation(CTOR, location) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  getVertexAttrib(index: number, pname: number): unknown {
+    const name = toInt(pname);
+    const query = bridge().webglGetVertexAttrib;
+    if (query) {
+      this.#flush();
+      try {
+        const raw = query(this.#id, toInt(index) >>> 0, name >>> 0);
+        if (name === C1.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) {
+          const id = typeof raw === "number" ? raw | 0 : 0;
+          if (id <= 0) return null;
+          const handle = this.#handlesById.get(id);
+          return handle instanceof WebGLBuffer ? handle : null;
+        }
+        if (name === C1.CURRENT_VERTEX_ATTRIB) return floatArrayOf(raw);
+        return raw;
+      } catch {}
+    }
+    const attrib = this.#attrib(index);
+    if (!attrib) return null;
+    switch (name) {
+      case C1.VERTEX_ATTRIB_ARRAY_ENABLED:
+        return attrib.enabled;
+      case C1.VERTEX_ATTRIB_ARRAY_SIZE:
+        return attrib.size;
+      case C1.VERTEX_ATTRIB_ARRAY_TYPE:
+        return attrib.type;
+      case C1.VERTEX_ATTRIB_ARRAY_STRIDE:
+        return attrib.stride;
+      case C1.VERTEX_ATTRIB_ARRAY_NORMALIZED:
+        return attrib.normalized;
+      case C1.VERTEX_ATTRIB_ARRAY_POINTER:
+        return attrib.offset;
+      case C1.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING:
+        return attrib.buffer;
+      case C1.CURRENT_VERTEX_ATTRIB:
+        return new Float32Array(attrib.value);
+      case C2.VERTEX_ATTRIB_ARRAY_DIVISOR:
+        return attrib.divisor;
+      case C2.VERTEX_ATTRIB_ARRAY_INTEGER:
+        return attrib.integer;
+      default:
+        return null;
+    }
+  }
+
+  getVertexAttribOffset(index: number, pname: number): number {
+    const name = toInt(pname);
+    const query = bridge().webglGetVertexAttribOffset;
+    if (query) {
+      this.#flush();
+      try {
+        return query(this.#id, toInt(index) >>> 0, name >>> 0) | 0;
+      } catch {}
+    }
+    if (name !== C1.VERTEX_ATTRIB_ARRAY_POINTER) return 0;
+    return this.#attrib(index)?.offset ?? 0;
+  }
+
+  hint(target: number, mode: number): void {
+    void target;
+    void mode;
+  }
+
+  isBuffer(buffer: unknown): boolean {
+    return buffer instanceof WebGLBuffer && this.#live.has(buffer);
+  }
+
+  isEnabled(cap: number): boolean {
+    if (!this.#syncReady()) return false;
+    try {
+      return !!bridge().webglIsEnabled(this.#id, toInt(cap));
+    } catch {
+      return false;
+    }
+  }
+
+  isFramebuffer(framebuffer: unknown): boolean {
+    return framebuffer instanceof WebGLFramebuffer && this.#live.has(framebuffer);
+  }
+
+  isProgram(program: unknown): boolean {
+    return program instanceof WebGLProgram && this.#live.has(program);
+  }
+
+  isRenderbuffer(renderbuffer: unknown): boolean {
+    return renderbuffer instanceof WebGLRenderbuffer && this.#live.has(renderbuffer);
+  }
+
+  isShader(shader: unknown): boolean {
+    return shader instanceof WebGLShader && this.#live.has(shader);
+  }
+
+  isTexture(texture: unknown): boolean {
+    return texture instanceof WebGLTexture && this.#live.has(texture);
+  }
+
+  lineWidth(width: number): void {
+    this.#b().lineWidth(width);
+  }
+
+  linkProgram(program: unknown): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglLinkProgram(this.#id, nameOf(program));
+    } catch {}
+  }
+
+  pixelStorei(pname: number, param: number): void {
+    this.#b().pixelStorei(pname, param);
+  }
+
+  polygonOffset(factor: number, units: number): void {
+    this.#b().polygonOffset(factor, units);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  readPixels(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    format: number,
+    type: number,
+    pixels: unknown,
+    dstOffset?: number,
+  ): void {
+    if (!this.#syncReady()) return;
+    const view = ArrayBuffer.isView(pixels) ? pixels : null;
+    if (view === null && (typeof pixels !== "object" || pixels === null)) return;
+    let bytes: Uint8Array;
+    try {
+      bytes = bridge().webglReadPixels(
+        this.#id,
+        toInt(x),
+        toInt(y),
+        toInt(width),
+        toInt(height),
+        toInt(format),
+        toInt(type),
+      );
+    } catch {
+      return;
+    }
+    if (!bytes || bytes.length === 0) return;
+    if (view !== null) {
+      const per = elementBytesOf(view);
+      const start = Math.max(0, toInt(dstOffset)) * per;
+      if (start >= view.byteLength) return;
+      const target = new Uint8Array(view.buffer, view.byteOffset + start, view.byteLength - start);
+      target.set(bytes.subarray(0, Math.min(bytes.length, target.length)));
+      return;
+    }
+    if (typeof pixels !== "object" || pixels === null) return;
+    const per = Number(Reflect.get(pixels, "BYTES_PER_ELEMENT")) || 1;
+    const byteLength = Number(Reflect.get(pixels, "byteLength"));
+    if (!Number.isFinite(byteLength) || byteLength <= 0) return;
+    const start = Math.max(0, toInt(dstOffset)) * per;
+    if (start >= byteLength) return;
+    try {
+      bridge().webglWriteBuffer?.(
+        pixels,
+        start,
+        bytes.subarray(0, Math.min(bytes.length, byteLength - start)),
+      );
+    } catch {}
+  }
+
+  renderbufferStorage(target: number, internalFormat: number, width: number, height: number): void {
+    this.#b().renderbufferStorage(target, internalFormat, width, height);
+  }
+
+  sampleCoverage(value: number, invert: unknown): void {
+    // Coverage multisampling is not modelled: the rasterizer has no sample mask to configure.
+    void value;
+    void invert;
+  }
+
+  scissor(x: number, y: number, width: number, height: number): void {
+    this.#b().scissor(x, y, width, height);
+  }
+
+  shaderSource(shader: unknown, source: string): void {
+    const text = String(source);
+    if (shader instanceof WebGlHandle) this.#shaderSources.set(shader, text);
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglShaderSource(this.#id, nameOf(shader), text);
+    } catch {}
+  }
+
+  stencilFunc(func: number, ref: number, mask: number): void {
+    this.#b().stencilFunc(func, ref, mask);
+  }
+
+  stencilFuncSeparate(face: number, func: number, ref: number, mask: number): void {
+    this.#b().stencilFuncSeparate(face, func, ref, mask);
+  }
+
+  stencilMask(mask: number): void {
+    this.#b().stencilMask(mask);
+  }
+
+  stencilMaskSeparate(face: number, mask: number): void {
+    this.#b().stencilMaskSeparate(face, mask);
+  }
+
+  stencilOp(fail: number, zfail: number, zpass: number): void {
+    this.#b().stencilOp(fail, zfail, zpass);
+  }
+
+  stencilOpSeparate(face: number, fail: number, zfail: number, zpass: number): void {
+    this.#b().stencilOpSeparate(face, fail, zfail, zpass);
+  }
+
+  texImage2D(...args: unknown[]): void {
+    if (args.length <= 6) {
+      this.#upload(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[2]),
+        toInt(args[3]),
+        toInt(args[4]),
+        false,
+        0,
+        0,
+        args[5],
+      );
+      return;
+    }
+    const data = args[8];
+    const srcOffset = args.length >= 10 ? toInt(args[9]) : undefined;
+    const target = toInt(args[0]);
+    const level = toInt(args[1]);
+    const internalFormat = toInt(args[2]);
+    const width = toInt(args[3]);
+    const height = toInt(args[4]);
+    const format = toInt(args[6]);
+    const type = toInt(args[7]);
+    if (
+      this.#texImage2DBoa(
+        target,
+        level,
+        internalFormat,
+        width,
+        height,
+        format,
+        type,
+        data,
+        srcOffset ?? 0,
+      )
+    ) {
+      return;
+    }
+    this.#b().texImage2D(
+      target,
+      level,
+      internalFormat,
+      width,
+      height,
+      format,
+      type,
+      bytesOf(data, srcOffset),
+    );
+  }
+
+  texSubImage2D(...args: unknown[]): void {
+    if (args.length <= 7) {
+      this.#upload(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[4]),
+        toInt(args[4]),
+        toInt(args[5]),
+        true,
+        toInt(args[2]),
+        toInt(args[3]),
+        args[6],
+      );
+      return;
+    }
+    const data = args[8];
+    const srcOffset = args.length >= 10 ? toInt(args[9]) : undefined;
+    const target = toInt(args[0]);
+    const level = toInt(args[1]);
+    const x = toInt(args[2]);
+    const y = toInt(args[3]);
+    const width = toInt(args[4]);
+    const height = toInt(args[5]);
+    const format = toInt(args[6]);
+    const type = toInt(args[7]);
+    if (
+      this.#texSubImage2DBoa(target, level, x, y, width, height, format, type, data, srcOffset ?? 0)
+    ) {
+      return;
+    }
+    const bytes = bytesOf(data, srcOffset);
+    if (!bytes) return;
+    this.#b().texSubImage2D(target, level, x, y, width, height, format, type, bytes);
+  }
+
+  texParameterf(target: number, pname: number, param: number): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglTexParameterf(this.#id, toInt(target), toInt(pname), Number(param));
+    } catch {}
+  }
+
+  texParameteri(target: number, pname: number, param: number): void {
+    this.#b().texParameteri(target, pname, param);
+  }
+
+  uniform1f(location: unknown, x: number): void {
+    this.#b().uniform1fv(WebGLUniformLocation.locationOf(location), [Number(x)]);
+  }
+
+  uniform1fv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, data, srcOffset, srcLength)) return;
+    this.#b().uniform1fv(loc, floatView(data, srcOffset, srcLength));
+  }
+
+  uniform1i(location: unknown, x: number): void {
+    this.#b().uniform1iv(WebGLUniformLocation.locationOf(location), [toInt(x)]);
+  }
+
+  uniform1iv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM1IV, loc, data, srcOffset, srcLength)) return;
+    this.#b().uniform1iv(loc, intView(data, srcOffset, srcLength));
+  }
+
+  uniform2f(location: unknown, x: number, y: number): void {
+    this.#b().uniform2fv(WebGLUniformLocation.locationOf(location), [Number(x), Number(y)]);
+  }
+
+  uniform2fv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, data, srcOffset, srcLength)) return;
+    this.#b().uniform2fv(loc, floatView(data, srcOffset, srcLength));
+  }
+
+  uniform2i(location: unknown, x: number, y: number): void {
+    this.#b().uniform2iv(WebGLUniformLocation.locationOf(location), [toInt(x), toInt(y)]);
+  }
+
+  uniform2iv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM2IV, loc, data, srcOffset, srcLength)) return;
+    this.#b().uniform2iv(loc, intView(data, srcOffset, srcLength));
+  }
+
+  uniform3f(location: unknown, x: number, y: number, z: number): void {
+    this.#b().uniform3fv(WebGLUniformLocation.locationOf(location), [
+      Number(x),
+      Number(y),
+      Number(z),
+    ]);
+  }
+
+  uniform3fv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, data, srcOffset, srcLength)) return;
+    this.#b().uniform3fv(loc, floatView(data, srcOffset, srcLength));
+  }
+
+  uniform3i(location: unknown, x: number, y: number, z: number): void {
+    this.#b().uniform3iv(WebGLUniformLocation.locationOf(location), [toInt(x), toInt(y), toInt(z)]);
+  }
+
+  uniform3iv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM3IV, loc, data, srcOffset, srcLength)) return;
+    this.#b().uniform3iv(loc, intView(data, srcOffset, srcLength));
+  }
+
+  uniform4f(location: unknown, x: number, y: number, z: number, w: number): void {
+    this.#b().uniform4fv(WebGLUniformLocation.locationOf(location), [
+      Number(x),
+      Number(y),
+      Number(z),
+      Number(w),
+    ]);
+  }
+
+  uniform4fv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, data, srcOffset, srcLength)) return;
+    this.#b().uniform4fv(loc, floatView(data, srcOffset, srcLength));
+  }
+
+  uniform4i(location: unknown, x: number, y: number, z: number, w: number): void {
+    this.#b().uniform4iv(WebGLUniformLocation.locationOf(location), [
+      toInt(x),
+      toInt(y),
+      toInt(z),
+      toInt(w),
+    ]);
+  }
+
+  uniform4iv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    if (this.#boaInts(WEBGL_CMD_OP.UNIFORM4IV, loc, data, srcOffset, srcLength)) return;
+    this.#b().uniform4iv(loc, intView(data, srcOffset, srcLength));
+  }
+
+  uniformMatrix2fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    const transposed = !!transpose;
+    const direct = this.#boaFloats(
+      WEBGL_CMD_OP.UNIFORM_MATRIX2FV,
+      loc,
+      transposed ? 1 : 0,
+      data,
+      srcOffset,
+      srcLength,
+    );
+    if (direct) return;
+    this.#b().uniformMatrix2fv(loc, transposed, floatView(data, srcOffset, srcLength));
+  }
+
+  uniformMatrix3fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    const transposed = !!transpose;
+    const direct = this.#boaFloats(
+      WEBGL_CMD_OP.UNIFORM_MATRIX3FV,
+      loc,
+      transposed ? 1 : 0,
+      data,
+      srcOffset,
+      srcLength,
+    );
+    if (direct) return;
+    this.#b().uniformMatrix3fv(loc, transposed, floatView(data, srcOffset, srcLength));
+  }
+
+  uniformMatrix4fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    const loc = WebGLUniformLocation.locationOf(location);
+    const transposed = !!transpose;
+    const direct = this.#boaFloats(
+      WEBGL_CMD_OP.UNIFORM_MATRIX4FV,
+      loc,
+      transposed ? 1 : 0,
+      data,
+      srcOffset,
+      srcLength,
+    );
+    if (direct) return;
+    this.#b().uniformMatrix4fv(loc, transposed, floatView(data, srcOffset, srcLength));
+  }
+
+  useProgram(program: unknown): void {
+    this.#b().useProgram(nameOf(program instanceof WebGLProgram ? program : null));
+  }
+
+  validateProgram(program: unknown): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglValidateProgram(this.#id, nameOf(program));
+    } catch {}
+  }
+
+  vertexAttrib1f(index: number, x: number): void {
+    this.vertexAttrib4f(index, x, 0, 0, 1);
+  }
+
+  vertexAttrib1fv(index: number, values: ArrayLike<number>): void {
+    this.vertexAttrib4f(index, values?.[0] ?? 0, 0, 0, 1);
+  }
+
+  vertexAttrib2f(index: number, x: number, y: number): void {
+    this.vertexAttrib4f(index, x, y, 0, 1);
+  }
+
+  vertexAttrib2fv(index: number, values: ArrayLike<number>): void {
+    this.vertexAttrib4f(index, values?.[0] ?? 0, values?.[1] ?? 0, 0, 1);
+  }
+
+  vertexAttrib3f(index: number, x: number, y: number, z: number): void {
+    this.vertexAttrib4f(index, x, y, z, 1);
+  }
+
+  vertexAttrib3fv(index: number, values: ArrayLike<number>): void {
+    this.vertexAttrib4f(index, values?.[0] ?? 0, values?.[1] ?? 0, values?.[2] ?? 0, 1);
+  }
+
+  vertexAttrib4f(index: number, x: number, y: number, z: number, w: number): void {
+    const attrib = this.#attrib(index);
+    if (attrib) attrib.value = [Number(x), Number(y), Number(z), Number(w)];
+    this.#b().vertexAttrib4f(index, Number(x), Number(y), Number(z), Number(w));
+  }
+
+  vertexAttrib4fv(index: number, values: ArrayLike<number>): void {
+    this.vertexAttrib4f(
+      index,
+      values?.[0] ?? 0,
+      values?.[1] ?? 0,
+      values?.[2] ?? 0,
+      values?.[3] ?? 1,
+    );
+  }
+
+  vertexAttribPointer(
+    index: number,
+    size: number,
+    type: number,
+    normalized: unknown,
+    stride: number,
+    offset: number,
+  ): void {
+    const attrib = this.#attrib(index);
+    if (attrib) {
+      attrib.size = toInt(size);
+      attrib.type = toInt(type);
+      attrib.normalized = !!normalized;
+      attrib.stride = toInt(stride);
+      attrib.offset = Math.max(0, toInt(offset));
+      attrib.buffer = this.#arrayBuffer;
+    }
+    this.#b().vertexAttribPointer(
+      index,
+      size,
+      type,
+      !!normalized,
+      stride,
+      Math.max(0, toInt(offset)),
+    );
+  }
+
+  viewport(x: number, y: number, width: number, height: number): void {
+    this.#b().viewport(x, y, width, height);
+  }
+
+  // ---- primitives WebGL 2 promotes to core methods ----------------------
+
+  // WebGL 1 exposes these through extensions and WebGL 2 as core methods, so both interfaces run
+  // this one #private implementation instead of keeping a copy each.
+  #createVertexArray(): WebGLVertexArrayObject | null {
+    return this.#track(new WebGLVertexArrayObject(CTOR, this.#create(KIND_VERTEX_ARRAY, 0)));
+  }
+
+  #deleteVertexArray(array: unknown): void {
+    if (array === this.#vertexArray) this.#vertexArray = null;
+    this.#destroy(array, KIND_VERTEX_ARRAY);
+  }
+
+  #isVertexArray(array: unknown): boolean {
+    return array instanceof WebGLVertexArrayObject && this.#live.has(array);
+  }
+
+  #bindVertexArray(array: unknown): void {
+    this.#vertexArray = array instanceof WebGLVertexArrayObject ? array : null;
+    this.#b().bindVertexArray(nameOf(this.#vertexArray));
+  }
+
+  #drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
+    this.#b().drawArraysInstanced(mode, first, count, instanceCount);
+    this.#markDrawn();
+  }
+
+  #drawElementsInstanced(
+    mode: number,
+    count: number,
+    type: number,
+    offset: number,
+    instanceCount: number,
+  ): void {
+    this.#b().drawElementsInstanced(mode, count, type, offset, instanceCount);
+    this.#markDrawn();
+  }
+
+  #vertexAttribDivisor(index: number, divisor: number): void {
+    const attrib = this.#attrib(index);
+    if (attrib) attrib.divisor = toInt(divisor);
+    this.#b().vertexAttribDivisor(index, divisor);
+  }
+
+  #drawBuffers(buffers: ArrayLike<number>): void {
+    this.#b().drawBuffers(Array.from(buffers, (value) => toInt(value) >>> 0));
+  }
+
+  // The canvas width or height was assigned; WebGL resets the drawing buffer even when unchanged.
+  __ksCanvasResized(): void {
+    if (this.#lost) {
+      this.#cmd.reset();
+      this.#width = -1;
+      return;
+    }
+    this.#flush();
+    this.#width = -1;
+    this.#ensureSize();
+  }
+
+  // The frame boundary: flush queued commands and copy the drawing buffer to the canvas surface.
+  __ksPresent(): void {
+    this.#present();
+  }
+
+  // Flushes queued commands and publishes the drawing buffer to the canvas image for 2D reads.
+  // The frame stays open, so a preserve-false buffer is not cleared mid-frame.
+  __ksFlushForRead(): void {
+    this.#flush();
+    if (this.#lost || !this.#drawn) return;
+    let rc = 0;
+    try {
+      rc = bridge().webglPresent(this.#id) | 0;
+    } catch {
+      return;
+    }
+    if (rc === -3) {
+      this.#loseContext();
+      return;
+    }
+    if (rc !== -2) this.#drawn = false;
+  }
+
+  __ksConnectedPush(): void {
+    this.#markDrawn();
+  }
+
+  __ksIsLive(): boolean {
+    return this.#isLive();
+  }
+
+  __ksRelease(): void {
+    this.#lost = true;
+    this.#cmd.reset();
+    if (this.#timer !== null) {
+      try {
+        clearTimeout(this.#timer);
+      } catch {}
+      this.#timer = null;
+    }
+    try {
+      getInternalState().pendingCanvasPushes.delete(this.#pushNow);
+    } catch {}
+    try {
+      bridge().webglRelease(this.#id);
+    } catch {}
+  }
+
+  __ksEndFrame(): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglEndFrame(this.#id);
+      this.#drawn = false;
+    } catch {}
+  }
+}
+
+/** The WebGL 1 context interface. WebGL 2-only methods are absent, as in a browser. */
+export class WebGLRenderingContext extends WebGlContextBase {
+  constructor(token: symbol, canvas: WebGLCanvasHost, attrs: Record<string, unknown>) {
+    super(token, canvas, attrs, false);
+  }
+}
+
+/** The WebGL 2 context interface: the shared methods plus the WebGL 2-only ones below. */
+export class WebGL2RenderingContext extends WebGlContextBase {
+  constructor(token: symbol, canvas: WebGLCanvasHost, attrs: Record<string, unknown>) {
+    super(token, canvas, attrs, true);
+  }
+
+  // ---- WebGL 2 ----------------------------------------------------------
+
+  beginQuery(target: number, query: unknown): void {
+    void target;
+    void query;
+  }
+
+  beginTransformFeedback(primitiveMode: number): void {
+    void primitiveMode;
+  }
+
+  bindBufferBase(target: number, index: number, buffer: unknown): void {
+    const value = buffer instanceof WebGLBuffer ? buffer : null;
+    this.__ksBase.uniformBuffers.set(toInt(target), value);
+    this.__ksBase.cmd.bindBufferBase(target, index, nameOf(value));
+  }
+
+  bindBufferRange(
+    target: number,
+    index: number,
+    buffer: unknown,
+    offset: number,
+    size: number,
+  ): void {
+    const value = buffer instanceof WebGLBuffer ? buffer : null;
+    this.__ksBase.uniformBuffers.set(toInt(target), value);
+    this.__ksBase.cmd.bindBufferRange(target, index, nameOf(value), offset, size);
+  }
+
+  bindSampler(unit: number, sampler: unknown): void {
+    const value = sampler instanceof WebGLSampler ? sampler : null;
+    this.__ksBase.samplers.set(toInt(unit), value);
+    this.__ksBase.cmd.bindSampler(unit, nameOf(value));
+  }
+
+  bindTransformFeedback(target: number, transformFeedback: unknown): void {
+    void target;
+    this.__ksBase.transformFeedback =
+      transformFeedback instanceof WebGLTransformFeedback ? transformFeedback : null;
+  }
+
+  bindVertexArray(array: unknown): void {
+    this.__ksBase.bindVertexArray(array);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  blitFramebuffer(
+    srcX0: number,
+    srcY0: number,
+    srcX1: number,
+    srcY1: number,
+    dstX0: number,
+    dstY0: number,
+    dstX1: number,
+    dstY1: number,
+    mask: number,
+    filter: number,
+  ): void {
+    const cmd = this.__ksBase.cmd;
+    cmd.blitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+    this.__ksBase.markDrawn();
+  }
+
+  clearBufferfi(buffer: number, drawbuffer: number, depth: number, stencil: number): void {
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglClearBufferfi(
+        this.__ksBase.id,
+        toInt(buffer),
+        toInt(drawbuffer),
+        Number(depth),
+        toInt(stencil),
+      );
+    } catch {}
+    this.__ksBase.markDrawn();
+  }
+
+  clearBufferfv(
+    buffer: number,
+    drawbuffer: number,
+    values: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.__ksBase.cmd.clearBufferfv(buffer, drawbuffer, floatView(values, srcOffset));
+    this.__ksBase.markDrawn();
+  }
+
+  clearBufferiv(
+    buffer: number,
+    drawbuffer: number,
+    values: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglClearBufferiv(
+        this.__ksBase.id,
+        toInt(buffer),
+        toInt(drawbuffer),
+        intView(values, srcOffset),
+      );
+    } catch {}
+    this.__ksBase.markDrawn();
+  }
+
+  clearBufferuiv(
+    buffer: number,
+    drawbuffer: number,
+    values: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglClearBufferuiv(
+        this.__ksBase.id,
+        toInt(buffer),
+        toInt(drawbuffer),
+        uintView(values, srcOffset),
+      );
+    } catch {}
+    this.__ksBase.markDrawn();
+  }
+
+  clientWaitSync(sync: unknown, flags: number, timeout: number): number {
+    void sync;
+    void flags;
+    void timeout;
+    return C2.ALREADY_SIGNALED;
+  }
+
+  compressedTexImage3D(): void {}
+
+  compressedTexSubImage3D(): void {}
+
+  copyBufferSubData(
+    readTarget: number,
+    writeTarget: number,
+    readOffset: number,
+    writeOffset: number,
+    size: number,
+  ): void {
+    this.__ksBase.cmd.copyBufferSubData(readTarget, writeTarget, readOffset, writeOffset, size);
+  }
+
+  // The command buffer has no 3D copy op, so this reads pixels through the handle like the other
+  // copy commands do.
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  copyTexSubImage3D(
+    target: number,
+    level: number,
+    xoffset: number,
+    yoffset: number,
+    zoffset: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglCopyTexSubImage3D(
+        this.__ksBase.id,
+        toInt(target),
+        toInt(level),
+        toInt(xoffset),
+        toInt(yoffset),
+        toInt(zoffset),
+        toInt(x),
+        toInt(y),
+        toInt(width),
+        toInt(height),
+      );
+    } catch {}
+    this.__ksBase.markDrawn();
+  }
+
+  createQuery(): WebGLQuery | null {
+    return this.__ksBase.register(new WebGLQuery(CTOR));
+  }
+
+  createSampler(): WebGLSampler | null {
+    const name = this.__ksBase.create(KIND_SAMPLER, 0);
+    return this.__ksBase.register(new WebGLSampler(CTOR, name));
+  }
+
+  createTransformFeedback(): WebGLTransformFeedback | null {
+    return this.__ksBase.register(new WebGLTransformFeedback(CTOR));
+  }
+
+  createVertexArray(): WebGLVertexArrayObject | null {
+    return this.__ksBase.createVertexArray();
+  }
+
+  deleteQuery(query: unknown): void {
+    if (query instanceof WebGLQuery) this.__ksBase.forget(query);
+  }
+
+  deleteSampler(sampler: unknown): void {
+    for (const [unit, bound] of this.__ksBase.samplers) {
+      if (bound === sampler) this.__ksBase.samplers.set(unit, null);
+    }
+    this.__ksBase.destroy(sampler, KIND_SAMPLER);
+  }
+
+  deleteSync(sync: unknown): void {
+    if (sync instanceof WebGLSync) this.__ksBase.forget(sync);
+  }
+
+  deleteTransformFeedback(transformFeedback: unknown): void {
+    if (transformFeedback === this.__ksBase.transformFeedback) {
+      this.__ksBase.transformFeedback = null;
+    }
+    if (transformFeedback instanceof WebGLTransformFeedback) {
+      this.__ksBase.forget(transformFeedback);
+    }
+  }
+
+  deleteVertexArray(array: unknown): void {
+    this.__ksBase.deleteVertexArray(array);
+  }
+
+  drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
+    this.__ksBase.drawArraysInstanced(mode, first, count, instanceCount);
+  }
+
+  drawBuffers(buffers: ArrayLike<number>): void {
+    this.__ksBase.drawBuffers(buffers);
+  }
+
+  drawElementsInstanced(
+    mode: number,
+    count: number,
+    type: number,
+    offset: number,
+    instanceCount: number,
+  ): void {
+    this.__ksBase.drawElementsInstanced(mode, count, type, offset, instanceCount);
+  }
+
+  drawRangeElements(
+    mode: number,
+    start: number,
+    end: number,
+    count: number,
+    type: number,
+    offset: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglDrawRangeElements(
+        this.__ksBase.id,
+        toInt(mode),
+        toInt(start),
+        toInt(end),
+        toInt(count),
+        toInt(type),
+        Math.max(0, toInt(offset)),
+      );
+    } catch {}
+    this.__ksBase.markDrawn();
+  }
+
+  endQuery(target: number): void {
+    void target;
+  }
+
+  endTransformFeedback(): void {}
+
+  fenceSync(condition: number, flags: number): WebGLSync | null {
+    void condition;
+    void flags;
+    return this.__ksBase.register(new WebGLSync(CTOR));
+  }
+
+  framebufferTextureLayer(
+    target: number,
+    attachment: number,
+    texture: unknown,
+    level: number,
+    layer: number,
+  ): void {
+    this.__ksBase.cmd.framebufferTextureLayer(target, attachment, nameOf(texture), level, layer);
+  }
+
+  getActiveUniformBlockName(program: unknown, index: number): string | null {
+    if (!this.__ksBase.syncReady()) return null;
+    try {
+      return bridge().webglGetActiveUniformBlockName(
+        this.__ksBase.id,
+        nameOf(program),
+        toInt(index),
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  getActiveUniformBlockParameter(program: unknown, index: number, pname: number): unknown {
+    void program;
+    void index;
+    const name = toInt(pname);
+    if (name === C2.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES) return new Uint32Array(0);
+    if (
+      name === C2.UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER ||
+      name === C2.UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER
+    ) {
+      return true;
+    }
+    return 0;
+  }
+
+  getActiveUniforms(
+    program: unknown,
+    uniformIndices: ArrayLike<number>,
+    pname: number,
+  ): Array<number | boolean> {
+    const name = toInt(pname);
+    const out: Array<number | boolean> = [];
+    for (let i = 0; i < uniformIndices.length; i++) {
+      const index = toInt(uniformIndices[i]);
+      if (name === C2.UNIFORM_TYPE) out.push(this.getActiveUniform(program, index)?.type ?? 0);
+      else if (name === C2.UNIFORM_SIZE) out.push(this.getActiveUniform(program, index)?.size ?? 1);
+      else if (name === C2.UNIFORM_IS_ROW_MAJOR) out.push(false);
+      else out.push(-1);
+    }
+    return out;
+  }
+
+  getBufferSubData(
+    target: number,
+    srcByteOffset: number,
+    dstBuffer: unknown,
+    dstOffset?: number,
+    length?: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    if (ArrayBuffer.isView(dstBuffer)) {
+      const view = dstBuffer;
+      const per = elementBytesOf(view);
+      const start = Math.max(0, toInt(dstOffset)) * per;
+      if (start >= view.byteLength) return;
+      const available = view.byteLength - start;
+      const wanted =
+        length === undefined ? available : Math.min(available, Math.max(0, toInt(length)) * per);
+      let bytes: Uint8Array;
+      try {
+        bytes = bridge().webglGetBufferSubData(
+          this.__ksBase.id,
+          toInt(target),
+          Math.max(0, toInt(srcByteOffset)),
+          wanted,
+        );
+      } catch {
+        return;
+      }
+      const destination = new Uint8Array(view.buffer, view.byteOffset + start, wanted);
+      destination.set(bytes.subarray(0, Math.min(bytes.length, destination.length)));
+      return;
+    }
+    if (typeof dstBuffer !== "object" || dstBuffer === null) return;
+    const per = Number(Reflect.get(dstBuffer, "BYTES_PER_ELEMENT")) || 1;
+    const byteLength = Number(Reflect.get(dstBuffer, "byteLength"));
+    if (!Number.isFinite(byteLength) || byteLength <= 0) return;
+    const start = Math.max(0, toInt(dstOffset)) * per;
+    if (start >= byteLength) return;
+    const available = byteLength - start;
+    const wanted =
+      length === undefined ? available : Math.min(available, Math.max(0, toInt(length)) * per);
+    let bytes: Uint8Array;
+    try {
+      bytes = bridge().webglGetBufferSubData(
+        this.__ksBase.id,
+        toInt(target),
+        Math.max(0, toInt(srcByteOffset)),
+        wanted,
+      );
+    } catch {
+      return;
+    }
+    try {
+      bridge().webglWriteBuffer?.(
+        dstBuffer,
+        start,
+        bytes.subarray(0, Math.min(bytes.length, wanted)),
+      );
+    } catch {}
+  }
+
+  getFragDataLocation(program: unknown, name: string): number {
+    void program;
+    void name;
+    return -1;
+  }
+
+  getIndexedParameter(target: number, index: number): unknown {
+    void index;
+    if (toInt(target) === C2.TRANSFORM_FEEDBACK_BUFFER_BINDING) return null;
+    return null;
+  }
+
+  getInternalformatParameter(target: number, internalFormat: number, pname: number): unknown {
+    void target;
+    void internalFormat;
+    if (toInt(pname) === C2.SAMPLES) return new Int32Array([0]);
+    return null;
+  }
+
+  getQuery(target: number, pname: number): WebGLQuery | null {
+    void target;
+    void pname;
+    return null;
+  }
+
+  getQueryParameter(query: unknown, pname: number): unknown {
+    const name = toInt(pname);
+    if (name === C2.QUERY_RESULT_AVAILABLE) return true;
+    if (name === C2.QUERY_RESULT) {
+      return query instanceof WebGLQuery ? 1 : 0;
+    }
+    return null;
+  }
+
+  getSamplerParameter(sampler: unknown, pname: number): number {
+    void sampler;
+    void pname;
+    return 0;
+  }
+
+  getSyncParameter(sync: unknown, pname: number): unknown {
+    void sync;
+    const name = toInt(pname);
+    if (name === C2.OBJECT_TYPE) return C2.SYNC_FENCE;
+    if (name === C2.SYNC_STATUS) return C2.SIGNALED;
+    if (name === C2.SYNC_CONDITION) return C2.SYNC_GPU_COMMANDS_COMPLETE;
+    if (name === C2.SYNC_FLAGS) return 0;
+    return null;
+  }
+
+  getTransformFeedbackVarying(program: unknown, index: number): WebGLActiveInfo | null {
+    void program;
+    void index;
+    return null;
+  }
+
+  getUniformBlockIndex(program: unknown, name: string): number {
+    if (!this.__ksBase.syncReady()) return C2.INVALID_INDEX;
+    try {
+      return (
+        bridge().webglGetUniformBlockIndex(this.__ksBase.id, nameOf(program), String(name)) | 0
+      );
+    } catch {
+      return C2.INVALID_INDEX;
+    }
+  }
+
+  getUniformIndices(program: unknown, names: ArrayLike<string>): Uint32Array | null {
+    void program;
+    const out = new Uint32Array(names.length);
+    out.fill(C2.INVALID_INDEX);
+    return out;
+  }
+
+  invalidateFramebuffer(target: number, attachments: ArrayLike<number>): void {
+    this.__ksBase.cmd.invalidateFramebuffer(
+      target,
+      Array.from(attachments, (value) => toInt(value) >>> 0),
+    );
+  }
+
+  invalidateSubFramebuffer(
+    target: number,
+    attachments: ArrayLike<number>,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): void {
+    void x;
+    void y;
+    void width;
+    void height;
+    this.invalidateFramebuffer(target, attachments);
+  }
+
+  isQuery(query: unknown): boolean {
+    return query instanceof WebGLQuery && this.__ksBase.live.has(query);
+  }
+
+  isSampler(sampler: unknown): boolean {
+    return sampler instanceof WebGLSampler && this.__ksBase.live.has(sampler);
+  }
+
+  isSync(sync: unknown): boolean {
+    return sync instanceof WebGLSync && this.__ksBase.live.has(sync);
+  }
+
+  isTransformFeedback(transformFeedback: unknown): boolean {
+    return (
+      transformFeedback instanceof WebGLTransformFeedback &&
+      this.__ksBase.live.has(transformFeedback)
+    );
+  }
+
+  isVertexArray(array: unknown): boolean {
+    return this.__ksBase.isVertexArray(array);
+  }
+
+  pauseTransformFeedback(): void {}
+
+  readBuffer(src: number): void {
+    this.__ksBase.cmd.readBuffer(src);
+  }
+
+  renderbufferStorageMultisample(
+    target: number,
+    samples: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+  ): void {
+    this.__ksBase.cmd.renderbufferStorageMultisample(
+      target,
+      samples,
+      internalFormat,
+      width,
+      height,
+    );
+  }
+
+  resumeTransformFeedback(): void {}
+
+  samplerParameterf(sampler: unknown, pname: number, param: number): void {
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglSamplerParameterf(
+        this.__ksBase.id,
+        nameOf(sampler),
+        toInt(pname),
+        Number(param),
+      );
+    } catch {}
+  }
+
+  samplerParameteri(sampler: unknown, pname: number, param: number): void {
+    this.__ksBase.cmd.samplerParameteri(nameOf(sampler), pname, param);
+  }
+
+  texImage3D(...args: unknown[]): void {
+    const cmd = this.__ksBase.cmd;
+    if (args.length >= 10) {
+      const srcOffset = args.length >= 11 ? toInt(args[10]) : undefined;
+      cmd.texImage3D(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[2]),
+        toInt(args[3]),
+        toInt(args[4]),
+        toInt(args[5]),
+        toInt(args[7]),
+        toInt(args[8]),
+        bytesOf(args[9], srcOffset),
+      );
+      return;
+    }
+    // (target, level, internalformat, width, height, depth, format, type, source)
+    const image = imageDataOf(args[8]);
+    if (!image) return;
+    const data = image.data as ArrayBufferView;
+    cmd.texImage3D(
+      toInt(args[0]),
+      toInt(args[1]),
+      toInt(args[2]),
+      toInt(args[3]) || image.width,
+      toInt(args[4]) || image.height,
+      toInt(args[5]) || 1,
+      toInt(args[6]),
+      toInt(args[7]),
+      new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    );
+  }
+
+  texStorage2D(
+    target: number,
+    levels: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+  ): void {
+    this.__ksBase.cmd.texStorage2D(target, levels, internalFormat, width, height);
+  }
+
+  texStorage3D(
+    target: number,
+    levels: number,
+    internalFormat: number,
+    width: number,
+    height: number,
+    depth: number,
+  ): void {
+    this.__ksBase.cmd.texStorage3D(target, levels, internalFormat, width, height, depth);
+  }
+
+  texSubImage3D(...args: unknown[]): void {
+    const cmd = this.__ksBase.cmd;
+    const source = args[10];
+    const bytes = bytesOf(source, args.length >= 12 ? toInt(args[11]) : undefined);
+    if (bytes) {
+      cmd.texSubImage3D(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[2]),
+        toInt(args[3]),
+        toInt(args[4]),
+        toInt(args[5]),
+        toInt(args[6]),
+        toInt(args[7]),
+        toInt(args[8]),
+        toInt(args[9]),
+        bytes,
+      );
+      return;
+    }
+    const image = imageDataOf(source);
+    if (!image) return;
+    const data = image.data as ArrayBufferView;
+    cmd.texSubImage3D(
+      toInt(args[0]),
+      toInt(args[1]),
+      toInt(args[2]),
+      toInt(args[3]),
+      toInt(args[4]),
+      toInt(args[5]) || image.width,
+      toInt(args[6]) || image.height,
+      toInt(args[7]) || 1,
+      toInt(args[8]),
+      toInt(args[9]),
+      new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+    );
+  }
+
+  transformFeedbackVaryings(
+    program: unknown,
+    varyings: ArrayLike<string>,
+    bufferMode: number,
+  ): void {
+    void program;
+    void varyings;
+    void bufferMode;
+  }
+
+  uniform1ui(location: unknown, x: number): void {
+    this.uniform1uiv(location, [toInt(x) >>> 0]);
+  }
+
+  uniform1uiv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    this.#uniformUints(location, 1, data, srcOffset, srcLength);
+  }
+
+  uniform2ui(location: unknown, x: number, y: number): void {
+    this.uniform2uiv(location, [toInt(x) >>> 0, toInt(y) >>> 0]);
+  }
+
+  uniform2uiv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    this.#uniformUints(location, 2, data, srcOffset, srcLength);
+  }
+
+  uniform3ui(location: unknown, x: number, y: number, z: number): void {
+    this.uniform3uiv(location, [toInt(x) >>> 0, toInt(y) >>> 0, toInt(z) >>> 0]);
+  }
+
+  uniform3uiv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    this.#uniformUints(location, 3, data, srcOffset, srcLength);
+  }
+
+  uniform4ui(location: unknown, x: number, y: number, z: number, w: number): void {
+    this.uniform4uiv(location, [toInt(x) >>> 0, toInt(y) >>> 0, toInt(z) >>> 0, toInt(w) >>> 0]);
+  }
+
+  uniform4uiv(
+    location: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    this.#uniformUints(location, 4, data, srcOffset, srcLength);
+  }
+
+  // The uint vectors bypass the command buffer, so the Boa argument is copied into the scratch
+  // first and only `uintView` runs when that copy rejects the value.
+  #uniformUints(
+    location: unknown,
+    components: number,
+    data: unknown,
+    srcOffset?: number,
+    srcLength?: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    const loc = WebGLUniformLocation.locationOf(location);
+    const copied = isBoaArgument(data)
+      ? copyBoaBytes(
+          data,
+          WEBGL_BOA_COPY_KIND.UINT32,
+          boaElemOffset(srcOffset),
+          boaElemCount(srcLength),
+        )
+      : -1;
+    const values =
+      copied >= 0
+        ? new Uint32Array(boaScratch.buffer, 0, copied >>> 2)
+        : uintView(data, srcOffset, srcLength);
+    try {
+      bridge().webglUniformUiv(this.__ksBase.id, loc, components, values);
+    } catch {}
+    releaseBoaScratch();
+  }
+
+  uniformBlockBinding(program: unknown, blockIndex: number, binding: number): void {
+    this.__ksBase.cmd.uniformBlockBinding(nameOf(program), blockIndex, binding);
+  }
+
+  uniformMatrix2x3fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.#nonSquare(location, 2, 3, transpose, data, srcOffset);
+  }
+
+  uniformMatrix2x4fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.#nonSquare(location, 2, 4, transpose, data, srcOffset);
+  }
+
+  uniformMatrix3x2fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.#nonSquare(location, 3, 2, transpose, data, srcOffset);
+  }
+
+  uniformMatrix3x4fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.#nonSquare(location, 3, 4, transpose, data, srcOffset);
+  }
+
+  uniformMatrix4x2fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.#nonSquare(location, 4, 2, transpose, data, srcOffset);
+  }
+
+  uniformMatrix4x3fv(
+    location: unknown,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    this.#nonSquare(location, 4, 3, transpose, data, srcOffset);
+  }
+
+  #nonSquare(
+    location: unknown,
+    cols: number,
+    rows: number,
+    transpose: unknown,
+    data: ArrayLike<number>,
+    srcOffset?: number,
+  ): void {
+    if (!this.__ksBase.syncReady()) return;
+    const loc = WebGLUniformLocation.locationOf(location);
+    const copied = isBoaArgument(data)
+      ? copyBoaBytes(data, WEBGL_BOA_COPY_KIND.FLOAT32, boaElemOffset(srcOffset), -1)
+      : -1;
+    const values =
+      copied >= 0
+        ? new Float32Array(boaScratch.buffer, 0, copied >>> 2)
+        : floatView(data, srcOffset);
+    try {
+      bridge().webglUniformMatrixNonSq(this.__ksBase.id, loc, cols, rows, !!transpose, values);
+    } catch {}
+    releaseBoaScratch();
+  }
+
+  vertexAttribDivisor(index: number, divisor: number): void {
+    this.__ksBase.vertexAttribDivisor(index, divisor);
+  }
+
+  vertexAttribI4i(index: number, x: number, y: number, z: number, w: number): void {
+    this.vertexAttribI4(index, false, x, y, z, w);
+  }
+
+  vertexAttribI4iv(index: number, values: ArrayLike<number>): void {
+    this.vertexAttribI4(
+      index,
+      false,
+      values?.[0] ?? 0,
+      values?.[1] ?? 0,
+      values?.[2] ?? 0,
+      values?.[3] ?? 1,
+    );
+  }
+
+  vertexAttribI4ui(index: number, x: number, y: number, z: number, w: number): void {
+    this.vertexAttribI4(index, true, x, y, z, w);
+  }
+
+  vertexAttribI4uiv(index: number, values: ArrayLike<number>): void {
+    this.vertexAttribI4(
+      index,
+      true,
+      values?.[0] ?? 0,
+      values?.[1] ?? 0,
+      values?.[2] ?? 0,
+      values?.[3] ?? 1,
+    );
+  }
+
+  vertexAttribI4(
+    index: number,
+    unsigned: boolean,
+    x: number,
+    y: number,
+    z: number,
+    w: number,
+  ): void {
+    const attrib = this.__ksBase.attrib(index);
+    if (attrib) {
+      attrib.integer = true;
+      attrib.value = [Number(x), Number(y), Number(z), Number(w)];
+    }
+    if (!this.__ksBase.syncReady()) return;
+    try {
+      bridge().webglVertexAttribI4(
+        this.__ksBase.id,
+        toInt(index),
+        unsigned,
+        toInt(x),
+        toInt(y),
+        toInt(z),
+        toInt(w),
+      );
+    } catch {}
+  }
+
+  vertexAttribIPointer(
+    index: number,
+    size: number,
+    type: number,
+    stride: number,
+    offset: number,
+  ): void {
+    const attrib = this.__ksBase.attrib(index);
+    if (attrib) {
+      attrib.integer = true;
+      attrib.size = toInt(size);
+      attrib.type = toInt(type);
+      attrib.stride = toInt(stride);
+      attrib.offset = Math.max(0, toInt(offset));
+      attrib.buffer = this.__ksBase.attribBuffer();
+    }
+    this.__ksBase.cmd.vertexAttribIPointer(index, size, type, stride, Math.max(0, toInt(offset)));
+  }
+
+  waitSync(sync: unknown, flags: number, timeout: number): void {
+    void sync;
+    void flags;
+    void timeout;
+  }
+}
+
+export type WebGlContext = WebGLRenderingContext | WebGL2RenderingContext;
+
+/**
+ * Creates the context for a canvas: the first `getContext` call decides the API and the
+ * attributes. Returns null when the wasm side refuses the configuration.
+ */
+export function makeWebGLContext(
+  canvas: WebGLCanvasHost,
+  contextType: "webgl" | "webgl2",
+  attributes: unknown,
+): WebGlContext | null {
+  const raw = typeof attributes === "object" && attributes !== null ? attributes : {};
+  const read = (name: string, fallback: boolean): boolean => {
+    const value = Reflect.get(raw, name);
+    return typeof value === "boolean" ? value : fallback;
+  };
+  const alpha = read("alpha", true);
+  const depth = read("depth", true);
+  const stencil = read("stencil", false);
+  const premultipliedAlpha = read("premultipliedAlpha", true);
+  const preserveDrawingBuffer = read("preserveDrawingBuffer", false);
+  const webgl2 = contextType === "webgl2";
+  const width = Math.max(1, Math.floor(Number(canvas.width) || 300));
+  const height = Math.max(1, Math.floor(Number(canvas.height) || 150));
+  let created = false;
+  try {
+    created = !!bridge().webglCreate(
+      canvas._id,
+      width,
+      height,
+      webgl2,
+      alpha,
+      depth,
+      stencil,
+      premultipliedAlpha,
+      preserveDrawingBuffer,
+    );
+  } catch {
+    created = false;
+  }
+  if (!created) return null;
+  const attrs: Record<string, unknown> = {
+    alpha,
+    antialias: read("antialias", true),
+    depth,
+    desynchronized: read("desynchronized", false),
+    failIfMajorPerformanceCaveat: read("failIfMajorPerformanceCaveat", false),
+    powerPreference:
+      typeof Reflect.get(raw, "powerPreference") === "string"
+        ? Reflect.get(raw, "powerPreference")
+        : "default",
+    premultipliedAlpha,
+    preserveDrawingBuffer,
+    stencil,
+    xrCompatible: read("xrCompatible", false),
+  };
+  return webgl2
+    ? new WebGL2RenderingContext(CTOR, canvas, attrs)
+    : new WebGLRenderingContext(CTOR, canvas, attrs);
+}
+
+/** Releases a canvas's context when its wrapper is finalized. */
+export function releaseWebGLContext(nodeId: number): void {
+  try {
+    bridge().webglRelease(nodeId);
+  } catch {}
+}
+
+for (const [name, ctor] of [
+  ["WebGLRenderingContext", WebGLRenderingContext],
+  ["WebGL2RenderingContext", WebGL2RenderingContext],
+  ["WebGLBuffer", WebGLBuffer],
+  ["WebGLTexture", WebGLTexture],
+  ["WebGLFramebuffer", WebGLFramebuffer],
+  ["WebGLRenderbuffer", WebGLRenderbuffer],
+  ["WebGLProgram", WebGLProgram],
+  ["WebGLShader", WebGLShader],
+  ["WebGLUniformLocation", WebGLUniformLocation],
+  ["WebGLVertexArrayObject", WebGLVertexArrayObject],
+  ["WebGLSampler", WebGLSampler],
+  ["WebGLQuery", WebGLQuery],
+  ["WebGLSync", WebGLSync],
+  ["WebGLTransformFeedback", WebGLTransformFeedback],
+  ["WebGLActiveInfo", WebGLActiveInfo],
+  ["WebGLShaderPrecisionFormat", WebGLShaderPrecisionFormat],
+  ["WebGLContextEvent", WebGLContextEvent],
+] as const) {
+  ksGlobalByKey[name] = ctor;
+  defineTag(ctor, name);
+}
+
+installWebGlConstants(WebGLRenderingContext, WEBGL1_CONSTANTS);
+installWebGlConstants(WebGL2RenderingContext, WEBGL2_CONSTANTS);
+
+export { WEBGL1_CONSTANTS, WEBGL2_CONSTANTS };

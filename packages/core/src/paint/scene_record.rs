@@ -29,6 +29,8 @@ const OP_KIND_COUNT: usize = 7;
 
 const MAX_RAW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_WEBP_IMAGE_BYTES: usize = 4096;
+// Below this size one pass over the pixels costs more than the bytes it would save.
+const MIN_QOI_IMAGE_BYTES: usize = 16 * 1024;
 
 pub const HEADER_MAGIC: [u8; 4] = *b"KSC0";
 /// Bump on any wire change; the decoder and the CLI's rasterizer manifest require an exact match.
@@ -167,6 +169,10 @@ pub const FONT_DATA_REF_BLOB: u8 = 0;
 pub const FONT_DATA_REF_ASSET: u8 = 1;
 
 pub const IMAGE_FORMAT_ENGINE_REF: u8 = 3;
+/// Inline QOI payload: lossless RGBA8, decoded by the scene reader.
+pub(crate) const IMAGE_FORMAT_QOI: u8 = 4;
+// Internal marker for raw inline RGBA awaiting QOI encoding in `finish_framed`; never on the wire.
+const IMAGE_FORMAT_QOI_PENDING: u8 = 0x7f;
 
 // Reserve bit 63 for engine keys; peniko Blob IDs count upward from zero.
 pub(crate) const ENGINE_KEY_MARKER: u64 = 1u64 << 63;
@@ -327,7 +333,10 @@ impl RecordingScene {
         let mut resource_bytes_estimate = 0usize;
         for info in self.images.values() {
             let payload_len = match info.format {
-                0 => info.wire_bytes.data().len(),
+                0 | IMAGE_FORMAT_QOI => info.wire_bytes.data().len(),
+                IMAGE_FORMAT_QOI_PENDING => {
+                    info.wire_bytes.data().len() / 4 * 3 + QOI_END_MARKER_BYTES
+                }
                 2 => 8,
                 _ => 0,
             };
@@ -400,28 +409,12 @@ impl RecordingScene {
             let total_count = self.images.len() + self.fonts.len();
             out.extend_from_slice(&(total_count as u32).to_le_bytes());
 
-            let mut images: Vec<_> = self.images.iter().collect();
-            images.sort_unstable_by_key(|(hash, _)| **hash);
-            for (hash, info) in images {
-                let mut hint = [0u8; IMAGE_REF_HINT_BYTES];
-                let payload: &[u8] = match info.format {
-                    0 => info.wire_bytes.data(),
-                    2 | IMAGE_FORMAT_ENGINE_REF => {
-                        hint[0..4].copy_from_slice(&info.needed_w.to_le_bytes());
-                        hint[4..8].copy_from_slice(&info.needed_h.to_le_bytes());
-                        &hint
-                    }
-                    _ => &[],
-                };
-                write_resource_entry(
-                    &mut out,
-                    *hash,
-                    info.width,
-                    info.height,
-                    RES_KIND_IMAGE,
-                    info.format,
-                    payload,
-                );
+            let mut hashes: Vec<u64> = self.images.keys().copied().collect();
+            hashes.sort_unstable();
+            for hash in hashes {
+                if let Some(info) = self.images.get(&hash) {
+                    write_image_entry(&mut out, hash, info);
+                }
             }
             for (font_id, (_, meta)) in self.fonts.iter().enumerate() {
                 let mut payload = [0u8; FONT_METADATA_BYTES];
@@ -458,7 +451,8 @@ impl RecordingScene {
         let mut out = Vec::new();
         for (hash, info) in self.images.iter_mut() {
             let shippable = *hash & ENGINE_KEY_MARKER != 0 || !info.wire_bytes.data().is_empty();
-            if info.format != 0 && shippable {
+            if !matches!(info.format, 0 | IMAGE_FORMAT_QOI | IMAGE_FORMAT_QOI_PENDING) && shippable
+            {
                 let taken = ImageInfo {
                     width: info.width,
                     height: info.height,
@@ -1344,6 +1338,8 @@ impl RecordingScene {
             None => {
                 let content_hash = if encoded_payload {
                     blob_content_hash(rgba)
+                } else if let Some(hash) = presented_hash(rgba.as_ptr() as usize, rgba.len()) {
+                    hash
                 } else {
                     image_hash_u64(rgba)
                 };
@@ -1374,7 +1370,9 @@ impl RecordingScene {
             self.image_rgba_bytes_total += rgba.len();
             let raw = self.raw_images
                 && rgba.len() <= MAX_RAW_IMAGE_BYTES.saturating_sub(self.raw_image_bytes);
-            let (wire_bytes, format_u8) = if !raw && rgba.len() >= MIN_WEBP_IMAGE_BYTES {
+            let (wire_bytes, format_u8) = if raw && rgba.len() >= MIN_QOI_IMAGE_BYTES {
+                (img.data.clone(), IMAGE_FORMAT_QOI_PENDING)
+            } else if !raw && rgba.len() >= MIN_WEBP_IMAGE_BYTES {
                 match encode_webp_lossless(rgba, img.width, img.height) {
                     Some(webp) => (Blob::from(webp), 1u8),
                     None => (img.data.clone(), 0u8),
@@ -1382,7 +1380,8 @@ impl RecordingScene {
             } else {
                 (img.data.clone(), 0u8)
             };
-            if format_u8 == 0 {
+            // QOI shrinks the wire, but the RPC budget still counts the pixels it decodes to.
+            if matches!(format_u8, 0 | IMAGE_FORMAT_QOI | IMAGE_FORMAT_QOI_PENDING) {
                 self.raw_image_bytes += rgba.len();
             }
             self.images.insert(
@@ -2084,6 +2083,29 @@ fn els_as_axis_aligned_rect(els: &[(u8, [f32; 6])]) -> Option<(f32, f32, f32, f3
     Some((min_x, min_y, max_x, max_y))
 }
 
+fn write_resource_entry_header(
+    out: &mut Vec<u8>,
+    hash: u64,
+    width: u32,
+    height: u32,
+    kind: u8,
+    format: u8,
+) -> usize {
+    debug_assert_eq!(
+        18 + RESOURCE_ENTRY_RESERVED_BYTES + 4,
+        RESOURCE_ENTRY_HEADER_BYTES
+    );
+    let mut header = [0u8; RESOURCE_ENTRY_HEADER_BYTES];
+    header[0..8].copy_from_slice(&hash.to_le_bytes());
+    header[8..12].copy_from_slice(&width.to_le_bytes());
+    header[12..16].copy_from_slice(&height.to_le_bytes());
+    header[16] = kind;
+    header[17] = format;
+    out.extend_from_slice(&header);
+    out.len() - 4
+}
+
+#[inline(never)]
 fn write_resource_entry(
     out: &mut Vec<u8>,
     hash: u64,
@@ -2093,14 +2115,56 @@ fn write_resource_entry(
     format: u8,
     payload: &[u8],
 ) {
-    out.extend_from_slice(&hash.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.push(kind);
-    out.push(format);
-    out.extend_from_slice(&[0u8; RESOURCE_ENTRY_RESERVED_BYTES]);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let len_pos = write_resource_entry_header(out, hash, width, height, kind, format);
+    if let Some(slot) = out.get_mut(len_pos..len_pos + 4) {
+        slot.copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    }
     out.extend_from_slice(payload);
+}
+
+#[inline(never)]
+fn write_image_entry(out: &mut Vec<u8>, hash: u64, info: &ImageInfo) {
+    if info.format == IMAGE_FORMAT_QOI_PENDING {
+        let entry_start = out.len();
+        let len_pos = write_resource_entry_header(
+            out,
+            hash,
+            info.width,
+            info.height,
+            RES_KIND_IMAGE,
+            IMAGE_FORMAT_QOI,
+        );
+        let rgba = info.wire_bytes.data();
+        if encode_qoi_rgba_into(rgba, info.width, info.height, out) {
+            let payload_len = (out.len() - entry_start - RESOURCE_ENTRY_HEADER_BYTES) as u32;
+            if let Some(slot) = out.get_mut(len_pos..len_pos + 4) {
+                slot.copy_from_slice(&payload_len.to_le_bytes());
+            }
+        } else {
+            out.truncate(entry_start);
+            write_resource_entry(out, hash, info.width, info.height, RES_KIND_IMAGE, 0, rgba);
+        }
+        return;
+    }
+    let mut hint = [0u8; IMAGE_REF_HINT_BYTES];
+    let payload: &[u8] = match info.format {
+        0 | IMAGE_FORMAT_QOI => info.wire_bytes.data(),
+        2 | IMAGE_FORMAT_ENGINE_REF => {
+            hint[0..4].copy_from_slice(&info.needed_w.to_le_bytes());
+            hint[4..8].copy_from_slice(&info.needed_h.to_le_bytes());
+            &hint
+        }
+        _ => &[],
+    };
+    write_resource_entry(
+        out,
+        hash,
+        info.width,
+        info.height,
+        RES_KIND_IMAGE,
+        info.format,
+        payload,
+    );
 }
 
 fn extract_font_upem(font: &peniko::FontData) -> Option<u16> {
@@ -2207,6 +2271,341 @@ fn encode_webp_lossless(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>>
     enc.write_image(rgba, width, height, ExtendedColorType::Rgba8)
         .ok()?;
     Some(out)
+}
+
+// Standard QOI tags. The low six bits carry the payload; the top two select the tag.
+// QOI_OP_INDEX is 0x00, so an index chunk is just the slot byte.
+pub(crate) const QOI_OP_DIFF: u8 = 0x40;
+pub(crate) const QOI_OP_LUMA: u8 = 0x80;
+pub(crate) const QOI_OP_RUN: u8 = 0xc0;
+pub(crate) const QOI_OP_RGB: u8 = 0xfe;
+pub(crate) const QOI_OP_RGBA: u8 = 0xff;
+pub(crate) const QOI_TAG_MASK: u8 = 0xc0;
+pub(crate) const QOI_PAYLOAD_MASK: u8 = 0x3f;
+pub(crate) const QOI_HEADER_BYTES: usize = 14;
+pub(crate) const QOI_END_MARKER_BYTES: usize = 8;
+const QOI_MAX_RUN: u8 = 62;
+
+const QOI_CHUNK_BYTES: usize = 512;
+
+#[inline(never)]
+fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
+    out.extend_from_slice(chunk);
+}
+
+// Buffers QOI output in a small stack chunk so encoding never zero-fills a frame-sized heap buffer.
+struct QoiChunkWriter<'a> {
+    out: &'a mut Vec<u8>,
+    buf: [u8; QOI_CHUNK_BYTES],
+    pos: usize,
+}
+
+impl QoiChunkWriter<'_> {
+    #[inline]
+    fn flush(&mut self) {
+        if let Some(slice) = self.buf.get(..self.pos) {
+            flush_chunk(self.out, slice);
+        }
+        self.pos = 0;
+    }
+
+    #[inline]
+    fn room(&mut self, need: usize) {
+        if self.pos + need > QOI_CHUNK_BYTES {
+            self.flush();
+        }
+    }
+
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        if bytes.len() > QOI_CHUNK_BYTES {
+            self.flush();
+            flush_chunk(self.out, bytes);
+            return;
+        }
+        self.room(bytes.len());
+        for (k, &b) in bytes.iter().enumerate() {
+            self.buf[(self.pos + k) & (QOI_CHUNK_BYTES - 1)] = b;
+        }
+        self.pos += bytes.len();
+    }
+}
+
+// Counts pixels equal to `prev_u32` up to `cap`: scalar head for short runs, then
+// SIMD chunks (unrolled so no loop-carried vector spills across the stack check).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn qoi_scan_chunk(
+    rest: &[u8],
+    prev_v: core::arch::wasm32::v128,
+    matched: usize,
+    cap: usize,
+) -> Option<(usize, &[u8])> {
+    use core::arch::wasm32::{i32x4_bitmask, i32x4_eq, v128, v128_load};
+    if matched + 4 > cap {
+        return None;
+    }
+    let (chunk, tail) = rest.split_first_chunk::<16>()?;
+    // SAFETY: `chunk` is exactly 16 bytes, and `v128_load` uses an unaligned read.
+    let v: v128 = unsafe { v128_load(chunk.as_ptr().cast()) };
+    if i32x4_bitmask(i32x4_eq(v, prev_v)) == 0b1111 {
+        Some((matched + 4, tail))
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+macro_rules! qoi_scan_step {
+    ($label:lifetime, $rest:ident, $prev_v:ident, $matched:ident, $cap:ident) => {
+        match qoi_scan_chunk($rest, $prev_v, $matched, $cap) {
+            Some((next_matched, next_rest)) => {
+                $matched = next_matched;
+                $rest = next_rest;
+            }
+            None => break $label,
+        }
+    };
+}
+
+#[inline(always)]
+fn qoi_run_scan(rest: &[u8], prev_u32: u32, cap: usize) -> (usize, &[u8]) {
+    let mut rest = rest;
+    let mut matched = 0usize;
+    let head = cap.min(3);
+    while matched < head {
+        let Some((px, tail)) = rest.split_first_chunk::<4>() else {
+            break;
+        };
+        if u32::from_le_bytes(*px) != prev_u32 {
+            break;
+        }
+        matched += 1;
+        rest = tail;
+    }
+    if matched < head || matched == cap {
+        return (matched, rest);
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::i32x4_splat;
+        let prev_v = i32x4_splat(prev_u32 as i32);
+        'scan: {
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+            qoi_scan_step!('scan, rest, prev_v, matched, cap);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let prev64 = (prev_u32 as u64) | ((prev_u32 as u64) << 32);
+        while matched + 4 <= cap {
+            let Some((chunk, tail)) = rest.split_first_chunk::<16>() else {
+                break;
+            };
+            let ws = chunk.as_chunks::<8>().0;
+            let a = u64::from_le_bytes(ws[0]);
+            let b = u64::from_le_bytes(ws[1]);
+            if ((a ^ prev64) | (b ^ prev64)) != 0 {
+                break;
+            }
+            matched += 4;
+            rest = tail;
+        }
+    }
+    while matched < cap {
+        let Some((px, tail)) = rest.split_first_chunk::<4>() else {
+            break;
+        };
+        if u32::from_le_bytes(*px) != prev_u32 {
+            break;
+        }
+        matched += 1;
+        rest = tail;
+    }
+    (matched, rest)
+}
+
+/// Appends QOI bytes for RGBA8 pixels to `out`, or leaves it untouched and returns false.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+#[inline(never)]
+pub(crate) fn encode_qoi_rgba_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(px_bytes) = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    if px_bytes != rgba.len() {
+        return false;
+    }
+    let limit = rgba.len() / 4 * 3;
+    // A header longer than `limit` can never pass the first in-loop check.
+    if limit < QOI_HEADER_BYTES {
+        return false;
+    }
+    let start = out.len();
+    let mut writer = QoiChunkWriter {
+        out,
+        buf: [0u8; QOI_CHUNK_BYTES],
+        pos: 0,
+    };
+    let mut header = [0u8; QOI_HEADER_BYTES];
+    header[0..4].copy_from_slice(b"qoif");
+    header[4..8].copy_from_slice(&width.to_be_bytes());
+    header[8..12].copy_from_slice(&height.to_be_bytes());
+    header[12] = 4;
+    header[13] = 0;
+    writer.extend(&header);
+    let mut pos = QOI_HEADER_BYTES;
+    let mut index = [0u32; 64];
+    let mut prev_u32 = u32::from_le_bytes([0, 0, 0, 255]);
+    let mut run = 0u8;
+    let mut rest = rgba;
+    while let Some((px, tail)) = rest.split_first_chunk::<4>() {
+        let px_u32 = u32::from_le_bytes(*px);
+        if px_u32 == prev_u32 {
+            let cap = (QOI_MAX_RUN - run) as usize;
+            let (n, next) = qoi_run_scan(rest, prev_u32, cap);
+            rest = next;
+            run += n as u8;
+            if run == QOI_MAX_RUN {
+                writer.room(1);
+                writer.buf[writer.pos & (QOI_CHUNK_BYTES - 1)] = QOI_OP_RUN | (run - 1);
+                writer.pos += 1;
+                pos += 1;
+                run = 0;
+            }
+            continue;
+        }
+        let r = px_u32 as u8;
+        let g = (px_u32 >> 8) as u8;
+        let b = (px_u32 >> 16) as u8;
+        let a = (px_u32 >> 24) as u8;
+        let slot = ((px_u32 & 0xff) * 3
+            + ((px_u32 >> 8) & 0xff) * 5
+            + ((px_u32 >> 16) & 0xff) * 7
+            + (px_u32 >> 24) * 11) as usize
+            & 63;
+        // Abort on noise: the caller ships the pixels raw instead of paying for the scan.
+        let at = if writer.pos + 7 > QOI_CHUNK_BYTES {
+            if pos > limit {
+                writer.out.truncate(start);
+                return false;
+            }
+            writer.flush();
+            0
+        } else {
+            writer.pos
+        };
+        let mut at = at.min(QOI_CHUNK_BYTES - 7);
+        if run > 0 {
+            writer.buf[at] = QOI_OP_RUN | (run - 1);
+            at += 1;
+            pos += 1;
+            run = 0;
+        }
+        let at = at.min(QOI_CHUNK_BYTES - 6);
+        if index[slot] == px_u32 {
+            writer.buf[at] = slot as u8;
+            writer.pos = at + 1;
+            pos += 1;
+        } else {
+            index[slot] = px_u32;
+            let pr = prev_u32 as u8;
+            let pg = (prev_u32 >> 8) as u8;
+            let pb = (prev_u32 >> 16) as u8;
+            let pa = (prev_u32 >> 24) as u8;
+            if a == pa {
+                // Deltas wrap like the reference encoder, so 255 -> 0 costs one byte, not four.
+                let dr = r.wrapping_sub(pr);
+                let dg = g.wrapping_sub(pg);
+                let db = b.wrapping_sub(pb);
+                let dr2 = dr.wrapping_add(2);
+                let dg2 = dg.wrapping_add(2);
+                let db2 = db.wrapping_add(2);
+                if (dr2 | dg2 | db2) < 4 {
+                    writer.buf[at] = QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2;
+                    writer.pos = at + 1;
+                    pos += 1;
+                } else {
+                    let vg = dg.wrapping_add(32);
+                    let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
+                    let db_dg = db.wrapping_sub(dg).wrapping_add(8);
+                    if vg < 64 && (dr_dg | db_dg) < 16 {
+                        let word =
+                            (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
+                        writer.buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
+                        writer.pos = at + 2;
+                        pos += 2;
+                    } else {
+                        let word = (QOI_OP_RGB as u32)
+                            | (r as u32) << 8
+                            | (g as u32) << 16
+                            | (b as u32) << 24;
+                        writer.buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                        writer.pos = at + 4;
+                        pos += 4;
+                    }
+                }
+            } else {
+                let word = (QOI_OP_RGBA as u32)
+                    | (r as u32) << 8
+                    | (g as u32) << 16
+                    | (b as u32) << 24;
+                writer.buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                writer.buf[at + 4] = a;
+                writer.pos = at + 5;
+                pos += 5;
+            }
+        }
+        prev_u32 = px_u32;
+        rest = tail;
+    }
+    if run > 0 {
+        writer.room(1);
+        writer.buf[writer.pos & (QOI_CHUNK_BYTES - 1)] = QOI_OP_RUN | (run - 1);
+        writer.pos += 1;
+        pos += 1;
+    }
+    if pos > limit {
+        writer.out.truncate(start);
+        return false;
+    }
+    writer.extend(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    writer.flush();
+    true
+}
+
+/// Encodes RGBA8 pixels as QOI, or `None` when it cannot beat three quarters of raw.
+#[cfg(test)]
+pub(crate) fn encode_qoi_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if encode_qoi_rgba_into(rgba, width, height, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn extract_glyph_outline(
@@ -2370,6 +2769,122 @@ pub(crate) fn image_hash_u64(bytes: &[u8]) -> u64 {
     h ^ (bytes.len() as u64)
 }
 
+/// Copies RGBA bytes and hashes them in one pass, matching `image_hash_u64` exactly.
+#[inline(never)]
+pub(crate) fn copy_rgba_with_hash(bytes: &[u8]) -> (Vec<u8>, u64) {
+    const SEED: u64 = 0xcbf29ce484222325;
+    const K: u64 = 0x100000001b3;
+    let step = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(K);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let dst = out.as_mut_ptr();
+    let mut lanes = [SEED, SEED ^ 1, SEED ^ 2, SEED ^ 3];
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    let mut off = blocks.len() * 32;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{i64x2_extract_lane, v128, v128_load, v128_store};
+        let mut at = 0usize;
+        for block in blocks {
+            // SAFETY: `block` is exactly 32 bytes; unaligned loads are valid.
+            let v0: v128 = unsafe { v128_load(block.as_ptr().cast()) };
+            // SAFETY: `block.as_ptr().add(16)` points at 16 readable bytes.
+            let v1: v128 = unsafe { v128_load(block.as_ptr().add(16).cast()) };
+            let w0 = i64x2_extract_lane::<0>(v0) as u64;
+            let w1 = i64x2_extract_lane::<1>(v0) as u64;
+            let w2 = i64x2_extract_lane::<0>(v1) as u64;
+            let w3 = i64x2_extract_lane::<1>(v1) as u64;
+            lanes[0] = step(lanes[0], w0);
+            lanes[1] = step(lanes[1], w1);
+            lanes[2] = step(lanes[2], w2);
+            lanes[3] = step(lanes[3], w3);
+            // SAFETY: `at + 32 <= bytes.len() == out.capacity()`, and `dst` is writable.
+            unsafe {
+                v128_store(dst.add(at + 16).cast(), v1);
+                v128_store(dst.add(at).cast(), v0);
+            }
+            at += 32;
+        }
+        let _ = at;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut at = 0usize;
+        for block in blocks {
+            let ws = block.as_chunks::<8>().0;
+            let w0 = u64::from_le_bytes(ws[0]);
+            let w1 = u64::from_le_bytes(ws[1]);
+            let w2 = u64::from_le_bytes(ws[2]);
+            let w3 = u64::from_le_bytes(ws[3]);
+            lanes[0] = step(lanes[0], w0);
+            lanes[1] = step(lanes[1], w1);
+            lanes[2] = step(lanes[2], w2);
+            lanes[3] = step(lanes[3], w3);
+            // SAFETY: `at + 32 <= bytes.len() == out.capacity()`, and `dst` is writable.
+            unsafe {
+                core::ptr::write_unaligned(dst.add(at + 8).cast::<u64>(), w1.to_le());
+                core::ptr::write_unaligned(dst.add(at).cast::<u64>(), w0.to_le());
+                core::ptr::write_unaligned(dst.add(at + 24).cast::<u64>(), w3.to_le());
+                core::ptr::write_unaligned(dst.add(at + 16).cast::<u64>(), w2.to_le());
+            }
+            at += 32;
+        }
+    }
+    let mut h = lanes[1..].iter().fold(lanes[0], |h, &l| step(h, l));
+    let (words, rem) = tail.as_chunks::<8>();
+    for w in words {
+        let word = u64::from_le_bytes(*w);
+        h = step(h, word);
+        // SAFETY: `off + 8 <= bytes.len() == out.capacity()`, and `dst` is writable.
+        unsafe {
+            core::ptr::write_unaligned(dst.add(off).cast::<u64>(), word.to_le());
+        }
+        off += 8;
+    }
+    for &b in rem {
+        h = (h ^ b as u64).wrapping_mul(K);
+        // SAFETY: `off < bytes.len() == out.capacity()`, and `dst` is writable.
+        unsafe {
+            dst.add(off).write(b);
+        }
+        off += 1;
+    }
+    // SAFETY: the loops above initialized every byte in `0..bytes.len()`.
+    unsafe {
+        out.set_len(bytes.len());
+    }
+    (out, h ^ (bytes.len() as u64))
+}
+
+thread_local! {
+    // Keeps the presented frame's Arc alive so its address cannot be reused while cached.
+    static PRESENTED_HASH: std::cell::RefCell<Option<(usize, usize, u64, Arc<Vec<u8>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Remembers a presented frame's content hash so recording skips rehashing its RGBA bytes.
+pub(crate) fn remember_presented_hash(ptr: usize, len: usize, hash: u64, keepalive: Arc<Vec<u8>>) {
+    PRESENTED_HASH.with(|slot| {
+        *slot.borrow_mut() = Some((ptr, len, hash, keepalive));
+    });
+}
+
+/// Returns the remembered hash when `(ptr, len)` names the pinned presented frame.
+pub(crate) fn presented_hash(ptr: usize, len: usize) -> Option<u64> {
+    PRESENTED_HASH.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(p, l, _, _)| *p == ptr && *l == len)
+            .map(|(_, _, hash, _)| *hash)
+    })
+}
+
+/// Drops the pinned frame when its WebGL context is released.
+pub(crate) fn clear_presented_hash() {
+    PRESENTED_HASH.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2454,6 +2969,16 @@ mod tests {
     }
 
     #[test]
+    fn copy_rgba_with_hash_matches_hash_and_bytes() {
+        for len in [0usize, 1, 3, 7, 8, 15, 31, 32, 33, 64, 100] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let (copied, hash) = copy_rgba_with_hash(&bytes);
+            assert_eq!(copied, bytes, "len {len}");
+            assert_eq!(hash, image_hash_u64(&bytes), "len {len}");
+        }
+    }
+
+    #[test]
     fn image_hash_separates_bytes_lengths_and_lanes() {
         let bytes: Vec<u8> = (0..100u32).map(|i| (i * 37 + 11) as u8).collect();
         let base = image_hash_u64(&bytes);
@@ -2511,7 +3036,11 @@ mod tests {
             let header = crate::paint::scene_decode::parse_header(&bytes).unwrap();
             let resources = crate::paint::scene_decode::parse_resources(&bytes, &header).unwrap();
             assert_eq!(
-                resources.by_hash.values().filter(|r| r.format == 0).count(),
+                resources
+                    .by_hash
+                    .values()
+                    .filter(|r| matches!(r.format, 0 | IMAGE_FORMAT_QOI))
+                    .count(),
                 if sides.len() == 1 { 0 } else { 1 },
             );
         }
@@ -2561,5 +3090,185 @@ mod tests {
             !is_pure_skew(Affine::new([1.0, 0.3, 0.2, 1.0, 0.0, 0.0])),
             "a vertical shear is not something a terminal can drop"
         );
+    }
+
+    fn qoi_pattern(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                out.extend_from_slice(&pixel(x, y));
+            }
+        }
+        out
+    }
+
+    fn noise_pixels(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    fn assert_qoi_round_trip(rgba: &[u8], w: u32, h: u32) {
+        let qoi = encode_qoi_rgba(rgba, w, h).expect("pattern should compress");
+        let decoded = crate::paint::scene_replay::decode_qoi_rgba(&qoi, w, h).expect("decode");
+        assert_eq!(decoded, rgba, "{w}x{h} must round-trip bit-exactly");
+    }
+
+    #[test]
+    fn qoi_round_trips_every_op_family() {
+        assert_qoi_round_trip(&qoi_pattern(64, 64, |_, _| [17, 34, 51, 255]), 64, 64);
+        // +8 steps stay inside LUMA; 248 -> 0 wraps back to the same delta.
+        assert_qoi_round_trip(
+            &qoi_pattern(64, 64, |x, _| {
+                let v = (x * 8) as u8;
+                [v, v, v, 255]
+            }),
+            64,
+            64,
+        );
+        // 255 -> 0 is a +1 DIFF delta once the subtraction wraps.
+        assert_qoi_round_trip(
+            &qoi_pattern(64, 64, |x, _| [(x & 1) as u8 * 255, 0, 0, 255]),
+            64,
+            64,
+        );
+        assert_qoi_round_trip(
+            &qoi_pattern(128, 8, |x, y| [x as u8, y as u8, 0, 255]),
+            128,
+            8,
+        );
+        // Alpha transitions and long runs of one pixel.
+        assert_qoi_round_trip(
+            &qoi_pattern(64, 64, |x, y| {
+                [x as u8, y as u8, 3, if y < 2 { 128 } else { 255 }]
+            }),
+            64,
+            64,
+        );
+        assert_qoi_round_trip(&qoi_pattern(500, 1, |_, _| [1, 2, 3, 4]), 500, 1);
+    }
+
+    #[test]
+    fn qoi_rejects_incompressible_noise() {
+        let noise = noise_pixels(128 * 128 * 4);
+        assert!(encode_qoi_rgba(&noise, 128, 128).is_none());
+    }
+
+    #[test]
+    fn qoi_decode_rejects_truncated_and_corrupt_streams() {
+        let rgba = qoi_pattern(32, 32, |x, y| [x as u8, y as u8, 4, 255]);
+        let qoi = encode_qoi_rgba(&rgba, 32, 32).unwrap();
+        let decode = crate::paint::scene_replay::decode_qoi_rgba;
+        assert_eq!(decode(&qoi, 32, 32).unwrap(), rgba);
+        for cut in [0, 4, 13, 21, qoi.len() / 2, qoi.len() - 1] {
+            assert!(decode(&qoi[..cut], 32, 32).is_none(), "truncated at {cut}");
+        }
+        assert!(
+            decode(&qoi, 31, 32).is_none(),
+            "width must match the header"
+        );
+        assert!(
+            decode(&qoi, 32, 33).is_none(),
+            "height must match the header"
+        );
+        let mut bad_magic = qoi.clone();
+        bad_magic[0] = b'x';
+        assert!(decode(&bad_magic, 32, 32).is_none());
+        let mut bad_marker = qoi.clone();
+        let last = bad_marker.len() - 1;
+        bad_marker[last] = 0;
+        assert!(decode(&bad_marker, 32, 32).is_none());
+        let mut bad_channels = qoi.clone();
+        bad_channels[12] = 2;
+        assert!(decode(&bad_channels, 32, 32).is_none());
+        // A body that runs out before the header's pixel count is filled.
+        let mut short = qoi[..14].to_vec();
+        short.push(0);
+        short.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(decode(&short, 32, 32).is_none());
+        // RGBA chunks are invalid in a three-channel stream.
+        let mut rgb_stream = qoi[..14].to_vec();
+        rgb_stream[12] = 3;
+        rgb_stream.extend_from_slice(&[0xff, 1, 2, 3, 4]);
+        rgb_stream.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(decode(&rgb_stream, 32, 32).is_none());
+        // A three-channel stream expands alpha to opaque.
+        let mut opaque = qoi[..14].to_vec();
+        opaque[12] = 3;
+        opaque[4..8].copy_from_slice(&2u32.to_be_bytes());
+        opaque[8..12].copy_from_slice(&1u32.to_be_bytes());
+        opaque.extend_from_slice(&[0xfe, 1, 2, 3, 0xc0]);
+        opaque.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(decode(&opaque, 2, 1).unwrap(), [1, 2, 3, 255, 1, 2, 3, 255]);
+    }
+
+    fn record_inline_image(pixels: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+        let mut scene = RecordingScene::for_replay();
+        scene.raw_images = true;
+        scene.set_viewport(64, 64, 0, 0);
+        let image = peniko::ImageData {
+            data: Blob::from(pixels),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: w,
+            height: h,
+        };
+        let brush = peniko::ImageBrush::new(image);
+        scene.fill(
+            PenikoFill::NonZero,
+            Affine::IDENTITY,
+            brush.as_ref(),
+            None,
+            &Rect::new(0.0, 0.0, 64.0, 64.0),
+            AntiAliasing::Enabled,
+        );
+        scene.finish_framed()
+    }
+
+    fn single_inline_resource(
+        bytes: &[u8],
+    ) -> (u8, usize, crate::paint::scene_decode::DecodedResources) {
+        let header = crate::paint::scene_decode::parse_header(bytes).unwrap();
+        let resources = crate::paint::scene_decode::parse_resources(bytes, &header).unwrap();
+        assert_eq!(resources.by_hash.len(), 1);
+        let (format, len) = resources
+            .by_hash
+            .values()
+            .map(|res| (res.format, res.data.len()))
+            .next()
+            .unwrap();
+        (format, len, resources)
+    }
+
+    #[test]
+    fn inline_qoi_images_survive_the_scene_wire() {
+        let (w, h) = (128u32, 128u32);
+        let pixels = qoi_pattern(w, h, |x, y| [(x / 2) as u8, (y / 2) as u8, 7, 255]);
+        let qoi = encode_qoi_rgba(&pixels, w, h).unwrap();
+        let bytes = record_inline_image(pixels.clone(), w, h);
+        let (format, len, mut resources) = single_inline_resource(&bytes);
+        assert_eq!(format, IMAGE_FORMAT_QOI);
+        assert_eq!(len, qoi.len());
+        assert!(len < pixels.len() / 2, "inline frame must shrink");
+        let decoded = crate::paint::scene_replay::decode_inline_images(&mut resources);
+        let img = decoded.values().next().expect("inline QOI decodes");
+        assert_eq!((img.width, img.height), (w, h));
+        assert_eq!(img.data.data(), pixels.as_slice());
+    }
+
+    #[test]
+    fn inline_noise_stays_raw_when_qoi_cannot_shrink_it() {
+        let (w, h) = (128u32, 128u32);
+        let pixels = noise_pixels(128 * 128 * 4);
+        let bytes = record_inline_image(pixels.clone(), w, h);
+        let (format, len, _) = single_inline_resource(&bytes);
+        assert_eq!(format, 0, "noise keeps the raw transport");
+        assert_eq!(len, pixels.len());
     }
 }

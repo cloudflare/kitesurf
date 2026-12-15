@@ -35,8 +35,10 @@ use crate::paint::scene_decode::{
     DecodedMaskMode, DecodedPaint, DecodedPathEl, DecodedTransform, SceneVisitor,
 };
 use crate::paint::scene_record::{
-    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
-    RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
+    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_FORMAT_QOI,
+    IMAGE_REF_HINT_BYTES, QOI_END_MARKER_BYTES, QOI_HEADER_BYTES, QOI_OP_DIFF, QOI_OP_LUMA,
+    QOI_OP_RGB, QOI_OP_RGBA, QOI_PAYLOAD_MASK, QOI_TAG_MASK, RBI_RESOURCE_KIND_FONT_DATA,
+    RBI_RESOURCE_KIND_IMAGE,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_record::{fx_hash_u64, MAX_PATTERN_DEPTH};
@@ -317,6 +319,16 @@ impl ResourceStore {
                     }
                     continue;
                 }
+                // `hash` covers the decoded pixels and the header dims, so a cached decode
+                // that still covers this mip target already holds this body's output.
+                if self
+                    .images
+                    .get(&hash)
+                    .is_some_and(|img| decode_covers(img, w, h, hint))
+                {
+                    self.pending_images.remove(&hash);
+                    continue;
+                }
                 if let Some(img) = decode_image_payload(w, h, format, hint, body.into()) {
                     self.insert_image(hash, img);
                     self.broken_images.remove(&hash);
@@ -489,7 +501,7 @@ pub(crate) fn missing_resources(store: &ResourceStore, scene_bytes: &[u8]) -> Ve
         }
     }
     for (hash, res) in &resources.by_hash {
-        if res.format == 0 {
+        if matches!(res.format, 0 | IMAGE_FORMAT_QOI) {
             continue;
         }
         match store.images.get(hash) {
@@ -569,38 +581,187 @@ fn mip_dims(header_w: u32, header_h: u32, hint_w: u32, hint_h: u32, ceiling: u32
 const DECODE_SRC_RGBA_BUDGET: u64 = 128 * 1024 * 1024;
 
 fn decoded_size_ok(w: u32, h: u32) -> bool {
-    (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
+    (w as u64) * (h as u64) <= DECODE_SRC_RGBA_BUDGET / 4
 }
 
-pub(crate) fn decode_image_payload(
+/// True when `bytes` starts with a QOI header for exactly `w`x`h` pixels.
+pub(crate) fn qoi_header_matches(bytes: &[u8], w: u32, h: u32) -> bool {
+    let Some((header, rest)) = bytes.split_first_chunk::<QOI_HEADER_BYTES>() else {
+        return false;
+    };
+    rest.len() >= QOI_END_MARKER_BYTES
+        && header.starts_with(b"qoif")
+        && u32::from_be_bytes([header[4], header[5], header[6], header[7]]) == w
+        && u32::from_be_bytes([header[8], header[9], header[10], header[11]]) == h
+}
+
+/// Decodes a QOI payload into RGBA8, rejecting anything that is not exactly `w`x`h` pixels.
+/// Every read is bounds-checked, so truncated or corrupt streams return `None` without panicking.
+#[inline(never)]
+pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) -> Option<Vec<u8>> {
+    let (header, rest) = bytes.split_first_chunk::<QOI_HEADER_BYTES>()?;
+    let (body, marker) = rest.split_last_chunk::<QOI_END_MARKER_BYTES>()?;
+    if !header.starts_with(b"qoif")
+        || u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != expected_w
+        || u32::from_be_bytes([header[8], header[9], header[10], header[11]]) != expected_h
+    {
+        return None;
+    }
+    let channels = header[12];
+    if !matches!(channels, 3 | 4) || marker != &[0, 0, 0, 0, 0, 0, 0, 1] {
+        return None;
+    }
+    let px_u64 = expected_w as u64 * expected_h as u64;
+    if px_u64 > DECODE_SRC_RGBA_BUDGET / 4 {
+        return None;
+    }
+    let px_count = px_u64 as usize;
+    let out_len = px_count * 4;
+    let mut out = vec![0u8; out_len];
+    let mut dst = out.as_chunks_mut::<4>().0;
+    let mut index = [0u32; 64];
+    let mut px = 0xff00_0000u32;
+    let mut body = body;
+    while !dst.is_empty() {
+        let Some((&b1, tail)) = body.split_first() else {
+            return None;
+        };
+        body = tail;
+        let mut count = 1usize;
+        match b1 {
+            QOI_OP_RGB => {
+                let Some((rgb, tail)) = body.split_first_chunk::<3>() else {
+                    return None;
+                };
+                body = tail;
+                px = (px & 0xff00_0000)
+                    | rgb[0] as u32
+                    | (rgb[1] as u32) << 8
+                    | (rgb[2] as u32) << 16;
+            }
+            QOI_OP_RGBA => {
+                if channels != 4 {
+                    return None;
+                }
+                let Some((rgba, tail)) = body.split_first_chunk::<4>() else {
+                    return None;
+                };
+                body = tail;
+                px = u32::from_le_bytes(*rgba);
+            }
+            _ => match b1 & QOI_TAG_MASK {
+                0 => px = index[((b1 & QOI_PAYLOAD_MASK) as usize) & 63],
+                QOI_OP_DIFF => {
+                    let dr = ((b1 >> 4) & 0x03).wrapping_sub(2);
+                    let dg = ((b1 >> 2) & 0x03).wrapping_sub(2);
+                    let db = (b1 & 0x03).wrapping_sub(2);
+                    let r = (px as u8).wrapping_add(dr);
+                    let g = ((px >> 8) as u8).wrapping_add(dg);
+                    let b = ((px >> 16) as u8).wrapping_add(db);
+                    px = (px & 0xff00_0000) | r as u32 | (g as u32) << 8 | (b as u32) << 16;
+                }
+                QOI_OP_LUMA => {
+                    let dg = (b1 & QOI_PAYLOAD_MASK).wrapping_sub(32);
+                    let Some((&b2, tail)) = body.split_first() else {
+                        return None;
+                    };
+                    body = tail;
+                    let r = (px as u8)
+                        .wrapping_add(dg)
+                        .wrapping_add((b2 >> 4).wrapping_sub(8));
+                    let g = ((px >> 8) as u8).wrapping_add(dg);
+                    let b = ((px >> 16) as u8)
+                        .wrapping_add(dg)
+                        .wrapping_add((b2 & 0x0f).wrapping_sub(8));
+                    px = (px & 0xff00_0000) | r as u32 | (g as u32) << 8 | (b as u32) << 16;
+                }
+                _ => count = (b1 & QOI_PAYLOAD_MASK) as usize + 1,
+            },
+        }
+        let r = px & 0xff;
+        let g = (px >> 8) & 0xff;
+        let b = (px >> 16) & 0xff;
+        let a = px >> 24;
+        index[((r * 3 + g * 5 + b * 7 + a * 11) as usize) & 63] = px;
+        if count == 1 {
+            let Some((slot, tail)) = dst.split_first_mut() else {
+                return None;
+            };
+            *slot = px.to_le_bytes();
+            dst = tail;
+        } else {
+            let take = count.min(dst.len());
+            let Some((head, tail)) = dst.split_at_mut_checked(take) else {
+                return None;
+            };
+            dst = tail;
+            let bytes = px.to_le_bytes();
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use core::arch::wasm32::{i32x4_splat, v128_store};
+                let chunks = take / 4;
+                let Some((bulk, rest)) = head.split_at_mut_checked(chunks * 4) else {
+                    return None;
+                };
+                let ptr = bulk.as_mut_ptr().cast::<u8>();
+                let slot = px;
+                let mut i = 0usize;
+                while i < chunks {
+                    // SAFETY: reading a local u32 value.
+                    let p = unsafe { core::ptr::read_volatile(&slot) };
+                    let v = i32x4_splat(p as i32);
+                    // SAFETY: i < chunks, so offset i*16 + 16 <= bulk byte len.
+                    unsafe { v128_store(ptr.add(i * 16).cast(), v) };
+                    i += 1;
+                }
+                if let Some((a, rest)) = rest.split_first_mut() {
+                    *a = bytes;
+                    if let Some((b, rest)) = rest.split_first_mut() {
+                        *b = bytes;
+                        if let Some((c, _)) = rest.split_first_mut() {
+                            *c = bytes;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                for slot in head {
+                    *slot = bytes;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decodes the heavyweight encoded formats off the QOI/raw dispatch path so their
+/// large shadow frame and unwind tables do not sit on every replay image decode.
+#[cold]
+#[inline(never)]
+fn decode_encoded_image_payload(
     w: u32,
     h: u32,
     format: u8,
     hint: (u32, u32),
-    bytes: Cow<'_, [u8]>,
-) -> Option<ImageData> {
-    let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
-        0 => {
-            if bytes.len() != (w as usize) * (h as usize) * 4 {
-                return None;
-            }
-            (bytes.into_owned(), w, h)
-        }
+    bytes: &[u8],
+) -> Option<(Vec<u8>, u32, u32)> {
+    match format {
         1 => {
             if !decoded_size_ok(w, h) {
                 return None;
             }
             let decoded =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
+                image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).ok()?;
             let rgba = decoded.to_rgba8();
             if rgba.width() != w || rgba.height() != h {
                 return None;
             }
-            (rgba.into_raw(), w, h)
+            Some((rgba.into_raw(), w, h))
         }
         2 => {
             {
-                let mut reader = image::ImageReader::new(Cursor::new(bytes.as_ref()));
+                let mut reader = image::ImageReader::new(Cursor::new(bytes));
                 match reader.with_guessed_format() {
                     Ok(r) => reader = r,
                     Err(e) => {
@@ -629,7 +790,7 @@ pub(crate) fn decode_image_payload(
                     }
                 }
             }
-            let decoded = image::load_from_memory(&bytes).ok()?;
+            let decoded = image::load_from_memory(bytes).ok()?;
             let (tw, th) = mip_dims(
                 decoded.width(),
                 decoded.height(),
@@ -644,9 +805,29 @@ pub(crate) fn decode_image_payload(
                 decoded
             };
             let (dw, dh) = (scaled.width(), scaled.height());
-            (scaled.into_rgba8().into_raw(), dw, dh)
+            Some((scaled.into_rgba8().into_raw(), dw, dh))
         }
-        _ => return None,
+        _ => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn decode_image_payload(
+    w: u32,
+    h: u32,
+    format: u8,
+    hint: (u32, u32),
+    bytes: Cow<'_, [u8]>,
+) -> Option<ImageData> {
+    let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
+        0 => {
+            if bytes.len() != (w as usize) * (h as usize) * 4 {
+                return None;
+            }
+            (bytes.into_owned(), w, h)
+        }
+        IMAGE_FORMAT_QOI => (decode_qoi_rgba(&bytes, w, h)?, w, h),
+        _ => decode_encoded_image_payload(w, h, format, hint, &bytes)?,
     };
     Some(ImageData {
         data: Blob::from(rgba),
@@ -659,7 +840,7 @@ pub(crate) fn decode_image_payload(
 
 /// Retained RGBA bytes an inline image will need, without decoding its pixels.
 fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
-    if !matches!(format, 0 | 1) {
+    if !matches!(format, 0 | 1 | IMAGE_FORMAT_QOI) {
         return None;
     }
     if format == 1 {
@@ -669,6 +850,9 @@ fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
         if dims != (w, h) {
             return None;
         }
+    }
+    if format == IMAGE_FORMAT_QOI && !qoi_header_matches(bytes, w, h) {
+        return None;
     }
     let len = usize::try_from(w)
         .ok()?
@@ -5930,6 +6114,51 @@ mod tests {
         batch.extend_from_slice(&hint.0.to_le_bytes());
         batch.extend_from_slice(&hint.1.to_le_bytes());
         batch
+    }
+
+    fn inline_image_batch(hash: u64, info: &crate::paint::scene_record::ImageInfo) -> Vec<u8> {
+        let body = info.wire_bytes.data();
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&1u32.to_le_bytes());
+        batch.push(RBI_RESOURCE_KIND_IMAGE);
+        batch.extend_from_slice(&hash.to_le_bytes());
+        batch.extend_from_slice(&((body.len() + 9) as u32).to_le_bytes());
+        batch.extend_from_slice(&info.width.to_le_bytes());
+        batch.extend_from_slice(&info.height.to_le_bytes());
+        batch.push(info.format);
+        batch.extend_from_slice(body);
+        batch
+    }
+
+    /// A hash covers the decoded pixels and the header dims, so a re-sent resource whose
+    /// decode is still cached must not be decoded again.
+    #[test]
+    fn repeated_image_batch_skips_a_cached_decode() {
+        let img = test_image(64);
+        let (_, drains) = record_scene(None, Some(&img));
+        let (hash, info) = &drains.images[0];
+        let mut store = ResourceStore::default();
+        let batch = inline_image_batch(*hash, info);
+        assert_eq!(
+            store.put_batch(&batch),
+            1,
+            "the first send must decode and store"
+        );
+        let cached = store.images.get(hash).expect("cached image");
+        let dims = (cached.width, cached.height);
+        assert_eq!(store.put_batch(&batch), 0, "a repeat must not decode again");
+        let again = store.images.get(hash).expect("cached image");
+        assert_eq!(
+            (again.width, again.height),
+            dims,
+            "the cached decode changed"
+        );
+
+        // Negative control: the same bytes under a new hash still decode and store, so a
+        // mutated canvas never reuses the old pixels.
+        let mut other = batch.clone();
+        other[5..13].copy_from_slice(&(*hash ^ 0x5555).to_le_bytes());
+        assert_eq!(store.put_batch(&other), 1, "a new hash must decode");
     }
 
     #[test]

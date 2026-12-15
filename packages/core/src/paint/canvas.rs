@@ -13,6 +13,51 @@ use wasm_bindgen::prelude::*;
 use crate::DomHandle;
 use crate::paint::canvas2d::ResolvedImage;
 
+/// Allocations one image decode may make: the RGBA output plus decoder state.
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest encoded image dimension accepted before the pixel-count cap rejects it.
+const MAX_DECODE_DIM: u32 = 4096;
+
+/// Decoded pixel cap (4096 × 2048 = 32 MiB RGBA8) that fits the isolate budget.
+const MAX_DECODE_PIXELS: u64 = 4096 * 2048;
+
+// Decodes encoded image bytes into `[rgba8..., width_le, height_le]` for the
+// page shim. Header dimensions are checked before decoding so a decode bomb
+// allocates no pixels; the 8-byte trailer avoids a second full-size Vec.
+#[cold]
+#[inline(never)]
+fn decode_image_bytes_inner(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_DECODE_DIM
+        || height > MAX_DECODE_DIM
+        || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
+    {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    if decoded.width() != width || decoded.height() != height {
+        return None;
+    }
+    let mut raw = decoded.into_rgba8().into_raw();
+    raw.extend_from_slice(&width.to_le_bytes());
+    raw.extend_from_slice(&height.to_le_bytes());
+    Some(raw)
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[wasm_bindgen(js_name = "setCanvasPixels")]
@@ -53,6 +98,11 @@ impl DomHandle {
         if let Ok(mut reg) = self.canvas2d.try_borrow_mut() {
             reg.release(node_id);
         }
+        if let Ok(mut reg) = self.webgl.try_borrow_mut() {
+            reg.release(node_id);
+        }
+        #[cfg(target_arch = "wasm32")]
+        crate::js::webgl_fastpath::release(node_id);
     }
 
     #[wasm_bindgen(
@@ -114,10 +164,14 @@ impl DomHandle {
         };
         let doc_cell = &self.doc;
         let node_handles = &self.node_handles;
-        // The ops come from the page realm, so a drawImage can name any node. Only an <img> is
-        // an image source: an <iframe> also holds a raster, its cross-origin child's frame.
+        // The ops come from the page realm, so a drawImage can name any node. Only an <img> or
+        // presented <canvas> (e.g. WebGL) is valid: an <iframe> holds a cross-origin child frame.
         let is_img = |el: &&blitz_dom::node::ElementData| {
             el.name.local.eq_ignore_ascii_case(&local_name!("img"))
+        };
+        let is_img_or_canvas = |el: &&blitz_dom::node::ElementData| {
+            el.name.local.eq_ignore_ascii_case(&local_name!("img"))
+                || el.name.local.eq_ignore_ascii_case(&local_name!("canvas"))
         };
         let mut resolve = |id: u32| -> Option<ResolvedImage> {
             let internal_id = node_handles.borrow().resolve(id)?;
@@ -140,7 +194,7 @@ impl DomHandle {
             }
             let doc = doc_cell.try_borrow().ok()?;
             let node = doc.get_node(internal_id)?;
-            let el = node.element_data().filter(is_img)?;
+            let el = node.element_data().filter(is_img_or_canvas)?;
             let img = el.raster_image_data()?;
             if img.encoded {
                 return None;
@@ -242,19 +296,54 @@ impl DomHandle {
         .unwrap_or_default()
     }
 
+    /// Decodes encoded image bytes into `[rgba8..., width_le, height_le]`, or empty on failure.
+    #[wasm_bindgen(js_name = "decodeImageBytes")]
+    #[inline(never)]
+    pub fn decode_image_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        panic::catch_unwind(panic::AssertUnwindSafe(|| decode_image_bytes_inner(bytes)))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
     #[wasm_bindgen(js_name = "canvasEncodePng")]
     pub fn canvas_encode_png(&self, node_id: u32) -> Vec<u8> {
         let mut reg = match self.canvas2d.try_borrow_mut() {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        panic::catch_unwind(panic::AssertUnwindSafe(|| reg.encode_png(node_id))).unwrap_or_default()
+        let png = panic::catch_unwind(panic::AssertUnwindSafe(|| reg.encode_png(node_id)))
+            .unwrap_or_default();
+        drop(reg);
+        if !png.is_empty() {
+            return png;
+        }
+        // A WebGL canvas has no 2D surface, so its framebuffer is the only exportable image.
+        self.encode_webgl_png(node_id)
+    }
+
+    // Separate from `canvas_encode_png` so wasm32 CFGStackify never sees two catch_unwind regions.
+    #[inline(never)]
+    fn encode_webgl_png(&self, node_id: u32) -> Vec<u8> {
+        let mut webgl = match self.webgl.try_borrow_mut() {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        panic::catch_unwind(panic::AssertUnwindSafe(|| webgl.encode_png(node_id)))
+            .unwrap_or_default()
     }
 
     #[wasm_bindgen(js_name = "canvasIsOriginClean")]
     pub fn canvas_is_origin_clean(&self, node_id: u32) -> bool {
-        match self.canvas2d.try_borrow() {
+        let clean_2d = match self.canvas2d.try_borrow() {
             Ok(reg) => reg.is_origin_clean(node_id),
+            Err(_) => false,
+        };
+        if !clean_2d {
+            return false;
+        }
+        match self.webgl.try_borrow() {
+            Ok(reg) => !reg.tainted.contains(&node_id),
             Err(_) => false,
         }
     }

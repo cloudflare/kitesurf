@@ -37,7 +37,10 @@ rust_library(
     edition = "2021",
     proc_macro_deps = ["@crates_hotpath__hotpath-macros-0.34.0//:hotpath_macros"],
     tags = ["manual"],
-    visibility = ["//packages/core:__pkg__"],
+    visibility = [
+        "//packages/core:__pkg__",
+        "//packages/webgl:__pkg__",
+    ],
     deps = [
         "@crates//:serde_json",
         "@crates//:wasm-bindgen",
@@ -105,6 +108,7 @@ _PLAIN_DATA = [
     "js-cases.mjs",
     "layout-cases.mjs",
     "remote.mjs",
+    "webgl-cases.mjs",
     "runner.mjs",
     "string-cases.mjs",
     "//packages/core/pkg:wasm_pkg",
@@ -184,6 +188,13 @@ _CASES = [
     "paint.scroll",
     "style.cascade",
     "style.inheritance",
+    "webgl.blur9",
+    "webgl.discard-clip",
+    "webgl.flat-fill",
+    "webgl.instanced",
+    "webgl.lit-sphere",
+    "webgl.overdraw-z",
+    "webgl.present-qoi",
 ]
 
 label_flag(

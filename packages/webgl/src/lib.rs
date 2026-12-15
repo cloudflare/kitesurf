@@ -1,0 +1,18 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Zero-dependency SIMD128 software WebGL 1 & WebGL 2 renderer.
+
+// The renderer is pure safe Rust: every SIMD path goes through the `core::arch` intrinsics'
+// safe wrappers, so no code may reintroduce `unsafe` here.
+#![forbid(unsafe_code)]
+
+pub mod cmd;
+pub mod draw_state;
+pub mod gl;
+pub mod math;
+pub mod raster;
+pub mod shader;
+pub mod target;
+pub mod texture;

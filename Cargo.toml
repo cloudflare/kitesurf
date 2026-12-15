@@ -22,6 +22,7 @@ members = [
   "packages/core",
   "packages/renderer-core",
   "packages/scene-host-wasm",
+  "packages/webgl",
   "scripts/wasm-bindgen",
 ]
 exclude = ["scripts/memprof-rewriter", "vendor/wasm-memprof/instrumentor"]

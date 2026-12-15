@@ -8,7 +8,7 @@
 // Opaque Blobs submit an empty body but keep their name and type.
 
 import type * as Idl from "./idl/types.generated.js";
-import { ksGlobal, ksGlobalByKey } from "./state.js";
+import { dom, ksGlobal, ksGlobalByKey } from "./state.js";
 import { finalizeInterface, idlInterfaceMeta } from "./webidl.js";
 
 export const fileInputFiles: Map<number, File[]> = new Map();
@@ -95,12 +95,14 @@ export function isKsFileList(v: unknown): v is KsFileList {
   return v instanceof KsFileList;
 }
 
-// Capture File and TextEncoder before page code can replace the globals.
+// Capture File, Blob and TextEncoder before page code can replace the globals.
 // The wrapper below keeps File's prototype chain, so native methods work.
 const NativeFile: typeof File = ksGlobal.File;
+const NativeBlob: typeof Blob = ksGlobal.Blob;
 const encoder: TextEncoder = new ksGlobal.TextEncoder();
 
 type BlobParts = ConstructorParameters<typeof Blob>[0];
+type BlobPart = NonNullable<BlobParts>[number];
 
 // Blob parts cross the page boundary as values with a dynamic iterator.
 const isIterable = (v: unknown): v is Iterable<unknown> =>
@@ -140,10 +142,33 @@ export function binaryString(u8: Uint8Array): string {
   return s;
 }
 
+interface BlobUnwrapBridge {
+  webglUnwrapBuffer?(value: unknown): Uint8Array | undefined;
+}
+
+// A Boa typed array reaches the Blob constructor as a proxy; unwrap its bytes so V8 does not
+// stringify it as "1,2,3,4".
+function unwrapBlobPart(part: BlobPart): BlobPart {
+  if (typeof part !== "object" || part === null) return part;
+  if (part instanceof ArrayBuffer || ArrayBuffer.isView(part)) return part;
+  if (part instanceof NativeBlob) return part;
+  const handle: unknown = dom;
+  if (typeof handle !== "object" || handle === null) return part;
+  const bridge = handle as BlobUnwrapBridge;
+  const unwrap = bridge.webglUnwrapBuffer;
+  if (typeof unwrap !== "function") return part;
+  try {
+    const bytes = unwrap.call(bridge, part);
+    return bytes instanceof Uint8Array ? bytes : part;
+  } catch {
+    return part;
+  }
+}
+
 // jsg checks blob parts with V8 IsArray(), which does not unwrap Boa's
 // lazy array proxies. Materialize them before passing them to jsg.
 function materializeParts(bits: BlobParts): BlobParts {
-  return Array.isArray(bits) ? Array.from(bits) : bits;
+  return Array.isArray(bits) ? Array.from(bits, unwrapBlobPart) : bits;
 }
 
 export class KsFile extends NativeFile {
@@ -329,7 +354,6 @@ Object.defineProperty(KsFileList, "name", { value: "FileList" });
 // Materialize bridged parts before calling the native Blob constructor.
 // KsBlob reuses NativeBlob.prototype so Blob methods stay visible and
 // native blobs keep their prototype identity when passed to the shim.
-const NativeBlob: typeof Blob = ksGlobal.Blob;
 function KsBlob(
   this: unknown,
   bits?: BlobParts,

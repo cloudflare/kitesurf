@@ -13,6 +13,7 @@ const config :Workerd.Config = (
         (name = "bridge-cases.mjs", esModule = embed "bridge-cases.mjs"),
         (name = "js-cases.mjs", esModule = embed "js-cases.mjs"),
         (name = "string-cases.mjs", esModule = embed "string-cases.mjs"),
+        (name = "webgl-cases.mjs", esModule = embed "webgl-cases.mjs"),
         (name = "core.js", esModule = embed "/kitesurf_core.glue.js"),
         (name = "core.wasm", wasm = embed "/kitesurf_core_bg.wasm"),
         (name = "article.html", text = embed "article.html"),

@@ -1,0 +1,60 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:executors.bzl", "RUST")
+load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests")
+
+exports_files(
+    ["Cargo.toml"],
+    visibility = ["//:__pkg__"],
+)
+
+# The software WebGL renderer that kitesurf-core paints `<canvas>` contexts through.
+# It has no dependencies, so it needs no crate universe: cargo resolves the path
+# dependency from the root workspace and `packages/core` names this target directly.
+[
+    rust_library(
+        name = name,
+        srcs = glob(["src/**/*.rs"]),
+        crate_name = "kitesurf_webgl",
+        crate_root = "src/lib.rs",
+        edition = "2021",
+        # The renderer's hot paths take the relaxed-SIMD cfg arms; only wasm32 has the feature.
+        rustc_flags = select({
+            "@platforms//cpu:wasm32": ["-Ctarget-feature=+relaxed-simd"],
+            "//conditions:default": [],
+        }) + (["--cfg=hotpath_wasm"] if profile else []),
+        tags = ["manual"] if profile else [],
+        visibility = ["//packages/core:__pkg__"],
+        deps = ["//scripts/hotpath:wasm_backend"] if profile else [],
+    )
+    for name, profile in [
+        ("kitesurf_webgl", False),
+        ("kitesurf_webgl_hotpath", True),
+    ]
+]
+
+rust_test(
+    name = "webgl_test",
+    crate = ":kitesurf_webgl",
+    exec_properties = RUST,
+)
+
+rust_test(
+    name = "webgl_scenes_test",
+    srcs = ["tests/scenes.rs"],
+    edition = "2021",
+    exec_properties = RUST,
+    deps = [":kitesurf_webgl"],
+)
+
+rust_comments_test(
+    name = "comments_test",
+    srcs = glob(["src/**/*.rs", "tests/**/*.rs"]),
+)
+
+rust_lint_tests(
+    targets = [
+        "kitesurf_webgl",
+        "webgl_scenes_test",
+        "webgl_test",
+    ],
+)

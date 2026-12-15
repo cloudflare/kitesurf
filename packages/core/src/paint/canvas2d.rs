@@ -1381,7 +1381,9 @@ struct ImageCacheEntry {
     last_used: u64,
 }
 
-const MAX_IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+// Keep cached premultiplied image sources small: each is a full RGBA plane, so
+// a page drawing many large images must not retain tens of MiB of copies.
+const MAX_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct CanvasRegistry {
@@ -1701,7 +1703,10 @@ impl CanvasRegistry {
                     // A context-less canvas has transparent pixels; share a 1×1
                     // transparent pixmap scaled to logical size so destructive
                     // composites cover the rect without a full-size allocation.
-                    Some("canvas") => match self.snapshot_canvas(src_id) {
+                    Some("canvas") => match self
+                        .snapshot_canvas(src_id)
+                        .or_else(|| self.resolve_image_pixmap(src_id, resolve_image))
+                    {
                         Some(src) => {
                             let size = pixmap_size(&src);
                             (src, size)
@@ -1849,6 +1854,7 @@ impl CanvasRegistry {
                     // fill style in place.
                     Some(r) if r.starts_with("canvas") => Some(
                         self.snapshot_canvas(src_id)
+                            .or_else(|| self.resolve_image_pixmap(src_id, resolve_image))
                             .unwrap_or_else(transparent_pixmap),
                     ),
                     _ => self.resolve_image_pixmap(src_id, resolve_image),
@@ -1960,6 +1966,19 @@ impl CanvasRegistry {
         }
         let rgba = surf.render_rgba();
         Some((surf.width, surf.height, Arc::new(rgba)))
+    }
+
+    /// Reads the live RGBA8 backing store of `node_id` without clearing its dirty flag.
+    pub fn read_rgba(&mut self, node_id: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let surf = self.surfaces.get_mut(&node_id)?;
+        if surf.width == 0 || surf.height == 0 {
+            return None;
+        }
+        let rgba = match &surf.verbatim_plane {
+            Some(plane) => plane.as_ref().clone(),
+            None => surf.render_rgba(),
+        };
+        Some((surf.width, surf.height, rgba))
     }
 
     pub fn encode_png(&mut self, node_id: u32) -> Vec<u8> {

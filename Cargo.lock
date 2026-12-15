@@ -1624,6 +1624,7 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "js-sys",
+ "kitesurf-webgl",
  "krilla",
  "kurbo",
  "linebender_resource_handle",
@@ -1669,6 +1670,10 @@ dependencies = [
  "anyhow",
  "wasm-bindgen-cli-support",
 ]
+
+[[package]]
+name = "kitesurf-webgl"
+version = "0.1.0"
 
 [[package]]
 name = "krilla"

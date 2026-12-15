@@ -1,0 +1,4753 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Render targets, FBO attachments, depth/stencil, blending, blit, and readPixels.
+
+use crate::math::Lane4;
+use crate::shader::ir::MAX_MRT_OUTPUTS;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use core::arch::wasm32::{i32x4_splat, u64x2, u64x2_extract_lane, v128_or};
+
+/// Largest supported render-target width or height.
+pub const MAX_TARGET_DIM: u32 = 4096;
+
+/// Largest buffer `read_pixels_typed` will allocate: the 32 MiB isolate memory cap.
+pub const MAX_READ_PIXELS_BYTES: usize = 32 * 1024 * 1024;
+
+/// `GL_INVALID_ENUM`, returned by `read_pixels_typed` for an unknown enum.
+pub const INVALID_ENUM: u32 = 0x0500;
+/// `GL_INVALID_VALUE`, returned by `read_pixels_typed` for impossible bounds.
+pub const INVALID_VALUE: u32 = 0x0501;
+/// `GL_INVALID_OPERATION`, returned by `read_pixels_typed` for a mismatched format/type.
+pub const INVALID_OPERATION: u32 = 0x0502;
+/// `GL_OUT_OF_MEMORY`, returned when a readback would exceed the byte budget.
+pub const OUT_OF_MEMORY: u32 = 0x0505;
+
+/// Client pixel formats `read_pixels_typed` accepts.
+const GL_RED: u32 = 0x1903;
+const GL_RG: u32 = 0x8227;
+const GL_RGB: u32 = 0x1907;
+const GL_RGBA: u32 = 0x1908;
+const GL_RED_INTEGER: u32 = 0x8D94;
+const GL_RG_INTEGER: u32 = 0x8228;
+const GL_RGB_INTEGER: u32 = 0x8D98;
+const GL_RGBA_INTEGER: u32 = 0x8D99;
+
+/// Client pixel types `read_pixels_typed` accepts.
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_FLOAT: u32 = 0x1406;
+const GL_HALF_FLOAT: u32 = 0x140B;
+const GL_HALF_FLOAT_OES: u32 = 0x8D61;
+const GL_UNSIGNED_INT: u32 = 0x1405;
+const GL_INT: u32 = 0x1404;
+
+// Row 0 of every plane is the TOP of the image (canvas/PNG top-down layout).
+// WebGL is Y-up: convert a GL row `gl_y` to a top-down row with
+// `y_top = height - 1 - gl_y`. Scissor, viewport, readPixels and blit rects
+// arrive in GL coordinates and are converted at this boundary.
+
+/// Integer pixel rectangle in top-down space unless documented as WebGL bottom-left space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Rect {
+    /// Overlapping region; empty when the rectangles do not touch.
+    pub fn intersect(self, other: Self) -> Self {
+        let x0 = i64::from(self.x).max(i64::from(other.x));
+        let y0 = i64::from(self.y).max(i64::from(other.y));
+        let x1 = (i64::from(self.x) + i64::from(self.w))
+            .min(i64::from(other.x) + i64::from(other.w));
+        let y1 = (i64::from(self.y) + i64::from(self.h))
+            .min(i64::from(other.y) + i64::from(other.h));
+        let max = i64::from(i32::MAX);
+        Self {
+            x: x0 as i32,
+            y: y0 as i32,
+            w: (x1 - x0).clamp(0, max) as i32,
+            h: (y1 - y0).clamp(0, max) as i32,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+/// Source or destination blend factor (`glBlendFunc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    SrcColor,
+    OneMinusSrcColor,
+    DstColor,
+    OneMinusDstColor,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    ConstantColor,
+    OneMinusConstantColor,
+    ConstantAlpha,
+    OneMinusConstantAlpha,
+    SrcAlphaSaturate,
+}
+
+impl BlendFactor {
+    pub fn from_gl(value: u32) -> Option<Self> {
+        Some(match value {
+            0x0000 => Self::Zero,
+            0x0001 => Self::One,
+            0x0300 => Self::SrcColor,
+            0x0301 => Self::OneMinusSrcColor,
+            0x0306 => Self::DstColor,
+            0x0307 => Self::OneMinusDstColor,
+            0x0302 => Self::SrcAlpha,
+            0x0303 => Self::OneMinusSrcAlpha,
+            0x0304 => Self::DstAlpha,
+            0x0305 => Self::OneMinusDstAlpha,
+            0x8001 => Self::ConstantColor,
+            0x8002 => Self::OneMinusConstantColor,
+            0x8003 => Self::ConstantAlpha,
+            0x8004 => Self::OneMinusConstantAlpha,
+            0x0308 => Self::SrcAlphaSaturate,
+            _ => return None,
+        })
+    }
+}
+
+/// Blend equation (`glBlendEquation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendEquation {
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+impl BlendEquation {
+    pub fn from_gl(value: u32) -> Option<Self> {
+        Some(match value {
+            0x8006 => Self::Add,
+            0x800A => Self::Subtract,
+            0x800B => Self::ReverseSubtract,
+            0x8007 => Self::Min,
+            0x8008 => Self::Max,
+            _ => return None,
+        })
+    }
+}
+
+/// Blend state for one draw buffer (WebGL 1 and 2 share this shape).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlendState {
+    pub enabled: bool,
+    pub src_rgb: BlendFactor,
+    pub dst_rgb: BlendFactor,
+    pub src_alpha: BlendFactor,
+    pub dst_alpha: BlendFactor,
+    pub eq_rgb: BlendEquation,
+    pub eq_alpha: BlendEquation,
+    pub constant_color: [f32; 4],
+}
+
+impl Default for BlendState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::Zero,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            eq_rgb: BlendEquation::Add,
+            eq_alpha: BlendEquation::Add,
+            constant_color: [0.0; 4],
+        }
+    }
+}
+
+#[inline(always)]
+fn invert_rgba(c: [f32; 4]) -> [f32; 4] {
+    core::array::from_fn(|i| 1.0 - c[i])
+}
+
+#[inline(always)]
+fn blend_factor(
+    factor: BlendFactor,
+    src: [f32; 4],
+    dst: [f32; 4],
+    constant: [f32; 4],
+) -> [f32; 4] {
+    match factor {
+        BlendFactor::Zero => [0.0; 4],
+        BlendFactor::One => [1.0; 4],
+        BlendFactor::SrcColor => src,
+        BlendFactor::OneMinusSrcColor => invert_rgba(src),
+        BlendFactor::DstColor => dst,
+        BlendFactor::OneMinusDstColor => invert_rgba(dst),
+        BlendFactor::SrcAlpha => [src[3]; 4],
+        BlendFactor::OneMinusSrcAlpha => [1.0 - src[3]; 4],
+        BlendFactor::DstAlpha => [dst[3]; 4],
+        BlendFactor::OneMinusDstAlpha => [1.0 - dst[3]; 4],
+        BlendFactor::ConstantColor => constant,
+        BlendFactor::OneMinusConstantColor => invert_rgba(constant),
+        BlendFactor::ConstantAlpha => [constant[3]; 4],
+        BlendFactor::OneMinusConstantAlpha => [1.0 - constant[3]; 4],
+        BlendFactor::SrcAlphaSaturate => {
+            let f = src[3].min(1.0 - dst[3]);
+            [f, f, f, 1.0]
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_equation(eq: BlendEquation, src: f32, dst: f32) -> f32 {
+    match eq {
+        BlendEquation::Add => src + dst,
+        BlendEquation::Subtract => src - dst,
+        BlendEquation::ReverseSubtract => dst - src,
+        BlendEquation::Min => src.min(dst),
+        BlendEquation::Max => src.max(dst),
+    }
+}
+
+/// Applies separate RGB/alpha blending; a disabled state returns `src` unchanged.
+#[inline(always)]
+pub fn blend_rgba(src: [f32; 4], dst: [f32; 4], state: &BlendState) -> [f32; 4] {
+    if !state.enabled {
+        return src;
+    }
+    // MIN/MAX ignore blend factors, so they collapse to one component-wise op.
+    if state.eq_rgb == BlendEquation::Min && state.eq_alpha == BlendEquation::Min {
+        return core::array::from_fn(|i| src[i].min(dst[i]));
+    }
+    if state.eq_rgb == BlendEquation::Max && state.eq_alpha == BlendEquation::Max {
+        return core::array::from_fn(|i| src[i].max(dst[i]));
+    }
+    if state.eq_rgb == BlendEquation::Add
+        && state.eq_alpha == BlendEquation::ReverseSubtract
+        && state.src_rgb == BlendFactor::SrcAlpha
+        && state.dst_rgb == BlendFactor::OneMinusSrcAlpha
+        && state.src_alpha == BlendFactor::One
+        && state.dst_alpha == BlendFactor::OneMinusSrcAlpha
+    {
+        let sa = src[3];
+        let inv = 1.0 - sa;
+        return [
+            src[0] * sa + dst[0] * inv,
+            src[1] * sa + dst[1] * inv,
+            src[2] * sa + dst[2] * inv,
+            dst[3] * inv - src[3] * 1.0,
+        ];
+    }
+    if state.eq_rgb != BlendEquation::Add || state.eq_alpha != BlendEquation::Add {
+        return blend_rgba_general(src, dst, state);
+    }
+    // Common Add modes skip the four factor matches; formulas mirror the general path.
+    let (sr, dr) = (state.src_rgb, state.dst_rgb);
+    let (sa_f, da_f) = (state.src_alpha, state.dst_alpha);
+    let sa = src[3];
+    let inv = 1.0 - sa;
+    if sr == BlendFactor::SrcAlpha
+        && dr == BlendFactor::OneMinusSrcAlpha
+        && sa_f == BlendFactor::SrcAlpha
+        && da_f == BlendFactor::OneMinusSrcAlpha
+    {
+        return [
+            src[0] * sa + dst[0] * inv,
+            src[1] * sa + dst[1] * inv,
+            src[2] * sa + dst[2] * inv,
+            src[3] * sa + dst[3] * inv,
+        ];
+    }
+    if sr == BlendFactor::SrcAlpha
+        && dr == BlendFactor::OneMinusSrcAlpha
+        && sa_f == BlendFactor::Zero
+        && da_f == BlendFactor::One
+    {
+        // Alpha `ZERO`/`ONE` keeps the destination alpha, including its signed zero.
+        return [
+            src[0] * sa + dst[0] * inv,
+            src[1] * sa + dst[1] * inv,
+            src[2] * sa + dst[2] * inv,
+            src[3] * 0.0 + dst[3] * 1.0,
+        ];
+    }
+    if sr == BlendFactor::One
+        && dr == BlendFactor::OneMinusSrcAlpha
+        && sa_f == BlendFactor::One
+        && da_f == BlendFactor::OneMinusSrcAlpha
+    {
+        return [
+            src[0] + dst[0] * inv,
+            src[1] + dst[1] * inv,
+            src[2] + dst[2] * inv,
+            src[3] + dst[3] * inv,
+        ];
+    }
+    if sr == BlendFactor::One
+        && dr == BlendFactor::One
+        && sa_f == BlendFactor::One
+        && da_f == BlendFactor::One
+    {
+        return [src[0] + dst[0], src[1] + dst[1], src[2] + dst[2], src[3] + dst[3]];
+    }
+    if sr == BlendFactor::SrcAlpha
+        && dr == BlendFactor::One
+        && sa_f == BlendFactor::SrcAlpha
+        && da_f == BlendFactor::One
+    {
+        return [
+            src[0] * sa + dst[0],
+            src[1] * sa + dst[1],
+            src[2] * sa + dst[2],
+            src[3] * sa + dst[3],
+        ];
+    }
+    if sr == BlendFactor::DstColor
+        && dr == BlendFactor::Zero
+        && sa_f == BlendFactor::DstColor
+        && da_f == BlendFactor::Zero
+    {
+        // The `dst * 0.0` term keeps negative-zero and NaN results bit-identical.
+        return [
+            src[0] * dst[0] + dst[0] * 0.0,
+            src[1] * dst[1] + dst[1] * 0.0,
+            src[2] * dst[2] + dst[2] * 0.0,
+            src[3] * dst[3] + dst[3] * 0.0,
+        ];
+    }
+    blend_rgba_general(src, dst, state)
+}
+
+/// General blend path; out of line so the Add fast paths stay small and inlinable.
+#[cold]
+#[inline(never)]
+fn blend_rgba_general(src: [f32; 4], dst: [f32; 4], state: &BlendState) -> [f32; 4] {
+    let sf = blend_factor(state.src_rgb, src, dst, state.constant_color);
+    let df = blend_factor(state.dst_rgb, src, dst, state.constant_color);
+    let saf = blend_factor(state.src_alpha, src, dst, state.constant_color);
+    let daf = blend_factor(state.dst_alpha, src, dst, state.constant_color);
+    // MIN/MAX ignore blend factors per the GL spec; other equations apply them.
+    let rgb_minmax = matches!(state.eq_rgb, BlendEquation::Min | BlendEquation::Max);
+    let rgb: [f32; 3] = core::array::from_fn(|i| {
+        let (s, d) =
+            if rgb_minmax { (src[i], dst[i]) } else { (src[i] * sf[i], dst[i] * df[i]) };
+        blend_equation(state.eq_rgb, s, d)
+    });
+    let alpha_minmax = matches!(state.eq_alpha, BlendEquation::Min | BlendEquation::Max);
+    let (s, d) = if alpha_minmax {
+        (src[3], dst[3])
+    } else {
+        (src[3] * saf[3], dst[3] * daf[3])
+    };
+    [rgb[0], rgb[1], rgb[2], blend_equation(state.eq_alpha, s, d)]
+}
+
+/// Depth/stencil comparison function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareFunc {
+    Never,
+    Less,
+    Equal,
+    Lequal,
+    Greater,
+    Notequal,
+    Gequal,
+    Always,
+}
+
+impl CompareFunc {
+    pub fn from_gl(value: u32) -> Option<Self> {
+        Some(match value {
+            0x0200 => Self::Never,
+            0x0201 => Self::Less,
+            0x0202 => Self::Equal,
+            0x0203 => Self::Lequal,
+            0x0204 => Self::Greater,
+            0x0205 => Self::Notequal,
+            0x0206 => Self::Gequal,
+            0x0207 => Self::Always,
+            _ => return None,
+        })
+    }
+
+    #[inline(always)]
+    pub fn test_f32(self, a: f32, b: f32) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Less => a < b,
+            Self::Equal => a == b,
+            Self::Lequal => a <= b,
+            Self::Greater => a > b,
+            Self::Notequal => a != b,
+            Self::Gequal => a >= b,
+            Self::Always => true,
+        }
+    }
+
+    #[inline(always)]
+    pub fn test_u8(self, a: u8, b: u8) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Less => a < b,
+            Self::Equal => a == b,
+            Self::Lequal => a <= b,
+            Self::Greater => a > b,
+            Self::Notequal => a != b,
+            Self::Gequal => a >= b,
+            Self::Always => true,
+        }
+    }
+}
+
+/// Stencil operation (`glStencilOp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StencilOp {
+    Keep,
+    Zero,
+    Replace,
+    Incr,
+    IncrWrap,
+    Decr,
+    DecrWrap,
+    Invert,
+}
+
+impl StencilOp {
+    pub fn from_gl(value: u32) -> Option<Self> {
+        Some(match value {
+            0x1E00 => Self::Keep,
+            0x0000 => Self::Zero,
+            0x1E01 => Self::Replace,
+            0x1E02 => Self::Incr,
+            0x8507 => Self::IncrWrap,
+            0x1E03 => Self::Decr,
+            0x8508 => Self::DecrWrap,
+            0x150A => Self::Invert,
+            _ => return None,
+        })
+    }
+
+    #[inline(always)]
+    pub fn apply(self, cur: u8, ref_val: u8) -> u8 {
+        match self {
+            Self::Keep => cur,
+            Self::Zero => 0,
+            Self::Replace => ref_val,
+            Self::Incr => cur.saturating_add(1),
+            Self::IncrWrap => cur.wrapping_add(1),
+            Self::Decr => cur.saturating_sub(1),
+            Self::DecrWrap => cur.wrapping_sub(1),
+            Self::Invert => !cur,
+        }
+    }
+}
+
+/// Per-face stencil configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StencilFace {
+    pub func: CompareFunc,
+    pub ref_val: u8,
+    pub read_mask: u8,
+    pub write_mask: u8,
+    pub fail: StencilOp,
+    pub zfail: StencilOp,
+    pub zpass: StencilOp,
+}
+
+impl Default for StencilFace {
+    fn default() -> Self {
+        Self {
+            func: CompareFunc::Always,
+            ref_val: 0,
+            read_mask: 0xFF,
+            write_mask: 0xFF,
+            fail: StencilOp::Keep,
+            zfail: StencilOp::Keep,
+            zpass: StencilOp::Keep,
+        }
+    }
+}
+
+/// Front/back stencil state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StencilState {
+    pub enabled: bool,
+    pub front: StencilFace,
+    pub back: StencilFace,
+}
+
+/// Stencil test: compare the masked reference against the masked buffer value.
+#[inline(always)]
+pub fn stencil_test(face: &StencilFace, buf_val: u8) -> bool {
+    face.func.test_u8(face.ref_val & face.read_mask, buf_val & face.read_mask)
+}
+
+/// Masked stencil write: bits outside `write_mask` are preserved.
+#[inline(always)]
+pub fn stencil_write(cur: u8, new_val: u8, write_mask: u8) -> u8 {
+    (cur & !write_mask) | (new_val & write_mask)
+}
+
+/// Depth test state (`glDepthFunc`, `glDepthMask`, `glDepthRange`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthState {
+    pub test_enabled: bool,
+    pub write_mask: bool,
+    pub func: CompareFunc,
+    pub range_near: f32,
+    pub range_far: f32,
+}
+
+impl Default for DepthState {
+    fn default() -> Self {
+        Self {
+            test_enabled: false,
+            write_mask: true,
+            func: CompareFunc::Less,
+            range_near: 0.0,
+            range_far: 1.0,
+        }
+    }
+}
+
+/// Converts a normalized `f32` channel to an 8-bit value with rounding.
+#[inline(always)]
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Exact linear -> sRGB transfer function (IEC 61966-2-1), unclamped.
+#[inline(always)]
+fn srgb_encode(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Rounds one linear channel to its sRGB-encoded byte, clamping the result.
+#[inline(always)]
+fn to_u8_srgb(v: f32) -> u8 {
+    to_u8(srgb_encode(v))
+}
+
+/// Packs linear RGBA into sRGB bytes: RGB encoded, alpha linear.
+#[cold]
+#[inline(never)]
+fn srgb_pack(rgba: [f32; 4]) -> [u8; 4] {
+    [to_u8_srgb(rgba[0]), to_u8_srgb(rgba[1]), to_u8_srgb(rgba[2]), to_u8(rgba[3])]
+}
+
+/// 256-entry IEEE sRGB -> linear table, built once on first use.
+static SRGB_TO_LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+
+/// Decodes one sRGB byte to linear light through the shared table.
+#[inline(always)]
+fn srgb_decode(b: u8) -> f32 {
+    let table = SRGB_TO_LINEAR.get_or_init(|| {
+        core::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    table[b as usize]
+}
+
+/// Number of `channels`-wide elements in a `w * h` plane, saturating on overflow.
+fn plane_len(w: u32, h: u32, channels: usize) -> usize {
+    (w as usize).saturating_mul(h as usize).saturating_mul(channels)
+}
+
+/// Rounds `value` up to the next multiple of `alignment` (at least 1).
+fn align_up(value: usize, alignment: usize) -> usize {
+    let alignment = alignment.max(1);
+    value.saturating_add(alignment - 1) / alignment * alignment
+}
+
+/// RGBA8 bytes of one color plane, either linear or sRGB-encoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgba8Bytes {
+    /// Packed RGBA bytes, four per texel, in target row order.
+    pub bytes: Vec<u8>,
+    /// True when `bytes` hold sRGB-encoded RGB; alpha stays linear in both encodings.
+    pub srgb: bool,
+}
+
+impl Rgba8Bytes {
+    /// Allocates a zeroed plane with the requested encoding.
+    pub fn new(width: u32, height: u32, srgb: bool) -> Self {
+        Self { bytes: vec![0; plane_len(width, height, 4)], srgb }
+    }
+
+    /// Packed RGBA bytes, in the order the target stores them.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Reallocates to `width` x `height`, keeping the encoding and zeroing the contents.
+    pub fn reset(&mut self, width: u32, height: u32) {
+        self.bytes.clear();
+        self.bytes.resize(plane_len(width, height, 4), 0);
+    }
+}
+
+impl core::ops::Deref for Rgba8Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl core::ops::DerefMut for Rgba8Bytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+/// One color attachment plane: normalized 8-bit, sRGB-encoded 8-bit, or unclamped f32 RGBA.
+#[derive(Clone, Debug)]
+pub enum ColorPlane {
+    Rgba8(Rgba8Bytes),
+    Rgba32F(Vec<f32>),
+}
+
+impl ColorPlane {
+    pub fn new_rgba8(w: u32, h: u32) -> Self {
+        Self::Rgba8(Rgba8Bytes::new(w, h, false))
+    }
+
+    pub fn new_srgb8_alpha8(w: u32, h: u32) -> Self {
+        Self::Rgba8(Rgba8Bytes::new(w, h, true))
+    }
+
+    pub fn new_rgba32f(w: u32, h: u32) -> Self {
+        Self::Rgba32F(vec![0.0; plane_len(w, h, 4)])
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::Rgba8(v) => v.len(),
+            Self::Rgba32F(v) => v.len() * core::mem::size_of::<f32>(),
+        }
+    }
+
+    /// Storage format of this plane.
+    pub fn format(&self) -> ColorFormat {
+        match self {
+            Self::Rgba8(px) if px.srgb => ColorFormat::Srgb8Alpha8,
+            Self::Rgba8(_) => ColorFormat::Rgba8,
+            Self::Rgba32F(_) => ColorFormat::Rgba32F,
+        }
+    }
+
+    #[inline(always)]
+    pub fn read_rgba(&self, pixel_idx: usize) -> [f32; 4] {
+        let base = pixel_idx * 4;
+        match self {
+            // An sRGB plane decodes RGB to linear light; alpha is always linear.
+            Self::Rgba8(px) if px.srgb => {
+                let Some(v) = px.bytes.get(base..base + 4) else { return [0.0; 4] };
+                let Some(v) = <&[u8; 4]>::try_from(v).ok() else { return [0.0; 4] };
+                [
+                    srgb_decode(v[0]),
+                    srgb_decode(v[1]),
+                    srgb_decode(v[2]),
+                    v[3] as f32 / 255.0,
+                ]
+            }
+            Self::Rgba8(px) => {
+                let Some(v) = px.bytes.get(base..base + 4) else { return [0.0; 4] };
+                let Some(v) = <&[u8; 4]>::try_from(v).ok() else { return [0.0; 4] };
+                [
+                    v[0] as f32 / 255.0,
+                    v[1] as f32 / 255.0,
+                    v[2] as f32 / 255.0,
+                    v[3] as f32 / 255.0,
+                ]
+            }
+            Self::Rgba32F(v) => {
+                let Some(v) = v.get(base..base + 4) else { return [0.0; 4] };
+                let Some(v) = <&[f32; 4]>::try_from(v).ok() else { return [0.0; 4] };
+                [v[0], v[1], v[2], v[3]]
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn write_rgba(&mut self, pixel_idx: usize, rgba: [f32; 4], color_mask: [bool; 4]) {
+        let base = pixel_idx * 4;
+        match self {
+            // Linear RGB is encoded to sRGB before it reaches an sRGB plane.
+            Self::Rgba8(px) if px.srgb => {
+                if color_mask == [true; 4] {
+                    let Some(dst) = px.bytes.get_mut(base..base + 4) else { return };
+                    for (slot, value) in dst.iter_mut().zip(srgb_pack(rgba)) {
+                        *slot = value;
+                    }
+                    return;
+                }
+                for (ch, enabled) in color_mask.into_iter().enumerate() {
+                    if enabled {
+                        if let Some(slot) = px.bytes.get_mut(base + ch) {
+                            *slot =
+                                if ch == 3 { to_u8(rgba[3]) } else { to_u8_srgb(rgba[ch]) };
+                        }
+                    }
+                }
+            }
+            Self::Rgba8(px) => {
+                if color_mask == [true; 4] {
+                    let packed = rgba.map(to_u8);
+                    let Some(dst) = px.bytes.get_mut(base..base + 4) else { return };
+                    for (slot, value) in dst.iter_mut().zip(packed) {
+                        *slot = value;
+                    }
+                    return;
+                }
+                for (ch, enabled) in color_mask.into_iter().enumerate() {
+                    if enabled {
+                        if let Some(slot) = px.bytes.get_mut(base + ch) {
+                            *slot = to_u8(rgba[ch]);
+                        }
+                    }
+                }
+            }
+            Self::Rgba32F(v) => {
+                if color_mask == [true; 4] {
+                    let Some(dst) = v.get_mut(base..base + 4) else { return };
+                    for (slot, value) in dst.iter_mut().zip(rgba) {
+                        *slot = value;
+                    }
+                    return;
+                }
+                for (ch, enabled) in color_mask.into_iter().enumerate() {
+                    if enabled {
+                        if let Some(slot) = v.get_mut(base + ch) {
+                            *slot = rgba[ch];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Storage format of one color attachment plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorFormat {
+    Rgba8,
+    /// sRGB-encoded RGB with linear alpha, stored as 4 bytes per texel.
+    Srgb8Alpha8,
+    Rgba32F,
+}
+
+impl ColorFormat {
+    /// True for unclamped 32-bit float storage.
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::Rgba32F)
+    }
+
+    /// Bytes per texel of one color plane.
+    pub fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::Srgb8Alpha8 => 4,
+            Self::Rgba32F => 16,
+        }
+    }
+
+    fn allocate(self, width: u32, height: u32) -> ColorPlane {
+        match self {
+            Self::Rgba8 => ColorPlane::new_rgba8(width, height),
+            Self::Srgb8Alpha8 => ColorPlane::new_srgb8_alpha8(width, height),
+            Self::Rgba32F => ColorPlane::new_rgba32f(width, height),
+        }
+    }
+}
+
+/// Edge length, in pixels, of one tile in the clean-plane bitset.
+pub const TILE_CLEAN_SIZE: usize = 32;
+
+/// Per-plane 32x32 grid bitsets: a set bit means every pixel of that tile equals the
+/// stored clear value, so a tile load can fill from it without reading the plane.
+/// Any plane mutation must clear the bits of the tiles it touches.
+#[derive(Clone, Debug, Default)]
+pub struct TileClean {
+    tiles_x: usize,
+    tiles_y: usize,
+    color0: Vec<u64>,
+    color0_val: [u8; 4],
+    depth: Vec<u64>,
+    depth_val: f32,
+    stencil: Vec<u64>,
+    stencil_val: u8,
+    /// True while a whole-plane depth clear has not yet written the backing plane.
+    depth_deferred: bool,
+    /// True while a whole-plane stencil clear has not yet written the backing plane.
+    stencil_deferred: bool,
+}
+
+impl TileClean {
+    fn grid(width: u32, height: u32) -> (usize, usize) {
+        let tiles_x = (width as usize).div_ceil(TILE_CLEAN_SIZE);
+        let tiles_y = (height as usize).div_ceil(TILE_CLEAN_SIZE);
+        (tiles_x, tiles_y)
+    }
+
+    fn words(tiles_x: usize, tiles_y: usize) -> usize {
+        tiles_x.saturating_mul(tiles_y).div_ceil(64)
+    }
+
+    /// Rebuilds the bitset for a fresh target: each allocated plane holds its clear value.
+    fn reset(&mut self, width: u32, height: u32, color0: bool, depth: bool, stencil: bool) {
+        *self = Self::fresh(width, height, color0, depth, stencil);
+    }
+
+    /// The bitset for a fresh target: each allocated plane holds its clear value.
+    fn fresh(width: u32, height: u32, color0: bool, depth: bool, stencil: bool) -> Self {
+        let (tiles_x, tiles_y) = Self::grid(width, height);
+        let words = Self::words(tiles_x, tiles_y);
+        Self {
+            tiles_x,
+            tiles_y,
+            color0: Self::bits(words, color0),
+            color0_val: [0; 4],
+            depth: Self::bits(words, depth),
+            depth_val: 1.0,
+            stencil: Self::bits(words, stencil),
+            stencil_val: 0,
+            depth_deferred: false,
+            stencil_deferred: false,
+        }
+    }
+
+    fn bits(words: usize, clean: bool) -> Vec<u64> {
+        if clean { vec![!0u64; words] } else { Vec::new() }
+    }
+
+    fn assign(bits: &mut Vec<u64>, words: usize, clean: bool) {
+        bits.clear();
+        if clean {
+            bits.resize(words, !0u64);
+        }
+    }
+
+    /// Marks every color tile clean at `val`, after a whole-plane clear.
+    fn set_color0_all(&mut self, width: u32, height: u32, val: [u8; 4]) {
+        let (tiles_x, tiles_y) = Self::grid(width, height);
+        self.tiles_x = tiles_x;
+        self.tiles_y = tiles_y;
+        self.color0_val = val;
+        Self::assign(&mut self.color0, Self::words(tiles_x, tiles_y), true);
+    }
+
+    /// Marks every depth tile clean at `val` (clamped to 0..1), after a whole-plane clear.
+    fn set_depth_all(&mut self, width: u32, height: u32, val: f32) {
+        let (tiles_x, tiles_y) = Self::grid(width, height);
+        self.tiles_x = tiles_x;
+        self.tiles_y = tiles_y;
+        self.depth_val = val.clamp(0.0, 1.0);
+        Self::assign(&mut self.depth, Self::words(tiles_x, tiles_y), true);
+    }
+
+    /// Marks every stencil tile clean at `val`, after a whole-plane clear.
+    fn set_stencil_all(&mut self, width: u32, height: u32, val: u8) {
+        let (tiles_x, tiles_y) = Self::grid(width, height);
+        self.tiles_x = tiles_x;
+        self.tiles_y = tiles_y;
+        self.stencil_val = val;
+        Self::assign(&mut self.stencil, Self::words(tiles_x, tiles_y), true);
+    }
+
+    fn get(bits: &[u64], tiles_x: usize, tx: usize, ty: usize) -> bool {
+        let index = ty.saturating_mul(tiles_x).saturating_add(tx);
+        bits.get(index / 64).is_some_and(|word| (word >> (index % 64)) & 1 != 0)
+    }
+
+    /// True when the grid tile at (`tx`, `ty`) still equals the color clear value.
+    pub fn is_color0_tile_clean(&self, tx: usize, ty: usize) -> bool {
+        Self::get(&self.color0, self.tiles_x, tx, ty)
+    }
+
+    /// True when the grid tile at (`tx`, `ty`) still equals the depth clear value.
+    pub fn is_depth_tile_clean(&self, tx: usize, ty: usize) -> bool {
+        Self::get(&self.depth, self.tiles_x, tx, ty)
+    }
+
+    /// True when the grid tile at (`tx`, `ty`) still equals the stencil clear value.
+    pub fn is_stencil_tile_clean(&self, tx: usize, ty: usize) -> bool {
+        Self::get(&self.stencil, self.tiles_x, tx, ty)
+    }
+
+    fn mark(bits: &mut [u64], tiles_x: usize, tiles_y: usize, rect: Rect) {
+        if tiles_x == 0 || tiles_y == 0 || rect.is_empty() {
+            return;
+        }
+        let tx0 = (rect.x.max(0) as usize) / TILE_CLEAN_SIZE;
+        let ty0 = (rect.y.max(0) as usize) / TILE_CLEAN_SIZE;
+        let tx1 = (((rect.x + rect.w).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
+        let ty1 = (((rect.y + rect.h).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
+        let tx1 = tx1.min(tiles_x - 1);
+        let ty1 = ty1.min(tiles_y - 1);
+        if tx0 > tx1 || ty0 > ty1 {
+            return;
+        }
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let index = ty * tiles_x + tx;
+                if let Some(word) = bits.get_mut(index / 64) {
+                    *word &= !(1u64 << (index % 64));
+                }
+            }
+        }
+    }
+
+    /// Records that the pixel rectangle no longer holds the plane's clear value.
+    pub fn mark_color0_dirty(&mut self, rect: Rect) {
+        Self::mark(&mut self.color0, self.tiles_x, self.tiles_y, rect);
+    }
+
+    /// Records that the pixel rectangle no longer holds the plane's clear value.
+    pub fn mark_depth_dirty(&mut self, rect: Rect) {
+        Self::mark(&mut self.depth, self.tiles_x, self.tiles_y, rect);
+    }
+
+    /// Records that the pixel rectangle no longer holds the plane's clear value.
+    pub fn mark_stencil_dirty(&mut self, rect: Rect) {
+        Self::mark(&mut self.stencil, self.tiles_x, self.tiles_y, rect);
+    }
+
+    fn invalidate_color0(&mut self) {
+        self.color0.fill(0);
+    }
+
+    fn invalidate_depth(&mut self) {
+        self.depth.fill(0);
+    }
+
+    fn invalidate_stencil(&mut self) {
+        self.stencil.fill(0);
+    }
+
+    fn invalidate_all(&mut self) {
+        self.invalidate_color0();
+        self.invalidate_depth();
+        self.invalidate_stencil();
+    }
+}
+
+/// One 8x8 Hi-Z depth block: 16 f32 bounds as four quads so copies vectorize.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+struct HzBlock([Lane4; 4]);
+
+impl HzBlock {
+    #[inline(always)]
+    fn splat(value: f32) -> Self { Self([Lane4::splat_f32(value); 4]) }
+
+    #[inline(always)]
+    fn from_f32s(v: [f32; 16]) -> Self {
+        let [a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3] = v;
+        Self([
+            Lane4::from_f32s(a0, a1, a2, a3),
+            Lane4::from_f32s(b0, b1, b2, b3),
+            Lane4::from_f32s(c0, c1, c2, c3),
+            Lane4::from_f32s(d0, d1, d2, d3),
+        ])
+    }
+
+    #[inline(always)]
+    fn to_f32s(self) -> [f32; 16] {
+        let a = self.0[0].to_f32s();
+        let b = self.0[1].to_f32s();
+        let c = self.0[2].to_f32s();
+        let d = self.0[3].to_f32s();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
+            d[2], d[3],
+        ]
+    }
+}
+
+/// Off-screen framebuffer with up to `MAX_MRT_OUTPUTS` color planes, depth and stencil.
+#[derive(Clone, Debug)]
+pub struct RenderTarget {
+    pub width: u32,
+    pub height: u32,
+    /// Color attachments; slot 0 is the primary plane and is always allocated.
+    pub colors: [Option<ColorPlane>; MAX_MRT_OUTPUTS],
+    pub depth: Option<Vec<f32>>,
+    pub stencil: Option<Vec<u8>>,
+    /// Which grid tiles of each plane still equal a clear value.
+    pub clean: TileClean,
+    /// Per-frame dirty bitset on the same 32x32 grid: a set bit means the frame wrote
+    /// that tile, so a host can upload only the bounding rectangle.
+    frame_dirty: Vec<u64>,
+    /// Persistent conservative max depth per 8x8 block of each 32x32 grid tile.
+    hiz_blocks: Vec<HzBlock>,
+    /// Bit `i` set when `hiz_blocks[i]` bounds every depth pixel of tile `i`.
+    hiz_valid: Vec<u64>,
+}
+
+impl RenderTarget {
+    /// Zero-sized target with no planes, used as a placeholder for an incomplete FBO.
+    pub(crate) fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            colors: core::array::from_fn(|_| None),
+            depth: None,
+            stencil: None,
+            clean: TileClean::default(),
+            frame_dirty: Vec::new(),
+            hiz_blocks: Vec::new(),
+            hiz_valid: Vec::new(),
+        }
+    }
+
+    /// Fresh Hi-Z storage: every block bound is the depth clear value `1.0`.
+    fn hiz_fresh(width: u32, height: u32) -> (Vec<HzBlock>, Vec<u64>) {
+        let (tiles_x, tiles_y) = TileClean::grid(width, height);
+        let blocks = vec![HzBlock::splat(1.0); tiles_x * tiles_y];
+        let valid = vec![!0u64; TileClean::words(tiles_x, tiles_y)];
+        (blocks, valid)
+    }
+
+    /// No Hi-Z storage, for a target that allocated no depth plane.
+    fn hiz_none() -> (Vec<HzBlock>, Vec<u64>) {
+        (Vec::new(), Vec::new())
+    }
+
+    /// Marks every grid tile's Hi-Z bound as the whole-plane clear value.
+    fn set_hiz_all(&mut self, value: f32) {
+        self.hiz_valid.fill(!0);
+        self.hiz_blocks.fill(HzBlock::splat(value));
+    }
+
+    /// Allocates a target, rejecting either dimension above `MAX_TARGET_DIM` (0x0 allowed).
+    pub fn new(
+        width: u32,
+        height: u32,
+        has_depth: bool,
+        has_stencil: bool,
+    ) -> Result<Self, &'static str> {
+        if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
+            return Err("render target dimensions exceed MAX_TARGET_DIM");
+        }
+        let count = plane_len(width, height, 1);
+        let mut colors: [Option<ColorPlane>; MAX_MRT_OUTPUTS] =
+            core::array::from_fn(|_| None);
+        colors[0] = Some(ColorPlane::new_rgba8(width, height));
+        let mut clean = TileClean::default();
+        clean.reset(width, height, true, has_depth, has_stencil);
+        let frame_dirty = vec![!0u64; Self::frame_dirty_words(width, height)];
+        let (hiz_blocks, hiz_valid) =
+            if has_depth { Self::hiz_fresh(width, height) } else { Self::hiz_none() };
+        Ok(Self {
+            width,
+            height,
+            colors,
+            depth: if has_depth { Some(vec![1.0; count]) } else { None },
+            stencil: if has_stencil { Some(vec![0; count]) } else { None },
+            clean,
+            frame_dirty,
+            hiz_blocks,
+            hiz_valid,
+        })
+    }
+
+    /// Allocates `formats.len()` color planes with the exact per-attachment storage format.
+    /// An empty slice allocates a depth/stencil-only target, as a depth-only FBO needs.
+    pub fn with_colors(
+        width: u32,
+        height: u32,
+        formats: &[ColorFormat],
+        has_depth: bool,
+        has_stencil: bool,
+    ) -> Result<Self, &'static str> {
+        if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
+            return Err("render target dimensions exceed MAX_TARGET_DIM");
+        }
+        if formats.len() > MAX_MRT_OUTPUTS {
+            return Err("render target has too many color planes");
+        }
+        let colors: [Option<ColorPlane>; MAX_MRT_OUTPUTS] =
+            core::array::from_fn(|i| formats.get(i).map(|f| f.allocate(width, height)));
+        let count = plane_len(width, height, 1);
+        let color0 = matches!(formats.first(), Some(ColorFormat::Rgba8));
+        let frame_dirty = vec![!0u64; Self::frame_dirty_words(width, height)];
+        let (hiz_blocks, hiz_valid) =
+            if has_depth { Self::hiz_fresh(width, height) } else { Self::hiz_none() };
+        Ok(Self {
+            width,
+            height,
+            colors,
+            depth: if has_depth { Some(vec![1.0; count]) } else { None },
+            stencil: if has_stencil { Some(vec![0; count]) } else { None },
+            clean: TileClean::fresh(width, height, color0, has_depth, has_stencil),
+            frame_dirty,
+            hiz_blocks,
+            hiz_valid,
+        })
+    }
+
+    /// Reallocates every existing plane at the new size; contents are reset.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), &'static str> {
+        if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
+            return Err("render target dimensions exceed MAX_TARGET_DIM");
+        }
+        if width == self.width && height == self.height {
+            return Ok(());
+        }
+        for slot in &mut self.colors {
+            let Some(plane) = slot else { continue };
+            let format = plane.format();
+            *plane = format.allocate(width, height);
+        }
+        let count = plane_len(width, height, 1);
+        if self.depth.is_some() {
+            self.depth = Some(vec![1.0; count]);
+        }
+        if self.stencil.is_some() {
+            self.stencil = Some(vec![0; count]);
+        }
+        self.width = width;
+        self.height = height;
+        let color0 = matches!(self.colors.first(), Some(Some(ColorPlane::Rgba8(px))) if !px.srgb);
+        self.clean.reset(width, height, color0, self.depth.is_some(), self.stencil.is_some());
+        self.frame_dirty.clear();
+        self.frame_dirty.resize(Self::frame_dirty_words(width, height), !0u64);
+        let (hiz_blocks, hiz_valid) = if self.depth.is_some() {
+            Self::hiz_fresh(width, height)
+        } else {
+            Self::hiz_none()
+        };
+        self.hiz_blocks = hiz_blocks;
+        self.hiz_valid = hiz_valid;
+        Ok(())
+    }
+
+    /// Bytes retained by all color, depth and stencil planes.
+    pub fn byte_size(&self) -> usize {
+        let colors: usize =
+            self.colors.iter().flatten().map(ColorPlane::byte_size).sum();
+        let depth = self.depth.as_ref().map_or(0, |d| d.len() * 4);
+        let stencil = self.stencil.as_ref().map_or(0, Vec::len);
+        colors + depth + stencil
+    }
+
+    /// True when the 32x32 grid tile at (`tx`, `ty`) still equals the color clear value.
+    pub fn is_color0_tile_clean(&self, tx: usize, ty: usize) -> bool {
+        self.clean.is_color0_tile_clean(tx, ty)
+    }
+
+    /// The packed linear RGBA8 value every clean color tile holds.
+    pub fn clear_color0_val(&self) -> [u8; 4] {
+        self.clean.color0_val
+    }
+
+    /// True when the 32x32 grid tile at (`tx`, `ty`) still equals the depth clear value.
+    pub fn is_depth_tile_clean(&self, tx: usize, ty: usize) -> bool {
+        self.clean.is_depth_tile_clean(tx, ty)
+    }
+
+    /// The depth value every clean depth tile holds.
+    pub fn clear_depth_val(&self) -> f32 {
+        self.clean.depth_val
+    }
+
+    /// Conservative max depth per 8x8 block of the 32x32 grid tile at (`tx`, `ty`), or
+    /// `None` when no trustworthy bound is known. A clean tile holds exactly the clear value.
+    pub(crate) fn tile_hiz_max(&self, tx: usize, ty: usize) -> Option<[f32; 16]> {
+        if self.is_depth_tile_clean(tx, ty) {
+            return Some(HzBlock::splat(self.clear_depth_val()).to_f32s());
+        }
+        let (tiles_x, _) = TileClean::grid(self.width, self.height);
+        let index = ty.checked_mul(tiles_x)?.checked_add(tx)?;
+        let word = *self.hiz_valid.get(index / 64)?;
+        if (word >> (index % 64)) & 1 == 0 {
+            return None;
+        }
+        self.hiz_blocks.get(index).map(|block| block.to_f32s())
+    }
+
+    /// Stores a bound that covers every depth pixel of grid tile (`tx`, `ty`) and marks it valid.
+    pub(crate) fn set_tile_hiz_max(&mut self, tx: usize, ty: usize, blocks: [f32; 16]) {
+        let (tiles_x, _) = TileClean::grid(self.width, self.height);
+        let Some(index) = ty.checked_mul(tiles_x).and_then(|i| i.checked_add(tx)) else {
+            return;
+        };
+        let Some(slot) = self.hiz_blocks.get_mut(index) else { return };
+        *slot = HzBlock::from_f32s(blocks);
+        if let Some(word) = self.hiz_valid.get_mut(index / 64) {
+            *word |= 1u64 << (index % 64);
+        }
+    }
+
+    /// Drops the bound for grid tile (`tx`, `ty`), after a draw that could raise its depth.
+    pub(crate) fn invalidate_tile_hiz(&mut self, tx: usize, ty: usize) {
+        let (tiles_x, tiles_y) = TileClean::grid(self.width, self.height);
+        let Some(index) = ty.checked_mul(tiles_x).and_then(|i| i.checked_add(tx)) else {
+            return;
+        };
+        if index >= tiles_x.saturating_mul(tiles_y) {
+            return;
+        }
+        if let Some(word) = self.hiz_valid.get_mut(index / 64) {
+            *word &= !(1u64 << (index % 64));
+        }
+    }
+
+    /// Drops every tile bound, after a mutation that can change depth arbitrarily.
+    pub(crate) fn invalidate_hiz(&mut self) {
+        self.hiz_valid.fill(0);
+    }
+
+    /// True when the 32x32 grid tile at (`tx`, `ty`) still equals the stencil clear value.
+    pub fn is_stencil_tile_clean(&self, tx: usize, ty: usize) -> bool {
+        self.clean.is_stencil_tile_clean(tx, ty)
+    }
+
+    /// The stencil value every clean stencil tile holds.
+    pub fn clear_stencil_val(&self) -> u8 {
+        self.clean.stencil_val
+    }
+
+    /// True while a whole-plane depth clear still has not written the backing plane.
+    pub fn is_depth_deferred(&self) -> bool {
+        self.clean.depth_deferred
+    }
+
+    /// True while a whole-plane stencil clear still has not written the backing plane.
+    pub fn is_stencil_deferred(&self) -> bool {
+        self.clean.stencil_deferred
+    }
+
+    /// Forgets every clean tile, after a mutation that is not a whole-plane clear.
+    pub fn invalidate_all_clean(&mut self) {
+        self.materialize_all();
+        self.clean.invalidate_all();
+        self.invalidate_hiz();
+    }
+
+    /// Writes the deferred depth clear value into every tile that is still clean.
+    /// Tiles a draw already stored hold valid backing rows, so only clean ones are filled.
+    pub fn materialize_depth(&mut self) {
+        if !self.clean.depth_deferred {
+            return;
+        }
+        let value = self.clean.depth_val;
+        let (w, h) = (self.width, self.height);
+        let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
+        let clean = &self.clean.depth;
+        if let Some(buf) = self.depth.as_mut() {
+            fill_clean_tiles(buf, w, h, tiles_x, tiles_y, clean, value);
+        }
+        self.clean.depth_deferred = false;
+    }
+
+    /// Writes the deferred stencil clear value into every tile that is still clean.
+    pub fn materialize_stencil(&mut self) {
+        if !self.clean.stencil_deferred {
+            return;
+        }
+        let value = self.clean.stencil_val;
+        let (w, h) = (self.width, self.height);
+        let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
+        let clean = &self.clean.stencil;
+        if let Some(buf) = self.stencil.as_mut() {
+            fill_clean_tiles(buf, w, h, tiles_x, tiles_y, clean, value);
+        }
+        self.clean.stencil_deferred = false;
+    }
+
+    /// Materializes both deferred scalar planes.
+    pub fn materialize_all(&mut self) {
+        self.materialize_depth();
+        self.materialize_stencil();
+    }
+
+    /// Fills the clean depth tiles a pixel rect touches, before a read or a store.
+    pub fn materialize_depth_rect(&mut self, rect: Rect) {
+        if !self.clean.depth_deferred {
+            return;
+        }
+        let value = self.clean.depth_val;
+        let (w, h) = (self.width, self.height);
+        let clean = &self.clean.depth;
+        let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
+        if let Some(buf) = self.depth.as_mut() {
+            fill_clean_tiles_in_rect(buf, w, h, tiles_x, tiles_y, clean, rect, value);
+        }
+    }
+
+    /// Fills the clean stencil tiles a pixel rect touches, before a read or a store.
+    pub fn materialize_stencil_rect(&mut self, rect: Rect) {
+        if !self.clean.stencil_deferred {
+            return;
+        }
+        let value = self.clean.stencil_val;
+        let (w, h) = (self.width, self.height);
+        let clean = &self.clean.stencil;
+        let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
+        if let Some(buf) = self.stencil.as_mut() {
+            fill_clean_tiles_in_rect(buf, w, h, tiles_x, tiles_y, clean, rect, value);
+        }
+    }
+
+    /// Records that `rect` no longer holds the color clear value.
+    pub fn mark_color0_dirty(&mut self, rect: Rect) {
+        self.clean.mark_color0_dirty(rect);
+        self.mark_frame_dirty(rect);
+    }
+
+    /// Records that `rect` no longer holds the depth clear value.
+    pub fn mark_depth_dirty(&mut self, rect: Rect) {
+        self.clean.mark_depth_dirty(rect);
+    }
+
+    /// Records that `rect` no longer holds the stencil clear value.
+    pub fn mark_stencil_dirty(&mut self, rect: Rect) {
+        self.clean.mark_stencil_dirty(rect);
+    }
+
+    /// Words in the per-frame dirty bitset for a `width` x `height` target.
+    fn frame_dirty_words(width: u32, height: u32) -> usize {
+        let (tiles_x, tiles_y) = TileClean::grid(width, height);
+        TileClean::words(tiles_x, tiles_y)
+    }
+
+    /// Marks every 32x32 tile the top-down `rect` touches as written this frame.
+    pub fn mark_frame_dirty(&mut self, rect: Rect) {
+        self.mark_frame_dirty_xywh(rect.x, rect.y, rect.w, rect.h);
+    }
+
+    /// Marks every tile a top-down `(x, y, w, h)` rect touches; scalar args avoid an ABI slot.
+    fn mark_frame_dirty_xywh(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        let (tiles_x, tiles_y) = TileClean::grid(self.width, self.height);
+        if tiles_x == 0 || tiles_y == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        let tx0 = (x.max(0) as usize) / TILE_CLEAN_SIZE;
+        let ty0 = (y.max(0) as usize) / TILE_CLEAN_SIZE;
+        let tx1 = (((x + w).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
+        let ty1 = (((y + h).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
+        let tx1 = tx1.min(tiles_x - 1);
+        let ty1 = ty1.min(tiles_y - 1);
+        if tx0 > tx1 || ty0 > ty1 {
+            return;
+        }
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let index = ty * tiles_x + tx;
+                if let Some(word) = self.frame_dirty.get_mut(index / 64) {
+                    *word |= 1u64 << (index % 64);
+                }
+            }
+        }
+    }
+
+    /// Marks every tile dirty, for a mutation that can touch the whole plane.
+    pub fn mark_frame_dirty_all(&mut self) {
+        self.frame_dirty.fill(!0u64);
+    }
+
+    /// Resets the per-frame dirty bitset after the frame's writes were consumed.
+    pub fn clear_frame_dirty_tiles(&mut self) {
+        self.frame_dirty.fill(0);
+    }
+
+    /// Top-down `[x, y, w, h]` enclosing every dirty 32x32 tile, or `None` when none is set.
+    pub fn frame_dirty_rect(&self) -> Option<[u32; 4]> {
+        let (tiles_x, tiles_y) = TileClean::grid(self.width, self.height);
+        if tiles_x == 0 || tiles_y == 0 {
+            return None;
+        }
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let index = ty * tiles_x + tx;
+                let Some(word) = self.frame_dirty.get(index / 64) else { continue };
+                if (word >> (index % 64)) & 1 == 0 {
+                    continue;
+                }
+                min_x = min_x.min(tx);
+                min_y = min_y.min(ty);
+                max_x = max_x.max(tx);
+                max_y = max_y.max(ty);
+            }
+        }
+        if min_x == usize::MAX {
+            return None;
+        }
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let x0 = (min_x * TILE_CLEAN_SIZE).min(width);
+        let y0 = (min_y * TILE_CLEAN_SIZE).min(height);
+        let x1 = ((max_x + 1) * TILE_CLEAN_SIZE).min(width);
+        let y1 = ((max_y + 1) * TILE_CLEAN_SIZE).min(height);
+        Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+    }
+
+    /// Forces the primary plane's alpha channel opaque, for `alpha: false` contexts.
+    pub fn force_opaque_alpha(&mut self) {
+        match self.colors.first_mut().and_then(Option::as_mut) {
+            Some(ColorPlane::Rgba8(bytes)) => {
+                fill_alpha_255(&mut bytes.bytes);
+                if !bytes.srgb {
+                    // Every pixel's alpha is now 255, so a clean tile keeps its RGB value.
+                    self.clean.color0_val[3] = 255;
+                }
+            }
+            Some(ColorPlane::Rgba32F(floats)) => {
+                for alpha in floats.iter_mut().skip(3).step_by(4) {
+                    *alpha = 1.0;
+                }
+                self.clean.invalidate_color0();
+            }
+            None => {}
+        }
+        self.mark_frame_dirty_all();
+    }
+
+    /// Forces the primary plane's alpha opaque inside a top-down `rect`, for `alpha: false` blits.
+    pub fn force_opaque_alpha_rect(&mut self, rect: Rect) {
+        let width = self.width;
+        let height = self.height;
+        if !rect_fits_plane(width, height, rect) {
+            return;
+        }
+        let Some(plane) = self.colors.first_mut().and_then(Option::as_mut) else {
+            return;
+        };
+        match plane {
+            ColorPlane::Rgba8(bytes) => {
+                for y in rect.y..rect.y + rect.h {
+                    let (start, end) = row_span(width, rect, y, 4);
+                    let Some(row) = bytes.get_mut(start..end) else { continue };
+                    fill_alpha_255(row);
+                }
+            }
+            ColorPlane::Rgba32F(floats) => {
+                Self::force_opaque_alpha_rect_f32(floats, width, rect);
+            }
+        }
+        // Only part of the plane changed, so no whole-tile clear value survives.
+        self.clean.invalidate_color0();
+        self.mark_frame_dirty(rect);
+    }
+
+    /// Forces the alpha of every RGBA32F pixel inside `rect` to 1.0.
+#[inline(never)]
+fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        let Some(row) = floats.get_mut(start..end) else { continue };
+        for px in row.chunks_exact_mut(4) {
+            if let Some(alpha) = px.get_mut(3) {
+                *alpha = 1.0;
+            }
+        }
+    }
+}
+
+/// Converts a WebGL bottom-left scissor rect to a clamped top-down pixel rect.
+    pub fn gl_scissor_to_topdown(&self, scissor: Option<Rect>) -> Rect {
+        let full =
+            Rect { x: 0, y: 0, w: self.width as i32, h: self.height as i32 };
+        let Some(s) = scissor else { return full };
+        if s.is_empty() {
+            return Rect { x: 0, y: 0, w: 0, h: 0 };
+        }
+        let w = self.width as i64;
+        let h = self.height as i64;
+        let gx0 = s.x as i64;
+        let gx1 = gx0 + s.w as i64;
+        let gy0 = s.y as i64;
+        let gy1 = gy0 + s.h as i64;
+        // GL y grows upward; top-down rows grow downward from `height`.
+        let ty0 = h - gy1;
+        let ty1 = h - gy0;
+        let x0 = gx0.clamp(0, w);
+        let x1 = gx1.clamp(0, w);
+        let y0 = ty0.clamp(0, h);
+        let y1 = ty1.clamp(0, h);
+        Rect {
+            x: x0 as i32,
+            y: y0 as i32,
+            w: (x1 - x0).max(0) as i32,
+            h: (y1 - y0).max(0) as i32,
+        }
+    }
+
+    /// Clears every allocated color attachment inside the scissor, honoring the mask.
+    pub fn clear_color(&mut self, rgba: [f32; 4], mask: [bool; 4], gl_scissor: Option<Rect>) {
+        for attachment in 0..self.colors.len() {
+            if self.colors[attachment].is_some() {
+                self.clear_color_attachment(attachment, rgba, mask, gl_scissor);
+            }
+        }
+    }
+
+    /// Clears one color attachment, as `glClearBufferfv(COLOR, index, ...)` does.
+    pub fn clear_color_attachment(
+        &mut self,
+        attachment: usize,
+        rgba: [f32; 4],
+        mask: [bool; 4],
+        gl_scissor: Option<Rect>,
+    ) {
+        if mask == [false; 4] {
+            return;
+        }
+        let rect = self.gl_scissor_to_topdown(gl_scissor);
+        let width = self.width;
+        let height = self.height;
+        let whole = gl_scissor.is_none() && mask == [true; 4];
+        let linear_rgba8 = matches!(
+            self.colors.get(attachment),
+            Some(Some(ColorPlane::Rgba8(px))) if !px.srgb
+        );
+        if mask != [true; 4] || !linear_rgba8 {
+            self.clear_color_attachment_slow(
+                attachment,
+                rgba[0],
+                rgba[1],
+                rgba[2],
+                rgba[3],
+                mask,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                whole,
+            );
+            return;
+        }
+        let packed = u32::from_le_bytes(rgba.map(to_u8));
+        self.clear_color_rgba8_common(
+            attachment, width, height, rect.x, rect.y, rect.w, rect.h, packed, whole,
+        );
+    }
+
+    /// Common unmasked linear RGBA8 clear: fill the rect and update tile state.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn clear_color_rgba8_common(
+        &mut self,
+        attachment: usize,
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        packed: u32,
+        whole: bool,
+    ) {
+        let packed = packed.to_le_bytes();
+        let rect = Rect { x, y, w, h };
+        let Some(Some(ColorPlane::Rgba8(px))) = self.colors.get_mut(attachment) else {
+            return;
+        };
+        if attachment == 0 && whole {
+            self.clean.set_color0_all(width, height, packed);
+        }
+        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
+        if attachment == 0 && !whole {
+            self.clean.invalidate_color0();
+        }
+        // A clear writes pixels just as a draw does, so the frame rect must include it.
+        self.mark_frame_dirty_xywh(x, y, w, h);
+    }
+
+    /// Outlined non-common color clear: masked, sRGB, RGBA32F, or missing planes.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn clear_color_attachment_slow(
+        &mut self,
+        attachment: usize,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        mask: [bool; 4],
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        whole: bool,
+    ) {
+        let rgba = [r, g, b, a];
+        let rect = Rect { x, y, w, h };
+        let width = self.width;
+        let height = self.height;
+        let mut color0_clean = None;
+        {
+            let Some(Some(plane)) = self.colors.get_mut(attachment) else { return };
+            match plane {
+                ColorPlane::Rgba8(px) if px.srgb => {
+                    // An sRGB plane stores encoded RGB, so a linear clear must encode too.
+                    clear_color_rgba8_srgb(&mut px.bytes, width, height, rect, rgba, mask);
+                }
+                ColorPlane::Rgba8(px) => {
+                    let packed = rgba.map(to_u8);
+                    if mask == [true; 4] {
+                        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
+                        if whole {
+                            color0_clean = Some(packed);
+                        }
+                    } else {
+                        clear_color_rgba8_masked(
+                            &mut px.bytes,
+                            width,
+                            height,
+                            rect,
+                            packed,
+                            mask,
+                        );
+                    }
+                }
+                ColorPlane::Rgba32F(buf) => {
+                    clear_color_rgba32f(buf, width, height, rect, rgba, mask)
+                }
+            }
+        }
+        if attachment == 0 {
+            match color0_clean {
+                Some(val) => self.clean.set_color0_all(width, height, val),
+                None => self.clean.invalidate_color0(),
+            }
+        }
+        // A clear writes pixels just as a draw does, so the frame rect must include it.
+        self.mark_frame_dirty_xywh(x, y, w, h);
+    }
+
+    /// Clears depth to `depth` (clamped to 0..1) when `depth_mask` is set.
+    pub fn clear_depth(&mut self, depth: f32, depth_mask: bool, gl_scissor: Option<Rect>) {
+        if !depth_mask {
+            return;
+        }
+        let rect = self.gl_scissor_to_topdown(gl_scissor);
+        let width = self.width;
+        let height = self.height;
+        if self.depth.is_none() || !rect_fits_plane(width, height, rect) {
+            return;
+        }
+        if gl_scissor.is_none() {
+            // A whole-plane clear only records the value; `load_tile` fills clean tiles from
+            // it and `materialize_depth` writes the backing plane when a reader needs it.
+            self.clean.set_depth_all(width, height, depth);
+            self.clean.depth_deferred = true;
+            let value = self.clean.depth_val;
+            self.set_hiz_all(value);
+            return;
+        }
+        self.materialize_depth();
+        if let Some(buf) = self.depth.as_mut() {
+            fill_plane(buf, width, height, rect.x, rect.y, rect.w, rect.h, depth.clamp(0.0, 1.0));
+        }
+        self.clean.invalidate_depth();
+        self.invalidate_hiz();
+    }
+
+    /// Clears stencil to `val`, writing only the bits in `write_mask`.
+    pub fn clear_stencil(
+        &mut self,
+        val: u8,
+        write_mask: u8,
+        gl_scissor: Option<Rect>,
+    ) {
+        if write_mask == 0 {
+            return;
+        }
+        let rect = self.gl_scissor_to_topdown(gl_scissor);
+        let width = self.width;
+        let height = self.height;
+        if self.stencil.is_none() || !rect_fits_plane(width, height, rect) {
+            return;
+        }
+        if gl_scissor.is_none() && write_mask == 0xFF {
+            // A whole-plane clear only records the value; see `clear_depth`.
+            self.clean.set_stencil_all(width, height, val);
+            self.clean.stencil_deferred = true;
+            return;
+        }
+        self.materialize_stencil();
+        let Some(buf) = self.stencil.as_mut() else { return };
+        if write_mask == 0xFF {
+            fill_plane(buf, width, height, rect.x, rect.y, rect.w, rect.h, val);
+        } else {
+            clear_stencil_masked(buf, width, rect.x, rect.y, rect.w, rect.h, val, write_mask);
+        }
+        self.clean.invalidate_stencil();
+    }
+
+    /// Reads an attachment into RGBA8 bytes in WebGL order (bottom row first).
+    pub fn read_pixels_rgba8(
+        &self,
+        attachment: usize,
+        gl_x: i32,
+        gl_y: i32,
+        w: i32,
+        h: i32,
+    ) -> Vec<u8> {
+        self.read_pixels_rgba8_aligned(attachment, gl_x, gl_y, w, h, 4)
+    }
+
+    /// Reads RGBA8 with `GL_PACK_ALIGNMENT` row padding (1, 2, 4 or 8 bytes).
+    pub fn read_pixels_rgba8_aligned(
+        &self,
+        attachment: usize,
+        gl_x: i32,
+        gl_y: i32,
+        w: i32,
+        h: i32,
+        pack_alignment: usize,
+    ) -> Vec<u8> {
+        if w <= 0 || h <= 0 {
+            return Vec::new();
+        }
+        let Some(row_bytes) = (w as usize).checked_mul(4) else { return Vec::new() };
+        let stride = align_up(row_bytes, pack_alignment);
+        let Some(len) = stride.checked_mul(h as usize) else { return Vec::new() };
+        let mut out = vec![0; len];
+        let Some(Some(plane)) = self.colors.get(attachment) else { return out };
+        let tw = self.width as i64;
+        let th = self.height as i64;
+        let row_stride = self.width as usize;
+        // Clamp the column range once; out-of-range columns stay zero in `out`.
+        let x0 = (gl_x as i64).max(0);
+        let x1 = (gl_x as i64 + w as i64).min(tw);
+        let copy_w = (x1 - x0).max(0) as usize;
+        if copy_w == 0 {
+            return out;
+        }
+        let dst_x = (x0 - gl_x as i64) as usize;
+        for row in 0..h as usize {
+            let gl_row = gl_y as i64 + row as i64;
+            let ty = th - 1 - gl_row;
+            if !(0..th).contains(&ty) {
+                continue;
+            }
+            let src_start = ty as usize * row_stride + x0 as usize;
+            let out_start = row * stride + dst_x * 4;
+            match plane {
+                ColorPlane::Rgba8(buf) => {
+                    let src = buf.bytes.get(src_start * 4..(src_start + copy_w) * 4);
+                    let dst = out.get_mut(out_start..out_start + copy_w * 4);
+                    let (Some(src), Some(dst)) = (src, dst) else { continue };
+                    dst.copy_from_slice(src);
+                }
+                ColorPlane::Rgba32F(buf) => {
+                    for col in 0..copy_w {
+                        let src = src_start + col;
+                        let Some(px) = buf.get(src * 4..src * 4 + 4) else { continue };
+                        let Some(px) = <&[f32; 4]>::try_from(px).ok() else { continue };
+                        let dst = out_start + col * 4;
+                        let Some(dst) = out.get_mut(dst..dst + 4) else { continue };
+                        let bytes = [to_u8(px[0]), to_u8(px[1]), to_u8(px[2]), to_u8(px[3])];
+                        for (dst_byte, value) in dst.iter_mut().zip(bytes) {
+                            *dst_byte = value;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Reads raw RGBA f32 values, preserving values above 1.0, with pack row padding.
+    pub fn read_pixels_rgba32f(
+        &self,
+        attachment: usize,
+        gl_x: i32,
+        gl_y: i32,
+        w: i32,
+        h: i32,
+        pack_alignment: usize,
+    ) -> Vec<f32> {
+        if w <= 0 || h <= 0 {
+            return Vec::new();
+        }
+        let Some(row_bytes) = (w as usize).checked_mul(16) else { return Vec::new() };
+        let stride_bytes = align_up(row_bytes, pack_alignment);
+        let stride = stride_bytes / 4;
+        let Some(len) = stride.checked_mul(h as usize) else { return Vec::new() };
+        let mut out = vec![0.0f32; len];
+        let Some(Some(plane)) = self.colors.get(attachment) else { return out };
+        let tw = self.width as i64;
+        let th = self.height as i64;
+        let row_stride = self.width as usize;
+        let x0 = (gl_x as i64).max(0);
+        let x1 = (gl_x as i64 + w as i64).min(tw);
+        let copy_w = (x1 - x0).max(0) as usize;
+        if copy_w == 0 {
+            return out;
+        }
+        let dst_x = (x0 - gl_x as i64) as usize;
+        for row in 0..h as usize {
+            let gl_row = gl_y as i64 + row as i64;
+            let ty = th - 1 - gl_row;
+            if !(0..th).contains(&ty) {
+                continue;
+            }
+            let src_start = ty as usize * row_stride + x0 as usize;
+            let out_start = row * stride + dst_x * 4;
+            for col in 0..copy_w {
+                let rgba = plane.read_rgba(src_start + col);
+                let dst = out_start + col * 4;
+                let Some(dst) = out.get_mut(dst..dst + 4) else { continue };
+                for (slot, value) in dst.iter_mut().zip(rgba) {
+                    *slot = value;
+                }
+            }
+        }
+        out
+    }
+
+    /// Copies/scales `src` into this target, honoring flips, filtering and scissor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_color_from(
+        &mut self,
+        src: &RenderTarget,
+        src_att: usize,
+        dst_att: usize,
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+        linear: bool,
+        gl_scissor: Option<Rect>,
+    ) {
+        if dst_gl_rect[2] == 0 || dst_gl_rect[3] == 0 {
+            return;
+        }
+        let Some(src_plane) = src.colors.get(src_att).and_then(Option::as_ref) else {
+            return;
+        };
+        let scissor = self.gl_scissor_to_topdown(gl_scissor);
+        let region = dst_topdown_region(self.width, self.height, dst_gl_rect)
+            .intersect(scissor);
+        if region.is_empty() {
+            return;
+        }
+        self.clean.invalidate_color0();
+        self.mark_frame_dirty(region);
+        let dst_width = self.width;
+        let src_width = src.width;
+        let src_height = src.height;
+        let sx = src_gl_rect[0] as f32;
+        let sy = src_gl_rect[1] as f32;
+        let sw = src_gl_rect[2] as f32;
+        let sh = src_gl_rect[3] as f32;
+        let dx = dst_gl_rect[0] as f32;
+        let dy = dst_gl_rect[1] as f32;
+        let dw = dst_gl_rect[2] as f32;
+        let dh = dst_gl_rect[3] as f32;
+        let Some(Some(dst_plane)) =
+            self.colors.get_mut(dst_att).map(Option::as_mut)
+        else {
+            return;
+        };
+        if !linear
+            && blit_1to1_rgba8(
+                src_plane,
+                dst_plane,
+                (src_width, src_height),
+                (dst_width, self.height),
+                src_gl_rect,
+                dst_gl_rect,
+                region,
+            )
+        {
+            return;
+        }
+        let row_stride = dst_width as usize;
+        for py in region.y..region.y + region.h {
+            let gl_y = self.height as f32 - py as f32 - 0.5;
+            let v = (gl_y - dy) / dh;
+            let src_td_y = src_height as f32 - (sy + v * sh);
+            for px in region.x..region.x + region.w {
+                let gl_x = px as f32 + 0.5;
+                let u = (gl_x - dx) / dw;
+                let src_td_x = sx + u * sw;
+                let rgba = if linear {
+                    sample_bilinear(src_plane, src_width, src_height, src_td_x, src_td_y)
+                } else {
+                    sample_nearest(src_plane, src_width, src_height, src_td_x, src_td_y)
+                };
+                let idx = py as usize * row_stride + px as usize;
+                dst_plane.write_rgba(idx, rgba, [true; 4]);
+            }
+        }
+    }
+
+    /// Copies the depth plane from `src` through both GL rects, nearest-sampled and scissored.
+    pub fn blit_depth_from(
+        &mut self,
+        src: &RenderTarget,
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+        gl_scissor: Option<Rect>,
+    ) {
+        let Some(src_depth) = src.depth.as_deref() else { return };
+        let (width, height) = (self.width, self.height);
+        let scissor = self.gl_scissor_to_topdown(gl_scissor);
+        let Some(region) = blit_region(width, height, dst_gl_rect, scissor) else { return };
+        self.materialize_depth();
+        self.clean.invalidate_depth();
+        self.invalidate_hiz();
+        let Some(dst_depth) = self.depth.as_mut() else { return };
+        blit_scalar_plane(
+            src_depth,
+            (src.width, src.height),
+            dst_depth,
+            (width, height),
+            src_gl_rect,
+            dst_gl_rect,
+            region,
+        );
+    }
+
+    /// Copies the stencil plane from `src` through both GL rects, nearest-sampled and scissored.
+    pub fn blit_stencil_from(
+        &mut self,
+        src: &RenderTarget,
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+        gl_scissor: Option<Rect>,
+    ) {
+        let Some(src_stencil) = src.stencil.as_deref() else { return };
+        let (width, height) = (self.width, self.height);
+        let scissor = self.gl_scissor_to_topdown(gl_scissor);
+        let Some(region) = blit_region(width, height, dst_gl_rect, scissor) else { return };
+        self.materialize_stencil();
+        self.clean.invalidate_stencil();
+        let Some(dst_stencil) = self.stencil.as_mut() else { return };
+        blit_scalar_plane(
+            src_stencil,
+            (src.width, src.height),
+            dst_stencil,
+            (width, height),
+            src_gl_rect,
+            dst_gl_rect,
+            region,
+        );
+    }
+
+    /// Reads `w` x `h` texels of one color plane as `format`/`ty`, honoring the PACK state.
+    /// Rows come back in GL bottom-up order; the `Err` value is the GL error to raise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_pixels_typed(
+        &self,
+        plane: usize,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        format: u32,
+        ty: u32,
+        pack_alignment: u32,
+        pack_row_length: u32,
+        pack_skip_pixels: u32,
+        pack_skip_rows: u32,
+    ) -> Result<Vec<u8>, u32> {
+        self.read_pixels_typed_capped(
+            plane,
+            x,
+            y,
+            w,
+            h,
+            format,
+            ty,
+            pack_alignment,
+            pack_row_length,
+            pack_skip_pixels,
+            pack_skip_rows,
+            MAX_READ_PIXELS_BYTES,
+        )
+    }
+
+    /// `read_pixels_typed` with an explicit byte budget checked before any allocation.
+    /// Both the unpacked pixel count and the packed layout must fit `max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_pixels_typed_capped(
+        &self,
+        plane: usize,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        format: u32,
+        ty: u32,
+        pack_alignment: u32,
+        pack_row_length: u32,
+        pack_skip_pixels: u32,
+        pack_skip_rows: u32,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, u32> {
+        let Some((channels, integer)) = read_format(format) else {
+            return Err(INVALID_ENUM);
+        };
+        let Some(kind) = ReadKind::from_gl(ty) else { return Err(INVALID_ENUM) };
+        if integer != kind.is_integer() {
+            return Err(INVALID_OPERATION);
+        }
+        if w == 0 || h == 0 {
+            return Ok(Vec::new());
+        }
+        let pixel_bytes = channels * kind.component_bytes();
+        let budget = max_bytes as u64;
+        // The texel count is checked on its own: a tiny PACK_ROW_LENGTH would otherwise make
+        // the packed size look affordable while the loop still walks `w * h` texels.
+        let texels = u64::from(w).checked_mul(u64::from(h)).ok_or(INVALID_VALUE)?;
+        if texels.checked_mul(pixel_bytes as u64).ok_or(INVALID_VALUE)? > budget {
+            return Err(OUT_OF_MEMORY);
+        }
+        // Layout math runs in u64 so a 32-bit target cannot wrap before the cap check.
+        let align = u64::from(pack_alignment).max(1);
+        let row_texels = u64::from(if pack_row_length > 0 { pack_row_length } else { w });
+        let row_bytes = row_texels.checked_mul(pixel_bytes as u64).ok_or(INVALID_VALUE)?;
+        let stride = row_bytes.checked_add(align - 1).ok_or(INVALID_VALUE)? / align * align;
+        let rows = u64::from(pack_skip_rows).checked_add(u64::from(h)).ok_or(INVALID_VALUE)?;
+        let total = stride.checked_mul(rows).ok_or(INVALID_VALUE)?;
+        // The last texel must land inside the buffer, which also rejects a PACK_SKIP_PIXELS
+        // that walks past PACK_ROW_LENGTH instead of silently dropping it.
+        let last_col =
+            u64::from(pack_skip_pixels).checked_add(u64::from(w)).ok_or(INVALID_VALUE)?;
+        let last_end = rows
+            .checked_sub(1)
+            .and_then(|last| last.checked_mul(stride))
+            .and_then(|base| {
+                last_col.checked_mul(pixel_bytes as u64).and_then(|end| base.checked_add(end))
+            })
+            .ok_or(INVALID_VALUE)?;
+        if total > budget {
+            return Err(OUT_OF_MEMORY);
+        }
+        if last_end > total {
+            return Err(INVALID_VALUE);
+        }
+        let (total, stride) = (total as usize, stride as usize);
+        let mut out = vec![0u8; total];
+        let Some(Some(plane)) = self.colors.get(plane) else { return Ok(out) };
+        let plane_w = self.width as i64;
+        let plane_h = self.height as i64;
+        let stride_px = self.width as usize;
+        if format == GL_RGBA && kind == ReadKind::UnitByte {
+            if let ColorPlane::Rgba8(px) = plane {
+                let full_len = (self.width as usize)
+                    .checked_mul(self.height as usize)
+                    .and_then(|n| n.checked_mul(4));
+                if full_len.is_some_and(|len| len <= px.bytes.len()) {
+                    copy_rgba8_read_rows(
+                        px.as_bytes(),
+                        &mut out,
+                        plane_w,
+                        plane_h,
+                        x,
+                        y,
+                        w,
+                        h,
+                        pack_skip_pixels as usize,
+                        pack_skip_rows as usize,
+                        stride,
+                    );
+                    return Ok(out);
+                }
+            }
+        }
+        let float_plane = plane.format() == ColorFormat::Rgba32F;
+        for row in 0..h as usize {
+            // GL row `y + row` counts up from the bottom, while plane rows count down.
+            let ty_idx = plane_h - 1 - (i64::from(y) + row as i64);
+            if !(0..plane_h).contains(&ty_idx) {
+                continue;
+            }
+            let row_start = (pack_skip_rows as usize + row) * stride;
+            for col in 0..w as usize {
+                let gl_col = i64::from(x) + col as i64;
+                if !(0..plane_w).contains(&gl_col) {
+                    continue;
+                }
+                let idx = ty_idx as usize * stride_px + gl_col as usize;
+                let at = row_start + (pack_skip_pixels as usize + col) * pixel_bytes;
+                let Some(slot) = out.get_mut(at..at + pixel_bytes) else { continue };
+                write_texel(kind, plane, float_plane, idx, channels, slot);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Primary color plane as RGBA8 bytes, when slot 0 is an 8-bit plane.
+    pub fn primary_rgba8(&self) -> Option<&[u8]> {
+        match self.colors[0].as_ref()? {
+            ColorPlane::Rgba8(v) => Some(v.as_bytes()),
+            ColorPlane::Rgba32F(_) => None,
+        }
+    }
+
+    /// Copies only the source rect into a scratch target so a same-target blit cannot alias.
+    pub fn snapshot_rect(
+        &self,
+        attachment: usize,
+        src_gl_rect: [i32; 4],
+    ) -> Option<(Self, [i32; 4])> {
+        let plane = self.colors.get(attachment)?.as_ref()?;
+        let region = dst_topdown_region(self.width, self.height, src_gl_rect);
+        if region.is_empty() {
+            return None;
+        }
+        let bw = region.w as u32;
+        let bh = region.h as u32;
+        let mut temp = Self::with_colors(bw, bh, &[plane.format()], false, false).ok()?;
+        let src_gl = [
+            region.x,
+            self.height as i32 - (region.y + region.h),
+            region.w,
+            region.h,
+        ];
+        temp.blit_color_from(
+            self,
+            attachment,
+            0,
+            src_gl,
+            [0, 0, region.w, region.h],
+            false,
+            None,
+        );
+        let translated = [
+            src_gl_rect[0] - src_gl[0],
+            src_gl_rect[1] - src_gl[1],
+            src_gl_rect[2],
+            src_gl_rect[3],
+        ];
+        Some((temp, translated))
+    }
+
+    /// Bytes a `snapshot_rect` of `src_gl_rect` would allocate after clamping to the plane.
+    pub fn snapshot_byte_size(&self, attachment: usize, src_gl_rect: [i32; 4]) -> Option<usize> {
+        let plane = self.colors.get(attachment)?.as_ref()?;
+        let region = dst_topdown_region(self.width, self.height, src_gl_rect);
+        if region.is_empty() {
+            return None;
+        }
+        let texels = (region.w as usize).saturating_mul(region.h as usize);
+        Some(texels.saturating_mul(plane.format().bytes_per_pixel()))
+    }
+}
+
+/// Bounding top-down pixel rect of a GL rect, clamped to `width` x `height`.
+pub(crate) fn dst_topdown_region(width: u32, height: u32, gl_rect: [i32; 4]) -> Rect {
+    let gx0 = gl_rect[0] as i64;
+    let gx1 = gx0 + gl_rect[2] as i64;
+    let gy0 = gl_rect[1] as i64;
+    let gy1 = gy0 + gl_rect[3] as i64;
+    let (gx0, gx1) = (gx0.min(gx1), gx0.max(gx1));
+    let (gy0, gy1) = (gy0.min(gy1), gy0.max(gy1));
+    let x0 = gx0.clamp(0, width as i64);
+    let x1 = gx1.clamp(0, width as i64);
+    let y0 = (height as i64 - gy1).clamp(0, height as i64);
+    let y1 = (height as i64 - gy0).clamp(0, height as i64);
+    Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: (x1 - x0).max(0) as i32,
+        h: (y1 - y0).max(0) as i32,
+    }
+}
+
+/// Copies an unscaled, unflipped RGBA8 rect row by row; false when it does not apply.
+fn blit_1to1_rgba8(
+    src_plane: &ColorPlane,
+    dst_plane: &mut ColorPlane,
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    src_gl_rect: [i32; 4],
+    dst_gl_rect: [i32; 4],
+    region: Rect,
+) -> bool {
+    let (sw, sh) = (src_gl_rect[2], src_gl_rect[3]);
+    if sw <= 0 || sh <= 0 || sw != dst_gl_rect[2] || sh != dst_gl_rect[3] {
+        return false;
+    }
+    // The row copy is only safe when both whole rects lie inside their planes; a rect that
+    // overflows the source must fall through to the bounds-checked sampler path.
+    if !rect_in_bounds(src_dims.0, src_dims.1, src_gl_rect)
+        || !rect_in_bounds(dst_dims.0, dst_dims.1, dst_gl_rect)
+    {
+        return false;
+    }
+    let (ColorPlane::Rgba8(src), ColorPlane::Rgba8(dst)) = (src_plane, dst_plane) else {
+        return false;
+    };
+    // A raw row copy is only valid between planes that share one byte encoding.
+    if src.srgb != dst.srgb {
+        return false;
+    }
+    let src_rect = dst_topdown_region(src_dims.0, src_dims.1, src_gl_rect);
+    let dst_rect = dst_topdown_region(dst_dims.0, dst_dims.1, dst_gl_rect);
+    if !rect_fits_plane(src_dims.0, src_dims.1, src_rect)
+        || !rect_fits_plane(dst_dims.0, dst_dims.1, dst_rect)
+    {
+        return false;
+    }
+    // `region` lies inside both rects, so each row span stays in bounds.
+    let cols = region.w as usize * 4;
+    let src_stride = src_dims.0 as usize;
+    let dst_stride = dst_dims.0 as usize;
+    let src_x = src_rect.x as usize + (region.x - dst_rect.x) as usize;
+    for py in region.y..region.y + region.h {
+        let src_y = src_rect.y as usize + (py - dst_rect.y) as usize;
+        let src_start = (src_y * src_stride + src_x) * 4;
+        let dst_start = (py as usize * dst_stride + region.x as usize) * 4;
+        let Some(src_row) = src.bytes.get(src_start..src_start + cols) else { return false };
+        let Some(dst_row) = dst.bytes.get_mut(dst_start..dst_start + cols) else {
+            return false;
+        };
+        dst_row.copy_from_slice(src_row);
+    }
+    true
+}
+
+/// Clamped top-down destination region of a plane blit; `None` when nothing is copied.
+fn blit_region(width: u32, height: u32, dst_gl_rect: [i32; 4], scissor: Rect) -> Option<Rect> {
+    if dst_gl_rect[2] == 0 || dst_gl_rect[3] == 0 {
+        return None;
+    }
+    let region = dst_topdown_region(width, height, dst_gl_rect).intersect(scissor);
+    if region.is_empty() {
+        None
+    } else {
+        Some(region)
+    }
+}
+
+/// Nearest-sampled copy of one scalar plane, sharing the color blit's coordinate mapping.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_scalar_plane<T: Copy>(
+    src: &[T],
+    src_dims: (u32, u32),
+    dst: &mut [T],
+    dst_dims: (u32, u32),
+    src_gl_rect: [i32; 4],
+    dst_gl_rect: [i32; 4],
+    region: Rect,
+) {
+    let (sw, sh) = (src_gl_rect[2], src_gl_rect[3]);
+    let (dw, dh) = (dst_gl_rect[2], dst_gl_rect[3]);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src_dims.0 == 0 || src_dims.1 == 0 {
+        return;
+    }
+    let sx = src_gl_rect[0] as f32;
+    let sy = src_gl_rect[1] as f32;
+    let dx = dst_gl_rect[0] as f32;
+    let dy = dst_gl_rect[1] as f32;
+    let (sw_f, sh_f) = (sw as f32, sh as f32);
+    let (dw_f, dh_f) = (dw as f32, dh as f32);
+    let max_x = src_dims.0 as f32 - 1.0;
+    let max_y = src_dims.1 as f32 - 1.0;
+    let src_stride = src_dims.0 as usize;
+    let dst_stride = dst_dims.0 as usize;
+    for py in region.y..region.y + region.h {
+        let gl_y = dst_dims.1 as f32 - py as f32 - 0.5;
+        let src_td_y = src_dims.1 as f32 - (sy + (gl_y - dy) / dh_f * sh_f);
+        let fy = src_td_y.floor();
+        if !fy.is_finite() {
+            continue;
+        }
+        let ty = if fy < 0.0 {
+            0.0
+        } else if fy > max_y {
+            max_y
+        } else {
+            fy
+        } as usize;
+        let row_base = ty * src_stride;
+        for px in region.x..region.x + region.w {
+            let gl_x = px as f32 + 0.5;
+            let src_td_x = sx + (gl_x - dx) / dw_f * sw_f;
+            let fx = src_td_x.floor();
+            if !fx.is_finite() {
+                continue;
+            }
+            let tx = if fx < 0.0 {
+                0.0
+            } else if fx > max_x {
+                max_x
+            } else {
+                fx
+            } as usize;
+            let dst_at = py as usize * dst_stride + px as usize;
+            let (Some(&texel), Some(slot)) = (src.get(row_base + tx), dst.get_mut(dst_at))
+            else {
+                continue;
+            };
+            *slot = texel;
+        }
+    }
+}
+
+/// Channel count and integer class of a `glReadPixels` format enum.
+fn read_format(format: u32) -> Option<(usize, bool)> {
+    Some(match format {
+        GL_RED => (1, false),
+        GL_RG => (2, false),
+        GL_RGB => (3, false),
+        GL_RGBA => (4, false),
+        GL_RED_INTEGER => (1, true),
+        GL_RG_INTEGER => (2, true),
+        GL_RGB_INTEGER => (3, true),
+        GL_RGBA_INTEGER => (4, true),
+        _ => return None,
+    })
+}
+
+/// One `glReadPixels` destination type: component width and conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadKind {
+    UnitByte,
+    Float,
+    HalfFloat,
+    Uint,
+    Int,
+}
+
+impl ReadKind {
+    fn from_gl(ty: u32) -> Option<Self> {
+        Some(match ty {
+            GL_UNSIGNED_BYTE => Self::UnitByte,
+            GL_FLOAT => Self::Float,
+            GL_HALF_FLOAT | GL_HALF_FLOAT_OES => Self::HalfFloat,
+            GL_UNSIGNED_INT => Self::Uint,
+            GL_INT => Self::Int,
+            _ => return None,
+        })
+    }
+
+    fn component_bytes(self) -> usize {
+        match self {
+            Self::UnitByte => 1,
+            Self::HalfFloat => 2,
+            Self::Float | Self::Uint | Self::Int => 4,
+        }
+    }
+
+    fn is_integer(self) -> bool {
+        matches!(self, Self::Uint | Self::Int)
+    }
+}
+
+/// Row-copies an RGBA/UNSIGNED_BYTE readback from a full RGBA8 plane into a validated layout.
+#[allow(clippy::too_many_arguments)]
+fn copy_rgba8_read_rows(
+    src: &[u8],
+    out: &mut [u8],
+    plane_w: i64,
+    plane_h: i64,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    pack_skip_pixels: usize,
+    pack_skip_rows: usize,
+    stride: usize,
+) {
+    let src_stride = plane_w as usize;
+    let x0 = i64::from(x).max(0);
+    let x1 = (i64::from(x) + i64::from(w)).min(plane_w);
+    let copy_w = (x1 - x0).max(0) as usize;
+    if copy_w == 0 {
+        return;
+    }
+    let dst_x = (x0 - i64::from(x)) as usize;
+    let copy_bytes = copy_w * 4;
+    for row in 0..h as usize {
+        // GL row `y + row` counts up from the bottom, while plane rows count down.
+        let ty_idx = plane_h - 1 - (i64::from(y) + row as i64);
+        if !(0..plane_h).contains(&ty_idx) {
+            continue;
+        }
+        let src_start = (ty_idx as usize * src_stride + x0 as usize) * 4;
+        let dst_start = (pack_skip_rows + row) * stride + (pack_skip_pixels + dst_x) * 4;
+        let (Some(src_row), Some(dst_row)) = (
+            src.get(src_start..src_start + copy_bytes),
+            out.get_mut(dst_start..dst_start + copy_bytes),
+        ) else {
+            continue;
+        };
+        dst_row.copy_from_slice(src_row);
+    }
+}
+
+/// Writes one texel of `channels` components into `slot` in the requested read type.
+fn write_texel(
+    kind: ReadKind,
+    plane: &ColorPlane,
+    float_plane: bool,
+    idx: usize,
+    channels: usize,
+    slot: &mut [u8],
+) {
+    let comp = kind.component_bytes();
+    // GLES 3.0 §4.3.2: an sRGB plane returns its stored bytes for integer and
+    // normalized-fixed destinations, and only decodes to linear for float reads.
+    if let ColorPlane::Rgba8(px) = plane {
+        if px.srgb {
+            let base = idx * 4;
+            for ch in 0..channels.min(4) {
+                let Some(&stored) = px.bytes.get(base + ch) else { continue };
+                let linear = if ch == 3 { f32::from(stored) / 255.0 } else { srgb_decode(stored) };
+                let bytes = encode_component(kind, linear, Some(stored), false);
+                let at = ch * comp;
+                if let Some(dst) = slot.get_mut(at..at + comp) {
+                    let src = bytes.get(..comp).unwrap_or(&[]);
+                    for (dst_byte, value) in dst.iter_mut().zip(src) {
+                        *dst_byte = *value;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let rgba = plane.read_rgba(idx);
+    for (ch, &v) in rgba.iter().enumerate().take(channels) {
+        let bytes = encode_component(kind, v, None, float_plane);
+        let at = ch * comp;
+        if let Some(dst) = slot.get_mut(at..at + comp) {
+            let src = bytes.get(..comp).unwrap_or(&[]);
+            for (dst_byte, value) in dst.iter_mut().zip(src) {
+                *dst_byte = *value;
+            }
+        }
+    }
+}
+
+/// Encodes one read component; `stored` is the raw byte of an sRGB plane component.
+fn encode_component(
+    kind: ReadKind,
+    value: f32,
+    stored: Option<u8>,
+    float_plane: bool,
+) -> [u8; 4] {
+    match kind {
+        ReadKind::UnitByte => [stored.unwrap_or_else(|| to_u8(value)), 0, 0, 0],
+        ReadKind::Float => value.to_le_bytes(),
+        ReadKind::HalfFloat => {
+            let half = f32_to_f16(value).to_le_bytes();
+            [half[0], half[1], 0, 0]
+        }
+        ReadKind::Uint => {
+            let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
+            (int.clamp(0, i64::from(u32::MAX)) as u32).to_le_bytes()
+        }
+        ReadKind::Int => {
+            let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
+            (int.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes()
+        }
+    }
+}
+
+/// Integer value of a stored component: the raw byte for 8-bit planes, truncated for floats.
+#[inline(always)]
+fn stored_int(v: f32, float_plane: bool) -> i64 {
+    if float_plane {
+        v as i64
+    } else {
+        (v * 255.0).round() as i64
+    }
+}
+
+/// Encodes an `f32` as an IEEE-754 binary16 bit pattern, rounding to nearest even.
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let unbiased = exp - 127 + 15;
+    if unbiased >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if unbiased <= 0 {
+        // Subnormal or zero: reinstate the implicit bit and round the shifted mantissa.
+        if unbiased < -10 {
+            return sign;
+        }
+        let mant = mant | 0x0080_0000;
+        let shift = (14 - unbiased) as u32;
+        let half = (mant >> shift) as u16;
+        let rem = mant & ((1 << shift) - 1);
+        let round = rem > (1 << (shift - 1)) || (rem == (1 << (shift - 1)) && half & 1 == 1);
+        return sign | half.wrapping_add(u16::from(round));
+    }
+    let half = ((unbiased as u32) << 10) as u16 | (mant >> 13) as u16;
+    let rem = mant & 0x1FFF;
+    let round = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
+    sign | half.wrapping_add(u16::from(round))
+}
+
+/// True when `rect` covers the whole `width` x `height` plane.
+fn is_full_rect(width: u32, height: u32, rect: Rect) -> bool {
+    rect.x == 0 && rect.y == 0 && rect.w == width as i32 && rect.h == height as i32
+}
+
+/// True when `rect` is non-empty and lies fully inside the `width` x `height` plane.
+fn rect_fits_plane(width: u32, height: u32, rect: Rect) -> bool {
+    let x0 = i64::from(rect.x);
+    let y0 = i64::from(rect.y);
+    !rect.is_empty()
+        && x0 >= 0
+        && y0 >= 0
+        && x0 + i64::from(rect.w) <= i64::from(width)
+        && y0 + i64::from(rect.h) <= i64::from(height)
+}
+
+/// True when a bottom-left GL rect is non-empty and lies fully inside the plane.
+fn rect_in_bounds(width: u32, height: u32, gl_rect: [i32; 4]) -> bool {
+    let x = i64::from(gl_rect[0]);
+    let y = i64::from(gl_rect[1]);
+    let w = i64::from(gl_rect[2]);
+    let h = i64::from(gl_rect[3]);
+    w > 0
+        && h > 0
+        && x >= 0
+        && y >= 0
+        && x + w <= i64::from(width)
+        && y + h <= i64::from(height)
+}
+
+/// Contiguous element range of one top-down plane row inside `rect`.
+fn row_span(width: u32, rect: Rect, y: i32, channels: usize) -> (usize, usize) {
+    let start = (y as usize * width as usize + rect.x as usize) * channels;
+    (start, start + rect.w as usize * channels)
+}
+
+/// Sets the alpha byte of every RGBA8 pixel to 255, four pixels per vector step.
+fn fill_alpha_255(bytes: &mut [u8]) {
+    let (chunks, tail) = bytes.as_chunks_mut::<16>();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let opaque = i32x4_splat(0xFF00_0000_u32 as i32);
+        for chunk in chunks {
+            // Two `u64` halves are one `v128`; the safe round trip keeps the load/store at the
+            // slice's 1-byte alignment instead of asserting a 16-byte-aligned pointer.
+            let (halves, _) = chunk.as_chunks_mut::<8>();
+            let pixels = u64x2(u64::from_le_bytes(halves[0]), u64::from_le_bytes(halves[1]));
+            let out = v128_or(pixels, opaque);
+            halves[0] = u64x2_extract_lane::<0>(out).to_le_bytes();
+            halves[1] = u64x2_extract_lane::<1>(out).to_le_bytes();
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    for chunk in chunks {
+        // Four LE `u32` pixels per step: OR-ing the high byte sets each alpha to 255.
+        for px in chunk.as_chunks_mut::<4>().0 {
+            *px = (u32::from_le_bytes(*px) | 0xFF00_0000).to_le_bytes();
+        }
+    }
+    for px in tail.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+}
+
+/// Fills `rect` of a one-element-per-pixel plane, one `fill` per row otherwise.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_plane<T: Copy>(
+    buf: &mut [T],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    value: T,
+) {
+    let rect = Rect { x, y, w, h };
+    if is_full_rect(width, height, rect) {
+        buf.fill(value);
+        return;
+    }
+    for py in y..y + h {
+        let (start, end) = row_span(width, rect, py, 1);
+        if let Some(row) = buf.get_mut(start..end) {
+            row.fill(value);
+        }
+    }
+}
+
+/// Applies a masked stencil clear to the scissored rect of a stencil plane.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn clear_stencil_masked(
+    buf: &mut [u8],
+    width: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    val: u8,
+    write_mask: u8,
+) {
+    let masked_val = val & write_mask;
+    let keep_mask = !write_mask;
+    let rect = Rect { x, y, w, h };
+    for py in y..y + h {
+        let (start, end) = row_span(width, rect, py, 1);
+        let Some(row) = buf.get_mut(start..end) else { continue };
+        for s in row {
+            *s = (*s & keep_mask) | masked_val;
+        }
+    }
+}
+
+/// True when bit `index` of a tile-clean bitset is set.
+fn clean_bit(bits: &[u64], index: usize) -> bool {
+    bits.get(index / 64).is_some_and(|word| (word >> (index % 64)) & 1 != 0)
+}
+
+/// Fills one 32x32 grid tile of a scalar plane, clamped to the plane's edge.
+fn fill_clean_tile<T: Copy>(
+    buf: &mut [T],
+    width: u32,
+    height: u32,
+    tx: usize,
+    ty: usize,
+    value: T,
+) {
+    let x0 = tx * TILE_CLEAN_SIZE;
+    let y0 = ty * TILE_CLEAN_SIZE;
+    let x1 = (x0 + TILE_CLEAN_SIZE).min(width as usize);
+    let y1 = (y0 + TILE_CLEAN_SIZE).min(height as usize);
+    if x0 >= x1 {
+        return;
+    }
+    for y in y0..y1 {
+        let start = y * width as usize + x0;
+        if let Some(row) = buf.get_mut(start..start + (x1 - x0)) {
+            row.fill(value);
+        }
+    }
+}
+
+/// Fills every clean grid tile of a scalar plane with the deferred clear value.
+fn fill_clean_tiles<T: Copy>(
+    buf: &mut [T],
+    width: u32,
+    height: u32,
+    tiles_x: usize,
+    tiles_y: usize,
+    clean: &[u64],
+    value: T,
+) {
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            if clean_bit(clean, ty * tiles_x + tx) {
+                fill_clean_tile(buf, width, height, tx, ty, value);
+            }
+        }
+    }
+}
+
+/// Fills the clean grid tiles of a scalar plane that a pixel rect touches.
+#[allow(clippy::too_many_arguments)]
+fn fill_clean_tiles_in_rect<T: Copy>(
+    buf: &mut [T],
+    width: u32,
+    height: u32,
+    tiles_x: usize,
+    tiles_y: usize,
+    clean: &[u64],
+    rect: Rect,
+    value: T,
+) {
+    if tiles_x == 0 || tiles_y == 0 || rect.is_empty() {
+        return;
+    }
+    let tx0 = (rect.x.max(0) as usize) / TILE_CLEAN_SIZE;
+    let ty0 = (rect.y.max(0) as usize) / TILE_CLEAN_SIZE;
+    let tx1 = (((rect.x + rect.w).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
+    let ty1 = (((rect.y + rect.h).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
+    for ty in ty0..=ty1.min(tiles_y - 1) {
+        for tx in tx0..=tx1.min(tiles_x - 1) {
+            if clean_bit(clean, ty * tiles_x + tx) {
+                fill_clean_tile(buf, width, height, tx, ty, value);
+            }
+        }
+    }
+}
+
+/// Fills the scissored `rect` of an RGBA8 plane with an unmasked pre-packed pixel.
+#[inline(never)]
+fn fill_rgba8_rect(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    packed: [u8; 4],
+) {
+    if !rect_fits_plane(width, height, rect) {
+        return;
+    }
+    if is_full_rect(width, height, rect) {
+        fill_rgba8(buf, packed);
+        return;
+    }
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        if let Some(row) = buf.get_mut(start..end) {
+            fill_rgba8(row, packed);
+        }
+    }
+}
+
+/// Fills an RGBA8 byte span with one pre-packed pixel, using `memset` when uniform.
+#[inline(always)]
+fn fill_rgba8(buf: &mut [u8], packed: [u8; 4]) {
+    if packed[0] == packed[1] && packed[1] == packed[2] && packed[2] == packed[3] {
+        buf.fill(packed[0]);
+    } else {
+        buf.as_chunks_mut::<4>().0.fill(packed);
+    }
+}
+
+/// Fills the scissored `rect` of an RGBA8 plane, honoring a partial channel mask.
+#[cold]
+#[inline(never)]
+fn clear_color_rgba8_masked(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    packed: [u8; 4],
+    mask: [bool; 4],
+) {
+    if !rect_fits_plane(width, height, rect) {
+        return;
+    }
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        let Some(row) = buf.get_mut(start..end) else { continue };
+        for px in row.chunks_exact_mut(4) {
+            for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
+                if enabled {
+                    *slot = value;
+                }
+            }
+        }
+    }
+}
+
+/// Clears the scissored `rect` of an sRGB RGBA8 plane, encoding linear RGB first.
+#[cold]
+#[inline(never)]
+fn clear_color_rgba8_srgb(
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    rgba: [f32; 4],
+    mask: [bool; 4],
+) {
+    let packed = srgb_pack(rgba);
+    if mask == [true; 4] {
+        fill_rgba8_rect(buf, width, height, rect, packed);
+    } else {
+        clear_color_rgba8_masked(buf, width, height, rect, packed, mask);
+    }
+}
+
+/// Fills the scissored `rect` of an RGBA32F plane, honoring the per-channel mask.
+#[cold]
+#[inline(never)]
+fn clear_color_rgba32f(
+    buf: &mut [f32],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    rgba: [f32; 4],
+    mask: [bool; 4],
+) {
+    if !rect_fits_plane(width, height, rect) {
+        return;
+    }
+    if mask == [true; 4] {
+        if is_full_rect(width, height, rect) {
+            buf.as_chunks_mut::<4>().0.fill(rgba);
+            return;
+        }
+        for y in rect.y..rect.y + rect.h {
+            let (start, end) = row_span(width, rect, y, 4);
+            let Some(row) = buf.get_mut(start..end) else { continue };
+            row.as_chunks_mut::<4>().0.fill(rgba);
+        }
+        return;
+    }
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        let Some(row) = buf.get_mut(start..end) else { continue };
+        for px in row.chunks_exact_mut(4) {
+            for ((slot, value), enabled) in px.iter_mut().zip(rgba).zip(mask) {
+                if enabled {
+                    *slot = value;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn sample_texel(
+    plane: &ColorPlane,
+    width: u32,
+    height: u32,
+    x: i64,
+    y: i64,
+) -> [f32; 4] {
+    if !(0..width as i64).contains(&x) || !(0..height as i64).contains(&y) {
+        return [0.0; 4];
+    }
+    plane.read_rgba(y as usize * width as usize + x as usize)
+}
+
+#[inline(always)]
+fn sample_nearest(
+    plane: &ColorPlane,
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+) -> [f32; 4] {
+    sample_texel(plane, width, height, x.floor() as i64, y.floor() as i64)
+}
+
+#[inline(always)]
+fn sample_bilinear(
+    plane: &ColorPlane,
+    width: u32,
+    height: u32,
+    x: f32,
+    y: f32,
+) -> [f32; 4] {
+    let cx = x - 0.5;
+    let cy = y - 0.5;
+    let x0f = cx.floor();
+    let y0f = cy.floor();
+    let fx = cx - x0f;
+    let fy = cy - y0f;
+    let x0 = x0f as i64;
+    let y0 = y0f as i64;
+    let c00 = sample_texel(plane, width, height, x0, y0);
+    let c10 = sample_texel(plane, width, height, x0 + 1, y0);
+    let c01 = sample_texel(plane, width, height, x0, y0 + 1);
+    let c11 = sample_texel(plane, width, height, x0 + 1, y0 + 1);
+    let top = [
+        c00[0] + (c10[0] - c00[0]) * fx,
+        c00[1] + (c10[1] - c00[1]) * fx,
+        c00[2] + (c10[2] - c00[2]) * fx,
+        c00[3] + (c10[3] - c00[3]) * fx,
+    ];
+    let bottom = [
+        c01[0] + (c11[0] - c01[0]) * fx,
+        c01[1] + (c11[1] - c01[1]) * fx,
+        c01[2] + (c11[2] - c01[2]) * fx,
+        c01[3] + (c11[3] - c01[3]) * fx,
+    ];
+    [
+        top[0] + (bottom[0] - top[0]) * fy,
+        top[1] + (bottom[1] - top[1]) * fy,
+        top[2] + (bottom[2] - top[2]) * fy,
+        top[3] + (bottom[3] - top[3]) * fy,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(actual: [f32; 4], expected: [f32; 4]) {
+        for i in 0..4 {
+            assert!(
+                (actual[i] - expected[i]).abs() < 1e-6,
+                "lane {i}: {} vs {}",
+                actual[i],
+                expected[i]
+            );
+        }
+    }
+
+    /// Exact (bitwise) comparison, including signed zero and NaN payloads.
+    fn assert_bits(actual: [f32; 4], expected: [f32; 4]) {
+        for i in 0..4 {
+            assert_eq!(
+                actual[i].to_bits(),
+                expected[i].to_bits(),
+                "lane {i}: {:?} vs {:?}",
+                actual[i],
+                expected[i]
+            );
+        }
+    }
+
+    /// Test-only copy of the general blend path, used to prove the fast paths are exact.
+    fn general_blend(src: [f32; 4], dst: [f32; 4], state: &BlendState) -> [f32; 4] {
+        if !state.enabled {
+            return src;
+        }
+        let sf = blend_factor(state.src_rgb, src, dst, state.constant_color);
+        let df = blend_factor(state.dst_rgb, src, dst, state.constant_color);
+        let saf = blend_factor(state.src_alpha, src, dst, state.constant_color);
+        let daf = blend_factor(state.dst_alpha, src, dst, state.constant_color);
+        let rgb_minmax = matches!(state.eq_rgb, BlendEquation::Min | BlendEquation::Max);
+        let rgb: [f32; 3] = core::array::from_fn(|i| {
+            let (s, d) =
+                if rgb_minmax { (src[i], dst[i]) } else { (src[i] * sf[i], dst[i] * df[i]) };
+            blend_equation(state.eq_rgb, s, d)
+        });
+        let alpha_minmax = matches!(state.eq_alpha, BlendEquation::Min | BlendEquation::Max);
+        let (s, d) = if alpha_minmax {
+            (src[3], dst[3])
+        } else {
+            (src[3] * saf[3], dst[3] * daf[3])
+        };
+        [rgb[0], rgb[1], rgb[2], blend_equation(state.eq_alpha, s, d)]
+    }
+
+    fn fill(plane: &mut ColorPlane, colors: &[[f32; 4]]) {
+        for (idx, color) in colors.iter().enumerate() {
+            plane.write_rgba(idx, *color, [true; 4]);
+        }
+    }
+
+    /// Test-only copy of the per-pixel blit loop the 1:1 row copy replaces.
+    fn blit_reference(
+        dst: &mut RenderTarget,
+        src: &RenderTarget,
+        src_gl_rect: [i32; 4],
+        dst_gl_rect: [i32; 4],
+        linear: bool,
+        gl_scissor: Option<Rect>,
+    ) {
+        let scissor = dst.gl_scissor_to_topdown(gl_scissor);
+        let region = dst_topdown_region(dst.width, dst.height, dst_gl_rect).intersect(scissor);
+        if region.is_empty() {
+            return;
+        }
+        let src_plane = src.colors[0].as_ref().unwrap();
+        let (sx, sy, sw, sh) = (
+            src_gl_rect[0] as f32,
+            src_gl_rect[1] as f32,
+            src_gl_rect[2] as f32,
+            src_gl_rect[3] as f32,
+        );
+        let (dx, dy, dw, dh) = (
+            dst_gl_rect[0] as f32,
+            dst_gl_rect[1] as f32,
+            dst_gl_rect[2] as f32,
+            dst_gl_rect[3] as f32,
+        );
+        let (dst_width, dst_height) = (dst.width, dst.height);
+        let dst_plane = dst.colors[0].as_mut().unwrap();
+        for py in region.y..region.y + region.h {
+            let gl_y = dst_height as f32 - py as f32 - 0.5;
+            let v = (gl_y - dy) / dh;
+            let src_td_y = src.height as f32 - (sy + v * sh);
+            for px in region.x..region.x + region.w {
+                let gl_x = px as f32 + 0.5;
+                let u = (gl_x - dx) / dw;
+                let src_td_x = sx + u * sw;
+                let rgba = if linear {
+                    sample_bilinear(src_plane, src.width, src.height, src_td_x, src_td_y)
+                } else {
+                    sample_nearest(src_plane, src.width, src.height, src_td_x, src_td_y)
+                };
+                dst_plane.write_rgba(
+                    py as usize * dst_width as usize + px as usize,
+                    rgba,
+                    [true; 4],
+                );
+            }
+        }
+    }
+
+    /// Seeds a target whose pixels vary per index, so copies cannot alias by luck.
+    fn seeded(width: u32, height: u32) -> RenderTarget {
+        let mut target = RenderTarget::new(width, height, false, false).unwrap();
+        let plane = target.colors[0].as_mut().unwrap();
+        for idx in 0..(width * height) as usize {
+            let v = (idx % 5) as f32 / 5.0;
+            plane.write_rgba(idx, [v, 1.0 - v, 0.25, 1.0], [true; 4]);
+        }
+        target
+    }
+
+    fn blit_pair(
+        dst_width: u32,
+        dst_height: u32,
+        src_rect: [i32; 4],
+        dst_rect: [i32; 4],
+        linear: bool,
+        scissor: Option<Rect>,
+    ) -> (RenderTarget, RenderTarget) {
+        let src = seeded(4, 3);
+        let mut expected = RenderTarget::new(dst_width, dst_height, false, false).unwrap();
+        let mut actual = expected.clone();
+        for target in [&mut expected, &mut actual] {
+            target.clear_color_attachment(0, [0.5, 0.5, 0.5, 1.0], [true; 4], None);
+        }
+        blit_reference(&mut expected, &src, src_rect, dst_rect, linear, scissor);
+        actual.blit_color_from(&src, 0, 0, src_rect, dst_rect, linear, scissor);
+        (actual, expected)
+    }
+
+    #[test]
+    fn blit_1to1_row_copy_matches_per_pixel_reference() {
+        let cases = [
+            (4, 3, [0, 0, 4, 3], [0, 0, 4, 3], None),
+            (4, 3, [1, 1, 2, 2], [2, 0, 2, 2], None),
+            (4, 3, [0, 0, 3, 2], [1, 1, 3, 2], Some(Rect { x: 2, y: 1, w: 2, h: 2 })),
+            (6, 5, [0, 0, 4, 3], [1, 1, 4, 3], None),
+            // A rect that leaves the target keeps the clipped per-pixel path.
+            (4, 3, [0, 0, 4, 3], [2, 0, 4, 3], None),
+        ];
+        for (dw, dh, src_rect, dst_rect, scissor) in cases {
+            let (actual, expected) = blit_pair(dw, dh, src_rect, dst_rect, false, scissor);
+            assert_eq!(
+                actual.primary_rgba8().unwrap(),
+                expected.primary_rgba8().unwrap(),
+                "case {src_rect:?} -> {dst_rect:?} scissor {scissor:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blit_flip_and_linear_keep_per_pixel_reference() {
+        let cases = [([0, 3, 4, -3], [0, 0, 4, 3], false), ([0, 0, 4, 3], [0, 0, 4, 3], true)];
+        for (src_rect, dst_rect, linear) in cases {
+            let (actual, expected) = blit_pair(4, 3, src_rect, dst_rect, linear, None);
+            assert_eq!(
+                actual.primary_rgba8().unwrap(),
+                expected.primary_rgba8().unwrap(),
+                "case {src_rect:?} -> {dst_rect:?} linear {linear}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_rejects_oversized_and_allows_empty() {
+        assert!(RenderTarget::new(MAX_TARGET_DIM + 1, 1, false, false).is_err());
+        assert!(RenderTarget::new(1, MAX_TARGET_DIM + 1, false, false).is_err());
+        let empty = RenderTarget::new(0, 0, true, true).unwrap();
+        assert_eq!(empty.byte_size(), 0);
+    }
+
+    #[test]
+    fn clean_bitset_tracks_whole_plane_clears_only() {
+        let mut t = RenderTarget::new(64, 48, true, true).unwrap();
+        for ty in 0..2 {
+            for tx in 0..2 {
+                assert!(t.is_color0_tile_clean(tx, ty));
+                assert!(t.is_depth_tile_clean(tx, ty));
+                assert!(t.is_stencil_tile_clean(tx, ty));
+            }
+        }
+        assert_eq!(t.clear_color0_val(), [0, 0, 0, 0]);
+        assert_eq!(t.clear_depth_val(), 1.0);
+        assert_eq!(t.clear_stencil_val(), 0);
+
+        t.clear_color_attachment(0, [0.25, 0.5, 0.75, 1.0], [true; 4], None);
+        assert!(t.is_color0_tile_clean(0, 0));
+        assert_eq!(t.clear_color0_val(), [64, 128, 191, 255]);
+        // A scissored or masked clear leaves no single value behind.
+        t.clear_color_attachment(
+            0,
+            [1.0, 0.0, 0.0, 1.0],
+            [true; 4],
+            Some(Rect { x: 0, y: 0, w: 8, h: 8 }),
+        );
+        assert!(!t.is_color0_tile_clean(0, 0));
+        t.clear_color_attachment(0, [0.0, 1.0, 0.0, 1.0], [false, true, false, false], None);
+        assert!(!t.is_color0_tile_clean(0, 0));
+
+        t.clear_depth(0.25, true, None);
+        assert!(t.is_depth_tile_clean(0, 0));
+        assert_eq!(t.clear_depth_val(), 0.25);
+        t.clear_depth(0.5, true, Some(Rect { x: 0, y: 0, w: 8, h: 8 }));
+        assert!(!t.is_depth_tile_clean(0, 0));
+
+        t.clear_stencil(0xAB, 0xFF, None);
+        assert!(t.is_stencil_tile_clean(0, 0));
+        assert_eq!(t.clear_stencil_val(), 0xAB);
+        t.clear_stencil(0xCD, 0x0F, None);
+        assert!(!t.is_stencil_tile_clean(0, 0));
+
+        t.invalidate_all_clean();
+        assert!(!t.is_color0_tile_clean(0, 0));
+        assert!(!t.is_depth_tile_clean(0, 0));
+        assert!(!t.is_stencil_tile_clean(0, 0));
+        // A resize reallocates every plane at its allocation value, so the bits return.
+        t.resize(32, 32).unwrap();
+        assert!(t.is_color0_tile_clean(0, 0));
+        assert!(t.is_depth_tile_clean(0, 0));
+        assert!(t.is_stencil_tile_clean(0, 0));
+    }
+
+    #[test]
+    fn hiz_starts_valid_and_follows_whole_plane_clears() {
+        let mut t = RenderTarget::new(64, 48, true, false).unwrap();
+        // Every tile of a fresh depth plane holds 1.0, so its bound is the clear value.
+        assert_eq!(t.tile_hiz_max(0, 0), Some([1.0; 16]));
+        assert_eq!(t.tile_hiz_max(1, 1), Some([1.0; 16]));
+        t.clear_depth(0.25, true, None);
+        assert_eq!(t.tile_hiz_max(1, 0), Some([0.25; 16]));
+        // A scissored clear changes an unknown subset, so every bound is dropped.
+        t.clear_depth(0.5, true, Some(Rect { x: 0, y: 0, w: 8, h: 8 }));
+        assert_eq!(t.tile_hiz_max(0, 0), None);
+        assert_eq!(t.tile_hiz_max(1, 1), None);
+        // A resize reallocates the depth plane at 1.0, so the bounds return valid.
+        t.resize(32, 32).unwrap();
+        assert_eq!(t.tile_hiz_max(0, 0), Some([1.0; 16]));
+    }
+
+    #[test]
+    fn hiz_helpers_store_and_drop_a_tile_bound() {
+        let mut t = RenderTarget::new(64, 64, true, false).unwrap();
+        // A clean tile always reports its exact clear value, so dirty both before storing.
+        t.mark_depth_dirty(Rect { x: 0, y: 0, w: 64, h: 32 });
+        assert!(!t.is_depth_tile_clean(0, 0));
+        assert!(!t.is_depth_tile_clean(1, 0));
+        // The fresh bound survives the dirty bit until a draw stores a tighter one.
+        assert_eq!(t.tile_hiz_max(0, 0), Some([1.0; 16]));
+        let blocks: [f32; 16] = core::array::from_fn(|i| i as f32 / 16.0);
+        t.set_tile_hiz_max(0, 0, blocks);
+        t.set_tile_hiz_max(1, 0, blocks);
+        assert_eq!(t.tile_hiz_max(0, 0), Some(blocks));
+        t.invalidate_tile_hiz(0, 0);
+        assert_eq!(t.tile_hiz_max(0, 0), None);
+        assert_eq!(t.tile_hiz_max(1, 0), Some(blocks));
+        t.invalidate_hiz();
+        assert_eq!(t.tile_hiz_max(1, 0), None);
+    }
+
+    #[test]
+    fn hiz_is_absent_without_a_depth_plane() {
+        let t = RenderTarget::new(32, 32, false, false).unwrap();
+        assert_eq!(t.tile_hiz_max(0, 0), None);
+    }
+
+    #[test]
+    fn byte_size_sums_planes() {
+        let target = RenderTarget::new(2, 3, true, true).unwrap();
+        assert_eq!(target.byte_size(), 24 + 24 + 6);
+    }
+
+    #[test]
+    fn resize_reallocates_existing_planes() {
+        let mut target = RenderTarget::new(1, 1, true, true).unwrap();
+        target.resize(4, 2).unwrap();
+        assert_eq!(target.byte_size(), 4 * 2 * 4 + 4 * 2 * 4 + 4 * 2);
+        assert!(target.resize(MAX_TARGET_DIM + 1, 2).is_err());
+    }
+
+    #[test]
+    fn gl_scissor_converts_and_clamps() {
+        let target = RenderTarget::new(4, 4, false, false).unwrap();
+        assert_eq!(
+            target.gl_scissor_to_topdown(Some(Rect { x: 1, y: 1, w: 2, h: 2 })),
+            Rect { x: 1, y: 1, w: 2, h: 2 }
+        );
+        assert_eq!(
+            target.gl_scissor_to_topdown(Some(Rect { x: -2, y: -2, w: 3, h: 3 })),
+            Rect { x: 0, y: 3, w: 1, h: 1 }
+        );
+        assert_eq!(
+            target.gl_scissor_to_topdown(None),
+            Rect { x: 0, y: 0, w: 4, h: 4 }
+        );
+    }
+
+    #[test]
+    fn clear_color_respects_mask() {
+        let mut target = RenderTarget::new(1, 1, false, false).unwrap();
+        target.colors[0]
+            .as_mut()
+            .unwrap()
+            .write_rgba(0, [0.2, 0.4, 0.6, 0.8], [true; 4]);
+        target.clear_color_attachment(0, [1.0, 0.0, 0.0, 1.0], [true, false, false, false], None);
+        let bytes = target.primary_rgba8().unwrap();
+        assert_eq!(bytes, &[255, 102, 153, 204][..]);
+    }
+
+    #[test]
+    fn clear_color_scissor_is_bottom_left() {
+        let mut target = RenderTarget::new(4, 4, false, false).unwrap();
+        target.clear_color_attachment(0, [0.0, 0.0, 0.0, 1.0], [true; 4], None);
+        target.clear_color_attachment(
+            0,
+            [1.0, 1.0, 1.0, 1.0],
+            [true; 4],
+            Some(Rect { x: 1, y: 1, w: 2, h: 2 }),
+        );
+        let bytes = target.primary_rgba8().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let b = (y * 4 + x) * 4;
+            [bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]
+        };
+        assert_eq!(pixel(1, 1), [255, 255, 255, 255]);
+        assert_eq!(pixel(2, 2), [255, 255, 255, 255]);
+        assert_eq!(pixel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel(1, 3), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clear_depth_honors_mask_and_scissor() {
+        let mut target = RenderTarget::new(2, 2, true, false).unwrap();
+        target.clear_depth(0.5, true, Some(Rect { x: 0, y: 0, w: 1, h: 1 }));
+        let depth = target.depth.as_ref().unwrap();
+        assert_eq!(depth[2], 0.5);
+        assert_eq!(depth[0], 1.0);
+        target.clear_depth(0.0, false, None);
+        assert_eq!(target.depth.as_ref().unwrap()[2], 0.5);
+    }
+
+    #[test]
+    fn deferred_depth_clear_writes_only_when_materialized() {
+        let mut target = RenderTarget::new(64, 64, true, false).unwrap();
+        target.clear_depth(0.25, true, None);
+        assert!(target.is_depth_deferred());
+        // Negative control: the backing plane still holds its allocation value.
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 1.0));
+        target.materialize_depth();
+        assert!(!target.is_depth_deferred());
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 0.25));
+        // A second whole-plane clear replaces the value without touching the plane.
+        target.clear_depth(0.75, true, None);
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 0.25));
+        target.materialize_all();
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 0.75));
+    }
+
+    #[test]
+    fn deferred_stencil_clear_writes_only_when_materialized() {
+        let mut target = RenderTarget::new(64, 64, false, true).unwrap();
+        target.clear_stencil(0x5A, 0xFF, None);
+        assert!(target.is_stencil_deferred());
+        assert!(target.stencil.as_ref().unwrap().iter().all(|s| *s == 0));
+        target.materialize_stencil();
+        assert!(!target.is_stencil_deferred());
+        assert!(target.stencil.as_ref().unwrap().iter().all(|s| *s == 0x5A));
+    }
+
+    #[test]
+    fn a_partial_clear_materializes_the_deferred_plane_first() {
+        let mut target = RenderTarget::new(64, 64, true, true).unwrap();
+        target.clear_depth(0.25, true, None);
+        target.clear_stencil(0x11, 0xFF, None);
+        target.clear_depth(0.75, true, Some(Rect { x: 0, y: 0, w: 4, h: 4 }));
+        target.clear_stencil(0x22, 0xFF, Some(Rect { x: 0, y: 0, w: 4, h: 4 }));
+        assert!(!target.is_depth_deferred());
+        assert!(!target.is_stencil_deferred());
+        let depth = target.depth.as_ref().unwrap();
+        assert_eq!(depth[60 * 64], 0.75);
+        assert_eq!(depth[63], 0.25);
+        let stencil = target.stencil.as_ref().unwrap();
+        assert_eq!(stencil[60 * 64], 0x22);
+        assert_eq!(stencil[63], 0x11);
+    }
+
+    #[test]
+    fn resize_drops_the_deferred_clear_flags() {
+        let mut target = RenderTarget::new(8, 8, true, true).unwrap();
+        target.clear_depth(0.25, true, None);
+        target.clear_stencil(7, 0xFF, None);
+        target.resize(16, 16).unwrap();
+        assert!(!target.is_depth_deferred());
+        assert!(!target.is_stencil_deferred());
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 1.0));
+        assert!(target.stencil.as_ref().unwrap().iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn clear_stencil_honors_write_mask() {
+        let mut target = RenderTarget::new(1, 1, false, true).unwrap();
+        target.clear_stencil(0xFF, 0xFF, None);
+        target.clear_stencil(0x00, 0x0F, None);
+        assert_eq!(target.stencil.as_ref().unwrap()[0], 0xF0);
+    }
+
+    fn pixel_at(bytes: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+        let b = (y * width + x) * 4;
+        [bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]
+    }
+
+    #[test]
+    fn clear_color_full_fills_every_pixel() {
+        let mut target = RenderTarget::new(3, 2, false, false).unwrap();
+        target.clear_color_attachment(0, [0.0, 0.0, 0.0, 1.0], [true; 4], None);
+        assert_eq!(target.primary_rgba8().unwrap(), [0u8, 0, 0, 255].repeat(6));
+        target.clear_color_attachment(0, [1.0, 1.0, 1.0, 1.0], [true; 4], None);
+        assert_eq!(target.primary_rgba8().unwrap(), [255u8; 4].repeat(6));
+        // Non-uniform channels must take the per-pixel copy path.
+        target.clear_color_attachment(0, [1.0, 0.5, 0.25, 1.0], [true; 4], None);
+        assert_eq!(target.primary_rgba8().unwrap(), [255u8, 128, 64, 255].repeat(6));
+    }
+
+    #[test]
+    fn force_opaque_alpha_rect_only_touches_its_rows() {
+        let mut target = RenderTarget::new(3, 2, false, false).unwrap();
+        target.clear_color_attachment(0, [0.5, 0.5, 0.5, 0.0], [true; 4], None);
+        // Top-down row 1 only, columns 0..2.
+        target.force_opaque_alpha_rect(Rect { x: 0, y: 1, w: 2, h: 1 });
+        let bytes = target.primary_rgba8().unwrap();
+        assert_eq!(pixel_at(bytes, 3, 0, 0), [128, 128, 128, 0]);
+        assert_eq!(pixel_at(bytes, 3, 1, 0), [128, 128, 128, 0]);
+        assert_eq!(pixel_at(bytes, 3, 0, 1), [128, 128, 128, 255]);
+        assert_eq!(pixel_at(bytes, 3, 1, 1), [128, 128, 128, 255]);
+        assert_eq!(pixel_at(bytes, 3, 2, 1), [128, 128, 128, 0]);
+        // An out-of-bounds rect is ignored.
+        target.force_opaque_alpha_rect(Rect { x: 2, y: 0, w: 4, h: 1 });
+        assert_eq!(pixel_at(target.primary_rgba8().unwrap(), 3, 2, 0), [128, 128, 128, 0]);
+    }
+
+    fn write_plane_bytes(target: &mut RenderTarget, pattern: impl Fn(usize) -> u8) {
+        let Some(ColorPlane::Rgba8(plane)) = target.colors[0].as_mut() else {
+            panic!("primary plane is not RGBA8");
+        };
+        for (index, byte) in plane.bytes.iter_mut().enumerate() {
+            *byte = pattern(index);
+        }
+    }
+
+    /// Asserts every RGB channel survived and each alpha matched `expected_alpha`.
+    fn assert_rgb_preserved(
+        before: &[u8],
+        after: &[u8],
+        width: usize,
+        height: usize,
+        expected_alpha: impl Fn(usize, usize) -> u8,
+    ) {
+        for y in 0..height {
+            for x in 0..width {
+                let base = (y * width + x) * 4;
+                assert_eq!(&after[base..base + 3], &before[base..base + 3], "({x},{y}) RGB");
+                assert_eq!(after[base + 3], expected_alpha(x, y), "({x},{y}) alpha");
+            }
+        }
+    }
+
+    #[test]
+    fn force_opaque_alpha_sets_alpha_only_on_odd_widths() {
+        for srgb in [false, true] {
+            let formats = [if srgb { ColorFormat::Srgb8Alpha8 } else { ColorFormat::Rgba8 }];
+            let mut target =
+                RenderTarget::with_colors(5, 3, &formats, false, false).expect("target");
+            write_plane_bytes(&mut target, |i| (i as u8).wrapping_mul(37).wrapping_add(11));
+            let before = target.primary_rgba8().unwrap().to_vec();
+            target.force_opaque_alpha();
+            let after = target.primary_rgba8().unwrap();
+            assert_eq!(after.len(), 5 * 3 * 4);
+            assert_rgb_preserved(&before, after, 5, 3, |_, _| 255);
+        }
+    }
+
+    #[test]
+    fn force_opaque_alpha_rect_sets_alpha_only_inside_an_odd_width_rect() {
+        let mut target = RenderTarget::new(9, 3, false, false).unwrap();
+        write_plane_bytes(&mut target, |i| (i as u8).wrapping_mul(53).wrapping_add(3));
+        let before = target.primary_rgba8().unwrap().to_vec();
+        // Rows 1..3, columns 1..8: 28 bytes per row, so one 16-byte step plus a tail.
+        target.force_opaque_alpha_rect(Rect { x: 1, y: 1, w: 7, h: 2 });
+        let after = target.primary_rgba8().unwrap();
+        let inside = |x: usize, y: usize| (1..8).contains(&x) && (1..3).contains(&y);
+        assert_rgb_preserved(&before, after, 9, 3, |x, y| {
+            if inside(x, y) {
+                255
+            } else {
+                before[(y * 9 + x) * 4 + 3]
+            }
+        });
+    }
+
+    #[test]
+    fn resize_zero_fills_alpha_so_callers_must_reforce_it() {
+        let mut target = RenderTarget::new(2, 2, false, false).unwrap();
+        target.force_opaque_alpha();
+        assert!(target.primary_rgba8().unwrap().iter().skip(3).step_by(4).all(|a| *a == 255));
+        target.resize(4, 4).unwrap();
+        // A resized plane is freshly zeroed, which is why `GlContext::resize` re-forces alpha.
+        let resized = target.primary_rgba8().unwrap();
+        assert_eq!(resized.len(), 4 * 4 * 4);
+        assert!(resized.iter().skip(3).step_by(4).all(|a| *a == 0));
+        target.force_opaque_alpha();
+        assert!(target.primary_rgba8().unwrap().iter().skip(3).step_by(4).all(|a| *a == 255));
+    }
+
+    #[test]
+    fn clear_color_scissor_fills_rows_only() {
+        let mut target = RenderTarget::new(3, 3, false, false).unwrap();
+        target.clear_color_attachment(0, [0.0, 0.0, 0.0, 1.0], [true; 4], None);
+        // GL scissor y=1..3 maps to top-down rows 0..2, x=1..3.
+        target.clear_color_attachment(
+            0,
+            [1.0, 1.0, 1.0, 1.0],
+            [true; 4],
+            Some(Rect { x: 1, y: 1, w: 2, h: 2 }),
+        );
+        let bytes = target.primary_rgba8().unwrap();
+        assert_eq!(pixel_at(bytes, 3, 1, 0), [255; 4]);
+        assert_eq!(pixel_at(bytes, 3, 2, 1), [255; 4]);
+        assert_eq!(pixel_at(bytes, 3, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(bytes, 3, 0, 1), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(bytes, 3, 1, 2), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(bytes, 3, 2, 2), [0, 0, 0, 255]);
+
+        // A non-uniform color inside the same scissor keeps the outside untouched.
+        target.clear_color_attachment(
+            0,
+            [1.0, 0.5, 0.25, 1.0],
+            [true; 4],
+            Some(Rect { x: 1, y: 1, w: 2, h: 2 }),
+        );
+        let bytes = target.primary_rgba8().unwrap();
+        assert_eq!(pixel_at(bytes, 3, 1, 0), [255, 128, 64, 255]);
+        assert_eq!(pixel_at(bytes, 3, 2, 1), [255, 128, 64, 255]);
+        assert_eq!(pixel_at(bytes, 3, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(pixel_at(bytes, 3, 2, 2), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clear_color_partial_mask_keeps_other_channels() {
+        let mut target = RenderTarget::new(2, 1, false, false).unwrap();
+        target.clear_color_attachment(0, [0.2, 0.4, 0.6, 0.8], [true; 4], None);
+        let before = target.primary_rgba8().unwrap().to_vec();
+        assert_eq!(pixel_at(&before, 2, 0, 0), [51, 102, 153, 204]);
+        target.clear_color_attachment(0, [1.0, 0.0, 0.0, 1.0], [true, false, true, false], None);
+        let bytes = target.primary_rgba8().unwrap();
+        assert_eq!(pixel_at(bytes, 2, 0, 0), [255, 102, 0, 204]);
+        assert_eq!(pixel_at(bytes, 2, 1, 0), [255, 102, 0, 204]);
+        // An all-false mask is a no-op.
+        let before = target.primary_rgba8().unwrap().to_vec();
+        target.clear_color_attachment(0, [0.0; 4], [false; 4], None);
+        assert_eq!(target.primary_rgba8().unwrap(), &before[..]);
+    }
+
+    #[test]
+    fn clear_color_matches_reference_for_mask_and_scissor() {
+        let width = 5u32;
+        let height = 4u32;
+        let cases = [
+            (None, [true; 4], [0.25, 0.5, 0.75, 1.0]),
+            (None, [true, false, true, false], [0.1, 0.2, 0.3, 0.4]),
+            (Some(Rect { x: 1, y: 1, w: 3, h: 2 }), [true; 4], [0.9, 0.8, 0.7, 0.6]),
+            (
+                Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
+                [false, true, false, true],
+                [0.3, 0.6, 0.2, 0.8],
+            ),
+        ];
+        for (scissor, mask, rgba) in cases {
+            let mut target = RenderTarget::new(width, height, false, false).unwrap();
+            // Seed a deterministic pattern so partial-mask cases have channels to keep.
+            {
+                let plane = target.colors[0].as_mut().unwrap();
+                for idx in 0..(width * height) as usize {
+                    let v = (idx % 7) as f32 / 7.0;
+                    plane.write_rgba(idx, [v, 1.0 - v, v * 0.5, 1.0], [true; 4]);
+                }
+            }
+            let mut expected = target.primary_rgba8().unwrap().to_vec();
+            let rect = target.gl_scissor_to_topdown(scissor);
+            for y in rect.y..rect.y + rect.h {
+                for x in rect.x..rect.x + rect.w {
+                    let base = (y as usize * width as usize + x as usize) * 4;
+                    for ch in 0..4 {
+                        if mask[ch] {
+                            expected[base + ch] = to_u8(rgba[ch]);
+                        }
+                    }
+                }
+            }
+            target.clear_color_attachment(0, rgba, mask, scissor);
+            assert_eq!(target.primary_rgba8().unwrap(), &expected[..]);
+        }
+    }
+
+    #[test]
+    fn write_rgba_full_mask_matches_per_channel_writes() {
+        let colors = [[0.2, 0.4, 0.6, 0.8], [1.0, 0.0, 0.5, 0.25], [0.0; 4]];
+        let mut full = RenderTarget::new(3, 1, false, false).unwrap();
+        let mut per_channel = RenderTarget::new(3, 1, false, false).unwrap();
+        for (idx, rgba) in colors.iter().enumerate() {
+            full.colors[0].as_mut().unwrap().write_rgba(idx, *rgba, [true; 4]);
+            // Four masked writes take the per-channel path the fast path replaces.
+            for ch in 0..4 {
+                let mut mask = [false; 4];
+                mask[ch] = true;
+                per_channel.colors[0].as_mut().unwrap().write_rgba(idx, *rgba, mask);
+            }
+        }
+        assert_eq!(full.primary_rgba8().unwrap(), per_channel.primary_rgba8().unwrap());
+    }
+
+    #[test]
+    fn clear_color_rgba32f_full_and_scissored() {
+        let mut target = RenderTarget::new(2, 2, false, false).unwrap();
+        target.colors[0] = Some(ColorPlane::new_rgba32f(2, 2));
+        let color = [0.25, -2.0, 3.0, 1.5];
+        target.clear_color_attachment(0, color, [true; 4], None);
+        let plane = target.colors[0].as_ref().unwrap();
+        assert_eq!(plane.read_rgba(0), color);
+        assert_eq!(plane.read_rgba(3), color);
+
+        // GL scissor y=1..2 in a 2-row target is top-down row 0, x=0..1.
+        target.clear_color_attachment(0, [0.0; 4], [true; 4], Some(Rect { x: 0, y: 1, w: 1, h: 1 }));
+        let plane = target.colors[0].as_ref().unwrap();
+        assert_eq!(plane.read_rgba(0), [0.0; 4]);
+        assert_eq!(plane.read_rgba(1), color);
+        assert_eq!(plane.read_rgba(2), color);
+    }
+
+    #[test]
+    fn clear_color_rgba32f_partial_mask() {
+        let mut target = RenderTarget::new(2, 1, false, false).unwrap();
+        target.colors[0] = Some(ColorPlane::new_rgba32f(2, 1));
+        target.clear_color_attachment(0, [1.0, 2.0, 3.0, 4.0], [true; 4], None);
+        target.clear_color_attachment(0, [-1.0, -2.0, -3.0, -4.0], [false, true, false, true], None);
+        let plane = target.colors[0].as_ref().unwrap();
+        assert_eq!(plane.read_rgba(0), [1.0, -2.0, 3.0, -4.0]);
+        assert_eq!(plane.read_rgba(1), [1.0, -2.0, 3.0, -4.0]);
+    }
+
+    #[test]
+    fn clear_color_rgba32f_masked_scissor_matches_reference() {
+        let (width, height) = (5u32, 4u32);
+        let scissor = Some(Rect { x: 1, y: 1, w: 3, h: 2 });
+        let mask = [true, false, true, false];
+        let rgba = [-0.5, 0.25, 3.0, 0.75];
+        let mut target = RenderTarget::new(width, height, false, false).unwrap();
+        target.colors[0] = Some(ColorPlane::new_rgba32f(width, height));
+        {
+            let plane = target.colors[0].as_mut().unwrap();
+            for idx in 0..(width * height) as usize {
+                let v = idx as f32;
+                plane.write_rgba(idx, [v, -v, v * 0.5, 1.0], [true; 4]);
+            }
+        }
+        let mut expected = target.clone();
+        let rect = target.gl_scissor_to_topdown(scissor);
+        {
+            let plane = expected.colors[0].as_mut().unwrap();
+            for y in rect.y..rect.y + rect.h {
+                for x in rect.x..rect.x + rect.w {
+                    let idx = (y as u32 * width + x as u32) as usize;
+                    let mut px = plane.read_rgba(idx);
+                    for (ch, enabled) in mask.into_iter().enumerate() {
+                        if enabled {
+                            px[ch] = rgba[ch];
+                        }
+                    }
+                    plane.write_rgba(idx, px, [true; 4]);
+                }
+            }
+        }
+        target.clear_color_attachment(0, rgba, mask, scissor);
+        let actual = target.colors[0].as_ref().unwrap();
+        let expected = expected.colors[0].as_ref().unwrap();
+        for idx in 0..(width * height) as usize {
+            assert_bits(actual.read_rgba(idx), expected.read_rgba(idx));
+        }
+    }
+
+    #[test]
+    fn clear_stencil_masked_scissor_matches_reference() {
+        let (width, height) = (4u32, 3u32);
+        let scissor = Some(Rect { x: 1, y: 0, w: 2, h: 2 });
+        let mut target = RenderTarget::new(width, height, false, true).unwrap();
+        {
+            let buf = target.stencil.as_mut().unwrap();
+            for (i, s) in buf.iter_mut().enumerate() {
+                *s = (i * 37) as u8;
+            }
+        }
+        let mut expected = target.stencil.clone().unwrap();
+        let rect = target.gl_scissor_to_topdown(scissor);
+        for y in rect.y..rect.y + rect.h {
+            for x in rect.x..rect.x + rect.w {
+                let idx = (y as u32 * width + x as u32) as usize;
+                expected[idx] = (expected[idx] & !0x3C) | (0xA5 & 0x3C);
+            }
+        }
+        target.clear_stencil(0xA5, 0x3C, scissor);
+        assert_eq!(target.stencil.as_ref().unwrap(), &expected);
+    }
+
+    #[test]
+    fn clear_depth_scissor_matches_reference() {
+        let (width, height) = (5u32, 4u32);
+        let mut target = RenderTarget::new(width, height, true, false).unwrap();
+        let mut expected = target.depth.clone().unwrap();
+        let rect = target.gl_scissor_to_topdown(Some(Rect { x: 2, y: 1, w: 2, h: 2 }));
+        for y in rect.y..rect.y + rect.h {
+            for x in rect.x..rect.x + rect.w {
+                expected[(y as u32 * width + x as u32) as usize] = 0.5;
+            }
+        }
+        target.clear_depth(0.5, true, Some(Rect { x: 2, y: 1, w: 2, h: 2 }));
+        assert_eq!(target.depth.as_ref().unwrap(), &expected);
+        // A cleared full target starts from ones, so an all-fill case is exact.
+        target.clear_depth(0.0, true, None);
+        target.materialize_depth();
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 0.0));
+    }
+
+    #[test]
+    fn clear_stencil_full_mask_scissor_matches_reference() {
+        let (width, height) = (5u32, 4u32);
+        let mut target = RenderTarget::new(width, height, false, true).unwrap();
+        target.stencil.as_mut().unwrap().fill(0xFF);
+        let mut expected = target.stencil.clone().unwrap();
+        let rect = target.gl_scissor_to_topdown(Some(Rect { x: 1, y: 0, w: 3, h: 2 }));
+        for y in rect.y..rect.y + rect.h {
+            for x in rect.x..rect.x + rect.w {
+                expected[(y as u32 * width + x as u32) as usize] = 0x0F;
+            }
+        }
+        target.clear_stencil(0x0F, 0xFF, Some(Rect { x: 1, y: 0, w: 3, h: 2 }));
+        assert_eq!(target.stencil.as_ref().unwrap(), &expected);
+    }
+
+    #[test]
+    fn clear_depth_full_and_scissored() {
+        let mut target = RenderTarget::new(3, 2, true, false).unwrap();
+        target.clear_depth(2.0, true, None);
+        target.materialize_depth();
+        assert!(target.depth.as_ref().unwrap().iter().all(|d| *d == 1.0));
+        // GL scissor y=1..2 is top-down row 0; columns 1..3.
+        target.clear_depth(0.25, true, Some(Rect { x: 1, y: 1, w: 2, h: 1 }));
+        let depth = target.depth.as_ref().unwrap();
+        assert_eq!([depth[0], depth[1], depth[2], depth[3], depth[4]], [1.0, 0.25, 0.25, 1.0, 1.0]);
+        target.clear_depth(0.0, false, None);
+        assert_eq!(target.depth.as_ref().unwrap()[1], 0.25);
+    }
+
+    #[test]
+    fn clear_stencil_full_and_partial_mask() {
+        let mut target = RenderTarget::new(2, 2, false, true).unwrap();
+        target.clear_stencil(0xAB, 0xFF, None);
+        target.materialize_stencil();
+        assert!(target.stencil.as_ref().unwrap().iter().all(|s| *s == 0xAB));
+        // GL scissor y=0..1 is top-down row 1, column 0.
+        target.clear_stencil(0x00, 0x0F, Some(Rect { x: 0, y: 0, w: 1, h: 1 }));
+        let stencil = target.stencil.as_ref().unwrap();
+        assert_eq!(stencil[2], 0xA0);
+        assert_eq!(stencil[0], 0xAB);
+        assert_eq!(stencil[1], 0xAB);
+        // A full write mask clears a scissored column outright.
+        target.clear_stencil(0x0F, 0xFF, Some(Rect { x: 1, y: 0, w: 1, h: 2 }));
+        let stencil = target.stencil.as_ref().unwrap();
+        assert_eq!([stencil[0], stencil[1], stencil[2], stencil[3]], [0xAB, 0x0F, 0xA0, 0x0F]);
+        // A zero write mask is a no-op.
+        target.clear_stencil(0xFF, 0x00, None);
+        assert_eq!(target.stencil.as_ref().unwrap(), &[0xAB, 0x0F, 0xA0, 0x0F]);
+    }
+
+    #[test]
+    fn blend_alpha_over() {
+        let state = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        let out = blend_rgba([1.0, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0], &state);
+        assert_close(out, [0.5, 0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn blend_separate_rgb_and_alpha() {
+        let state = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::Zero,
+            src_alpha: BlendFactor::Zero,
+            dst_alpha: BlendFactor::One,
+            ..BlendState::default()
+        };
+        let out = blend_rgba([1.0, 0.5, 0.25, 1.0], [0.0, 0.0, 0.0, 0.25], &state);
+        assert_close(out, [1.0, 0.5, 0.25, 0.25]);
+    }
+
+    #[test]
+    fn blend_subtract_variants() {
+        let subtract = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            eq_rgb: BlendEquation::Subtract,
+            eq_alpha: BlendEquation::Subtract,
+            ..BlendState::default()
+        };
+        assert_close(
+            blend_rgba([1.0; 4], [0.25, 0.5, 0.75, 0.25], &subtract),
+            [0.75, 0.5, 0.25, 0.75],
+        );
+        let reverse = BlendState {
+            eq_rgb: BlendEquation::ReverseSubtract,
+            eq_alpha: BlendEquation::ReverseSubtract,
+            ..subtract
+        };
+        assert_close(
+            blend_rgba([0.25, 0.5, 0.75, 0.25], [1.0; 4], &reverse),
+            [0.75, 0.5, 0.25, 0.75],
+        );
+    }
+
+    #[test]
+    fn blend_min_max_ignore_factors() {
+        let min = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::Zero,
+            eq_rgb: BlendEquation::Min,
+            eq_alpha: BlendEquation::Min,
+            ..BlendState::default()
+        };
+        assert_close(
+            blend_rgba([0.2, 0.9, 0.4, 0.6], [0.8, 0.1, 0.4, 0.3], &min),
+            [0.2, 0.1, 0.4, 0.3],
+        );
+        let max = BlendState { eq_rgb: BlendEquation::Max, eq_alpha: BlendEquation::Max, ..min };
+        assert_close(
+            blend_rgba([0.2, 0.9, 0.4, 0.6], [0.8, 0.1, 0.4, 0.3], &max),
+            [0.8, 0.9, 0.4, 0.6],
+        );
+    }
+
+    #[test]
+    fn blend_constant_color_and_saturate() {
+        let constant = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::ConstantColor,
+            dst_rgb: BlendFactor::Zero,
+            src_alpha: BlendFactor::ConstantAlpha,
+            dst_alpha: BlendFactor::Zero,
+            constant_color: [0.1, 0.2, 0.3, 0.4],
+            ..BlendState::default()
+        };
+        assert_close(
+            blend_rgba([1.0; 4], [0.0; 4], &constant),
+            [0.1, 0.2, 0.3, 0.4],
+        );
+        let saturate = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlphaSaturate,
+            dst_rgb: BlendFactor::Zero,
+            ..BlendState::default()
+        };
+        assert_close(
+            blend_rgba([1.0, 1.0, 1.0, 0.5], [0.0, 0.0, 0.0, 0.25], &saturate),
+            [0.5, 0.5, 0.5, 0.5],
+        );
+    }
+
+    #[test]
+    fn blend_factor_covers_all_variants() {
+        let src = [0.2, 0.4, 0.6, 0.5];
+        let dst = [0.1, 0.3, 0.5, 0.25];
+        let c = [0.7, 0.8, 0.9, 0.4];
+        let f = |factor| blend_factor(factor, src, dst, c);
+        assert_close(f(BlendFactor::Zero), [0.0; 4]);
+        assert_close(f(BlendFactor::One), [1.0; 4]);
+        assert_close(f(BlendFactor::SrcColor), src);
+        assert_close(f(BlendFactor::OneMinusSrcColor), [0.8, 0.6, 0.4, 0.5]);
+        assert_close(f(BlendFactor::DstColor), dst);
+        assert_close(f(BlendFactor::OneMinusDstColor), [0.9, 0.7, 0.5, 0.75]);
+        assert_close(f(BlendFactor::SrcAlpha), [0.5; 4]);
+        assert_close(f(BlendFactor::OneMinusSrcAlpha), [0.5; 4]);
+        assert_close(f(BlendFactor::DstAlpha), [0.25; 4]);
+        assert_close(f(BlendFactor::OneMinusDstAlpha), [0.75; 4]);
+        assert_close(f(BlendFactor::ConstantColor), c);
+        assert_close(f(BlendFactor::OneMinusConstantColor), [0.3, 0.2, 0.1, 0.6]);
+        assert_close(f(BlendFactor::ConstantAlpha), [0.4; 4]);
+        assert_close(f(BlendFactor::OneMinusConstantAlpha), [0.6; 4]);
+        assert_close(f(BlendFactor::SrcAlphaSaturate), [0.5, 0.5, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn blend_disabled_returns_source() {
+        let state = BlendState { enabled: false, ..BlendState::default() };
+        assert_close(blend_rgba([0.1, 0.2, 0.3, 0.4], [0.9; 4], &state), [0.1, 0.2, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn blend_fast_paths_match_general_path() {
+        let samples = [
+            ([1.0, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0]),
+            ([0.25, 0.5, 0.75, 1.0], [0.1, 0.2, 0.3, 0.4]),
+            ([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            ([0.9, 0.8, 0.7, 0.3], [0.2, 0.4, 0.6, 0.8]),
+        ];
+        let standard = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::SrcAlpha,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        let premultiplied = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        for (src, dst) in samples {
+            assert_bits(blend_rgba(src, dst, &standard), general_blend(src, dst, &standard));
+            assert_bits(
+                blend_rgba(src, dst, &premultiplied),
+                general_blend(src, dst, &premultiplied),
+            );
+        }
+    }
+
+    #[test]
+    fn blend_fast_paths_require_matching_alpha_factors() {
+        // RGB matches the standard fast path but alpha does not, so the general path runs.
+        let mixed = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::Zero,
+            ..BlendState::default()
+        };
+        let src = [1.0, 0.0, 0.0, 0.5];
+        let dst = [0.0, 0.0, 1.0, 1.0];
+        assert_bits(blend_rgba(src, dst, &mixed), general_blend(src, dst, &mixed));
+        // The alpha lane differs from the fast-path formula, proving the guard is load-bearing.
+        let fast = BlendState {
+            src_alpha: BlendFactor::SrcAlpha,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..mixed
+        };
+        assert_ne!(
+            blend_rgba(src, dst, &mixed)[3].to_bits(),
+            blend_rgba(src, dst, &fast)[3].to_bits()
+        );
+    }
+
+    #[test]
+    fn blend_non_add_equations_bypass_fast_paths() {
+        let src = [0.2, 0.9, 0.4, 0.6];
+        let dst = [0.8, 0.1, 0.4, 0.3];
+        let base = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::SrcAlpha,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        for eq in [BlendEquation::Subtract, BlendEquation::Min, BlendEquation::Max] {
+            let state = BlendState { eq_rgb: eq, eq_alpha: eq, ..base };
+            assert_bits(blend_rgba(src, dst, &state), general_blend(src, dst, &state));
+        }
+        let constant = BlendState {
+            src_rgb: BlendFactor::ConstantColor,
+            dst_rgb: BlendFactor::ConstantColor,
+            constant_color: [0.1, 0.2, 0.3, 0.4],
+            ..base
+        };
+        assert_bits(blend_rgba(src, dst, &constant), general_blend(src, dst, &constant));
+    }
+
+    #[test]
+    fn blend_additive_and_multiply_fast_paths_match_general_path() {
+        let samples = [
+            ([1.0, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0]),
+            ([0.25, 0.5, 0.75, 1.0], [0.1, 0.2, 0.3, 0.4]),
+            ([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            ([0.9, 0.8, 0.7, 0.3], [0.2, 0.4, 0.6, 0.8]),
+            // Signed zero and negative lanes pin the exact-bit contract.
+            ([-0.5, 0.0, -0.0, 0.25], [-0.0, -1.0, 0.5, -0.0]),
+        ];
+        let states = [
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::One,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::SrcAlpha,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::SrcAlpha,
+                dst_alpha: BlendFactor::One,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::DstColor,
+                dst_rgb: BlendFactor::Zero,
+                src_alpha: BlendFactor::DstColor,
+                dst_alpha: BlendFactor::Zero,
+                ..BlendState::default()
+            },
+            // RGB alone matches additive; the alpha factors force the general path.
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::SrcAlpha,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                ..BlendState::default()
+            },
+        ];
+        for state in states {
+            for (src, dst) in samples {
+                assert_bits(blend_rgba(src, dst, &state), general_blend(src, dst, &state));
+            }
+        }
+    }
+
+    #[test]
+    fn blend_separate_alpha_fast_paths_match_general_path() {
+        let samples = [
+            ([1.0, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0]),
+            ([0.25, 0.5, 0.75, 1.0], [0.1, 0.2, 0.3, 0.4]),
+            ([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            ([0.9, 0.8, 0.7, 0.3], [0.2, 0.4, 0.6, 0.8]),
+            // Signed zero and an out-of-range alpha pin the exact-bit contract.
+            ([-0.5, 0.0, -0.0, -0.0], [-0.0, -1.0, 0.5, 1.0]),
+            ([1.6, -0.4, 0.5, 1.3], [0.2, 0.3, 0.4, 0.0]),
+        ];
+        let states = [
+            // RGB `SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA`, alpha `ZERO`/`ONE`.
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::SrcAlpha,
+                dst_rgb: BlendFactor::OneMinusSrcAlpha,
+                src_alpha: BlendFactor::Zero,
+                dst_alpha: BlendFactor::One,
+                ..BlendState::default()
+            },
+            // RGB Add with alpha `ONE`/`ONE_MINUS_SRC_ALPHA` and `ReverseSubtract`.
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::SrcAlpha,
+                dst_rgb: BlendFactor::OneMinusSrcAlpha,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::ReverseSubtract,
+                ..BlendState::default()
+            },
+        ];
+        for state in states {
+            for (src, dst) in samples {
+                assert_bits(blend_rgba(src, dst, &state), general_blend(src, dst, &state));
+            }
+        }
+    }
+
+    #[test]
+    fn blend_min_max_fast_paths_match_general_path() {
+        let samples = [
+            ([0.2, 0.9, 0.4, 0.6], [0.8, 0.1, 0.4, 0.3]),
+            ([0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]),
+            ([0.9, 0.8, 0.7, 0.3], [0.2, 0.4, 0.6, 0.8]),
+            // Signed zero pins the component-wise bit contract against the general path.
+            ([-0.0, 0.0, -0.5, 1.5], [0.0, -0.0, 0.5, -1.0]),
+        ];
+        for eq in [BlendEquation::Min, BlendEquation::Max] {
+            // Factors are deliberately arbitrary: MIN/MAX must ignore them.
+            let state = BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::SrcAlpha,
+                dst_rgb: BlendFactor::OneMinusDstColor,
+                src_alpha: BlendFactor::ConstantAlpha,
+                dst_alpha: BlendFactor::SrcAlphaSaturate,
+                eq_rgb: eq,
+                eq_alpha: eq,
+                constant_color: [0.3, 0.6, 0.9, 0.4],
+            };
+            for (src, dst) in samples {
+                assert_bits(blend_rgba(src, dst, &state), general_blend(src, dst, &state));
+            }
+        }
+    }
+
+    #[test]
+    fn compare_func_tests() {
+        assert!(CompareFunc::Less.test_f32(0.25, 0.5));
+        assert!(!CompareFunc::Less.test_f32(0.5, 0.25));
+        assert!(CompareFunc::Lequal.test_f32(0.5, 0.5));
+        assert!(CompareFunc::Gequal.test_f32(0.5, 0.5));
+        assert!(CompareFunc::Notequal.test_u8(3, 4));
+        assert!(!CompareFunc::Never.test_u8(0, 0));
+        assert!(CompareFunc::Always.test_u8(0, 255));
+        assert!(CompareFunc::Equal.test_u8(7, 7));
+        assert!(CompareFunc::Greater.test_u8(8, 7));
+    }
+
+    #[test]
+    fn stencil_ops_apply() {
+        assert_eq!(StencilOp::Keep.apply(7, 42), 7);
+        assert_eq!(StencilOp::Zero.apply(7, 42), 0);
+        assert_eq!(StencilOp::Replace.apply(7, 42), 42);
+        assert_eq!(StencilOp::Incr.apply(10, 0), 11);
+        assert_eq!(StencilOp::Incr.apply(255, 0), 255);
+        assert_eq!(StencilOp::IncrWrap.apply(255, 0), 0);
+        assert_eq!(StencilOp::IncrWrap.apply(10, 0), 11);
+        assert_eq!(StencilOp::Decr.apply(10, 0), 9);
+        assert_eq!(StencilOp::Decr.apply(0, 0), 0);
+        assert_eq!(StencilOp::DecrWrap.apply(0, 0), 255);
+        assert_eq!(StencilOp::DecrWrap.apply(10, 0), 9);
+        assert_eq!(StencilOp::Invert.apply(0b1010_1010, 0), 0b0101_0101);
+    }
+
+    #[test]
+    fn stencil_write_mask_preserves_bits() {
+        assert_eq!(
+            stencil_write(0b1111_0000, 0b0000_1111, 0b0000_1111),
+            0b1111_1111
+        );
+        assert_eq!(stencil_write(0xAA, 0x55, 0x0F), 0xA5);
+        assert_eq!(stencil_write(0xAA, 0x55, 0x00), 0xAA);
+    }
+
+    #[test]
+    fn stencil_test_uses_ref_and_read_mask() {
+        let face = StencilFace {
+            func: CompareFunc::Less,
+            ref_val: 5,
+            ..StencilFace::default()
+        };
+        assert!(stencil_test(&face, 10));
+        assert!(!stencil_test(&face, 3));
+        let masked = StencilFace {
+            func: CompareFunc::Less,
+            ref_val: 0x10,
+            read_mask: 0x0F,
+            ..StencilFace::default()
+        };
+        assert!(stencil_test(&masked, 0x1F));
+        assert!(!stencil_test(&masked, 0x20));
+    }
+
+    #[test]
+    fn read_pixels_is_bottom_up_with_zero_padding() {
+        let mut target = RenderTarget::new(2, 2, false, false).unwrap();
+        fill(
+            target.colors[0].as_mut().unwrap(),
+            &[
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ],
+        );
+        let pixels = target.read_pixels_rgba8(0, 0, 0, 2, 2);
+        assert_eq!(
+            pixels,
+            vec![
+                0u8, 0, 255, 255, 255, 255, 255, 255, // bottom: blue, white
+                255, 0, 0, 255, 0, 255, 0, 255, // top: red, green
+            ]
+        );
+        let padded = target.read_pixels_rgba8(0, -1, -1, 2, 2);
+        assert_eq!(
+            padded,
+            vec![
+                0u8, 0, 0, 0, 0, 0, 0, 0, // GL row -1 is out of bounds
+                0, 0, 0, 0, 0, 0, 255, 255, // GL row 0, x -1 zero, x 0 blue
+            ]
+        );
+    }
+
+    #[test]
+    fn read_pixels_rgba8_plane_copy_matches_reference() {
+        let mut target = RenderTarget::new(4, 3, false, false).unwrap();
+        {
+            let plane = target.colors[0].as_mut().unwrap();
+            for idx in 0..12 {
+                let v = (idx % 5) as f32 / 5.0;
+                plane.write_rgba(idx, [v, 0.2, 0.4, 1.0], [true; 4]);
+            }
+        }
+        let (gl_x, gl_y, w, h) = (-1, 0, 3, 2);
+        let actual = target.read_pixels_rgba8(0, gl_x, gl_y, w, h);
+        // Reference is the old per-pixel read/convert path the bulk copy replaces.
+        let mut expected = vec![0u8; (w * h * 4) as usize];
+        let plane = target.colors[0].as_ref().unwrap();
+        for row in 0..h {
+            let ty = 3 - 1 - (gl_y + row);
+            if !(0..3).contains(&ty) {
+                continue;
+            }
+            for col in 0..w {
+                let tx = gl_x + col;
+                if !(0..4).contains(&tx) {
+                    continue;
+                }
+                let rgba = plane.read_rgba((ty * 4 + tx) as usize);
+                let base = ((row * w + col) * 4) as usize;
+                for ch in 0..4 {
+                    expected[base + ch] = to_u8(rgba[ch]);
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn read_pixels_rgba32f_converts_with_zero_padding() {
+        let mut target = RenderTarget::new(3, 2, false, false).unwrap();
+        target.colors[0] = Some(ColorPlane::new_rgba32f(3, 2));
+        {
+            let plane = target.colors[0].as_mut().unwrap();
+            for idx in 0..6 {
+                let v = idx as f32 / 5.0;
+                plane.write_rgba(idx, [v, 0.5, 2.0, -1.0], [true; 4]);
+            }
+        }
+        let (gl_x, gl_y, w, h) = (-1, 0, 3, 2);
+        let actual = target.read_pixels_rgba8(0, gl_x, gl_y, w, h);
+        let mut expected = vec![0u8; (w * h * 4) as usize];
+        let plane = target.colors[0].as_ref().unwrap();
+        for row in 0..h {
+            let ty = 2 - 1 - (gl_y + row);
+            for col in 0..w {
+                let tx = gl_x + col;
+                if !(0..3).contains(&tx) {
+                    continue;
+                }
+                let rgba = plane.read_rgba((ty * 3 + tx) as usize);
+                let base = ((row * w + col) * 4) as usize;
+                for ch in 0..4 {
+                    expected[base + ch] = to_u8(rgba[ch]);
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+        // A rect fully outside the target still returns a zeroed buffer.
+        assert_eq!(target.read_pixels_rgba8(0, 5, 5, 2, 2), vec![0u8; 16]);
+        assert_eq!(target.read_pixels_rgba8(0, -4, -4, 2, 2), vec![0u8; 16]);
+    }
+
+    #[test]
+    fn blit_nearest_copies_pixels() {
+        let mut src = RenderTarget::new(2, 2, false, false).unwrap();
+        fill(
+            src.colors[0].as_mut().unwrap(),
+            &[
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ],
+        );
+        let mut dst = RenderTarget::new(2, 2, false, false).unwrap();
+        dst.blit_color_from(&src, 0, 0, [0, 0, 2, 2], [0, 0, 2, 2], false, None);
+        assert_eq!(dst.primary_rgba8().unwrap(), src.primary_rgba8().unwrap());
+    }
+
+    #[test]
+    fn blit_linear_blends_between_texels() {
+        let mut src = RenderTarget::new(1, 2, false, false).unwrap();
+        fill(
+            src.colors[0].as_mut().unwrap(),
+            &[[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
+        );
+        let mut dst = RenderTarget::new(1, 1, false, false).unwrap();
+        dst.blit_color_from(&src, 0, 0, [0, 0, 1, 2], [0, 0, 1, 1], true, None);
+        assert_eq!(dst.primary_rgba8().unwrap(), &[128, 128, 128, 255][..]);
+    }
+
+    #[test]
+    fn blit_flips_when_source_rect_is_reversed() {
+        let mut src = RenderTarget::new(2, 2, false, false).unwrap();
+        fill(
+            src.colors[0].as_mut().unwrap(),
+            &[
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ],
+        );
+        let mut dst = RenderTarget::new(2, 2, false, false).unwrap();
+        dst.blit_color_from(&src, 0, 0, [0, 2, 2, -2], [0, 0, 2, 2], false, None);
+        let bytes = dst.primary_rgba8().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let b = (y * 2 + x) * 4;
+            [bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]
+        };
+        assert_eq!(pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel(1, 0), [255, 255, 255, 255]);
+        assert_eq!(pixel(0, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(1, 1), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn blit_respects_scissor() {
+        let mut src = RenderTarget::new(2, 2, false, false).unwrap();
+        fill(src.colors[0].as_mut().unwrap(), &[[1.0; 4]; 4]);
+        let mut dst = RenderTarget::new(2, 2, false, false).unwrap();
+        dst.blit_color_from(
+            &src,
+            0,
+            0,
+            [0, 0, 2, 2],
+            [0, 0, 2, 2],
+            false,
+            Some(Rect { x: 0, y: 0, w: 1, h: 1 }),
+        );
+        let bytes = dst.primary_rgba8().unwrap();
+        let pixel = |x: usize, y: usize| {
+            let b = (y * 2 + x) * 4;
+            [bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]
+        };
+        assert_eq!(pixel(0, 1), [255, 255, 255, 255]);
+        assert_eq!(pixel(1, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn with_colors_builds_mrt_planes_with_exact_formats() {
+        let target =
+            RenderTarget::with_colors(2, 2, &[ColorFormat::Rgba8, ColorFormat::Rgba32F], true, false)
+                .unwrap();
+        assert_eq!(target.colors[0].as_ref().unwrap().format(), ColorFormat::Rgba8);
+        assert_eq!(target.colors[1].as_ref().unwrap().format(), ColorFormat::Rgba32F);
+        assert!(target.colors[2].is_none());
+        assert_eq!(target.byte_size(), 2 * 2 * 4 + 2 * 2 * 16 + 2 * 2 * 4);
+        assert!(RenderTarget::with_colors(1, 1, &[ColorFormat::Rgba8; 5], false, false).is_err());
+        // A depth-only FBO allocates no color planes.
+        let depth_only = RenderTarget::with_colors(1, 1, &[], true, false).unwrap();
+        assert!(depth_only.colors.iter().all(Option::is_none));
+        assert!(depth_only.depth.is_some());
+    }
+
+    #[test]
+    fn clear_color_clears_every_allocated_plane() {
+        let mut target = RenderTarget::with_colors(
+            1,
+            1,
+            &[ColorFormat::Rgba8, ColorFormat::Rgba32F],
+            false,
+            false,
+        )
+        .unwrap();
+        target.clear_color([0.25, 0.5, 0.75, 1.0], [true; 4], None);
+        assert_eq!(target.read_pixels_rgba8(0, 0, 0, 1, 1), vec![64, 128, 191, 255]);
+        assert_eq!(target.colors[1].as_ref().unwrap().read_rgba(0), [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn read_pixels_alignment_pads_rows() {
+        let mut target = RenderTarget::new(1, 2, false, false).unwrap();
+        target.clear_color_attachment(0, [1.0, 0.0, 0.0, 1.0], [true; 4], None);
+        let tight = target.read_pixels_rgba8_aligned(0, 0, 0, 1, 2, 4);
+        assert_eq!(tight.len(), 8);
+        let padded = target.read_pixels_rgba8_aligned(0, 0, 0, 1, 2, 8);
+        assert_eq!(padded.len(), 16);
+        assert_eq!(&padded[..4], &tight[..4]);
+        assert_eq!(&padded[8..12], &tight[4..8]);
+        assert_eq!(&padded[4..8], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn read_pixels_rgba32f_preserves_hdr() {
+        let mut target =
+            RenderTarget::with_colors(2, 1, &[ColorFormat::Rgba32F], false, false).unwrap();
+        {
+            let plane = target.colors[0].as_mut().unwrap();
+            plane.write_rgba(0, [2.0, -1.0, 0.5, 4.0], [true; 4]);
+            plane.write_rgba(1, [0.25; 4], [true; 4]);
+        }
+        let floats = target.read_pixels_rgba32f(0, 0, 0, 2, 1, 4);
+        assert_eq!(floats, vec![2.0, -1.0, 0.5, 4.0, 0.25, 0.25, 0.25, 0.25]);
+        // The RGBA8 path clamps the same values to 8-bit.
+        assert_eq!(target.read_pixels_rgba8(0, 0, 0, 2, 1), vec![255, 0, 128, 255, 64, 64, 64, 64]);
+    }
+
+    #[test]
+    fn gl_enum_round_trips() {
+        assert_eq!(BlendFactor::from_gl(0x0302), Some(BlendFactor::SrcAlpha));
+        assert_eq!(BlendFactor::from_gl(0x8004), Some(BlendFactor::OneMinusConstantAlpha));
+        assert_eq!(BlendFactor::from_gl(0x1234), None);
+        assert_eq!(BlendEquation::from_gl(0x800B), Some(BlendEquation::ReverseSubtract));
+        assert_eq!(BlendEquation::from_gl(0x1234), None);
+        assert_eq!(CompareFunc::from_gl(0x0203), Some(CompareFunc::Lequal));
+        assert_eq!(CompareFunc::from_gl(0x1234), None);
+        assert_eq!(StencilOp::from_gl(0x8508), Some(StencilOp::DecrWrap));
+        assert_eq!(StencilOp::from_gl(0x1234), None);
+    }
+
+    fn solid_rgba8(width: u32, height: u32, px: [u8; 4]) -> RenderTarget {
+        let mut target = RenderTarget::new(width, height, false, false).expect("target");
+        if let Some(ColorPlane::Rgba8(bytes)) = target.colors[0].as_mut() {
+            for chunk in bytes.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&px);
+            }
+        }
+        target
+    }
+
+    #[test]
+    fn blit_source_rect_past_plane_is_clipped_without_panicking() {
+        let src = solid_rgba8(4, 4, [10, 20, 30, 255]);
+        let mut dst = solid_rgba8(4, 4, [0, 0, 0, 255]);
+        // An 8-wide source rect over a 4-wide plane used to index past the plane.
+        dst.blit_color_from(&src, 0, 0, [0, 0, 8, 4], [0, 0, 4, 4], false, None);
+        let out = dst.primary_rgba8().expect("rgba8 plane");
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn blit_in_bounds_1to1_still_uses_the_row_copy() {
+        let src = solid_rgba8(4, 4, [1, 2, 3, 4]);
+        let mut dst = solid_rgba8(4, 4, [0, 0, 0, 0]);
+        dst.blit_color_from(&src, 0, 0, [0, 0, 4, 4], [0, 0, 4, 4], false, None);
+        let out = dst.primary_rgba8().expect("rgba8 plane");
+        assert_eq!(&out[0..4], &[1, 2, 3, 4]);
+        assert_eq!(&out[out.len() - 4..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn snapshot_rect_clamps_to_the_source_plane() {
+        let src = solid_rgba8(1, 1, [7, 8, 9, 255]);
+        // A 4096x4096 request against a 1x1 plane must allocate one texel, not 67 MiB.
+        assert_eq!(src.snapshot_byte_size(0, [0, 0, 4096, 4096]), Some(4));
+        let (temp, _) = src.snapshot_rect(0, [0, 0, 4096, 4096]).expect("snapshot");
+        assert_eq!((temp.width, temp.height), (1, 1));
+    }
+
+    fn srgb_target(width: u32, height: u32) -> RenderTarget {
+        RenderTarget::with_colors(width, height, &[ColorFormat::Srgb8Alpha8], false, false)
+            .expect("srgb target")
+    }
+
+    fn srgb_bytes(target: &RenderTarget) -> &[u8] {
+        match target.colors[0].as_ref().expect("plane") {
+            ColorPlane::Rgba8(px) => px.as_bytes(),
+            ColorPlane::Rgba32F(_) => panic!("expected an 8-bit plane"),
+        }
+    }
+
+    #[test]
+    fn srgb_plane_encodes_on_write_and_decodes_on_read() {
+        let mut target = srgb_target(1, 1);
+        assert_eq!(target.colors[0].as_ref().unwrap().format(), ColorFormat::Srgb8Alpha8);
+        assert_eq!(target.colors[0].as_ref().unwrap().byte_size(), 4);
+        target.colors[0]
+            .as_mut()
+            .unwrap()
+            .write_rgba(0, [0.21586, 0.21586, 0.21586, 1.0], [true; 4]);
+        assert_eq!(srgb_bytes(&target), &[128, 128, 128, 255]);
+        // Reading decodes back to linear light, within one byte's worth of error.
+        let back = target.colors[0].as_ref().unwrap().read_rgba(0);
+        assert!((back[0] - 0.21586).abs() < 1e-3, "{:?}", back);
+        assert!((back[3] - 1.0).abs() < 1e-6, "alpha stays linear: {:?}", back);
+
+        // A clear encodes too, and the primary bytes stay readable for uploads.
+        target.clear_color_attachment(0, [0.21586, 0.21586, 0.21586, 1.0], [true; 4], None);
+        assert_eq!(target.primary_rgba8(), Some(&[128u8, 128, 128, 255][..]));
+    }
+
+    #[test]
+    fn srgb_plane_blends_in_linear_space() {
+        let mut target = srgb_target(1, 1);
+        // Store an encoded mid-dark byte, then blend a linear 0.5 over it.
+        target.colors[0].as_mut().unwrap().write_rgba(0, [0.05127; 4], [true; 4]);
+        assert_eq!(srgb_bytes(&target)[0], 64);
+        let state = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::SrcAlpha,
+            dst_rgb: BlendFactor::OneMinusSrcAlpha,
+            src_alpha: BlendFactor::SrcAlpha,
+            dst_alpha: BlendFactor::OneMinusSrcAlpha,
+            ..BlendState::default()
+        };
+        let plane = target.colors[0].as_mut().unwrap();
+        let dst = plane.read_rgba(0);
+        let out = blend_rgba([0.5, 0.5, 0.5, 0.5], dst, &state);
+        plane.write_rgba(0, out, [true; 4]);
+        // 0.5 * 0.5 + 0.5 * 0.05127 = 0.2756 linear, which encodes to 143.
+        assert_eq!(srgb_bytes(&target)[0], 143);
+        // Negative control: blending the encoded bytes would land near 96 instead.
+        assert_ne!(srgb_bytes(&target)[0], 96);
+    }
+
+    #[test]
+    fn srgb_blit_converts_between_encodings() {
+        let mut linear = solid_rgba8(1, 1, [55, 55, 55, 255]);
+        let mut srgb = srgb_target(1, 1);
+        srgb.blit_color_from(&linear, 0, 0, [0, 0, 1, 1], [0, 0, 1, 1], false, None);
+        assert_eq!(srgb_bytes(&srgb), &[128, 128, 128, 255]);
+        // The reverse direction decodes back to the linear byte.
+        let mut back = RenderTarget::new(1, 1, false, false).expect("target");
+        back.blit_color_from(&srgb, 0, 0, [0, 0, 1, 1], [0, 0, 1, 1], false, None);
+        assert_eq!(back.primary_rgba8(), Some(&[55u8, 55, 55, 255][..]));
+        // A same-encoding copy keeps the exact bytes and takes the 1:1 row path.
+        let mut srgb_copy = srgb_target(1, 1);
+        srgb_copy.blit_color_from(&srgb, 0, 0, [0, 0, 1, 1], [0, 0, 1, 1], false, None);
+        assert_eq!(srgb_bytes(&srgb_copy), srgb_bytes(&srgb));
+        linear.clear_color_attachment(0, [0.0; 4], [true; 4], None);
+        assert_eq!(linear.primary_rgba8(), Some(&[0u8; 4][..]));
+    }
+
+    #[test]
+    fn srgb_resize_and_snapshot_keep_the_encoding() {
+        let mut target = srgb_target(2, 1);
+        target.resize(4, 2).expect("resize");
+        assert_eq!(target.colors[0].as_ref().unwrap().format(), ColorFormat::Srgb8Alpha8);
+        assert_eq!(target.colors[0].as_ref().unwrap().byte_size(), 4 * 2 * 4);
+        let (snapshot, _) = target.snapshot_rect(0, [0, 0, 2, 1]).expect("snapshot");
+        assert_eq!(snapshot.colors[0].as_ref().unwrap().format(), ColorFormat::Srgb8Alpha8);
+        assert_eq!(snapshot.colors[0].as_ref().unwrap().byte_size(), 2 * 4);
+    }
+
+    /// Depth and stencil planes seeded so every texel is `row * width + column`, top-down.
+    fn seeded_depth(width: u32, height: u32) -> RenderTarget {
+        let mut target = RenderTarget::new(width, height, true, true).expect("target");
+        if let Some(depth) = target.depth.as_mut() {
+            for (idx, d) in depth.iter_mut().enumerate() {
+                *d = idx as f32;
+            }
+        }
+        if let Some(stencil) = target.stencil.as_mut() {
+            for (idx, s) in stencil.iter_mut().enumerate() {
+                *s = idx as u8;
+            }
+        }
+        target
+    }
+
+    /// Depth/stencil planes pre-filled with a sentinel, so untouched texels are unambiguous.
+    fn sentinel_depth(width: u32, height: u32) -> RenderTarget {
+        let mut target = RenderTarget::new(width, height, true, true).expect("target");
+        if let Some(depth) = target.depth.as_mut() {
+            depth.fill(99.0);
+        }
+        if let Some(stencil) = target.stencil.as_mut() {
+            stencil.fill(99);
+        }
+        target
+    }
+
+    #[test]
+    fn blit_depth_scales_nearest_neighbour() {
+        let src = seeded_depth(4, 4);
+        let mut dst = sentinel_depth(2, 2);
+        dst.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 2, 2], None);
+        assert_eq!(dst.depth.as_ref().unwrap(), &[5.0, 7.0, 13.0, 15.0]);
+        // A depthless target is left alone rather than trapping.
+        let mut plain = RenderTarget::new(2, 2, false, false).expect("target");
+        plain.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 2, 2], None);
+        assert!(plain.depth.is_none());
+    }
+
+    #[test]
+    fn blit_depth_flips_when_the_source_rect_is_reversed() {
+        let src = seeded_depth(4, 4);
+        let mut dst = sentinel_depth(4, 4);
+        dst.blit_depth_from(&src, [0, 4, 4, -4], [0, 0, 4, 4], None);
+        assert_eq!(
+            dst.depth.as_ref().unwrap(),
+            &[12.0, 13.0, 14.0, 15.0, 8.0, 9.0, 10.0, 11.0, 4.0, 5.0, 6.0, 7.0, 0.0, 1.0, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn blit_depth_clamps_oob_rects_and_scissor() {
+        let src = seeded_depth(4, 4);
+        // A destination rect that starts past the left edge only writes its visible half.
+        let mut dst = sentinel_depth(4, 4);
+        dst.blit_depth_from(&src, [0, 0, 4, 4], [2, 0, 4, 4], None);
+        let depth = dst.depth.as_ref().unwrap();
+        assert_eq!([depth[0], depth[1], depth[2], depth[3]], [99.0, 99.0, 0.0, 1.0]);
+        assert_eq!(
+            [depth[12], depth[13], depth[14], depth[15]],
+            [99.0, 99.0, 12.0, 13.0]
+        );
+
+        // A source rect past the plane clamps to its edge texels instead of reading OOB.
+        let mut clamped = sentinel_depth(4, 4);
+        clamped.blit_depth_from(&src, [0, 0, 8, 8], [0, 0, 4, 4], None);
+        let depth = clamped.depth.as_ref().unwrap();
+        assert_eq!([depth[0], depth[3], depth[12], depth[15]], [1.0, 3.0, 13.0, 15.0]);
+
+        // A GL scissor keeps the top-down rows 2..4 and columns 0..2 only.
+        let mut scissored = sentinel_depth(4, 4);
+        scissored.blit_depth_from(
+            &src,
+            [0, 0, 4, 4],
+            [0, 0, 4, 4],
+            Some(Rect { x: 0, y: 0, w: 2, h: 2 }),
+        );
+        let depth = scissored.depth.as_ref().unwrap();
+        assert_eq!([depth[0], depth[1], depth[2], depth[3]], [99.0; 4]);
+        assert_eq!([depth[8], depth[9], depth[10], depth[11]], [8.0, 9.0, 99.0, 99.0]);
+        assert_eq!([depth[12], depth[13], depth[14], depth[15]], [12.0, 13.0, 99.0, 99.0]);
+
+        // Degenerate rects and empty scissors are no-ops.
+        let mut empty = sentinel_depth(4, 4);
+        empty.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 0, 4], None);
+        empty.blit_depth_from(&src, [0, 0, 0, 0], [0, 0, 4, 4], None);
+        empty.blit_depth_from(
+            &src,
+            [0, 0, 4, 4],
+            [0, 0, 4, 4],
+            Some(Rect { x: 9, y: 9, w: 1, h: 1 }),
+        );
+        assert!(empty.depth.as_ref().unwrap().iter().all(|d| *d == 99.0));
+    }
+
+    #[test]
+    fn blit_stencil_copies_and_flips() {
+        let src = seeded_depth(4, 4);
+        let mut dst = sentinel_depth(4, 4);
+        dst.blit_stencil_from(&src, [0, 0, 4, 4], [0, 0, 4, 4], None);
+        assert_eq!(dst.stencil.as_ref().unwrap(), src.stencil.as_ref().unwrap());
+
+        let mut flipped = sentinel_depth(4, 4);
+        flipped.blit_stencil_from(&src, [0, 4, 4, -4], [0, 0, 4, 4], None);
+        assert_eq!(
+            flipped.stencil.as_ref().unwrap(),
+            &[12u8, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3]
+        );
+
+        // A stencilless target ignores the blit entirely.
+        let mut plain = RenderTarget::new(4, 4, false, false).expect("target");
+        plain.blit_stencil_from(&src, [0, 0, 4, 4], [0, 0, 4, 4], None);
+        assert!(plain.stencil.is_none());
+    }
+
+    fn float_target(colors: &[[f32; 4]]) -> RenderTarget {
+        let formats = [ColorFormat::Rgba32F];
+        let mut target =
+            RenderTarget::with_colors(colors.len() as u32, 1, &formats, false, false)
+                .expect("float target");
+        for (idx, color) in colors.iter().enumerate() {
+            target.colors[0].as_mut().unwrap().write_rgba(idx, *color, [true; 4]);
+        }
+        target
+    }
+
+    fn f32s(bytes: &[u8]) -> Vec<f32> {
+        bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    #[test]
+    fn read_pixels_typed_keeps_exact_float_rgba() {
+        let target = float_target(&[[2.0, -1.0, 0.5, 4.0], [0.25, 0.25, 0.25, 0.25]]);
+        let bytes = target
+            .read_pixels_typed(0, 0, 0, 2, 1, GL_RGBA, GL_FLOAT, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(f32s(&bytes), vec![2.0, -1.0, 0.5, 4.0, 0.25, 0.25, 0.25, 0.25]);
+
+        // `RED` takes channel 0 only, and keeps HDR values intact.
+        let red = target
+            .read_pixels_typed(0, 0, 0, 2, 1, GL_RED, GL_FLOAT, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(f32s(&red), vec![2.0, 0.25]);
+
+        // `RG` takes the first two channels.
+        let rg = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RG, GL_FLOAT, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(f32s(&rg), vec![2.0, -1.0]);
+    }
+
+    #[test]
+    fn read_pixels_typed_writes_half_float() {
+        let target = float_target(&[[1.0, 0.5, 2.0, -1.0]]);
+        let bytes = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RGBA, GL_HALF_FLOAT, 4, 0, 0, 0)
+            .expect("readback");
+        let halves: Vec<u16> =
+            bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(halves, vec![0x3C00, 0x3800, 0x4000, 0xBC00]);
+        // The WebGL 1 spelling of the same type is accepted.
+        let oes = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RGBA, GL_HALF_FLOAT_OES, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(oes, bytes);
+    }
+
+    #[test]
+    fn read_pixels_typed_honors_pack_row_length_and_skips() {
+        let mut target = RenderTarget::new(2, 2, false, false).expect("target");
+        let pixels = [[1u8, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]];
+        for (idx, px) in pixels.iter().enumerate() {
+            let rgba = px.map(|b| b as f32 / 255.0);
+            target.colors[0].as_mut().unwrap().write_rgba(idx, rgba, [true; 4]);
+        }
+        // Two rows of two pixels, one row skipped, one pixel skipped, four texels per row.
+        let bytes = target
+            .read_pixels_typed(0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, 4, 4, 1, 1)
+            .expect("readback");
+        assert_eq!(bytes.len(), 3 * 16);
+        assert_eq!(&bytes[..16], &[0u8; 16]);
+        // GL row 0 is the bottom plane row, which starts at top-down row 1.
+        assert_eq!(&bytes[16..20], &[0; 4]);
+        assert_eq!(&bytes[20..24], &[9, 10, 11, 12]);
+        assert_eq!(&bytes[24..28], &[13, 14, 15, 16]);
+        assert_eq!(&bytes[28..36], &[0u8; 8]);
+        assert_eq!(&bytes[36..40], &[1, 2, 3, 4]);
+        assert_eq!(&bytes[40..44], &[5, 6, 7, 8]);
+        assert_eq!(&bytes[44..48], &[0u8; 4]);
+        // Out-of-range columns and rows stay zero instead of trapping.
+        let clipped = target
+            .read_pixels_typed(0, -1, -1, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(clipped.len(), 16);
+        assert_eq!(&clipped[..12], &[0u8; 12]);
+    }
+
+    #[test]
+    fn read_pixels_typed_rgba8_row_copy_preserves_pack_layout() {
+        let mut target = RenderTarget::new(4, 4, false, false).expect("target");
+        if let Some(ColorPlane::Rgba8(px)) = target.colors[0].as_mut() {
+            for idx in 0..16u8 {
+                let at = idx as usize * 4;
+                px.bytes[at..at + 4].copy_from_slice(&[idx, 100 + idx, 200 + idx, 255]);
+            }
+        }
+        // Positive x clips the right edge, clipped y spans both edges, and PACK_* adds
+        // skipped pixels/rows plus alignment padding to every stride.
+        let bytes = target
+            .read_pixels_typed(0, 2, -1, 3, 6, GL_RGBA, GL_UNSIGNED_BYTE, 8, 5, 1, 1)
+            .expect("readback");
+        let mut expected = vec![0u8; 7 * 24];
+        let rows = [
+            None,
+            None,
+            Some((14u8, 15u8)),
+            Some((10, 11)),
+            Some((6, 7)),
+            Some((2, 3)),
+            None,
+        ];
+        for (dest_row, cols) in rows.iter().enumerate() {
+            let Some((a, b)) = cols else { continue };
+            let at = dest_row * 24 + 4;
+            expected[at..at + 4].copy_from_slice(&[*a, 100 + a, 200 + a, 255]);
+            expected[at + 4..at + 8].copy_from_slice(&[*b, 100 + b, 200 + b, 255]);
+        }
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn read_pixels_typed_rejects_bad_requests() {
+        let target = RenderTarget::new(2, 2, false, false).expect("target");
+        let read = |format, ty, align, row_len, skip_px, skip_rows, w, h| {
+            target.read_pixels_typed(0, 0, 0, w, h, format, ty, align, row_len, skip_px, skip_rows)
+        };
+        assert_eq!(read(0x1234, GL_UNSIGNED_BYTE, 4, 0, 0, 0, 1, 1), Err(INVALID_ENUM));
+        assert_eq!(read(GL_RGBA, 0x1234, 4, 0, 0, 0, 1, 1), Err(INVALID_ENUM));
+        // A non-integer format needs a float or byte type, and vice versa.
+        assert_eq!(read(GL_RED, GL_UNSIGNED_INT, 4, 0, 0, 0, 1, 1), Err(INVALID_OPERATION));
+        assert_eq!(read(GL_RED_INTEGER, GL_FLOAT, 4, 0, 0, 0, 1, 1), Err(INVALID_OPERATION));
+        // Overflowing row or row-count arithmetic fails cleanly, never a panic.
+        assert_eq!(
+            read(GL_RGBA, GL_UNSIGNED_BYTE, 4, 0, 0, u32::MAX, 1, 1),
+            Err(OUT_OF_MEMORY)
+        );
+        assert_eq!(
+            read(GL_RGBA, GL_UNSIGNED_BYTE, 4, 4, 16, 0, 2, 1),
+            Err(INVALID_VALUE)
+        );
+        // A request past the readback cap fails before allocating.
+        assert_eq!(
+            read(GL_RGBA, GL_UNSIGNED_BYTE, 4, 0, 0, 0, u32::MAX, 1),
+            Err(OUT_OF_MEMORY)
+        );
+        // Zero-sized reads are legal and empty.
+        assert_eq!(read(GL_RGBA, GL_UNSIGNED_BYTE, 4, 0, 0, 0, 0, 0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn read_pixels_typed_integer_formats_use_stored_values() {
+        let mut target = RenderTarget::new(1, 1, false, false).expect("target");
+        target.colors[0].as_mut().unwrap().write_rgba(0, [1.0, 0.5, 0.0, 1.0], [true; 4]);
+        let bytes = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, 4, 0, 0, 0)
+            .expect("readback");
+        let ints: Vec<u32> =
+            bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(ints, vec![255, 128, 0, 255]);
+        let signed = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RED_INTEGER, GL_INT, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(signed, 255i32.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn read_pixels_typed_capped_rejects_row_length_understatement() {
+        let target = RenderTarget::new(2, 2, false, false).expect("target");
+        // PACK_ROW_LENGTH = 1 keeps the packed size at 4 bytes, so only the texel-count
+        // guard can reject this before a million-pixel loop or a 4 MiB allocation.
+        let err = target.read_pixels_typed_capped(
+            0, 0, 0, 1 << 20, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4, 1, 0, 0, 4096,
+        );
+        assert_eq!(err, Err(OUT_OF_MEMORY));
+    }
+
+    #[test]
+    fn srgb_read_pixels_returns_stored_bytes_or_decodes_floats() {
+        let mut target = srgb_target(1, 1);
+        match target.colors[0].as_mut().expect("plane") {
+            ColorPlane::Rgba8(px) => px.bytes.copy_from_slice(&[128, 128, 128, 255]),
+            ColorPlane::Rgba32F(_) => panic!("expected an 8-bit plane"),
+        }
+        // Fixed-point destinations see the stored sRGB byte, not a decoded round trip.
+        let bytes = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, 4, 0, 0, 0)
+            .expect("readback");
+        assert_eq!(bytes, vec![128, 128, 128, 255]);
+        // Float destinations decode RGB through the sRGB table; alpha stays linear.
+        let floats = target
+            .read_pixels_typed(0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, 4, 0, 0, 0)
+            .expect("readback");
+        let rgba = f32s(&floats);
+        assert!((rgba[0] - 0.21586).abs() < 1e-4, "{:?}", rgba);
+        assert_eq!(rgba[0], rgba[1]);
+        assert_eq!(rgba[1], rgba[2]);
+        assert!((rgba[3] - 1.0).abs() < 1e-6, "{:?}", rgba);
+    }
+}

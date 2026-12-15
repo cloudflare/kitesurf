@@ -866,6 +866,9 @@ pub struct DomHandle {
     cascade_panicked: Cell<bool>,
     /// Backing surfaces for the page's `<canvas>` 2D contexts.
     canvas2d: RefCell<paint::canvas2d::CanvasRegistry>,
+    /// Backing contexts for the page's `<canvas>` WebGL contexts. Shared with the Boa fast
+    /// path (webgl_fastpath.rs) the way `doc` and `node_handles` are, so it holds a Weak only.
+    webgl: Rc<RefCell<paint::webgl::WebGlRegistry>>,
     // Resources referenced by recorded scenes, kept so the renderer can fetch the ones it lacks
     // (`getPaintResources`).
     /// Glyph outline paths by glyph hash.
@@ -1072,6 +1075,7 @@ impl DomHandle {
             pending_redraw,
             cascade_panicked: Cell::new(false),
             canvas2d: RefCell::new(paint::canvas2d::CanvasRegistry::default()),
+            webgl: Rc::new(RefCell::new(paint::webgl::WebGlRegistry::default())),
             rbi_glyph_cache: RefCell::new(HashMap::new()),
             rbi_glyph_seen: RefCell::new(Default::default()),
             rbi_font_tables: RefCell::new(Default::default()),

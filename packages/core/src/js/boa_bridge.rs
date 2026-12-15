@@ -2058,6 +2058,7 @@ fn with_context_inner<const KEEP_LEASE: bool, R>(f: impl FnOnce(&mut Context) ->
         UNCHAPERONED.with(|u| u.set(u.get() + 1));
     }
     crate::js::dom_fastpath::arm_v8_ran();
+    crate::js::webgl_fastpath::arm_v8_ran();
     let mut guard = EntryGuard {
         prev_pub,
         prev_frame_pub,
@@ -2149,6 +2150,7 @@ fn with_v8_lease_core<R>(ctx: &mut Context, f: impl FnOnce() -> R) -> R {
     let r = f();
     flush_pending_and_bump_epoch();
     crate::js::dom_fastpath::arm_v8_ran();
+    crate::js::webgl_fastpath::arm_v8_ran();
     r
 }
 
@@ -3609,6 +3611,166 @@ pub(crate) fn boa_buffer_bytes(v: &JsValue) -> Option<js_sys::Uint8Array> {
     })?
 }
 
+// The write half of the same bridge: jsg natives reject our proxies, so the
+// caller passes the view offset and bytes and we copy them into the boa buffer.
+// A foreign value, a detached buffer or a window past the view writes nothing.
+#[inline(never)]
+pub(crate) fn boa_write_buffer_bytes(v: &JsValue, byte_offset: usize, src: &[u8]) -> bool {
+    let Some(obj) = our_v8_lookup(v).and_then(get_boa) else {
+        return false;
+    };
+    with_context(|ctx| {
+        use boa_engine::object::builtins::{JsArrayBuffer, JsDataView, JsTypedArray};
+        let (buffer, view_offset, view_len) = if let Ok(ta) = JsTypedArray::from_object(obj.clone())
+        {
+            (
+                ta.buffer(ctx).ok()?,
+                ta.byte_offset(ctx).ok()?,
+                ta.byte_length(ctx).ok()?,
+            )
+        } else if let Ok(dv) = JsDataView::from_object(obj.clone()) {
+            let offset = usize::try_from(dv.byte_offset(ctx).ok()?).ok()?;
+            let len = usize::try_from(dv.byte_length(ctx).ok()?).ok()?;
+            (dv.buffer(ctx).ok()?, offset, len)
+        } else {
+            let data = JsArrayBuffer::from_object(obj).ok()?;
+            let len = data.byte_length();
+            (BoaValue::from(data), 0, len)
+        };
+        let data = JsArrayBuffer::from_object(buffer.as_object()?.clone()).ok()?;
+        let n = src.len().min(view_len.checked_sub(byte_offset)?);
+        let start = view_offset.checked_add(byte_offset)?;
+        let end = start.checked_add(n)?;
+        let mut bytes = data.data_mut()?;
+        bytes.get_mut(start..end)?.copy_from_slice(&src[..n]);
+        Some(true)
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
+// The zero-copy half of the same bridge: a jsg uniform/buffer call reads its
+// bytes straight into the caller's persistent staging array. Returns the byte
+// count, -1 for a foreign or mismatched source, or `-(needed) - 2` when `dst` is
+// too small, so the caller grows it once and retries.
+#[inline(never)]
+pub(crate) fn boa_copy_typed_bytes(
+    v: &JsValue,
+    expected_kind: u8,
+    elem_offset: usize,
+    elem_count: Option<usize>,
+    dst: &js_sys::Uint8Array,
+    dst_byte_offset: u32,
+) -> i32 {
+    let Some(obj) = our_v8_lookup(v).and_then(get_boa) else {
+        return -1;
+    };
+    with_context(|ctx| {
+        use boa_engine::object::builtins::JsArrayBuffer;
+        let (buffer, view_offset, view_len, per) = boa_buffer_window(obj, expected_kind, ctx)?;
+        let data = JsArrayBuffer::from_object(buffer.as_object()?.clone()).ok()?;
+        let bytes = data.data()?;
+        let shift = match per {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            8 => 3,
+            _ => return None,
+        };
+        let avail = (view_len >> shift).saturating_sub(elem_offset);
+        let take = elem_count.map_or(avail, |count| count.min(avail));
+        let n_bytes = take.checked_mul(per)?;
+        if n_bytes > i32::MAX as usize {
+            return None;
+        }
+        let dst_end = (dst_byte_offset as usize).checked_add(n_bytes)?;
+        if dst_end > dst.byte_length() as usize {
+            return Some(-(n_bytes as i32) - 2);
+        }
+        if n_bytes > 0 {
+            let start = view_offset.checked_add(elem_offset.checked_mul(per)?)?;
+            let src = bytes.get(start..start.checked_add(n_bytes)?)?;
+            dst.subarray(dst_byte_offset, dst_end as u32).copy_from(src);
+        }
+        i32::try_from(n_bytes).ok()
+    })
+    .flatten()
+    .unwrap_or(-1)
+}
+
+// Zero-copy access to a boa buffer source: runs `f` on the backing
+// ArrayBuffer's slice after skipping `elem_offset` elements. A foreign value
+// or an offset past the view returns `None`.
+#[inline(never)]
+pub(crate) fn boa_with_buffer_bytes<R>(
+    v: &JsValue,
+    elem_offset: usize,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let obj = get_boa(our_v8_lookup(v)?)?;
+    with_context(|ctx| {
+        use boa_engine::object::builtins::JsArrayBuffer;
+        let (buffer, view_offset, view_len, per) = boa_buffer_window(obj, 0, ctx)?;
+        let data = JsArrayBuffer::from_object(buffer.as_object()?.clone()).ok()?;
+        let bytes = data.data()?;
+        let start = view_offset.checked_add(elem_offset.checked_mul(per)?)?;
+        let end = view_offset.checked_add(view_len)?;
+        if start > end {
+            return None;
+        }
+        Some(f(bytes.get(start..end)?))
+    })
+    .flatten()
+}
+
+// The backing buffer and byte window of a boa typed array, DataView or
+// ArrayBuffer, plus the element width `expected_kind` demands (0 accepts any).
+#[inline(never)]
+fn boa_buffer_window(
+    obj: JsObject,
+    expected_kind: u8,
+    ctx: &mut Context,
+) -> Option<(BoaValue, usize, usize, usize)> {
+    use boa_engine::builtins::typed_array::TypedArrayKind;
+    use boa_engine::object::builtins::{JsArrayBuffer, JsDataView, JsTypedArray};
+    if let Ok(ta) = JsTypedArray::from_object(obj.clone()) {
+        let kind = ta.kind()?;
+        let per = match kind {
+            TypedArrayKind::Int8 | TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => 1,
+            TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
+            TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 | TypedArrayKind::Float64 => 8,
+        };
+        let matches_kind = match expected_kind {
+            0 => true,
+            1 => kind == TypedArrayKind::Float32,
+            2 => kind == TypedArrayKind::Int32,
+            3 => kind == TypedArrayKind::Uint32,
+            _ => false,
+        };
+        if !matches_kind {
+            return None;
+        }
+        return Some((
+            ta.buffer(ctx).ok()?,
+            ta.byte_offset(ctx).ok()?,
+            ta.byte_length(ctx).ok()?,
+            per,
+        ));
+    }
+    if expected_kind != 0 {
+        return None;
+    }
+    if let Ok(dv) = JsDataView::from_object(obj.clone()) {
+        let offset = usize::try_from(dv.byte_offset(ctx).ok()?).ok()?;
+        let len = usize::try_from(dv.byte_length(ctx).ok()?).ok()?;
+        return Some((dv.buffer(ctx).ok()?, offset, len, 1));
+    }
+    let data = JsArrayBuffer::from_object(obj).ok()?;
+    let len = data.byte_length();
+    Some((BoaValue::from(data), 0, len, 1))
+}
+
 #[inline(never)]
 fn drain_fn_pin_refs(pending: &mut Vec<u64>) {
     FN_PIN_REFS.with(|r| {
@@ -3639,6 +3801,7 @@ fn drain_release_pins(pending: &[u64]) {
             // Brand verdicts are keyed by pin handle; a released pin's
             // slot will be reused, so the stale verdict must go too.
             crate::js::dom_fastpath::evict_handle(h);
+            crate::js::webgl_fastpath::evict_handle(h);
             if t.release(h).is_some() {
                 __ks_v8_mirror_del(h as u32);
                 prop_lease_clear_negative_slot(h as u32);
@@ -4006,7 +4169,7 @@ fn boa_builtin_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
     }
 }
 
-const INTRINSIC_CTOR_NAMES: [&str; 24] = [
+const INTRINSIC_CTOR_NAMES: [&str; 35] = [
     "Object",
     "Array",
     "Function",
@@ -4025,6 +4188,17 @@ const INTRINSIC_CTOR_NAMES: [&str; 24] = [
     "BigInt",
     "ArrayBuffer",
     "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
     "Error",
     "TypeError",
     "RangeError",
@@ -4142,6 +4316,57 @@ fn boa_intrinsic_ctor_name_g6(o: &JsObject, ctx: &Context) -> Option<&'static st
 }
 
 #[inline(never)]
+fn boa_intrinsic_ctor_name_g7(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.typed_int8_array().constructor()) {
+        return Some("Int8Array");
+    }
+    if JsObject::equals(o, &c.typed_uint8_array().constructor()) {
+        return Some("Uint8Array");
+    }
+    if JsObject::equals(o, &c.typed_uint8clamped_array().constructor()) {
+        return Some("Uint8ClampedArray");
+    }
+    if JsObject::equals(o, &c.typed_int16_array().constructor()) {
+        return Some("Int16Array");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g8(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.typed_uint16_array().constructor()) {
+        return Some("Uint16Array");
+    }
+    if JsObject::equals(o, &c.typed_int32_array().constructor()) {
+        return Some("Int32Array");
+    }
+    if JsObject::equals(o, &c.typed_uint32_array().constructor()) {
+        return Some("Uint32Array");
+    }
+    if JsObject::equals(o, &c.typed_float32_array().constructor()) {
+        return Some("Float32Array");
+    }
+    None
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_name_g9(o: &JsObject, ctx: &Context) -> Option<&'static str> {
+    let c = ctx.intrinsics().constructors();
+    if JsObject::equals(o, &c.typed_float64_array().constructor()) {
+        return Some("Float64Array");
+    }
+    if JsObject::equals(o, &c.typed_bigint64_array().constructor()) {
+        return Some("BigInt64Array");
+    }
+    if JsObject::equals(o, &c.typed_biguint64_array().constructor()) {
+        return Some("BigUint64Array");
+    }
+    None
+}
+
+#[inline(never)]
 fn boa_intrinsic_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
     if let Some(n) = boa_intrinsic_ctor_name_g1(o, ctx) {
         return Some(n);
@@ -4158,7 +4383,16 @@ fn boa_intrinsic_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> 
     if let Some(n) = boa_intrinsic_ctor_name_g5(o, ctx) {
         return Some(n);
     }
-    boa_intrinsic_ctor_name_g6(o, ctx)
+    if let Some(n) = boa_intrinsic_ctor_name_g6(o, ctx) {
+        return Some(n);
+    }
+    if let Some(n) = boa_intrinsic_ctor_name_g7(o, ctx) {
+        return Some(n);
+    }
+    if let Some(n) = boa_intrinsic_ctor_name_g8(o, ctx) {
+        return Some(n);
+    }
+    boa_intrinsic_ctor_name_g9(o, ctx)
 }
 
 // Snapshot constructors mapped to Boa; read other globals, including DOMException, live.
@@ -4786,7 +5020,7 @@ fn v8_has_instance_is_standard(value: &JsValue) -> bool {
 }
 
 thread_local! {
-    // Read once per isolate: every function crossing used to do 24 global reads
+    // Read once per isolate: every function crossing used to do 35 global reads
     // through the window proxy, ~45% of a bridged `document.getElementById`.
     static V8_INTRINSICS: RefCell<Option<Rc<V8Intrinsics>>> = const { RefCell::new(None) };
 }
@@ -4965,6 +5199,41 @@ fn boa_intrinsic_ctor_g6(name: &str, ctx: &Context) -> Option<JsObject> {
 }
 
 #[inline(never)]
+fn boa_intrinsic_ctor_g7(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Int8Array" => c.typed_int8_array().constructor(),
+        "Uint8Array" => c.typed_uint8_array().constructor(),
+        "Uint8ClampedArray" => c.typed_uint8clamped_array().constructor(),
+        "Int16Array" => c.typed_int16_array().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g8(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Uint16Array" => c.typed_uint16_array().constructor(),
+        "Int32Array" => c.typed_int32_array().constructor(),
+        "Uint32Array" => c.typed_uint32_array().constructor(),
+        "Float32Array" => c.typed_float32_array().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_ctor_g9(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Float64Array" => c.typed_float64_array().constructor(),
+        "BigInt64Array" => c.typed_bigint64_array().constructor(),
+        "BigUint64Array" => c.typed_biguint64_array().constructor(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
 fn boa_intrinsic_ctor(name: &str, ctx: &Context) -> Option<JsObject> {
     if let Some(o) = boa_intrinsic_ctor_g1(name, ctx) {
         return Some(o);
@@ -4981,7 +5250,16 @@ fn boa_intrinsic_ctor(name: &str, ctx: &Context) -> Option<JsObject> {
     if let Some(o) = boa_intrinsic_ctor_g5(name, ctx) {
         return Some(o);
     }
-    boa_intrinsic_ctor_g6(name, ctx)
+    if let Some(o) = boa_intrinsic_ctor_g6(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_ctor_g7(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_ctor_g8(name, ctx) {
+        return Some(o);
+    }
+    boa_intrinsic_ctor_g9(name, ctx)
 }
 
 #[inline(never)]
@@ -5056,6 +5334,41 @@ fn boa_intrinsic_prototype_g6(name: &str, ctx: &Context) -> Option<JsObject> {
     })
 }
 
+#[inline(never)]
+fn boa_intrinsic_prototype_g7(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Int8Array" => c.typed_int8_array().prototype(),
+        "Uint8Array" => c.typed_uint8_array().prototype(),
+        "Uint8ClampedArray" => c.typed_uint8clamped_array().prototype(),
+        "Int16Array" => c.typed_int16_array().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g8(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Uint16Array" => c.typed_uint16_array().prototype(),
+        "Int32Array" => c.typed_int32_array().prototype(),
+        "Uint32Array" => c.typed_uint32_array().prototype(),
+        "Float32Array" => c.typed_float32_array().prototype(),
+        _ => return None,
+    })
+}
+
+#[inline(never)]
+fn boa_intrinsic_prototype_g9(name: &str, ctx: &Context) -> Option<JsObject> {
+    let c = ctx.intrinsics().constructors();
+    Some(match name {
+        "Float64Array" => c.typed_float64_array().prototype(),
+        "BigInt64Array" => c.typed_bigint64_array().prototype(),
+        "BigUint64Array" => c.typed_biguint64_array().prototype(),
+        _ => return None,
+    })
+}
+
 // boa's own intrinsic prototype. Read off the intrinsic constructor instead of its `prototype`
 // property so a page patch of that property cannot change the mapping.
 #[inline(never)]
@@ -5075,7 +5388,16 @@ fn boa_intrinsic_prototype(name: &str, ctx: &Context) -> Option<JsObject> {
     if let Some(o) = boa_intrinsic_prototype_g5(name, ctx) {
         return Some(o);
     }
-    boa_intrinsic_prototype_g6(name, ctx)
+    if let Some(o) = boa_intrinsic_prototype_g6(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_prototype_g7(name, ctx) {
+        return Some(o);
+    }
+    if let Some(o) = boa_intrinsic_prototype_g8(name, ctx) {
+        return Some(o);
+    }
+    boa_intrinsic_prototype_g9(name, ctx)
 }
 
 thread_local! {
@@ -7394,6 +7716,14 @@ fn host_trap_get(
                 let mut ascii_buf = [0u8; 24];
                 if let Some(fast_key) = short_ascii_key(key_js, &mut ascii_buf) {
                     if let Some(fast) = try_dom_fast_get(handle, fast_key, target, ctx) {
+                        return Ok(fast);
+                    }
+                }
+                // The WebGL matcher is a 56-arm name match, so only a bound context pays it.
+                if crate::js::webgl_fastpath::has_context(handle) {
+                    if let Some(fast) =
+                        crate::js::webgl_fastpath::try_fast_get(handle, fast_key, target, ctx)
+                    {
                         return Ok(fast);
                     }
                 }

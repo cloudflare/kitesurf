@@ -138,6 +138,16 @@ export interface BuildDocumentOpts {
   parseTypedStyleValue?: (property: string, cssText: string) => unknown;
   parseTypedNumericValue?: (cssText: string) => unknown;
   parseCounterStyleRule?: (css: string, field: string, value: string) => unknown;
+  /** Parses XML markup into a handle with exact names; absent, XML goes through the HTML parser. */
+  parseXml?: (
+    input: string,
+    baseUrl: string,
+  ) => {
+    handle: DomHandle;
+    encoding: string;
+    doctype: { name: string; publicId: string; systemId: string } | null;
+    exactNames: boolean;
+  } | null;
   serializeInlineStyle?: (css: string) => string;
   getInlinePropertyValue?: (cssText: string, property: string) => string;
   createRuleStyleDeclaration?: (

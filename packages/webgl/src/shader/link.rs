@@ -1,0 +1,1066 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Program linker matching vertex outputs to fragment inputs, attributes, and uniforms.
+//! The linker owns the final slot layout: attribute locations become `location * 4 + comp`
+//! vertex input slots, varyings are compacted into `0..total_varying_slots`, and vertex
+//! `StoreOutput` slots are shifted past `vert_out::VARYING_BASE`.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::shader::ir::{
+    vert_out, AttribDesc, GlType, Op, RawShader, ShaderStage, VaryingDesc, MAX_VARYING_SLOTS,
+};
+use crate::shader::opt;
+
+/// Maximum vertex attribute locations WebGL guarantees.
+const MAX_ATTRIB_LOCATIONS: u32 = 16;
+
+/// One varying present in both stages, after compaction.
+#[derive(Clone, Debug)]
+pub struct LinkedVarying {
+    pub name: String,
+    pub ty: GlType,
+    pub array_len: u32,
+    pub flat: bool,
+    pub vs_slot: u16,
+    pub fs_slot: u16,
+    pub scalar_count: u16,
+}
+
+/// One uniform merged across both stages.
+#[derive(Clone, Debug)]
+pub struct LinkedUniform {
+    pub name: String,
+    pub ty: GlType,
+    pub array_len: u32,
+    /// True when the declaration wrote `[N]`, even for `N == 1`.
+    pub is_array: bool,
+    pub vs_offset: Option<u16>,
+    pub fs_offset: Option<u16>,
+    pub vs_sampler: Option<u8>,
+    pub fs_sampler: Option<u8>,
+    pub block_name: Option<String>,
+    /// std140 element stride in `f32` slots for a block array; `0` means packed.
+    pub array_stride: u16,
+    /// True when the uniform is a `std140` uniform-block member.
+    pub is_std140: bool,
+}
+
+/// One vertex attribute with its final location.
+#[derive(Clone, Debug)]
+pub struct LinkedAttrib {
+    pub name: String,
+    pub ty: GlType,
+    pub location: u32,
+    pub vs_slot: u16,
+}
+
+/// A linked program: both stages with rewritten slot indices plus merged reflection.
+#[derive(Clone, Debug)]
+pub struct LinkedProgram {
+    pub vs: RawShader,
+    pub fs: RawShader,
+    pub attributes: Vec<LinkedAttrib>,
+    pub uniforms: Vec<LinkedUniform>,
+    pub varyings: Vec<LinkedVarying>,
+    pub total_varying_slots: u16,
+    pub vs_uniform_f32s: u16,
+    pub fs_uniform_f32s: u16,
+    /// Bit `i` is set when varying scalar slot `i` uses flat interpolation.
+    pub flat_varying_mask: u64,
+}
+
+/// Links a vertex and fragment stage.
+pub fn link_raw(vs: RawShader, fs: RawShader, bound_attribs: &[(String, u32)]) -> Result<LinkedProgram, String> {
+    link_raw_capturing(vs, fs, bound_attribs, &[])
+}
+
+/// Links a vertex and fragment stage, keeping the vertex outputs `transform_feedback_varyings`
+/// captures even when the fragment stage never reads them.
+pub fn link_raw_capturing(
+    vs: RawShader,
+    fs: RawShader,
+    bound_attribs: &[(String, u32)],
+    transform_feedback_varyings: &[String],
+) -> Result<LinkedProgram, String> {
+    if vs.stage != ShaderStage::Vertex {
+        return Err("the first stage must be a vertex shader".into());
+    }
+    if fs.stage != ShaderStage::Fragment {
+        return Err("the second stage must be a fragment shader".into());
+    }
+    let mut vs = vs;
+    let mut fs = fs;
+    let attributes = link_attributes(&mut vs, bound_attribs)?;
+    let (mut varyings, mut total_varying_slots, mut flat_varying_mask) = link_varyings(&mut vs, &mut fs)?;
+    prune_unread_varyings(
+        &mut vs,
+        &mut fs,
+        &mut varyings,
+        &mut total_varying_slots,
+        &mut flat_varying_mask,
+        transform_feedback_varyings,
+    );
+    let uniforms = merge_uniforms(&vs, &fs)?;
+    Ok(LinkedProgram {
+        vs_uniform_f32s: vs.reflection.uniform_f32_count,
+        fs_uniform_f32s: fs.reflection.uniform_f32_count,
+        vs,
+        fs,
+        attributes,
+        uniforms,
+        varyings,
+        total_varying_slots,
+        flat_varying_mask,
+    })
+}
+
+/// Locations a vertex attribute consumes: one per matrix column, otherwise one.
+fn attribute_locations(ty: GlType) -> u32 {
+    match ty {
+        GlType::Mat2 | GlType::Mat2x3 | GlType::Mat2x4 => 2,
+        GlType::Mat3 | GlType::Mat3x2 | GlType::Mat3x4 => 3,
+        GlType::Mat4 | GlType::Mat4x2 | GlType::Mat4x3 => 4,
+        _ => 1,
+    }
+}
+
+/// Resolves attribute locations, then rewrites vertex `LoadInput` slots to `location * 4`.
+#[inline(never)]
+fn link_attributes(vs: &mut RawShader, bound: &[(String, u32)]) -> Result<Vec<LinkedAttrib>, String> {
+    let mut used: HashSet<u32> = HashSet::new();
+    for a in &vs.reflection.attributes {
+        let Some(location) = a.location else { continue };
+        let count = attribute_locations(a.ty);
+        if location.checked_add(count).is_none_or(|end| end > MAX_ATTRIB_LOCATIONS) {
+            return Err(format!("attribute '{}' location {location} is out of range for {count} location(s)", a.name));
+        }
+        for l in location..location + count {
+            if !used.insert(l) {
+                return Err(format!("two attributes share location {l}"));
+            }
+        }
+    }
+    for (name, location) in bound {
+        let Some(a) = vs.reflection.attributes.iter().find(|a| &a.name == name) else {
+            continue;
+        };
+        if a.location.is_some() {
+            continue;
+        }
+        let count = attribute_locations(a.ty);
+        if location.checked_add(count).is_none_or(|end| end > MAX_ATTRIB_LOCATIONS) {
+            return Err(format!("bindAttribLocation('{name}') location {location} is out of range for {count} location(s)"));
+        }
+        for l in *location..location + count {
+            if !used.insert(l) {
+                return Err(format!("bindAttribLocation('{name}') location {l} is already taken"));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(vs.reflection.attributes.len());
+    let mut remap: HashMap<u16, u16> = HashMap::new();
+    for a in &vs.reflection.attributes {
+        let count = attribute_locations(a.ty);
+        let location = match a.location {
+            Some(location) => location,
+            None => match bound.iter().find(|(name, _)| name == &a.name) {
+                Some((_, location)) => *location,
+                None => (0..=MAX_ATTRIB_LOCATIONS.saturating_sub(count))
+                    .find(|l| (0..count).all(|k| !used.contains(&(l + k))))
+                    .ok_or_else(|| format!("no free attribute location for '{}'", a.name))?,
+            },
+        };
+        for l in location..location + count {
+            used.insert(l);
+        }
+        let slot = (location * 4) as u16;
+        for k in 0..a.ty.scalar_count() as u16 {
+            remap.insert(a.slot_start + k, slot + k);
+        }
+        out.push(LinkedAttrib { name: a.name.clone(), ty: a.ty, location, vs_slot: slot });
+    }
+    // One pass over a slot map: per-attribute rewrites could alias a later attribute's range.
+    for op in &mut vs.ops {
+        if let Op::LoadInput { slot, .. } = op {
+            if let Some(&new_slot) = remap.get(slot) {
+                *slot = new_slot;
+            }
+        }
+    }
+
+    // Keep reflection consistent with the rewritten bytecode.
+    for (desc, linked) in vs.reflection.attributes.iter_mut().zip(&out) {
+        desc.slot_start = linked.vs_slot;
+        desc.location = Some(linked.location);
+    }
+    Ok(out)
+}
+
+/// Matches fragment inputs to vertex outputs and compacts both into `0..total`.
+#[inline(never)]
+fn link_varyings(vs: &mut RawShader, fs: &mut RawShader) -> Result<(Vec<LinkedVarying>, u16, u64), String> {
+    let mut out: Vec<LinkedVarying> = Vec::with_capacity(vs.reflection.varyings.len());
+    let mut matched_fs: Vec<bool> = vec![false; fs.reflection.varyings.len()];
+    // Recorded before compaction rewrites `fs.ops`, which can move loads into other ranges.
+    let loaded_slots = loaded_input_slots(fs);
+    let loaded_fs: Vec<bool> = fs
+        .reflection
+        .varyings
+        .iter()
+        .map(|f| {
+            let count = (f.ty.scalar_count() as u32 * f.array_len.max(1)) as u16;
+            let end = f.slot_start.saturating_add(count);
+            (f.slot_start..end)
+                .any(|slot| loaded_slots.get(slot as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let mut linked_vs: Vec<Option<(u16, bool)>> = vec![None; vs.reflection.varyings.len()];
+    let mut linked_fs: Vec<Option<(u16, bool)>> = vec![None; fs.reflection.varyings.len()];
+    let mut vs_remap: HashMap<u16, Option<u16>> = HashMap::new();
+    let mut fs_remap: HashMap<u16, u16> = HashMap::new();
+    let mut next_slot: u16 = 0;
+    let mut flat_mask: u64 = 0;
+
+    for (vi, v) in vs.reflection.varyings.iter().enumerate() {
+        let count = (v.ty.scalar_count() as u32 * v.array_len.max(1)) as u16;
+        let Some(index) = fs
+            .reflection
+            .varyings
+            .iter()
+            .enumerate()
+            .position(|(i, f)| !matched_fs[i] && same_varying_key(v, f))
+        else {
+            // Unmatched vertex outputs are legal in GLSL ES and dropped so DCE removes them.
+            for k in 0..count {
+                vs_remap.insert(vert_out::VARYING_BASE + v.slot_start + k, None);
+            }
+            continue;
+        };
+        matched_fs[index] = true;
+        let f = &fs.reflection.varyings[index];
+        if v.ty != f.ty || v.array_len != f.array_len {
+            return Err(format!(
+                "varying '{}' is {:?} in the vertex shader but {:?} in the fragment shader",
+                v.name, v.ty, f.ty
+            ));
+        }
+        if next_slot + count > MAX_VARYING_SLOTS as u16 {
+            return Err(format!("varyings need more than {MAX_VARYING_SLOTS} scalar slots"));
+        }
+        let flat = v.flat || f.flat;
+        if flat {
+            for i in next_slot..next_slot + count {
+                flat_mask |= 1u64 << i;
+            }
+        }
+        for k in 0..count {
+            vs_remap.insert(
+                vert_out::VARYING_BASE + v.slot_start + k,
+                Some(vert_out::VARYING_BASE + next_slot + k),
+            );
+            fs_remap.insert(f.slot_start + k, next_slot + k);
+        }
+        out.push(LinkedVarying {
+            name: v.name.clone(),
+            ty: v.ty,
+            array_len: v.array_len,
+            flat,
+            vs_slot: next_slot,
+            fs_slot: next_slot,
+            scalar_count: count,
+        });
+        linked_vs[vi] = Some((next_slot, flat));
+        linked_fs[index] = Some((next_slot, flat));
+        next_slot += count;
+    }
+
+    // A fragment input that no op loads is never read, so it needs no vertex output.
+    if let Some(f) = fs
+        .reflection
+        .varyings
+        .iter()
+        .enumerate()
+        .find(|(i, _)| !matched_fs[*i] && loaded_fs[*i])
+        .map(|(_, f)| f)
+    {
+        return Err(format!("fragment input '{}' has no matching vertex output", f.name));
+    }
+
+    // Single-pass remap avoids aliasing when compacted slots overlap original ranges.
+    for op in &mut vs.ops {
+        if let Op::StoreOutput { slot, src } = *op {
+            if let Some(&mapped) = vs_remap.get(&slot) {
+                *op = match mapped {
+                    Some(new_slot) => Op::StoreOutput { slot: new_slot, src },
+                    None => Op::Mov { dst: src, src },
+                };
+            }
+        }
+    }
+    for op in &mut fs.ops {
+        if let Op::LoadInput { slot, .. } = op {
+            if let Some(&new_slot) = fs_remap.get(slot) {
+                *slot = new_slot;
+            }
+        }
+    }
+
+    let mut kept_vs = Vec::with_capacity(out.len());
+    for (mut desc, linked) in vs.reflection.varyings.drain(..).zip(linked_vs) {
+        if let Some((slot, flat)) = linked {
+            desc.slot_start = slot;
+            desc.flat = flat;
+            kept_vs.push(desc);
+        }
+    }
+    vs.reflection.varyings = kept_vs;
+    for (desc, linked) in fs.reflection.varyings.iter_mut().zip(&linked_fs) {
+        if let Some((slot, flat)) = linked {
+            desc.slot_start = *slot;
+            desc.flat = *flat;
+        }
+    }
+    Ok((out, next_slot, flat_mask))
+}
+
+/// Marks every varying slot some fragment op loads, in one pass over `fs.ops`.
+#[inline(never)]
+fn loaded_input_slots(fs: &RawShader) -> [bool; MAX_VARYING_SLOTS] {
+    let mut slots = [false; MAX_VARYING_SLOTS];
+    for op in &fs.ops {
+        if let Op::LoadInput { slot, .. } = *op {
+            if let Some(entry) = slots.get_mut(slot as usize) {
+                *entry = true;
+            }
+        }
+    }
+    slots
+}
+
+/// Every scalar varying slot a surviving fragment op loads, one bit per slot. A declaration's
+/// loads are emitted even when nothing reads them, so liveness decides which slots count.
+fn loaded_varying_slots(fs: &RawShader, live: &[bool]) -> u64 {
+    let reads = |reg: u16| live.get(reg as usize).copied().unwrap_or(true);
+    let mut slots = 0u64;
+    for op in &fs.ops {
+        let (slot, count) = match *op {
+            Op::LoadInput { dst, slot } if reads(dst) => (slot, 1),
+            Op::VecLoadInput { dst, slot, count } if (0..count as u16).any(|k| reads(dst + k)) => {
+                (slot, count as u16)
+            }
+            _ => continue,
+        };
+        for k in 0..count {
+            let slot = slot + k;
+            if (slot as usize) < MAX_VARYING_SLOTS {
+                slots |= 1u64 << slot;
+            }
+        }
+    }
+    slots
+}
+
+/// Drops every varying no fragment load reads and compacts the survivors into `0..total`. A dead
+/// vertex store becomes a self-`Mov` so jump targets stay put, and dead-op elimination then
+/// removes the vertex math behind it. A varying transform feedback captures is never dropped.
+#[inline(never)]
+fn prune_unread_varyings(
+    vs: &mut RawShader,
+    fs: &mut RawShader,
+    varyings: &mut Vec<LinkedVarying>,
+    total_varying_slots: &mut u16,
+    flat_varying_mask: &mut u64,
+    captured: &[String],
+) {
+    let live = loaded_varying_slots(fs, &opt::live_registers(&fs.ops, fs.num_regs as usize));
+    let reads = |v: &LinkedVarying| (0..v.scalar_count).any(|k| live & (1u64 << (v.fs_slot + k)) != 0);
+    let captured_by_tf = |v: &LinkedVarying| captured.iter().any(|name| name == &v.name);
+    if varyings.iter().all(|v| reads(v) || captured_by_tf(v)) {
+        return;
+    }
+
+    let mut kept: Vec<LinkedVarying> = Vec::with_capacity(varyings.len());
+    let mut vs_remap: HashMap<u16, u16> = HashMap::with_capacity(MAX_VARYING_SLOTS);
+    let mut fs_remap: HashMap<u16, u16> = HashMap::with_capacity(MAX_VARYING_SLOTS);
+    let mut next: u16 = 0;
+    let mut flat: u64 = 0;
+    for mut v in varyings.drain(..) {
+        if !reads(&v) && !captured_by_tf(&v) {
+            continue;
+        }
+        for k in 0..v.scalar_count {
+            vs_remap.insert(vert_out::VARYING_BASE + v.vs_slot + k, vert_out::VARYING_BASE + next + k);
+            fs_remap.insert(v.fs_slot + k, next + k);
+            if v.flat {
+                flat |= 1u64 << (next + k);
+            }
+        }
+        v.vs_slot = next;
+        v.fs_slot = next;
+        next += v.scalar_count;
+        kept.push(v);
+    }
+
+    // `gl_Position` and `gl_PointSize` sit below `VARYING_BASE` and are never touched here.
+    for op in &mut vs.ops {
+        *op = match *op {
+            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => match vs_remap.get(&slot) {
+                Some(&slot) => Op::StoreOutput { slot, src },
+                None => Op::Mov { dst: src, src },
+            },
+            Op::VecStoreOutput { src, slot, count } if slot >= vert_out::VARYING_BASE => {
+                match vs_remap.get(&slot) {
+                    Some(&slot) => Op::VecStoreOutput { src, slot, count },
+                    None => Op::Mov { dst: src, src },
+                }
+            }
+            op => op,
+        };
+    }
+    // A dropped slot's loads are dead too, so they become self-`Mov`s that keep op indices.
+    for op in &mut fs.ops {
+        *op = match *op {
+            Op::LoadInput { dst, slot } => match fs_remap.get(&slot) {
+                Some(&slot) => Op::LoadInput { dst, slot },
+                None => Op::Mov { dst, src: dst },
+            },
+            Op::VecLoadInput { dst, slot, count } => match fs_remap.get(&slot) {
+                Some(&slot) => Op::VecLoadInput { dst, slot, count },
+                None => Op::Mov { dst, src: dst },
+            },
+            op => op,
+        };
+    }
+
+    vs.reflection.varyings.retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
+        Some(v) => {
+            desc.slot_start = v.vs_slot;
+            desc.flat = v.flat;
+            true
+        }
+        None => false,
+    });
+    fs.reflection.varyings.retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
+        Some(v) => {
+            desc.slot_start = v.fs_slot;
+            desc.flat = v.flat;
+            true
+        }
+        None => false,
+    });
+
+    *varyings = kept;
+    *total_varying_slots = next;
+    *flat_varying_mask = flat;
+}
+
+/// Which fragment input pairs with a vertex output: matching locations when both have one,
+/// otherwise matching names. The types are checked separately so a mismatch is an error.
+fn same_varying_key(v: &VaryingDesc, f: &VaryingDesc) -> bool {
+    match (v.location, f.location) {
+        (Some(a), Some(b)) => a == b,
+        _ => v.name == f.name,
+    }
+}
+
+#[inline(never)]
+fn merge_uniforms(vs: &RawShader, fs: &RawShader) -> Result<Vec<LinkedUniform>, String> {
+    let mut out: Vec<LinkedUniform> = Vec::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
+    let mut by_key: HashMap<&str, usize> =
+        HashMap::with_capacity(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
+    for u in &vs.reflection.uniforms {
+        let key = uniform_key(&u.name);
+        by_key.entry(key).or_insert(out.len());
+        out.push(LinkedUniform {
+            name: u.name.clone(),
+            ty: u.ty,
+            array_len: u.array_len,
+            is_array: u.is_array,
+            vs_offset: Some(u.offset),
+            fs_offset: None,
+            vs_sampler: u.sampler_slot,
+            fs_sampler: None,
+            block_name: u.block_name.clone(),
+            array_stride: u.array_stride,
+            is_std140: u.is_std140,
+        });
+    }
+    for u in &fs.reflection.uniforms {
+        let key = uniform_key(&u.name);
+        if let Some(&index) = by_key.get(key) {
+            let existing = &mut out[index];
+            if existing.ty != u.ty || existing.array_len != u.array_len {
+                return Err(format!("uniform '{}' has different types in the two stages", u.name));
+            }
+            existing.fs_offset = Some(u.offset);
+            existing.fs_sampler = u.sampler_slot;
+            if existing.block_name.is_none() {
+                existing.block_name = u.block_name.clone();
+            }
+            if existing.array_stride == 0 {
+                existing.array_stride = u.array_stride;
+            }
+            existing.is_array |= u.is_array;
+            existing.is_std140 |= u.is_std140;
+        } else {
+            by_key.insert(key, out.len());
+            out.push(LinkedUniform {
+                name: u.name.clone(),
+                ty: u.ty,
+                array_len: u.array_len,
+                is_array: u.is_array,
+                vs_offset: None,
+                fs_offset: Some(u.offset),
+                vs_sampler: None,
+                fs_sampler: u.sampler_slot,
+                block_name: u.block_name.clone(),
+                array_stride: u.array_stride,
+                is_std140: u.is_std140,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Uniform arrays reflect as `name`; accept a `name[0]` spelling as the same uniform.
+fn uniform_key(name: &str) -> &str {
+    name.strip_suffix("[0]").unwrap_or(name)
+}
+
+/// Updates an `AttribDesc` list in place after linking (used by callers that keep reflection).
+pub fn refresh_attrib_locations(attribs: &mut [AttribDesc], linked: &[LinkedAttrib]) {
+    for desc in attribs.iter_mut() {
+        if let Some(a) = linked.iter().find(|a| a.name == desc.name) {
+            desc.slot_start = a.vs_slot;
+            desc.location = Some(a.location);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Lane16;
+    use crate::shader::glsl::compile_stage;
+    use crate::shader::ir::{GlApi, NullSampler, MAX_MRT_OUTPUTS, MAX_VARYING_SLOTS};
+    use crate::shader::vm::{FragmentBuiltins, ShaderVm, VertexBuiltins};
+
+    const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_pos;
+in vec3 a_normal;
+uniform mat4 u_mvp;
+uniform mat4 u_model;
+flat out int v_id;
+out vec3 v_nrm;
+void main(){v_id=gl_VertexID;v_nrm=a_normal;gl_Position=u_mvp*u_model*vec4(a_pos,1.0);}
+"#;
+
+    const FS: &str = r#"#version 300 es
+precision highp float;
+flat in int v_id;
+in vec3 v_nrm;
+uniform mat4 u_mvp;
+out vec4 fragColor;
+void main(){fragColor=vec4(v_nrm*float(v_id),1.0);}
+"#;
+
+    fn link(vs_src: &str, fs_src: &str, bound: &[(String, u32)]) -> LinkedProgram {
+        let vs = compile_stage(vs_src, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let fs = compile_stage(fs_src, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        link_raw(vs, fs, bound).expect("link")
+    }
+
+    #[test]
+    fn links_attributes_varyings_and_uniforms() {
+        let program = link(VS, FS, &[("a_normal".to_string(), 3)]);
+
+        assert_eq!(program.attributes.len(), 2);
+        assert_eq!(program.attributes[0].name, "a_pos");
+        assert_eq!(program.attributes[0].location, 0);
+        assert_eq!(program.attributes[0].vs_slot, 0);
+        assert_eq!(program.attributes[1].name, "a_normal");
+        assert_eq!(program.attributes[1].location, 3);
+        assert_eq!(program.attributes[1].vs_slot, 12);
+
+        let loads: Vec<u16> = program
+            .vs
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::LoadInput { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert!(loads.contains(&0) && loads.contains(&2));
+        assert!(loads.contains(&12) && loads.contains(&14));
+        assert!(!loads.contains(&4), "a_normal must not stay at its provisional slot: {loads:?}");
+
+        assert_eq!(program.varyings.len(), 2);
+        assert_eq!(program.varyings[0].name, "v_id");
+        assert_eq!(program.varyings[0].scalar_count, 1);
+        assert!(program.varyings[0].flat);
+        assert_eq!(program.varyings[1].name, "v_nrm");
+        assert_eq!(program.varyings[1].vs_slot, 1);
+        assert_eq!(program.varyings[1].fs_slot, 1);
+        assert_eq!(program.total_varying_slots, 4);
+        assert_eq!(program.flat_varying_mask & 1, 1);
+        assert_eq!(program.flat_varying_mask & !1, 0);
+
+        let stores: Vec<u16> = program
+            .vs
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert!(stores.contains(&vert_out::VARYING_BASE));
+        assert!(stores.contains(&(vert_out::VARYING_BASE + 1)));
+        let fs_loads: Vec<u16> = program
+            .fs
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::LoadInput { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert!(fs_loads.contains(&0) && fs_loads.contains(&1) && fs_loads.contains(&3));
+
+        let mvp = program.uniforms.iter().find(|u| u.name == "u_mvp").expect("u_mvp");
+        assert_eq!(mvp.ty, GlType::Mat4);
+        assert!(mvp.vs_offset.is_some());
+        assert!(mvp.fs_offset.is_some());
+        let model = program.uniforms.iter().find(|u| u.name == "u_model").expect("u_model");
+        assert!(model.vs_offset.is_some());
+        assert!(model.fs_offset.is_none());
+        assert_eq!(program.vs_uniform_f32s, 32);
+        assert_eq!(program.fs_uniform_f32s, 16);
+    }
+
+    #[test]
+    fn auto_assigns_unused_attribute_locations() {
+        let vs = r#"
+precision highp float;
+attribute vec2 a_uv;
+attribute vec3 a_pos;
+varying vec2 v_uv;
+void main(){v_uv=a_uv;gl_Position=vec4(a_pos,1.0);}
+"#;
+        let fs = r#"
+precision highp float;
+varying vec2 v_uv;
+void main(){gl_FragColor=vec4(v_uv,0.0,1.0);}
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl1).expect("vertex");
+        let f = compile_stage(fs, ShaderStage::Fragment, GlApi::WebGl1).expect("fragment");
+        let program = link_raw(v, f, &[]).expect("link");
+        assert_eq!(program.attributes[0].location, 0);
+        assert_eq!(program.attributes[1].location, 1);
+        assert_eq!(program.attributes[1].vs_slot, 4);
+        assert_eq!(program.total_varying_slots, 2);
+        assert!(program.total_varying_slots <= MAX_VARYING_SLOTS as u16);
+    }
+
+    #[test]
+    fn allows_statically_unused_fragment_inputs() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec2 v_uv;
+void main(){v_uv=a_pos;gl_Position=vec4(a_pos,0.0,1.0);}
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec4 vUnused;
+out vec4 fragColor;
+void main(){fragColor=vec4(v_uv,0.0,1.0);}
+"#;
+        let program = link(vs, fs, &[]);
+        assert_eq!(program.varyings.len(), 1);
+        assert_eq!(program.varyings[0].name, "v_uv");
+        assert_eq!(program.total_varying_slots, 2);
+        assert!(program.fs.reflection.varyings.iter().all(|v| v.name != "vUnused"));
+
+        let read = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec3 vMissing;
+out vec4 fragColor;
+void main(){fragColor=vec4(v_uv,vMissing.z,1.0);}
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let f = compile_stage(read, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        let err = link_raw(v, f, &[]).expect_err("a read input needs a vertex output");
+        assert!(err.contains("vMissing") && err.contains("no matching vertex output"), "{err}");
+    }
+
+    #[test]
+    fn unloaded_fragment_input_needs_no_vertex_output() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec2 v_uv;
+void main(){v_uv=a_pos;gl_Position=vec4(a_pos,0.0,1.0);}
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+void main(){fragColor=vec4(v_uv,0.0,1.0);}
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let mut f = compile_stage(fs, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        // A reflection-only input with no loads stands in for a statically unused one.
+        f.reflection.varyings.push(VaryingDesc {
+            name: "vUnused".into(),
+            location: None,
+            ty: GlType::Vec4,
+            array_len: 1,
+            flat: false,
+            slot_start: 8,
+        });
+        let program = link_raw(v, f, &[]).expect("link");
+        assert!(program.varyings.iter().all(|v| v.name != "vUnused"));
+    }
+
+    #[test]
+    fn fragment_reflection_tracks_reordered_varyings() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec2 v_a;
+out vec3 v_b;
+void main(){v_a=a_pos;v_b=vec3(a_pos,0.0);gl_Position=vec4(a_pos,0.0,1.0);}
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec3 v_b;
+in vec2 v_a;
+out vec4 fragColor;
+void main(){fragColor=vec4(v_a,v_b.z,1.0);}
+"#;
+        let program = link(vs, fs, &[]);
+        for linked in &program.varyings {
+            let desc = program
+                .fs
+                .reflection
+                .varyings
+                .iter()
+                .find(|d| d.name == linked.name)
+                .expect("fragment reflection");
+            assert_eq!(desc.slot_start, linked.fs_slot, "{}", linked.name);
+        }
+    }
+
+    #[test]
+    fn rejects_unmatched_varying_and_conflicting_uniform() {
+        let vs = r#"
+precision highp float;
+varying vec2 v_a;
+void main(){v_a=vec2(0.0);gl_Position=vec4(0.0);}
+"#;
+        let fs = r#"
+precision highp float;
+varying vec3 v_b;
+void main(){gl_FragColor=vec4(v_b,1.0);}
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl1).expect("vertex");
+        let f = compile_stage(fs, ShaderStage::Fragment, GlApi::WebGl1).expect("fragment");
+        let err = link_raw(v, f, &[]).expect_err("unmatched varyings");
+        assert!(err.contains("v_a") || err.contains("v_b"), "{err}");
+
+        let vs = r#"
+precision highp float;
+uniform float u_x;
+void main(){gl_Position=vec4(u_x);}
+"#;
+        let fs = r#"
+precision highp float;
+uniform vec2 u_x;
+void main(){gl_FragColor=vec4(u_x,0.0,1.0);}
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl1).expect("vertex");
+        let f = compile_stage(fs, ShaderStage::Fragment, GlApi::WebGl1).expect("fragment");
+        let err = link_raw(v, f, &[]).expect_err("conflicting uniform types");
+        assert!(err.contains("u_x"), "{err}");
+    }
+
+    #[test]
+    fn rejects_varying_type_mismatch() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec3 uv;
+void main(){ uv = vec3(a_pos, 0.0); gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec2 uv;
+out vec4 fragColor;
+void main(){ fragColor = vec4(uv, 0.0, 1.0); }
+"#;
+        let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let f = compile_stage(fs, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        let err = link_raw(v, f, &[]).expect_err("a varying type mismatch must fail");
+        assert!(err.contains("varying") && err.contains("uv"), "{err}");
+    }
+
+    #[test]
+    fn std140_member_stride_reaches_linked_uniforms() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+layout(std140) uniform U { float w[4]; mat2 m; } u;
+out vec4 fragColor;
+void main(){ fragColor = vec4(u.w[1] + u.m[1][0], 0.0, 0.0, 1.0); }
+"#;
+        let program = link(vs, fs, &[]);
+        let w = program.uniforms.iter().find(|u| u.name == "U.w").expect("U.w");
+        assert_eq!(w.array_len, 4);
+        assert_eq!(w.array_stride, 4, "float elements sit on a 16-byte std140 stride");
+        assert!(w.is_std140);
+        assert!(w.fs_offset.is_some() && w.vs_offset.is_none());
+
+        let m = program.uniforms.iter().find(|u| u.name == "U.m").expect("U.m");
+        assert_eq!(m.ty, GlType::Mat2);
+        assert_eq!(m.array_stride, 0);
+        assert!(m.is_std140);
+    }
+
+    #[test]
+    fn matrix_attributes_reserve_consecutive_locations() {        let vs = r#"#version 300 es
+precision highp float;
+in mat4 instanceMatrix;
+in vec3 a_pos;
+void main(){ gl_Position = instanceMatrix * vec4(a_pos, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(1.0); }
+"#;
+        let program = link(vs, fs, &[]);
+        assert_eq!(program.attributes[0].name, "instanceMatrix");
+        assert_eq!(program.attributes[0].location, 0);
+        assert_eq!(program.attributes[1].name, "a_pos");
+        assert_eq!(program.attributes[1].location, 4);
+        assert_eq!(program.attributes[1].vs_slot, 16);
+
+        // A matrix located before an earlier-declared attribute must not remap its slots.
+        let reordered = r#"#version 300 es
+precision highp float;
+in vec3 a_pos;
+layout(location = 0) in mat4 instanceMatrix;
+void main(){ gl_Position = instanceMatrix * vec4(a_pos, 1.0); }
+"#;
+        let program = link(reordered, fs, &[]);
+        assert_eq!(program.attributes[0].location, 4);
+        assert_eq!(program.attributes[1].location, 0);
+        let loads: Vec<u16> = program
+            .vs
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::LoadInput { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert!(loads.contains(&16) && loads.contains(&17) && loads.contains(&18), "{loads:?}");
+    }
+
+    #[test]
+    fn linking_keeps_sampler_slots_and_the_depth_flag() {
+        // Sampler units are stage-local and assigned by the frontend, so linking must leave
+        // every lookup's `sampler` field alone, including the Wave 34 ops.
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec2 v_uv;
+void main(){ v_uv = a_pos; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_albedo;
+uniform highp sampler3D u_lut;
+uniform highp sampler2DShadow u_shadow;
+uniform highp sampler2DArray u_cascades;
+out vec4 fragColor;
+void main(){
+  gl_FragDepth = 0.5;
+  vec4 a = texture(u_albedo, v_uv);
+  vec4 b = texture(u_lut, vec3(v_uv, 0.5));
+  float c = texture(u_shadow, vec3(v_uv, 0.5));
+  vec4 d = texture(u_cascades, vec3(v_uv, 1.0));
+  fragColor = a + b + d + vec4(c);
+}
+"#;
+        let program = link(vs, fs, &[]);
+        let samplers: Vec<Option<u8>> =
+            program.fs.ops.iter().map(|op| match *op {
+                Op::Sample2D { sampler, .. }
+                | Op::Sample3D { sampler, .. }
+                | Op::Sample2DShadow { sampler, .. }
+                | Op::Sample2DArray { sampler, .. } => Some(sampler),
+                _ => None,
+            }).collect();
+        let samplers: Vec<u8> = samplers.into_iter().flatten().collect();
+        assert_eq!(samplers, [0, 1, 2, 3], "each lookup keeps its frontend-assigned unit");
+
+        let units: Vec<Option<u8>> =
+            program.uniforms.iter().filter(|u| u.ty.is_sampler()).map(|u| u.fs_sampler).collect();
+        assert_eq!(units, [Some(0), Some(1), Some(2), Some(3)]);
+        assert!(program.fs.reflection.writes_frag_depth, "the depth flag survives linking");
+        assert!(!program.vs.reflection.writes_frag_depth);
+        assert!(program.fs.ops.iter().any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == crate::shader::ir::frag_out::DEPTH)));
+    }
+
+    const PRUNE_VS: &str = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec3 v_used;
+out vec3 v_unused;
+out vec3 v_dropped;
+void main(){
+  vec3 n = normalize(vec3(sin(a_pos.x), cos(a_pos.y), sin(a_pos.x * a_pos.y)));
+  v_unused = n * sin(n.x) + cos(n.y) * n.z;
+  v_dropped = vec3(a_pos, 0.0);
+  v_used = vec3(a_pos, 1.0);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+
+    /// `unusedTint` is never called, so both inputs stay reflected but load nothing.
+    const PRUNE_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 v_used;
+in vec3 v_unused;
+in vec3 v_dropped;
+out vec4 fragColor;
+float unusedTint(float x) { return x * v_unused.x + v_unused.y * v_dropped.z; }
+void main(){ fragColor = vec4(v_used, 1.0); }
+"#;
+
+    fn optimized_vertex(program: &LinkedProgram) -> crate::shader::ir::CompiledShader {
+        opt::optimize_and_verify(program.vs.clone())
+            .expect("the linked vertex stage optimizes")
+    }
+
+    #[test]
+    fn unread_varyings_are_pruned_and_their_vertex_work_dies() {
+        let program = link(PRUNE_VS, PRUNE_FS, &[]);
+        let names: Vec<&str> = program.varyings.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["v_used"], "only the loaded varying survives");
+        assert_eq!(program.varyings[0].vs_slot, 0);
+        assert_eq!(program.varyings[0].fs_slot, 0);
+        assert_eq!(program.total_varying_slots, 3);
+        assert!(program.vs.ops.iter().all(|op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE + 3)));
+        assert!(program.fs.ops.iter().all(|op| !matches!(op, Op::LoadInput { slot, .. } if *slot >= 3)));
+
+        // Capturing both dropped outputs links the same shaders without pruning: the baseline.
+        let v = compile_stage(PRUNE_VS, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let f = compile_stage(PRUNE_FS, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        let captured = ["v_unused".to_string(), "v_dropped".to_string()];
+        let kept = link_raw_capturing(v, f, &[], &captured).expect("link");
+        assert_eq!(kept.total_varying_slots, 9, "every output keeps its slots");
+
+        let stripped = optimized_vertex(&program);
+        let unstripped = optimized_vertex(&kept);
+        let (before, after) = (unstripped.op_count(), stripped.op_count());
+        assert!(after * 2 < before, "vertex ops {after} vs {before}");
+        assert!(
+            !stripped.ops.iter().any(|op| matches!(op, Op::Sin { .. } | Op::Cos { .. } | Op::Norm3 { .. })),
+            "the normal-matrix work behind the dropped varying is gone: {:?}",
+            stripped.ops
+        );
+
+        // Both stages still agree on the compacted layout: run one vertex into one fragment.
+        let fragment = opt::optimize_and_verify(program.fs.clone()).expect("fragment");
+        let mut vm = ShaderVm::new();
+        vm.init_draw(&stripped, &[], &NullSampler);
+        let mut inputs = vec![Lane16::zero(); 8];
+        inputs[0] = Lane16::splat_f32(0.25);
+        inputs[1] = Lane16::splat_f32(0.75);
+        let mut out = vec![Lane16::zero(); vert_out::VARYING_BASE as usize + 3];
+        let builtins = VertexBuiltins { vertex_id: Lane16::zero(), instance_id: Lane16::zero() };
+        vm.exec_vertex(&stripped, &[], &NullSampler, &builtins, &inputs, &mut out);
+        vm.init_draw(&fragment, &[], &NullSampler);
+        let mut color = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let alive = vm.exec_fragment(
+            &fragment,
+            &[],
+            &NullSampler,
+            &FragmentBuiltins {
+                frag_coord_x: Lane16::splat_f32(0.5),
+                frag_coord_y: Lane16::splat_f32(0.5),
+                frag_coord_z: Lane16::splat_f32(0.5),
+                frag_coord_w: Lane16::splat_f32(1.0),
+                front_facing: Lane16::all_ones(),
+                point_coord_x: Lane16::zero(),
+                point_coord_y: Lane16::zero(),
+            },
+            &out[vert_out::VARYING_BASE as usize..],
+            Lane16::all_ones(),
+            &mut color,
+        );
+        assert!(alive.all_true());
+        let rgba = color[0].map(|lane| lane.to_array()[0]);
+        assert_eq!(rgba, [0.25, 0.75, 1.0, 1.0], "the surviving varying still reaches the color");
+    }
+
+    #[test]
+    fn transform_feedback_captures_are_never_pruned() {
+        let v = compile_stage(PRUNE_VS, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
+        let f = compile_stage(PRUNE_FS, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
+        let program = link_raw_capturing(v, f, &[], &["v_unused".to_string()]).expect("link");
+        let names: Vec<&str> = program.varyings.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["v_used", "v_unused"], "the capture survives, the rest is pruned");
+        assert_eq!(program.total_varying_slots, 6);
+        assert!(program.vs.ops.iter().any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == vert_out::VARYING_BASE + 3)));
+        assert!(program.vs.ops.iter().all(|op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE + 6)));
+    }
+
+    #[test]
+    fn a_depth_only_fragment_shader_drops_every_varying() {
+        let vs = r#"#version 300 es
+precision highp float;
+in vec2 a_pos;
+out vec3 vNormal;
+out vec2 vUv;
+out vec3 vWorldPos;
+void main(){
+  vec3 n = normalize(vec3(a_pos, 1.0));
+  vNormal = n * sin(a_pos.x) + cos(a_pos.y) * n;
+  vUv = a_pos * 0.5 + vec2(sin(a_pos.x), cos(a_pos.y));
+  vWorldPos = vec3(a_pos, 0.0) * 2.0;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+"#;
+        let fs = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(1.0); }
+"#;
+        let program = link(vs, fs, &[]);
+        assert_eq!(program.total_varying_slots, 0);
+        assert!(program.varyings.is_empty());
+        assert_eq!(program.flat_varying_mask, 0);
+        assert!(program.vs.ops.iter().any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == vert_out::POSITION)));
+        assert!(program.vs.ops.iter().all(|op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE)));
+        assert!(program.fs.ops.iter().all(|op| !matches!(op, Op::LoadInput { .. })));
+        let ops = optimized_vertex(&program).op_count();
+        assert!(ops <= 8, "a depth-only vertex shader keeps {ops} ops");
+    }
+}

@@ -1637,6 +1637,197 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null;
 }
 
+// Flushes queued drawing on a canvas source's 2D or WebGL context before another
+// context reads its pixels.
+export function flushCanvasSource(source: unknown): void {
+  if (typeof source !== "object" || source === null) return;
+  const ctx2d: unknown = Reflect.get(source, "__ks2dCtx");
+  flushCanvasContext(ctx2d);
+  const webgl: unknown = Reflect.get(source, "__ksWebglCtx");
+  if (webgl !== ctx2d) flushCanvasContext(webgl);
+}
+
+function flushCanvasContext(ctx: unknown): void {
+  if (typeof ctx !== "object" || ctx === null) return;
+  const flush: unknown = Reflect.get(ctx, "__ksFlushForRead");
+  if (typeof flush !== "function") return;
+  try {
+    Reflect.apply(flush, ctx, []);
+  } catch {}
+}
+
+let imageOrigin: {
+  seq: number;
+  id: number;
+  src: string;
+  baseHref: string;
+  loaderHref: string;
+  docOrigin: string;
+  clean: boolean;
+} | null = null;
+// The document base URL comes from the shim's own DOM and captured URL
+// intrinsics: page code can replace globalThis.location, document and URL,
+// and it can override element getters, so none of those answer here.
+let documentBaseMemo: {
+  seq: number;
+  fallback: string;
+  href: string;
+  origin: string;
+} | null = null;
+function nodeAttributes(id: number): string[] {
+  try {
+    const info = dom.nodeInfo(id);
+    return (info && info.attributes) || [];
+  } catch {
+    return [];
+  }
+}
+function nodeLocalName(id: number): string {
+  try {
+    const info = dom.nodeInfo(id);
+    return info && typeof info.localName === "string" ? stringToLowerCase(info.localName) : "";
+  } catch {
+    return "";
+  }
+}
+function nodeAttr(id: number, name: string): string | null {
+  const attrs = nodeAttributes(id);
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    if (stringToLowerCase(CanvasString(attrs[i])) === name) return CanvasString(attrs[i + 1]);
+  }
+  return null;
+}
+function resolveDocumentBaseHref(fallback: string): string {
+  try {
+    const baseId = dom.querySelector("base[href]");
+    if (baseId <= 0) return fallback;
+    const attrs = nodeAttributes(baseId);
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      if (stringToLowerCase(CanvasString(attrs[i])) !== "href") continue;
+      const href = CanvasString(attrs[i + 1]);
+      return href === "" ? fallback : urlHref(new CanvasURL(href, fallback));
+    }
+  } catch {}
+  return fallback;
+}
+function documentBase(): { href: string; origin: string } {
+  // The committed document URL is not page-writable.
+  const fallback = getDocumentUrl();
+  const seq = getInternalState().mutationSeq | 0;
+  if (documentBaseMemo && documentBaseMemo.seq === seq && documentBaseMemo.fallback === fallback) {
+    return documentBaseMemo;
+  }
+  let origin = "";
+  try {
+    const parsed = urlOrigin(new CanvasURL(fallback));
+    if (parsed !== "null") origin = parsed;
+  } catch {}
+  documentBaseMemo = {
+    seq,
+    fallback,
+    href: resolveDocumentBaseHref(fallback),
+    origin,
+  };
+  return documentBaseMemo;
+}
+// Mirrors the loader's whitespace-anchored srcset scan (blitz
+// pick_srcset_candidate): skip separators, read a non-whitespace URL token,
+// strip a trailing comma, then skip the descriptor up to the next comma.
+function forEachSrcsetCandidate(srcset: string, visit: (url: string) => void): void {
+  const len = srcset.length;
+  let i = 0;
+  while (i < len) {
+    let c = 0;
+    while (i < len) {
+      c = stringCharCodeAt(srcset, i);
+      if (c === 44 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32) i++;
+      else break;
+    }
+    if (i >= len) break;
+    const start = i;
+    while (i < len) {
+      c = stringCharCodeAt(srcset, i);
+      if (c === 9 || c === 10 || c === 12 || c === 13 || c === 32) break;
+      i++;
+    }
+    let end = i;
+    if (end > start && stringCharCodeAt(srcset, end - 1) === 44) end--;
+    if (end > start) visit(stringSlice(srcset, start, end));
+    while (i < len && stringCharCodeAt(srcset, i) !== 44) i++;
+  }
+}
+function isCandidateClean(url: string, baseHref: string, docOrigin: string): boolean {
+  try {
+    const abs = new CanvasURL(url, baseHref);
+    const protocol = urlProtocol(abs);
+    if (protocol === "data:" || protocol === "blob:") return true;
+    return docOrigin !== "" && urlOrigin(abs) === docOrigin;
+  } catch {
+    return false;
+  }
+}
+/** Whether the `<img>` node `id` has only same-origin, data: or blob: sources. */
+export function isImageOriginClean(id: number, src: string): boolean {
+  const seq = getInternalState().mutationSeq | 0;
+  const base = documentBase();
+  const loaderHref = getDocumentUrl();
+  if (
+    imageOrigin &&
+    imageOrigin.seq === seq &&
+    imageOrigin.id === id &&
+    imageOrigin.src === src &&
+    imageOrigin.baseHref === base.href &&
+    imageOrigin.loaderHref === loaderHref &&
+    imageOrigin.docOrigin === base.origin
+  ) {
+    return imageOrigin.clean;
+  }
+  // Every URL the loader can fetch for this <img>: its src, its srcset
+  // candidates, and the srcset candidates of the <picture> sources before it
+  // (blitz select_image_url). Deciding from the src attribute alone misses the
+  // URL the pixels came from.
+  let clean = true;
+  const visit = (url: string): void => {
+    if (!clean) return;
+    // The loader resolves against the document URL and ignores <base>, so that
+    // resolution decides; <base> stays a second, conservative input.
+    if (
+      !isCandidateClean(url, loaderHref, base.origin) ||
+      (base.href !== loaderHref && !isCandidateClean(url, base.href, base.origin))
+    ) {
+      clean = false;
+    }
+  };
+  if (src) visit(src);
+  forEachSrcsetCandidate(nodeAttr(id, "srcset") ?? "", visit);
+  let parent = -1;
+  try {
+    parent = dom.parentId(id);
+  } catch {}
+  if (parent > 0 && nodeLocalName(parent) === "picture") {
+    try {
+      const children = dom.childIds(parent);
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (typeof child !== "number") continue;
+        if (child === id) break;
+        if (nodeLocalName(child) !== "source") continue;
+        forEachSrcsetCandidate(nodeAttr(child, "srcset") ?? "", visit);
+      }
+    } catch {}
+  }
+  imageOrigin = {
+    seq,
+    id,
+    src,
+    baseHref: base.href,
+    loaderHref,
+    docOrigin: base.origin,
+    clean,
+  };
+  return clean;
+}
+
 function buildContextImpl(canvas: CanvasHost) {
   const dbg = { attempts: 0, pushes: 0, opsSent: 0, last: "" };
   const selfRef = new CtxWeakRef(canvas);
@@ -1974,7 +2165,7 @@ function buildContextImpl(canvas: CanvasHost) {
     }
     if (info.kind === "canvas") return { id, kind: "canvas" };
     if (info.kind === "img") {
-      return { id, kind: "img", oc: isImgOriginClean(id, info.src), src: info.src };
+      return { id, kind: "img", oc: isImageOriginClean(id, info.src), src: info.src };
     }
     return null;
   }
@@ -1985,60 +2176,6 @@ function buildContextImpl(canvas: CanvasHost) {
     return typeof id === "number" && id >= 0 && isPixelLessSource(id);
   }
 
-  // Draw queued operations from a canvas source before the renderer snapshots
-  // it. ImageBitmap materialization already flushed its own canvas.
-  function flushSourceContext(source: unknown): void {
-    if (!isRecord(source)) return;
-    const sourceCtx = Reflect.get(source, "__ks2dCtx");
-    if (!isRecord(sourceCtx)) return;
-    const flush = Reflect.get(sourceCtx, "__ksFlushForRead");
-    if (typeof flush !== "function") return;
-    try {
-      Reflect.apply(flush, sourceCtx, []);
-    } catch {}
-  }
-
-  let imageOrigin: {
-    seq: number;
-    id: number;
-    src: string;
-    baseHref: string;
-    loaderHref: string;
-    docOrigin: string;
-    clean: boolean;
-  } | null = null;
-  // The document base URL comes from the shim's own DOM and captured URL
-  // intrinsics: page code can replace globalThis.location, document and URL,
-  // and it can override element getters, so none of those answer here.
-  let documentBaseMemo: {
-    seq: number;
-    fallback: string;
-    href: string;
-    origin: string;
-  } | null = null;
-  function nodeAttributes(id: number): string[] {
-    try {
-      const info = dom.nodeInfo(id);
-      return (info && info.attributes) || [];
-    } catch {
-      return [];
-    }
-  }
-  function nodeLocalName(id: number): string {
-    try {
-      const info = dom.nodeInfo(id);
-      return info && typeof info.localName === "string" ? stringToLowerCase(info.localName) : "";
-    } catch {
-      return "";
-    }
-  }
-  function nodeAttr(id: number, name: string): string | null {
-    const attrs = nodeAttributes(id);
-    for (let i = 0; i + 1 < attrs.length; i += 2) {
-      if (stringToLowerCase(CanvasString(attrs[i])) === name) return CanvasString(attrs[i + 1]);
-    }
-    return null;
-  }
   // `direction: inherit` resolves against the canvas element's `dir` attribute,
   // then an ancestor's, then the ltr default. An explicit attribute wins even
   // when invalid (`dir` has an ltr invalid-value default), and `auto` is
@@ -2124,139 +2261,6 @@ function buildContextImpl(canvas: CanvasHost) {
     if (used === lastLang) return;
     lastLang = used;
     enqueue({ o: "lang", s: used });
-  }
-  function resolveDocumentBaseHref(fallback: string): string {
-    try {
-      const baseId = dom.querySelector("base[href]");
-      if (baseId <= 0) return fallback;
-      const attrs = nodeAttributes(baseId);
-      for (let i = 0; i + 1 < attrs.length; i += 2) {
-        if (stringToLowerCase(CanvasString(attrs[i])) !== "href") continue;
-        const href = CanvasString(attrs[i + 1]);
-        return href === "" ? fallback : urlHref(new CanvasURL(href, fallback));
-      }
-    } catch {}
-    return fallback;
-  }
-  function documentBase(): { href: string; origin: string } {
-    // The committed document URL is not page-writable.
-    const fallback = getDocumentUrl();
-    const seq = getInternalState().mutationSeq | 0;
-    if (
-      documentBaseMemo &&
-      documentBaseMemo.seq === seq &&
-      documentBaseMemo.fallback === fallback
-    ) {
-      return documentBaseMemo;
-    }
-    let origin = "";
-    try {
-      const parsed = urlOrigin(new CanvasURL(fallback));
-      if (parsed !== "null") origin = parsed;
-    } catch {}
-    documentBaseMemo = {
-      seq,
-      fallback,
-      href: resolveDocumentBaseHref(fallback),
-      origin,
-    };
-    return documentBaseMemo;
-  }
-  // Mirrors the loader's whitespace-anchored srcset scan (blitz
-  // pick_srcset_candidate): skip separators, read a non-whitespace URL token,
-  // strip a trailing comma, then skip the descriptor up to the next comma.
-  function forEachSrcsetCandidate(srcset: string, visit: (url: string) => void): void {
-    const len = srcset.length;
-    let i = 0;
-    while (i < len) {
-      let c = 0;
-      while (i < len) {
-        c = stringCharCodeAt(srcset, i);
-        if (c === 44 || c === 9 || c === 10 || c === 12 || c === 13 || c === 32) i++;
-        else break;
-      }
-      if (i >= len) break;
-      const start = i;
-      while (i < len) {
-        c = stringCharCodeAt(srcset, i);
-        if (c === 9 || c === 10 || c === 12 || c === 13 || c === 32) break;
-        i++;
-      }
-      let end = i;
-      if (end > start && stringCharCodeAt(srcset, end - 1) === 44) end--;
-      if (end > start) visit(stringSlice(srcset, start, end));
-      while (i < len && stringCharCodeAt(srcset, i) !== 44) i++;
-    }
-  }
-  function isCandidateClean(url: string, baseHref: string, docOrigin: string): boolean {
-    try {
-      const abs = new CanvasURL(url, baseHref);
-      const protocol = urlProtocol(abs);
-      if (protocol === "data:" || protocol === "blob:") return true;
-      return docOrigin !== "" && urlOrigin(abs) === docOrigin;
-    } catch {
-      return false;
-    }
-  }
-  function isImgOriginClean(id: number, src: string): boolean {
-    const seq = getInternalState().mutationSeq | 0;
-    const base = documentBase();
-    const loaderHref = getDocumentUrl();
-    if (
-      imageOrigin &&
-      imageOrigin.seq === seq &&
-      imageOrigin.id === id &&
-      imageOrigin.src === src &&
-      imageOrigin.baseHref === base.href &&
-      imageOrigin.loaderHref === loaderHref &&
-      imageOrigin.docOrigin === base.origin
-    ) {
-      return imageOrigin.clean;
-    }
-    // Every URL the loader can fetch for this <img>: its src, its srcset
-    // candidates, and the srcset candidates of the <picture> sources before it
-    // (blitz select_image_url). Deciding from the src attribute alone misses the
-    // URL the pixels came from.
-    let clean = true;
-    const visit = (url: string): void => {
-      if (!clean) return;
-      // The loader resolves against the document URL and ignores <base>, so that
-      // resolution decides; <base> stays a second, conservative input.
-      if (
-        !isCandidateClean(url, loaderHref, base.origin) ||
-        (base.href !== loaderHref && !isCandidateClean(url, base.href, base.origin))
-      ) {
-        clean = false;
-      }
-    };
-    if (src) visit(src);
-    forEachSrcsetCandidate(nodeAttr(id, "srcset") ?? "", visit);
-    let parent = -1;
-    try {
-      parent = dom.parentId(id);
-    } catch {}
-    if (parent > 0 && nodeLocalName(parent) === "picture") {
-      try {
-        const children = dom.childIds(parent);
-        for (let i = 0; i < children.length; i++) {
-          const child = children[i];
-          if (typeof child !== "number") continue;
-          if (child === id) break;
-          if (nodeLocalName(child) !== "source") continue;
-          forEachSrcsetCandidate(nodeAttr(child, "srcset") ?? "", visit);
-        }
-      } catch {}
-    }
-    imageOrigin = {
-      seq,
-      id,
-      src,
-      baseHref: base.href,
-      loaderHref,
-      docOrigin: base.origin,
-      clean,
-    };
-    return clean;
   }
 
   const ctx = {
@@ -2961,7 +2965,7 @@ function buildContextImpl(canvas: CanvasHost) {
         if (!(width > 0) || !(height > 0)) {
           throw domExc("zero-sized canvas", "InvalidStateError");
         }
-        flushSourceContext(image);
+        flushCanvasSource(image);
       }
       if (src.kind === "img") {
         // An image with no source is not an error; it simply cannot make a
@@ -3056,7 +3060,7 @@ function buildContextImpl(canvas: CanvasHost) {
         a = [Number(args[0]), Number(args[1])];
       }
       if (!allFinite(a)) return;
-      if (src.kind === "canvas") flushSourceContext(img);
+      if (src.kind === "canvas") flushCanvasSource(img);
       const op: CanvasOp = { o: "drawImage", s: src.kind, id: src.id, a };
       if (src.kind === "canvas") {
         op.sw = srcWidth;
@@ -3065,6 +3069,15 @@ function buildContextImpl(canvas: CanvasHost) {
       if (src.kind === "img" && !src.oc) defineFlag(op, "oc", false);
       enqueue(op);
       flushOps();
+      if (img instanceof ImageBitmapImpl) {
+        const bm = bitmapStates.get(img);
+        if (bm && bm.canvas && bm.width * bm.height >= 262_144) {
+          try {
+            dom.clearCanvasPixels(bm.canvas._id);
+          } catch {}
+          bm.canvas = null;
+        }
+      }
     },
 
     createImageData(a: unknown, b?: unknown) {
@@ -3230,21 +3243,26 @@ function buildContextImpl(canvas: CanvasHost) {
         // wasm read; if the surface is tainted the pixels
         // still won't leak.
       }
-      const out = float16 ?? makeImageData(w, h);
+      let bytes: Uint8Array | null = null;
       try {
-        const bytes: Uint8Array = dom.canvasGetImageData(canvas._id, x | 0, y | 0, w, h);
-        if (bytes && bytes.length === w * h * 4) {
-          const data = out.data;
-          if (data instanceof Uint8ClampedArray) {
-            data.set(bytes);
-          } else {
-            // The surface stores unorm8 sRGB; float16 components are 0..1.
-            const count = Math.min(data.length, bytes.length);
-            for (let i = 0; i < count; i++) data[i] = bytes[i] / 255;
-          }
-        }
+        bytes = dom.canvasGetImageData(canvas._id, x | 0, y | 0, w, h);
       } catch (e) {
         dbg.last = "get threw: " + errorMessage(e);
+      }
+      if (!float16 && bytes && bytes.length === w * h * 4) {
+        const view = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        return makeImageData(w, h, view);
+      }
+      const out = float16 ?? makeImageData(w, h);
+      if (bytes && bytes.length === w * h * 4) {
+        const data = out.data;
+        if (data instanceof Uint8ClampedArray) {
+          data.set(bytes);
+        } else {
+          // The surface stores unorm8 sRGB; float16 components are 0..1.
+          const count = Math.min(data.length, bytes.length);
+          for (let i = 0; i < count; i++) data[i] = bytes[i] / 255;
+        }
       }
       return out;
     },
@@ -3292,6 +3310,7 @@ type ImageBitmapState = {
   height: number;
   data: Uint8ClampedArray | null;
   canvas: CanvasElementLike | null;
+  originClean: boolean;
 };
 
 const IMAGE_BITMAP_TOKEN = Symbol("kitesurfImageBitmap");
@@ -3303,11 +3322,12 @@ export class ImageBitmapImpl implements Idl.ImageBitmap {
     width?: number,
     height?: number,
     data?: Uint8ClampedArray,
+    originClean = true,
   ) {
     if (token !== IMAGE_BITMAP_TOKEN || width === undefined || height === undefined || !data) {
       throw new TypeError("Illegal constructor");
     }
-    bitmapStates.set(this, { width, height, data, canvas: null });
+    bitmapStates.set(this, { width, height, data, canvas: null, originClean });
   }
   get width(): number {
     const state = bitmapStates.get(this);
@@ -3338,6 +3358,33 @@ Object.defineProperty(ImageBitmapImpl, "name", { value: "ImageBitmap", configura
 for (const key of ["width", "height", "close"] as const) {
   const desc = Object.getOwnPropertyDescriptor(ImageBitmapImpl.prototype, key);
   if (desc) Object.defineProperty(ImageBitmapImpl.prototype, key, { ...desc, enumerable: true });
+}
+
+/** Zero-copy RGBA8 pixels of an ImageBitmap, or null when closed or unavailable. */
+export function readImageBitmapPixels(
+  bitmap: unknown,
+): { width: number; height: number; data: Uint8Array } | null {
+  if (!(bitmap instanceof ImageBitmapImpl)) return null;
+  const state = bitmapStates.get(bitmap);
+  if (!state || !state.data || state.width <= 0 || state.height <= 0) return null;
+  return {
+    width: state.width,
+    height: state.height,
+    data: new Uint8Array(state.data.buffer, state.data.byteOffset, state.data.byteLength),
+  };
+}
+
+/** Whether an ImageBitmap's pixels may be uploaded to WebGL without taint. */
+export function isImageBitmapOriginClean(bitmap: object): boolean {
+  if (bitmap instanceof ImageBitmapImpl) {
+    const state = bitmapStates.get(bitmap);
+    return !state || state.originClean;
+  }
+  try {
+    return Reflect.get(bitmap, "originClean") !== false;
+  } catch {
+    return true;
+  }
 }
 
 function isCanvasElementLike(value: unknown): value is CanvasElementLike {
@@ -3453,9 +3500,22 @@ function pixelsFromCanvas(canvas: CanvasElementLike): BitmapPixels {
   if (!(width > 0) || !(height > 0)) {
     throw domExc("canvas has no pixels", "InvalidStateError");
   }
+  flushCanvasSource(canvas);
   const ctx = canvas.getContext("2d");
-  if (!ctx) throw domExc("canvas has no 2d context", "InvalidStateError");
-  return readCanvasPixels(ctx, width, height);
+  if (ctx) return readCanvasPixels(ctx, width, height);
+  // A WebGL canvas has no 2D context, so read its presented image through a scratch canvas.
+  const temp = makeTempCanvas(width, height);
+  if (!temp || !isRecord(temp.ctx)) throw domExc("canvas has no 2d context", "InvalidStateError");
+  try {
+    const draw = Reflect.get(temp.ctx, "drawImage");
+    if (typeof draw !== "function") throw domExc("canvas has no 2d context", "InvalidStateError");
+    Reflect.apply(draw, temp.ctx, [canvas, 0, 0]);
+    return readCanvasPixels(temp.ctx, width, height);
+  } finally {
+    try {
+      dom.clearCanvasPixels(temp.canvas._id);
+    } catch {}
+  }
 }
 
 function pixelsFromImage(image: ImageElementLike): BitmapPixels {
@@ -3468,10 +3528,16 @@ function pixelsFromImage(image: ImageElementLike): BitmapPixels {
   if (!temp || !isRecord(temp.ctx)) {
     throw domExc("cannot allocate image pixels", "InvalidStateError");
   }
-  const draw = Reflect.get(temp.ctx, "drawImage");
-  if (typeof draw !== "function") throw domExc("cannot draw image", "InvalidStateError");
-  Reflect.apply(draw, temp.ctx, [image, 0, 0]);
-  return readCanvasPixels(temp.ctx, width, height);
+  try {
+    const draw = Reflect.get(temp.ctx, "drawImage");
+    if (typeof draw !== "function") throw domExc("cannot draw image", "InvalidStateError");
+    Reflect.apply(draw, temp.ctx, [image, 0, 0]);
+    return readCanvasPixels(temp.ctx, width, height);
+  } finally {
+    try {
+      dom.clearCanvasPixels(temp.canvas._id);
+    } catch {}
+  }
 }
 
 function base64FromBytes(bytes: Uint8Array): string {
@@ -3482,9 +3548,41 @@ function base64FromBytes(bytes: Uint8Array): string {
   return ksGlobal.btoa(binary);
 }
 
+interface ImageDecodeBridge {
+  decodeImageBytes?(bytes: Uint8Array): Uint8Array;
+}
+
+// The Boa-side decoder returns [...rgba8, u32le width, u32le height] or an empty array.
+function decodeImageBytesOf(bytes: Uint8Array): Uint8Array | null {
+  const handle: unknown = dom;
+  if (typeof handle !== "object" || handle === null) return null;
+  const bridge = handle as ImageDecodeBridge;
+  const decode = bridge.decodeImageBytes;
+  if (typeof decode !== "function") return null;
+  try {
+    const packed = decode.call(bridge, bytes);
+    return packed instanceof Uint8Array ? packed : null;
+  } catch {
+    return null;
+  }
+}
+
 async function pixelsFromBlob(blob: BlobLike): Promise<BitmapPixels> {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   if (bytes.length === 0) throw domExc("blob has no image data", "InvalidStateError");
+  const packed = decodeImageBytesOf(bytes);
+  if (packed && packed.byteLength >= 8) {
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    const width = view.getUint32(packed.byteLength - 8, true);
+    const height = view.getUint32(packed.byteLength - 4, true);
+    if (width > 0 && height > 0 && packed.byteLength === 8 + width * height * 4) {
+      return {
+        width,
+        height,
+        data: new Uint8ClampedArray(packed.buffer, packed.byteOffset, width * height * 4),
+      };
+    }
+  }
   const doc = ksGlobal.document;
   if (!doc) throw domExc("no document to decode the blob", "InvalidStateError");
   const type = blob.type ? blob.type : "image/png";
@@ -3503,6 +3601,27 @@ async function pixelsFromBlob(blob: BlobLike): Promise<BitmapPixels> {
     if (error instanceof Error && error.name === "SecurityError") throw error;
     throw domExc("cannot decode blob", "InvalidStateError");
   }
+}
+
+function sourceOriginClean(source: unknown): boolean {
+  if (source instanceof ImageBitmapImpl) {
+    const state = bitmapStates.get(source);
+    return !state || state.originClean;
+  }
+  if (isCanvasElementLike(source)) {
+    try {
+      return dom.canvasIsOriginClean(source._id) !== false;
+    } catch {
+      return true;
+    }
+  }
+  if (isImageElementLike(source)) {
+    try {
+      const info = dom.canvasSourceInfo(source._id);
+      if (info && info.kind === "img") return isImageOriginClean(source._id, info.src);
+    } catch {}
+  }
+  return true;
 }
 
 async function sourcePixels(source: unknown): Promise<BitmapPixels> {
@@ -3616,6 +3735,7 @@ export async function createImageBitmap(
     throw new TypeError("createImageBitmap: invalid arguments");
   }
 
+  const originClean = sourceOriginClean(source);
   const pixels = await sourcePixels(source);
   let sx = 0;
   let sy = 0;
@@ -3660,7 +3780,7 @@ export async function createImageBitmap(
     height = outHeight;
   }
 
-  return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data);
+  return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data, originClean);
 }
 
 // Queue materialization: pixels become a hidden canvas once, then drawImage
@@ -3670,15 +3790,32 @@ function materializeBitmap(bitmap: ImageBitmapImpl): CanvasImageSource | null {
   if (!state || !state.data) throw domExc("ImageBitmap is closed", "InvalidStateError");
   if (state.canvas) return { id: state.canvas._id, kind: "canvas" };
   const temp = makeTempCanvas(state.width, state.height);
-  if (!temp || !isRecord(temp.ctx)) return null;
-  const put = Reflect.get(temp.ctx, "putImageData");
-  if (typeof put !== "function") return null;
-  const imageData = makeImageData(state.width, state.height, state.data);
-  Reflect.apply(put, temp.ctx, [imageData, 0, 0]);
-  const flush = Reflect.get(temp.ctx, "__ksFlushForRead");
-  if (typeof flush === "function") Reflect.apply(flush, temp.ctx, []);
-  state.canvas = temp.canvas;
-  return { id: temp.canvas._id, kind: "canvas" };
+  if (!temp) return null;
+  const release = (): void => {
+    try {
+      dom.clearCanvasPixels(temp.canvas._id);
+    } catch {}
+  };
+  if (!isRecord(temp.ctx)) {
+    release();
+    return null;
+  }
+  try {
+    const put = Reflect.get(temp.ctx, "putImageData");
+    if (typeof put !== "function") {
+      release();
+      return null;
+    }
+    const imageData = makeImageData(state.width, state.height, state.data);
+    Reflect.apply(put, temp.ctx, [imageData, 0, 0]);
+    const flush = Reflect.get(temp.ctx, "__ksFlushForRead");
+    if (typeof flush === "function") Reflect.apply(flush, temp.ctx, []);
+    state.canvas = temp.canvas;
+    return { id: temp.canvas._id, kind: "canvas" };
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 // The page realm gets these before installGlobals' IDL stubs run, so the stub

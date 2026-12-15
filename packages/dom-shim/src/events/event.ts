@@ -695,6 +695,34 @@ export class KsCustomEvent extends KsEvent implements Idl.CustomEvent {
   }
 }
 
+function progressCount(value: unknown): number {
+  const count = Number(value);
+  if (!Number.isFinite(count) || count <= 0) return 0;
+  return Math.floor(count);
+}
+
+export class KsProgressEvent extends KsEvent implements Idl.ProgressEvent {
+  readonly #lengthComputable: boolean;
+  readonly #loaded: number;
+  readonly #total: number;
+  constructor(type: string, init?: Idl.ProgressEventInit | null) {
+    super(type, init);
+    const i = init || {};
+    this.#lengthComputable = Boolean(i.lengthComputable);
+    this.#loaded = progressCount(i.loaded);
+    this.#total = progressCount(i.total);
+  }
+  get lengthComputable() {
+    return this.#lengthComputable;
+  }
+  get loaded() {
+    return this.#loaded;
+  }
+  get total() {
+    return this.#total;
+  }
+}
+
 let setUIEventWhich!: (event: KsUIEvent, which: number) => void;
 export class KsUIEvent extends KsEvent implements Idl.UIEvent {
   readonly #sourceCapabilities: unknown;
@@ -1276,6 +1304,7 @@ export class KsKeyboardEvent extends KsUIEvent implements Idl.KeyboardEvent {
 const EVENT_IFACES: Array<[Function, IdlInterfaceName]> = [
   [KsEvent, "Event"],
   [KsCustomEvent, "CustomEvent"],
+  [KsProgressEvent, "ProgressEvent"],
   [KsSubmitEvent, "SubmitEvent"],
   [KsHashChangeEvent, "HashChangeEvent"],
   [KsPopStateEvent, "PopStateEvent"],

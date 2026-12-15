@@ -1,0 +1,1700 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! The `<canvas>` WebGL 1 & 2 API on `DomHandle`, backed by `kitesurf_webgl`.
+
+use std::collections::{HashMap, HashSet};
+use std::panic;
+use std::sync::Arc;
+
+use blitz_dom::{local_name, ElementData, LocalName};
+use blitz_traits::NodeId;
+use kitesurf_webgl::cmd::execute_commands;
+use kitesurf_webgl::gl::{constants, ContextConfig, GlContext, GlQuality, ParameterValue};
+use kitesurf_webgl::shader::ir::GlApi;
+use wasm_bindgen::prelude::*;
+
+use crate::paint::canvas2d::MAX_CANVAS_DIM;
+use crate::paint::scene_record::{
+    clear_presented_hash, copy_rgba_with_hash, image_hash_u64, remember_presented_hash,
+};
+use crate::DomHandle;
+
+/// Per-context WebGL budget: a 1080p default framebuffer plus a full scene's textures
+/// (Aquarium's ~60 MiB packed set).
+const WEBGL_MAX_MEMORY_BYTES: usize = 80 * 1024 * 1024;
+
+/// Every context in one isolate shares this budget, so several canvases cannot sum past the
+/// 128 MiB Workers isolate limit.
+const WEBGL_ISOLATE_MAX_MEMORY_BYTES: usize = 96 * 1024 * 1024;
+
+/// Below this much remaining isolate budget a new context cannot hold a frame, so it is refused.
+const WEBGL_MIN_CONTEXT_MEMORY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Allocations one transient decode may make: the RGBA output plus decoder state.
+const MAX_DECODE_ALLOC_BYTES: u64 = 96 * 1024 * 1024;
+
+/// The largest encoded image a transient decode accepts before downscaling to `MAX_CANVAS_DIM`.
+const MAX_DECODE_DIM: u32 = 8192;
+
+/// Decoded pixel cap before RGBA expansion: 4096² px = 64 MiB RGBA.
+const MAX_DECODE_PIXELS: u64 = 4096 * 4096;
+
+/// One software WebGL context per `<canvas>` node, released with the canvas.
+#[derive(Default)]
+pub(crate) struct WebGlRegistry {
+    pub(crate) contexts: HashMap<u32, Box<GlContext>>,
+    /// Contexts whose first draw this frame already scheduled a present.
+    pub(crate) drawn_notified: HashSet<u32>,
+    /// Size and pixel hash of each context's last published frame, so an unchanged frame is
+    /// not copied out or pushed again.
+    pub(crate) last_present_hash: HashMap<u32, (u32, u32, u64)>,
+    /// Contexts tainted by a cross-origin source, refused for readback and export.
+    pub(crate) tainted: HashSet<u32>,
+}
+
+impl WebGlRegistry {
+    /// Drops the context backing `node_id`, if any.
+    pub(crate) fn release(&mut self, node_id: u32) {
+        self.contexts.remove(&node_id);
+        self.drawn_notified.remove(&node_id);
+        self.last_present_hash.remove(&node_id);
+        self.tainted.remove(&node_id);
+        clear_presented_hash();
+    }
+
+    /// Encodes the default framebuffer as a straight-alpha RGBA8 PNG.
+    pub(crate) fn encode_png(&mut self, node_id: u32) -> Vec<u8> {
+        if self.tainted.contains(&node_id) {
+            return Vec::new();
+        }
+        let Some(ctx) = self.contexts.get(&node_id) else {
+            return Vec::new();
+        };
+        let (width, height) = ctx.dimensions();
+        let rgba = ctx.framebuffer_rgba8();
+        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+            return Vec::new();
+        }
+        crate::paint::screenshot::encode_png(rgba, width, height).unwrap_or_default()
+    }
+}
+
+/// Runs `f` on the context for `node_id`, dropping the context if the call panics so a
+/// half-updated context can never poison the isolate.
+#[inline(never)]
+fn with_context<R>(
+    handle: &DomHandle,
+    node_id: u32,
+    f: impl FnOnce(&mut GlContext) -> R,
+) -> Option<R> {
+    let mut registry = handle.webgl.try_borrow_mut().ok()?;
+    let result = match registry.contexts.get_mut(&node_id) {
+        Some(ctx) => panic::catch_unwind(panic::AssertUnwindSafe(|| f(&mut **ctx))),
+        None => return None,
+    };
+    match result {
+        Ok(value) => Some(value),
+        Err(_) => {
+            registry.contexts.remove(&node_id);
+            None
+        }
+    }
+}
+
+// Zero-copy `texImage2D` from a boa buffer: the upload reads the view's bytes
+// in place. Returns 1 when handled, 0 for a non-boa value, -1 without a
+// context, -2 on a borrow conflict, and -3 after a panic drops the context.
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+)]
+fn webgl_tex_image_2d_boa_impl(
+    handle: &DomHandle,
+    node_id: u32,
+    target: u32,
+    level: i32,
+    internal_fmt: u32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    value: &JsValue,
+    elem_offset: u32,
+) -> i32 {
+    let mut registry = match handle.webgl.try_borrow_mut() {
+        Ok(registry) => registry,
+        Err(_) => return -2,
+    };
+    let Some(ctx) = registry.contexts.get_mut(&node_id) else {
+        return -1;
+    };
+    let ctx: &mut GlContext = &mut **ctx;
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        crate::js::boa_bridge::boa_with_buffer_bytes(value, elem_offset as usize, |bytes| {
+            ctx.tex_image_2d(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                Some(bytes),
+            );
+        })
+    }));
+    match result {
+        Ok(Some(())) => 1,
+        Ok(None) => 0,
+        Err(_) => {
+            registry.release(node_id);
+            -3
+        }
+    }
+}
+
+// Zero-copy `texSubImage2D` from a boa buffer; same return codes as the
+// full-upload helper.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+)]
+fn webgl_tex_sub_image_2d_boa_impl(
+    handle: &DomHandle,
+    node_id: u32,
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    format: u32,
+    ty: u32,
+    value: &JsValue,
+    elem_offset: u32,
+) -> i32 {
+    let mut registry = match handle.webgl.try_borrow_mut() {
+        Ok(registry) => registry,
+        Err(_) => return -2,
+    };
+    let Some(ctx) = registry.contexts.get_mut(&node_id) else {
+        return -1;
+    };
+    let ctx: &mut GlContext = &mut **ctx;
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        crate::js::boa_bridge::boa_with_buffer_bytes(value, elem_offset as usize, |bytes| {
+            ctx.tex_sub_image_2d(target, level, x, y, width, height, format, ty, bytes);
+        })
+    }));
+    match result {
+        Ok(Some(())) => 1,
+        Ok(None) => 0,
+        Err(_) => {
+            registry.release(node_id);
+            -3
+        }
+    }
+}
+
+/// The `<canvas>` display box in physical pixels: the pixels the page actually shows. A canvas
+/// whose backing store is larger than this box is capped to it so raster work matches output.
+fn display_box(handle: &DomHandle, internal_id: NodeId) -> Option<(u32, u32)> {
+    let doc = handle.doc.try_borrow().ok()?;
+    let node = doc.get_node(internal_id)?;
+    let size = node.final_layout().size;
+    let scale = doc.viewport().scale();
+    let width = (size.width * scale).round() as u32;
+    let height = (size.height * scale).round() as u32;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// Resizing wipes the drawing buffer, so never clamp a preserved buffer that holds a frame.
+fn would_wipe_preserved(ctx: &GlContext, has_content: bool) -> bool {
+    has_content && ctx.get_context_attributes().preserve_drawing_buffer
+}
+
+/// RGBA8 pixels of a `<img>` or `<canvas>` source: document-owned bytes or a
+/// transient decode that dies with the upload.
+enum DecodedPixels {
+    Owned(Vec<u8>),
+    Blob(peniko::Blob<u8>),
+}
+
+impl DecodedPixels {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Blob(blob) => blob.data(),
+        }
+    }
+}
+
+/// Copies a WebGL canvas's live framebuffer, for a `<canvas>` uploaded as a
+/// texture before its own frame present has published an image.
+fn webgl_framebuffer(handle: &DomHandle, node_id: u32) -> Option<(u32, u32, DecodedPixels)> {
+    let registry = handle.webgl.try_borrow().ok()?;
+    let ctx = registry.contexts.get(&node_id)?;
+    let (width, height) = ctx.dimensions();
+    let rgba = ctx.framebuffer_rgba8();
+    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    Some((width, height, DecodedPixels::Owned(rgba.to_vec())))
+}
+
+/// Decodes a detached image for one upload, bounded to `MAX_DECODE_DIM` and a 96 MiB allocation
+/// budget shared with decoder scratch, then downscales to `MAX_CANVAS_DIM`. A larger photo uploads
+/// a smaller texture instead of failing the `texImage2D` call.
+#[cold]
+#[inline(never)]
+fn decode_transient(encoded: &peniko::Blob<u8>) -> Option<(u32, u32, DecodedPixels)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(encoded.data()))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0
+        || height == 0
+        || width > MAX_DECODE_DIM
+        || height > MAX_DECODE_DIM
+        || u64::from(width) * u64::from(height) > MAX_DECODE_PIXELS
+    {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(encoded.data()))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.into_rgba8();
+    if rgba.width() != width || rgba.height() != height {
+        return None;
+    }
+    if width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        let scale = (MAX_CANVAS_DIM as f64) / (width.max(height) as f64);
+        let out_w = ((width as f64) * scale).round().max(1.0) as u32;
+        let out_h = ((height as f64) * scale).round().max(1.0) as u32;
+        let resized =
+            image::imageops::resize(&rgba, out_w, out_h, image::imageops::FilterType::Triangle);
+        return Some((out_w, out_h, DecodedPixels::Owned(resized.into_raw())));
+    }
+    Some((width, height, DecodedPixels::Owned(rgba.into_raw())))
+}
+
+#[cold]
+#[inline(never)]
+fn origin_of(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => {
+            let origin = parsed.origin().ascii_serialization();
+            if origin == "null" {
+                String::new()
+            } else {
+                origin
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+// `url` parsing carries inlined slice checks; keep them out of the origin-clean caller.
+#[cold]
+#[inline(never)]
+fn url_origin_clean(url: &str, base: &str, doc_origin: &str) -> bool {
+    let Ok(base_url) = url::Url::parse(base) else {
+        return false;
+    };
+    let Ok(abs) = base_url.join(url) else {
+        return false;
+    };
+    if matches!(abs.scheme(), "data" | "blob") {
+        return true;
+    }
+    !doc_origin.is_empty() && abs.origin().ascii_serialization() == doc_origin
+}
+
+#[inline(never)]
+fn candidate_origin_clean(url: &str, base: &str, doc_origin: &str) -> bool {
+    url_origin_clean(url, base, doc_origin)
+}
+
+// Mirrors the shim's whitespace-anchored srcset scan (blitz pick_srcset_candidate).
+fn visit_srcset(srcset: &str, visit: &mut impl FnMut(&str)) {
+    let is_separator = |c: char| matches!(c, ',' | '\t' | '\n' | '\x0c' | '\r' | ' ');
+    let is_space = |c: char| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ');
+    let mut rest = srcset;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(is_separator);
+        if rest.is_empty() {
+            break;
+        }
+        let (url, tail) = rest.split_once(is_space).unwrap_or((rest, ""));
+        let url = url.strip_suffix(',').unwrap_or(url);
+        if !url.is_empty() {
+            visit(url);
+        }
+        rest = tail.split_once(',').map_or("", |(_, after)| after);
+    }
+}
+
+fn attr_value<'a>(element: &'a ElementData, name: &LocalName) -> Option<&'a str> {
+    element
+        .attrs
+        .iter()
+        .find(|attribute| attribute.name.local.eq_ignore_ascii_case(name))
+        .map(|attribute| attribute.value.as_str())
+}
+
+// Rust-side copy of the shim's img origin check: every URL the loader could have
+// used for this <img> must be data/blob or same-origin with the document.
+#[inline(never)]
+fn img_origin_clean(handle: &DomHandle, internal_id: NodeId) -> bool {
+    let loader_href = handle.base_url.clone();
+    let base_href = handle.document_base_url();
+    let doc_origin = origin_of(&loader_href);
+    let doc = match handle.doc.try_borrow() {
+        Ok(doc) => doc,
+        Err(_) => return false,
+    };
+    let Some(node) = doc.get_node(internal_id) else {
+        return false;
+    };
+    let Some(element) = node.element_data() else {
+        return false;
+    };
+    let mut clean = true;
+    let mut visit = |url: &str| {
+        if !candidate_origin_clean(url, &loader_href, &doc_origin) {
+            clean = false;
+        }
+        if clean
+            && base_href != loader_href
+            && !candidate_origin_clean(url, &base_href, &doc_origin)
+        {
+            clean = false;
+        }
+    };
+    if let Some(src) = attr_value(element, &local_name!("src")) {
+        if !src.is_empty() {
+            visit(src);
+        }
+    }
+    if let Some(srcset) = attr_value(element, &local_name!("srcset")) {
+        visit_srcset(srcset, &mut visit);
+    }
+    if let Some(parent_id) = node.parent_id() {
+        let parent_picture = doc
+            .get_node(parent_id)
+            .and_then(|parent| parent.element_data())
+            .is_some_and(|parent| {
+                parent
+                    .name
+                    .local
+                    .eq_ignore_ascii_case(&local_name!("picture"))
+            });
+        if parent_picture {
+            if let Some(parent_node) = doc.get_node(parent_id) {
+                for child in parent_node.children() {
+                    if child == internal_id {
+                        break;
+                    }
+                    let Some(child_element) =
+                        doc.get_node(child).and_then(|node| node.element_data())
+                    else {
+                        continue;
+                    };
+                    if !child_element
+                        .name
+                        .local
+                        .eq_ignore_ascii_case(&local_name!("source"))
+                    {
+                        continue;
+                    }
+                    if let Some(srcset) = attr_value(child_element, &local_name!("srcset")) {
+                        visit_srcset(srcset, &mut visit);
+                    }
+                }
+            }
+        }
+    }
+    clean
+}
+
+#[inline(never)]
+fn source_origin_clean(handle: &DomHandle, source_node_id: u32, internal_id: NodeId) -> bool {
+    let is_canvas = {
+        let doc = match handle.doc.try_borrow() {
+            Ok(doc) => doc,
+            Err(_) => return false,
+        };
+        let Some(node) = doc.get_node(internal_id) else {
+            return false;
+        };
+        let Some(element) = node.element_data() else {
+            return false;
+        };
+        element
+            .name
+            .local
+            .eq_ignore_ascii_case(&local_name!("canvas"))
+    };
+    if is_canvas {
+        let clean_2d = match handle.canvas2d.try_borrow() {
+            Ok(reg) => reg.is_origin_clean(source_node_id),
+            Err(_) => false,
+        };
+        if !clean_2d {
+            return false;
+        }
+        return match handle.webgl.try_borrow() {
+            Ok(reg) => !reg.tainted.contains(&source_node_id),
+            Err(_) => false,
+        };
+    }
+    img_origin_clean(handle, internal_id)
+}
+
+/// Decoded RGBA8 pixels of an `<img>` or `<canvas>` source, materializing an
+/// encoded image only when the document paints it.
+fn decoded_image(
+    handle: &DomHandle,
+    source_node_id: u32,
+    target_node_id: u32,
+    internal_id: NodeId,
+) -> Option<(u32, u32, DecodedPixels)> {
+    let is_source = |el: &&ElementData| {
+        el.name.local.eq_ignore_ascii_case(&local_name!("img"))
+            || el.name.local.eq_ignore_ascii_case(&local_name!("canvas"))
+    };
+    let (is_canvas, detached) = {
+        let doc = handle.doc.try_borrow().ok()?;
+        let node = doc.get_node(internal_id)?;
+        let element = node.element_data().filter(is_source)?;
+        (
+            element
+                .name
+                .local
+                .eq_ignore_ascii_case(&local_name!("canvas")),
+            node.parent_id().is_none(),
+        )
+    };
+    // A <canvas> source may have no presented image yet, so read its live
+    // backing store instead. The borrow drops before the caller takes webgl.
+    if is_canvas {
+        if let Ok(mut reg) = handle.canvas2d.try_borrow_mut() {
+            if !reg.is_origin_clean(source_node_id) {
+                return None;
+            }
+            if let Some((w, h, rgba)) = reg.read_rgba(source_node_id) {
+                return Some((w, h, DecodedPixels::Owned(rgba)));
+            }
+        }
+        if source_node_id != target_node_id {
+            let clean = handle
+                .webgl
+                .try_borrow()
+                .ok()
+                .is_some_and(|reg| !reg.tainted.contains(&source_node_id));
+            if !clean {
+                return None;
+            }
+            if let Some(pixels) = webgl_framebuffer(handle, source_node_id) {
+                return Some(pixels);
+            }
+        }
+    }
+    let encoded = {
+        let doc = handle.doc.try_borrow().ok()?;
+        let node = doc.get_node(internal_id)?;
+        let element = node.element_data().filter(is_source)?;
+        let image = element.raster_image_data()?;
+        if !image.encoded {
+            return Some((
+                image.width,
+                image.height,
+                DecodedPixels::Blob(image.data.clone()),
+            ));
+        }
+        image.data.clone()
+    };
+    // A detached <img> is only ever a texture source, so decode it for this
+    // upload alone instead of retaining a second RGBA copy in the document.
+    if detached {
+        return decode_transient(&encoded);
+    }
+    {
+        let mut doc = handle.doc.try_borrow_mut().ok()?;
+        doc.kitesurf_materialize_node_image(internal_id, MAX_CANVAS_DIM);
+    }
+    let doc = handle.doc.try_borrow().ok()?;
+    let node = doc.get_node(internal_id)?;
+    let image = node.element_data().filter(is_source)?.raster_image_data()?;
+    if image.encoded {
+        return None;
+    }
+    Some((
+        image.width,
+        image.height,
+        DecodedPixels::Blob(image.data.clone()),
+    ))
+}
+
+/// A `getActiveUniform`/`getActiveAttrib` entry.
+#[derive(serde::Serialize)]
+struct ActiveInfo<'a> {
+    name: &'a str,
+    size: u32,
+    #[serde(rename = "type")]
+    ty: u32,
+}
+
+/// A `getShaderPrecisionFormat` result.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrecisionFormat {
+    range_min: i32,
+    range_max: i32,
+    precision: i32,
+}
+
+/// The `WebGLContextAttributes` this renderer answers `getContextAttributes` with.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextAttributes {
+    alpha: bool,
+    depth: bool,
+    stencil: bool,
+    antialias: bool,
+    premultiplied_alpha: bool,
+    preserve_drawing_buffer: bool,
+    fail_if_major_performance_caveat: bool,
+    desynchronized: bool,
+    power_preference: &'static str,
+    xr_compatible: bool,
+}
+
+#[wasm_bindgen]
+impl DomHandle {
+    #[wasm_bindgen(js_name = "webglCreate")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the context attributes as flat arguments."
+    )]
+    pub fn webgl_create(
+        &self,
+        node_id: u32,
+        width: u32,
+        height: u32,
+        webgl2: bool,
+        alpha: bool,
+        depth: bool,
+        stencil: bool,
+        premult: bool,
+        preserve: bool,
+    ) -> bool {
+        // A canvas created after layout already knows its box, so frame 1 renders capped.
+        let box_size = self
+            .resolve_node_id(node_id)
+            .and_then(|internal_id| display_box(self, internal_id));
+        let Ok(mut registry) = self.webgl.try_borrow_mut() else {
+            return false;
+        };
+        // Charge the whole isolate: a per-context cap alone lets several canvases sum past it.
+        let used: usize = registry
+            .contexts
+            .iter()
+            .filter(|(id, _)| **id != node_id)
+            .map(|(_, ctx)| ctx.memory_used_bytes())
+            .sum();
+        let remaining = WEBGL_ISOLATE_MAX_MEMORY_BYTES.saturating_sub(used);
+        if remaining < WEBGL_MIN_CONTEXT_MEMORY_BYTES {
+            return false;
+        }
+        let config = ContextConfig {
+            width,
+            height,
+            api: if webgl2 { GlApi::WebGl2 } else { GlApi::WebGl1 },
+            depth,
+            stencil,
+            alpha,
+            premultiplied_alpha: premult,
+            preserve_drawing_buffer: preserve,
+            max_memory_bytes: WEBGL_MAX_MEMORY_BYTES.min(remaining),
+        };
+        match GlContext::new(config) {
+            Ok(mut ctx) => {
+                ctx.set_quality(GlQuality::balanced());
+                if let Some((display_width, display_height)) = box_size {
+                    ctx.set_display_size(display_width, display_height);
+                }
+                registry.contexts.insert(node_id, Box::new(ctx));
+                registry.drawn_notified.remove(&node_id);
+                registry.last_present_hash.remove(&node_id);
+                registry.tainted.remove(&node_id);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglResize")]
+    pub fn webgl_resize(&self, node_id: u32, width: u32, height: u32) {
+        with_context(self, node_id, |ctx| {
+            let _ = ctx.resize(width, height);
+        });
+        if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+            registry.last_present_hash.remove(&node_id);
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglExec")]
+    pub fn webgl_exec(&self, node_id: u32, cmds: &[u8]) -> i32 {
+        self.webgl_exec_inner(node_id, cmds)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn webgl_exec_inner(&self, node_id: u32, cmds: &[u8]) -> i32 {
+        let Ok(mut registry) = self.webgl.try_borrow_mut() else {
+            return -2;
+        };
+        let result = match registry.contexts.get_mut(&node_id) {
+            Some(ctx) => {
+                let ctx: &mut GlContext = &mut **ctx;
+                panic::catch_unwind(panic::AssertUnwindSafe(|| execute_commands(ctx, cmds)))
+            }
+            None => return -1,
+        };
+        match result {
+            Ok(Ok(_)) => 0,
+            Ok(Err(_)) => -2,
+            Err(_) => {
+                registry.contexts.remove(&node_id);
+                -3
+            }
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglPresent")]
+    pub fn webgl_present(&self, node_id: u32) -> i32 {
+        self.webgl_present_inner(node_id)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn webgl_present_inner(&self, node_id: u32) -> i32 {
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let box_size = display_box(self, internal_id);
+        let mut registry = match self.webgl.try_borrow_mut() {
+            Ok(registry) => registry,
+            Err(_) => return -2,
+        };
+        registry.drawn_notified.remove(&node_id);
+        let prev_hash = registry.last_present_hash.get(&node_id).copied();
+        let Some(ctx) = registry.contexts.get_mut(&node_id) else {
+            return -1;
+        };
+        let ctx: &mut GlContext = &mut **ctx;
+        // Keep one catch_unwind in `webgl_present` so wasm32 CFGStackify never sees two regions.
+        let rendered = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            if !ctx.take_dirty() {
+                return None;
+            }
+            let (width, height) = ctx.dimensions();
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let pixels = ctx.framebuffer_rgba8();
+            if prev_hash.is_none() {
+                let (rgba, hash) = copy_rgba_with_hash(pixels);
+                return Some((width, height, hash, rgba));
+            }
+            let hash = image_hash_u64(pixels);
+            if prev_hash == Some((width, height, hash)) {
+                return None;
+            }
+            Some((width, height, hash, pixels.to_vec()))
+        }));
+        let rendered = match rendered {
+            Ok(rendered) => rendered,
+            Err(_) => {
+                registry.contexts.remove(&node_id);
+                return -3;
+            }
+        };
+        let Some((width, height, hash, rgba)) = rendered else {
+            // Apply the display-box cap even on a no-op present so the first drawn frame
+            // after layout already renders at the display box size.
+            if let Some((display_width, display_height)) = box_size {
+                let has_content = registry.last_present_hash.contains_key(&node_id);
+                if let Some(ctx) = registry.contexts.get_mut(&node_id) {
+                    if !would_wipe_preserved(&**ctx, has_content) {
+                        ctx.set_display_size(display_width, display_height);
+                    }
+                }
+            }
+            return 2;
+        };
+        registry
+            .last_present_hash
+            .insert(node_id, (width, height, hash));
+        drop(registry);
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(doc) => doc,
+            Err(_) => return -2,
+        };
+        let rgba = Arc::new(rgba);
+        let rc = doc.kitesurf_set_canvas_image(internal_id, width, height, Arc::clone(&rgba));
+        drop(doc);
+        if rc >= 0 {
+            let ptr = rgba.as_ptr() as usize;
+            let len = rgba.len();
+            remember_presented_hash(ptr, len, hash, rgba);
+        }
+        if rc == 1 {
+            self.layout_dirty.set(true);
+        }
+        // Cap the next frame only after this one is published, so the resize never discards
+        // the pixels just read out.
+        if let Some((display_width, display_height)) = box_size {
+            if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+                let has_content = registry.last_present_hash.contains_key(&node_id);
+                if let Some(ctx) = registry.contexts.get_mut(&node_id) {
+                    if !would_wipe_preserved(&**ctx, has_content) {
+                        ctx.set_display_size(display_width, display_height);
+                    }
+                }
+            }
+        }
+        rc
+    }
+
+    #[wasm_bindgen(js_name = "webglEndFrame")]
+    pub fn webgl_end_frame(&self, node_id: u32) {
+        with_context(self, node_id, |ctx| ctx.end_frame());
+    }
+
+    #[wasm_bindgen(js_name = "webglRelease")]
+    pub fn webgl_release(&self, node_id: u32) {
+        if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+            registry.release(node_id);
+        }
+        #[cfg(target_arch = "wasm32")]
+        crate::js::webgl_fastpath::release(node_id);
+    }
+
+    /// Registers one live context with the Boa fast path: `flush` drains the queued
+    /// command bytes, `mark_drawn` schedules the present, `extract_loc` maps a
+    /// `WebGLUniformLocation` to its GL name (-1 inactive, -2 not a location).
+    #[wasm_bindgen(js_name = "webglBindFastPath")]
+    pub fn webgl_bind_fast_path(
+        &self,
+        gl: JsValue,
+        node_id: u32,
+        flush: js_sys::Function,
+        mark_drawn: js_sys::Function,
+        extract_loc: js_sys::Function,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        crate::js::webgl_fastpath::bind(
+            std::rc::Rc::downgrade(&self.webgl),
+            gl,
+            node_id,
+            flush,
+            mark_drawn,
+            extract_loc,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (gl, node_id, flush, mark_drawn, extract_loc);
+    }
+
+    #[wasm_bindgen(js_name = "webglCreateObject")]
+    pub fn webgl_create_object(&self, node_id: u32, kind: u32, extra: u32) -> u32 {
+        with_context(self, node_id, |ctx| match kind {
+            1 => ctx.create_buffer(),
+            2 => ctx.create_shader(extra),
+            3 => ctx.create_program(),
+            4 => ctx.create_texture(),
+            5 => ctx.create_framebuffer(),
+            6 => ctx.create_renderbuffer(),
+            7 => ctx.create_vertex_array(),
+            8 => ctx.create_sampler(),
+            _ => 0,
+        })
+        .unwrap_or(0)
+    }
+
+    #[wasm_bindgen(js_name = "webglDeleteObject")]
+    pub fn webgl_delete_object(&self, node_id: u32, kind: u32, id: u32) {
+        with_context(self, node_id, |ctx| match kind {
+            1 => ctx.delete_buffer(id),
+            2 => ctx.delete_shader(id),
+            3 => ctx.delete_program(id),
+            4 => ctx.delete_texture(id),
+            5 => ctx.delete_framebuffer(id),
+            6 => ctx.delete_renderbuffer(id),
+            7 => ctx.delete_vertex_array(id),
+            8 => ctx.delete_sampler(id),
+            _ => {}
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglShaderSource")]
+    pub fn webgl_shader_source(&self, node_id: u32, shader: u32, source: &str) {
+        with_context(self, node_id, |ctx| ctx.shader_source(shader, source));
+    }
+
+    #[wasm_bindgen(js_name = "webglCompileShader")]
+    pub fn webgl_compile_shader(&self, node_id: u32, shader: u32) {
+        with_context(self, node_id, |ctx| {
+            let _ = ctx.compile_shader(shader);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglAttachShader")]
+    pub fn webgl_attach_shader(&self, node_id: u32, program: u32, shader: u32) {
+        with_context(self, node_id, |ctx| ctx.attach_shader(program, shader));
+    }
+
+    #[wasm_bindgen(js_name = "webglDetachShader")]
+    pub fn webgl_detach_shader(&self, node_id: u32, program: u32, shader: u32) {
+        with_context(self, node_id, |ctx| ctx.detach_shader(program, shader));
+    }
+
+    #[wasm_bindgen(js_name = "webglBindAttribLocation")]
+    pub fn webgl_bind_attrib_location(&self, node_id: u32, program: u32, index: u32, name: &str) {
+        with_context(self, node_id, |ctx| {
+            ctx.bind_attrib_location(program, index, name);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglLinkProgram")]
+    pub fn webgl_link_program(&self, node_id: u32, program: u32) {
+        with_context(self, node_id, |ctx| {
+            let _ = ctx.link_program(program);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglValidateProgram")]
+    pub fn webgl_validate_program(&self, node_id: u32, program: u32) {
+        // `GlContext` validates everything it can while linking, so there is no second pass.
+        let _ = (node_id, program);
+    }
+
+    #[wasm_bindgen(js_name = "webglTexParameterf")]
+    pub fn webgl_tex_parameterf(&self, node_id: u32, target: u32, pname: u32, param: f32) {
+        with_context(self, node_id, |ctx| {
+            ctx.tex_parameterf(target, pname, param);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglSamplerParameterf")]
+    pub fn webgl_sampler_parameterf(&self, node_id: u32, sampler: u32, pname: u32, param: f32) {
+        // Sampler objects only expose the integer setter, so a fractional LOD keeps its floor.
+        with_context(self, node_id, |ctx| {
+            ctx.sampler_parameteri(sampler, pname, param as i32);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglCopyTexImage2D")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the copy rectangle as flat arguments."
+    )]
+    pub fn webgl_copy_tex_image_2d(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        internal: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        border: i32,
+    ) {
+        // WebGL requires a zero border, so there is nothing to forward.
+        let _ = border;
+        with_context(self, node_id, |ctx| {
+            ctx.copy_tex_image_2d(target, level, internal, x, y, w, h);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglCopyTexSubImage3D")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the copy rectangle as flat arguments."
+    )]
+    pub fn webgl_copy_tex_sub_image_3d(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        xoff: i32,
+        yoff: i32,
+        zoff: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    ) {
+        with_context(self, node_id, |ctx| {
+            ctx.copy_tex_sub_image_3d(target, level, xoff, yoff, zoff, x, y, w, h);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglClearBufferiv")]
+    pub fn webgl_clear_bufferiv(&self, node_id: u32, buffer: u32, drawbuffer: i32, values: &[i32]) {
+        with_context(self, node_id, |ctx| {
+            if buffer == constants::STENCIL {
+                // No integer color plane exists, so only the stencil clear has a faithful path.
+                if let Some(&value) = values.first() {
+                    ctx.clear_stencil(value);
+                    ctx.clear(constants::STENCIL_BUFFER_BIT);
+                }
+                return;
+            }
+            let mut floats = [0.0f32; 4];
+            for (slot, &value) in floats.iter_mut().zip(values) {
+                *slot = value as f32;
+            }
+            ctx.clear_bufferfv(buffer, drawbuffer as u32, &floats[..values.len().min(4)]);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglClearBufferuiv")]
+    pub fn webgl_clear_bufferuiv(
+        &self,
+        node_id: u32,
+        buffer: u32,
+        drawbuffer: i32,
+        values: &[u32],
+    ) {
+        with_context(self, node_id, |ctx| {
+            let mut floats = [0.0f32; 4];
+            for (slot, &value) in floats.iter_mut().zip(values) {
+                *slot = value as f32;
+            }
+            ctx.clear_bufferfv(buffer, drawbuffer as u32, &floats[..values.len().min(4)]);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglClearBufferfi")]
+    pub fn webgl_clear_bufferfi(
+        &self,
+        node_id: u32,
+        buffer: u32,
+        drawbuffer: i32,
+        depth: f32,
+        stencil: i32,
+    ) {
+        with_context(self, node_id, |ctx| {
+            ctx.clear_bufferfi(buffer, drawbuffer as u32, depth, stencil);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglUniformUiv")]
+    pub fn webgl_uniform_uiv(&self, node_id: u32, loc: i32, comps: u32, values: &[u32]) {
+        with_context(self, node_id, |ctx| match comps {
+            1 => ctx.uniform_1uiv(loc, values),
+            2 => ctx.uniform_2uiv(loc, values),
+            3 => ctx.uniform_3uiv(loc, values),
+            4 => ctx.uniform_4uiv(loc, values),
+            _ => {}
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglUniformMatrixNonSq")]
+    pub fn webgl_uniform_matrix_non_sq(
+        &self,
+        node_id: u32,
+        loc: i32,
+        cols: u32,
+        rows: u32,
+        transpose: bool,
+        values: &[f32],
+    ) {
+        with_context(self, node_id, |ctx| match (cols, rows) {
+            (2, 3) => ctx.uniform_matrix_2x3fv(loc, transpose, values),
+            (3, 2) => ctx.uniform_matrix_3x2fv(loc, transpose, values),
+            (2, 4) => ctx.uniform_matrix_2x4fv(loc, transpose, values),
+            (4, 2) => ctx.uniform_matrix_4x2fv(loc, transpose, values),
+            (3, 4) => ctx.uniform_matrix_3x4fv(loc, transpose, values),
+            (4, 3) => ctx.uniform_matrix_4x3fv(loc, transpose, values),
+            _ => {}
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglVertexAttribI4")]
+    pub fn webgl_vertex_attrib_i4(
+        &self,
+        node_id: u32,
+        index: u32,
+        unsigned: bool,
+        x: i32,
+        y: i32,
+        z: i32,
+        w: i32,
+    ) {
+        with_context(self, node_id, |ctx| {
+            if unsigned {
+                ctx.vertex_attrib_i4ui(index, x as u32, y as u32, z as u32, w as u32);
+            } else {
+                ctx.vertex_attrib_i4i(index, x, y, z, w);
+            }
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglDrawRangeElements")]
+    pub fn webgl_draw_range_elements(
+        &self,
+        node_id: u32,
+        mode: u32,
+        start: u32,
+        end: u32,
+        count: i32,
+        ty: u32,
+        offset: u32,
+    ) {
+        with_context(self, node_id, |ctx| {
+            ctx.draw_range_elements(mode, start, end, count, ty, offset as usize);
+        });
+    }
+
+    #[wasm_bindgen(js_name = "webglGetError")]
+    pub fn webgl_get_error(&self, node_id: u32) -> u32 {
+        with_context(self, node_id, |ctx| ctx.get_error()).unwrap_or(constants::NO_ERROR)
+    }
+
+    #[wasm_bindgen(js_name = "webglIsEnabled")]
+    pub fn webgl_is_enabled(&self, node_id: u32, cap: u32) -> bool {
+        with_context(self, node_id, |ctx| ctx.is_enabled(cap)).unwrap_or(false)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetParameter")]
+    pub fn webgl_get_parameter(&self, node_id: u32, pname: u32) -> JsValue {
+        match with_context(self, node_id, |ctx| ctx.get_parameter(pname)) {
+            Some(value) => parameter_to_js(value),
+            None => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetVertexAttrib")]
+    pub fn webgl_get_vertex_attrib(&self, node_id: u32, index: u32, pname: u32) -> JsValue {
+        match with_context(self, node_id, |ctx| ctx.get_vertex_attrib(index, pname)) {
+            Some(Some(value)) => parameter_to_js(value),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetVertexAttribOffset")]
+    pub fn webgl_get_vertex_attrib_offset(&self, node_id: u32, index: u32, pname: u32) -> u32 {
+        with_context(self, node_id, |ctx| {
+            ctx.get_vertex_attrib_offset(index, pname)
+        })
+        .unwrap_or(0)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetUniform")]
+    pub fn webgl_get_uniform(&self, node_id: u32, program: u32, location: i32) -> JsValue {
+        match with_context(self, node_id, |ctx| ctx.get_uniform(program, location)) {
+            Some(Some(value)) => parameter_to_js(value),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetShaderParameter")]
+    pub fn webgl_get_shader_parameter(&self, node_id: u32, shader: u32, pname: u32) -> i32 {
+        with_context(self, node_id, |ctx| {
+            ctx.get_shader_parameter(shader, pname).unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetShaderInfoLog")]
+    pub fn webgl_get_shader_info_log(&self, node_id: u32, shader: u32) -> String {
+        with_context(self, node_id, |ctx| {
+            ctx.get_shader_info_log(shader).to_string()
+        })
+        .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglGetShaderSource")]
+    pub fn webgl_get_shader_source(&self, node_id: u32, shader: u32) -> String {
+        with_context(self, node_id, |ctx| ctx.get_shader_source(shader))
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglGetProgramParameter")]
+    pub fn webgl_get_program_parameter(&self, node_id: u32, program: u32, pname: u32) -> i32 {
+        with_context(self, node_id, |ctx| {
+            ctx.get_program_parameter(program, pname).unwrap_or(0)
+        })
+        .unwrap_or(0)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetProgramInfoLog")]
+    pub fn webgl_get_program_info_log(&self, node_id: u32, program: u32) -> String {
+        with_context(self, node_id, |ctx| {
+            ctx.get_program_info_log(program).to_string()
+        })
+        .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglGetUniformLocation")]
+    pub fn webgl_get_uniform_location(&self, node_id: u32, program: u32, name: &str) -> i32 {
+        with_context(self, node_id, |ctx| ctx.get_uniform_location(program, name)).unwrap_or(-1)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetAttribLocation")]
+    pub fn webgl_get_attrib_location(&self, node_id: u32, program: u32, name: &str) -> i32 {
+        with_context(self, node_id, |ctx| ctx.get_attrib_location(program, name)).unwrap_or(-1)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetActiveUniform")]
+    pub fn webgl_get_active_uniform(&self, node_id: u32, program: u32, index: u32) -> JsValue {
+        let info = with_context(self, node_id, |ctx| {
+            ctx.get_active_uniforms(program)
+                .into_iter()
+                .nth(index as usize)
+        });
+        match info {
+            Some(Some((name, size, ty))) => to_js(&ActiveInfo {
+                name: &name,
+                size,
+                ty,
+            }),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetActiveAttrib")]
+    pub fn webgl_get_active_attrib(&self, node_id: u32, program: u32, index: u32) -> JsValue {
+        let info = with_context(self, node_id, |ctx| {
+            ctx.get_active_attribs(program)
+                .into_iter()
+                .nth(index as usize)
+        });
+        match info {
+            Some(Some((name, size, ty))) => to_js(&ActiveInfo {
+                name: &name,
+                size,
+                ty,
+            }),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetUniformBlockIndex")]
+    pub fn webgl_get_uniform_block_index(&self, node_id: u32, program: u32, name: &str) -> u32 {
+        with_context(self, node_id, |ctx| {
+            ctx.get_uniform_block_index(program, name)
+        })
+        .unwrap_or(constants::INVALID_INDEX)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetActiveUniformBlockName")]
+    pub fn webgl_get_active_uniform_block_name(
+        &self,
+        node_id: u32,
+        program: u32,
+        index: u32,
+    ) -> String {
+        with_context(self, node_id, |ctx| {
+            ctx.get_active_uniform_block_name(program, index)
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglCheckFramebufferStatus")]
+    pub fn webgl_check_framebuffer_status(&self, node_id: u32, target: u32) -> u32 {
+        with_context(self, node_id, |ctx| ctx.check_framebuffer_status(target)).unwrap_or(0)
+    }
+
+    #[wasm_bindgen(js_name = "webglGetSupportedExtensions")]
+    pub fn webgl_get_supported_extensions(&self, node_id: u32) -> JsValue {
+        let Some(extensions) = with_context(self, node_id, |ctx| ctx.get_supported_extensions())
+        else {
+            return JsValue::NULL;
+        };
+        let array = js_sys::Array::new();
+        for &name in extensions {
+            array.push(&JsValue::from_str(name));
+        }
+        array.into()
+    }
+
+    #[wasm_bindgen(js_name = "webglGetShaderPrecisionFormat")]
+    pub fn webgl_get_shader_precision_format(
+        &self,
+        node_id: u32,
+        stype: u32,
+        ptype: u32,
+    ) -> JsValue {
+        let format = with_context(self, node_id, |ctx| {
+            ctx.get_shader_precision_format(stype, ptype)
+        });
+        match format {
+            Some(Some((range_min, range_max, precision))) => to_js(&PrecisionFormat {
+                range_min,
+                range_max,
+                precision,
+            }),
+            _ => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetContextAttributes")]
+    pub fn webgl_get_context_attributes(&self, node_id: u32) -> JsValue {
+        let attributes = with_context(self, node_id, |ctx| {
+            let config = ctx.get_context_attributes();
+            ContextAttributes {
+                alpha: config.alpha,
+                depth: config.depth,
+                stencil: config.stencil,
+                antialias: false,
+                premultiplied_alpha: config.premultiplied_alpha,
+                preserve_drawing_buffer: config.preserve_drawing_buffer,
+                fail_if_major_performance_caveat: false,
+                desynchronized: false,
+                power_preference: "default",
+                xr_compatible: false,
+            }
+        });
+        match attributes {
+            Some(attributes) => to_js(&attributes),
+            None => JsValue::NULL,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglIsContextLost")]
+    pub fn webgl_is_context_lost(&self, node_id: u32) -> bool {
+        with_context(self, node_id, |ctx| ctx.is_context_lost()).unwrap_or(true)
+    }
+
+    #[wasm_bindgen(js_name = "webglForceContextLoss")]
+    pub fn webgl_force_context_loss(&self, node_id: u32) {
+        with_context(self, node_id, |ctx| ctx.force_context_loss());
+    }
+
+    #[wasm_bindgen(js_name = "webglRestoreContext")]
+    pub fn webgl_restore_context(&self, node_id: u32) {
+        with_context(self, node_id, |ctx| ctx.restore_context());
+    }
+
+    #[wasm_bindgen(js_name = "webglGetTexParameter")]
+    pub fn webgl_get_tex_parameter(&self, node_id: u32, target: u32, pname: u32) -> f64 {
+        match with_context(self, node_id, |ctx| ctx.get_tex_parameter(target, pname)) {
+            Some(ParameterValue::Int(value)) => value as f64,
+            Some(ParameterValue::Float(value)) => value as f64,
+            _ => f64::NAN,
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglGetBufferParameter")]
+    pub fn webgl_get_buffer_parameter(&self, node_id: u32, target: u32, pname: u32) -> i32 {
+        parameter_int(with_context(self, node_id, |ctx| {
+            ctx.get_buffer_parameter(target, pname)
+        }))
+    }
+
+    #[wasm_bindgen(js_name = "webglGetRenderbufferParameter")]
+    pub fn webgl_get_renderbuffer_parameter(&self, node_id: u32, target: u32, pname: u32) -> i32 {
+        parameter_int(with_context(self, node_id, |ctx| {
+            ctx.get_renderbuffer_parameter(target, pname)
+        }))
+    }
+
+    #[wasm_bindgen(js_name = "webglGetFramebufferAttachmentParameter")]
+    pub fn webgl_get_framebuffer_attachment_parameter(
+        &self,
+        node_id: u32,
+        target: u32,
+        attachment: u32,
+        pname: u32,
+    ) -> i32 {
+        parameter_int(with_context(self, node_id, |ctx| {
+            ctx.get_framebuffer_attachment_parameter(target, attachment, pname)
+        }))
+    }
+
+    #[wasm_bindgen(js_name = "webglGetBufferSubData")]
+    pub fn webgl_get_buffer_sub_data(
+        &self,
+        node_id: u32,
+        target: u32,
+        src_byte_offset: u32,
+        length: u32,
+    ) -> Vec<u8> {
+        // No buffer can exceed the per-context budget, so a longer request cannot be satisfied.
+        if length as usize > WEBGL_MAX_MEMORY_BYTES {
+            return Vec::new();
+        }
+        with_context(self, node_id, |ctx| {
+            // Clamp to the bound buffer before allocating: a page can ask for 80 MiB from a
+            // 4-byte buffer, and the reply becomes a second copy in the isolate.
+            let size = match ctx.get_buffer_parameter(target, constants::BUFFER_SIZE) {
+                ParameterValue::Int(size) if size > 0 => size as usize,
+                _ => return Vec::new(),
+            };
+            let len = (length as usize).min(size.saturating_sub(src_byte_offset as usize));
+            let mut out = vec![0u8; len];
+            ctx.get_buffer_sub_data(target, src_byte_offset as usize, &mut out);
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglReadPixels")]
+    pub fn webgl_read_pixels(
+        &self,
+        node_id: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        format: u32,
+        ty: u32,
+    ) -> Vec<u8> {
+        if let Ok(registry) = self.webgl.try_borrow() {
+            if registry.tainted.contains(&node_id) {
+                return Vec::new();
+            }
+        }
+        with_context(self, node_id, |ctx| {
+            ctx.read_pixels_typed(x, y, w, h, format, ty)
+        })
+        .unwrap_or_default()
+    }
+
+    #[wasm_bindgen(js_name = "webglMarkTainted")]
+    #[inline(never)]
+    pub fn webgl_mark_tainted(&self, node_id: u32) {
+        if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+            registry.tainted.insert(node_id);
+        }
+    }
+
+    #[wasm_bindgen(js_name = "webglUploadDomImage")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+    )]
+    pub fn webgl_upload_dom_image(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        format: u32,
+        ty: u32,
+        sub: bool,
+        xoff: i32,
+        yoff: i32,
+        src_node_id: u32,
+    ) -> bool {
+        self.webgl_upload_dom_image_inner(
+            node_id,
+            target,
+            level,
+            internal_fmt,
+            format,
+            ty,
+            sub,
+            xoff,
+            yoff,
+            src_node_id,
+        )
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+    )]
+    fn webgl_upload_dom_image_inner(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        format: u32,
+        ty: u32,
+        sub: bool,
+        xoff: i32,
+        yoff: i32,
+        src_node_id: u32,
+    ) -> bool {
+        // A DOM image decodes to straight-alpha RGBA8, so any other client format is unsupported.
+        if format != constants::RGBA || ty != constants::UNSIGNED_BYTE {
+            return false;
+        }
+        let Some(internal_id) = self.resolve_node_id(src_node_id) else {
+            return false;
+        };
+        if !source_origin_clean(self, src_node_id, internal_id) {
+            if let Ok(mut registry) = self.webgl.try_borrow_mut() {
+                registry.tainted.insert(node_id);
+            }
+            return false;
+        }
+        let Some((width, height, data)) = decoded_image(self, src_node_id, node_id, internal_id)
+        else {
+            return false;
+        };
+        let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
+            return false;
+        };
+        with_context(self, node_id, |ctx| {
+            if sub {
+                ctx.tex_sub_image_2d(
+                    target,
+                    level,
+                    xoff,
+                    yoff,
+                    width,
+                    height,
+                    format,
+                    ty,
+                    data.as_slice(),
+                );
+            } else {
+                ctx.tex_image_2d(
+                    target,
+                    level,
+                    internal_fmt,
+                    width,
+                    height,
+                    format,
+                    ty,
+                    Some(data.as_slice()),
+                );
+            }
+        })
+        .is_some()
+    }
+
+    /// Zero-copy `texImage2D` from a boa buffer source. Returns 1 when handled, 0 for
+    /// a non-boa value, -1 without a context, -2 on a borrow conflict, and -3 on panic.
+    #[wasm_bindgen(js_name = "webglTexImage2DBoa")]
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+    )]
+    pub fn webgl_tex_image_2d_boa(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        value: JsValue,
+        elem_offset: u32,
+    ) -> i32 {
+        #[cfg(target_arch = "wasm32")]
+        let rc = webgl_tex_image_2d_boa_impl(
+            self,
+            node_id,
+            target,
+            level,
+            internal_fmt,
+            width,
+            height,
+            format,
+            ty,
+            &value,
+            elem_offset,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let rc = {
+            let _ = (
+                node_id,
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                value,
+                elem_offset,
+            );
+            0
+        };
+        rc
+    }
+
+    /// Zero-copy `texSubImage2D` from a boa buffer source; same return codes as
+    /// `webglTexImage2DBoa`.
+    #[wasm_bindgen(js_name = "webglTexSubImage2DBoa")]
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the upload rectangle as flat arguments."
+    )]
+    pub fn webgl_tex_sub_image_2d_boa(
+        &self,
+        node_id: u32,
+        target: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        value: JsValue,
+        elem_offset: u32,
+    ) -> i32 {
+        #[cfg(target_arch = "wasm32")]
+        let rc = webgl_tex_sub_image_2d_boa_impl(
+            self,
+            node_id,
+            target,
+            level,
+            x,
+            y,
+            width,
+            height,
+            format,
+            ty,
+            &value,
+            elem_offset,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let rc = {
+            let _ = (
+                node_id,
+                target,
+                level,
+                x,
+                y,
+                width,
+                height,
+                format,
+                ty,
+                value,
+                elem_offset,
+            );
+            0
+        };
+        rc
+    }
+
+    /// Bytes of a boa-backed buffer source as a V8 `Uint8Array`, or `undefined`.
+    #[wasm_bindgen(js_name = "webglUnwrapBuffer")]
+    #[inline(never)]
+    pub fn webgl_unwrap_buffer(&self, value: JsValue) -> JsValue {
+        #[cfg(target_arch = "wasm32")]
+        let out =
+            crate::js::boa_bridge::boa_buffer_bytes(&value).map_or(JsValue::UNDEFINED, Into::into);
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = {
+            let _ = value;
+            JsValue::UNDEFINED
+        };
+        out
+    }
+
+    /// Copies `data` into a boa-backed buffer source at `byte_offset`.
+    #[wasm_bindgen(js_name = "webglWriteBuffer")]
+    #[inline(never)]
+    pub fn webgl_write_buffer(&self, value: JsValue, byte_offset: u32, data: &[u8]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        let written =
+            crate::js::boa_bridge::boa_write_buffer_bytes(&value, byte_offset as usize, data);
+        #[cfg(not(target_arch = "wasm32"))]
+        let written = {
+            let _ = (value, byte_offset, data);
+            false
+        };
+        written
+    }
+
+    /// Copies a boa-backed view's elements straight into `dst`, the persistent
+    /// staging array of one `uniform*`/`bufferData` call. Returns the byte count,
+    /// -1 for a foreign or mismatched source, or `-(needed) - 2` when `dst` is
+    /// too small. `elem_count < 0` copies every remaining element.
+    #[wasm_bindgen(js_name = "webglCopyBoaBuffer")]
+    #[inline(never)]
+    pub fn webgl_copy_boa_buffer(
+        &self,
+        value: JsValue,
+        expected_kind: u8,
+        elem_offset: u32,
+        elem_count: i32,
+        dst: &js_sys::Uint8Array,
+        dst_byte_offset: u32,
+    ) -> i32 {
+        #[cfg(target_arch = "wasm32")]
+        let copied = crate::js::boa_bridge::boa_copy_typed_bytes(
+            &value,
+            expected_kind,
+            elem_offset as usize,
+            usize::try_from(elem_count).ok(),
+            dst,
+            dst_byte_offset,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let copied = {
+            let _ = (
+                value,
+                expected_kind,
+                elem_offset,
+                elem_count,
+                dst,
+                dst_byte_offset,
+            );
+            -1
+        };
+        copied
+    }
+}
+
+/// Maps a `getParameter` result to the JS value WebGL returns for that parameter.
+fn parameter_to_js(value: ParameterValue) -> JsValue {
+    match value {
+        ParameterValue::Int(value) => JsValue::from_f64(value as f64),
+        ParameterValue::Ints(values) => js_sys::Int32Array::from(values.as_slice()).into(),
+        ParameterValue::Float(value) => JsValue::from_f64(value as f64),
+        ParameterValue::Floats(values) => js_sys::Float32Array::from(values.as_slice()).into(),
+        ParameterValue::Bool(value) => JsValue::from_bool(value),
+        ParameterValue::BoolArray(values) => {
+            let array = js_sys::Array::new();
+            for value in values {
+                array.push(&JsValue::from_bool(value));
+            }
+            array.into()
+        }
+        ParameterValue::String(value) => JsValue::from_str(&value),
+        ParameterValue::Unsupported => JsValue::NULL,
+    }
+}
+
+/// The integer a scalar `get*Parameter` result carries, or zero when it has none.
+fn parameter_int(value: Option<ParameterValue>) -> i32 {
+    match value {
+        Some(ParameterValue::Int(value)) => value,
+        _ => 0,
+    }
+}
+
+/// Serializes `value` for the shim, or returns `null` when it cannot be represented.
+fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
+    serde_wasm_bindgen::to_value(value).unwrap_or(JsValue::NULL)
+}

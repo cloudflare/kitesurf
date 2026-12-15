@@ -421,6 +421,7 @@ import { installNativeToString, markEngineFunctions } from "./native-functions.t
 
 import {
   DomHandle,
+  XmlDocument,
   setDimsOnlyImages,
   setDarkColorScheme,
   setTtyUaCss,
@@ -1342,6 +1343,9 @@ function __decorateContentWindow(contentWindow: any) {
     "Event",
     "MessageEvent",
     "CustomEvent",
+    "ProgressEvent",
+    "WebGLRenderingContext",
+    "WebGL2RenderingContext",
     "DOMException",
     "MessageChannel",
     "MessagePort",
@@ -4401,6 +4405,19 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
           } catch {
             return null;
           }
+        },
+        // Core's XML parser keeps names exact, so `rdf:Description` survives; it returns
+        // nothing for a body that is not well-formed.
+        parseXml: (input: string, baseUrl: string) => {
+          const parsed = XmlDocument.parse(new TextEncoder().encode(input), "utf-8", baseUrl);
+          if (!parsed) return null;
+          const name = parsed.doctypeName;
+          const doctype =
+            name === undefined
+              ? null
+              : { name, publicId: parsed.doctypePublicId, systemId: parsed.doctypeSystemId };
+          const { encoding, exactNames } = parsed;
+          return { handle: parsed.intoHandle(), encoding, doctype, exactNames };
         },
         serializeInlineStyle: (css: string) => {
           try {

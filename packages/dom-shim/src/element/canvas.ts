@@ -8,16 +8,20 @@ import type { WrapperInfo } from "../node-base.js";
 import type * as Idl from "../idl/types.generated.js";
 import { ksGlobal, dom } from "../state.js";
 import { canvas2dCache } from "../registries.js";
-import { makeCanvas2DContext } from "../canvas2d.js";
-import { defineReflectedUnsignedLong } from "./reflect.js";
+import { flushCanvasSource, makeCanvas2DContext } from "../canvas2d.js";
+import { makeWebGLContext, releaseWebGLContext, type WebGlContext } from "../webgl.js";
+import { htmlParseInteger } from "./reflect.js";
+import { elementAttributes } from "./element.js";
 import { HTMLElement, checkInternalConstruct } from "./html-element.js";
 
 // The registered wrapper and its cache entry, so a stale finalization for a
-// replaced wrapper leaves the live entry alone.
+// replaced wrapper leaves the live entry alone. `release` frees the wasm
+// drawing surface; it closes over the node id only, never over the wrapper.
 type CanvasCacheEntry = { deref(): object | undefined };
 interface HeldCanvas {
   readonly id: number;
   readonly entry: CanvasCacheEntry;
+  readonly release?: () => void;
 }
 
 const canvasSurfaceReaper = (() => {
@@ -28,7 +32,8 @@ const canvasSurfaceReaper = (() => {
       if (canvas2dCache.get(held.id) !== held.entry) return;
       canvas2dCache.delete(held.id);
       try {
-        dom.clearCanvasPixels(held.id);
+        if (held.release) held.release();
+        else dom.clearCanvasPixels(held.id);
       } catch {}
     });
   } catch {
@@ -40,12 +45,19 @@ const NativeWeakRef: typeof WeakRef | undefined = ksGlobal.WeakRef;
 const canvasRef = (canvas: HTMLCanvasElement): CanvasCacheEntry =>
   NativeWeakRef ? new NativeWeakRef(canvas) : { deref: () => canvas };
 
+// A drawing context publishes this read-flush hook, so a canvas source can be flushed before
+// its pixels are snapshotted. canvas2d's drawImage and createPattern read it off the canvas.
+type CanvasReadFlush = { __ksFlushForRead?(): void; __ksConnectedPush?(): void };
+
+function readFlushOf(canvas: object): CanvasReadFlush | undefined {
+  const hook: unknown = Reflect.get(canvas, "__ks2dCtx");
+  return typeof hook === "object" && hook !== null ? (hook as CanvasReadFlush) : undefined;
+}
+
 function flushCanvasCtx(canvas: HTMLCanvasElement): void {
   const cached = canvas2dCache.get(canvas._id);
   if (!cached || cached.deref() !== canvas) return;
-  try {
-    canvas.__ks2dCtx?.__ksFlushForRead?.();
-  } catch {}
+  flushCanvasSource(canvas);
 }
 function canvasPngBytes(canvas: HTMLCanvasElement): Uint8Array | null {
   const cached = canvas2dCache.get(canvas._id);
@@ -76,32 +88,67 @@ function ensureCanvasOriginClean(canvas: HTMLCanvasElement): void {
 // The reflections below the class install these.
 interface HTMLCanvasElement extends Pick<Idl.HTMLCanvasElement, "width" | "height"> {}
 
-// getContext() only knows "2d".
+// A canvas keeps one context mode for its lifetime: a 2D canvas never hands out a WebGL context
+// and the reverse, and a WebGL 1 canvas never upgrades to WebGL 2.
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-getcontext
+type CanvasContextMode = "2d" | "webgl" | "webgl2";
+
 class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
-  // The 2D context, cached on the element by its first getContext("2d").
-  declare __ks2dCtx?: ReturnType<typeof makeCanvas2DContext>;
+  // The context published for canvas2d's source-flush hook: the 2D context, or the WebGL
+  // context, which presents its drawing buffer when that hook runs.
+  declare __ksWebglCtx?: WebGlContext;
+  declare __ksCtxMode?: CanvasContextMode;
   constructor(nodeId: number, info: WrapperInfo, token?: symbol) {
     super(nodeId, info);
     checkInternalConstruct(token, "HTMLCanvasElement");
   }
-  getContext(contextType?: string, _attributes?: unknown): Idl.RenderingContext | null {
+  getContext(contextType?: string, attributes?: unknown): Idl.RenderingContext | null {
     const kind = String(contextType ?? "").toLowerCase();
-    if (kind !== "2d") return null;
     const id = this._id;
+    if (kind === "2d") {
+      const mode = this.__ksCtxMode;
+      if (mode !== undefined && mode !== "2d") return null;
+      const cached = canvas2dCache.get(id);
+      const cachedWrapper = cached?.deref();
+      const existing = readFlushOf(this);
+      if (cachedWrapper === this && existing) return existing;
+      if (cached && cachedWrapper !== this) {
+        try {
+          dom.clearCanvasPixels(id);
+        } catch {}
+      }
+      const ctx = makeCanvas2DContext(this);
+      Object.defineProperty(this, "__ksCtxMode", { value: "2d", configurable: true });
+      Object.defineProperty(this, "__ks2dCtx", { value: ctx, configurable: true });
+      const entry = canvasRef(this);
+      canvas2dCache.set(id, entry);
+      try {
+        canvasSurfaceReaper?.register(this, { id, entry });
+      } catch {}
+      return ctx;
+    }
+    if (kind !== "webgl" && kind !== "experimental-webgl" && kind !== "webgl2") return null;
+    const api: CanvasContextMode = kind === "webgl2" ? "webgl2" : "webgl";
+    const mode = this.__ksCtxMode;
+    if (mode !== undefined) {
+      if (mode === "2d" || mode !== api) return null;
+      return this.__ksWebglCtx ?? null;
+    }
     const cached = canvas2dCache.get(id);
-    const cachedWrapper = cached?.deref();
-    if (cachedWrapper === this && this.__ks2dCtx) return this.__ks2dCtx;
-    if (cached && cachedWrapper !== this) {
+    if (cached && cached.deref() !== this) {
       try {
         dom.clearCanvasPixels(id);
       } catch {}
     }
-    const ctx = makeCanvas2DContext(this);
+    const ctx = makeWebGLContext(this, api, attributes);
+    if (!ctx) return null;
+    Object.defineProperty(this, "__ksCtxMode", { value: api, configurable: true });
+    Object.defineProperty(this, "__ksWebglCtx", { value: ctx, configurable: true });
     Object.defineProperty(this, "__ks2dCtx", { value: ctx, configurable: true });
     const entry = canvasRef(this);
     canvas2dCache.set(id, entry);
     try {
-      canvasSurfaceReaper?.register(this, { id, entry });
+      canvasSurfaceReaper?.register(this, { id, entry, release: () => releaseWebGLContext(id) });
     } catch {}
     return ctx;
   }
@@ -131,7 +178,34 @@ class HTMLCanvasElement extends HTMLElement implements Idl.HTMLCanvasElement {
   }
 }
 
-defineReflectedUnsignedLong(HTMLCanvasElement.prototype, "width", "width", 300);
-defineReflectedUnsignedLong(HTMLCanvasElement.prototype, "height", "height", 150);
+// Canvas width/height reflect as unsigned long and reset any live WebGL drawing buffer.
+function defineCanvasDimension(
+  proto: HTMLCanvasElement,
+  propName: "width" | "height",
+  attrName: string,
+  def: number,
+): void {
+  Object.defineProperty(proto, propName, {
+    configurable: true,
+    enumerable: true,
+    get(this: HTMLCanvasElement) {
+      const raw = elementAttributes.get.call(this, attrName);
+      if (raw == null) return def;
+      const n = htmlParseInteger(raw);
+      if (n == null || n < 0) return def;
+      return n;
+    },
+    set(this: HTMLCanvasElement, value: number) {
+      const u = value >>> 0;
+      const n = u > 2147483647 ? def : u;
+      elementAttributes.set.call(this, attrName, String(n));
+      try {
+        this.__ksWebglCtx?.__ksCanvasResized();
+      } catch {}
+    },
+  });
+}
+defineCanvasDimension(HTMLCanvasElement.prototype, "width", "width", 300);
+defineCanvasDimension(HTMLCanvasElement.prototype, "height", "height", 150);
 
 export { HTMLCanvasElement };

@@ -1225,7 +1225,9 @@ impl DomHandle {
         let have_fnt = unpack_u64_set(have_fonts);
         let mut image_hashes: Vec<u8> = Vec::new();
         for (hash, res) in &resources.by_hash {
-            if res.format != 0 && !have_img.contains(hash) {
+            if !matches!(res.format, 0 | crate::paint::scene_record::IMAGE_FORMAT_QOI)
+                && !have_img.contains(hash)
+            {
                 image_hashes.extend_from_slice(&hash.to_le_bytes());
             }
         }

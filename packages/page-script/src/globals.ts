@@ -1939,6 +1939,7 @@ export function installGlobals(
     }
     if (built.Event) ksGlobal.Event = built.Event;
     if (built.CustomEvent) ksGlobal.CustomEvent = built.CustomEvent;
+    if (built.ProgressEvent) ksGlobal.ProgressEvent = built.ProgressEvent;
     if (built.SubmitEvent) globalThis.SubmitEvent = built.SubmitEvent;
     if (built.FormData) ksGlobal.FormData = built.FormData;
     if (built.UIEvent) globalThis.UIEvent = built.UIEvent;
@@ -2206,6 +2207,29 @@ export function installGlobals(
       ksGlobal.CanvasRenderingContext2D = built.CanvasRenderingContext2D;
     if (built.CanvasGradient) ksGlobal.CanvasGradient = built.CanvasGradient;
     if (built.CanvasPattern) ksGlobal.CanvasPattern = built.CanvasPattern;
+    // Real constructors, not the idlStubs below: a canvas context must be an instance of these
+    // and their constants (`WebGLRenderingContext.RGBA`) must be real numbers.
+    if (built.WebGLRenderingContext) ksGlobal.WebGLRenderingContext = built.WebGLRenderingContext;
+    if (built.WebGL2RenderingContext)
+      ksGlobal.WebGL2RenderingContext = built.WebGL2RenderingContext;
+    if (built.WebGLBuffer) ksGlobal.WebGLBuffer = built.WebGLBuffer;
+    if (built.WebGLTexture) ksGlobal.WebGLTexture = built.WebGLTexture;
+    if (built.WebGLFramebuffer) ksGlobal.WebGLFramebuffer = built.WebGLFramebuffer;
+    if (built.WebGLRenderbuffer) ksGlobal.WebGLRenderbuffer = built.WebGLRenderbuffer;
+    if (built.WebGLProgram) ksGlobal.WebGLProgram = built.WebGLProgram;
+    if (built.WebGLShader) ksGlobal.WebGLShader = built.WebGLShader;
+    if (built.WebGLUniformLocation) ksGlobal.WebGLUniformLocation = built.WebGLUniformLocation;
+    if (built.WebGLVertexArrayObject)
+      ksGlobal.WebGLVertexArrayObject = built.WebGLVertexArrayObject;
+    if (built.WebGLSampler) ksGlobal.WebGLSampler = built.WebGLSampler;
+    if (built.WebGLQuery) ksGlobal.WebGLQuery = built.WebGLQuery;
+    if (built.WebGLSync) ksGlobal.WebGLSync = built.WebGLSync;
+    if (built.WebGLTransformFeedback)
+      ksGlobal.WebGLTransformFeedback = built.WebGLTransformFeedback;
+    if (built.WebGLActiveInfo) ksGlobal.WebGLActiveInfo = built.WebGLActiveInfo;
+    if (built.WebGLShaderPrecisionFormat)
+      ksGlobal.WebGLShaderPrecisionFormat = built.WebGLShaderPrecisionFormat;
+    if (built.WebGLContextEvent) ksGlobal.WebGLContextEvent = built.WebGLContextEvent;
     if (built.getSelection) globalThis.getSelection = built.getSelection;
     {
       // The native performance object only supplies the clock and timeOrigin: the published
@@ -5653,6 +5677,7 @@ export function installGlobals(
       "parent",
       "Event",
       "CustomEvent",
+      "ProgressEvent",
       "SubmitEvent",
       "UIEvent",
       "FocusEvent",
@@ -5685,6 +5710,23 @@ export function installGlobals(
       "Node",
       "Window",
       "EventTarget",
+      "WebGLRenderingContext",
+      "WebGL2RenderingContext",
+      "WebGLBuffer",
+      "WebGLTexture",
+      "WebGLFramebuffer",
+      "WebGLRenderbuffer",
+      "WebGLProgram",
+      "WebGLShader",
+      "WebGLUniformLocation",
+      "WebGLVertexArrayObject",
+      "WebGLSampler",
+      "WebGLQuery",
+      "WebGLSync",
+      "WebGLTransformFeedback",
+      "WebGLActiveInfo",
+      "WebGLShaderPrecisionFormat",
+      "WebGLContextEvent",
       "Text",
       "Comment",
       "CharacterData",

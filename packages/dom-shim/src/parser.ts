@@ -6,6 +6,7 @@
 
 import type { DomHandle } from "../../core/pkg/kitesurf_core";
 import { dom, liveDocument, pageUrl, opts } from "./state.js";
+import type { BuildDocumentOpts } from "./state.js";
 import {
   parsedHandle,
   parsedHandleExactNames,
@@ -209,6 +210,35 @@ function normalizeParsedSubtree(parent: unknown): void {
       }
     }
   }
+}
+
+// getElementsByTagName takes a qualified name, not a selector: `Container:Directory` would
+// read as a pseudo-class. Filter the universal-selector hits in JS, as Document and Element
+// do. https://dom.spec.whatwg.org/#concept-getelementsbytagname
+function parsedElementsByTagName(
+  handle: DomHandle,
+  ids: number[],
+  name: unknown,
+  ownerDoc: ParsedOwnerDocumentValue | undefined,
+): Array<ParsedElement | null> {
+  const qname = String(name);
+  if (qname === "*") {
+    return ids.map((id) => getOrCreateParsedNode(handle, id, ownerDoc));
+  }
+  const asciiLower = qname.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const contentType = ownerDoc?._contentType ?? null;
+  const isHtmlDoc = contentType === null || contentType === "text/html";
+  const out: Array<ParsedElement | null> = [];
+  for (const id of ids) {
+    const el = getOrCreateParsedNode(handle, id, ownerDoc);
+    if (!el || el.nodeType !== ELEMENT_NODE) continue;
+    if (isHtmlDoc && el.namespaceURI === HTML_NS) {
+      if (el.localName === asciiLower) out.push(el);
+    } else if (el.tagName === qname) {
+      out.push(el);
+    }
+  }
+  return out;
 }
 
 class ParsedElement {
@@ -498,7 +528,20 @@ class ParsedElement {
     return arr;
   }
   getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    return this.querySelectorAll(name);
+    if (arguments.length === 0) {
+      throw new TypeError("getElementsByTagName: 1 argument required");
+    }
+    const handle = requireParsedHandle(this);
+    let ids: number[];
+    try {
+      ids = Array.from<number>(handle.querySelectorAllInSubtree(this._id, "*"));
+    } catch {
+      ids = [];
+    }
+    const arr = parsedElementsByTagName(handle, ids, name, this.ownerDocument);
+    Object.setPrototypeOf(arr, NodeListCls.prototype);
+    Object.freeze(arr);
+    return arr;
   }
   getElementsByClassName(name: unknown): ReadonlyArray<ParsedElement | null> {
     return this.querySelectorAll("." + String(name).replace(/[^a-zA-Z0-9_-]/g, "\\$&"));
@@ -1198,7 +1241,20 @@ class ParsedDocument {
     return this.querySelector("#" + escaped);
   }
   getElementsByTagName(name: unknown): ReadonlyArray<ParsedElement | null> {
-    return this.querySelectorAll(name);
+    if (arguments.length === 0) {
+      throw new TypeError("getElementsByTagName: 1 argument required");
+    }
+    const handle = requireParsedHandle(this);
+    let ids: number[];
+    try {
+      ids = Array.from<number>(handle.querySelectorAll("*"));
+    } catch {
+      ids = [];
+    }
+    const arr = parsedElementsByTagName(handle, ids, name, this);
+    Object.setPrototypeOf(arr, NodeListCls.prototype);
+    Object.freeze(arr);
+    return arr;
   }
   getElementsByClassName(name: unknown): ReadonlyArray<ParsedElement | null> {
     if (typeof name !== "string" || name === "") return [];
@@ -1417,11 +1473,30 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
     return doc;
   }
   if (XML_MIME_TYPES.has(mime)) {
-    // There is no XML parser, so XML, XHTML and SVG go through the
-    // forgiving HTML parser. The handle is tagged so its elements default
-    // to the null namespace. XML documents are always no-quirks.
+    // The real XML parser keeps names exact, so `rdf:Description` survives. Without it (unit
+    // tests build no wasm handle), XML, XHTML and SVG go through the forgiving HTML parser,
+    // which lowercases names. XML documents are always no-quirks.
+    const parseXml = opts && typeof opts.parseXml === "function" ? opts.parseXml : null;
+    if (parseXml) {
+      let parsed: ReturnType<NonNullable<BuildDocumentOpts["parseXml"]>>;
+      try {
+        parsed = parseXml(input, baseUrl);
+      } catch (err) {
+        return makeParseErrorDocument("DOMParser: XML parse error: " + errorMessage(err), baseUrl);
+      }
+      if (!parsed) return makeParseErrorDocument("DOMParser: XML parse error", baseUrl);
+      return xmlDocumentFromHandle(
+        parsed.handle,
+        baseUrl,
+        mime,
+        parsed.encoding,
+        parsed.doctype,
+        parsed.exactNames,
+      );
+    }
     try {
       const handle = DomHandleCtor(input, baseUrl);
+      // Tagged so its elements default to the null namespace.
       weakSetInsert(parsedHandleXml, handle);
       const doc = new ParsedDocument(handle, baseUrl, mime, "CSS1Compat");
       doc._doctypeInfo = leadingDoctype(
@@ -1448,8 +1523,8 @@ function parseDocument(input: string, type: unknown): ParsedDocument {
 
 class DOMParser implements Idl.DOMParser {
   /**
-   * Parses to a separate document; unsupported string MIME types throw `TypeError`.
-   * XML MIME types use the forgiving HTML parser, so malformed XML yields no parser error.
+   * Parses to a separate document; unsupported string MIME types throw `TypeError`. With
+   * `opts.parseXml`, malformed XML yields a `<parsererror>` document, else the HTML parser.
    */
   parseFromString(str: Idl.TrustedHTML | string, type: Idl.DOMParserSupportedType): ParsedDocument {
     const input = typeof str === "string" ? str : String(str ?? "");
