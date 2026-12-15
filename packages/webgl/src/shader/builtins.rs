@@ -7,7 +7,7 @@
 //! the shared `Builder`. Texture sampling is split out (`call_texture`) because the sampler
 //! binding is a compile-time constant the frontend resolves before calling.
 
-use super::codegen::{Arith, Builder, Cmp, Kind, Ty, Val};
+use super::codegen::{Arith, Builder, Cmp, Kind, Origin, Ty, Val};
 use super::ir::{BitCast, BitUnOp, Op};
 
 /// The sampler kind a texture builtin was called with.
@@ -101,6 +101,387 @@ impl SamplerKind {
     }
 }
 
+/// Allocates `n` consecutive fresh float registers and returns the first.
+#[inline(never)]
+fn alloc_lanes(b: &mut Builder, n: u8) -> u16 {
+    b.alloc(&Ty::Vec(Kind::Float, n)).lane(0)
+}
+
+/// Returns the register holding the constant `v`, allocating it on first use.
+#[inline(never)]
+fn const_lane(b: &mut Builder, v: f32) -> u16 {
+    b.const_f32(v).lane(0)
+}
+
+/// Returns the register holding the constant with bit pattern `bits`.
+#[inline(never)]
+fn const_lane_bits(b: &mut Builder, bits: u32) -> u16 {
+    b.const_f32(f32::from_bits(bits)).lane(0)
+}
+
+#[derive(Clone, Copy)]
+enum LowBin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorMod,
+    Max,
+    Min,
+    Lt,
+    Ge,
+    And,
+    Dot3,
+    Cross3,
+}
+
+#[inline(never)]
+fn emit_bin(b: &mut Builder, op: LowBin, dst: u16, a: u16, c: u16) {
+    let op = match op {
+        LowBin::Add => Op::Add { dst, a, b: c },
+        LowBin::Sub => Op::Sub { dst, a, b: c },
+        LowBin::Mul => Op::Mul { dst, a, b: c },
+        LowBin::Div => Op::Div { dst, a, b: c },
+        LowBin::FloorMod => Op::FloorMod { dst, a, b: c },
+        LowBin::Max => Op::Max { dst, a, b: c },
+        LowBin::Min => Op::Min { dst, a, b: c },
+        LowBin::Lt => Op::Lt { dst, a, b: c },
+        LowBin::Ge => Op::Ge { dst, a, b: c },
+        LowBin::And => Op::And { dst, a, b: c },
+        LowBin::Dot3 => Op::Dot3 { dst, a, b: c },
+        LowBin::Cross3 => Op::Cross3 { dst, a, b: c },
+    };
+    b.emit(op);
+}
+
+#[inline(never)]
+fn emit_bin_src(
+    b: &mut Builder,
+    op: LowBin,
+    dst: u16,
+    a_val: Option<&Val>,
+    a_base: u16,
+    a_n: u8,
+    b_val: Option<&Val>,
+    b_base: u16,
+    b_n: u8,
+    n: u8,
+) {
+    for l in 0..n as usize {
+        let a = match a_val {
+            Some(v) if a_n == n => v.lane(l),
+            Some(v) => v.lane(0),
+            None if a_n == 1 => a_base,
+            None => a_base + l as u16,
+        };
+        let c = match b_val {
+            Some(v) if b_n == n => v.lane(l),
+            Some(v) => v.lane(0),
+            None if b_n == 1 => b_base,
+            None => b_base + l as u16,
+        };
+        emit_bin(b, op, dst + l as u16, a, c);
+    }
+}
+
+#[inline(never)]
+fn emit_un_lanes(b: &mut Builder, op: LowUn, dst: u16, src: u16, n: u8) {
+    for l in 0..n as usize {
+        emit_un(b, op, dst + l as u16, src + l as u16);
+    }
+}
+
+#[inline(never)]
+fn emit_select_lanes(
+    b: &mut Builder,
+    dst: u16,
+    cond_base: u16,
+    cond_n: u8,
+    t_base: u16,
+    t_n: u8,
+    f_base: u16,
+    f_n: u8,
+    n: u8,
+) {
+    for l in 0..n as usize {
+        let l16 = l as u16;
+        let cond = if cond_n == 1 { cond_base } else { cond_base + l16 };
+        let t = if t_n == 1 { t_base } else { t_base + l16 };
+        let f = if f_n == 1 { f_base } else { f_base + l16 };
+        emit_select(b, dst + l16, cond, t, f);
+    }
+}
+
+/// Lane count for `coerce(v, vec(n))`, or 0 when the conversion fails.
+#[inline(always)]
+fn coerce_vec_n(v: &Val, n: u8) -> u8 {
+    match &v.ty {
+        Ty::Vec(kind, lanes) if *kind != Kind::Bool && (*lanes == n || *lanes == 1) => *lanes,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn vec_lane(v: &Val, lanes: u8, i: usize) -> u16 {
+    if lanes == 1 { v.lane(0) } else { v.lane(i) }
+}
+
+#[cold]
+#[inline(never)]
+fn err_exact_arg_result(name: &str, count: usize, found: usize) -> Result<Val, String> {
+    Err(err_exact_arg_count(name, count, found))
+}
+
+macro_rules! expect_args {
+    ($name:expr, $args:expr, $n:expr) => {
+        if $args.len() != $n {
+            return err_exact_arg_result($name, $n, $args.len());
+        }
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn err_convert_vec2(from: &Ty) -> Result<Val, String> {
+    Err(format!("cannot convert {from} to vec2"))
+}
+
+#[cold]
+#[inline(never)]
+fn err_convert_vec4(from: &Ty) -> Result<Val, String> {
+    Err(format!("cannot convert {from} to vec4"))
+}
+
+#[derive(Clone, Copy)]
+enum LowUn {
+    Mov,
+    Round,
+    Sqrt,
+    Floor,
+    Neg,
+}
+
+#[inline(never)]
+fn emit_un(b: &mut Builder, op: LowUn, dst: u16, src: u16) {
+    let op = match op {
+        LowUn::Mov => Op::Mov { dst, src },
+        LowUn::Round => Op::Round { dst, src },
+        LowUn::Sqrt => Op::Sqrt { dst, src },
+        LowUn::Floor => Op::Floor { dst, src },
+        LowUn::Neg => Op::Neg { dst, src },
+    };
+    b.emit(op);
+}
+
+#[inline(never)]
+fn emit_muladd(b: &mut Builder, dst: u16, a: u16, c: u16, acc: u16) {
+    b.emit(Op::MulAdd { dst, a, b: c, c: acc });
+}
+
+#[inline(never)]
+fn emit_select(b: &mut Builder, dst: u16, cond: u16, t: u16, f: u16) {
+    b.emit(Op::Select { dst, cond, t, f });
+}
+
+#[inline(never)]
+fn scaled_int_lane(b: &mut Builder, reg: u16, scale: u32, lo: u32, hi: u32) -> u16 {
+    let lo_r = const_lane_bits(b, lo);
+    let hi_r = const_lane_bits(b, hi);
+    let r0 = alloc_lanes(b, 1);
+    emit_bin(b, LowBin::Max, r0, reg, lo_r);
+    let r1 = alloc_lanes(b, 1);
+    emit_bin(b, LowBin::Min, r1, r0, hi_r);
+    let scale_r = const_lane_bits(b, scale);
+    let r2 = alloc_lanes(b, 1);
+    emit_bin(b, LowBin::Mul, r2, r1, scale_r);
+    let r3 = alloc_lanes(b, 1);
+    emit_un(b, LowUn::Round, r3, r2);
+    r3
+}
+
+#[inline(never)]
+fn int_result(b: &mut Builder, reg: u16) -> Result<Val, String> {
+    Ok(fresh_scalar(b, reg).retyped(Ty::INT))
+}
+
+#[inline(never)]
+fn join2_result(b: &mut Builder, r0: u16, r1: u16) -> Result<Val, String> {
+    let parts = [fresh_scalar(b, r0), fresh_scalar(b, r1)];
+    b.join(&Ty::vec(2), &parts)
+}
+
+#[inline(never)]
+fn join4_result(b: &mut Builder, r0: u16, r1: u16, r2: u16, r3: u16) -> Result<Val, String> {
+    let parts = [fresh_scalar(b, r0), fresh_scalar(b, r1), fresh_scalar(b, r2), fresh_scalar(b, r3)];
+    b.join(&Ty::vec(4), &parts)
+}
+
+#[inline(always)]
+fn src_lane(v: Option<&Val>, base: u16, lanes: u8, l: usize, n: u8) -> u16 {
+    match v {
+        Some(v) if lanes == n => v.lane(l),
+        Some(v) => v.lane(0),
+        None if lanes == 1 => base,
+        None => base + l as u16,
+    }
+}
+
+#[inline(always)]
+fn unified_lanes(a: u8, b: u8) -> u8 {
+    if a == b || b == 1 {
+        a
+    } else if a == 1 {
+        b
+    } else {
+        0
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_mismatch_float_lanes(a: u8, b: u8) -> Result<Val, String> {
+    let a = Ty::Vec(Kind::Float, a);
+    let b = Ty::Vec(Kind::Float, b);
+    Err(format!("mismatched operand types {a} and {b}"))
+}
+
+#[inline(never)]
+fn join_float_result(b: &mut Builder, base: u16, n: u8) -> Result<Val, String> {
+    let parts = [
+        fresh_scalar(b, base),
+        fresh_scalar(b, base.saturating_add(1)),
+        fresh_scalar(b, base.saturating_add(2)),
+        fresh_scalar(b, base.saturating_add(3)),
+    ];
+    let mut out = b.join(&Ty::vec(n), &parts)?;
+    out.origin = Origin::Fresh;
+    Ok(out)
+}
+
+#[inline(never)]
+fn mat2_result(b: &mut Builder, base: u16) -> Result<Val, String> {
+    let parts = [
+        fresh_scalar(b, base),
+        fresh_scalar(b, base + 1),
+        fresh_scalar(b, base + 2),
+        fresh_scalar(b, base + 3),
+    ];
+    let mut out = b.join(&Ty::mat(2, 2), &parts)?;
+    out.origin = Origin::Fresh;
+    Ok(out)
+}
+
+#[inline(never)]
+fn mat3_result(b: &mut Builder, base: u16) -> Result<Val, String> {
+    let parts = [
+        fresh_scalar(b, base),
+        fresh_scalar(b, base + 1),
+        fresh_scalar(b, base + 2),
+        fresh_scalar(b, base + 3),
+        fresh_scalar(b, base + 4),
+        fresh_scalar(b, base + 5),
+        fresh_scalar(b, base + 6),
+        fresh_scalar(b, base + 7),
+        fresh_scalar(b, base + 8),
+    ];
+    let mut out = b.join(&Ty::mat(3, 3), &parts)?;
+    out.origin = Origin::Fresh;
+    Ok(out)
+}
+
+#[inline(always)]
+fn vec4_row_lane(m: &Val, idx: u8, l: usize) -> u16 {
+    if l == 0 { m.lane(4 + idx as usize) } else { m.lane(idx as usize) }
+}
+
+#[inline(always)]
+fn coef_fac_reg(coef: u16, idx: u8, l: usize) -> u16 {
+    coef + 3 * INV4_FAC[idx as usize][l] as u16 + 2
+}
+
+#[inline(never)]
+fn inverse4_finish(b: &mut Builder, sm: u16, det: u16) -> Result<Val, String> {
+    let mut out = b.alloc(&Ty::mat(4, 4));
+    for i in 0..4u16 {
+        for l in 0..4u16 {
+            emit_bin(b, LowBin::Div, out.lane((i * 4 + l) as usize), sm + i * 4 + l, det);
+        }
+    }
+    out.origin = Origin::Fixed;
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+fn err_inverse_result(ty: &Ty) -> Result<Val, String> {
+    Err(err_inverse_ty(ty))
+}
+
+#[cold]
+#[inline(never)]
+fn err_determinant_result(ty: &Ty) -> Result<Val, String> {
+    Err(err_determinant_ty(ty))
+}
+
+#[cold]
+#[inline(never)]
+fn refract_generic(b: &mut Builder, i: &Val, n: &Val, eta: &Val) -> Result<Val, String> {
+    // k = 1 - eta^2 (1 - dot(N, I)^2); k < 0 ? 0 : eta I - (eta dot(N, I) + sqrt(k)) N
+    let d = b.dot(n, i)?;
+    let one = b.const_f32(1.0);
+    let zero = b.const_f32(0.0);
+    let d2 = b.arith(Arith::Mul, &d, &d)?;
+    let s = b.arith(Arith::Sub, &one, &d2)?;
+    let eta2 = b.arith(Arith::Mul, eta, eta)?;
+    let e = b.arith(Arith::Mul, &eta2, &s)?;
+    let k = b.arith(Arith::Sub, &one, &e)?;
+    let sk = b.unary(&k, |dst, src| Op::Sqrt { dst, src });
+    let ed = b.arith(Arith::Mul, eta, &d)?;
+    let f = b.arith(Arith::Add, &ed, &sk)?;
+    let ei = b.arith(Arith::Mul, eta, i)?;
+    let fnv = b.arith(Arith::Mul, &f, n)?;
+    let r = b.arith(Arith::Sub, &ei, &fnv)?;
+    let tir = b.compare(Cmp::Lt, &k, &zero)?;
+    b.select(&tir, &zero, &r)
+}
+
+/// A scalar `float` value backed by an already allocated fresh register.
+#[inline(always)]
+fn fresh_scalar(b: &Builder, reg: u16) -> Val {
+    let mut v = b.scalar_at(reg);
+    v.origin = Origin::Fresh;
+    v
+}
+
+/// Returns the base register of three lanes, copying them when they are not consecutive.
+#[inline(never)]
+fn contiguous3(b: &mut Builder, first: u16, second: u16, third: u16) -> u16 {
+    if first.checked_add(1) == Some(second) && first.checked_add(2) == Some(third) {
+        return first;
+    }
+    let dst = alloc_lanes(b, 3);
+    emit_un(b, LowUn::Mov, dst, first);
+    emit_un(b, LowUn::Mov, dst + 1, second);
+    emit_un(b, LowUn::Mov, dst + 2, third);
+    dst
+}
+
+/// A 4x4 cofactor product: `(e[a] * e[b]) - (e[c] * e[d])` over the 16 matrix entries.
+const DET4_COEF: [[u8; 4]; 12] = [
+    [0, 5, 4, 1],
+    [0, 6, 4, 2],
+    [0, 7, 4, 3],
+    [1, 6, 5, 2],
+    [1, 7, 5, 3],
+    [2, 7, 6, 3],
+    [10, 15, 14, 11],
+    [9, 15, 13, 11],
+    [9, 14, 13, 10],
+    [8, 15, 12, 11],
+    [8, 14, 12, 10],
+    [8, 13, 12, 9],
+];
+
 impl Builder {
     /// Lowers the builtin `name`, or returns `None` when there is no builtin of that name.
     /// `unsigned` is true when the first argument holds a `uint` / `uvec*` value, which selects
@@ -152,13 +533,13 @@ impl Builder {
             "asinh" => Ok(half_eval(self, &a[0], ASINH_STEPS)),
             "acosh" => Ok(half_eval(self, &a[0], ACOSH_STEPS)),
             "atanh" => Ok(half_eval(self, &a[0], ATANH_STEPS)),
-            "packUnorm2x16" => self.pack_2x16(&a[0], 65535.0, 0.0, 1.0),
-            "packSnorm2x16" => self.pack_2x16(&a[0], 32767.0, -1.0, 1.0),
+            "packUnorm2x16" => self.pack_2x16(&a[0], 65535.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()),
+            "packSnorm2x16" => self.pack_2x16(&a[0], 32767.0f32.to_bits(), (-1.0f32).to_bits(), 1.0f32.to_bits()),
             "packHalf2x16" => self.pack_half2x16(&a[0]),
             "packUnorm4x8" => self.pack_4x8(&a[0]),
             "packSnorm4x8" => self.pack_4x8_snorm(&a[0]),
-            "unpackUnorm2x16" => self.unpack_2x16(&a[0], 65535.0, false),
-            "unpackSnorm2x16" => self.unpack_2x16(&a[0], 32767.0, true),
+            "unpackUnorm2x16" => self.unpack_2x16(&a[0], 65535.0f32.to_bits(), false),
+            "unpackSnorm2x16" => self.unpack_2x16(&a[0], 32767.0f32.to_bits(), true),
             "unpackHalf2x16" => self.unpack_half2x16(&a[0]),
             "unpackUnorm4x8" => self.unpack_4x8(&a[0]),
             "unpackSnorm4x8" => self.unpack_4x8_snorm(&a[0]),
@@ -254,105 +635,181 @@ impl Builder {
     }
 
     /// `packUnorm2x16` / `packSnorm2x16` / `packHalf2x16`: two clamped, scaled components.
-    fn pack_2x16(&mut self, v: &Val, scale: f32, lo: f32, hi: f32) -> Result<Val, String> {
-        let v = self.coerce(v, &Ty::vec(2))?;
-        let base = self.const_f32(65536.0);
+    fn pack_2x16(&mut self, v: &Val, scale: u32, lo: u32, hi: u32) -> Result<Val, String> {
+        let lanes = coerce_vec_n(v, 2);
+        if lanes == 0 {
+            return err_convert_vec2(&v.ty);
+        }
+        let base = const_lane(self, 65536.0);
         // Signed values wrap into `0..65536` so each digit is non-negative, as two's complement.
-        let low = self.scaled_int(v.lane(0), scale, lo, hi)?;
-        let low = self.zip(&low, &base, |dst, a, b| Op::FloorMod { dst, a, b })?;
-        let high = self.scaled_int(v.lane(1), scale, lo, hi)?;
-        let high = self.zip(&high, &base, |dst, a, b| Op::FloorMod { dst, a, b })?;
-        let high = self.arith(Arith::Mul, &high, &base)?;
-        let packed = self.arith(Arith::Add, &low, &high)?;
-        Ok(packed.retyped(Ty::INT))
+        let low = scaled_int_lane(self, vec_lane(v, lanes, 0), scale, lo, hi);
+        let low_mod = alloc_lanes(self, 1);
+        emit_bin(self, LowBin::FloorMod, low_mod, low, base);
+        let high = scaled_int_lane(self, vec_lane(v, lanes, 1), scale, lo, hi);
+        let high_mod = alloc_lanes(self, 1);
+        emit_bin(self, LowBin::FloorMod, high_mod, high, base);
+        let high_mul = alloc_lanes(self, 1);
+        emit_bin(self, LowBin::Mul, high_mul, high_mod, base);
+        let packed = alloc_lanes(self, 1);
+        emit_bin(self, LowBin::Add, packed, low_mod, high_mul);
+        int_result(self, packed)
     }
 
     /// `packUnorm4x8`: four clamped components in base-256 digits.
     fn pack_4x8(&mut self, v: &Val) -> Result<Val, String> {
-        let v = self.coerce(v, &Ty::vec(4))?;
-        let mut acc: Option<Val> = None;
+        let lanes = coerce_vec_n(v, 4);
+        if lanes == 0 {
+            return err_convert_vec4(&v.ty);
+        }
+        let mut acc = 0u16;
         let mut shift = 1.0f32;
         for i in 0..4 {
-            let component = self.scaled_int(v.lane(i), 255.0, 0.0, 1.0)?;
-            let factor = self.const_f32(shift);
-            let term = self.arith(Arith::Mul, &component, &factor)?;
-            acc = Some(match acc {
-                Some(prev) => self.arith(Arith::Add, &prev, &term)?,
-                None => term,
-            });
+            let component = scaled_int_lane(
+                self,
+                vec_lane(v, lanes, i),
+                255.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+            );
+            let factor = const_lane(self, shift);
+            let term = alloc_lanes(self, 1);
+            emit_bin(self, LowBin::Mul, term, component, factor);
+            acc = if i == 0 {
+                term
+            } else {
+                let next = alloc_lanes(self, 1);
+                emit_bin(self, LowBin::Add, next, acc, term);
+                next
+            };
             shift *= 256.0;
         }
-        Ok(acc.unwrap_or_else(|| self.const_f32(0.0)).retyped(Ty::INT))
-    }
-
-    fn scaled_int(&mut self, reg: u16, scale: f32, lo: f32, hi: f32) -> Result<Val, String> {
-        let v = self.scalar_at(reg);
-        let lo = self.const_f32(lo);
-        let hi = self.const_f32(hi);
-        let clamped = self.zip(&v, &lo, |dst, a, b| Op::Max { dst, a, b })?;
-        let clamped = self.zip(&clamped, &hi, |dst, a, b| Op::Min { dst, a, b })?;
-        let scale = self.const_f32(scale);
-        let scaled = self.arith(Arith::Mul, &clamped, &scale)?;
-        Ok(self.unary(&scaled, |dst, src| Op::Round { dst, src }))
+        int_result(self, acc)
     }
 
     /// `unpackUnorm2x16` / `unpackSnorm2x16` / `unpackHalf2x16`.
-    fn unpack_2x16(&mut self, u: &Val, scale: f32, signed: bool) -> Result<Val, String> {
-        let mut rest = self.convert(u, Kind::Float);
-        let base = self.const_f32(65536.0);
-        let mut parts = Vec::new();
-        for _ in 0..2 {
-            let digit = self.zip(&rest, &base, |dst, a, b| Op::FloorMod { dst, a, b })?;
-            let digit = if signed { self.sign_extend(&digit, &base)? } else { digit };
-            let divisor = self.const_f32(scale);
-            parts.push(self.arith(Arith::Div, &digit, &divisor)?);
-            let next = self.arith(Arith::Div, &rest, &base)?;
-            rest = self.unary(&next, |dst, src| Op::Floor { dst, src });
+    fn unpack_2x16(&mut self, u: &Val, scale: u32, signed: bool) -> Result<Val, String> {
+        let n = u.ty.lanes() as u8;
+        let mut rest_val = None;
+        let mut rest_base = 0u16;
+        if u.ty.kind() == Kind::Bool {
+            let one = const_lane(self, 1.0);
+            let base = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::And, base, Some(u), 0, n, None, one, 1, n);
+            rest_base = base;
+        } else {
+            rest_val = Some(u);
         }
-        self.join(&Ty::vec(2), &parts)
+        let base = const_lane(self, 65536.0);
+        let mut p0 = 0u16;
+        let mut p1 = 0u16;
+        for iter in 0..2 {
+            let digit = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::FloorMod, digit, rest_val, rest_base, n, None, base, 1, n);
+            let mut digit_base = digit;
+            if signed {
+                let half = const_lane(self, 32768.0);
+                let negative = alloc_lanes(self, n);
+                emit_bin_src(self, LowBin::Sub, negative, None, digit_base, n, None, base, 1, n);
+                let is_negative = alloc_lanes(self, n);
+                emit_bin_src(self, LowBin::Ge, is_negative, None, digit_base, n, None, half, 1, n);
+                let selected = alloc_lanes(self, n);
+                emit_select_lanes(self, selected, is_negative, n, negative, n, digit_base, n, n);
+                digit_base = selected;
+            }
+            let divisor = const_lane_bits(self, scale);
+            let part = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::Div, part, None, digit_base, n, None, divisor, 1, n);
+            let next = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::Div, next, rest_val, rest_base, n, None, base, 1, n);
+            let rest = alloc_lanes(self, n);
+            emit_un_lanes(self, LowUn::Floor, rest, next, n);
+            rest_base = rest;
+            rest_val = None;
+            if iter == 0 {
+                p0 = part;
+            } else {
+                p1 = part;
+            }
+        }
+        let (r0, r1) = if n >= 2 { (p0, p0 + 1) } else { (p0, p1) };
+        join2_result(self, r0, r1)
     }
 
     /// `unpackUnorm4x8`.
     fn unpack_4x8(&mut self, u: &Val) -> Result<Val, String> {
-        let mut rest = self.convert(u, Kind::Float);
-        let base = self.const_f32(256.0);
-        let mut parts = Vec::new();
-        for _ in 0..4 {
-            let digit = self.zip(&rest, &base, |dst, a, b| Op::FloorMod { dst, a, b })?;
-            let divisor = self.const_f32(255.0);
-            parts.push(self.arith(Arith::Div, &digit, &divisor)?);
-            let next = self.arith(Arith::Div, &rest, &base)?;
-            rest = self.unary(&next, |dst, src| Op::Floor { dst, src });
+        let n = u.ty.lanes() as u8;
+        let mut rest_val = None;
+        let mut rest_base = 0u16;
+        if u.ty.kind() == Kind::Bool {
+            let one = const_lane(self, 1.0);
+            let base = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::And, base, Some(u), 0, n, None, one, 1, n);
+            rest_base = base;
+        } else {
+            rest_val = Some(u);
         }
-        self.join(&Ty::vec(4), &parts)
-    }
-
-    /// Reads a two's-complement digit in `0..base` as a signed value.
-    fn sign_extend(&mut self, digit: &Val, base: &Val) -> Result<Val, String> {
-        let half = self.const_f32(32768.0);
-        let negative = self.arith(Arith::Sub, digit, base)?;
-        let is_negative = self.compare(Cmp::Ge, digit, &half)?;
-        self.select(&is_negative, &negative, digit)
+        let base = const_lane(self, 256.0);
+        let (mut p0, mut p1, mut p2, mut p3) = (0u16, 0u16, 0u16, 0u16);
+        for iter in 0..4 {
+            let digit = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::FloorMod, digit, rest_val, rest_base, n, None, base, 1, n);
+            let divisor = const_lane(self, 255.0);
+            let part = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::Div, part, None, digit, n, None, divisor, 1, n);
+            let next = alloc_lanes(self, n);
+            emit_bin_src(self, LowBin::Div, next, rest_val, rest_base, n, None, base, 1, n);
+            let rest = alloc_lanes(self, n);
+            emit_un_lanes(self, LowUn::Floor, rest, next, n);
+            rest_base = rest;
+            rest_val = None;
+            match iter {
+                0 => p0 = part,
+                1 => p1 = part,
+                2 => p2 = part,
+                _ => p3 = part,
+            }
+        }
+        let (r0, r1, r2, r3) = match n {
+            1 => (p0, p1, p2, p3),
+            2 => (p0, p0 + 1, p1, p1 + 1),
+            3 => (p0, p0 + 1, p0 + 2, p1),
+            _ => (p0, p0 + 1, p0 + 2, p0 + 3),
+        };
+        join4_result(self, r0, r1, r2, r3)
     }
 
     /// `packSnorm4x8`: four signed components in two's-complement base-256 digits.
     fn pack_4x8_snorm(&mut self, v: &Val) -> Result<Val, String> {
-        let v = self.coerce(v, &Ty::vec(4))?;
-        let base = self.const_f32(256.0);
-        let mut acc: Option<Val> = None;
+        let lanes = coerce_vec_n(v, 4);
+        if lanes == 0 {
+            return err_convert_vec4(&v.ty);
+        }
+        let base = const_lane(self, 256.0);
+        let mut acc = 0u16;
         let mut shift = 1.0f32;
         for i in 0..4 {
-            let component = self.scaled_int(v.lane(i), 127.0, -1.0, 1.0)?;
-            let digit = self.zip(&component, &base, |dst, a, b| Op::FloorMod { dst, a, b })?;
-            let factor = self.const_f32(shift);
-            let term = self.arith(Arith::Mul, &digit, &factor)?;
-            acc = Some(match acc {
-                Some(prev) => self.arith(Arith::Add, &prev, &term)?,
-                None => term,
-            });
+            let component = scaled_int_lane(
+                self,
+                vec_lane(v, lanes, i),
+                127.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                1.0f32.to_bits(),
+            );
+            let digit = alloc_lanes(self, 1);
+            emit_bin(self, LowBin::FloorMod, digit, component, base);
+            let factor = const_lane(self, shift);
+            let term = alloc_lanes(self, 1);
+            emit_bin(self, LowBin::Mul, term, digit, factor);
+            acc = if i == 0 {
+                term
+            } else {
+                let next = alloc_lanes(self, 1);
+                emit_bin(self, LowBin::Add, next, acc, term);
+                next
+            };
             shift *= 256.0;
         }
-        Ok(acc.unwrap_or_else(|| self.const_f32(0.0)).retyped(Ty::INT))
+        int_result(self, acc)
     }
 
     /// `unpackSnorm4x8`: each base-256 digit sign-extends, divides by 127 and clamps to [-1, 1].
@@ -448,14 +905,37 @@ impl Builder {
     // -- Texture sampling -------------------------------------------------------------------
 
     /// Lowers a texture builtin whose sampler binding is `sampler`.
+    #[inline(never)]
     pub fn call_texture(&mut self, name: &str, sampler: u8, kind: SamplerKind, args: &[Val]) -> Result<Val, String> {
+        self.call_texture_impl(name, sampler, kind, args)
+    }
+
+    #[inline(never)]
+    fn call_texture_impl(
+        &mut self,
+        name: &str,
+        sampler: u8,
+        kind: SamplerKind,
+        args: &[Val],
+    ) -> Result<Val, String> {
         if name == "textureSize" {
-            expect_args(name, args, 1)?;
+            expect_args!(name, args, 1);
             return self.texture_size(sampler, kind, &args[0]);
         }
         if kind.is_shadow() {
             return self.call_shadow(name, sampler, kind, args);
         }
+        self.call_texture_sample(name, sampler, kind, args)
+    }
+
+    #[inline(never)]
+    fn call_texture_sample(
+        &mut self,
+        name: &str,
+        sampler: u8,
+        kind: SamplerKind,
+        args: &[Val],
+    ) -> Result<Val, String> {
         let sampled = match kind.shape() {
             SamplerShape::Tex2D => self.call_texture_2d(name, sampler, args)?,
             SamplerShape::Cube => self.call_texture_cube(name, sampler, args)?,
@@ -467,6 +947,7 @@ impl Builder {
     }
 
     /// `textureSize(sampler, lod)`: `ivec2` for 2D and cube kinds, `ivec3` for arrays and 3D.
+    #[inline(never)]
     fn texture_size(&mut self, sampler: u8, kind: SamplerKind, lod: &Val) -> Result<Val, String> {
         if kind.size_dims() == 3 {
             self.texture_size_3d(sampler, lod)
@@ -483,55 +964,55 @@ impl Builder {
                 _ => Err(err_texture_arity(name, args.len())),
             },
             "texture2DProj" | "textureProj" => {
-                expect_args(name, args, 1)?;
+                expect_args!(name, args, 1);
                 let uv = self.projective_uv(&args[0])?;
                 self.sample_2d(sampler, &uv)
             }
             "texture2DProjLod" | "textureProjLod" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let uv = self.projective_uv(&args[0])?;
                 self.sample_2d_lod(sampler, &uv, &args[1])
             }
             "texture2DLod" | "texture2DLodEXT" | "textureLod" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.sample_2d_lod(sampler, &args[0], &args[1])
             }
             "textureGrad" | "texture2DGradEXT" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 self.sample_2d_grad(sampler, &args[0], &args[1], &args[2])
             }
             "textureProjGrad" | "texture2DProjGradEXT" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 let uv = self.projective_uv(&args[0])?;
                 self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
             }
             "textureOffset" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let uv = self.offset_uv(sampler, &args[0], &args[1])?;
                 self.sample_2d(sampler, &uv)
             }
             "textureProjOffset" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let uv = self.projective_uv(&args[0])?;
                 let uv = self.offset_uv(sampler, &uv, &args[1])?;
                 self.sample_2d(sampler, &uv)
             }
             "textureLodOffset" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 let uv = self.offset_uv(sampler, &args[0], &args[2])?;
                 self.sample_2d_lod(sampler, &uv, &args[1])
             }
             "textureGradOffset" => {
-                expect_args(name, args, 4)?;
+                expect_args!(name, args, 4);
                 let uv = self.offset_uv(sampler, &args[0], &args[3])?;
                 self.sample_2d_grad(sampler, &uv, &args[1], &args[2])
             }
             "texelFetch" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.texel_fetch_2d(sampler, &args[0], &args[1])
             }
             "texelFetchOffset" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 let xy = self.coerce(&args[0], &Ty::Vec(Kind::Int, 2))?;
                 let offset = self.coerce(&args[2], &Ty::Vec(Kind::Int, 2))?;
                 let shifted = self.arith(Arith::Add, &xy, &offset)?;
@@ -551,12 +1032,12 @@ impl Builder {
                 _ => Err(err_texture_arity(name, args.len())),
             },
             "textureCubeLod" | "textureCubeLodEXT" | "textureLod" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.sample_cube_lod(sampler, &args[0], &args[1])
             }
             // A cube gradient has no LOD path here; the base level is sampled.
             "textureCubeGradEXT" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 let base = self.constant(Kind::Float, 0.0);
                 self.sample_cube_lod(sampler, &args[0], &base)
             }
@@ -568,24 +1049,24 @@ impl Builder {
     fn call_texture_2d_array(&mut self, name: &str, sampler: u8, args: &[Val]) -> Result<Val, String> {
         match name {
             "texture" | "texture2DArray" => {
-                expect_args(name, args, 1)?;
+                expect_args!(name, args, 1);
                 self.sample_2d_array(sampler, &args[0])
             }
             "textureLod" | "texture2DArrayLod" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.sample_2d_array_lod(sampler, &args[0], &args[1])
             }
             "textureOffset" | "texture2DArrayOffset" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let uvl = self.offset_uvl(sampler, &args[0], &args[1])?;
                 self.sample_2d_array(sampler, &uvl)
             }
             "texelFetch" | "texelFetch2DArray" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.texel_fetch_2d_array(sampler, &args[0], &args[1])
             }
             "texelFetchOffset" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 let xyl = self.coerce(&args[0], &Ty::Vec(Kind::Int, 3))?;
                 let offset = self.coerce(&args[2], &Ty::Vec(Kind::Int, 2))?;
                 let shifted = self.shift_xy(&xyl, &offset)?;
@@ -598,24 +1079,24 @@ impl Builder {
     fn call_texture_3d(&mut self, name: &str, sampler: u8, args: &[Val]) -> Result<Val, String> {
         match name {
             "texture" | "texture3D" => {
-                expect_args(name, args, 1)?;
+                expect_args!(name, args, 1);
                 self.sample_3d(sampler, &args[0])
             }
             "textureLod" | "texture3DLod" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.sample_3d_lod(sampler, &args[0], &args[1])
             }
             "textureOffset" | "texture3DOffset" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let uvw = self.offset_uvw(sampler, &args[0], &args[1])?;
                 self.sample_3d(sampler, &uvw)
             }
             "texelFetch" | "texelFetch3D" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 self.texel_fetch_3d(sampler, &args[0], &args[1])
             }
             "texelFetchOffset" => {
-                expect_args(name, args, 3)?;
+                expect_args!(name, args, 3);
                 let xyz = self.coerce(&args[0], &Ty::Vec(Kind::Int, 3))?;
                 let offset = self.coerce(&args[2], &Ty::Vec(Kind::Int, 3))?;
                 let shifted = self.arith(Arith::Add, &xyz, &offset)?;
@@ -632,21 +1113,21 @@ impl Builder {
         }
         match name {
             "texture" | "texture2D" => {
-                expect_args(name, args, 1)?;
+                expect_args!(name, args, 1);
                 self.sample_2d_shadow(sampler, &args[0])
             }
             "textureProj" | "texture2DProj" => {
-                expect_args(name, args, 1)?;
+                expect_args!(name, args, 1);
                 let p = self.projective_p3(&args[0])?;
                 self.sample_2d_shadow(sampler, &p)
             }
             "textureOffset" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let p = self.offset_p3(sampler, &args[0], &args[1])?;
                 self.sample_2d_shadow(sampler, &p)
             }
             "textureProjOffset" => {
-                expect_args(name, args, 2)?;
+                expect_args!(name, args, 2);
                 let p = self.projective_p3(&args[0])?;
                 let p = self.offset_p3(sampler, &p, &args[1])?;
                 self.sample_2d_shadow(sampler, &p)
@@ -968,23 +1449,80 @@ impl Builder {
     }
 
     fn refract(&mut self, i: &Val, n: &Val, eta: &Val) -> Result<Val, String> {
-        // k = 1 - eta^2 (1 - dot(N, I)^2); k < 0 ? 0 : eta I - (eta dot(N, I) + sqrt(k)) N
-        let d = self.dot(n, i)?;
-        let one = self.const_f32(1.0);
-        let zero = self.const_f32(0.0);
-        let d2 = self.arith(Arith::Mul, &d, &d)?;
-        let s = self.arith(Arith::Sub, &one, &d2)?;
-        let eta2 = self.arith(Arith::Mul, eta, eta)?;
-        let e = self.arith(Arith::Mul, &eta2, &s)?;
-        let k = self.arith(Arith::Sub, &one, &e)?;
-        let sk = self.unary(&k, |dst, src| Op::Sqrt { dst, src });
-        let ed = self.arith(Arith::Mul, eta, &d)?;
-        let f = self.arith(Arith::Add, &ed, &sk)?;
-        let ei = self.arith(Arith::Mul, eta, i)?;
-        let fnv = self.arith(Arith::Mul, &f, n)?;
-        let r = self.arith(Arith::Sub, &ei, &fnv)?;
-        let tir = self.compare(Cmp::Lt, &k, &zero)?;
-        self.select(&tir, &zero, &r)
+        let (i_n, n_n, eta_n) = match (&i.ty, &n.ty, &eta.ty) {
+            (Ty::Vec(Kind::Float, a), Ty::Vec(Kind::Float, b), Ty::Vec(Kind::Float, c)) => (*a, *b, *c),
+            _ => return refract_generic(self, i, n, eta),
+        };
+        let nlanes = unified_lanes(n_n, i_n);
+        if nlanes == 0 {
+            return err_mismatch_float_lanes(n_n, i_n);
+        }
+        let dot3 = nlanes == 3
+            && (if n_n == 3 { n.base() } else { None }).is_some()
+            && (if i_n == 3 { i.base() } else { None }).is_some();
+        let d = if dot3 {
+            let r = alloc_lanes(self, 1);
+            emit_bin(self, LowBin::Dot3, r, n.base().unwrap(), i.base().unwrap());
+            r
+        } else {
+            let r0 = alloc_lanes(self, 1);
+            let a0 = src_lane(Some(n), 0, n_n, 0, nlanes);
+            let b0 = src_lane(Some(i), 0, i_n, 0, nlanes);
+            emit_bin(self, LowBin::Mul, r0, a0, b0);
+            let mut prev = r0;
+            for l in 1..nlanes as usize {
+                let r = alloc_lanes(self, 1);
+                let a = src_lane(Some(n), 0, n_n, l, nlanes);
+                let b = src_lane(Some(i), 0, i_n, l, nlanes);
+                emit_muladd(self, r, a, b, prev);
+                prev = r;
+            }
+            prev
+        };
+        let one = const_lane(self, 1.0);
+        let zero = const_lane(self, 0.0);
+        let d2 = alloc_lanes(self, 1);
+        emit_bin(self, LowBin::Mul, d2, d, d);
+        let s = alloc_lanes(self, 1);
+        emit_bin(self, LowBin::Sub, s, one, d2);
+        let eta2 = alloc_lanes(self, eta_n);
+        emit_bin_src(self, LowBin::Mul, eta2, Some(eta), 0, eta_n, Some(eta), 0, eta_n, eta_n);
+        let e = alloc_lanes(self, eta_n);
+        emit_bin_src(self, LowBin::Mul, e, None, eta2, eta_n, None, s, 1, eta_n);
+        let k = alloc_lanes(self, eta_n);
+        emit_bin_src(self, LowBin::Sub, k, None, one, 1, None, e, eta_n, eta_n);
+        let sk = alloc_lanes(self, eta_n);
+        emit_un_lanes(self, LowUn::Sqrt, sk, k, eta_n);
+        let ed = alloc_lanes(self, eta_n);
+        emit_bin_src(self, LowBin::Mul, ed, Some(eta), 0, eta_n, None, d, 1, eta_n);
+        let f = alloc_lanes(self, eta_n);
+        emit_bin_src(self, LowBin::Add, f, None, ed, eta_n, None, sk, eta_n, eta_n);
+        let ei_n = unified_lanes(eta_n, i_n);
+        if ei_n == 0 {
+            return err_mismatch_float_lanes(eta_n, i_n);
+        }
+        let ei = alloc_lanes(self, ei_n);
+        emit_bin_src(self, LowBin::Mul, ei, Some(eta), 0, eta_n, Some(i), 0, i_n, ei_n);
+        let fnv_n = unified_lanes(eta_n, n_n);
+        if fnv_n == 0 {
+            return err_mismatch_float_lanes(eta_n, n_n);
+        }
+        let fnv = alloc_lanes(self, fnv_n);
+        emit_bin_src(self, LowBin::Mul, fnv, None, f, eta_n, Some(n), 0, n_n, fnv_n);
+        let r_n = unified_lanes(ei_n, fnv_n);
+        if r_n == 0 {
+            return err_mismatch_float_lanes(ei_n, fnv_n);
+        }
+        let r = alloc_lanes(self, r_n);
+        emit_bin_src(self, LowBin::Sub, r, None, ei, ei_n, None, fnv, fnv_n, r_n);
+        let tir = alloc_lanes(self, eta_n);
+        emit_bin_src(self, LowBin::Lt, tir, None, k, eta_n, None, zero, 1, eta_n);
+        let out = alloc_lanes(self, r_n);
+        emit_select_lanes(self, out, tir, eta_n, zero, 1, r, r_n, r_n);
+        if r_n == 1 {
+            return Ok(fresh_scalar(self, out));
+        }
+        join_float_result(self, out, r_n)
     }
 
     #[inline(never)]
@@ -1008,132 +1546,202 @@ impl Builder {
         self.join(&Ty::mat(*cols, *rows), &out)
     }
 
-    fn entry(&self, m: &Val, col: usize, row: usize) -> Val {
-        match &m.ty {
-            Ty::Mat { rows, .. } => m.part(Ty::FLOAT, col * *rows as usize + row),
-            _ => m.clone(),
-        }
-    }
-
-    fn mul(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
-        self.arith(Arith::Mul, a, b)
-    }
-
-    fn sub(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
-        self.arith(Arith::Sub, a, b)
-    }
-
-    fn add(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
-        self.arith(Arith::Add, a, b)
-    }
-
-    fn prod2(&mut self, a: &Val, b: &Val, c: &Val, d: &Val) -> Result<Val, String> {
-        let p = self.mul(a, b)?;
-        let q = self.mul(c, d)?;
-        self.sub(&p, &q)
-    }
-
     fn determinant(&mut self, m: &Val) -> Result<Val, String> {
         match &m.ty {
             Ty::Mat { cols: 2, rows: 2 } => {
-                let (a, b) = (self.entry(m, 0, 0), self.entry(m, 1, 0));
-                let (c, d) = (self.entry(m, 0, 1), self.entry(m, 1, 1));
-                self.prod2(&a, &d, &c, &b)
+                let regs = alloc_lanes(self, 3);
+                let (a, b, c, d) = (m.lane(0), m.lane(2), m.lane(1), m.lane(3));
+                emit_bin(self, LowBin::Mul, regs, a, d);
+                emit_bin(self, LowBin::Mul, regs + 1, c, b);
+                emit_bin(self, LowBin::Sub, regs + 2, regs, regs + 1);
+                Ok(fresh_scalar(self, regs + 2))
             }
             Ty::Mat { cols: 3, rows: 3 } => {
-                let (c0, c1, c2) = (self.column(m, 0), self.column(m, 1), self.column(m, 2));
-                let x = self.cross(&c1, &c2)?;
-                self.dot(&c0, &x)
+                let (c0, c1, c2) = (
+                    (m.lane(0), m.lane(1), m.lane(2)),
+                    (m.lane(3), m.lane(4), m.lane(5)),
+                    (m.lane(6), m.lane(7), m.lane(8)),
+                );
+                let a = contiguous3(self, c1.0, c1.1, c1.2);
+                let b = contiguous3(self, c2.0, c2.1, c2.2);
+                let x = alloc_lanes(self, 3);
+                emit_bin(self, LowBin::Cross3, x, a, b);
+                let contiguous = c0.0.checked_add(1) == Some(c0.1) && c0.0.checked_add(2) == Some(c0.2);
+                let dst = if contiguous {
+                    let dst = alloc_lanes(self, 1);
+                    emit_bin(self, LowBin::Dot3, dst, c0.0, x);
+                    dst
+                } else {
+                    let r0 = alloc_lanes(self, 1);
+                    emit_bin(self, LowBin::Mul, r0, c0.0, x);
+                    let r1 = alloc_lanes(self, 1);
+                    emit_muladd(self, r1, c0.1, x + 1, r0);
+                    let r2 = alloc_lanes(self, 1);
+                    emit_muladd(self, r2, c0.2, x + 2, r1);
+                    r2
+                };
+                Ok(fresh_scalar(self, dst))
             }
             Ty::Mat { cols: 4, rows: 4 } => {
-                let mut e = Vec::with_capacity(16);
-                for c in 0..4 {
-                    for r in 0..4 {
-                        e.push(self.entry(m, c, r));
-                    }
+                let regs = alloc_lanes(self, 47);
+                for (k, pair) in DET4_COEF.iter().enumerate() {
+                    let p = regs + (k as u16) * 3;
+                    let (a, b, c, d) = (
+                        m.lane(pair[0] as usize),
+                        m.lane(pair[1] as usize),
+                        m.lane(pair[2] as usize),
+                        m.lane(pair[3] as usize),
+                    );
+                    emit_bin(self, LowBin::Mul, p, a, b);
+                    emit_bin(self, LowBin::Mul, p + 1, c, d);
+                    emit_bin(self, LowBin::Sub, p + 2, p, p + 1);
                 }
-                let at = |c: usize, r: usize| e[c * 4 + r].clone();
-                let s0 = self.prod2(&at(0, 0), &at(1, 1), &at(1, 0), &at(0, 1))?;
-                let s1 = self.prod2(&at(0, 0), &at(1, 2), &at(1, 0), &at(0, 2))?;
-                let s2 = self.prod2(&at(0, 0), &at(1, 3), &at(1, 0), &at(0, 3))?;
-                let s3 = self.prod2(&at(0, 1), &at(1, 2), &at(1, 1), &at(0, 2))?;
-                let s4 = self.prod2(&at(0, 1), &at(1, 3), &at(1, 1), &at(0, 3))?;
-                let s5 = self.prod2(&at(0, 2), &at(1, 3), &at(1, 2), &at(0, 3))?;
-                let c5 = self.prod2(&at(2, 2), &at(3, 3), &at(3, 2), &at(2, 3))?;
-                let c4 = self.prod2(&at(2, 1), &at(3, 3), &at(3, 1), &at(2, 3))?;
-                let c3 = self.prod2(&at(2, 1), &at(3, 2), &at(3, 1), &at(2, 2))?;
-                let c2 = self.prod2(&at(2, 0), &at(3, 3), &at(3, 0), &at(2, 3))?;
-                let c1 = self.prod2(&at(2, 0), &at(3, 2), &at(3, 0), &at(2, 2))?;
-                let c0 = self.prod2(&at(2, 0), &at(3, 1), &at(3, 0), &at(2, 1))?;
-                let t0 = self.mul(&s0, &c5)?;
-                let t1 = self.mul(&s1, &c4)?;
-                let t2 = self.mul(&s2, &c3)?;
-                let t3 = self.mul(&s3, &c2)?;
-                let t4 = self.mul(&s4, &c1)?;
-                let t5 = self.mul(&s5, &c0)?;
-                let a01 = self.sub(&t0, &t1)?;
-                let a23 = self.add(&a01, &t2)?;
-                let a45 = self.sub(&t3, &t4)?;
-                let a2345 = self.add(&a23, &a45)?;
-                self.add(&a2345, &t5)
+                let t = regs + 36;
+                for i in 0..6u16 {
+                    let s = regs + i * 3 + 2;
+                    let c = regs + (6 + i) * 3 + 2;
+                    emit_bin(self, LowBin::Mul, t + i, s, c);
+                }
+                let (a01, a23, a45, a2345) = (regs + 42, regs + 43, regs + 44, regs + 45);
+                emit_bin(self, LowBin::Sub, a01, t, t + 1);
+                emit_bin(self, LowBin::Add, a23, a01, t + 2);
+                emit_bin(self, LowBin::Sub, a45, t + 3, t + 4);
+                emit_bin(self, LowBin::Add, a2345, a23, a45);
+                emit_bin(self, LowBin::Add, regs + 46, a2345, t + 5);
+                Ok(fresh_scalar(self, regs + 46))
             }
-            ty => Err(err_determinant_ty(ty)),
+            ty => err_determinant_result(ty),
         }
     }
 
     fn inverse(&mut self, m: &Val) -> Result<Val, String> {
         match &m.ty {
             Ty::Mat { cols: 2, rows: 2 } => {
-                let det = self.determinant(m)?;
-                let (a, b) = (self.entry(m, 0, 0), self.entry(m, 1, 0));
-                let (c, d) = (self.entry(m, 0, 1), self.entry(m, 1, 1));
-                let (nb, nc) = (self.neg(&b)?, self.neg(&c)?);
-                let adj = self.join(&Ty::mat(2, 2), &[d, nb, nc, a])?;
-                self.arith(Arith::Div, &adj, &det)
+                let det = alloc_lanes(self, 3);
+                let (a, b, c, d) = (m.lane(0), m.lane(2), m.lane(1), m.lane(3));
+                emit_bin(self, LowBin::Mul, det, a, d);
+                emit_bin(self, LowBin::Mul, det + 1, c, b);
+                emit_bin(self, LowBin::Sub, det + 2, det, det + 1);
+                let nb = alloc_lanes(self, 1);
+                emit_un(self, LowUn::Neg, nb, b);
+                let nc = alloc_lanes(self, 1);
+                emit_un(self, LowUn::Neg, nc, c);
+                let out = alloc_lanes(self, 4);
+                emit_bin(self, LowBin::Div, out, d, det + 2);
+                emit_bin(self, LowBin::Div, out + 1, nb, det + 2);
+                emit_bin(self, LowBin::Div, out + 2, nc, det + 2);
+                emit_bin(self, LowBin::Div, out + 3, a, det + 2);
+                mat2_result(self, out)
             }
             Ty::Mat { cols: 3, rows: 3 } => {
-                // Rows of the inverse are the cross products of column pairs over the determinant.
-                let (c0, c1, c2) = (self.column(m, 0), self.column(m, 1), self.column(m, 2));
-                let r0 = self.cross(&c1, &c2)?;
-                let r1 = self.cross(&c2, &c0)?;
-                let r2 = self.cross(&c0, &c1)?;
-                let det = self.dot(&c0, &r0)?;
-                let rows = self.join(&Ty::mat(3, 3), &[r0, r1, r2])?;
-                let t = self.transpose(&rows)?;
-                self.arith(Arith::Div, &t, &det)
+                let (c0, c1, c2) = (
+                    (m.lane(0), m.lane(1), m.lane(2)),
+                    (m.lane(3), m.lane(4), m.lane(5)),
+                    (m.lane(6), m.lane(7), m.lane(8)),
+                );
+                let a = contiguous3(self, c1.0, c1.1, c1.2);
+                let b = contiguous3(self, c2.0, c2.1, c2.2);
+                let r0 = alloc_lanes(self, 3);
+                emit_bin(self, LowBin::Cross3, r0, a, b);
+                let a = contiguous3(self, c2.0, c2.1, c2.2);
+                let b = contiguous3(self, c0.0, c0.1, c0.2);
+                let r1 = alloc_lanes(self, 3);
+                emit_bin(self, LowBin::Cross3, r1, a, b);
+                let a = contiguous3(self, c0.0, c0.1, c0.2);
+                let b = contiguous3(self, c1.0, c1.1, c1.2);
+                let r2 = alloc_lanes(self, 3);
+                emit_bin(self, LowBin::Cross3, r2, a, b);
+                let contiguous = c0.0.checked_add(1) == Some(c0.1) && c0.0.checked_add(2) == Some(c0.2);
+                let det = if contiguous {
+                    let dst = alloc_lanes(self, 1);
+                    emit_bin(self, LowBin::Dot3, dst, c0.0, r0);
+                    dst
+                } else {
+                    let prev = alloc_lanes(self, 1);
+                    emit_bin(self, LowBin::Mul, prev, c0.0, r0);
+                    let next = alloc_lanes(self, 1);
+                    emit_muladd(self, next, c0.1, r0 + 1, prev);
+                    let last = alloc_lanes(self, 1);
+                    emit_muladd(self, last, c0.2, r0 + 2, next);
+                    last
+                };
+                let out = alloc_lanes(self, 9);
+                for l in 0..9usize {
+                    let k = (l % 3) * 3 + l / 3;
+                    let src = match k / 3 {
+                        0 => r0 + (k % 3) as u16,
+                        1 => r1 + (k % 3) as u16,
+                        _ => r2 + (k % 3) as u16,
+                    };
+                    emit_bin(self, LowBin::Div, out + l as u16, src, det);
+                }
+                mat3_result(self, out)
             }
             Ty::Mat { cols: 4, rows: 4 } => self.inverse4(m),
-            ty => Err(err_inverse_ty(ty)),
+            ty => err_inverse_result(ty),
         }
-    }
-
-    /// `a*b - c*d + e*f` over vectors, one lane op each.
-    #[inline(never)]
-    fn combine3(&mut self, a: &Val, b: &Val, c: &Val, d: &Val, e: &Val, f: &Val) -> Val {
-        let p = self.mul(a, b).unwrap();
-        let q = self.mul(c, d).unwrap();
-        let s = self.sub(&p, &q).unwrap();
-        drop(p);
-        drop(q);
-        let r = self.mul(e, f).unwrap();
-        self.add(&s, &r).unwrap()
     }
 
     /// The adjugate over the determinant, with cofactor columns scaled by the sign pattern.
     #[inline(never)]
     fn inverse4(&mut self, m: &Val) -> Result<Val, String> {
-        let mut pool: Vec<Val> = Vec::with_capacity(52);
-        inv4_entries(self, m, &mut pool);
-        inv4_coefs(self, &mut pool);
-        inv4_join_rows(self, &Ty::vec(4), &mut pool, 0, &INV4_VEC);
-        inv4_join_rows(self, &Ty::vec(4), &mut pool, 16, &INV4_FAC);
-        inv4_sign_src(self, &mut pool);
-        inv4_join_rows(self, &Ty::vec(4), &mut pool, 44, &INV4_SIGN);
-        inv4_combine(self, &mut pool);
-        inv4_sign_mul(self, &mut pool);
-        let det = inv4_det(self, m, &pool);
-        inv4_div(self, &mut pool[48..52], &det);
-        Ok(self.join(&Ty::mat(4, 4), &pool[48..52]).unwrap())
+        let coef = alloc_lanes(self, 54);
+        for (i, pair) in INV4_COEF.iter().enumerate() {
+            let p = coef + (i as u16) * 3;
+            let (a, b, c, d) = (
+                m.lane(pair[0] as usize),
+                m.lane(pair[1] as usize),
+                m.lane(pair[2] as usize),
+                m.lane(pair[3] as usize),
+            );
+            emit_bin(self, LowBin::Mul, p, a, b);
+            emit_bin(self, LowBin::Mul, p + 1, c, d);
+            emit_bin(self, LowBin::Sub, p + 2, p, p + 1);
+        }
+        let one = const_lane(self, 1.0);
+        let neg = const_lane(self, -1.0);
+        let comb = alloc_lanes(self, 80);
+        for (r, row) in INV4_COMBINE.iter().enumerate() {
+            let base = comb + (r as u16) * 20;
+            let (va, fa, vb, fb, vc, fc) = (row[0], row[1], row[2], row[3], row[4], row[5]);
+            for l in 0..4usize {
+                emit_bin(self, LowBin::Mul, base + l as u16, vec4_row_lane(m, va, l), coef_fac_reg(coef, fa, l));
+            }
+            for l in 0..4usize {
+                emit_bin(self, LowBin::Mul, base + 4 + l as u16, vec4_row_lane(m, vb, l), coef_fac_reg(coef, fb, l));
+            }
+            for l in 0..4usize {
+                let l = l as u16;
+                emit_bin(self, LowBin::Sub, base + 8 + l, base + l, base + 4 + l);
+            }
+            for l in 0..4usize {
+                emit_bin(self, LowBin::Mul, base + 12 + l as u16, vec4_row_lane(m, vc, l), coef_fac_reg(coef, fc, l));
+            }
+            for l in 0..4usize {
+                let l = l as u16;
+                emit_bin(self, LowBin::Add, base + 16 + l, base + 8 + l, base + 12 + l);
+            }
+        }
+        let sm = alloc_lanes(self, 16);
+        for i in 0..4u16 {
+            let right = comb + i * 20 + 16;
+            for l in 0..4u16 {
+                let sign = if (i & 1) == 0 {
+                    if (l & 1) == 0 { one } else { neg }
+                } else if (l & 1) == 0 {
+                    neg
+                } else {
+                    one
+                };
+                emit_bin(self, LowBin::Mul, sm + i * 4 + l, right + l, sign);
+            }
+        }
+        let det = alloc_lanes(self, 4);
+        emit_bin(self, LowBin::Mul, det, m.lane(0), sm);
+        emit_muladd(self, det + 1, m.lane(1), sm + 4, det);
+        emit_muladd(self, det + 2, m.lane(2), sm + 8, det + 1);
+        emit_muladd(self, det + 3, m.lane(3), sm + 12, det + 2);
+        inverse4_finish(self, sm, det + 3)
     }
 }
 
@@ -1813,12 +2421,6 @@ const INV4_FAC: [[u8; 4]; 6] = [
     [15, 15, 16, 17],
 ];
 
-/// Each matrix row operand: `m[1][c]` followed by three copies of `m[0][c]`.
-const INV4_VEC: [[u8; 4]; 4] = [[4, 0, 0, 0], [5, 1, 1, 1], [6, 2, 2, 2], [7, 3, 3, 3]];
-
-/// Sign columns `[1, -1, 1, -1]` and `[-1, 1, -1, 1]` over `[1.0, -1.0]`.
-const INV4_SIGN: [[u8; 4]; 2] = [[0, 1, 0, 1], [1, 0, 1, 0]];
-
 /// `(vec_a, fac_a, vec_b, fac_b, vec_c, fac_c)` for each inverse column.
 const INV4_COMBINE: [[u8; 6]; 4] = [
     [1, 0, 2, 1, 3, 2],
@@ -1826,129 +2428,6 @@ const INV4_COMBINE: [[u8; 6]; 4] = [
     [0, 1, 1, 3, 3, 5],
     [0, 2, 1, 4, 2, 5],
 ];
-
-#[inline(never)]
-fn inv4_entries(b: &Builder, m: &Val, pool: &mut Vec<Val>) {
-    for c in 0..4 {
-        for r in 0..4 {
-            pool.push(b.entry(m, c, r));
-        }
-    }
-}
-
-#[inline(never)]
-fn inv4_coefs(b: &mut Builder, pool: &mut Vec<Val>) {
-    for pair in INV4_COEF {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-        let v = {
-            let p = &pool[..16];
-            b.prod2(
-                &p[pair[0] as usize],
-                &p[pair[1] as usize],
-                &p[pair[2] as usize],
-                &p[pair[3] as usize],
-            )
-            .unwrap()
-        };
-        pool.push(v);
-    }
-}
-
-#[inline(never)]
-fn inv4_join_rows(
-    b: &Builder,
-    ty: &Ty,
-    pool: &mut Vec<Val>,
-    base: usize,
-    table: &[[u8; 4]],
-) {
-    let mut parts: Vec<Val> = Vec::with_capacity(4);
-    for row in table {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-        parts.clear();
-        for (pos, &idx) in row.iter().enumerate() {
-            let v = match row[..pos].iter().position(|&x| x == idx) {
-                Some(p) => parts[p].clone(),
-                None => pool[base + idx as usize].clone(),
-            };
-            parts.push(v);
-        }
-        let v = b.join(ty, &parts).unwrap();
-        pool.push(v);
-    }
-}
-
-#[inline(never)]
-fn inv4_sign_src(b: &mut Builder, pool: &mut Vec<Val>) {
-    let one = b.const_f32(1.0);
-    pool.push(one);
-    let neg = b.const_f32(-1.0);
-    pool.push(neg);
-}
-
-#[inline(never)]
-fn inv4_combine(b: &mut Builder, pool: &mut Vec<Val>) {
-    for row in INV4_COMBINE {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-        let v = {
-            let p = &pool[..44];
-            b.combine3(
-                &p[34 + row[0] as usize],
-                &p[38 + row[1] as usize],
-                &p[34 + row[2] as usize],
-                &p[38 + row[3] as usize],
-                &p[34 + row[4] as usize],
-                &p[38 + row[5] as usize],
-            )
-        };
-        pool.push(v);
-    }
-}
-
-#[inline(never)]
-fn inv4_sign_mul(b: &mut Builder, pool: &mut Vec<Val>) {
-    let (left, right) = pool.split_at_mut(48);
-    for i in 0..4 {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-        let v = b.mul(&right[i], &left[46 + (i & 1)]).unwrap();
-        right[i] = v;
-    }
-}
-
-#[inline(never)]
-fn inv4_row0(b: &Builder, pool: &[Val]) -> Val {
-    let mut parts: Vec<Val> = Vec::with_capacity(4);
-    for i in 0..4 {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-        let x = b.swizzle(&pool[48 + i], "x").unwrap();
-        parts.push(x);
-    }
-    b.join(&Ty::vec(4), &parts).unwrap()
-}
-
-#[inline(never)]
-fn inv4_det(b: &mut Builder, m: &Val, pool: &[Val]) -> Val {
-    let row0 = inv4_row0(b, pool);
-    let col0 = b.column(m, 0);
-    b.dot(&col0, &row0).unwrap()
-}
-
-#[inline(never)]
-fn inv4_div(b: &mut Builder, invs: &mut [Val], det: &Val) {
-    for i in 0..4 {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-        let v = b.arith(Arith::Div, &invs[i], det).unwrap();
-        invs[i] = v;
-    }
-}
-
-fn expect_args(name: &str, args: &[Val], count: usize) -> Result<(), String> {
-    if args.len() == count {
-        Ok(())
-    } else {
-        Err(err_exact_arg_count(name, count, args.len()))
-    }
-}
 
 #[cold]
 #[inline(never)]
