@@ -8,7 +8,10 @@ use crate::math::Lane4;
 use crate::shader::ir::MAX_MRT_OUTPUTS;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{i32x4_splat, u64x2, u64x2_extract_lane, v128_or};
+use core::arch::wasm32::{
+    f32x4_add, f32x4_splat, i16x8_narrow_i32x4, i32x4_extract_lane, i32x4_splat, u64x2,
+    u64x2_extract_lane, u8x16_narrow_i16x8, v128_or,
+};
 
 /// Largest supported render-target width or height.
 pub const MAX_TARGET_DIM: u32 = 4096;
@@ -1852,27 +1855,27 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
         self.clean.invalidate_color0();
         self.mark_frame_dirty(region);
         let dst_width = self.width;
+        let dst_height = self.height;
         let src_width = src.width;
         let src_height = src.height;
-        let sx = src_gl_rect[0] as f32;
-        let sy = src_gl_rect[1] as f32;
-        let sw = src_gl_rect[2] as f32;
-        let sh = src_gl_rect[3] as f32;
-        let dx = dst_gl_rect[0] as f32;
-        let dy = dst_gl_rect[1] as f32;
-        let dw = dst_gl_rect[2] as f32;
-        let dh = dst_gl_rect[3] as f32;
         let Some(Some(dst_plane)) =
             self.colors.get_mut(dst_att).map(Option::as_mut)
         else {
             return;
         };
-        if !linear
+        let src_dims = (src_width, src_height);
+        let dst_dims = (dst_width, dst_height);
+        // A linear 1:1 unflipped copy samples exact texel centres, so the row copy is exact.
+        let same_size = src_gl_rect[2] > 0
+            && src_gl_rect[3] > 0
+            && src_gl_rect[2] == dst_gl_rect[2]
+            && src_gl_rect[3] == dst_gl_rect[3];
+        if (!linear || same_size)
             && blit_1to1_rgba8(
                 src_plane,
                 dst_plane,
-                (src_width, src_height),
-                (dst_width, self.height),
+                src_dims,
+                dst_dims,
                 src_gl_rect,
                 dst_gl_rect,
                 region,
@@ -1880,24 +1883,44 @@ fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
         {
             return;
         }
-        let row_stride = dst_width as usize;
-        for py in region.y..region.y + region.h {
-            let gl_y = self.height as f32 - py as f32 - 0.5;
-            let v = (gl_y - dy) / dh;
-            let src_td_y = src_height as f32 - (sy + v * sh);
-            for px in region.x..region.x + region.w {
-                let gl_x = px as f32 + 0.5;
-                let u = (gl_x - dx) / dw;
-                let src_td_x = sx + u * sw;
-                let rgba = if linear {
-                    sample_bilinear(src_plane, src_width, src_height, src_td_x, src_td_y)
+        if let (ColorPlane::Rgba8(src_px), ColorPlane::Rgba8(dst_px)) =
+            (&*src_plane, &mut *dst_plane)
+        {
+            if !src_px.srgb && !dst_px.srgb {
+                if linear {
+                    blit_scaled_rgba8_linear(
+                        src_px.as_bytes(),
+                        &mut dst_px.bytes,
+                        src_dims,
+                        dst_dims,
+                        src_gl_rect,
+                        dst_gl_rect,
+                        region,
+                    );
                 } else {
-                    sample_nearest(src_plane, src_width, src_height, src_td_x, src_td_y)
-                };
-                let idx = py as usize * row_stride + px as usize;
-                dst_plane.write_rgba(idx, rgba, [true; 4]);
+                    blit_scaled_rgba8_nearest(
+                        src_px.as_bytes(),
+                        &mut dst_px.bytes,
+                        src_dims,
+                        dst_dims,
+                        src_gl_rect,
+                        dst_gl_rect,
+                        region,
+                    );
+                }
+                return;
             }
         }
+        blit_color_from_generic(
+            src_plane,
+            dst_plane,
+            src_dims,
+            dst_dims,
+            src_gl_rect,
+            dst_gl_rect,
+            region,
+            linear,
+        );
     }
 
     /// Copies the depth plane from `src` through both GL rects, nearest-sampled and scissored.
@@ -2176,6 +2199,7 @@ pub(crate) fn dst_topdown_region(width: u32, height: u32, gl_rect: [i32; 4]) -> 
 }
 
 /// Copies an unscaled, unflipped RGBA8 rect row by row; false when it does not apply.
+#[inline(never)]
 fn blit_1to1_rgba8(
     src_plane: &ColorPlane,
     dst_plane: &mut ColorPlane,
@@ -2226,6 +2250,278 @@ fn blit_1to1_rgba8(
         dst_row.copy_from_slice(src_row);
     }
     true
+}
+
+/// Generic per-pixel color blit; out of line so the common RGBA8 paths stay small.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_color_from_generic(
+    src_plane: &ColorPlane,
+    dst_plane: &mut ColorPlane,
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    src_gl_rect: [i32; 4],
+    dst_gl_rect: [i32; 4],
+    region: Rect,
+    linear: bool,
+) {
+    let (src_width, src_height) = src_dims;
+    let (dst_width, dst_height) = dst_dims;
+    let sx = src_gl_rect[0] as f32;
+    let sy = src_gl_rect[1] as f32;
+    let sw = src_gl_rect[2] as f32;
+    let sh = src_gl_rect[3] as f32;
+    let dx = dst_gl_rect[0] as f32;
+    let dy = dst_gl_rect[1] as f32;
+    let dw = dst_gl_rect[2] as f32;
+    let dh = dst_gl_rect[3] as f32;
+    let row_stride = dst_width as usize;
+    for py in region.y..region.y + region.h {
+        let gl_y = dst_height as f32 - py as f32 - 0.5;
+        let v = (gl_y - dy) / dh;
+        let src_td_y = src_height as f32 - (sy + v * sh);
+        for px in region.x..region.x + region.w {
+            let gl_x = px as f32 + 0.5;
+            let u = (gl_x - dx) / dw;
+            let src_td_x = sx + u * sw;
+            let rgba = if linear {
+                sample_bilinear(src_plane, src_width, src_height, src_td_x, src_td_y)
+            } else {
+                sample_nearest(src_plane, src_width, src_height, src_td_x, src_td_y)
+            };
+            let idx = py as usize * row_stride + px as usize;
+            dst_plane.write_rgba(idx, rgba, [true; 4]);
+        }
+    }
+}
+
+/// Exact per-column linear source tap `(x0, fx)` matching `sample_bilinear`.
+fn blit_linear_x_taps(
+    region_x: i32,
+    width: i32,
+    sx: f32,
+    dx: f32,
+    sw: f32,
+    dw: f32,
+) -> Vec<(i32, f32)> {
+    (0..width)
+        .map(|i| {
+            let gl_x = (region_x + i) as f32 + 0.5;
+            let cx = sx + ((gl_x - dx) / dw) * sw - 0.5;
+            let x0f = cx.floor();
+            (x0f as i32, cx - x0f)
+        })
+        .collect()
+}
+
+/// Exact per-column source texel matching `sample_nearest`.
+fn blit_nearest_x_taps(
+    region_x: i32,
+    width: i32,
+    sx: f32,
+    dx: f32,
+    sw: f32,
+    dw: f32,
+) -> Vec<i32> {
+    (0..width)
+        .map(|i| {
+            let gl_x = (region_x + i) as f32 + 0.5;
+            (sx + ((gl_x - dx) / dw) * sw).floor() as i32
+        })
+        .collect()
+}
+
+/// One top-down RGBA8 source row as 4-byte pixels, or `None` when `y` is outside the plane.
+fn rgba8_row(
+    bytes: &[u8],
+    width: i32,
+    height: i32,
+    y: i64,
+    stride_bytes: usize,
+) -> Option<&[[u8; 4]]> {
+    if width <= 0 || y < 0 || y >= i64::from(height) {
+        return None;
+    }
+    let start = y as usize * stride_bytes;
+    let row = bytes.get(start..start + stride_bytes)?;
+    Some(row.as_chunks::<4>().0)
+}
+
+/// One source texel with `sample_texel`'s transparent-black out-of-bounds result.
+#[inline(always)]
+fn rgba8_texel(row: Option<&[[u8; 4]]>, x: i64, width: i64) -> [u8; 4] {
+    if x < 0 || x >= width {
+        return [0; 4];
+    }
+    let Some(row) = row else { return [0; 4] };
+    row.get(x as usize).copied().unwrap_or([0; 4])
+}
+
+/// Packs `0..=255` float lanes with `to_u8`'s rounding and saturation.
+#[inline(always)]
+fn pack_u8x4_scaled(c: Lane4) -> [u8; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // Blended bytes stay in `0.5..=255.5`, inside the bounded-trunc exactness range.
+        let rounded = f32x4_add(c.0, f32x4_splat(0.5));
+        let ints = crate::math::trunc_i32_bounded_v128(rounded);
+        let i16s = i16x8_narrow_i32x4(ints, ints);
+        let u8s = u8x16_narrow_i16x8(i16s, i16s);
+        (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        c.to_f32s().map(|v| (v + 0.5) as u8)
+    }
+}
+
+/// Bilinear blend of four `0..=255` RGBA8 texels, matching `sample_bilinear` order.
+#[inline(always)]
+fn bilinear_rgba8(
+    c00: [u8; 4],
+    c10: [u8; 4],
+    c01: [u8; 4],
+    c11: [u8; 4],
+    fx: f32,
+    fy: f32,
+) -> [u8; 4] {
+    let fx = Lane4::splat_f32(fx);
+    let fy = Lane4::splat_f32(fy);
+    let p00 = Lane4::from_u8x4(c00);
+    let p10 = Lane4::from_u8x4(c10);
+    let p01 = Lane4::from_u8x4(c01);
+    let p11 = Lane4::from_u8x4(c11);
+    let top = p00.add(p10.sub(p00).mul(fx));
+    let bottom = p01.add(p11.sub(p01).mul(fx));
+    pack_u8x4_scaled(top.add(bottom.sub(top).mul(fy)))
+}
+
+/// Bilinear RGBA8 blit for non-sRGB planes, hoisting row and column coordinates.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_scaled_rgba8_linear(
+    src: &[u8],
+    dst: &mut [u8],
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    src_gl_rect: [i32; 4],
+    dst_gl_rect: [i32; 4],
+    region: Rect,
+) {
+    let (src_w, src_h) = (src_dims.0 as i32, src_dims.1 as i32);
+    let (dst_w, dst_h) = (dst_dims.0 as i32, dst_dims.1 as i32);
+    let (sx, sy, sw, sh) = (
+        src_gl_rect[0] as f32,
+        src_gl_rect[1] as f32,
+        src_gl_rect[2] as f32,
+        src_gl_rect[3] as f32,
+    );
+    let (dx, dy, dw, dh) = (
+        dst_gl_rect[0] as f32,
+        dst_gl_rect[1] as f32,
+        dst_gl_rect[2] as f32,
+        dst_gl_rect[3] as f32,
+    );
+    let x_taps = blit_linear_x_taps(region.x, region.w, sx, dx, sw, dw);
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let src_w_i = i64::from(src_w);
+    let row_bytes = region.w as usize * 4;
+    for py in region.y..region.y + region.h {
+        let gl_y = dst_h as f32 - py as f32 - 0.5;
+        let cy = src_h as f32 - (sy + ((gl_y - dy) / dh) * sh) - 0.5;
+        let y0f = cy.floor();
+        let fy = cy - y0f;
+        let y0 = y0f as i64;
+        let row0 = rgba8_row(src, src_w, src_h, y0, src_stride);
+        let row1 = rgba8_row(src, src_w, src_h, y0.saturating_add(1), src_stride);
+        let dst_start = py as usize * dst_stride + region.x as usize * 4;
+        let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
+            continue;
+        };
+        let dst_px = dst_row.as_chunks_mut::<4>().0;
+        if let (Some(r0), Some(r1)) = (row0, row1) {
+            for (out, &(x0, fx)) in dst_px.iter_mut().zip(x_taps.iter()) {
+                let (c00, c10, c01, c11) = if x0 >= 0 && x0 < src_w - 1 {
+                    let xi = x0 as usize;
+                    (r0[xi], r0[xi + 1], r1[xi], r1[xi + 1])
+                } else {
+                    (
+                        rgba8_texel(Some(r0), i64::from(x0), src_w_i),
+                        rgba8_texel(Some(r0), i64::from(x0) + 1, src_w_i),
+                        rgba8_texel(Some(r1), i64::from(x0), src_w_i),
+                        rgba8_texel(Some(r1), i64::from(x0) + 1, src_w_i),
+                    )
+                };
+                *out = bilinear_rgba8(c00, c10, c01, c11, fx, fy);
+            }
+        } else {
+            for (out, &(x0, fx)) in dst_px.iter_mut().zip(x_taps.iter()) {
+                let x0 = i64::from(x0);
+                let x1 = x0 + 1;
+                let c00 = rgba8_texel(row0, x0, src_w_i);
+                let c10 = rgba8_texel(row0, x1, src_w_i);
+                let c01 = rgba8_texel(row1, x0, src_w_i);
+                let c11 = rgba8_texel(row1, x1, src_w_i);
+                *out = bilinear_rgba8(c00, c10, c01, c11, fx, fy);
+            }
+        }
+    }
+}
+
+/// Nearest RGBA8 blit for non-sRGB planes, precomputing each output column's source texel.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_scaled_rgba8_nearest(
+    src: &[u8],
+    dst: &mut [u8],
+    src_dims: (u32, u32),
+    dst_dims: (u32, u32),
+    src_gl_rect: [i32; 4],
+    dst_gl_rect: [i32; 4],
+    region: Rect,
+) {
+    let (src_w, src_h) = (src_dims.0 as i32, src_dims.1 as i32);
+    let (dst_w, dst_h) = (dst_dims.0 as i32, dst_dims.1 as i32);
+    let (sx, sy, sw, sh) = (
+        src_gl_rect[0] as f32,
+        src_gl_rect[1] as f32,
+        src_gl_rect[2] as f32,
+        src_gl_rect[3] as f32,
+    );
+    let (dx, dy, dw, dh) = (
+        dst_gl_rect[0] as f32,
+        dst_gl_rect[1] as f32,
+        dst_gl_rect[2] as f32,
+        dst_gl_rect[3] as f32,
+    );
+    let x_taps = blit_nearest_x_taps(region.x, region.w, sx, dx, sw, dw);
+    let src_stride = src_w as usize * 4;
+    let dst_stride = dst_w as usize * 4;
+    let row_bytes = region.w as usize * 4;
+    for py in region.y..region.y + region.h {
+        let gl_y = dst_h as f32 - py as f32 - 0.5;
+        let ty = (src_h as f32 - (sy + ((gl_y - dy) / dh) * sh)).floor() as i64;
+        let row = rgba8_row(src, src_w, src_h, ty, src_stride);
+        let dst_start = py as usize * dst_stride + region.x as usize * 4;
+        let Some(dst_row) = dst.get_mut(dst_start..dst_start + row_bytes) else {
+            continue;
+        };
+        let dst_px = dst_row.as_chunks_mut::<4>().0;
+        match row {
+            Some(src_px) => {
+                for (out, &xi) in dst_px.iter_mut().zip(x_taps.iter()) {
+                    *out = src_px.get(xi as usize).copied().unwrap_or([0; 4]);
+                }
+            }
+            None => {
+                for out in dst_px {
+                    *out = [0; 4];
+                }
+            }
+        }
+    }
 }
 
 /// Clamped top-down destination region of a plane blit; `None` when nothing is copied.
@@ -2372,30 +2668,37 @@ fn copy_rgba8_read_rows(
     pack_skip_rows: usize,
     stride: usize,
 ) {
-    let src_stride = plane_w as usize;
     let x0 = i64::from(x).max(0);
     let x1 = (i64::from(x) + i64::from(w)).min(plane_w);
     let copy_w = (x1 - x0).max(0) as usize;
-    if copy_w == 0 {
+    if copy_w == 0 || plane_w <= 0 || plane_h <= 0 {
         return;
     }
+    // Valid GL rows are those whose top-down row lands in `0..plane_h`.
+    let row_start = (-i64::from(y)).max(0);
+    let row_end = (plane_h - i64::from(y)).min(i64::from(h));
+    if row_start >= row_end {
+        return;
+    }
+    let row_start = row_start as usize;
+    let rows = row_end as usize - row_start;
     let dst_x = (x0 - i64::from(x)) as usize;
     let copy_bytes = copy_w * 4;
-    for row in 0..h as usize {
-        // GL row `y + row` counts up from the bottom, while plane rows count down.
-        let ty_idx = plane_h - 1 - (i64::from(y) + row as i64);
-        if !(0..plane_h).contains(&ty_idx) {
-            continue;
-        }
-        let src_start = (ty_idx as usize * src_stride + x0 as usize) * 4;
-        let dst_start = (pack_skip_rows + row) * stride + (pack_skip_pixels + dst_x) * 4;
-        let (Some(src_row), Some(dst_row)) = (
+    let src_stride = plane_w as usize * 4;
+    let ty_idx = (plane_h - 1 - (i64::from(y) + row_start as i64)) as usize;
+    let mut src_start = ty_idx * src_stride + x0 as usize * 4;
+    let mut dst_start =
+        (pack_skip_rows + row_start) * stride + (pack_skip_pixels + dst_x) * 4;
+    for _ in 0..rows {
+        if let (Some(src_row), Some(dst_row)) = (
             src.get(src_start..src_start + copy_bytes),
             out.get_mut(dst_start..dst_start + copy_bytes),
-        ) else {
-            continue;
-        };
-        dst_row.copy_from_slice(src_row);
+        ) {
+            dst_row.copy_from_slice(src_row);
+        }
+        // Top-down rows run opposite to GL rows, so the source row walks backwards.
+        src_start = src_start.wrapping_sub(src_stride);
+        dst_start += stride;
     }
 }
 
@@ -3052,6 +3355,102 @@ mod tests {
                 actual.primary_rgba8().unwrap(),
                 expected.primary_rgba8().unwrap(),
                 "case {src_rect:?} -> {dst_rect:?} linear {linear}"
+            );
+        }
+    }
+
+    fn seeded_rgba8(width: u32, height: u32) -> RenderTarget {
+        let mut target = RenderTarget::new(width, height, false, false).unwrap();
+        if let Some(ColorPlane::Rgba8(bytes)) = target.colors[0].as_mut() {
+            for (i, px) in bytes.bytes.chunks_exact_mut(4).enumerate() {
+                let k = i as u32;
+                px[0] = (k.wrapping_mul(37) % 256) as u8;
+                px[1] = (k.wrapping_mul(73).wrapping_add(11) % 256) as u8;
+                px[2] = (255 - k.wrapping_mul(29) % 256) as u8;
+                px[3] = (k.wrapping_mul(17).wrapping_add(200) % 256) as u8;
+            }
+        }
+        target
+    }
+
+    fn blit_sized_pair(
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        src_rect: [i32; 4],
+        dst_rect: [i32; 4],
+        linear: bool,
+        scissor: Option<Rect>,
+    ) -> (RenderTarget, RenderTarget) {
+        let src = seeded_rgba8(src_w, src_h);
+        let mut expected = RenderTarget::new(dst_w, dst_h, false, false).unwrap();
+        let mut actual = expected.clone();
+        for target in [&mut expected, &mut actual] {
+            target.clear_color_attachment(0, [0.5, 0.5, 0.5, 1.0], [true; 4], None);
+        }
+        blit_reference(&mut expected, &src, src_rect, dst_rect, linear, scissor);
+        actual.blit_color_from(&src, 0, 0, src_rect, dst_rect, linear, scissor);
+        (actual, expected)
+    }
+
+    fn assert_rgba8_within(actual: &[u8], expected: &[u8], tolerance: u8, context: &str) {
+        assert_eq!(actual.len(), expected.len(), "{context}: length");
+        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a.abs_diff(*e) <= tolerance,
+                "{context}: byte {i} differs: {a} vs {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn blit_scaled_rgba8_fast_paths_match_reference() {
+        let cases = [
+            (4, 3, 8, 6, [0, 0, 4, 3], [0, 0, 8, 6], false, None),
+            (4, 3, 8, 6, [0, 0, 4, 3], [0, 0, 8, 6], true, None),
+            (5, 4, 9, 7, [0, 0, 5, 4], [0, 0, 9, 7], false, None),
+            (5, 4, 9, 7, [0, 0, 5, 4], [0, 0, 9, 7], true, None),
+            (4, 3, 8, 6, [0, 3, 4, -3], [0, 0, 8, 6], false, None),
+            (4, 3, 8, 6, [0, 3, 4, -3], [0, 0, 8, 6], true, None),
+            (4, 3, 8, 6, [0, 0, 4, 3], [0, 6, 8, -6], false, None),
+            (4, 3, 8, 6, [0, 0, 4, 3], [0, 6, 8, -6], true, None),
+            (
+                4,
+                3,
+                8,
+                6,
+                [0, 0, 4, 3],
+                [0, 0, 8, 6],
+                false,
+                Some(Rect { x: 2, y: 1, w: 5, h: 3 }),
+            ),
+            (
+                4,
+                3,
+                8,
+                6,
+                [0, 0, 4, 3],
+                [0, 0, 8, 6],
+                true,
+                Some(Rect { x: 2, y: 1, w: 5, h: 3 }),
+            ),
+            (4, 3, 6, 5, [0, 0, 4, 3], [1, 1, 4, 3], true, None),
+            (4, 3, 4, 3, [0, 0, 4, 3], [2, 0, 4, 3], true, None),
+            (4, 3, 8, 6, [1, 0, 5, 3], [0, 0, 8, 6], true, None),
+            (4, 3, 8, 6, [1, 0, 5, 3], [0, 0, 8, 6], false, None),
+        ];
+        for (sw, sh, dw, dh, src_rect, dst_rect, linear, scissor) in cases {
+            let (actual, expected) =
+                blit_sized_pair(sw, sh, dw, dh, src_rect, dst_rect, linear, scissor);
+            let tolerance = u8::from(linear);
+            assert_rgba8_within(
+                actual.primary_rgba8().unwrap(),
+                expected.primary_rgba8().unwrap(),
+                tolerance,
+                &format!(
+                    "{sw}x{sh}->{dw}x{dh} {src_rect:?}->{dst_rect:?} linear {linear} scissor {scissor:?}"
+                ),
             );
         }
     }
