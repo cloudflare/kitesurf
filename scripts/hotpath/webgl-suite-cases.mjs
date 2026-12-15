@@ -308,7 +308,11 @@ function aquariumState() {
     .uniform1iv(wTex, [1])
     .uniform4fv(wTint, [0.25, 0.45, 0.85, 0.35]);
   execChecked(doc, node, setup.finish());
+  // Reset the previous frame's water pass state so the depth clear works.
   const commands = cmdBuf()
+    .depthMask(true)
+    .enable(GL.DEPTH_TEST)
+    .disable(GL.BLEND)
     .clear(GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT)
     .bindVertexArray(fishVao)
     .useProgram(fishProgram);
@@ -777,6 +781,8 @@ function cubemapReflectState() {
     .uniform3fv(spEye, [0, 0, 0]);
   execChecked(doc, node, setup.finish());
   const cmds = cmdBuf()
+    .depthMask(false)
+    .depthFunc(GL.LEQUAL)
     .useProgram(skyProgram)
     .bindBuffer(GL.ARRAY_BUFFER, cubeVbo)
     .vertexAttribPointer(skyPos, 3, GL.FLOAT, false, 24, 0)
@@ -2021,6 +2027,7 @@ function stencilTileState() {
       .finish(),
   );
   const cmds = cmdBuf()
+    .disable(GL.SCISSOR_TEST)
     .enable(GL.STENCIL_TEST)
     .colorMask(false, false, false, false)
     .stencilFunc(GL.ALWAYS, 1, 0xff)
