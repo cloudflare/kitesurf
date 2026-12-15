@@ -241,6 +241,21 @@ label_flag(
     for case in _CASES
 ]
 
+js_test(
+    name = "remote_webgl_prof",
+    size = "large",
+    args = ["$(rootpath //packages/core/pkg:kitesurf_core_bg.wasm)"],
+    data = [
+        "webgl-cases.mjs",
+        "webgl-helpers.mjs",
+        "webgl-suite-cases.mjs",
+        "//packages/core/pkg:kitesurf_core_bg.wasm",
+        "//packages/core/pkg:wasm_pkg",
+    ],
+    entry_point = "webgl-prof.mjs",
+    tags = ["manual", "no-cache"],
+)
+
 js_binary(
     name = "compare",
     args = ["$(rootpath :workerd_bench)"],
