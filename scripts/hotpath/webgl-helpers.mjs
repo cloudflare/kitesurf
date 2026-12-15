@@ -21,7 +21,9 @@ export const GL = {
   RGBA: 0x1908,
   DEPTH_COMPONENT: 0x1902,
   RGBA8: 0x8058,
+  SRGB8_ALPHA8: 0x8c43,
   RGBA16F: 0x881a,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
   DEPTH_COMPONENT16: 0x81a5,
   DEPTH_COMPONENT24: 0x81a6,
   POINTS: 0x0000,
@@ -145,6 +147,7 @@ export const CMD = {
   ACTIVE_TEXTURE: 54,
   BIND_TEXTURE: 55,
   TEX_PARAMETERI: 56,
+  PIXEL_STOREI: 57,
   TEX_IMAGE_2D: 58,
   TEX_SUB_IMAGE_2D: 59,
   GENERATE_MIPMAP: 61,
@@ -399,6 +402,10 @@ export function cmdBuf() {
       return buf.u8(CMD.TEX_PARAMETERI).u32(target).u32(pname).i32(param);
     },
 
+    pixelStorei(pname, param) {
+      return buf.u8(CMD.PIXEL_STOREI).u32(pname).i32(param);
+    },
+
     texImage2D(target, level, internalFormat, width, height, data, opts = {}) {
       const format = opts.format ?? internalFormat;
       const ty = opts.type ?? GL.UNSIGNED_BYTE;
@@ -540,16 +547,16 @@ export function cmdBuf() {
   return buf;
 }
 
-const GL_HTML =
-  "<!doctype html><style>html,body{margin:0}canvas{display:block;width:800px;height:600px}</style>" +
-  '<canvas id="gl" width="800" height="600"></canvas>';
-
 export const IDENTITY3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
 
 /** @returns {{ doc: object, node: number }} */
 export function glDocument(width, height, opts = {}) {
   const { webgl2 = false, stencil = false } = opts;
-  const doc = new core.DomHandle(GL_HTML, "https://example.test/");
+  const html =
+    `<!doctype html><style>html,body{margin:0}` +
+    `canvas{display:block;width:${width}px;height:${height}px}</style>` +
+    `<canvas id="gl" width="${width}" height="${height}"></canvas>`;
+  const doc = new core.DomHandle(html, "https://example.test/");
   const node = doc.querySelector("#gl");
   check(node > 0, "webgl canvas not found");
   doc.resolveLayout();

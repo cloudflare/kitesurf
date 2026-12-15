@@ -19,6 +19,7 @@ import {
   sphereGeometry,
   uniformLocation,
 } from "./webgl-helpers.mjs";
+import { registerWebglExtraCases } from "./webgl-extra-cases.mjs";
 import { registerWebglSuiteCases } from "./webgl-suite-cases.mjs";
 
 const FLAT_VS = `attribute vec2 a_pos;
@@ -726,4 +727,5 @@ export function registerWebglCases({ run }) {
   );
 
   registerWebglSuiteCases({ runWebgl });
+  registerWebglExtraCases({ runWebgl });
 }
