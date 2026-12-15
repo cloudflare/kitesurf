@@ -110,6 +110,8 @@ _BENCH_DATA = _PLAIN_DATA + [
 ]
 
 _CASES = [
+    "dom.id-attr",
+    "dom.node-info",
     "dom.outer-html-bytes",
     "dom.outer-html-chunks",
     "dom.outer-html-stream",
@@ -118,6 +120,8 @@ _CASES = [
     "dom.query-all",
     "dom.set-text-1k",
     "dom.set-text-64k",
+    "js.boa-desc",
+    "js.bridge-classify",
     "js.dom-read",
     "js.dom-write",
     "js.execution",
@@ -129,6 +133,8 @@ _CASES = [
     "js.str-out-ascii",
     "js.str-out-cjk",
     "js.str-out-latin1",
+    "js.str-out-short",
+    "js.v8-desc",
     "layout.flex",
     "layout.grid",
     "layout.initial",
