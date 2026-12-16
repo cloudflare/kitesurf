@@ -10,7 +10,7 @@ use crate::shader::ir::{TextureSampler, MAX_SAMPLERS};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
     f32x4, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_mul,
-    f32x4_nearest, f32x4_replace_lane, f32x4_splat, i16x8_add, i16x8_mul, i16x8_splat,
+    f32x4_nearest, f32x4_replace_lane, f32x4_splat, i8x16_shuffle, i16x8_add, i16x8_mul, i16x8_splat,
     i16x8_sub, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_gt, i32x4_lt, i32x4_max,
     i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
     i64x2_extract_lane, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_narrow_i32x4,
@@ -6189,6 +6189,22 @@ fn sample_2d_mip_16_divergent(
     true
 }
 
+/// Blends a 16-wide high-level batch over `out` with the per-quad fraction `frac`.
+#[inline(always)]
+fn blend_level_batches_into(out: &mut [Lane16; 4], high: &[Lane16; 4], qm: u8, frac: Lane4) {
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let f = Lane4::splat_f32(lane_f32(frac, q));
+        for c in 0..4 {
+            let a = out[c].0[q];
+            let b = high[c].0[q];
+            out[c].0[q] = a.add(b.sub(a).mul(f));
+        }
+    }
+}
+
 /// Uniform-level arm of [`sample_2d_mip_16`]; false hands the batch to the slow path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -6214,10 +6230,11 @@ fn sample_2d_mip_16_uniform(
     else {
         return false;
     };
-    // One 16-wide low tap, then a per-quad high tap and blend straight into `out`;
-    // same kernels and unfused `a + (b - a) * f`, with no 256-byte scratch array.
+    // Both levels run through the 16-wide kernels, then blend with unfused `a + (b - a) * f`.
     fast_level_quads(&low, filter, u, v, qm, out);
-    blend_fast_quads_over_out(&high, filter, u, v, qm, frac, out);
+    let mut high_out = [Lane16::zero(); 4];
+    fast_level_quads(&high, filter, u, v, qm, &mut high_out);
+    blend_level_batches_into(out, &high_out, qm, frac);
     true
 }
 
@@ -6243,25 +6260,26 @@ fn sample_2d_mip_16(
     let max = levels.len().saturating_sub(1);
     // One rho per active quad, so the LOD vector is built once for the whole batch.
     let mag_rho_sq = state.mag_rho_sq();
+    let (w_f, h_f) = (Lane4::splat_f32(w as f32), Lane4::splat_f32(h as f32));
     let mut magnified = state.min_lod <= 0.0;
     let (mut r0, mut r1, mut r2, mut r3) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
     if qm & 1 != 0 {
-        let r = quad_rho_sq(u.0[0], v.0[0], w, h);
+        let r = quad_rho_sq_scaled(u.0[0], v.0[0], w_f, h_f);
         r0 = r;
         magnified &= r <= mag_rho_sq;
     }
     if qm & 2 != 0 {
-        let r = quad_rho_sq(u.0[1], v.0[1], w, h);
+        let r = quad_rho_sq_scaled(u.0[1], v.0[1], w_f, h_f);
         r1 = r;
         magnified &= r <= mag_rho_sq;
     }
     if qm & 4 != 0 {
-        let r = quad_rho_sq(u.0[2], v.0[2], w, h);
+        let r = quad_rho_sq_scaled(u.0[2], v.0[2], w_f, h_f);
         r2 = r;
         magnified &= r <= mag_rho_sq;
     }
     if qm & 8 != 0 {
-        let r = quad_rho_sq(u.0[3], v.0[3], w, h);
+        let r = quad_rho_sq_scaled(u.0[3], v.0[3], w_f, h_f);
         r3 = r;
         magnified &= r <= mag_rho_sq;
     }
@@ -6283,31 +6301,14 @@ fn sample_2d_mip_16(
         .min(Lane4::splat_f32(f32::MAX));
     let (lo, hi, frac) = mip_levels_4(lod, state.mip_filter, max);
     // `lod <= 0` (or a non-finite one) selects the mag filter, as `sample_levels_quad` does.
-    let mut mag_bits = 0u8;
-    let l0 = lane_f32(lod, 0);
-    if !l0.is_finite() || l0 <= 0.0 {
-        mag_bits |= 1;
-    }
-    let l1 = lane_f32(lod, 1);
-    if !l1.is_finite() || l1 <= 0.0 {
-        mag_bits |= 2;
-    }
-    let l2 = lane_f32(lod, 2);
-    if !l2.is_finite() || l2 <= 0.0 {
-        mag_bits |= 4;
-    }
-    let l3 = lane_f32(lod, 3);
-    if !l3.is_finite() || l3 <= 0.0 {
-        mag_bits |= 8;
-    }
+    let mag_bits = mag_bits_4(lod);
     let first = (qm.trailing_zeros() as usize) & 3;
     let only_filter = mip_filter(mag_bits, first, state);
     let low_level = packed_level_at(lo, first);
     let high_level = packed_level_at(hi, first);
-    let uniform = same_level_plan(qm, 0, mag_bits, lo, hi, only_filter, low_level, high_level, state)
-        && same_level_plan(qm, 1, mag_bits, lo, hi, only_filter, low_level, high_level, state)
-        && same_level_plan(qm, 2, mag_bits, lo, hi, only_filter, low_level, high_level, state)
-        && same_level_plan(qm, 3, mag_bits, lo, hi, only_filter, low_level, high_level, state);
+    let uniform = uniform_mip_plan(
+        qm, lo, hi, mag_bits, first, low_level, high_level, state,
+    );
     if !uniform {
         if !sample_2d_mip_16_divergent(
             kind, levels, state, u, v, qm, lo, hi, mag_bits, frac, out,
@@ -6607,9 +6608,70 @@ fn lane_f32(x: Lane4, q: usize) -> f32 {
 /// Packs four per-quad level indices (`0..32`) into one `u32`, one byte per quad.
 #[inline(always)]
 fn pack_levels4(levels: Lane4) -> u32 {
-    let v = levels.to_f32s();
-    let b = |i: usize| (v[i] as u32) & 0xff;
-    b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // Callers clamp to `0..=max` and zero non-positive lanes, so the trunc is exact.
+        let i = crate::math::trunc_i32_bounded_v128(levels.0);
+        let packed = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(i, i);
+        i32x4_extract_lane::<0>(packed) as u32
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let v = levels.to_f32s();
+        let b = |i: usize| (v[i] as u32) & 0xff;
+        b(0) | (b(1) << 8) | (b(2) << 16) | (b(3) << 24)
+    }
+}
+
+/// `bit q` set when quad `q`'s LOD is non-finite or `<= 0`, selecting the mag filter.
+#[inline(always)]
+fn mag_bits_4(lod: Lane4) -> u8 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let zero = Lane4::zero();
+        lod.le(zero).or(lod.ne(lod)).bitmask() as u8
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let l = lod.to_f32s();
+        let mut bits = 0u8;
+        for q in 0..4 {
+            if !l[q].is_finite() || l[q] <= 0.0 {
+                bits |= 1 << q;
+            }
+        }
+        bits
+    }
+}
+
+/// True when every active quad shares one `(filter, low, high)` mip plan.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn uniform_mip_plan(
+    qm: u8,
+    lo: u32,
+    hi: u32,
+    mag_bits: u8,
+    first: usize,
+    low_level: usize,
+    high_level: usize,
+    state: &SamplerState,
+) -> bool {
+    let filter_ok = state.min_filter == state.mag_filter || {
+        let first_bit = (mag_bits >> (first & 3)) & 1;
+        let expected = if first_bit != 0 { qm } else { 0 };
+        (mag_bits & qm) == expected
+    };
+    let active_bytes = ((qm & 1) as u32)
+        | (((qm >> 1) & 1) as u32) << 8
+        | (((qm >> 2) & 1) as u32) << 16
+        | (((qm >> 3) & 1) as u32) << 24;
+    let byte_mask = active_bytes * 0xff;
+    let low_splat = (low_level as u32) * 0x0101_0101;
+    let high_splat = (high_level as u32) * 0x0101_0101;
+    filter_ok
+        && ((lo ^ low_splat) & byte_mask) == 0
+        && ((hi ^ high_splat) & byte_mask) == 0
 }
 
 /// Extracts quad `q`'s level index from the packed four-byte form.
@@ -6726,14 +6788,13 @@ fn mip_levels_4(lod: Lane4, mip: MipFilterMode, max: usize) -> (u32, u32, Lane4)
     let top = Lane4::splat_f32(max as f32);
     // Non-finite and non-positive LODs select level 0, as `mip_levels` does.
     let positive = lod.gt(zero);
-    let l = lod.max(zero).min(top);
+    let l = Lane4::select(positive, lod.max(zero).min(top), zero);
     let (lo, hi, frac) = match mip {
         MipFilterMode::None => (zero, zero, zero),
         MipFilterMode::Nearest => {
             let t = l.trunc();
             let bump = l.sub(t).ge(Lane4::splat_f32(0.5));
             let idx = t.add(Lane4::select(bump, one, zero)).min(top);
-            let idx = Lane4::select(positive, idx, zero);
             (idx, idx, zero)
         }
         MipFilterMode::Linear => {
@@ -6742,7 +6803,6 @@ fn mip_levels_4(lod: Lane4, mip: MipFilterMode, max: usize) -> (u32, u32, Lane4)
             (lo, hi, l.sub(lo))
         }
     };
-    // `as usize` saturates, so a NaN lane (a NaN rho) lands on level 0 like `mip_levels`.
     (pack_levels4(lo), pack_levels4(hi), frac)
 }
 
@@ -7604,27 +7664,48 @@ fn fast_log2_f32(x: f32) -> f32 {
 
 /// The two texel-space `rho` terms of one 2x2 quad, as `quad_lod_uniform` reduces them.
 #[inline(always)]
-fn quad_rho_terms(u: Lane4, v: Lane4, width: u32, height: u32) -> (Lane4, Lane4) {
-    let w = Lane4::splat_f32(width as f32);
-    let h = Lane4::splat_f32(height as f32);
-    let dux = u.dfdx().mul(w);
-    let duy = u.dfdy().mul(w);
-    let dvx = v.dfdx().mul(h);
-    let dvy = v.dfdy().mul(h);
+fn quad_rho_terms(u: Lane4, v: Lane4, width: Lane4, height: Lane4) -> (Lane4, Lane4) {
+    let dux = u.dfdx().mul(width);
+    let duy = u.dfdy().mul(width);
+    let dvx = v.dfdx().mul(height);
+    let dvy = v.dfdy().mul(height);
     let rho_x = dux.mul(dux).add(dvx.mul(dvx));
     let rho_y = duy.mul(duy).add(dvy.mul(dvy));
     (rho_x, rho_y)
 }
 
+/// Largest texel-space `rho` of one 2x2 quad with pre-splatted axis sizes.
+#[inline(always)]
+fn quad_rho_sq_scaled(u: Lane4, v: Lane4, width: Lane4, height: Lane4) -> f32 {
+    let (rho_x, rho_y) = quad_rho_terms(u, v, width, height);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // Lanes 0/2 of `rho_x` and 0/1 of `rho_y` are the four rho terms.
+        let terms = Lane4(i32x4_shuffle::<0, 2, 4, 5>(rho_x.0, rho_y.0));
+        let pair = Lane4(i32x4_shuffle::<1, 0, 3, 2>(terms.0, terms.0));
+        let m = terms.max(pair);
+        let m2 = Lane4(i32x4_shuffle::<2, 3, 0, 1>(m.0, m.0));
+        f32x4_extract_lane::<0>(m.max(m2).0)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        // Lanes 0/2 of `rho_x` and 0/1 of `rho_y` are the four rho terms; the same
+        // `f32::max` reduction keeps NaN handling identical to the scalar form.
+        let rx = rho_x.to_f32s();
+        let ry = rho_y.to_f32s();
+        rx[0].max(rx[2]).max(ry[0]).max(ry[1])
+    }
+}
+
 /// Largest texel-space `rho` of one 2x2 quad, the scalar reduction `quad_lod_uniform` uses.
 #[inline(always)]
 fn quad_rho_sq(u: Lane4, v: Lane4, width: u32, height: u32) -> f32 {
-    let (rho_x, rho_y) = quad_rho_terms(u, v, width, height);
-    // Lanes 0/2 of `rho_x` and 0/1 of `rho_y` are the four rho terms; the same
-    // `f32::max` reduction keeps NaN handling identical to the scalar form.
-    let rx = rho_x.to_f32s();
-    let ry = rho_y.to_f32s();
-    rx[0].max(rx[2]).max(ry[0]).max(ry[1])
+    quad_rho_sq_scaled(
+        u,
+        v,
+        Lane4::splat_f32(width as f32),
+        Lane4::splat_f32(height as f32),
+    )
 }
 
 /// One LOD for the whole 2x2 quad: `0.5 * log2` of the largest texel-space rho in it.
@@ -10470,9 +10551,10 @@ fn row_taps(
     x: QuadAxis,
     y: QuadAxis,
 ) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
-    // Every tap is inside the level, and a short slice zero-fills the missing one exactly as
-    // `fetch_u8_lane` does, so no gather needs a panic path.
-    let texel = |index: usize| u32::from_le_bytes(pixels.get(index).copied().unwrap_or([0; 4]));
+    // Callers slice the exact non-empty `w * h` texels, so every tap is inside the level.
+    // Clamping to the last index gives LLVM a local bound proof without a zero-fill branch.
+    let last = pixels.len() - 1;
+    let texel = |index: usize| u32::from_le_bytes(pixels[index.min(last)]);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         // Rows and offsets stay in `v128`, mirroring `masked_taps`: two multiplies and two
@@ -11083,27 +11165,6 @@ fn blend_quad_over_out(
     let a = quad_color(out, q);
     fast_level_color_into(high, filter, u.0[q], v.0[q], out, q);
     write_lerp_into(out, q, a, quad_color(out, q), f);
-}
-
-/// Blends the high level into every active quad of a 16-wide batch over `out`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn blend_fast_quads_over_out(
-    high: &FastLevel<'_>,
-    filter: FilterMode,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    frac: Lane4,
-    out: &mut [Lane16; 4],
-) {
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let f = Lane4::splat_f32(lane_f32(frac, q));
-        blend_quad_over_out(high, filter, u, v, q, f, out);
-    }
 }
 
 /// Blends the high level into every active quad of an explicit-LOD batch.
@@ -11844,6 +11905,18 @@ fn x_taps_uniform(x0: v128, x1: v128) -> bool {
     Lane4(i32x4_eq(diff, i32x4_splat(0))).mask_all()
 }
 
+/// True when the top and bottom lanes of both X tap vectors match.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn x_pairs_uniform(x0: v128, x1: v128) -> bool {
+    let a0 = i32x4_shuffle::<0, 1, 0, 1>(x0, x0);
+    let b0 = i32x4_shuffle::<2, 3, 2, 3>(x0, x0);
+    let a1 = i32x4_shuffle::<0, 1, 0, 1>(x1, x1);
+    let b1 = i32x4_shuffle::<2, 3, 2, 3>(x1, x1);
+    let diff = v128_or(v128_xor(a0, b0), v128_xor(a1, b1));
+    Lane4(i32x4_eq(diff, i32x4_splat(0))).mask_all()
+}
+
 /// Gathers the four corner words of one quad from pre-shifted row bases and X taps.
 /// Uniform X taps share each corner across lanes, so magnified strips gather 4 or 8
 /// texels instead of 16.
@@ -12447,6 +12520,66 @@ fn fast_taps_npot_pair<const XK: u8, const YK: u8>(
     Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
 }
 
+/// Bilinear taps for one mirrored axis, with the power-of-two rule fixed at compile time.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn mirror_axis_taps<const POT: bool>(size: i32, c: Lane4) -> Option<QuadAxis> {
+    let half = Lane4::splat_f32(0.5);
+    let size_f = Lane4::splat_f32(size as f32);
+    if POT {
+        if !c.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
+            return None;
+        }
+        let p = c.floor();
+        let f = c.sub(p);
+        let bit = v128_and(crate::math::trunc_i32_bounded_v128(p.0), i32x4_splat(1));
+        let odd = Lane4(i32x4_ne(bit, i32x4_splat(0)));
+        let one = Lane4::splat_f32(1.0);
+        let mirrored = Lane4::select(odd, one.sub(f), f);
+        let x = mirrored.mul(size_f).sub(half);
+        let fl = x.floor();
+        if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
+            return None;
+        }
+        let bound = size - 1;
+        let i0 = crate::math::trunc_i32_bounded_v128(fl.0);
+        let i1 = i32x4_add(i0, i32x4_splat(1));
+        Some((mirror_taps(i0, bound), mirror_taps(i1, bound), x.sub(fl)))
+    } else {
+        let x = c.mul(size_f).sub(half);
+        TapRule { kind: TapKind::NpotMirror, bound: size }.npot_mirror_taps(x)
+    }
+}
+
+/// Four-quad NPOT linear batch for two mirrored axes; false past the fast tap range.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_u8_linear_npot_4quads_mirror2<const XPOT: bool, const YPOT: bool>(
+    pix: &[[u8; 4]],
+    x_size: i32,
+    y_size: i32,
+    row: usize,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let (Some(x), Some(y)) = (
+            mirror_axis_taps::<XPOT>(x_size, u.0[q]),
+            mirror_axis_taps::<YPOT>(y_size, v.0[q]),
+        ) else {
+            return false;
+        };
+        blend_quad_npot_into(out, q, pix, row, x, y);
+    }
+    true
+}
+
 /// Four-quad NPOT linear batch for non-mirrored wraps; false past the fast tap range.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
@@ -12487,6 +12620,31 @@ fn sample_u8_linear_npot_4quads(
         sample_u8_linear_npot_4quads_short(pixels, w, h, ws, wt, u, v, qm, out);
         return;
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let (AxisWrap::Mirror(xn), AxisWrap::Mirror(yn)) = (ws, wt) {
+        let row = w as usize;
+        let xp = (xn as u32).is_power_of_two();
+        let yp = (yn as u32).is_power_of_two();
+        let ok = match (xp, yp) {
+            (true, true) => sample_u8_linear_npot_4quads_mirror2::<true, true>(
+                pix, xn, yn, row, u, v, qm, out,
+            ),
+            (true, false) => sample_u8_linear_npot_4quads_mirror2::<true, false>(
+                pix, xn, yn, row, u, v, qm, out,
+            ),
+            (false, true) => sample_u8_linear_npot_4quads_mirror2::<false, true>(
+                pix, xn, yn, row, u, v, qm, out,
+            ),
+            (false, false) => sample_u8_linear_npot_4quads_mirror2::<false, false>(
+                pix, xn, yn, row, u, v, qm, out,
+            ),
+        };
+        if ok {
+            return;
+        }
+        sample_u8_linear_npot_4quads_short(pixels, w, h, ws, wt, u, v, qm, out);
+        return;
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if let (Some((xk, xb)), Some((yk, yb))) = (plain_npot_rule(ws), plain_npot_rule(wt)) {
         let row = w as usize;
@@ -12889,6 +13047,45 @@ fn srgb_linear_lane_npot(
     )
 }
 
+/// POT sRGB quad whose top and bottom lanes share X taps and whose rows are uniform;
+/// decodes each column's four corners once and blends both lanes of that column.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn srgb_linear_pot_two_columns(
+    pixels: &[[u8; 4]],
+    mask: usize,
+    r0: usize,
+    r1: usize,
+    x0: v128,
+    x1: v128,
+    fx: Lane4,
+    fy: Lane4,
+) -> [Lane4; 4] {
+    let (xa0, xa1) = (tap_lane::<0>(x0), tap_lane::<0>(x1));
+    let (xb0, xb1) = (tap_lane::<1>(x0), tap_lane::<1>(x1));
+    let left = (
+        srgb_u8_to_lane4(pixels[(r0 | xa0) & mask]),
+        srgb_u8_to_lane4(pixels[(r0 | xa1) & mask]),
+        srgb_u8_to_lane4(pixels[(r1 | xa0) & mask]),
+        srgb_u8_to_lane4(pixels[(r1 | xa1) & mask]),
+    );
+    let lane0 = srgb_blend_corners::<0>(left.0, left.1, left.2, left.3, fx, fy);
+    let lane2 = srgb_blend_corners::<2>(left.0, left.1, left.2, left.3, fx, fy);
+    let right = (
+        srgb_u8_to_lane4(pixels[(r0 | xb0) & mask]),
+        srgb_u8_to_lane4(pixels[(r0 | xb1) & mask]),
+        srgb_u8_to_lane4(pixels[(r1 | xb0) & mask]),
+        srgb_u8_to_lane4(pixels[(r1 | xb1) & mask]),
+    );
+    Lane4::transpose4([
+        lane0,
+        srgb_blend_corners::<1>(right.0, right.1, right.2, right.3, fx, fy),
+        lane2,
+        srgb_blend_corners::<3>(right.0, right.1, right.2, right.3, fx, fy),
+    ])
+}
+
 /// Bilinear sRGB blend of one POT quad from its resolved axis taps.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -12923,8 +13120,9 @@ fn srgb_linear_pot_color(level: &SrgbLevel<'_>, x: QuadAxis, y: QuadAxis) -> [La
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         // Magnified quads share corner texels across lanes; decode each shared corner once.
+        let rows_same = rows_uniform(y.0, y.1);
         if x_taps_uniform(x.0, x.1) {
-            if rows_uniform(y.0, y.1) {
+            if rows_same {
                 let c00 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i00) & mask]);
                 let c10 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i10) & mask]);
                 let c01 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i01) & mask]);
@@ -12954,6 +13152,12 @@ fn srgb_linear_pot_color(level: &SrgbLevel<'_>, x: QuadAxis, y: QuadAxis) -> [La
                 srgb_blend_corners::<2>(bot.0, bot.1, bot.2, bot.3, fx, fy),
                 srgb_blend_corners::<3>(bot.0, bot.1, bot.2, bot.3, fx, fy),
             ]);
+        }
+        if rows_same && x_pairs_uniform(x.0, x.1) {
+            let (r0, r1) = (tap_lane::<0>(y.0) << shift, tap_lane::<0>(y.1) << shift);
+            return srgb_linear_pot_two_columns(
+                pixels, mask, r0, r1, x.0, x.1, fx, fy,
+            );
         }
     }
     Lane4::transpose4([
@@ -13379,25 +13583,26 @@ fn sample_2d_mip_srgb_16(
     let max = levels.len().saturating_sub(1);
     // One rho per active quad, so the LOD vector is built once for the whole batch.
     let mag_rho_sq = state.mag_rho_sq();
+    let (w_f, h_f) = (Lane4::splat_f32(w as f32), Lane4::splat_f32(h as f32));
     let mut magnified = state.min_lod <= 0.0;
     let (mut r0, mut r1, mut r2, mut r3) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
     if qm & 1 != 0 {
-        let r = quad_rho_sq(u.0[0], v.0[0], w, h);
+        let r = quad_rho_sq_scaled(u.0[0], v.0[0], w_f, h_f);
         r0 = r;
         magnified &= r <= mag_rho_sq;
     }
     if qm & 2 != 0 {
-        let r = quad_rho_sq(u.0[1], v.0[1], w, h);
+        let r = quad_rho_sq_scaled(u.0[1], v.0[1], w_f, h_f);
         r1 = r;
         magnified &= r <= mag_rho_sq;
     }
     if qm & 4 != 0 {
-        let r = quad_rho_sq(u.0[2], v.0[2], w, h);
+        let r = quad_rho_sq_scaled(u.0[2], v.0[2], w_f, h_f);
         r2 = r;
         magnified &= r <= mag_rho_sq;
     }
     if qm & 8 != 0 {
-        let r = quad_rho_sq(u.0[3], v.0[3], w, h);
+        let r = quad_rho_sq_scaled(u.0[3], v.0[3], w_f, h_f);
         r3 = r;
         magnified &= r <= mag_rho_sq;
     }
@@ -13417,31 +13622,14 @@ fn sample_2d_mip_srgb_16(
         .min(Lane4::splat_f32(f32::MAX));
     let (lo, hi, frac) = mip_levels_4(lod, state.mip_filter, max);
     // `lod <= 0` (or a non-finite one) selects the mag filter, as `sample_levels_quad` does.
-    let mut mag_bits = 0u8;
-    let l0 = lane_f32(lod, 0);
-    if !l0.is_finite() || l0 <= 0.0 {
-        mag_bits |= 1;
-    }
-    let l1 = lane_f32(lod, 1);
-    if !l1.is_finite() || l1 <= 0.0 {
-        mag_bits |= 2;
-    }
-    let l2 = lane_f32(lod, 2);
-    if !l2.is_finite() || l2 <= 0.0 {
-        mag_bits |= 4;
-    }
-    let l3 = lane_f32(lod, 3);
-    if !l3.is_finite() || l3 <= 0.0 {
-        mag_bits |= 8;
-    }
+    let mag_bits = mag_bits_4(lod);
     let first = (qm.trailing_zeros() as usize) & 3;
     let only_filter = mip_filter(mag_bits, first, state);
     let low_level = packed_level_at(lo, first);
     let high_level = packed_level_at(hi, first);
-    let uniform = same_level_plan(qm, 0, mag_bits, lo, hi, only_filter, low_level, high_level, state)
-        && same_level_plan(qm, 1, mag_bits, lo, hi, only_filter, low_level, high_level, state)
-        && same_level_plan(qm, 2, mag_bits, lo, hi, only_filter, low_level, high_level, state)
-        && same_level_plan(qm, 3, mag_bits, lo, hi, only_filter, low_level, high_level, state);
+    let uniform = uniform_mip_plan(
+        qm, lo, hi, mag_bits, first, low_level, high_level, state,
+    );
     if !uniform {
         return sample_2d_mip_srgb_16_divergent(
             levels, state, u, v, qm, lo, hi, mag_bits, frac, out,
@@ -13458,15 +13646,9 @@ fn sample_2d_mip_srgb_16(
         return false;
     };
     sample_srgb_level_4quads(&low, only_filter, u, v, qm, out);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let f = Lane4::splat_f32(lane_f32(frac, q));
-        let a = quad_color(out, q);
-        srgb_level_quad_into(&high, only_filter, u.0[q], v.0[q], out, q);
-        write_lerp_into_self(out, q, a, f);
-    }
+    let mut high_out = [Lane16::zero(); 4];
+    sample_srgb_level_4quads(&high, only_filter, u, v, qm, &mut high_out);
+    blend_level_batches_into(out, &high_out, qm, frac);
     true
 }
 
