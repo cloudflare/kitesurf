@@ -246,30 +246,13 @@ fn row_range_mask(lo: usize, hi: usize) -> u32 {
 /// Tile-local rows touched by quad lanes in `qm`, tolerating an out-of-tile first row.
 #[inline(always)]
 fn quad_row_mask(py0: i32, tile_y: i32, qm: u32) -> u32 {
-    let mut rows = 0u32;
-    if qm & 0b0011 != 0 {
-        let r = py0 - tile_y;
-        if (r as u32) < TILE_SIZE as u32 {
-            rows |= 1u32 << r;
-        }
-    }
-    if qm & 0b1100 != 0 {
-        let r = py0 + 1 - tile_y;
-        if (r as u32) < TILE_SIZE as u32 {
-            rows |= 1u32 << r;
-        }
-    }
-    rows
-}
-
-/// Tile-local index of quad lane `lane`, clamping inactive lanes to stay in the tile.
-#[inline(always)]
-fn quad_lane_index(px0: i32, py0: i32, tile: Rect, lane: usize) -> usize {
-    let x1 = tile.x + TILE_SIZE - 1;
-    let y1 = tile.y + TILE_SIZE - 1;
-    let px = (px0 + (lane as i32 & 1)).max(tile.x).min(x1);
-    let py = (py0 + (lane as i32 >> 1)).max(tile.y).min(y1);
-    ((py - tile.y) as usize * TILE_STRIDE + (px - tile.x) as usize) & TILE_MASK
+    let r0 = (py0 - tile_y) as u32;
+    let r1 = r0.wrapping_add(1);
+    let b0 = u32::from(r0 < TILE_SIZE as u32) << (r0 & 31);
+    let b1 = u32::from(r1 < TILE_SIZE as u32) << (r1 & 31);
+    let m0 = 0u32.wrapping_sub(u32::from(qm & 0b0011 != 0));
+    let m1 = 0u32.wrapping_sub(u32::from(qm & 0b1100 != 0));
+    (b0 & m0) | (b1 & m1)
 }
 
 /// One lane of a quad vector, selected without a dynamically indexed array.
@@ -482,16 +465,10 @@ fn pack_rgba8_quad(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
     ]
 }
 
-/// Four SOA channel quads as interleaved RGBA8 pixels with `alpha_or` forced into each word.
+/// Four SOA channel quads as packed RGBA8 words with `alpha_or` forced into each word.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn pack_rgba8_quad_or(
-    r: Lane4,
-    g: Lane4,
-    b: Lane4,
-    a: Lane4,
-    alpha_or: u32,
-) -> [[u8; 4]; 4] {
+fn pack_rgba8_quad_or_words(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u32) -> [u32; 4] {
     #[cfg(target_feature = "relaxed-simd")]
     let px = v128_or(
         v128_or(pack_u8_lanes(r), i32x4_shl(pack_u8_lanes(g), 8)),
@@ -506,29 +483,35 @@ fn pack_rgba8_quad_or(
     };
     let px = v128_or(px, i32x4_splat(alpha_or as i32));
     [
-        (i32x4_extract_lane::<0>(px) as u32).to_le_bytes(),
-        (i32x4_extract_lane::<1>(px) as u32).to_le_bytes(),
-        (i32x4_extract_lane::<2>(px) as u32).to_le_bytes(),
-        (i32x4_extract_lane::<3>(px) as u32).to_le_bytes(),
+        i32x4_extract_lane::<0>(px) as u32,
+        i32x4_extract_lane::<1>(px) as u32,
+        i32x4_extract_lane::<2>(px) as u32,
+        i32x4_extract_lane::<3>(px) as u32,
+    ]
+}
+
+/// Four SOA channel quads as packed RGBA8 words with `alpha_or` forced into each word.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn pack_rgba8_quad_or_words(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u32) -> [u32; 4] {
+    let [p0, p1, p2, p3] = pack_rgba8_quad(r, g, b, a);
+    [
+        u32::from_le_bytes(or_packed_px(p0, alpha_or)),
+        u32::from_le_bytes(or_packed_px(p1, alpha_or)),
+        u32::from_le_bytes(or_packed_px(p2, alpha_or)),
+        u32::from_le_bytes(or_packed_px(p3, alpha_or)),
     ]
 }
 
 /// Four SOA channel quads as interleaved RGBA8 pixels with `alpha_or` forced into each word.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn pack_rgba8_quad_or(
-    r: Lane4,
-    g: Lane4,
-    b: Lane4,
-    a: Lane4,
-    alpha_or: u32,
-) -> [[u8; 4]; 4] {
-    let [p0, p1, p2, p3] = pack_rgba8_quad(r, g, b, a);
+fn pack_rgba8_quad_or(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u32) -> [[u8; 4]; 4] {
+    let w = pack_rgba8_quad_or_words(r, g, b, a, alpha_or);
     [
-        or_packed_px(p0, alpha_or),
-        or_packed_px(p1, alpha_or),
-        or_packed_px(p2, alpha_or),
-        or_packed_px(p3, alpha_or),
+        w[0].to_le_bytes(),
+        w[1].to_le_bytes(),
+        w[2].to_le_bytes(),
+        w[3].to_le_bytes(),
     ]
 }
 
@@ -1239,7 +1222,7 @@ struct Batch {
     /// Tile-local rows any queued fine quad writes, accumulated as quads are queued.
     rows: u32,
     /// `[qx, qy]` origin of each queued VRS quad.
-    vrs_pos: [[i32; 2]; VRS_QUADS],
+    vrs_pos: [u64; VRS_QUADS],
     /// Low byte: covered pixels of each quad (bit `i` is pixel `i` of the 2x2 block).
     /// High byte: pixels that passed the per-pixel early-Z test.
     vrs_mask: [u16; VRS_QUADS],
@@ -1315,7 +1298,7 @@ impl Default for Batch {
             vrs_quads: 0,
             vrs_rows: 0,
             rows: 0,
-            vrs_pos: [[0; 2]; VRS_QUADS],
+            vrs_pos: [0; VRS_QUADS],
             vrs_mask: [0; VRS_QUADS],
             vrs_depth: [Lane4::zero(); VRS_QUADS],
             vrs_c1: [0.0; 4],
@@ -1382,8 +1365,20 @@ impl Batch {
         let queued = self.vrs_quads.min(VRS_QUADS);
         self.vrs_pos[..queued]
             .iter()
-            .any(|&[x, y]| x == qx && y == qy)
+            .any(|&p| unpack_vrs_origin(p) == [qx, qy])
     }
+}
+
+/// Packs one VRS quad origin into a single word: `qx` low, `qy` high.
+#[inline(always)]
+fn pack_vrs_origin(qx: i32, qy: i32) -> u64 {
+    u64::from(qx as u32) | (u64::from(qy as u32) << 32)
+}
+
+/// Splits a packed VRS quad origin back into `[qx, qy]`.
+#[inline(always)]
+fn unpack_vrs_origin(p: u64) -> [i32; 2] {
+    [p as u32 as i32, (p >> 32) as u32 as i32]
 }
 
 /// Packs a quad origin into one exact key: `qx` in the high half, `qy` in the low half.
@@ -1856,7 +1851,7 @@ fn flush_vrs_opaque(
         if m == 0 {
             continue;
         }
-        let [px0, py0] = batch.vrs_pos[q];
+        let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
         let at1 = (at0 + 1) & TILE_MASK;
         let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
@@ -1951,7 +1946,7 @@ fn flush_vrs_blend(
         if m == 0 {
             continue;
         }
-        let [px0, py0] = batch.vrs_pos[q];
+        let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
         let at1 = (at0 + 1) & TILE_MASK;
         let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
@@ -2330,7 +2325,7 @@ impl Rasterizer {
                 vrs_quads: 0,
                 vrs_rows: 0,
                 rows: 0,
-                vrs_pos: [[0; 2]; VRS_QUADS],
+                vrs_pos: [0; VRS_QUADS],
                 vrs_mask: [0; VRS_QUADS],
                 vrs_depth: [Lane4::zero(); VRS_QUADS],
                 vrs_c1: [0.0; 4],
@@ -2847,10 +2842,6 @@ impl Rasterizer {
         }
         let mut quad_budget = self.max_point_line_quads;
         let truncated = match mode {
-            PrimitiveMode::Points => raster.draw_points(vertices, stride, &mut quad_budget),
-            PrimitiveMode::Lines | PrimitiveMode::LineStrip | PrimitiveMode::LineLoop => {
-                raster.draw_lines(mode, vertices, stride, &mut quad_budget)
-            }
             PrimitiveMode::Triangles
             | PrimitiveMode::TriangleStrip
             | PrimitiveMode::TriangleFan => {
@@ -2864,6 +2855,10 @@ impl Rasterizer {
                     self.direct_affine_quads = raster.direct_affine_quads;
                 }
                 false
+            }
+            _ => {
+                let code = usize::from(!matches!(mode, PrimitiveMode::Points));
+                POINT_LINE_DRAW[code](&mut raster, mode, vertices, stride, &mut quad_budget)
             }
         };
         #[cfg(test)]
@@ -5885,6 +5880,245 @@ fn untested_covered_full(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) {
 /// `0` = covered affine box, `1` = full covered tile.
 const UNTESTED_COVERED: [UntestedCoveredFn; 2] = [untested_covered_affine, untested_covered_full];
 
+/// Runtime-indexed early-Z span dispatch: bit 2 `LEQUAL`, bit 1 VRS, bit 0 covered.
+/// Each loop keeps its own frame and register allocation instead of one 42 KB function.
+type ZlessSpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);
+
+fn zless_less_fine_bounds(r: &mut Raster<'_>, t: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) {
+    r.zless_span_fine::<false, false>(t, x0, y0, x1, y1);
+}
+fn zless_less_fine_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_fine::<false, true>(t, x0, y0, x1, y1);
+}
+fn zless_less_vrs_bounds(r: &mut Raster<'_>, t: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) {
+    r.zless_span_vrs::<false, false>(t, x0, y0, x1, y1);
+}
+fn zless_less_vrs_covered(r: &mut Raster<'_>, t: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) {
+    r.zless_span_vrs::<false, true>(t, x0, y0, x1, y1);
+}
+fn zless_lequal_fine_bounds(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_fine::<true, false>(t, x0, y0, x1, y1);
+}
+fn zless_lequal_fine_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_fine::<true, true>(t, x0, y0, x1, y1);
+}
+fn zless_lequal_vrs_bounds(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_vrs::<true, false>(t, x0, y0, x1, y1);
+}
+fn zless_lequal_vrs_covered(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    r.zless_span_vrs::<true, true>(t, x0, y0, x1, y1);
+}
+
+const ZLESS_SPANS: [ZlessSpanFn; 8] = [
+    zless_less_fine_bounds,
+    zless_less_fine_covered,
+    zless_less_vrs_bounds,
+    zless_less_vrs_covered,
+    zless_lequal_fine_bounds,
+    zless_lequal_fine_covered,
+    zless_lequal_vrs_bounds,
+    zless_lequal_vrs_covered,
+];
+
+/// Runtime-indexed constant-color dispatch for `tile_tri_opaque_zless`, keeping the
+/// constant span paths out of the hot early-Z dispatcher's frame.
+type ZlessConstFn =
+    for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, bool) -> bool;
+
+fn zless_const_less(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    interior: bool,
+) -> bool {
+    r.tile_tri_opaque_const::<false>(t, x0, y0, x1, y1, interior)
+}
+fn zless_const_lequal(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    interior: bool,
+) -> bool {
+    r.tile_tri_opaque_const::<true>(t, x0, y0, x1, y1, interior)
+}
+
+/// `0` = `LESS`, `1` = `LEQUAL`, selected by the runtime `lequal` field.
+const ZLESS_CONST: [ZlessConstFn; 2] = [zless_const_less, zless_const_lequal];
+
+/// Runtime-indexed VRS super-quad eval dispatch, so each eval keeps its own frame and
+/// register allocation instead of living inside `tile_tri_vrs_coarse`.
+type VrsEvalCoveredFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, usize) -> bool;
+
+fn vrs_eval_covered_less(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    sx: i32,
+    sy: i32,
+    lane_count: usize,
+) -> bool {
+    r.vrs_eval_superquad_covered::<false>(t, sx, sy, lane_count)
+}
+fn vrs_eval_covered_lequal(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    sx: i32,
+    sy: i32,
+    lane_count: usize,
+) -> bool {
+    r.vrs_eval_superquad_covered::<true>(t, sx, sy, lane_count)
+}
+
+const VRS_EVAL_COVERED: [VrsEvalCoveredFn; 2] = [vrs_eval_covered_less, vrs_eval_covered_lequal];
+
+type VrsEvalFn = for<'a, 'b> fn(
+    &'a mut Raster<'b>,
+    &PreparedTri,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    u32,
+    usize,
+) -> bool;
+
+fn vrs_eval_less(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    sx: i32,
+    sy: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    flags: u32,
+    lane_count: usize,
+) -> bool {
+    r.vrs_eval_superquad::<false>(t, sx, sy, x0, y0, x1, y1, flags, lane_count)
+}
+fn vrs_eval_lequal(
+    r: &mut Raster<'_>,
+    t: &PreparedTri,
+    sx: i32,
+    sy: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    flags: u32,
+    lane_count: usize,
+) -> bool {
+    r.vrs_eval_superquad::<true>(t, sx, sy, x0, y0, x1, y1, flags, lane_count)
+}
+
+const VRS_EVAL: [VrsEvalFn; 2] = [vrs_eval_less, vrs_eval_lequal];
+
+/// Runtime-indexed tile-walk dispatch so the VRS, solid, and sampled walkers stay
+/// out of `draw_primitives_with` and keep their own frames and register allocation.
+/// Each entry is duplicated across the runtime `lequal` bit so the index never folds.
+type TileWalkFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect, u32);
+
+fn tile_walk_vrs_coarse(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
+    r.tile_tri_vrs_coarse(tri, tile);
+}
+fn tile_walk_solid(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
+    r.tile_tri_solid_or_stencil(tri, tile);
+}
+fn tile_walk_sampled(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, aux: u32) {
+    r.tile_tri_sampled_opaque(tri, tile, (aux & 0xFF) as u8, (aux >> 8) as u16);
+}
+
+/// `(code << 1) | lequal`: `0` = VRS coarse, `1` = solid/stencil, `2` = sampled.
+const TILE_WALK: [TileWalkFn; 6] = [
+    tile_walk_vrs_coarse,
+    tile_walk_vrs_coarse,
+    tile_walk_solid,
+    tile_walk_solid,
+    tile_walk_sampled,
+    tile_walk_sampled,
+];
+
+/// Runtime-indexed point/line dispatch, keeping both loops out of `draw_primitives_with`.
+type PointLineFn =
+    for<'a, 'b> fn(&'a mut Raster<'b>, PrimitiveMode, &[f32], usize, &mut usize) -> bool;
+
+fn draw_points_entry(
+    r: &mut Raster<'_>,
+    _mode: PrimitiveMode,
+    vertices: &[f32],
+    stride: usize,
+    budget: &mut usize,
+) -> bool {
+    r.draw_points(vertices, stride, budget)
+}
+fn draw_lines_entry(
+    r: &mut Raster<'_>,
+    mode: PrimitiveMode,
+    vertices: &[f32],
+    stride: usize,
+    budget: &mut usize,
+) -> bool {
+    r.draw_lines(mode, vertices, stride, budget)
+}
+
+/// `0` = points, `1` = lines.
+const POINT_LINE_DRAW: [PointLineFn; 2] = [draw_points_entry, draw_lines_entry];
+
+/// Runtime-indexed `gl_FragDepth` flush dispatch: `0` = cached, `1` = uncached target.
+type FragDepthFlushFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32) -> bool;
+
+fn frag_depth_flush_cached(r: &mut Raster<'_>, alive: u32) -> bool {
+    r.flush_single_frag_depth_cached(alive);
+    true
+}
+fn frag_depth_flush_target(r: &mut Raster<'_>, alive: u32) -> bool {
+    r.flush_single_frag_depth_target(alive)
+}
+
+const FRAG_DEPTH_FLUSH: [FragDepthFlushFn; 2] = [frag_depth_flush_cached, frag_depth_flush_target];
+
 impl<'a> Raster<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -6230,8 +6464,10 @@ impl<'a> Raster<'a> {
             self.vrs = true;
         } else if fast_solid {
             for &t in bin {
-                let Some(tri) = tris.get(t as usize) else { continue };
-                self.tile_tri_solid_or_stencil(tri, tile);
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
+                TILE_WALK[2 | usize::from(self.lequal)](self, tri, tile, 0);
             }
         } else if fast_opaque {
             self.tile_bin_opaque_zless(bin, tris, tile);
@@ -6268,9 +6504,12 @@ impl<'a> Raster<'a> {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
         } else if let Some((sampler_slot, uv_varying_slot)) = sampled_opaque {
+            let aux = u32::from(sampler_slot) | (u32::from(uv_varying_slot) << 8);
             for &t in bin {
-                let Some(tri) = tris.get(t as usize) else { continue };
-                self.tile_tri_sampled_opaque(tri, tile, sampler_slot, uv_varying_slot);
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
+                TILE_WALK[4 | usize::from(self.lequal)](self, tri, tile, aux);
             }
         } else {
             for &t in bin {
@@ -6675,7 +6914,7 @@ impl<'a> Raster<'a> {
                     self.flush();
                     self.vrs = true;
                 }
-                self.tile_tri_vrs_coarse(tri, tile);
+                TILE_WALK[usize::from(self.lequal)](self, tri, tile, 0);
             } else {
                 if self.vrs {
                     self.flush();
@@ -6717,12 +6956,11 @@ impl<'a> Raster<'a> {
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn vrs_eval_superquad_covered(
+    fn vrs_eval_superquad_covered<const LEQUAL: bool>(
         &mut self,
         tri: &PreparedTri,
         sx: i32,
         sy: i32,
-        lequal: bool,
         lane_count: usize,
     ) -> bool {
         let bias = tri.depth_bias;
@@ -6762,11 +7000,11 @@ impl<'a> Raster<'a> {
             let c2c = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
             let z = interp_depth_lane(&zc, w1, w2, bias);
             let at = (q + lane) & (VRS_QUADS - 1);
-            self.batch.vrs_pos[at] = [qx, qy];
+            self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
             self.batch.vrs_depth[at] = z;
             let zl = sanitize_depth_lane(z);
             let cur = self.load_depth_quad_interior(qx, qy);
-            let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
+            let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
             let ok_bits = pass.bitmask();
             self.batch.vrs_mask[at] = 0x0F | ((ok_bits as u16 & 0xFF) << 8);
             if ok_bits != 0 {
@@ -6782,7 +7020,7 @@ impl<'a> Raster<'a> {
     /// Evaluates the four 2x2 sub-quads of one 4x4 super-quad into its VRS batch slots.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn vrs_eval_superquad(
+    fn vrs_eval_superquad<const LEQUAL: bool>(
         &mut self,
         tri: &PreparedTri,
         sx: i32,
@@ -6794,13 +7032,12 @@ impl<'a> Raster<'a> {
         flags: u32,
         lane_count: usize,
     ) -> bool {
-        // Bit 0 covered, bit 1 needs_z, bit 2 has_pixel_test, bit 3 simd_z, bit 4 lequal,
-        // bit 5 front, bit 6 interior (every sub-quad lies inside the clipped box).
+        // Bit 0 covered, bit 1 needs_z, bit 2 has_pixel_test, bit 3 simd_z, bit 5 front,
+        // bit 6 interior (every sub-quad lies inside the clipped box).
         let covered = flags & 1 != 0;
         let needs_z = flags & 2 != 0;
         let has_pixel_test = flags & 4 != 0;
         let simd_z = flags & 8 != 0;
-        let lequal = flags & 16 != 0;
         let front = flags & 32 != 0;
         let interior = flags & 64 != 0;
         let bias = tri.depth_bias;
@@ -6864,21 +7101,19 @@ impl<'a> Raster<'a> {
                 Lane4::zero()
             };
             let at = (q + lane) & (VRS_QUADS - 1);
-            self.batch.vrs_pos[at] = [qx, qy];
+            self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
             self.batch.vrs_depth[at] = z;
             let ok_bits = if !scalar_test && cov_bits != 0 && has_pixel_test {
                 let zl = sanitize_depth_lane(z);
                 let cur = self.load_depth_quad(qx, qy);
-                let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
+                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
                 cov_bits & pass.bitmask()
             } else {
                 cov_bits
             };
-            self.batch.vrs_mask[at] =
-                (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
-            let ok_mask = cov_bits & ok_bits;
-            if ok_mask != 0 {
-                self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_mask);
+            self.batch.vrs_mask[at] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
+            if ok_bits != 0 {
+                self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
             }
             if !scalar_test && ok_bits != 0 {
                 any_ok = true;
@@ -6902,7 +7137,7 @@ impl<'a> Raster<'a> {
             let pair = self.batch.vrs_mask[at];
             let cov = u32::from(pair & 0xFF);
             let ok = if cov != 0 {
-                let [qx, qy] = self.batch.vrs_pos[at];
+                let [qx, qy] = unpack_vrs_origin(self.batch.vrs_pos[at]);
                 let zs = self.batch.vrs_depth[at].to_f32s();
                 self.vrs_sub_scalar_test(qx, qy, cov, zs[0], zs[1], zs[2], zs[3], front)
             } else {
@@ -6921,9 +7156,10 @@ impl<'a> Raster<'a> {
     fn vrs_has_superquad(&self, sx: i32, sy: i32) -> bool {
         let queued = self.batch.vrs_quads.min(VRS_QUADS);
         let (sx1, sy1) = (sx + 2, sy + 2);
-        self.batch.vrs_pos[..queued]
-            .iter()
-            .any(|&[x, y]| (x == sx || x == sx1) && (y == sy || y == sy1))
+        self.batch.vrs_pos[..queued].iter().any(|&p| {
+            let [x, y] = unpack_vrs_origin(p);
+            (x == sx || x == sx1) && (y == sy || y == sy1)
+        })
     }
 
     /// Coarse VRS coverage: walks 4x4 super-quads, runs full-resolution edges and early-Z on
@@ -6978,7 +7214,6 @@ impl<'a> Raster<'a> {
             | (u32::from(needs_z) << 1)
             | (u32::from(has_pixel_test) << 2)
             | (u32::from(simd_z) << 3)
-            | (u32::from(lequal) << 4)
             | (u32::from(front) << 5);
         // A covered, untested, affine draw needs no sub-quad edge or weight math: the
         // varying value is a plane in the super-quad centre coordinates.
@@ -7066,13 +7301,11 @@ impl<'a> Raster<'a> {
                         (sx + 1) as f32,
                         (sx + 3) as f32,
                     );
-                    let zero = self.zless.zero;
                     {
                         let Batch {
                             fs_in,
                             vrs_pos,
                             vrs_mask,
-                            vrs_depth,
                             affine_row,
                             affine_dx,
                             cov,
@@ -7083,12 +7316,12 @@ impl<'a> Raster<'a> {
                             let qx = sx + ((lane as i32 & 1) << 1);
                             let qy = sy + ((lane as i32 >> 1) << 1);
                             let at = (q + lane) & (VRS_QUADS - 1);
-                            vrs_pos[at] = [qx, qy];
+                            vrs_pos[at] = pack_vrs_origin(qx, qy);
                             vrs_mask[at] = 0x0F0F;
-                            vrs_depth[at] = zero;
-                            *cov |= 1 << at;
-                            *early_ok |= 1 << at;
                         }
+                        let bits = 0xFu32 << q;
+                        *cov |= bits;
+                        *early_ok |= bits;
                         if stride != 0 {
                             for i in 0..stride {
                                 let dx = Lane4::splat_f32(affine_dx[i]);
@@ -7114,10 +7347,11 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let flags = flags | (u32::from(interior) << 6);
+                let code = usize::from(lequal);
                 let any_ok = if covered && interior && needs_z && has_pixel_test && simd_z {
-                    self.vrs_eval_superquad_covered(tri, sx, sy, lequal, lane_count)
+                    VRS_EVAL_COVERED[code](self, tri, sx, sy, lane_count)
                 } else {
-                    self.vrs_eval_superquad(tri, sx, sy, x0, y0, x1, y1, flags, lane_count)
+                    VRS_EVAL[code](self, tri, sx, sy, x0, y0, x1, y1, flags, lane_count)
                 };
                 if !any_ok {
                     sx += 4;
@@ -7486,7 +7720,7 @@ impl<'a> Raster<'a> {
         let inv_inv_w_const = tri.inv_inv_w;
         let fast = if inv_inv_w_const > 0.0 {
             let inf = Lane4::splat_f32(f32::INFINITY);
-            if bc1.abs().add(bc2.abs()).lt(inf).mask_all() {
+            if bc1.add(bc2).abs().lt(inf).mask_all() {
                 let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
                 Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
             } else {
@@ -7601,9 +7835,9 @@ impl<'a> Raster<'a> {
         self.batch.vrs_stage_c2[lane] = c2;
         self.batch.vrs_stage_len += 1;
         // `gl_FragCoord` is excluded by the VRS gate, so no per-quad builtin needs packing.
-        self.batch.vrs_pos[q] = [qx, qy];
+        self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
         self.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
-        self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, cov_bits & ok_bits);
+        self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
         self.batch.vrs_depth[q] = z;
         self.batch.cov |= 1 << q;
         self.batch.early_ok |= 1 << q;
@@ -7642,7 +7876,7 @@ impl<'a> Raster<'a> {
         let inv_inv_w_const = tri.inv_inv_w;
         let fast = if inv_inv_w_const > 0.0 {
             let inf = Lane4::splat_f32(f32::INFINITY);
-            if bc1.abs().add(bc2.abs()).lt(inf).mask_all() {
+            if bc1.add(bc2).abs().lt(inf).mask_all() {
                 let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
                 Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
             } else {
@@ -7802,7 +8036,9 @@ impl<'a> Raster<'a> {
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
         self.batch.quad_keys[ql] = quad_key(qx, qy);
-        self.batch.rows |= quad_row_mask(qy, self.tile.y, cov_bits & ok_bits);
+        if ok_bits != 0 {
+            self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+        }
         true
     }
 
@@ -7864,7 +8100,7 @@ impl<'a> Raster<'a> {
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
         self.batch.quad_keys[ql] = quad_key(qx, qy);
-        self.batch.rows |= quad_row_mask(qy, self.tile.y, cov_bits & ok_bits);
+        self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
     }
 
     /// Fills the `gl_FragCoord.xy` batch slots for one quad. Outlined so the strip keeps
@@ -8217,15 +8453,13 @@ impl<'a> Raster<'a> {
         // edge compare; the tight loop below then writes coverage from the bounds mask.
         let interior = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
         if self.opaque_const
-            && self.tile_tri_opaque_const::<LEQUAL>(tri, x0, y0, x1, y1, interior)
+            && ZLESS_CONST[usize::from(self.lequal)](self, tri, x0, y0, x1, y1, interior)
         {
             return;
         }
-        if interior {
-            self.tile_tri_opaque_zless_inside::<LEQUAL>(tri, x0, y0, x1, y1);
-            return;
-        }
-        self.zless_span::<LEQUAL, false>(tri, x0, y0, x1, y1);
+        let code =
+            (usize::from(LEQUAL) << 2) | (usize::from(self.vrs) << 1) | usize::from(interior);
+        ZLESS_SPANS[code](self, tri, x0, y0, x1, y1);
     }
 
     /// Constant-color opaque triangle: interior fill, span fill, or the regular early-Z walk.
@@ -8701,40 +8935,6 @@ impl<'a> Raster<'a> {
             self.color_rows_loaded += loaded as u64;
         }
         self.tighten_hiz(tri);
-    }
-
-    /// Trivial-accept sibling of `tile_tri_opaque_zless`: the caller proved every sample in
-    /// the clipped box passes every fill rule, so coverage is the bounds mask alone and the
-    /// per-quad edge values only feed `w` and `z`.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn tile_tri_opaque_zless_inside<const LEQUAL: bool>(
-        &mut self,
-        tri: &PreparedTri,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-    ) {
-        self.zless_span::<LEQUAL, true>(tri, x0, y0, x1, y1);
-    }
-
-    /// Dispatches the early-Z quad walk to its VRS or fine-quad loop, so each loop stays
-    /// compact and free of the other packing's queue call.
-    #[inline(always)]
-    fn zless_span<const LEQUAL: bool, const COVERED: bool>(
-        &mut self,
-        tri: &PreparedTri,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-    ) {
-        if self.vrs {
-            self.zless_span_vrs::<LEQUAL, COVERED>(tri, x0, y0, x1, y1);
-        } else {
-            self.zless_span_fine::<LEQUAL, COVERED>(tri, x0, y0, x1, y1);
-        }
     }
 
     /// VRS-packed early-Z quad walk: each covered quad stages a 2x2 centre sample.
@@ -11872,11 +12072,8 @@ impl<'a> Raster<'a> {
             && matches!(ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
             && ctx.state.draw_buffers[0] == Some(0);
         if fast {
-            if self.cache.is_some() {
-                self.flush_single_frag_depth_cached(alive_bits);
-                return;
-            }
-            if self.flush_single_frag_depth_target(alive_bits) {
+            let code = usize::from(self.cache.is_none());
+            if FRAG_DEPTH_FLUSH[code](self, alive_bits) {
                 return;
             }
         }
@@ -11962,10 +12159,12 @@ impl<'a> Raster<'a> {
             }
             let px0 = batch.qx[ql];
             let py0 = batch.qy[ql];
-            let at0 = quad_lane_index(px0, py0, tile, 0);
-            let at1 = quad_lane_index(px0, py0, tile, 1);
-            let at2 = quad_lane_index(px0, py0, tile, 2);
-            let at3 = quad_lane_index(px0, py0, tile, 3);
+            let base =
+                ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
+            let at0 = base;
+            let at1 = (base + 1) & TILE_MASK;
+            let at2 = (base + TILE_STRIDE) & TILE_MASK;
+            let at3 = (base + TILE_STRIDE + 1) & TILE_MASK;
             let cur = Lane4::from_f32s(
                 cache.depth[at0],
                 cache.depth[at1],
@@ -11988,45 +12187,34 @@ impl<'a> Raster<'a> {
                     cache.depth[at1] = zf[1];
                     cache.depth[at2] = zf[2];
                     cache.depth[at3] = zf[3];
-                    cache.mark_depth_quad(at0);
                 } else {
                     let mut dm = pass;
                     while dm != 0 {
                         let li = dm.trailing_zeros() as usize;
                         dm &= dm - 1;
-                        let at = ats[li & 3];
-                        cache.depth[at] = zf[li & 3];
-                        cache.mark_depth(at);
+                        cache.depth[ats[li & 3]] = zf[li & 3];
                     }
                 }
             }
-            let [p0, p1, p2, p3] = pack_rgba8_quad(
+            let packed = pack_rgba8_quad_or(
                 batch.outs[0][0].0[ql],
                 batch.outs[0][1].0[ql],
                 batch.outs[0][2].0[ql],
                 batch.outs[0][3].0[ql],
+                alpha_or,
             );
-            let packed = [
-                or_packed_px(p0, alpha_or),
-                or_packed_px(p1, alpha_or),
-                or_packed_px(p2, alpha_or),
-                or_packed_px(p3, alpha_or),
-            ];
             if full_mask {
                 if pass == 0xF {
                     cache.color[at0] = packed[0];
                     cache.color[at1] = packed[1];
                     cache.color[at2] = packed[2];
                     cache.color[at3] = packed[3];
-                    cache.mark_color_quad(at0);
                 } else {
                     let mut cm = pass;
                     while cm != 0 {
                         let li = cm.trailing_zeros() as usize;
                         cm &= cm - 1;
-                        let at = ats[li & 3];
-                        cache.color[at] = packed[li & 3];
-                        cache.mark_color(at);
+                        cache.color[ats[li & 3]] = packed[li & 3];
                     }
                 }
             } else {
@@ -12038,7 +12226,6 @@ impl<'a> Raster<'a> {
                     let dst = u32::from_le_bytes(cache.color[at]);
                     let src = u32::from_le_bytes(packed[li & 3]);
                     cache.color[at] = ((dst & keep) | (src & !keep)).to_le_bytes();
-                    cache.mark_color(at);
                 }
             }
             rows |= quad_row_mask(py0, tile.y, pass);
@@ -12082,18 +12269,21 @@ impl<'a> Raster<'a> {
             }
             let px0 = batch.qx[ql];
             let py0 = batch.qy[ql];
+            let px0u = px0 as usize;
             let row0 = (py0 as usize) * width;
-            let row1 = (py0 as usize + 1) * width;
-            let i0 = if m & 1 != 0 { row0 + px0 as usize } else { 0 };
-            let i1 = if m & 2 != 0 { row0 + px0 as usize + 1 } else { 0 };
-            let i2 = if m & 4 != 0 { row1 + px0 as usize } else { 0 };
-            let i3 = if m & 8 != 0 { row1 + px0 as usize + 1 } else { 0 };
-            let cur = Lane4::from_f32s(
-                depth_buf[i0],
-                depth_buf[i1],
-                depth_buf[i2],
-                depth_buf[i3],
-            );
+            let row1 = row0 + width;
+            let base = row0 + px0u;
+            let (i0, i1, i2, i3) = if m == 0xF {
+                (base, base + 1, row1 + px0u, row1 + px0u + 1)
+            } else {
+                (
+                    if m & 1 != 0 { base } else { 0 },
+                    if m & 2 != 0 { base + 1 } else { 0 },
+                    if m & 4 != 0 { row1 + px0u } else { 0 },
+                    if m & 8 != 0 { row1 + px0u + 1 } else { 0 },
+                )
+            };
+            let cur = Lane4::from_f32s(depth_buf[i0], depth_buf[i1], depth_buf[i2], depth_buf[i3]);
             let zs = sanitize_depth_lane(batch.depth[ql]);
             let written = frag_depth_quad(batch, ql);
             let z = resolve_frag_depth_lane(written, zs);
@@ -12127,47 +12317,36 @@ impl<'a> Raster<'a> {
                     }
                 }
             }
-            let [p0, p1, p2, p3] = pack_rgba8_quad(
+            let w = pack_rgba8_quad_or_words(
                 batch.outs[0][0].0[ql],
                 batch.outs[0][1].0[ql],
                 batch.outs[0][2].0[ql],
                 batch.outs[0][3].0[ql],
+                alpha_or,
             );
-            let packed = [
-                or_packed_px(p0, alpha_or),
-                or_packed_px(p1, alpha_or),
-                or_packed_px(p2, alpha_or),
-                or_packed_px(p3, alpha_or),
-            ];
             if full_mask {
                 if pass == 0xF {
-                    let top = [
-                        packed[0][0], packed[0][1], packed[0][2], packed[0][3],
-                        packed[1][0], packed[1][1], packed[1][2], packed[1][3],
-                    ];
-                    let bot = [
-                        packed[2][0], packed[2][1], packed[2][2], packed[2][3],
-                        packed[3][0], packed[3][1], packed[3][2], packed[3][3],
-                    ];
+                    let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
+                    let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
                     let base0 = i0 * 4;
                     if let Some(dst) = px.bytes.get_mut(base0..base0 + 8) {
-                        dst.copy_from_slice(&top);
+                        dst.copy_from_slice(&top.to_le_bytes());
                     } else {
                         for li in 0..2 {
                             let base = idxs[li] * 4;
                             if let Some(dst) = px.bytes.get_mut(base..base + 4) {
-                                dst.copy_from_slice(&packed[li]);
+                                dst.copy_from_slice(&w[li].to_le_bytes());
                             }
                         }
                     }
                     let base2 = i2 * 4;
                     if let Some(dst) = px.bytes.get_mut(base2..base2 + 8) {
-                        dst.copy_from_slice(&bot);
+                        dst.copy_from_slice(&bot.to_le_bytes());
                     } else {
                         for li in 2..4 {
                             let base = idxs[li] * 4;
                             if let Some(dst) = px.bytes.get_mut(base..base + 4) {
-                                dst.copy_from_slice(&packed[li]);
+                                dst.copy_from_slice(&w[li].to_le_bytes());
                             }
                         }
                     }
@@ -12178,7 +12357,7 @@ impl<'a> Raster<'a> {
                         cm &= cm - 1;
                         let base = idxs[li & 3] * 4;
                         if let Some(dst) = px.bytes.get_mut(base..base + 4) {
-                            dst.copy_from_slice(&packed[li & 3]);
+                            dst.copy_from_slice(&w[li & 3].to_le_bytes());
                         }
                     }
                 }
@@ -12187,7 +12366,8 @@ impl<'a> Raster<'a> {
                 while cm != 0 {
                     let li = cm.trailing_zeros() as usize;
                     cm &= cm - 1;
-                    write_rgba8_px_masked(&mut px.bytes, idxs[li & 3], packed[li & 3], keep);
+                    let px_word = w[li & 3].to_le_bytes();
+                    write_rgba8_px_masked(&mut px.bytes, idxs[li & 3], px_word, keep);
                 }
             }
         }
@@ -12366,7 +12546,7 @@ impl<'a> Raster<'a> {
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
         self.batch.quad_keys[ql] = quad_key(qx, qy);
-        self.batch.rows |= quad_row_mask(qy, self.tile.y, cov_bits & ok_bits);
+        self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
         self.batch.quads += 1;
     }
 
