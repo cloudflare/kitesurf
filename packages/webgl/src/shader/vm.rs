@@ -775,6 +775,50 @@ macro_rules! unary_quads {
     };
 }
 
+/// True when every quad has at least one live lane, the per-quad condition the unary
+/// transcendentals apply before computing a quad.
+#[inline(always)]
+fn all_quads_live(active: &Lane16) -> bool {
+    active.0[0].mask_any()
+        && active.0[1].mask_any()
+        && active.0[2].mask_any()
+        && active.0[3].mask_any()
+}
+
+/// `sin`/`cos` over every live quad. When all four quads have a live lane the four fast
+/// polynomials run straight-line with one shared range check; partial masks keep the per-quad
+/// path so dead quads retain their old lanes.
+macro_rules! unary_trig_quads {
+    ($name:ident, $method:ident) => {
+        #[inline(never)]
+        fn $name<R: RegFile>(regs: &mut R, dst: u16, src: u16, active: &Lane16) {
+            if all_quads_live(active) {
+                let x0 = regs.get_q4(src, 0);
+                let x1 = regs.get_q4(src, 1);
+                let x2 = regs.get_q4(src, 2);
+                let x3 = regs.get_q4(src, 3);
+                let fast = trig_fast_lane4(x0)
+                    & trig_fast_lane4(x1)
+                    & trig_fast_lane4(x2)
+                    & trig_fast_lane4(x3);
+                if fast {
+                    regs.set_q4(dst, 0, x0.$method());
+                    regs.set_q4(dst, 1, x1.$method());
+                    regs.set_q4(dst, 2, x2.$method());
+                    regs.set_q4(dst, 3, x3.$method());
+                    return;
+                }
+            }
+            for_quads!(q, {
+                if active.0[q].mask_any() {
+                    let v = regs.get_q4(src, q as u8);
+                    regs.set_q4(dst, q as u8, v.$method());
+                }
+            });
+        }
+    };
+}
+
 /// One quad of a transcendental with many constants, outlined so the four-quad loop does not
 /// hold its constant vectors in one frame (which spilled 13 vectors on x86-64 TurboFan).
 macro_rules! quad_op {
@@ -804,8 +848,8 @@ macro_rules! unary_quads_split {
     };
 }
 
-unary_quads!(exec_unary_sin, sin);
-unary_quads!(exec_unary_cos, cos);
+unary_trig_quads!(exec_unary_sin, sin);
+unary_trig_quads!(exec_unary_cos, cos);
 unary_quads!(exec_unary_exp2, exp2);
 unary_quads!(exec_unary_exp, exp);
 unary_quads_split!(exec_unary_log2, log2_quad);
@@ -5875,6 +5919,125 @@ mod tests {
         for (lane, xv) in x.iter().enumerate() {
             assert_eq!(sin[lane], xv.sin(), "sin lane {lane}");
             assert_eq!(exp[lane], xv.exp(), "exp lane {lane}");
+        }
+    }
+
+    #[test]
+    fn unary_transcendentals_match_edges_and_partial_masks() {
+        let edge_input = Lane16::from_array([
+            -0.0,
+            0.0,
+            -1.0,
+            1.0,
+            -0.5,
+            0.5,
+            2.5,
+            -2.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            100.0,
+            65_536.0,
+            65_537.0,
+            -65_537.0,
+            1.0e6,
+        ]);
+        let in_range = lanes(|i| (i as f32 - 8.0) * 0.75);
+        let one_out = lanes(|i| if i == 15 { 70_000.0 } else { 0.25 * i as f32 });
+        let partial = Lane16([
+            Lane4::all_ones(),
+            Lane4::zero(),
+            Lane4::mask_from_bools([true, false, true, false]),
+            Lane4::zero(),
+        ]);
+        let ops = [
+            Op::Sin { dst: 1, src: 0 },
+            Op::Cos { dst: 1, src: 0 },
+            Op::Exp { dst: 1, src: 0 },
+            Op::Exp2 { dst: 1, src: 0 },
+            Op::Log { dst: 1, src: 0 },
+            Op::Log2 { dst: 1, src: 0 },
+        ];
+        for (label, input) in [("edges", edge_input), ("range", in_range), ("one_out", one_out)] {
+            let initial: [Lane16; FAST_REG_CAP] = core::array::from_fn(|r| {
+                if r == 0 {
+                    input
+                } else {
+                    lanes(|i| (r * 16 + i) as f32 + 0.5)
+                }
+            });
+            for op in ops {
+                let (full_fast, full_slow) = run_both(op, &initial, Lane16::all_ones());
+                assert_eq!(bits(full_fast[1]), bits(full_slow[1]), "{label} {op:?} full");
+                for active in [partial, Lane16::zero()] {
+                    let (fast, slow) = run_both(op, &initial, active);
+                    for r in [0usize, 1usize] {
+                        assert_eq!(
+                            bits(fast[r]),
+                            bits(slow[r]),
+                            "{label} {op:?} active {:?}",
+                            bits(active)
+                        );
+                    }
+                    for q in 0..4usize {
+                        let want = if active.0[q].mask_any() {
+                            full_fast[1].0[q]
+                        } else {
+                            initial[1].0[q]
+                        };
+                        assert_eq!(
+                            fast[1].0[q].to_bits(),
+                            want.to_bits(),
+                            "{label} {op:?} quad {q}"
+                        );
+                    }
+                }
+            }
+        }
+        let initial: [Lane16; FAST_REG_CAP] = core::array::from_fn(|r| {
+            if r == 0 { edge_input } else { Lane16::zero() }
+        });
+        let (sin, _) = run_both(Op::Sin { dst: 1, src: 0 }, &initial, Lane16::all_ones());
+        let (cos, _) = run_both(Op::Cos { dst: 1, src: 0 }, &initial, Lane16::all_ones());
+        let (exp, _) = run_both(Op::Exp { dst: 1, src: 0 }, &initial, Lane16::all_ones());
+        let (exp2, _) = run_both(Op::Exp2 { dst: 1, src: 0 }, &initial, Lane16::all_ones());
+        let (log, _) = run_both(Op::Log { dst: 1, src: 0 }, &initial, Lane16::all_ones());
+        let (log2, _) = run_both(Op::Log2 { dst: 1, src: 0 }, &initial, Lane16::all_ones());
+        let lane = |reg: &[Lane16; FAST_REG_CAP], i: usize| reg[1].to_array()[i];
+        assert_eq!(lane(&sin, 0).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(lane(&sin, 1).to_bits(), 0.0f32.to_bits());
+        for i in [8usize, 9, 10] {
+            assert!(lane(&sin, i).is_nan(), "sin edge {i}");
+            assert!(lane(&cos, i).is_nan(), "cos edge {i}");
+        }
+        assert_eq!(lane(&cos, 0), 1.0);
+        assert_eq!(lane(&exp, 8), f32::INFINITY);
+        assert_eq!(lane(&exp, 9), 0.0);
+        assert!(lane(&exp, 10).is_nan());
+        assert_eq!(lane(&exp2, 8), f32::INFINITY);
+        assert_eq!(lane(&exp2, 9), 0.0);
+        assert!(lane(&exp2, 10).is_nan());
+        assert_eq!(lane(&exp2, 15), f32::INFINITY);
+        for i in [0usize, 1] {
+            assert_eq!(lane(&log, i), f32::NEG_INFINITY);
+            assert_eq!(lane(&log2, i), f32::NEG_INFINITY);
+        }
+        for i in [2usize, 4, 9] {
+            assert!(lane(&log, i).is_nan(), "log negative {i}");
+            assert!(lane(&log2, i).is_nan(), "log2 negative {i}");
+        }
+        assert_eq!(lane(&log, 8), f32::INFINITY);
+        assert_eq!(lane(&log2, 8), f32::INFINITY);
+        assert!(lane(&log, 10).is_nan());
+        assert!(lane(&log2, 10).is_nan());
+        assert!(lane(&log, 5) < 0.0 && lane(&log2, 5) < 0.0);
+        for i in 0..16usize {
+            let s = lane(&sin, i);
+            let c = lane(&cos, i);
+            if s.is_finite() {
+                assert!(s.abs() <= 1.0, "sin lane {i}");
+                assert!(c.is_finite() && c.abs() <= 1.0, "cos lane {i}");
+            }
         }
     }
 
