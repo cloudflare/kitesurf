@@ -2148,6 +2148,57 @@ fn temp_run(vals: &[RVal; 4], lanes: u8, base: u16) -> bool {
     (0..lanes as usize).all(|k| vals[k] == RVal::Temp(base + k as u16))
 }
 
+/// Fuses `max(x, lo)` followed by `min(.., hi)` on the same lane run into one clamp when the
+/// intermediate run dies.
+fn fuse_clamp_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
+    let mut i = 0;
+    while i + 1 < raw.len() {
+        let first = raw[i];
+        let second = raw[i + 1];
+        let width = first.width;
+        let ok = first.kind() == K_EXT
+            && first.imm == EXT_VMAXS
+            && width != 0
+            && width <= 4
+            && first.lanes == width
+            && second.kind() == K_EXT
+            && second.imm == EXT_VMINS
+            && second.width == width
+            && second.lanes == width
+            && temp_run(&second.a(), width, first.dst())
+            && runs_disjoint(
+                first.dst(),
+                u16::from(width),
+                second.dst(),
+                u16::from(width),
+            )
+            && !matches!(
+                second.b()[0],
+                RVal::Temp(r) if r >= first.dst() && r < first.dst() + u16::from(width)
+            )
+            && !run_live_after(raw, out_vals, i + 2, first.dst(), width);
+        if !ok {
+            i += 1;
+            continue;
+        }
+        raw[i] = RawOp {
+            kind: K_VCLAMPS,
+            width,
+            dst: second.dst(),
+            lanes: width,
+            a: first.a(),
+            b: first.b(),
+            c: second.b(),
+            d: [RVal::Unused; 4],
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: 0,
+        };
+        raw.remove(i + 1);
+        i += 1;
+    }
+}
+
 /// Fuses a scalar `sin`/`cos` into the `mul` or `mul_add` that feeds it when the intermediate
 /// dies, so the trigonometric op reads the product straight from registers.
 fn fuse_sin_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
@@ -3840,6 +3891,7 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     fuse_sample2d(&mut raw, &out_vals);
     fuse_uv_offsets(&mut raw, &out_vals);
     fuse_lit_ops(&mut raw, &out_vals);
+    fuse_clamp_ops(&mut raw, &out_vals);
     fuse_chain_ops(&mut raw, &out_vals, &consts);
     fuse_sin_ops(&mut raw, &out_vals);
     remap_high_uniforms(&mut raw, &mut out_vals, &mut num_regs)?;
@@ -4263,6 +4315,38 @@ fn tape_vbin(
             _ => return false,
         };
     }
+    true
+}
+
+/// Evaluates one scalar binary lane op over all four quads without a width loop.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_scalar_bin(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let head = op.head_key();
+    if head & 0x60 != 0 {
+        return false;
+    }
+    let kind = (head & 0x1f) as u8;
+    let dst = usize::from((head >> 8) as u8) & (MAX_TEMPS - 1);
+    let a = (head >> 16) as u8;
+    let b = (head >> 24) as u8;
+    let av = lane16_src(a, 0, regs, inputs, uniforms, consts);
+    let bv = lane16_src(b, 0, regs, inputs, uniforms, consts);
+    regs[dst] = match kind {
+        K_ADD => av.add(bv),
+        K_SUB => av.sub(bv),
+        K_MUL => av.mul(bv),
+        K_DIV => av.div(bv),
+        K_MAX => av.max(bv),
+        K_MIN => av.min(bv),
+        _ => return false,
+    };
     true
 }
 
@@ -6339,6 +6423,10 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     if !ok {
                         return false;
                     }
+                } else if op.kind() & 0x60 == 0 {
+                    if !tape_scalar_bin(regs, op, inputs, uniforms, consts) {
+                        return false;
+                    }
                 } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
@@ -6384,11 +6472,16 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         EXT_FRAG_X | EXT_FRAG_Y => {
                             let Some(aux) = aux else { return false };
                             let dst = op.dst() as usize & (N - 1);
-                            regs[dst] = Lane16(if op.c() == EXT_FRAG_X {
-                                *aux.frag_x
+                            let src = if op.c() == EXT_FRAG_X {
+                                aux.frag_x
                             } else {
-                                *aux.frag_y
-                            });
+                                aux.frag_y
+                            };
+                            // Reverse order keeps four v128 loads/stores; forward copies
+                            // lower to eight 64-bit moves in LLVM's 64-byte memcpy.
+                            for q in (0..4).rev() {
+                                regs[dst].0[q] = src[q];
+                            }
                         }
                         EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
                             if !tape_deriv(regs, op, inputs, uniforms, consts, aux) {
@@ -6449,8 +6542,9 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     true
 }
 
-/// Copies one temporary tape output lane into `out`.
-#[inline(never)]
+/// Copies one temporary tape output lane into `out`; inlined so the four output channels
+/// avoid an outlined call per batch.
+#[inline(always)]
 fn tape_out_temp(regs: &TapeRegs, src: u8, out: &mut Lane16) {
     *out = regs[usize::from(src) & (MAX_TEMPS - 1)];
 }
@@ -9680,5 +9774,190 @@ void main() {
             "scalar Exp2/Log2 must be present"
         );
         check_kernel_parity(&prog, &kernel, 64);
+    }
+
+    #[test]
+    fn scalar_bin_helper_matches_lane16_ops_and_rejects_vectors() {
+        let mut rng = Rng(0x9e37_79b9);
+        let lane16 = |rng: &mut Rng| Lane16::from_array(core::array::from_fn(|_| rng.f32()));
+        let mut base = [Lane16::zero(); MAX_TEMPS];
+        for slot in &mut base {
+            *slot = lane16(&mut rng);
+        }
+        let inputs = [lane16(&mut rng), lane16(&mut rng)];
+        let uniforms = [rng.f32(), rng.f32()];
+        let mut consts = [0.0f32; MAX_TAPE_CONSTS];
+        consts[0] = rng.f32();
+        consts[1] = rng.f32();
+        let cases: [(u8, fn(Lane16, Lane16) -> Lane16); 6] = [
+            (K_ADD, |a, b| a.add(b)),
+            (K_SUB, |a, b| a.sub(b)),
+            (K_MUL, |a, b| a.mul(b)),
+            (K_DIV, |a, b| a.div(b)),
+            (K_MAX, |a, b| a.max(b)),
+            (K_MIN, |a, b| a.min(b)),
+        ];
+        for (kind, op) in cases {
+            let mut regs = base;
+            let opcode = MicroOp::new(kind, 9, 3, 7, 0);
+            assert!(tape_scalar_bin(
+                &mut regs, &opcode, &inputs, &uniforms, &consts
+            ));
+            assert_eq!(bits(regs[9]), bits(op(base[3], base[7])));
+            let mut regs = base;
+            let opcode = MicroOp::new(kind, 10, 192, 7, 0);
+            assert!(tape_scalar_bin(
+                &mut regs, &opcode, &inputs, &uniforms, &consts
+            ));
+            assert_eq!(
+                bits(regs[10]),
+                bits(op(Lane16::splat_f32(consts[0]), base[7]))
+            );
+            let mut regs = base;
+            let opcode = MicroOp::new(kind, 11, 64, 128, 0);
+            assert!(tape_scalar_bin(
+                &mut regs, &opcode, &inputs, &uniforms, &consts
+            ));
+            assert_eq!(
+                bits(regs[11]),
+                bits(op(inputs[0], Lane16::splat_f32(uniforms[0])))
+            );
+            let mut regs = base;
+            let opcode = MicroOp::new(kind | (1 << 5), 12, 3, 7, 0);
+            assert!(!tape_scalar_bin(
+                &mut regs, &opcode, &inputs, &uniforms, &consts
+            ));
+        }
+        let mut regs = base;
+        let opcode = MicroOp::new(K_MOV, 12, 3, 7, 0);
+        assert!(!tape_scalar_bin(
+            &mut regs, &opcode, &inputs, &uniforms, &consts
+        ));
+    }
+
+    #[test]
+    fn clamp_fusion_merges_max_then_min_when_the_max_dies() {
+        let unused = [RVal::Unused; 4];
+        let maxs = RawOp {
+            kind: K_EXT,
+            width: 3,
+            dst: 2,
+            lanes: 3,
+            a: [RVal::Temp(0), RVal::Temp(1), RVal::Temp(2), RVal::Unused],
+            b: [RVal::Const(0), RVal::Unused, RVal::Unused, RVal::Unused],
+            c: unused,
+            d: unused,
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: EXT_VMAXS,
+        };
+        let mins = RawOp {
+            kind: K_EXT,
+            width: 3,
+            dst: 5,
+            lanes: 3,
+            a: [RVal::Temp(2), RVal::Temp(3), RVal::Temp(4), RVal::Unused],
+            b: [RVal::Const(1), RVal::Unused, RVal::Unused, RVal::Unused],
+            c: unused,
+            d: unused,
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: EXT_VMINS,
+        };
+        let out_vals = [RVal::Temp(5), RVal::Temp(6), RVal::Temp(7), RVal::Unused];
+        let mut raw = vec![maxs, mins];
+        fuse_clamp_ops(&mut raw, &out_vals);
+        assert_eq!(raw.len(), 1);
+        let fused = raw[0];
+        assert_eq!(fused.kind(), K_VCLAMPS);
+        assert_eq!(fused.width, 3);
+        assert_eq!(fused.lanes, 3);
+        assert_eq!(fused.dst(), 5);
+        assert_eq!(fused.a(), maxs.a());
+        assert_eq!(fused.b(), maxs.b());
+        assert_eq!(fused.c(), mins.b());
+        let keep = RawOp {
+            kind: K_ADD,
+            width: 1,
+            dst: 8,
+            lanes: 1,
+            a: [RVal::Temp(2), RVal::Unused, RVal::Unused, RVal::Unused],
+            b: [RVal::Const(0), RVal::Unused, RVal::Unused, RVal::Unused],
+            c: unused,
+            d: unused,
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: 0,
+        };
+        let mut raw = vec![maxs, mins, keep];
+        fuse_clamp_ops(&mut raw, &out_vals);
+        assert_eq!(raw.len(), 3);
+        assert_eq!(raw[0].kind(), K_EXT);
+        assert_eq!(raw[0].imm, EXT_VMAXS);
+    }
+
+    #[test]
+    fn vec_max_min_clamp_fuses_and_matches_the_vm() {
+        const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+"#;
+        const FS_FUSED: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform float uT;
+out vec4 fragColor;
+void main() {
+  vec3 c = texture(uTex, vUv).rgb;
+  vec3 a = max(c * uT, 0.0);
+  vec3 b = min(a, 1.0);
+  fragColor = vec4(b, 1.0);
+}
+"#;
+        const FS_LIVE: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform float uT;
+out vec4 fragColor;
+void main() {
+  vec3 c = texture(uTex, vUv).rgb;
+  vec3 a = max(c * uT, 0.0);
+  vec3 b = min(a, 1.0);
+  fragColor = vec4(b + a * 0.5, 1.0);
+}
+"#;
+        let fused = compile_and_link(VS, FS_FUSED, GlApi::WebGl2, &[]).expect("links");
+        let kernel = recognize(&fused, true).expect("fused recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(
+            ops.iter().any(|op| op.kind() & 0x9f == K_VCLAMPS),
+            "max+min must fuse into clamp"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| op.kind() & 0x9f == K_EXT && matches!(op.c(), EXT_VMAXS | EXT_VMINS)),
+            "fused max/min must not remain"
+        );
+        check_kernel_parity(&fused, &kernel, 64);
+        let live = compile_and_link(VS, FS_LIVE, GlApi::WebGl2, &[]).expect("links");
+        let kernel = recognize(&live, true).expect("live recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(ops
+            .iter()
+            .any(|op| op.kind() & 0x9f == K_EXT && op.c() == EXT_VMAXS));
+        assert!(ops
+            .iter()
+            .any(|op| op.kind() & 0x9f == K_EXT && op.c() == EXT_VMINS));
+        check_kernel_parity(&live, &kernel, 64);
     }
 }
