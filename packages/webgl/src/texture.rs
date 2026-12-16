@@ -13,7 +13,7 @@ use core::arch::wasm32::{
     f32x4_mul, f32x4_nearest, f32x4_replace_lane, f32x4_splat, i8x16_bitmask, i8x16_shuffle,
     i16x8_add, i16x8_mul, i16x8_splat, i16x8_sub, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane,
     i32x4_gt, i32x4_lt, i32x4_max, i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl, i32x4_shr,
-    i32x4_shuffle, i32x4_splat, i32x4_sub, i64x2_extract_lane, u16x8_extend_high_u8x16,
+    i32x4_shuffle, i32x4_splat, i32x4_sub, i64x2, i64x2_extract_lane, u16x8_extend_high_u8x16,
     u16x8_extend_low_u8x16, u16x8_narrow_i32x4, u32x4, u32x4_extend_low_u16x8, u32x4_lt, u32x4_shr,
     u32x4_splat, v128, v128_and, v128_or, v128_xor,
 };
@@ -2659,6 +2659,41 @@ fn array_layer(layer_f: f32, depth: u32) -> usize {
 /// The one array layer every active lane resolves to, or `None` when they disagree.
 #[inline(always)]
 fn uniform_array_layer(layer: &Lane16, qm: u8, depth: u32) -> Option<usize> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if qm == 0xF {
+            let last = depth.max(1) as i64 - 1;
+            let last_i = last as i32;
+            let last_f = Lane4::splat_f32(last as f32);
+            let zero = Lane4::zero();
+            let half = Lane4::splat_f32(0.5);
+            let one = i32x4_splat(1);
+            let abs_mask = i32x4_splat(0x7fff_ffff);
+            let inf_bits = i32x4_splat(0x7f80_0000);
+            let layer_lane = |x: Lane4| -> v128 {
+                let t = x.trunc();
+                let frac = x.sub(t);
+                let inc = v128_and(frac.ge(half).0, one);
+                let tc = t.max(zero).min(last_f);
+                let ti = crate::math::trunc_i32_bounded_v128(tc.0);
+                let r = i32x4_min(i32x4_add(ti, inc), i32x4_splat(last_i));
+                let finite = i32x4_lt(v128_and(x.0, abs_mask), inf_bits);
+                lane_select_i32(r, i32x4_splat(0), finite)
+            };
+            let r0 = layer_lane(layer.0[0]);
+            let r1 = layer_lane(layer.0[1]);
+            let r2 = layer_lane(layer.0[2]);
+            let r3 = layer_lane(layer.0[3]);
+            let lo = i32x4_min(i32x4_min(r0, r1), i32x4_min(r2, r3));
+            let hi = i32x4_max(i32x4_max(r0, r1), i32x4_max(r2, r3));
+            let same = i32x4_shuffle::<0, 0, 0, 0>(lo, lo);
+            let eq = v128_and(i32x4_eq(lo, hi), i32x4_eq(lo, same));
+            if i8x16_bitmask(eq) == 0xffff {
+                return Some(i32x4_extract_lane::<0>(lo) as usize);
+            }
+            return None;
+        }
+    }
     let mut found: Option<usize> = None;
     for q in 0..4 {
         if qm & (1 << q) == 0 {
@@ -8244,24 +8279,39 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
 #[inline(never)]
 extern "C" fn f16_to_f32_x4_bits(raw: v128) -> v128 {
     let raw = u32x4_extend_low_u16x8(raw);
-    let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
     let abs = v128_and(raw, i32x4_splat(0x7fff));
     let exp = u32x4_shr(abs, 10);
-    let mant = v128_and(raw, i32x4_splat(0x03ff));
-    let normal = v128_or(
-        sign,
-        i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+    let zero = i32x4_splat(0);
+    let is_zero = i32x4_eq(abs, zero);
+    let valid = v128_or(
+        v128_and(i32x4_ne(exp, zero), i32x4_lt(exp, i32x4_splat(31))),
+        is_zero,
     );
-    let sub_scale = f32x4_splat(1.0 / 16_777_216.0);
-    let sub = v128_or(sign, f32x4_mul(f32x4_convert_i32x4(mant), sub_scale));
-    let inf = v128_or(sign, i32x4_splat(0x7f80_0000));
-    let special = lane_select_i32(
-        inf,
-        i32x4_splat(0x7fc0_0000),
-        i32x4_eq(mant, i32x4_splat(0)),
-    );
-    let low = lane_select_i32(sub, normal, i32x4_eq(exp, i32x4_splat(0)));
-    lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(31)))
+    if i8x16_bitmask(valid) == 0xffff {
+        let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+        let normal = v128_or(
+            sign,
+            i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+        );
+        lane_select_i32(sign, normal, is_zero)
+    } else {
+        let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+        let mant = v128_and(raw, i32x4_splat(0x03ff));
+        let normal = v128_or(
+            sign,
+            i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+        );
+        let sub_scale = f32x4_splat(1.0 / 16_777_216.0);
+        let sub = v128_or(sign, f32x4_mul(f32x4_convert_i32x4(mant), sub_scale));
+        let inf = v128_or(sign, i32x4_splat(0x7f80_0000));
+        let special = lane_select_i32(
+            inf,
+            i32x4_splat(0x7fc0_0000),
+            i32x4_eq(mant, i32x4_splat(0)),
+        );
+        let low = lane_select_i32(sub, normal, i32x4_eq(exp, i32x4_splat(0)));
+        lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(31)))
+    }
 }
 
 /// Decodes four half-float channels to f32 lanes; bit-identical to `f16_to_f32`.
@@ -8269,9 +8319,11 @@ extern "C" fn f16_to_f32_x4_bits(raw: v128) -> v128 {
 fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let lo = u32::from(h[0]) | (u32::from(h[1]) << 16);
-        let hi = u32::from(h[2]) | (u32::from(h[3]) << 16);
-        Lane4(f16_to_f32_x4_bits(i32x4(lo as i32, hi as i32, 0, 0)))
+        let raw = u64::from(h[0])
+            | (u64::from(h[1]) << 16)
+            | (u64::from(h[2]) << 32)
+            | (u64::from(h[3]) << 48);
+        Lane4(f16_to_f32_x4_bits(i64x2(raw as i64, 0)))
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -10800,19 +10852,15 @@ fn fixed_weights4(f: Lane4) -> Weight4 {
     }
 }
 
-/// Hardware-TMU bilinear blend of four RGBA8 pixels, two at a time.
+/// Hardware-TMU bilinear blend of four RGBA8 pixels, two at a time, from vector corner words.
 /// `wx1`/`wy1` are `0..=256` fixed-point weights per lane, so `wx0 = 256 - wx1`. Both
 /// lerps are exact integers below `255 * 65536 < 2^24`, so the `f32` result is exact.
 /// Returns channel-major integer lanes before the caller's `INV_255_65536` scale.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn bilerp_rgba8_quad_i32(
-    p00: [u32; 4], p10: [u32; 4], p01: [u32; 4], p11: [u32; 4], wx1: Weight4, wy1: Weight4,
+fn bilerp_rgba8_quad_v(
+    c00: v128, c10: v128, c01: v128, c11: v128, wx1: Weight4, wy1: Weight4,
 ) -> [v128; 4] {
-    let c00 = u32x4(p00[0], p00[1], p00[2], p00[3]);
-    let c10 = u32x4(p10[0], p10[1], p10[2], p10[3]);
-    let c01 = u32x4(p01[0], p01[1], p01[2], p01[3]);
-    let c11 = u32x4(p11[0], p11[1], p11[2], p11[3]);
     // Duplicate each 16-bit weight into both halves, then broadcast 32-bit pairs; this
     // replaces two byte-shuffle masks (each materialized from immediates) with one
     // shift/or and two lane shuffles.
@@ -10868,6 +10916,19 @@ fn bilerp_rgba8_quad_i32(
         i32x4_shuffle::<1, 3, 5, 7>(r01_lo, r23_lo),
         i32x4_shuffle::<1, 3, 5, 7>(r01_hi, r23_hi),
     ]
+}
+
+/// Hardware-TMU bilinear blend of four RGBA8 pixels from array corner words.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn bilerp_rgba8_quad_i32(
+    p00: [u32; 4], p10: [u32; 4], p01: [u32; 4], p11: [u32; 4], wx1: Weight4, wy1: Weight4,
+) -> [v128; 4] {
+    let c00 = u32x4(p00[0], p00[1], p00[2], p00[3]);
+    let c10 = u32x4(p10[0], p10[1], p10[2], p10[3]);
+    let c01 = u32x4(p01[0], p01[1], p01[2], p01[3]);
+    let c11 = u32x4(p11[0], p11[1], p11[2], p11[3]);
+    bilerp_rgba8_quad_v(c00, c10, c01, c11, wx1, wy1)
 }
 
 /// Float view of [`bilerp_rgba8_quad_i32`]; every channel is exact below `2^24`.
@@ -11658,12 +11719,42 @@ fn sample_f16_linear_lane(
     top.add(bot.sub(top).mul(Lane4::splat_f32(fy)))
 }
 
-/// Writes one nearest RGBA16F quad transposed into `out`, from materialized tap offsets.
+/// One lane of a `Lane4` at a compile-time lane index, as an `f32`.
+#[inline(always)]
+fn lane_f32_const<const L: usize>(v: Lane4) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        f32x4_extract_lane::<L>(v.0)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.to_f32s()[L]
+    }
+}
+
+/// Texel offsets of one RGBA16F quad, kept in the target's tap vector form.
+#[inline(always)]
+fn f16_offsets(pot: bool, xs: Tap4, ys: Tap4, shift: u32, w: usize, last: usize) -> Tap4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if pot {
+            v128_and(v128_or(i32x4_shl(ys, shift), xs), i32x4_splat(last as i32))
+        } else {
+            i32x4_add(i32x4_mul(ys, i32x4_splat(w as i32)), xs)
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        if pot { nearest_offsets(xs, ys, shift, last) } else { row_offsets(xs, ys, w) }
+    }
+}
+
+/// Writes one nearest RGBA16F quad transposed into `out`, from tap offsets in vector form.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_f16_nearest_quad_into(
     pixels: &[[u16; 4]],
-    idx: &[usize; 4],
+    idx: Tap4,
     last: usize,
     out: &mut [Lane16; 4],
     q: usize,
@@ -11671,10 +11762,12 @@ fn sample_f16_nearest_quad_into(
     if last >= pixels.len() {
         return;
     }
-    let mut lanes = [Lane4::zero(); 4];
-    for l in 0..4 {
-        lanes[l] = f16_lane_at(pixels, idx[l], last);
-    }
+    let lanes = [
+        f16_lane_at(pixels, tap_lane::<0>(idx), last),
+        f16_lane_at(pixels, tap_lane::<1>(idx), last),
+        f16_lane_at(pixels, tap_lane::<2>(idx), last),
+        f16_lane_at(pixels, tap_lane::<3>(idx), last),
+    ];
     let quad = Lane4::transpose4(lanes);
     out[0].0[q] = quad[0];
     out[1].0[q] = quad[1];
@@ -11682,32 +11775,124 @@ fn sample_f16_nearest_quad_into(
     out[3].0[q] = quad[3];
 }
 
-/// Writes one linear RGBA16F quad transposed into `out`, from materialized tap offsets.
+/// Writes one linear RGBA16F quad transposed into `out`, from tap offsets in vector form.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_f16_linear_quad_into(
     pixels: &[[u16; 4]],
-    p00: &[usize; 4],
-    p10: &[usize; 4],
-    p01: &[usize; 4],
-    p11: &[usize; 4],
-    fx: &[f32; 4],
-    fy: &[f32; 4],
+    p00: Tap4,
+    p10: Tap4,
+    p01: Tap4,
+    p11: Tap4,
+    fx: Lane4,
+    fy: Lane4,
     last: usize,
     out: &mut [Lane16; 4],
     q: usize,
 ) {
-    let mut lanes = [Lane4::zero(); 4];
-    for l in 0..4 {
-        lanes[l] = sample_f16_linear_lane(
-            pixels, p00[l], p10[l], p01[l], p11[l], fx[l], fy[l], last,
-        );
-    }
+    let (a0, a1, a2, a3) = (
+        tap_lane::<0>(p00),
+        tap_lane::<1>(p00),
+        tap_lane::<2>(p00),
+        tap_lane::<3>(p00),
+    );
+    let (b0, b1, b2, b3) = (
+        tap_lane::<0>(p10),
+        tap_lane::<1>(p10),
+        tap_lane::<2>(p10),
+        tap_lane::<3>(p10),
+    );
+    let (c0, c1, c2, c3) = (
+        tap_lane::<0>(p01),
+        tap_lane::<1>(p01),
+        tap_lane::<2>(p01),
+        tap_lane::<3>(p01),
+    );
+    let (d0, d1, d2, d3) = (
+        tap_lane::<0>(p11),
+        tap_lane::<1>(p11),
+        tap_lane::<2>(p11),
+        tap_lane::<3>(p11),
+    );
+    let (fx0, fx1, fx2, fx3) = (
+        lane_f32_const::<0>(fx),
+        lane_f32_const::<1>(fx),
+        lane_f32_const::<2>(fx),
+        lane_f32_const::<3>(fx),
+    );
+    let (fy0, fy1, fy2, fy3) = (
+        lane_f32_const::<0>(fy),
+        lane_f32_const::<1>(fy),
+        lane_f32_const::<2>(fy),
+        lane_f32_const::<3>(fy),
+    );
+    let lanes = [
+        sample_f16_linear_lane(pixels, a0, b0, c0, d0, fx0, fy0, last),
+        sample_f16_linear_lane(pixels, a1, b1, c1, d1, fx1, fy1, last),
+        sample_f16_linear_lane(pixels, a2, b2, c2, d2, fx2, fy2, last),
+        sample_f16_linear_lane(pixels, a3, b3, c3, d3, fx3, fy3, last),
+    ];
     let quad = Lane4::transpose4(lanes);
     out[0].0[q] = quad[0];
     out[1].0[q] = quad[1];
     out[2].0[q] = quad[2];
     out[3].0[q] = quad[3];
+}
+
+/// Linear Rgba16F batch for plain POT repeat or clamp wraps, with both wrap kinds fixed at
+/// compile time so the quad loop carries no tap-rule dispatch.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_linear_plain_4quads<const XR: bool, const YR: bool>(
+    pixels: &[[u16; 4]],
+    w: usize,
+    h: usize,
+    x_bound: i32,
+    y_bound: i32,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let count = w.saturating_mul(h);
+    if count == 0 || pixels.len() != count {
+        return false;
+    }
+    let last = count - 1;
+    let wv = i32x4_splat(w as i32);
+    let offsets = |xs: Tap4, ys: Tap4| i32x4_add(i32x4_mul(ys, wv), xs);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let taps = match (XR, YR) {
+            (true, true) => fast_taps_npot_pair::<
+                NPOT_KIND_POT_REPEAT,
+                NPOT_KIND_POT_REPEAT,
+            >(x_bound, y_bound, u.0[q], v.0[q]),
+            (true, false) => fast_taps_npot_pair::<
+                NPOT_KIND_POT_REPEAT,
+                NPOT_KIND_CLAMP,
+            >(x_bound, y_bound, u.0[q], v.0[q]),
+            (false, true) => fast_taps_npot_pair::<
+                NPOT_KIND_CLAMP,
+                NPOT_KIND_POT_REPEAT,
+            >(x_bound, y_bound, u.0[q], v.0[q]),
+            (false, false) => {
+                fast_taps_npot_pair::<NPOT_KIND_CLAMP, NPOT_KIND_CLAMP>(
+                    x_bound, y_bound, u.0[q], v.0[q],
+                )
+            }
+        };
+        let Some((x, y)) = taps else {
+            return false;
+        };
+        let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
+        let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
+        sample_f16_linear_quad_into(pixels, p00, p10, p01, p11, x.2, y.2, last, out, q);
+    }
+    true
 }
 
 /// Samples one Rgba16F level for every active quad with `filter`; false when the level is not
@@ -11729,6 +11914,28 @@ fn sample_f16_level_4quads(
     let count = w.saturating_mul(level.h as usize);
     if count == 0 || pixels.len() != count {
         return false;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if filter == FilterMode::Linear {
+        if let (Some((xr, xb)), Some((yr, yb))) =
+            (plain_axis_wrap(level.ws), plain_axis_wrap(level.wt))
+        {
+            let h = level.h as usize;
+            return match (xr, yr) {
+                (true, true) => sample_f16_linear_plain_4quads::<true, true>(
+                    pixels, w, h, xb, yb, u, v, qm, out,
+                ),
+                (true, false) => sample_f16_linear_plain_4quads::<true, false>(
+                    pixels, w, h, xb, yb, u, v, qm, out,
+                ),
+                (false, true) => sample_f16_linear_plain_4quads::<false, true>(
+                    pixels, w, h, xb, yb, u, v, qm, out,
+                ),
+                (false, false) => sample_f16_linear_plain_4quads::<false, false>(
+                    pixels, w, h, xb, yb, u, v, qm, out,
+                ),
+            };
+        }
     }
     let shift = level.w.trailing_zeros();
     let (rs, rt) = (TapRule::from_axis(level.ws), TapRule::from_axis(level.wt));
@@ -11763,9 +11970,7 @@ fn sample_f16_level_quad_into(
     q: usize,
 ) -> bool {
     let last = count.wrapping_sub(1);
-    let offsets = |xs: Tap4, ys: Tap4| {
-        if pot { nearest_offsets(xs, ys, shift, last) } else { row_offsets(xs, ys, w) }
-    };
+    let offsets = |xs: Tap4, ys: Tap4| f16_offsets(pot, xs, ys, shift, w, last);
     match filter {
         FilterMode::Nearest => {
             let (Some(xs), Some(ys)) = (nearest_rule_4(rs, u), nearest_rule_4(rt, v)) else {
@@ -11776,7 +11981,7 @@ fn sample_f16_level_quad_into(
             if last >= pixels.len() {
                 return false;
             }
-            sample_f16_nearest_quad_into(pixels, &idx, last, out, q);
+            sample_f16_nearest_quad_into(pixels, idx, last, out, q);
         }
         FilterMode::Linear => {
             let (Some(x), Some(y)) = (fast_taps_rule(rs, u), fast_taps_rule(rt, v)) else {
@@ -11784,13 +11989,12 @@ fn sample_f16_level_quad_into(
             };
             let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
             let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
-            let (fx, fy) = (x.2.to_f32s(), y.2.to_f32s());
             // The guard proves `last < pixels.len()`, so the tap gathers need no checks.
             if last >= pixels.len() {
                 return false;
             }
             sample_f16_linear_quad_into(
-                pixels, &p00, &p10, &p01, &p11, &fx, &fy, last, out, q,
+                pixels, p00, p10, p01, p11, x.2, y.2, last, out, q,
             );
         }
     }
@@ -12256,6 +12460,69 @@ fn sample_u8_linear_pot_4quads_mirror(
     }
 }
 
+/// Gathers the four corner words of one quad whose row bases are scalar, from the two row
+/// slices. Uniform X taps share each corner across lanes, so magnified strips gather 4 or 8
+/// texels instead of 16.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn masked_taps_rows_same_v(
+    r0_row: &[[u8; 4]],
+    r1_row: &[[u8; 4]],
+    x0: v128,
+    x1: v128,
+) -> [v128; 4] {
+    let m0 = r0_row.len() - 1;
+    let m1 = r1_row.len() - 1;
+    let texel0 = |index: usize| u32::from_le_bytes(r0_row[index & m0]);
+    let texel1 = |index: usize| u32::from_le_bytes(r1_row[index & m1]);
+    if x_taps_uniform(x0, x1) {
+        let xa = tap_lane::<0>(x0);
+        let xb = tap_lane::<0>(x1);
+        let t00 = texel0(xa) as i32;
+        let t10 = texel0(xb) as i32;
+        let t01 = texel1(xa) as i32;
+        let t11 = texel1(xb) as i32;
+        return [
+            i32x4_splat(t00),
+            i32x4_splat(t10),
+            i32x4_splat(t01),
+            i32x4_splat(t11),
+        ];
+    }
+    if x_pairs_uniform(x0, x1) {
+        let (xa0, xa1) = (tap_lane::<0>(x0), tap_lane::<1>(x0));
+        let (xb0, xb1) = (tap_lane::<0>(x1), tap_lane::<1>(x1));
+        let (r0a, r0b) = (texel0(xa0), texel0(xa1));
+        let (r0c, r0d) = (texel0(xb0), texel0(xb1));
+        let (r1a, r1b) = (texel1(xa0), texel1(xa1));
+        let (r1c, r1d) = (texel1(xb0), texel1(xb1));
+        return [
+            u32x4(r0a, r0b, r0a, r0b),
+            u32x4(r0c, r0d, r0c, r0d),
+            u32x4(r1a, r1b, r1a, r1b),
+            u32x4(r1c, r1d, r1c, r1d),
+        ];
+    }
+    let (a0, a1, a2, a3) = (
+        tap_lane::<0>(x0),
+        tap_lane::<1>(x0),
+        tap_lane::<2>(x0),
+        tap_lane::<3>(x0),
+    );
+    let (b0, b1, b2, b3) = (
+        tap_lane::<0>(x1),
+        tap_lane::<1>(x1),
+        tap_lane::<2>(x1),
+        tap_lane::<3>(x1),
+    );
+    [
+        u32x4(texel0(a0), texel0(a1), texel0(a2), texel0(a3)),
+        u32x4(texel0(b0), texel0(b1), texel0(b2), texel0(b3)),
+        u32x4(texel1(a0), texel1(a1), texel1(a2), texel1(a3)),
+        u32x4(texel1(b0), texel1(b1), texel1(b2), texel1(b3)),
+    ]
+}
+
 /// Row-hoisted packed POT batch: constant V across the strip resolves the V taps, row
 /// bases and vertical weights once, leaving each quad only its X taps and gathers.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -12277,6 +12544,37 @@ fn sample_u8_packed_pot_4quads_rows<const XR: bool, const YR: bool, const ROWS_S
     }
     let half = Lane4::splat_f32(0.5);
     let limit = Lane4::splat_f32(1e9);
+    if ROWS_SAME {
+        let w = x_bound as usize + 1;
+        if w == 0 {
+            return false;
+        }
+        let r0 = tap_lane::<0>(row0);
+        let r1 = tap_lane::<0>(row1);
+        let Some(r0_row) = pix.get(r0..r0 + w) else { return false };
+        let Some(r1_row) = pix.get(r1..r1 + w) else { return false };
+        if r0_row.len() != w || r1_row.len() != w || r0_row.is_empty() || r1_row.is_empty() {
+            return false;
+        }
+        for q in 0..4 {
+            let x = u.0[q].mul_sub(x_size, half);
+            let flx = x.floor();
+            if !flx.abs().lt(limit).mask_all() {
+                return false;
+            }
+            let (x0, x1) = pot_axis_plain::<XR>(flx, i32x4_splat(x_bound));
+            let wx = fixed_weights4(x.sub(flx));
+            let c = masked_taps_rows_same_v(r0_row, r1_row, x0, x1);
+            let ch = bilerp_rgba8_quad_v(c[0], c[1], c[2], c[3], wx, wy);
+            let px = pack_bilerp_quad_i32(ch, alpha_mask);
+            let base = (q & 3) * 4;
+            out[base] = (i32x4_extract_lane::<0>(px) as u32).to_le_bytes();
+            out[base + 1] = (i32x4_extract_lane::<1>(px) as u32).to_le_bytes();
+            out[base + 2] = (i32x4_extract_lane::<2>(px) as u32).to_le_bytes();
+            out[base + 3] = (i32x4_extract_lane::<3>(px) as u32).to_le_bytes();
+        }
+        return true;
+    }
     let mask = pix.len() - 1;
     for q in 0..4 {
         let x = u.0[q].mul_sub(x_size, half);
@@ -13246,6 +13544,29 @@ fn srgb_linear_pot_two_columns(
     ])
 }
 
+/// General 4-lane POT sRGB decode, kept out of line so the shared-corner fast paths keep a
+/// small live set.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn srgb_linear_pot_general(
+    pixels: &[[u8; 4]],
+    mask: usize,
+    i00: Tap4,
+    i10: Tap4,
+    i01: Tap4,
+    i11: Tap4,
+    fx: Lane4,
+    fy: Lane4,
+) -> [Lane4; 4] {
+    Lane4::transpose4([
+        srgb_linear_lane_pot::<0>(pixels, i00, i10, i01, i11, mask, fx, fy),
+        srgb_linear_lane_pot::<1>(pixels, i00, i10, i01, i11, mask, fx, fy),
+        srgb_linear_lane_pot::<2>(pixels, i00, i10, i01, i11, mask, fx, fy),
+        srgb_linear_lane_pot::<3>(pixels, i00, i10, i01, i11, mask, fx, fy),
+    ])
+}
+
 /// Bilinear sRGB blend of one POT quad from its resolved axis taps.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -13322,12 +13643,7 @@ fn srgb_linear_pot_color(level: &SrgbLevel<'_>, x: QuadAxis, y: QuadAxis) -> [La
             );
         }
     }
-    Lane4::transpose4([
-        srgb_linear_lane_pot::<0>(pixels, i00, i10, i01, i11, mask, fx, fy),
-        srgb_linear_lane_pot::<1>(pixels, i00, i10, i01, i11, mask, fx, fy),
-        srgb_linear_lane_pot::<2>(pixels, i00, i10, i01, i11, mask, fx, fy),
-        srgb_linear_lane_pot::<3>(pixels, i00, i10, i01, i11, mask, fx, fy),
-    ])
+    srgb_linear_pot_general(pixels, mask, i00, i10, i01, i11, fx, fy)
 }
 
 /// Bilinear sRGB blend of one NPOT quad from its resolved axis taps.
