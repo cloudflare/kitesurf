@@ -2277,6 +2277,12 @@ pub struct Rasterizer {
     /// Test-only: quads that took the direct affine strip path.
     #[cfg(test)]
     direct_affine_quads: usize,
+    /// Test-only: native fragment kernel evaluations that completed.
+    #[cfg(test)]
+    native_evals: u64,
+    /// Test-only: batched `Rgba32F` target flushes that ran.
+    #[cfg(test)]
+    f32_fast_flushes: u64,
 }
 
 impl Default for Rasterizer {
@@ -2432,6 +2438,10 @@ impl Rasterizer {
             force_vrs_generic: false,
             #[cfg(test)]
             direct_affine_quads: 0,
+            #[cfg(test)]
+            native_evals: 0,
+            #[cfg(test)]
+            f32_fast_flushes: 0,
         }
     }
 }
@@ -2601,6 +2611,8 @@ impl Rasterizer {
             self.discard_full_quads = 0;
             self.vrs_quads_pushed = 0;
             self.direct_affine_quads = 0;
+            self.native_evals = 0;
+            self.f32_fast_flushes = 0;
             self.raster_passes += 1;
         }
         // `stride` is `5 + vary_stride` for the program, so a shorter buffer stores no vertex.
@@ -2625,16 +2637,6 @@ impl Rasterizer {
         let force_vm = self.force_vm;
         #[cfg(not(test))]
         let force_vm = false;
-        let fast_color = if !force_vm
-            && writes_color
-            && !program.fs.reflection.uses_discard
-            && !frag_depth
-            && state.draw_buffers[1..].iter().all(Option::is_none)
-        {
-            program.fs.reflection.trivial
-        } else {
-            None
-        };
         let force_opaque_alpha = state.force_opaque_alpha;
         let has_depth = target.depth.is_some();
         let has_stencil = target.stencil.is_some();
@@ -2654,12 +2656,31 @@ impl Rasterizer {
             target.colors[0].as_ref(),
             Some(plane) if plane.format() == ColorFormat::Rgba8
         );
+        let color_is_rgba32f = matches!(
+            target.colors[0].as_ref(),
+            Some(plane) if plane.format() == ColorFormat::Rgba32F
+        );
+        let single_f32 = color_is_rgba32f
+            && writes_color
+            && color_outputs == 1
+            && state.draw_buffers[0] == Some(0);
+        let fast_color = if !force_vm
+            && writes_color
+            && !program.fs.reflection.uses_discard
+            && !frag_depth
+            && state.draw_buffers[1..].iter().all(Option::is_none)
+            && !single_f32
+        {
+            program.fs.reflection.trivial
+        } else {
+            None
+        };
         let needs_depth = state.depth.test_enabled && has_depth;
         let stencil_on = state.stencil.enabled && has_stencil;
         // A `gl_FragDepth` draw cannot test depth before shading, so no early test runs.
         let has_pixel_test = (needs_depth || stencil_on) && !frag_depth;
-        // The kernel is only consulted with a tile cache; stencil draws keep the VM so
-        // their fail/zfail side effects stay on the existing paths.
+        // The kernel runs on cached targets and single `Rgba32F` targets; stencil draws keep
+        // the VM so their fail/zfail side effects stay on the existing paths.
         if frag_depth || stencil_on || force_vm {
             self.native_kernel = None;
         }
@@ -2866,6 +2887,8 @@ impl Rasterizer {
                     self.vrs_sub_quads = raster.vrs_sub_quads;
                     self.hiz_tiles_skipped = raster.hiz_tiles_skipped;
                     self.direct_affine_quads = raster.direct_affine_quads;
+                    self.native_evals = raster.native_evals;
+                    self.f32_fast_flushes = raster.f32_fast_flushes;
                 }
                 false
             }
@@ -3435,6 +3458,18 @@ enum LinearBlendKind {
     SrcAlphaOne,
 }
 
+/// True for the additive `ONE`/`ONE` `Add` blend family on every channel.
+#[inline(always)]
+fn is_one_one_add_blend(blend: &BlendState) -> bool {
+    blend.enabled
+        && blend.eq_rgb == BlendEquation::Add
+        && blend.eq_alpha == BlendEquation::Add
+        && blend.src_rgb == BlendFactor::One
+        && blend.dst_rgb == BlendFactor::One
+        && blend.src_alpha == BlendFactor::One
+        && blend.dst_alpha == BlendFactor::One
+}
+
 /// Recognizes the linear-RGBA8 `Add` blend families that `blend_linear_px` mirrors.
 #[inline(always)]
 fn linear_blend_kind(blend: &BlendState) -> Option<LinearBlendKind> {
@@ -3710,6 +3745,26 @@ fn write_pixel_att(
     a: f32,
 ) {
     write_pixel_color(state, target, idx, i, r, g, b, a);
+}
+
+/// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
+#[inline(always)]
+fn store_f32_pixel(floats: &mut [f32], base: usize, src: [f32; 4], additive: bool, force: bool) {
+    let Some(dst) = floats.get_mut(base..base + 4) else {
+        return;
+    };
+    let out = if additive {
+        [
+            src[0] + dst[0],
+            src[1] + dst[1],
+            src[2] + dst[2],
+            src[3] + dst[3],
+        ]
+    } else {
+        src
+    };
+    let out = force_alpha(out, force);
+    dst.copy_from_slice(&out);
 }
 
 /// MRT untiled commit: reads the lane's outputs from the batch, outlined for clean codegen.
@@ -5800,6 +5855,8 @@ struct Raster<'a> {
     native_opaque: bool,
     /// Native color kernel whose `flush` can pack bytes without the per-pixel path.
     native_pack: bool,
+    /// Single `Rgba32F` target fast flush: `0` none, `1` opaque, `2` additive.
+    f32_flush_kind: u8,
     /// Opaque depth-tested draw whose constant-color triangles can write the cache directly.
     opaque_const: bool,
     /// True while `hiz_max` is valid and depth writes can tighten it.
@@ -5844,6 +5901,12 @@ struct Raster<'a> {
     /// Test-only: quads that took the direct affine strip path.
     #[cfg(test)]
     direct_affine_quads: usize,
+    /// Test-only: native fragment kernel evaluations that completed.
+    #[cfg(test)]
+    native_evals: u64,
+    /// Test-only: batched `Rgba32F` target flushes that ran.
+    #[cfg(test)]
+    f32_fast_flushes: u64,
 }
 
 /// Runtime-indexed cold flush dispatch: `wasm-opt -O3` inlines every single-caller
@@ -5873,6 +5936,17 @@ fn cold_flush_mrt(r: &mut Raster<'_>, alive: u32, early: u32, front: bool) {
 fn cold_flush_mrt_frag_depth(r: &mut Raster<'_>, alive: u32, _early: u32, front: bool) {
     r.flush_mrt_frag_depth(alive, front);
 }
+
+fn cold_flush_f32_opaque(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
+    r.flush_f32_target_quads(alive & early, false);
+}
+
+fn cold_flush_f32_additive(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
+    r.flush_f32_target_quads(alive & early, true);
+}
+
+/// `0` = opaque, `1` = additive.
+const F32_TARGET_FLUSH: [ColdFlushFn; 2] = [cold_flush_f32_opaque, cold_flush_f32_additive];
 
 /// `0` = VRS, `1` = depth-only native kernel.
 const EARLY_COLD_FLUSH: [ColdFlushFn; 2] = [cold_flush_vrs, cold_flush_native_depth];
@@ -6156,7 +6230,20 @@ impl<'a> Raster<'a> {
         let fast_opaque = cache.is_some() && ctx.fast_opaque();
         let fast_opaque_discard = cache.is_some() && ctx.fast_opaque_discard();
         let opaque_untested = cache.is_some() && ctx.fast_opaque_untested();
-        let native_kernel = if cache.is_some() { native_kernel } else { None };
+        let color_is_rgba32f = matches!(
+            target.colors[0].as_ref(),
+            Some(plane) if plane.format() == ColorFormat::Rgba32F
+        );
+        let f32_single = cache.is_none()
+            && color_is_rgba32f
+            && ctx.writes_color
+            && ctx.color_outputs == 1
+            && ctx.state.draw_buffers[0] == Some(0);
+        let native_kernel = if cache.is_some() || f32_single {
+            native_kernel
+        } else {
+            None
+        };
         let native_color = native_kernel.is_some_and(|k| k.writes_color());
         let native_discard = native_kernel.is_some_and(|k| k.uses_discard());
         let single_color = ctx.writes_color
@@ -6164,17 +6251,42 @@ impl<'a> Raster<'a> {
             && !ctx.state.blend.enabled
             && ctx.state.color_mask == [true; 4]
             && ctx.state.draw_buffers[0] == Some(0);
-        let native_opaque = native_color
+        let native_opaque = cache.is_some()
+            && native_color
             && !native_discard
             && single_color
             && ctx.has_depth
             && !ctx.state.stencil.enabled
             && ctx.state.depth.test_enabled
-            && matches!(ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
-        let native_pack = native_color
+            && matches!(
+                ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            );
+        let native_pack = cache.is_some()
+            && native_color
             && !native_discard
             && single_color
             && (native_opaque || !ctx.state.depth.test_enabled);
+        let f32_opaque = f32_single
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && !ctx.state.stencil.enabled
+            && !ctx.state.blend.enabled
+            && ctx.state.color_mask == [true; 4];
+        let f32_additive = f32_single
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && !ctx.state.stencil.enabled
+            && ctx.state.blend.enabled
+            && is_one_one_add_blend(&ctx.state.blend)
+            && ctx.state.color_mask == [true; 4];
+        let f32_flush_kind = if f32_opaque {
+            1
+        } else if f32_additive {
+            2
+        } else {
+            0
+        };
         let opaque_const = cache.is_some()
             && single_color
             && ctx.has_depth
@@ -6222,19 +6334,21 @@ impl<'a> Raster<'a> {
         // or `gl_FragDepth`; explicit screen-space derivatives are corrected by the coarse
         // packing's half derivative scale instead of disabling the rate reduction.
         let vrs = ctx.vrs_2x2
-            && cache.is_some()
-            && !ctx.uses_discard
-            && !ctx.frag_depth
             && ctx.color_outputs <= 1
             && ctx.writes_color
             && ctx.fast_color.is_none()
-            && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None)
-            && ctx.builtin_mask & FRAG_COORD_MASK == 0;
+            && ctx.builtin_mask & FRAG_COORD_MASK == 0
+            && ((cache.is_some()
+                && !ctx.uses_discard
+                && !ctx.frag_depth
+                && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None))
+                || (f32_single && (f32_opaque || f32_additive)));
         // A mipmapped or dual-filter sampler derives its LOD from lane spacing, and an
         // explicit `dFdx`/`dFdy`/`fwidth` reads it directly, so both pack as 4x4 super-quads
         // of 2-pixel-spaced centres; every other draw keeps the tight 16-independent-quad
         // packing with no helper lanes.
         let vrs_coarse = vrs
+            && cache.is_some()
             && (ctx.samplers.any_mip_or_dual_filter()
                 || ctx.program.fs.uses_explicit_derivatives());
         // Without a depth test no depth write can happen, so the tile cache must not
@@ -6281,6 +6395,7 @@ impl<'a> Raster<'a> {
             native_kernel,
             native_opaque,
             native_pack,
+            f32_flush_kind,
             opaque_const,
             hiz_track: false,
             line_batch,
@@ -6308,6 +6423,10 @@ impl<'a> Raster<'a> {
             force_vrs_generic: false,
             #[cfg(test)]
             direct_affine_quads: 0,
+            #[cfg(test)]
+            native_evals: 0,
+            #[cfg(test)]
+            f32_fast_flushes: 0,
         }
     }
 
@@ -7119,8 +7238,12 @@ impl<'a> Raster<'a> {
                     (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
                 )
             } else {
-                let pick = (cov_bits.trailing_zeros() as usize) & 3;
-                (w1s[pick], w2s[pick])
+                match (cov_bits.trailing_zeros() as usize) & 3 {
+                    0 => (w1s[0], w2s[0]),
+                    1 => (w1s[1], w2s[1]),
+                    2 => (w1s[2], w2s[2]),
+                    _ => (w1s[3], w2s[3]),
+                }
             };
             let z = if needs_z {
                 interp_depth_lane(&self.consts.zc, w1, w2, bias)
@@ -7947,8 +8070,12 @@ impl<'a> Raster<'a> {
                 (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
             )
         } else {
-            let pick = (ok_bits.trailing_zeros() as usize) & 3;
-            (w1s[pick], w2s[pick])
+            match (ok_bits.trailing_zeros() as usize) & 3 {
+                0 => (w1s[0], w2s[0]),
+                1 => (w1s[1], w2s[1]),
+                2 => (w1s[2], w2s[2]),
+                _ => (w1s[3], w2s[3]),
+            }
         };
         self.batch.vrs_stage_c1[lane] = c1;
         self.batch.vrs_stage_c2[lane] = c2;
@@ -10869,6 +10996,12 @@ impl<'a> Raster<'a> {
             return;
         }
         let alive = self.exec_frag(cov, front);
+        if self.f32_flush_kind != 0 {
+            let code = usize::from(self.f32_flush_kind == 2);
+            F32_TARGET_FLUSH[code](self, cov, early, front);
+            self.reset_batch();
+            return;
+        }
         if opaque_path {
             self.flush_opaque(write_mask);
             self.reset_batch();
@@ -10917,6 +11050,9 @@ impl<'a> Raster<'a> {
         // written pixels and their highest depth are tracked per block and merged below.
         let track = write_depth && self.hiz_track;
         if self.cache.is_none() {
+            if self.f32_flush_kind != 0 {
+                self.flush_vrs_f32(self.f32_flush_kind == 2);
+            }
             return;
         }
         let rows = self.batch.vrs_rows;
@@ -10973,6 +11109,200 @@ impl<'a> Raster<'a> {
         }
     }
 
+    /// Batched single-attachment `Rgba32F` flush: writes four pixels per quad straight
+    /// into the float plane, adding the destination for additive blends.
+    #[inline(never)]
+    fn flush_f32_target_quads(&mut self, write_mask: u32, additive: bool) {
+        let ctx = self.ctx;
+        let force = ctx.force_opaque_alpha;
+        let write_depth = self.flush_write_depth;
+        let width = self.target.width as usize;
+        let height = self.target.height as usize;
+        #[cfg(test)]
+        {
+            self.f32_fast_flushes += 1;
+        }
+        let batch = &*self.batch;
+        let RenderTarget { colors, depth, .. } = &mut *self.target;
+        let Some(Some(ColorPlane::Rgba32F(floats))) = colors.get_mut(0) else {
+            return;
+        };
+        for q in 0..batch.quads {
+            let ql = q & QUAD_MASK;
+            let qm = (write_mask >> (ql * 4)) & 0xF;
+            if qm == 0 {
+                continue;
+            }
+            let px0 = batch.qx[ql];
+            let py0 = batch.qy[ql];
+            let sr = batch.outs[0][0].0[ql];
+            let sg = batch.outs[0][1].0[ql];
+            let sb = batch.outs[0][2].0[ql];
+            let sa = batch.outs[0][3].0[ql];
+            let zs = if write_depth {
+                sanitize_depth_lane(batch.depth[ql]).to_f32s()
+            } else {
+                [0.0; 4]
+            };
+            if qm == 0xF
+                && px0 >= 0
+                && py0 >= 0
+                && (px0 as usize) + 1 < width
+                && (py0 as usize) + 1 < height
+            {
+                let top = (py0 as usize * width + px0 as usize) * 4;
+                let bot = ((py0 as usize + 1) * width + px0 as usize) * 4;
+                let [c0, c1, c2, c3] = Lane4::transpose4([sr, sg, sb, sa]);
+                if additive {
+                    let write_row = |dst: &mut [f32], first: Lane4, second: Lane4| {
+                        let p0 = first.add(Lane4::from_f32s(dst[0], dst[1], dst[2], dst[3]));
+                        let p1 = second.add(Lane4::from_f32s(dst[4], dst[5], dst[6], dst[7]));
+                        let mut a = p0.to_f32s();
+                        let mut b = p1.to_f32s();
+                        if force {
+                            a[3] = 1.0;
+                            b[3] = 1.0;
+                        }
+                        dst[0..4].copy_from_slice(&a);
+                        dst[4..8].copy_from_slice(&b);
+                    };
+                    if let Some(dst) = floats.get_mut(top..top + 8) {
+                        write_row(dst, c0, c1);
+                    }
+                    if let Some(dst) = floats.get_mut(bot..bot + 8) {
+                        write_row(dst, c2, c3);
+                    }
+                } else {
+                    let mut px = [c0.to_f32s(), c1.to_f32s(), c2.to_f32s(), c3.to_f32s()];
+                    if force {
+                        for pixel in &mut px {
+                            pixel[3] = 1.0;
+                        }
+                    }
+                    if let Some(dst) = floats.get_mut(top..top + 8) {
+                        dst[0..4].copy_from_slice(&px[0]);
+                        dst[4..8].copy_from_slice(&px[1]);
+                    }
+                    if let Some(dst) = floats.get_mut(bot..bot + 8) {
+                        dst[0..4].copy_from_slice(&px[2]);
+                        dst[4..8].copy_from_slice(&px[3]);
+                    }
+                }
+                if write_depth {
+                    if let Some(buf) = depth.as_mut() {
+                        let idx = py0 as usize * width + px0 as usize;
+                        for (offset, z) in [
+                            (0usize, zs[0]),
+                            (1, zs[1]),
+                            (width, zs[2]),
+                            (width + 1, zs[3]),
+                        ] {
+                            if let Some(slot) = buf.get_mut(idx + offset) {
+                                *slot = z;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            for li in 0..4usize {
+                if qm & (1 << li) == 0 {
+                    continue;
+                }
+                let px = px0 + (li as i32 & 1);
+                let py = py0 + (li as i32 >> 1);
+                if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                    continue;
+                }
+                let idx = py as usize * width + px as usize;
+                let src = [
+                    lane_of(sr, li),
+                    lane_of(sg, li),
+                    lane_of(sb, li),
+                    lane_of(sa, li),
+                ];
+                store_f32_pixel(floats, idx * 4, src, additive, force);
+                if write_depth {
+                    if let Some(buf) = depth.as_mut() {
+                        if let Some(slot) = buf.get_mut(idx) {
+                            *slot = zs[li];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Rgba32F` VRS flush: broadcasts each quad centre to its covered pixels and writes
+    /// full-resolution depth, adding the destination for additive blends.
+    #[inline(never)]
+    fn flush_vrs_f32(&mut self, additive: bool) {
+        let ctx = self.ctx;
+        let force = ctx.force_opaque_alpha;
+        let write_depth = self.flush_write_depth;
+        let width = self.target.width as usize;
+        let height = self.target.height as usize;
+        #[cfg(test)]
+        {
+            self.f32_fast_flushes += 1;
+        }
+        let batch = &*self.batch;
+        let n = batch.vrs_quads.min(VRS_QUADS);
+        let RenderTarget { colors, depth, .. } = &mut *self.target;
+        let Some(Some(ColorPlane::Rgba32F(floats))) = colors.get_mut(0) else {
+            return;
+        };
+        for q in 0..n {
+            let m = vrs_mask_ok(batch.vrs_mask[q]);
+            if m == 0 {
+                continue;
+            }
+            let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            let color = [
+                lane_of(batch.outs[0][0].0[slot], lane),
+                lane_of(batch.outs[0][1].0[slot], lane),
+                lane_of(batch.outs[0][2].0[slot], lane),
+                lane_of(batch.outs[0][3].0[slot], lane),
+            ];
+            let zs = if write_depth {
+                sanitize_depth_lane(batch.vrs_depth[q]).to_f32s()
+            } else {
+                [0.0; 4]
+            };
+            if write_depth {
+                if let Some(buf) = depth.as_mut() {
+                    for li in 0..4usize {
+                        if m & (1 << li) == 0 {
+                            continue;
+                        }
+                        let px = px0 + (li as i32 & 1);
+                        let py = py0 + (li as i32 >> 1);
+                        if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                            continue;
+                        }
+                        if let Some(slot) = buf.get_mut(py as usize * width + px as usize) {
+                            *slot = zs[li];
+                        }
+                    }
+                }
+            }
+            for li in 0..4usize {
+                if m & (1 << li) == 0 {
+                    continue;
+                }
+                let px = px0 + (li as i32 & 1);
+                let py = py0 + (li as i32 >> 1);
+                if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                    continue;
+                }
+                let idx = py as usize * width + px as usize;
+                store_f32_pixel(floats, idx * 4, color, additive, force);
+            }
+        }
+    }
+
     /// Runs the recognized native kernel, falling back to the VM when a slot is missing.
     /// Inlined into the fine flush so a 4-quad batch pays no extra call hop.
     #[inline(always)]
@@ -10982,6 +11312,10 @@ impl<'a> Raster<'a> {
             let active = mask16(cov);
             if !kernel.uses_discard() && kernel.needs_aux() {
                 if self.exec_frag_aux(kernel, cov) {
+                    #[cfg(test)]
+                    {
+                        self.native_evals += 1;
+                    }
                     return active;
                 }
             } else {
@@ -10997,6 +11331,10 @@ impl<'a> Raster<'a> {
                         &mut discard_mask,
                         tape_regs,
                     ) {
+                        #[cfg(test)]
+                        {
+                            self.native_evals += 1;
+                        }
                         return mask16(cov & !u32::from(discard_mask));
                     }
                 } else if kernel.eval_color(
@@ -11007,6 +11345,10 @@ impl<'a> Raster<'a> {
                     &mut outs[..],
                     tape_regs,
                 ) {
+                    #[cfg(test)]
+                    {
+                        self.native_evals += 1;
+                    }
                     return active;
                 }
             }
@@ -11055,6 +11397,10 @@ impl<'a> Raster<'a> {
                     &mut outs[..],
                     tape_regs,
                 ) {
+                    #[cfg(test)]
+                    {
+                        self.native_evals += 1;
+                    }
                     return;
                 }
             }
@@ -12541,8 +12887,8 @@ impl<'a> Raster<'a> {
         self.flush_frag_depth_scalar(alive_bits, front, true);
     }
 
-    /// Packs one point sprite into 2x2 quads so up to 16 pixels share one `vm.run` batch.
-    /// Each point flushes at its boundary, so a pixel is covered once and depth stays fresh.
+    /// Packs point sprites into 2x2 quads so up to 16 pixels share one `vm.run` batch.
+    /// Points batch across the draw unless a depth-tested sprite overlaps pending quads.
     #[inline(never)]
     fn draw_points(&mut self, vertices: &[f32], stride: usize, budget: &mut usize) -> bool {
         let ctx = self.ctx;
@@ -12550,6 +12896,7 @@ impl<'a> Raster<'a> {
         let clip = ctx.clip;
         let point_mask = ctx.builtin_mask
             & ((1 << builtin_id::POINT_COORD_X) | (1 << builtin_id::POINT_COORD_Y));
+        let early_test = ctx.has_pixel_test && !ctx.uses_discard;
         let mut truncated = false;
         'points: for v in vertices.chunks_exact(stride) {
             if *budget == 0 {
@@ -12583,8 +12930,11 @@ impl<'a> Raster<'a> {
             }
             let vary = v.get(CLIP_HEADER_FLOATS..CLIP_HEADER_FLOATS + vary_stride).unwrap_or(&[]);
             let z = sanitize_depth(depth);
-            // A queued point has already tested depth against the same plane it writes.
-            if self.batch.quads > 0 {
+            // A depth-tested sprite that overlaps a queued quad must test against its writes.
+            if early_test
+                && self.batch.quads > 0
+                && self.point_rect_overlaps_pending(x0, x1, y0, y1)
+            {
                 self.flush();
             }
             // A point rect needs no even alignment, so quads start at the rect corner.
@@ -12650,6 +13000,20 @@ impl<'a> Raster<'a> {
         }
         self.flush();
         truncated
+    }
+
+    /// True when a point's pixel rect overlaps any queued quad's 2x2 cell.
+    #[inline(always)]
+    fn point_rect_overlaps_pending(&self, x0: i32, x1: i32, y0: i32, y1: i32) -> bool {
+        for i in 0..self.batch.quads {
+            let ql = i & QUAD_MASK;
+            let px = self.batch.qx[ql];
+            let py = self.batch.qy[ql];
+            if px < x1 && px + 2 > x0 && py < y1 && py + 2 > y0 {
+                return true;
+            }
+        }
+        false
     }
 
     /// Fills one batch slot with a point's constant varyings, depth, and builtins.
@@ -14304,6 +14668,46 @@ void main() {
             PointShader::Const([0.0, 1.0, 0.0, 0.0]),
         );
         assert_same_target(&actual, &expected, "forced alpha with depth");
+    }
+
+    /// Many small points share one batch, while overlapping depth-tested sprites flush first
+    /// so their depth tests still see the earlier sprite's writes.
+    #[test]
+    fn points_batch_across_sprites_and_flush_on_overlap() {
+        let coord = program(
+            VS_BASIC,
+            r#"precision highp float;
+void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
+        );
+        let mut sprites = Vec::new();
+        for i in 0..12 {
+            let x = -0.8 + (i % 4) as f32 * 0.4;
+            let y = -0.6 + (i / 4) as f32 * 0.4;
+            let mut p = vertex(x, y, 0.0, 1.0);
+            p.point_size = 2.0;
+            sprites.push(p);
+        }
+        let st = state(32, 32);
+        let mut actual = target(32, 32);
+        let mut expected = target(32, 32);
+        draw(PrimitiveMode::Points, &sprites, &coord, &st, &mut actual);
+        reference_points(&sprites, &st, &mut expected, PointShader::Coord);
+        assert_same_target(&actual, &expected, "many small sprites");
+
+        let mut near = vertex(-0.2, 0.1, -0.3, 1.0);
+        near.point_size = 7.0;
+        let mut far = vertex(-0.2, 0.1, 0.3, 1.0);
+        far.point_size = 7.0;
+        let mut st = state(32, 32);
+        st.depth = depth_state();
+        for order in [[near, far], [far, near]] {
+            let mut actual = target(32, 32);
+            let mut expected = target(32, 32);
+            expected.materialize_depth();
+            draw(PrimitiveMode::Points, &order, &coord, &st, &mut actual);
+            reference_points(&order, &st, &mut expected, PointShader::Coord);
+            assert_same_target(&actual, &expected, "overlapping depth-tested sprites");
+        }
     }
 
     #[test]
@@ -17743,6 +18147,274 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
             varying(1.0, -1.0, 0.0, 1.0, &[0.6, 0.5, 0.4, 1.0]),
             varying(-1.0, 1.0, 0.0, 1.0, &[0.5, 0.6, 0.5, 1.0]),
         ]
+    }
+
+    fn f32_target(w: u32, h: u32) -> RenderTarget {
+        let mut t = target(w, h);
+        t.colors[0] = Some(ColorPlane::new_rgba32f(w, h));
+        t
+    }
+
+    fn f32_plane(t: &RenderTarget) -> &[f32] {
+        match t.colors[0].as_ref().expect("color plane") {
+            ColorPlane::Rgba32F(v) => v,
+            _ => panic!("expected Rgba32F"),
+        }
+    }
+
+    fn assert_same_f32_target(actual: &RenderTarget, expected: &RenderTarget, label: &str) {
+        let (a, b) = (f32_plane(actual), f32_plane(expected));
+        assert_eq!(a.len(), b.len(), "{label}: plane length");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{label}: lane {i}");
+        }
+        let depth_bits = |t: &RenderTarget| {
+            t.depth
+                .as_ref()
+                .map(|d| d.iter().map(|z| z.to_bits()).collect::<Vec<_>>())
+        };
+        assert_eq!(depth_bits(actual), depth_bits(expected), "{label}: depth");
+        assert_eq!(actual.stencil, expected.stencil, "{label}: stencil");
+    }
+
+    fn draw_f32_target(
+        t: &mut RenderTarget,
+        prog: &CompiledProgram,
+        st: &DrawState,
+        verts: &[ClipVertex],
+        vrs: bool,
+        force_vm: bool,
+    ) -> (u64, u64, usize) {
+        let mut raster = Rasterizer::new();
+        raster.set_vrs_2x2(vrs);
+        raster.set_force_vm(force_vm);
+        let mut vm = ShaderVm::new();
+        raster.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            &NullSampler,
+            st,
+            t,
+            &mut vm,
+        );
+        (
+            raster.native_evals,
+            raster.f32_fast_flushes,
+            raster.vrs_quads_pushed,
+        )
+    }
+
+    fn colored_fullscreen(z: f32, color: [f32; 4]) -> [ClipVertex; 3] {
+        let mut tri = fullscreen(z);
+        for v in &mut tri {
+            v.varyings[..4].copy_from_slice(&color);
+        }
+        tri
+    }
+
+    /// A recognized micro tape on a float FBO must execute on `NativeFragKernel` and match
+    /// the VM bit for bit.
+    #[test]
+    fn rgba32f_micro_tape_uses_native_kernel_and_matches_vm() {
+        let prog = program(VS_VARY, FS_SMOOTH);
+        assert!(matches!(
+            fast_kernels::recognize(&prog, true),
+            Some(NativeFragKernel::Micro(_))
+        ));
+        let verts = smooth_triangle();
+        let mut st = state(32, 32);
+        st.depth = depth_state();
+        let mut native = f32_target(32, 32);
+        let (native_evals, flushes, _) =
+            draw_f32_target(&mut native, &prog, &st, &verts, false, false);
+        assert!(
+            native_evals > 0,
+            "Rgba32F draw must execute the native kernel"
+        );
+        assert!(
+            flushes > 0,
+            "Rgba32F draw must take the batched float flush"
+        );
+        let mut vm = f32_target(32, 32);
+        let (vm_evals, _, _) = draw_f32_target(&mut vm, &prog, &st, &verts, false, true);
+        assert_eq!(vm_evals, 0, "force_vm must bypass the native kernel");
+        assert_same_f32_target(&native, &vm, "micro tape native vs VM");
+    }
+
+    /// Opaque float draws take the batched quad writer and match the per-pixel path bit for bit,
+    /// including partial quads, depth writes, and forced alpha.
+    #[test]
+    fn rgba32f_opaque_fast_flush_matches_per_pixel_reference() {
+        let prog = program(VS_VARY, FS_SMOOTH);
+        let (w, h) = (17u32, 13u32);
+        let far = colored_fullscreen(0.0, [0.1, 0.9, 0.3, 1.0]);
+        let near = colored_fullscreen(-0.5, [0.8, 0.2, 0.4, 1.0]);
+        let part = [
+            varying(-1.0, -1.0, -0.75, 1.0, &[0.2, 0.4, 0.6, 1.0]),
+            varying(0.0, -1.0, -0.75, 1.0, &[0.6, 0.4, 0.2, 0.8]),
+            varying(-1.0, 0.0, -0.75, 1.0, &[0.3, 0.7, 0.5, 0.5]),
+        ];
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&far);
+        verts.extend_from_slice(&near);
+        verts.extend_from_slice(&part);
+        for force in [false, true] {
+            for write_mask in [false, true] {
+                let mut st = state(w, h);
+                st.depth = DepthState {
+                    test_enabled: true,
+                    write_mask,
+                    func: CompareFunc::Lequal,
+                    ..DepthState::default()
+                };
+                st.force_opaque_alpha = force;
+                let mut fast = f32_target(w, h);
+                let (_, flushes, _) = draw_f32_target(&mut fast, &prog, &st, &verts, false, false);
+                assert!(flushes > 0, "opaque float draw must use the batched flush");
+                let generic = generic_state(st);
+                let mut reference = f32_target(w, h);
+                draw_f32_target(&mut reference, &prog, &generic, &verts, false, true);
+                let label = format!("force={force} write_mask={write_mask}");
+                assert_same_f32_target(&fast, &reference, &label);
+            }
+        }
+        let vary_prog = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\n\
+             void main() { gl_FragColor = v_color; }",
+        );
+        let mut st = state(w, h);
+        st.depth = depth_state();
+        let verts = smooth_triangle();
+        let mut fast = f32_target(w, h);
+        let (_, flushes, _) = draw_f32_target(&mut fast, &vary_prog, &st, &verts, false, false);
+        assert!(flushes > 0, "trivial varying float draw must use the batched flush");
+        let mut reference = f32_target(w, h);
+        let generic = generic_state(st);
+        draw_f32_target(&mut reference, &vary_prog, &generic, &verts, false, true);
+        assert_same_f32_target(&fast, &reference, "trivial varying shader");
+    }
+
+    /// Additive float blends load the destination, add the source, and store directly while
+    /// staying bit-identical to the per-pixel blend.
+    #[test]
+    fn rgba32f_additive_fast_flush_matches_per_pixel_reference() {
+        let prog = program(VS_VARY, FS_SMOOTH);
+        let (w, h) = (17u32, 13u32);
+        let make = || {
+            let mut t = f32_target(w, h);
+            if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = ((i % 29) as f32 - 7.0) * 0.25;
+                }
+            }
+            t
+        };
+        let far = colored_fullscreen(0.0, [0.1, 0.9, 0.3, 1.0]);
+        let near = colored_fullscreen(-0.5, [0.8, 0.2, 0.4, 1.0]);
+        let part = [
+            varying(-1.0, -1.0, -0.75, 1.0, &[0.2, 0.4, 0.6, 1.0]),
+            varying(0.0, -1.0, -0.75, 1.0, &[0.6, 0.4, 0.2, 0.8]),
+            varying(-1.0, 0.0, -0.75, 1.0, &[0.3, 0.7, 0.5, 0.5]),
+        ];
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&far);
+        verts.extend_from_slice(&near);
+        verts.extend_from_slice(&part);
+        for force in [false, true] {
+            for write_mask in [false, true] {
+                let mut st = state(w, h);
+                st.depth = DepthState {
+                    test_enabled: true,
+                    write_mask,
+                    func: CompareFunc::Lequal,
+                    ..DepthState::default()
+                };
+                st.blend = one_one_blend();
+                st.force_opaque_alpha = force;
+                let mut fast = make();
+                let (_, flushes, _) = draw_f32_target(&mut fast, &prog, &st, &verts, false, false);
+                assert!(
+                    flushes > 0,
+                    "additive float draw must use the batched flush"
+                );
+                let generic = generic_state(st);
+                let mut reference = make();
+                draw_f32_target(&mut reference, &prog, &generic, &verts, false, true);
+                let label = format!("force={force} write_mask={write_mask}");
+                assert_same_f32_target(&fast, &reference, &label);
+            }
+        }
+    }
+
+    /// 2x2 VRS runs on float targets for opaque and additive draws: per-pixel depth and
+    /// silhouette stay exact while colour only drifts to the quad-centre sample.
+    #[test]
+    fn rgba32f_vrs_matches_exact_for_opaque_and_additive() {
+        let prog = program(VS_VARY, FS_SMOOTH);
+        assert!(prog.fs.reflection.trivial.is_none());
+        let verts = smooth_triangle();
+        let (w, h) = (48u32, 48u32);
+        let mut st = state(w, h);
+        st.depth = depth_state();
+        for additive in [false, true] {
+            let mut state = st;
+            if additive {
+                state.blend = one_one_blend();
+            }
+            let make = || {
+                let mut t = f32_target(w, h);
+                if additive {
+                    if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
+                        for px in v.chunks_exact_mut(4) {
+                            px.copy_from_slice(&[0.1, 0.2, 0.3, 0.4]);
+                        }
+                    }
+                }
+                t
+            };
+            let mut exact = make();
+            let (_, _, exact_pushed) =
+                draw_f32_target(&mut exact, &prog, &state, &verts, false, false);
+            assert_eq!(exact_pushed, 0);
+            let mut vrs = make();
+            let (_, flushes, pushed) =
+                draw_f32_target(&mut vrs, &prog, &state, &verts, true, false);
+            assert!(pushed > 0, "Rgba32F VRS must queue quad centres");
+            assert!(flushes > 0, "Rgba32F VRS must take the float flush");
+            let depth_bits = |t: &RenderTarget| {
+                t.depth
+                    .as_ref()
+                    .map(|d| d.iter().map(|z| z.to_bits()).collect::<Vec<_>>())
+            };
+            assert_eq!(
+                depth_bits(&exact),
+                depth_bits(&vrs),
+                "VRS depth is not per-pixel"
+            );
+            let (ef, vf) = (f32_plane(&exact), f32_plane(&vrs));
+            let floor = if additive { 0.4 } else { 0.0 };
+            let mut max_diff = 0.0f32;
+            for (idx, (ep, vp)) in ef.chunks_exact(4).zip(vf.chunks_exact(4)).enumerate() {
+                let covered = ep[3] > floor;
+                assert_eq!(covered, vp[3] > floor, "VRS changed silhouette at {idx}");
+                if !covered {
+                    let eb: [u32; 4] = core::array::from_fn(|c| ep[c].to_bits());
+                    let vb: [u32; 4] = core::array::from_fn(|c| vp[c].to_bits());
+                    assert_eq!(eb, vb, "VRS wrote outside at {idx}");
+                    continue;
+                }
+                for c in 0..4 {
+                    max_diff = max_diff.max((ep[c] - vp[c]).abs());
+                }
+            }
+            assert!(
+                max_diff < 0.05,
+                "VRS colour drift {max_diff} too high (additive={additive})"
+            );
+        }
     }
 
     /// A smooth lit triangle takes the 2x2 rate reduction: tiny colour error, native-resolution
