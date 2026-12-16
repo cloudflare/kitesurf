@@ -11,10 +11,9 @@ use core::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_add, f32x4_ceil, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_div,
     f32x4_eq, f32x4_extract_lane, f32x4_floor, f32x4_ge, f32x4_gt, f32x4_le, f32x4_lt, f32x4_mul,
     f32x4_ne, f32x4_nearest, f32x4_neg, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sqrt, f32x4_sub,
-    f32x4_trunc, i16x8_narrow_i32x4, i32x4, i32x4_add, i32x4_all_true, i32x4_bitmask,
-    i32x4_extract_lane, i32x4_lt, i32x4_max, i32x4_neg, i32x4_shl, i32x4_shuffle, i32x4_splat,
-    i32x4_sub, i32x4_trunc_sat_f32x4, i8x16_bitmask, i8x16_shuffle, u16x8_extend_low_u8x16,
-    u32x4_extend_low_u16x8, u32x4_shr, u8x16_narrow_i16x8, v128, v128_and, v128_andnot,
+    f32x4_trunc, i32x4, i32x4_add, i32x4_all_true, i32x4_bitmask, i32x4_extract_lane, i32x4_lt,
+    i32x4_max, i32x4_shl, i32x4_shuffle, i32x4_splat, i32x4_sub, i8x16_bitmask, i8x16_shuffle,
+    u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, u32x4_shr, v128, v128_and, v128_andnot,
     v128_any_true, v128_not, v128_or, v128_xor,
 };
 
@@ -23,7 +22,9 @@ use core::arch::wasm32::{
     target_feature = "simd128",
     not(target_feature = "relaxed-simd")
 ))]
-use core::arch::wasm32::v128_bitselect;
+use core::arch::wasm32::{
+    i16x8_narrow_i32x4, i32x4_trunc_sat_f32x4, u8x16_narrow_i16x8, v128_bitselect,
+};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "relaxed-simd"))]
 use core::arch::wasm32::{
@@ -263,12 +264,9 @@ fn cos_fast_v128(x: v128) -> v128 {
     r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(PI_3)));
     let s = f32x4_mul(r, r);
     let s2 = f32x4_mul(s, s);
-    let s3 = f32x4_mul(s2, s);
-    let p = madd(
-        s3,
-        madd(f32x4_splat(C8), s, f32x4_splat(C6)),
-        madd(s, madd(f32x4_splat(C4), s, f32x4_splat(C2)), f32x4_splat(1.0)),
-    );
+    let p01 = madd(f32x4_splat(C2), s, f32x4_splat(1.0));
+    let p23 = madd(f32x4_splat(C6), s, f32x4_splat(C4));
+    let p = madd(s2, madd(f32x4_splat(C8), s2, p23), p01);
     v128_xor(p, i32x4_shl(trunc_i32_bounded_v128(k), 31))
 }
 
@@ -298,11 +296,12 @@ fn cos_v128(x: v128) -> v128 {
 #[inline(always)]
 fn quadrant_pair_v128(q: v128, sin: v128, cos: v128) -> (v128, v128) {
     // Odd `k` swaps the pair; bit 1 of `k` sets the sign, and `cos` is `sin` at `k + 1`,
-    // whose sign mask is this one flipped by bit 0 of `k`. Swapping the select operands
-    // replaces `k + 1`'s odd mask, so both outputs cost three mask instructions.
-    let odd = i32x4_neg(v128_and(q, i32x4_splat(1)));
+    // whose sign mask is this one flipped by bit 0 of `k`. Reuse bit 0's sign bit for the
+    // odd mask, so the mask setup costs five instructions.
+    let bit0 = i32x4_shl(q, 31);
+    let odd = i32x4_lt(bit0, i32x4_splat(0));
     let neg_sin = i32x4_shl(v128_and(q, i32x4_splat(2)), 30);
-    let neg_cos = v128_xor(neg_sin, i32x4_shl(q, 31));
+    let neg_cos = v128_xor(neg_sin, bit0);
     let s = v128_xor(laneselect(cos, sin, odd), neg_sin);
     let c = v128_xor(laneselect(sin, cos, odd), neg_cos);
     (s, c)
@@ -446,40 +445,82 @@ impl Lane4 {
         Self(f32x4_convert_u32x4(u32s))
     }
 
-    /// Scales four lanes to `0..=255` with round-to-nearest. `i32x4.trunc_sat` maps NaN to 0
-    /// and negatives to `i32::MIN`, so narrowing saturates both and `+inf`/huge values to 255.
-    /// Keep saturating trunc (`relaxed_trunc` is undefined for `inf`/`1e30`); `madd` matches
-    /// `mul`+`add` on every f32 in `[0, 1]` (exhaustive) and out-of-range lanes saturate alike.
+    /// Scales four lanes to `0..=255` with round-to-nearest. Under `+relaxed-simd`, clamp to
+    /// `[0, 255]` and zero NaN lanes (`eq(x, x)` mask) before the bounded trunc, so `inf` and
+    /// `1e30` saturate at 0 and 255; `madd` matches `mul`+`add` on `[0, 1]`. Without
+    /// `+relaxed-simd`, `i32x4.trunc_sat` saturates by itself.
     #[inline(always)]
     fn to_u8x4_i32(self) -> v128 {
         let scaled = madd(self.0, f32x4_splat(255.0), f32x4_splat(0.5));
-        i32x4_trunc_sat_f32x4(scaled)
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            let clamped = f32x4_pmin(f32x4_splat(255.0), f32x4_pmax(f32x4_splat(0.0), scaled));
+            let finite = v128_and(clamped, f32x4_eq(self.0, self.0));
+            trunc_i32_bounded_v128(finite)
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        {
+            i32x4_trunc_sat_f32x4(scaled)
+        }
     }
 
     /// Packs four float lanes to `[u8; 4]` with round-to-nearest and the same saturation.
+    /// Under `+relaxed-simd` the clamped lanes are already bytes, so one shuffle packs them.
     #[inline(always)]
     pub fn to_u8x4(self) -> [u8; 4] {
         let i32s = self.to_u8x4_i32();
-        let i16s = i16x8_narrow_i32x4(i32s, i32s);
-        let u8s = u8x16_narrow_i16x8(i16s, i16s);
-        (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            let u8s = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(
+                i32s, i32s,
+            );
+            (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        {
+            let i16s = i16x8_narrow_i32x4(i32s, i32s);
+            let u8s = u8x16_narrow_i16x8(i16s, i16s);
+            (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+        }
     }
 
-    /// Packs four SOA channel quads into interleaved RGBA8 pixels `[TL, TR, BL, BR]`.
-    /// Both narrowing steps saturate exactly like `to_u8x4` does.
+    /// Packs four SOA channel quads into interleaved RGBA8 pixels `[TL, TR, BL, BR]`, with the
+    /// same saturation as `to_u8x4`. Under `+relaxed-simd` the clamped lanes are already
+    /// `0..=255`, so three shifts and three ORs interleave them without narrows or shuffles.
     #[inline(always)]
     pub fn pack_rgba8_quad(r: Self, g: Self, b: Self, a: Self) -> [[u8; 4]; 4] {
-        let rg = i16x8_narrow_i32x4(r.to_u8x4_i32(), g.to_u8x4_i32());
-        let ba = i16x8_narrow_i32x4(b.to_u8x4_i32(), a.to_u8x4_i32());
-        let planar = u8x16_narrow_i16x8(rg, ba);
-        let px =
-            i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(planar, planar);
-        [
-            (i32x4_extract_lane::<0>(px) as u32).to_le_bytes(),
-            (i32x4_extract_lane::<1>(px) as u32).to_le_bytes(),
-            (i32x4_extract_lane::<2>(px) as u32).to_le_bytes(),
-            (i32x4_extract_lane::<3>(px) as u32).to_le_bytes(),
-        ]
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            let ri = r.to_u8x4_i32();
+            let gi = g.to_u8x4_i32();
+            let bi = b.to_u8x4_i32();
+            let ai = a.to_u8x4_i32();
+            let rgba = v128_or(
+                v128_or(ri, i32x4_shl(gi, 8)),
+                v128_or(i32x4_shl(bi, 16), i32x4_shl(ai, 24)),
+            );
+            [
+                (i32x4_extract_lane::<0>(rgba) as u32).to_le_bytes(),
+                (i32x4_extract_lane::<1>(rgba) as u32).to_le_bytes(),
+                (i32x4_extract_lane::<2>(rgba) as u32).to_le_bytes(),
+                (i32x4_extract_lane::<3>(rgba) as u32).to_le_bytes(),
+            ]
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        {
+            let rg = i16x8_narrow_i32x4(r.to_u8x4_i32(), g.to_u8x4_i32());
+            let ba = i16x8_narrow_i32x4(b.to_u8x4_i32(), a.to_u8x4_i32());
+            let planar = u8x16_narrow_i16x8(rg, ba);
+            let px = i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(
+                planar, planar,
+            );
+            [
+                (i32x4_extract_lane::<0>(px) as u32).to_le_bytes(),
+                (i32x4_extract_lane::<1>(px) as u32).to_le_bytes(),
+                (i32x4_extract_lane::<2>(px) as u32).to_le_bytes(),
+                (i32x4_extract_lane::<3>(px) as u32).to_le_bytes(),
+            ]
+        }
     }
 
     /// Transposes four 4-lane vectors (4x4 AoS <-> SoA) in eight SIMD shuffle instructions.
@@ -630,8 +671,9 @@ fn cos_fast_f32(x: f32) -> f32 {
     r = r - k * PI_3;
     let s = r * r;
     let s2 = s * s;
-    let s3 = s2 * s;
-    let p = s3.mul_add(C8.mul_add(s, C6), s.mul_add(C4.mul_add(s, C2), 1.0));
+    let p01 = C2.mul_add(s, 1.0);
+    let p23 = C6.mul_add(s, C4);
+    let p = s2.mul_add(C8.mul_add(s2, p23), p01);
     f32::from_bits(p.to_bits() ^ (((k as i32) << 31) as u32))
 }
 
@@ -1044,15 +1086,15 @@ impl Lane4 {
         Self::select(exp_zero, Self::splat_f32(1.0), Self::select(is_zero, zero, raw))
     }
 
-    /// Polynomial `atan(z)` on `[0, 1]` (Abramowitz & Stegun 4.4.49), max error ~1.2e-5.
+    /// Polynomial `atan(z)` on `[0, 1]` (Abramowitz & Stegun 4.4.49, Estrin form), max error
+    /// ~1.2e-5.
     #[inline(always)]
     fn atan_unit(z: Self) -> Self {
         let z2 = z.mul(z);
-        let mut p = Self::splat_f32(0.020_835_1);
-        p = p.mul_add(z2, Self::splat_f32(-0.085_133));
-        p = p.mul_add(z2, Self::splat_f32(0.180_141));
-        p = p.mul_add(z2, Self::splat_f32(-0.330_299_5));
-        p = p.mul_add(z2, Self::splat_f32(0.999_866));
+        let z4 = z2.mul(z2);
+        let p01 = Self::splat_f32(-0.330_299_5).mul_add(z2, Self::splat_f32(0.999_866));
+        let p23 = Self::splat_f32(-0.085_133).mul_add(z2, Self::splat_f32(0.180_141));
+        let p = z4.mul_add(Self::splat_f32(0.020_835_1).mul_add(z4, p23), p01);
         p.mul(z)
     }
 
