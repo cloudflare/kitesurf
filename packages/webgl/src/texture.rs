@@ -2363,6 +2363,30 @@ impl Texture {
             Some(l) if !l.is_empty() => l,
             _ => return opaque_black(),
         };
+        if lod.eq(Lane4::zero()).mask_all() {
+            if let Some(level) = levels.first() {
+                let w = level.width as usize;
+                let h = level.height as usize;
+                let count = w.saturating_mul(h);
+                match &level.data {
+                    TexelData::F32(data) if !level.is_srgb() && count != 0 => {
+                        if let Some(pixels) = data.as_chunks::<4>().0.get(..count) {
+                            return texel_fetch_f32_quad(pixels, w, h, x, y);
+                        }
+                    }
+                    TexelData::U8(bytes) if count != 0 => {
+                        if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
+                            return if level.is_srgb() {
+                                texel_fetch_srgb_u8_quad(pixels, w, h, x, y)
+                            } else {
+                                texel_fetch_u8_quad(pixels, w, h, x, y)
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let xs = x.to_f32s();
         let ys = y.to_f32s();
         let ls = lod.to_f32s();
@@ -4933,19 +4957,147 @@ fn sample_cube_face_lod_into(
             (lo[0], (lo[0] + 1).min(max), frac)
         }
     };
-    let filter = if mag[0] { state.mag_filter } else { state.min_filter };
-    let Some(low) = window.get(lo).and_then(|l| any_fast_u8_level(l, state)) else {
+    let filter = if mag[0] {
+        state.mag_filter
+    } else {
+        state.min_filter
+    };
+    let Some(low_level) = window.get(lo) else {
         return false;
     };
-    if hi == lo {
-        fast_level_color_into(&low, filter, *s, *t, out, q);
-        return true;
+    if let Some(low) = any_fast_u8_level(low_level, state) {
+        if hi == lo {
+            return cube_u8_levels_into(&low, None, filter, s, t, &frac, out, q);
+        }
+        let Some(high) = window.get(hi).and_then(|l| any_fast_u8_level(l, state)) else {
+            return false;
+        };
+        return cube_u8_levels_into(&low, Some(&high), filter, s, t, &frac, out, q);
     }
-    let Some(high) = window.get(hi).and_then(|l| any_fast_u8_level(l, state)) else {
+    if hi == lo {
+        return cube_f16_levels_into(low_level, None, state, filter, s, t, &frac, out, q);
+    }
+    let Some(high_level) = window.get(hi) else {
         return false;
     };
-    blend_quad_two_levels_lane(&low, &high, filter, *s, *t, frac, out, q);
+    cube_f16_levels_into(low_level, Some(high_level), state, filter, s, t, &frac, out, q)
+}
+
+/// Samples one U8 cube level, or blends its low/high pair, into `out[q]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cube_u8_levels_into(
+    low: &FastLevel<'_>,
+    high: Option<&FastLevel<'_>>,
+    filter: FilterMode,
+    s: &Lane4,
+    t: &Lane4,
+    frac: &Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    fast_level_color_into(low, filter, *s, *t, out, q);
+    let Some(high) = high else {
+        return true;
+    };
+    let a = quad_color(out, q);
+    fast_level_color_into(high, filter, *s, *t, out, q);
+    write_lerp_into(out, q, a, quad_color(out, q), *frac);
     true
+}
+
+/// Samples one Rgba16F cube level, or blends its low/high pair, into `out[q]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cube_f16_levels_into(
+    low_level: &MipLevel,
+    high_level: Option<&MipLevel>,
+    state: &SamplerState,
+    filter: FilterMode,
+    s: &Lane4,
+    t: &Lane4,
+    frac: &Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    if !cube_f16_level_quad_into(low_level, state, filter, s, t, out, q) {
+        return false;
+    }
+    let Some(high_level) = high_level else {
+        return true;
+    };
+    let a = quad_color(out, q);
+    if !cube_f16_level_quad_into(high_level, state, filter, s, t, out, q) {
+        return false;
+    }
+    write_lerp_into(out, q, a, quad_color(out, q), *frac);
+    true
+}
+
+/// One Rgba16F cube face level quad on the F16 quad kernel; false for other storage.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn cube_f16_level_quad_into(
+    level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
+    ss: &Lane4,
+    ts: &Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let Some(level) = f16_level(level, state) else {
+        return false;
+    };
+    let w = level.w as usize;
+    let count = w.saturating_mul(level.h as usize);
+    if count == 0 {
+        return false;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if filter == FilterMode::Linear {
+        if let (Some((xr, xb)), Some((yr, yb))) =
+            (plain_axis_wrap(level.ws), plain_axis_wrap(level.wt))
+        {
+            if let Some((x, y)) = fast_taps_pot_pair_dyn(xb, yb, xr, yr, *ss, *ts) {
+                let wv = i32x4_splat(w as i32);
+                let p00 = i32x4_add(i32x4_mul(y.0, wv), x.0);
+                let p10 = i32x4_add(i32x4_mul(y.0, wv), x.1);
+                let p01 = i32x4_add(i32x4_mul(y.1, wv), x.0);
+                let p11 = i32x4_add(i32x4_mul(y.1, wv), x.1);
+                if sample_f16_linear_plain_quad(
+                    level.pixels,
+                    p00,
+                    p10,
+                    p01,
+                    p11,
+                    x.2,
+                    y.2,
+                    count - 1,
+                    out,
+                    q,
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    let shift = level.w.trailing_zeros();
+    let (rs, rt) = (TapRule::from_axis(level.ws), TapRule::from_axis(level.wt));
+    sample_f16_level_quad_into(
+        level.pixels,
+        count,
+        w,
+        level.pot,
+        shift,
+        rs,
+        rt,
+        filter,
+        *ss,
+        *ts,
+        out,
+        q,
+    )
 }
 
 /// Cold same-face fallback after the fast path declined; reprojects from the batch lanes
@@ -7635,37 +7787,22 @@ impl TextureSampler for BoundSamplers<'_> {
         let zero_lod = (0..4).all(|q| qm & (1 << q) == 0 || lod.0[q].eq(Lane4::zero()).mask_all());
         // `texelFetch` indexes the stored levels directly, so this mirrors
         // `Texture::texel_fetch_2d` and hoists level 0 for all 16 lanes.
-        let levels = tex.faces.first().filter(|l| !l.is_empty());
+        let levels = tex
+            .faces
+            .first()
+            .filter(|l| !l.is_empty())
+            .map(Vec::as_slice);
         if zero_lod {
             if let Some(level) = levels.and_then(|l| l.first()) {
-                let w = level.width as usize;
-                let h = level.height as usize;
-                let count = w.saturating_mul(h);
-                match &level.data {
-                    TexelData::U8(bytes) => {
-                        let pixels = bytes.as_chunks::<4>().0;
-                        if pixels.len() >= count {
-                            let srgb = level.is_srgb();
-                            for q in 0..4 {
-                                if qm & (1 << q) == 0 {
-                                    continue;
-                                }
-                                let color = if srgb {
-                                    texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                                } else {
-                                    texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                                };
-                                write_quad_into(out, q, color);
-                            }
-                            return;
-                        }
-                    }
-                    // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
-                    // normalization, which is what the float levels need.
-                    TexelData::F32(data) if !level.is_srgb() => {
-                        let pixels = data.as_chunks::<4>().0;
+                // `RGBA32F` storage is 16 B per texel: the same batched fetch with no
+                // normalization, which is what the float levels need.
+                if let TexelData::F32(data) = &level.data {
+                    if !level.is_srgb() {
+                        let w = level.width as usize;
+                        let h = level.height as usize;
+                        let count = w.saturating_mul(h);
                         if count != 0 {
-                            if let Some(pixels) = pixels.get(..count) {
+                            if let Some(pixels) = data.as_chunks::<4>().0.get(..count) {
                                 for q in 0..4 {
                                     if qm & (1 << q) == 0 {
                                         continue;
@@ -7678,21 +7815,12 @@ impl TextureSampler for BoundSamplers<'_> {
                             }
                         }
                     }
-                    // A compact payload keeps the per-lane fetch, which expands it by format.
-                    _ => {}
                 }
             }
+            texel_fetch_2d_16_other(tex, levels, x, y, lod, true, qm, out);
+            return;
         }
-        // A varying or non-zero LOD on RGBA8 keeps the zero-filled fetch; float storage or a
-        // missing level keeps the per-lane `texel_fetch_2d`.
-        if let Some(levels) = levels {
-            if levels.iter().all(|l| matches!(l.data, TexelData::U8(_)) && !l.is_srgb())
-                && texel_fetch_2d_16_varying(levels, x, y, lod, qm, out)
-            {
-                return;
-            }
-        }
-        texel_fetch_2d_lane_16(tex, x, y, lod, qm, out);
+        texel_fetch_2d_16_other(tex, levels, x, y, lod, false, qm, out);
     }
 
     fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
@@ -8501,21 +8629,22 @@ fn f16_to_f32_x4_bits(raw: v128) -> v128 {
     }
 }
 
-/// Packs four half-float channels into one little-endian `u64`.
+/// Packs four half-float channels into u32-extended lanes for the SIMD decoders.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn f16_raw_u64(h: [u16; 4]) -> u64 {
-    u64::from(h[0])
+fn f16_extended_raw(h: [u16; 4]) -> v128 {
+    let raw = u64::from(h[0])
         | (u64::from(h[1]) << 16)
         | (u64::from(h[2]) << 32)
-        | (u64::from(h[3]) << 48)
+        | (u64::from(h[3]) << 48);
+    u32x4_extend_low_u16x8(i64x2(raw as i64, 0))
 }
 
-/// Fast half-float decode from packed raw bits, or `None` for a slow lane.
+/// Fast half-float decode of one texel, or `None` when a lane needs the slow decode.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn f16_fast_from_raw(raw_u64: u64) -> Option<Lane4> {
-    let raw = u32x4_extend_low_u16x8(i64x2(raw_u64 as i64, 0));
+fn f16_fast_texel(h: [u16; 4]) -> Option<Lane4> {
+    let raw = f16_extended_raw(h);
     let abs = v128_and(raw, i32x4_splat(0x7fff));
     let exp = u32x4_shr(abs, 10);
     let zero = i32x4_splat(0);
@@ -8533,21 +8662,6 @@ fn f16_fast_from_raw(raw_u64: u64) -> Option<Lane4> {
         i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
     );
     Some(Lane4(lane_select_i32(sign, normal, is_zero)))
-}
-
-/// Fast half-float decode of one texel, or `None` when a lane needs the slow decode.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn f16_fast_texel(h: [u16; 4]) -> Option<Lane4> {
-    f16_fast_from_raw(f16_raw_u64(h))
-}
-
-/// True when every half channel is finite (zero, subnormal or normal, not inf or NaN).
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn f16_raw_finite(raw: u64) -> bool {
-    let exp = raw & 0x7c00_7c00_7c00_7c00;
-    exp.wrapping_add(0x0400_0400_0400_0400) & 0x8000_8000_8000_8000 == 0
 }
 
 /// Decodes four half-float channels to f32 lanes; bit-identical to `f16_to_f32`.
@@ -11954,6 +12068,9 @@ fn sample_f16_linear_lane_fast(
     fy: f32,
     last: usize,
 ) -> Option<Lane4> {
+    if last >= pixels.len() {
+        return Some(Lane4::zero());
+    }
     let c00 = f16_lane_at_fast(pixels, p00, last)?;
     let c10 = f16_lane_at_fast(pixels, p10, last)?;
     let top = c00.add(c10.sub(c00).mul(Lane4::splat_f32(fx)));
@@ -11961,33 +12078,6 @@ fn sample_f16_linear_lane_fast(
     let c11 = f16_lane_at_fast(pixels, p11, last)?;
     let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fx)));
     Some(top.add(bot.sub(top).mul(Lane4::splat_f32(fy))))
-}
-
-/// One lane at exact zero fractions: only the top-left texel is needed when the other
-/// corners are finite and that texel has no `-0.0` channel.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sample_f16_zero_lane(
-    pixels: &[[u16; 4]],
-    p00: usize,
-    p10: usize,
-    p01: usize,
-    p11: usize,
-    last: usize,
-) -> Option<Lane4> {
-    let raw00 = f16_raw_u64(pixels[p00.min(last)]);
-    let c00 = f16_fast_from_raw(raw00)?;
-    if i8x16_bitmask(i32x4_eq(c00.0, i32x4_splat(0x8000_0000u32 as i32))) != 0 {
-        return None;
-    }
-    let raw10 = f16_raw_u64(pixels[p10.min(last)]);
-    let raw01 = f16_raw_u64(pixels[p01.min(last)]);
-    let raw11 = f16_raw_u64(pixels[p11.min(last)]);
-    if !f16_raw_finite(raw10) || !f16_raw_finite(raw01) || !f16_raw_finite(raw11) {
-        return None;
-    }
-    Some(c00)
 }
 
 /// Writes one linear RGBA16F quad into `out[q]` on the plain fast path; false when any
@@ -12007,28 +12097,18 @@ fn sample_f16_linear_plain_quad(
     out: &mut [Lane16; 4],
     q: usize,
 ) -> bool {
-    if last >= pixels.len() {
-        write_quad_into(out, q, [Lane4::zero(); 4]);
-        return true;
-    }
-    let (a, b, c, d) = (tap_array(p00), tap_array(p10), tap_array(p01), tap_array(p11));
+    let (a, b, c, d) = (
+        tap_array(p00),
+        tap_array(p10),
+        tap_array(p01),
+        tap_array(p11),
+    );
     let (fxs, fys) = (fx.to_f32s(), fy.to_f32s());
     let mut lanes = [Lane4::zero(); 4];
     for l in 0..4 {
-        let fast = || {
-            sample_f16_linear_lane_fast(
-                pixels, a[l], b[l], c[l], d[l], fxs[l], fys[l], last,
-            )
-        };
-        let lane = if fxs[l] == 0.0 && fys[l] == 0.0 {
-            match sample_f16_zero_lane(pixels, a[l], b[l], c[l], d[l], last) {
-                Some(lane) => Some(lane),
-                None => fast(),
-            }
-        } else {
-            fast()
-        };
-        let Some(lane) = lane else {
+        let Some(lane) =
+            sample_f16_linear_lane_fast(pixels, a[l], b[l], c[l], d[l], fxs[l], fys[l], last)
+        else {
             return false;
         };
         lanes[l] = lane;
@@ -12293,13 +12373,12 @@ fn sample_f16_level_quad_into(
     q: usize,
 ) -> bool {
     let last = count.wrapping_sub(1);
-    let offsets = |xs: Tap4, ys: Tap4| f16_offsets(pot, xs, ys, shift, w, last);
     match filter {
         FilterMode::Nearest => {
             let (Some(xs), Some(ys)) = (nearest_rule_4(rs, u), nearest_rule_4(rt, v)) else {
                 return false;
             };
-            let idx = offsets(xs, ys);
+            let idx = f16_offsets(pot, xs, ys, shift, w, last);
             // The guard proves `last < pixels.len()`, so the tap gathers need no checks.
             if last >= pixels.len() {
                 return false;
@@ -12310,8 +12389,10 @@ fn sample_f16_level_quad_into(
             let (Some(x), Some(y)) = (fast_taps_rule(rs, u), fast_taps_rule(rt, v)) else {
                 return false;
             };
-            let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
-            let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
+            let p00 = f16_offsets(pot, x.0, y.0, shift, w, last);
+            let p10 = f16_offsets(pot, x.1, y.0, shift, w, last);
+            let p01 = f16_offsets(pot, x.0, y.1, shift, w, last);
+            let p11 = f16_offsets(pot, x.1, y.1, shift, w, last);
             // The guard proves `last < pixels.len()`, so the tap gathers need no checks.
             if last >= pixels.len() {
                 return false;
@@ -15490,16 +15571,28 @@ fn fetch_coord(c: Lane4) -> Lane4 {
 /// Gathers one quad's four RGBA8 words, loading two when each row shares a texel and one
 /// when all four agree: a row or column reduction quad then reads two texels, not four.
 #[inline(always)]
+fn u8_word_clamped(pixels: &[[u8; 4]], index: usize, last: usize) -> u32 {
+    u32::from_le_bytes(pixels[index.min(last)])
+}
+
+#[inline(always)]
 fn gather_u8_words(pixels: &[[u8; 4]], idx: [usize; 4]) -> [u32; 4] {
-    let word = |i: usize| u32::from_le_bytes(pixels.get(i).copied().unwrap_or([0; 4]));
+    // Callers pass a non-empty slice; clamping to its last index gives LLVM a local bound proof.
+    let last = pixels.len() - 1;
     if idx[0] == idx[1] && idx[1] == idx[2] && idx[2] == idx[3] {
-        let a = word(idx[0]);
+        let a = u8_word_clamped(pixels, idx[0], last);
         [a, a, a, a]
     } else if idx[0] == idx[1] && idx[2] == idx[3] {
-        let (a, b) = (word(idx[0]), word(idx[2]));
+        let a = u8_word_clamped(pixels, idx[0], last);
+        let b = u8_word_clamped(pixels, idx[2], last);
         [a, a, b, b]
     } else {
-        [word(idx[0]), word(idx[1]), word(idx[2]), word(idx[3])]
+        [
+            u8_word_clamped(pixels, idx[0], last),
+            u8_word_clamped(pixels, idx[1], last),
+            u8_word_clamped(pixels, idx[2], last),
+            u8_word_clamped(pixels, idx[3], last),
+        ]
     }
 }
 
@@ -15548,19 +15641,23 @@ fn texel_fetch_srgb_u8_quad(
     core::array::from_fn(|c| quad[c].and(inb))
 }
 
-/// Gathers one quad's four RGBA32F lanes, sharing a load when adjacent lanes agree.
+#[inline(always)]
+fn f32_lane_clamped(pixels: &[[f32; 4]], index: usize, last: usize) -> Lane4 {
+    let px = pixels[index.min(last)];
+    Lane4::from_f32s(px[0], px[1], px[2], px[3])
+}
+
+/// Gathers one quad's four RGBA32F lanes directly into the transpose input.
 #[inline(always)]
 fn gather_f32_lanes(pixels: &[[f32; 4]], idx: [usize; 4]) -> [Lane4; 4] {
-    let lane = |i: usize| f32_lane_at(pixels, i);
-    if idx[0] == idx[1] && idx[1] == idx[2] && idx[2] == idx[3] {
-        let a = lane(idx[0]);
-        [a, a, a, a]
-    } else if idx[0] == idx[1] && idx[2] == idx[3] {
-        let (a, b) = (lane(idx[0]), lane(idx[2]));
-        [a, a, b, b]
-    } else {
-        [lane(idx[0]), lane(idx[1]), lane(idx[2]), lane(idx[3])]
-    }
+    // Callers pass a non-empty slice; clamping to its last index gives LLVM a local bound proof.
+    let last = pixels.len() - 1;
+    [
+        f32_lane_clamped(pixels, idx[0], last),
+        f32_lane_clamped(pixels, idx[1], last),
+        f32_lane_clamped(pixels, idx[2], last),
+        f32_lane_clamped(pixels, idx[3], last),
+    ]
 }
 
 /// One RGBA32F level's four texels at integer `(x, y)`, `[0, 0, 0, 0]` when outside.
@@ -15569,6 +15666,78 @@ fn texel_fetch_f32_quad(pixels: &[[f32; 4]], w: usize, h: usize, x: Lane4, y: La
     let (idx, inb) = fetch_indices(x, y, w, h);
     let quad = Lane4::transpose4(gather_f32_lanes(pixels, idx));
     core::array::from_fn(|c| quad[c].and(inb))
+}
+
+/// Zero-LOD RGBA8/sRGB fast path plus the varying-LOD and per-lane fallbacks for
+/// [`BoundSamplers::texel_fetch_2d_16`]; outlined so the float fast path stays small.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn texel_fetch_2d_16_other(
+    tex: &Texture,
+    levels: Option<&[MipLevel]>,
+    x: &Lane16,
+    y: &Lane16,
+    lod: &Lane16,
+    zero_lod: bool,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    if zero_lod {
+        if let Some(level) = levels.and_then(|l| l.first()) {
+            if let TexelData::U8(bytes) = &level.data {
+                let w = level.width as usize;
+                let h = level.height as usize;
+                let count = w.saturating_mul(h);
+                if count != 0 {
+                    if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
+                        let srgb = level.is_srgb();
+                        for q in 0..4 {
+                            if qm & (1 << q) == 0 {
+                                continue;
+                            }
+                            let color = if srgb {
+                                texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                            } else {
+                                texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                            };
+                            write_quad_into(out, q, color);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if zero_lod {
+        texel_fetch_2d_16_fallback(tex, levels, x, y, lod, qm, out);
+        return;
+    }
+    texel_fetch_2d_16_fallback(tex, levels, x, y, lod, qm, out);
+}
+
+/// Varying-LOD and per-lane fallbacks for [`BoundSamplers::texel_fetch_2d_16`], outlined so the
+/// zero-LOD format fast paths stay small.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn texel_fetch_2d_16_fallback(
+    tex: &Texture,
+    levels: Option<&[MipLevel]>,
+    x: &Lane16,
+    y: &Lane16,
+    lod: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    if let Some(levels) = levels {
+        if levels
+            .iter()
+            .all(|l| matches!(l.data, TexelData::U8(_)) && !l.is_srgb())
+            && texel_fetch_2d_16_varying(levels, x, y, lod, qm, out)
+        {
+            return;
+        }
+    }
+    texel_fetch_2d_lane_16(tex, x, y, lod, qm, out);
 }
 
 /// Cold per-lane `texelFetch` fallback for float storage, a missing level, or a varying LOD on
@@ -21951,6 +22120,109 @@ mod tests {
         }
     }
 
+    /// Explicit-LOD cube batches match the per-lane scalar sampler bit for bit for RGBA16F
+    /// across all six faces, integer and fractional LODs, and cross-face quads.
+    #[test]
+    fn cube_lod_16_f16_matches_scalar_bit_exact_across_faces_and_lods() {
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        for face in 0..6u32 {
+            for (level, size) in [(0usize, 4u32), (1, 2), (2, 1)] {
+                let mut bytes = Vec::new();
+                for y in 0..size {
+                    for x in 0..size {
+                        let rgba = [
+                            (x as f32 + face as f32 * 0.25 + level as f32) * 0.125 - 0.5,
+                            (y as f32 - face as f32 * 0.125) * 0.25,
+                            ((x + y + face + level as u32) % 4) as f32 * 0.25 - 0.375,
+                            if (x + y + face) % 3 == 0 { 0.0 } else { 1.0 },
+                        ];
+                        for h in rgba.map(f32_to_f16) {
+                            bytes.extend_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                }
+                tex.upload_2d(
+                    face as usize,
+                    level,
+                    size,
+                    size,
+                    TexFormat::Rgba16F,
+                    TexDataType::HalfFloat,
+                    Some(&bytes),
+                    UnpackParams::default(),
+                )
+                .expect("cube f16 upload");
+            }
+        }
+        let dirs: [[[f32; 3]; 4]; 4] = [
+            [
+                [1.0, 0.1, -0.2],
+                [1.0, 0.3, 0.1],
+                [1.0, -0.2, 0.25],
+                [1.0, -0.35, -0.15],
+            ],
+            [
+                [0.2, 1.0, 0.3],
+                [-0.15, 1.0, -0.25],
+                [0.35, 1.0, 0.1],
+                [-0.3, 1.0, -0.4],
+            ],
+            [
+                [-0.2, 0.15, 1.0],
+                [0.3, -0.25, 1.0],
+                [-0.4, -0.1, 1.0],
+                [0.1, 0.35, 1.0],
+            ],
+            [
+                [-1.0, 0.2, 0.3],
+                [0.1, -1.0, 0.2],
+                [0.2, 0.3, -1.0],
+                [1.0, 0.1, -0.2],
+            ],
+        ];
+        let xq: [[f32; 4]; 4] = core::array::from_fn(|q| core::array::from_fn(|l| dirs[q][l][0]));
+        let yq: [[f32; 4]; 4] = core::array::from_fn(|q| core::array::from_fn(|l| dirs[q][l][1]));
+        let zq: [[f32; 4]; 4] = core::array::from_fn(|q| core::array::from_fn(|l| dirs[q][l][2]));
+        let (x, y, z) = (lanes16(&xq), lanes16(&yq), lanes16(&zq));
+        for wrap in [WrapMode::ClampToEdge, WrapMode::Repeat] {
+            for mip in [
+                MipFilterMode::None,
+                MipFilterMode::Nearest,
+                MipFilterMode::Linear,
+            ] {
+                for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                    let state = SamplerState {
+                        min_filter: filter,
+                        mag_filter: filter,
+                        mip_filter: mip,
+                        wrap_s: wrap,
+                        wrap_t: wrap,
+                        ..SamplerState::default()
+                    };
+                    let mut bound = BoundSamplers::new();
+                    assert!(bound.bind(0, &tex, state));
+                    for lod in [0.0f32, 0.5, 1.0, 1.25, 2.0, 3.0] {
+                        let l = Lane16::splat_f32(lod);
+                        let mut out = [Lane16::zero(); 4];
+                        bound.sample_cube_lod_16(0, &x, &y, &z, &l, &Lane16::all_ones(), &mut out);
+                        for q in 0..4 {
+                            let want = tex.sample_cube_lod(&state, x.0[q], y.0[q], z.0[q], l.0[q]);
+                            for c in 0..4 {
+                                for lane in 0..4 {
+                                    assert_eq!(
+                                        out[c].0[q].to_f32s()[lane].to_bits(),
+                                        want[c].to_f32s()[lane].to_bits(),
+                                        "{wrap:?} {mip:?} {filter:?} lod {lod} q{q} c{c} l{lane}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Same-face cube quads at an explicit LOD take the 16-wide kernel; the per-lane
     /// `sample_cube_lod` reference must agree within one fixed-point step.
     #[test]
@@ -22185,6 +22457,93 @@ mod tests {
         }
         // Negative control: the U8 path normalizes, this one keeps the raw float.
         assert!(out[0].0[0].to_f32s()[1] > 1.0);
+    }
+
+    /// RGBA32F `texelFetch` batches and 4-lane fetches stay bit-exact in bounds and zero
+    /// outside `0..w x 0..h`, including negative, over-width, over-height and partial masks.
+    #[test]
+    fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_masks() {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        let mut floats = Vec::new();
+        for i in 0..6u32 {
+            floats.extend_from_slice(&[
+                i as f32 + 0.125,
+                -(i as f32) * 0.5,
+                -0.0,
+                f32::from_bits(0x7fc0_0000 | i),
+            ]);
+        }
+        tex.faces[0].push(MipLevel {
+            width: 3,
+            height: 2,
+            depth: 1,
+            format: TexFormat::Rgba32F,
+            data: TexelData::F32(floats.clone()),
+        });
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, SamplerState::default()));
+        let xs = [
+            [-1.0f32, 0.0, 2.0, 3.0],
+            [1.0, 2.0, 0.0, 1.0],
+            [0.0, 2.0, 1.0, 3.0],
+            [1.0, 0.0, 2.0, 1.0],
+        ];
+        let ys = [
+            [0.0f32, 1.0, 0.0, 1.0],
+            [1.0, 0.0, 2.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0, 1.0],
+        ];
+        let (x, y) = (lanes16(&xs), lanes16(&ys));
+        let active = Lane16::from_array(core::array::from_fn(|i| {
+            if i < 4 || (8..12).contains(&i) {
+                1.0
+            } else {
+                0.0
+            }
+        }))
+        .gt(Lane16::zero());
+        let mut out = [Lane16::splat_f32(7.0); 4];
+        bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
+        let expected = |ix: f32, iy: f32, c: usize| -> f32 {
+            if ix >= 0.0 && ix < 3.0 && iy >= 0.0 && iy < 2.0 {
+                floats[(iy as usize * 3 + ix as usize) * 4 + c]
+            } else {
+                0.0
+            }
+        };
+        for q in 0..4 {
+            let on = q == 0 || q == 2;
+            for lane in 0..4 {
+                for c in 0..4 {
+                    let want = if on {
+                        expected(xs[q][lane], ys[q][lane], c)
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(
+                        out[c].0[q].to_f32s()[lane].to_bits(),
+                        want.to_bits(),
+                        "batch q{q} l{lane} c{c}"
+                    );
+                }
+            }
+        }
+        for q in 0..4 {
+            let xq = Lane4::from_f32s(xs[q][0], xs[q][1], xs[q][2], xs[q][3]);
+            let yq = Lane4::from_f32s(ys[q][0], ys[q][1], ys[q][2], ys[q][3]);
+            let got = tex.texel_fetch_2d(xq, yq, Lane4::zero());
+            for c in 0..4 {
+                for lane in 0..4 {
+                    let want = expected(xs[q][lane], ys[q][lane], c);
+                    assert_eq!(
+                        got[c].to_f32s()[lane].to_bits(),
+                        want.to_bits(),
+                        "lane4 q{q} l{lane} c{c}"
+                    );
+                }
+            }
+        }
     }
 
     /// 2D-array layers are selected independently and mip each layer on its own.
