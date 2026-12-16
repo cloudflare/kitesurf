@@ -5997,18 +5997,18 @@ fn sink_into_stores(mut ops: Vec<Op>, num_regs: usize) -> Vec<Op> {
 /// nothing else writes, so computing it once up front yields the value every execution would.
 #[inline(never)]
 fn hoist_invariant_ops(
-    ops: &[Op],
+    ops: Vec<Op>,
     write_count: &[u32],
     invariant: &mut [bool],
 ) -> (Vec<Op>, Vec<Op>) {
     let mut hoisted = Vec::new();
-    let mut kept = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
+    let mut kept: Vec<Op> = Vec::new();
+    let mut remap: Vec<u32> = Vec::new();
+    let mut copying = false;
     let mut writes = Vec::new();
     let mut reads = Vec::new();
 
     for (idx, &op) in ops.iter().enumerate() {
-        remap[idx] = kept.len() as u32;
         let mut can_hoist = op.is_pure_hoistable();
         if can_hoist {
             writes.clear();
@@ -6030,13 +6030,26 @@ fn hoist_invariant_ops(
         }
 
         if can_hoist {
+            if !copying {
+                copying = true;
+                kept = Vec::with_capacity(ops.len());
+                kept.extend_from_slice(&ops[..idx]);
+                remap = Vec::with_capacity(ops.len() + 1);
+                remap.extend(0..=idx as u32);
+            } else {
+                remap.push(kept.len() as u32);
+            }
             op.mark_writes_into(invariant, true);
             hoisted.push(op);
-        } else {
+        } else if copying {
+            remap.push(kept.len() as u32);
             kept.push(op);
         }
     }
-    remap[ops.len()] = kept.len() as u32;
+    if !copying {
+        return (hoisted, ops);
+    }
+    remap.push(kept.len() as u32);
     remap_targets(&mut kept, &remap);
     (hoisted, kept)
 }
@@ -11203,6 +11216,7 @@ struct Scratch {
     spans: Vec<(usize, usize)>,
     remap: Vec<u32>,
     reads: Vec<u32>,
+    write_counts: Vec<u32>,
     cse: FxHashMap<CseKey, CseEntry>,
     /// Copy propagation's write list and the branch sweep's per-register tables. A sweep over a
     /// few thousand ops rebuilds these once per pass, so a fresh zeroed `Vec` per pass costs more
@@ -11675,24 +11689,24 @@ fn temp_dead_after_mask(
         return true;
     }
     let stop = (from + 1 + MAX_LOCAL_SCAN).min(ops.len());
+    let len = u32::from(n);
     for k in from + 1..stop {
         if targets.get(k).copied().unwrap_or(false) {
             return false;
         }
         let op = &ops[k];
-        for lane in 0..n {
-            if dead & (1 << lane) != 0 {
-                continue;
-            }
-            if op.reads_reg(base.wrapping_add(lane)) {
-                return false;
+        if op.reads_in_range(base, len) {
+            for lane in 0..n {
+                if dead & (1 << lane) == 0 && op.reads_reg(base.wrapping_add(lane)) {
+                    return false;
+                }
             }
         }
         if op.is_control() || matches!(op, Op::Discard) {
             let terminal = matches!(op, Op::ReturnVec4 { .. } | Op::Discard);
             return terminal && k + 1 == ops.len();
         }
-        if op.writes_all_lanes() {
+        if op.writes_all_lanes() && op.writes_in_range(base, len) {
             for lane in 0..n {
                 if op.writes_reg(base.wrapping_add(lane)) {
                     dead |= 1 << lane;
@@ -11808,15 +11822,46 @@ fn fuse_mix_pair_impl(
     }
 }
 
+/// True when an adjacent pair has the shape `fuse_mix_pair_impl` can fuse, before overlap and
+/// liveness checks.
+#[inline]
+fn is_mix_clamp_pair(first: Op, second: Op) -> bool {
+    match (first, second) {
+        (
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count,
+                dst: tmp,
+                b: a_src,
+                ..
+            },
+            Op::VecFmaddS {
+                count: n, a: ta, c, ..
+            },
+        ) => count == n && ta == tmp && c == a_src,
+        (
+            Op::VecBinS {
+                op: VecBinOp::Max,
+                count,
+                dst: tmp,
+                ..
+            },
+            Op::VecBinS {
+                op: VecBinOp::Min,
+                count: n,
+                a: ta,
+                ..
+            },
+        ) => count == n && ta == tmp,
+        _ => false,
+    }
+}
+
 /// Rewrites adjacent `VecBin::Sub`+`VecFmaddS` and `VecBinS::Max`+`VecBinS::Min` pairs. Returns
 /// `None` when no pair fuses, so a shader without candidates keeps its op vector untouched.
 #[inline(never)]
 fn fuse_mix_clamp(ops: &[Op], num_regs: usize, scratch: &mut Scratch) -> Option<Vec<Op>> {
-    if ops.len() < 2
-        || !ops
-            .iter()
-            .any(|op| matches!(op, Op::VecFmaddS { .. } | Op::VecBinS { .. }))
-    {
+    if ops.len() < 2 || !ops.windows(2).any(|w| is_mix_clamp_pair(w[0], w[1])) {
         return None;
     }
     fill_jump_targets(ops, &mut scratch.targets);
@@ -11831,7 +11876,7 @@ fn fuse_mix_clamp(ops: &[Op], num_regs: usize, scratch: &mut Scratch) -> Option<
     let mut copying = false;
     let mut i = 0;
     while i < ops.len() {
-        if i + 1 < ops.len() && !targets[i + 1] {
+        if i + 1 < ops.len() && !targets[i + 1] && is_mix_clamp_pair(ops[i], ops[i + 1]) {
             if let Some(fused) =
                 fuse_mix_pair_impl(ops[i], ops[i + 1], reads, Some((ops, targets, i + 1)))
             {
@@ -12058,41 +12103,45 @@ fn match_smoothstep(
     ))
 }
 
+/// True when `ops` holds a 6-op vector or 7-op scalar `smoothstep` lowering, both centered on a
+/// `Sub`/`Mul`/`Clamp` prefix. One scan gates the whole pass before it builds any index.
+#[inline]
+fn has_smoothstep_candidate(ops: &[Op]) -> bool {
+    let mut i = 2usize;
+    while i < ops.len() {
+        if matches!(ops[i], Op::Clamp { .. })
+            && matches!(ops[i - 1], Op::Mul { .. })
+            && matches!(ops[i - 2], Op::Sub { .. })
+        {
+            let vector = i + 3 < ops.len()
+                && matches!(
+                    ops[i + 1],
+                    Op::VecBinS {
+                        op: VecBinOp::Mul,
+                        count: 2,
+                        ..
+                    }
+                )
+                && matches!(ops[i + 2], Op::Sub { .. })
+                && matches!(ops[i + 3], Op::Mul { .. });
+            let scalar = i + 4 < ops.len()
+                && matches!(ops[i + 1], Op::Mul { .. })
+                && matches!(ops[i + 2], Op::Mul { .. })
+                && matches!(ops[i + 3], Op::Sub { .. })
+                && matches!(ops[i + 4], Op::Mul { .. });
+            if vector || scalar {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Fuses the scalar `smoothstep` lowering sequence into one `Smoothstep` op.
 #[inline(never)]
 fn fuse_smoothstep(shader: &mut CompiledShader, scratch: &mut Scratch) {
-    let has_scalar = shader.ops.windows(7).any(|w| {
-        matches!(
-            (&w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6]),
-            (
-                Op::Sub { .. },
-                Op::Mul { .. },
-                Op::Clamp { .. },
-                Op::Mul { .. },
-                Op::Mul { .. },
-                Op::Sub { .. },
-                Op::Mul { .. }
-            )
-        )
-    });
-    let has_vector = shader.ops.windows(6).any(|w| {
-        matches!(
-            (&w[0], &w[1], &w[2], &w[3], &w[4], &w[5]),
-            (
-                Op::Sub { .. },
-                Op::Mul { .. },
-                Op::Clamp { .. },
-                Op::VecBinS {
-                    op: VecBinOp::Mul,
-                    count: 2,
-                    ..
-                },
-                Op::Sub { .. },
-                Op::Mul { .. }
-            )
-        )
-    });
-    if !has_scalar && !has_vector {
+    if !has_smoothstep_candidate(&shader.ops) {
         return;
     }
     fill_jump_targets(&shader.ops, &mut scratch.targets);
@@ -12102,7 +12151,7 @@ fn fuse_smoothstep(shader: &mut CompiledShader, scratch: &mut Scratch) {
         mark_writes(op, &mut scratch.written, true);
     }
     let mut ops = std::mem::take(&mut shader.ops);
-    let mut keep = vec![true; ops.len()];
+    let mut keep: Vec<bool> = Vec::new();
     let mut changed = false;
     let mut i = 0;
     while i < ops.len() {
@@ -12114,6 +12163,9 @@ fn fuse_smoothstep(shader: &mut CompiledShader, scratch: &mut Scratch) {
             i,
         );
         if let Some((fused, len)) = matched {
+            if keep.is_empty() {
+                keep = vec![true; ops.len()];
+            }
             ops[i] = fused;
             for k in 1..len {
                 keep[i + k] = false;
@@ -12145,88 +12197,109 @@ fn broadcast_scalar_op(op: VecBinOp, broadcast_is_b: bool) -> Option<VecBinOp> {
     }
 }
 
+/// First `Mov` splat run that structurally folds into a following `VecBin`.
+fn find_broadcast_vec_bin(ops: &[Op]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < ops.len() {
+        if broadcast_vec_bin_at(ops, i).is_some() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `(splat_lanes, scalar_src, vec_idx)` when `ops[i..]` is a `Mov` splat chain that
+/// structurally folds into its `VecBin`.
+fn broadcast_vec_bin_at(ops: &[Op], i: usize) -> Option<(usize, u16, usize)> {
+    let src = match ops[i] {
+        Op::Mov { dst, src } if dst == src.wrapping_add(1) => src,
+        _ => return None,
+    };
+    let mut k = 1usize;
+    while k < 3 && i + k < ops.len() {
+        match ops[i + k] {
+            Op::Mov { dst, src: s2 } if s2 == src && dst == src.wrapping_add(1 + k as u16) => {
+                k += 1;
+            }
+            _ => break,
+        }
+    }
+    let vec_idx = i + k;
+    let Op::VecBin {
+        op, count, a, b, ..
+    } = *ops.get(vec_idx)?
+    else {
+        return None;
+    };
+    let n = u16::from(count);
+    let target_is_b = b == src;
+    let target_is_a = a == src;
+    if n == k as u16 + 1
+        && (2..=4).contains(&n)
+        && (target_is_b || target_is_a)
+        && src.checked_add(n).is_some()
+        && broadcast_scalar_op(op, target_is_b).is_some()
+    {
+        Some((k, src, vec_idx))
+    } else {
+        None
+    }
+}
+
 /// Folds `Mov` lane splats feeding a `VecBin` into one `VecBinS` with the splatted scalar.
 #[inline(never)]
 fn fold_broadcast_vec_bins(shader: &mut CompiledShader, scratch: &mut Scratch) {
-    if !shader
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Mov { dst, src } if *dst == src.wrapping_add(1)))
-    {
+    let Some(first) = find_broadcast_vec_bin(&shader.ops) else {
         return;
-    }
+    };
     fill_jump_targets(&shader.ops, &mut scratch.targets);
     let mut ops = std::mem::take(&mut shader.ops);
-    let mut keep = vec![true; ops.len()];
+    let mut keep: Vec<bool> = Vec::new();
     let mut changed = false;
-    let mut i = 0;
+    let mut i = first;
     while i < ops.len() {
-        let src = match ops[i] {
-            Op::Mov { dst, src } if dst == src.wrapping_add(1) => src,
-            _ => {
-                i += 1;
-                continue;
-            }
+        let Some((k, src, vec_idx)) = broadcast_vec_bin_at(&ops, i) else {
+            i += 1;
+            continue;
         };
-        let mut k = 1usize;
-        while k < 3 && i + k < ops.len() {
-            match ops[i + k] {
-                Op::Mov { dst, src: s2 } if s2 == src && dst == src.wrapping_add(1 + k as u16) => {
-                    k += 1;
-                }
-                _ => break,
-            }
-        }
-        let vec_idx = i + k;
-        if vec_idx >= ops.len() {
-            break;
-        }
-        if let Op::VecBin {
+        let Op::VecBin {
             op,
             count,
             dst,
             a,
             b,
         } = ops[vec_idx]
+        else {
+            i += 1;
+            continue;
+        };
+        let target_is_b = b == src;
+        let other = if target_is_b { a } else { b };
+        let removed_base = src.wrapping_add(1);
+        let removed_count = k as u8;
+        if !(i..=vec_idx).any(|idx| scratch.targets.get(idx).copied().unwrap_or(false))
+            && !ranges_overlap(removed_base, other, u16::from(removed_count))
+            && !in_span_range(src, dst, count)
         {
-            let n = u16::from(count);
-            let target_is_b = b == src;
-            let target_is_a = a == src;
-            if n == k as u16 + 1
-                && (2..=4).contains(&n)
-                && (target_is_b || target_is_a)
-                && src.checked_add(n).is_some()
-                && !(i..=vec_idx).any(|idx| scratch.targets.get(idx).copied().unwrap_or(false))
-            {
-                let other = if target_is_b { a } else { b };
-                let removed_base = src.wrapping_add(1);
-                let removed_count = k as u8;
-                if !ranges_overlap(removed_base, other, u16::from(removed_count))
-                    && !in_span_range(src, dst, count)
-                {
-                    if let Some(mapped) = broadcast_scalar_op(op, target_is_b) {
-                        if temp_dead_after(
-                            &ops,
-                            &scratch.targets,
-                            removed_base,
-                            removed_count,
-                            vec_idx,
-                        ) {
-                            ops[vec_idx] = Op::VecBinS {
-                                op: mapped,
-                                count,
-                                dst,
-                                a: other,
-                                s: src,
-                            };
-                            for j in 0..k {
-                                keep[i + j] = false;
-                            }
-                            changed = true;
-                            i = vec_idx + 1;
-                            continue;
-                        }
+            if let Some(mapped) = broadcast_scalar_op(op, target_is_b) {
+                if temp_dead_after(&ops, &scratch.targets, removed_base, removed_count, vec_idx) {
+                    ops[vec_idx] = Op::VecBinS {
+                        op: mapped,
+                        count,
+                        dst,
+                        a: other,
+                        s: src,
+                    };
+                    if keep.is_empty() {
+                        keep = vec![true; ops.len()];
                     }
+                    for j in 0..k {
+                        keep[i + j] = false;
+                    }
+                    changed = true;
+                    i = vec_idx + 1;
+                    continue;
                 }
             }
         }
@@ -12448,9 +12521,13 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     if !clean.skips(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops) {
         cleanup_cse_prop_dce(&mut shader, &mut scratch, &mut clean);
     }
-    let use_count = count_reads(&shader.ops, n);
-    let write_count = count_writes(&shader.ops, n);
-    shader.ops = fuse_mul_add(std::mem::take(&mut shader.ops), &use_count, &write_count);
+    fill_read_counts(&shader.ops, n, &mut scratch.reads);
+    fill_write_counts(&shader.ops, n, &mut scratch.write_counts);
+    shader.ops = fuse_mul_add(
+        std::mem::take(&mut shader.ops),
+        &scratch.reads,
+        &scratch.write_counts,
+    );
     shader.ops = fuse_windows(std::mem::take(&mut shader.ops), 2, WindowFuse::Pair(&[]));
     cleanup_propagate(&mut shader, &mut scratch, &mut clean);
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
@@ -12467,8 +12544,12 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
             *slot = true;
         }
     }
-    let write_count = count_writes(&shader.ops, n);
-    let (setup_ops, kept) = hoist_invariant_ops(&shader.ops, &write_count, &mut invariant);
+    fill_write_counts(&shader.ops, n, &mut scratch.write_counts);
+    let (setup_ops, kept) = hoist_invariant_ops(
+        std::mem::take(&mut shader.ops),
+        &scratch.write_counts,
+        &mut invariant,
+    );
     shader.setup_ops = setup_ops;
     shader.ops = kept;
     reduce_uniform_divs(&mut shader);
@@ -12500,25 +12581,32 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
         cleanup_prop_single_defs(&mut shader, &mut scratch, &mut clean);
     }
-    let mut is_zero = vec![false; n];
+    let mut is_zero = invariant;
+    is_zero.clear();
+    is_zero.resize(n, false);
     for &(r, v) in &shader.const_inits {
         if let Some(slot) = is_zero.get_mut(r as usize) {
             *slot = v.to_bits() == 0;
         }
     }
     let exits = fuse_exits(std::mem::take(&mut shader.ops), &is_zero);
-    let use_count = count_reads(&exits, n);
-    let paired = fuse_windows(exits, 2, WindowFuse::Pair(&use_count));
-    let looped = fuse_windows(paired, 3, WindowFuse::LoopLtAnd(&use_count));
+    fill_read_counts(&exits, n, &mut scratch.reads);
+    let paired = fuse_windows(exits, 2, WindowFuse::Pair(&scratch.reads));
+    let looped = fuse_windows(paired, 3, WindowFuse::LoopLtAnd(&scratch.reads));
     // `step(edge, x)` lowers to `Ge` plus `And` with `1.0`; fusing the pair first lets the
     // vector pass pack whole `step` calls instead of their two scalar halves.
-    let consts = immutable_consts(&shader);
-    let stepped = fuse_steps(looped, &consts);
+    let stepped = if looped.iter().any(|op| matches!(op, Op::And { .. })) {
+        let consts = immutable_consts(&shader);
+        fuse_steps(looped, &consts)
+    } else {
+        looped
+    };
     let clustered = cluster_for_vectorization_owned(stepped);
     shader.ops = vectorize_runs_owned(clustered);
     fuse_vec_fmsub(&mut shader);
     // A second pass sees the fused `IfCmp` and the vectorized `VecMaskedMov` bodies.
-    let mut inits = vec![false; shader.num_regs];
+    inits.clear();
+    inits.resize(shader.num_regs, false);
     let init_regs = shader.const_inits.iter().map(|&(r, _)| r);
     for r in init_regs.chain(shader.uniform_inits.iter().map(|&(r, _)| r)) {
         set_flag(&mut inits, r, true);
@@ -12550,8 +12638,11 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     // Canonical constant arms let the selects a loop conversion exposed coalesce into `VecSelect`.
     canonicalize_constant_tuples(&mut shader, &mut scratch);
     pack_select_tuples(&mut shader);
-    let consts = immutable_consts(&shader);
-    shader.ops = fuse_steps(std::mem::take(&mut shader.ops), &consts);
+    if shader.ops.iter().any(|op| matches!(op, Op::And { .. })) {
+        let consts = immutable_consts(&shader);
+        let ops = std::mem::take(&mut shader.ops);
+        shader.ops = fuse_steps(ops, &consts);
+    }
     let clustered = cluster_for_vectorization_owned(std::mem::take(&mut shader.ops));
     shader.ops = vectorize_runs_owned(clustered);
     fuse_vec_fmsub(&mut shader);
@@ -12634,8 +12725,8 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     // Only scalar `Sin`/`Cos` pairs survive to here; a contiguous run already packed into
     // `VecUn`. Fusing the remaining pairs adds no registers and cannot re-expand.
     shader.ops = fuse_sincos(std::mem::take(&mut shader.ops));
-    let use_count = count_reads(&shader.ops, shader.num_regs);
-    shader.ops = fuse_dot3(std::mem::take(&mut shader.ops), &use_count);
+    fill_read_counts(&shader.ops, shader.num_regs, &mut scratch.reads);
+    shader.ops = fuse_dot3(std::mem::take(&mut shader.ops), &scratch.reads);
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
     prune_dead_inits(&mut shader, &mut scratch);
     allocate_registers(&mut shader);
@@ -23854,6 +23945,238 @@ void main() { fragColor = min(u_a, u_b); }
             Op::ReturnVec4 { src: 12 },
         ];
         assert!(super::fuse_mix_clamp(&live, 16, &mut super::Scratch::default()).is_none());
+    }
+
+    fn ungated_smoothstep_scan(ops: &[Op]) -> bool {
+        let scalar = ops.windows(7).any(|w| {
+            matches!(
+                (&w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6]),
+                (
+                    Op::Sub { .. },
+                    Op::Mul { .. },
+                    Op::Clamp { .. },
+                    Op::Mul { .. },
+                    Op::Mul { .. },
+                    Op::Sub { .. },
+                    Op::Mul { .. }
+                )
+            )
+        });
+        let vector = ops.windows(6).any(|w| {
+            matches!(
+                (&w[0], &w[1], &w[2], &w[3], &w[4], &w[5]),
+                (
+                    Op::Sub { .. },
+                    Op::Mul { .. },
+                    Op::Clamp { .. },
+                    Op::VecBinS {
+                        op: VecBinOp::Mul,
+                        count: 2,
+                        ..
+                    },
+                    Op::Sub { .. },
+                    Op::Mul { .. }
+                )
+            )
+        });
+        scalar || vector
+    }
+
+    #[test]
+    fn fast_gates_match_ungated_scans_and_leave_non_candidates_untouched() {
+        let prefix = || {
+            vec![
+                Op::Sub {
+                    dst: 10,
+                    a: 1,
+                    b: 2,
+                },
+                Op::Mul {
+                    dst: 11,
+                    a: 10,
+                    b: 3,
+                },
+                Op::Clamp {
+                    dst: 12,
+                    x: 11,
+                    lo: 4,
+                    hi: 5,
+                },
+            ]
+        };
+        let scalar = {
+            let mut ops = prefix();
+            ops.extend([
+                Op::Mul {
+                    dst: 13,
+                    a: 12,
+                    b: 12,
+                },
+                Op::Mul {
+                    dst: 14,
+                    a: 6,
+                    b: 12,
+                },
+                Op::Sub {
+                    dst: 15,
+                    a: 7,
+                    b: 14,
+                },
+                Op::Mul {
+                    dst: 16,
+                    a: 13,
+                    b: 15,
+                },
+            ]);
+            ops
+        };
+        let vector = {
+            let mut ops = prefix();
+            ops.extend([
+                Op::VecBinS {
+                    op: VecBinOp::Mul,
+                    count: 2,
+                    dst: 13,
+                    a: 12,
+                    s: 12,
+                },
+                Op::Sub {
+                    dst: 15,
+                    a: 7,
+                    b: 14,
+                },
+                Op::Mul {
+                    dst: 16,
+                    a: 13,
+                    b: 15,
+                },
+            ]);
+            ops
+        };
+        let mut near = prefix();
+        near.extend([
+            Op::Mul {
+                dst: 13,
+                a: 12,
+                b: 12,
+            },
+            Op::Mul {
+                dst: 14,
+                a: 6,
+                b: 12,
+            },
+            Op::Sub {
+                dst: 15,
+                a: 7,
+                b: 14,
+            },
+            Op::Mov { dst: 16, src: 13 },
+        ]);
+        let no_clamp = vec![
+            Op::Sub {
+                dst: 10,
+                a: 1,
+                b: 2,
+            },
+            Op::Mul {
+                dst: 11,
+                a: 10,
+                b: 3,
+            },
+            Op::Min {
+                dst: 12,
+                a: 11,
+                b: 4,
+            },
+            Op::Mul {
+                dst: 13,
+                a: 12,
+                b: 12,
+            },
+            Op::Mul {
+                dst: 14,
+                a: 6,
+                b: 12,
+            },
+            Op::Sub {
+                dst: 15,
+                a: 7,
+                b: 14,
+            },
+            Op::Mul {
+                dst: 16,
+                a: 13,
+                b: 15,
+            },
+        ];
+        for ops in [&scalar, &vector, &near, &no_clamp] {
+            assert_eq!(
+                super::has_smoothstep_candidate(ops),
+                ungated_smoothstep_scan(ops),
+                "{ops:?}"
+            );
+        }
+        assert!(super::has_smoothstep_candidate(&scalar));
+        assert!(super::has_smoothstep_candidate(&vector));
+        assert!(!super::has_smoothstep_candidate(&near));
+
+        // A near-miss with a `Clamp` takes the fast skip and keeps the stream identical.
+        let mut shader = compiled_shader(near, 20, vec![(4, 0.0), (5, 1.0)]);
+        let before = shader.ops.clone();
+        super::fuse_smoothstep(&mut shader, &mut super::Scratch::default());
+        assert_eq!(shader.ops, before);
+    }
+
+    #[test]
+    fn fast_gates_skip_mix_clamp_and_broadcast_non_candidates() {
+        // `VecBinS` exists, but no adjacent Max/Min pair shares the temp.
+        let ops = vec![
+            Op::VecBinS {
+                op: VecBinOp::Max,
+                count: 2,
+                dst: 10,
+                a: 2,
+                s: 3,
+            },
+            Op::Mov { dst: 11, src: 10 },
+            Op::VecBinS {
+                op: VecBinOp::Min,
+                count: 2,
+                dst: 12,
+                a: 10,
+                s: 4,
+            },
+            Op::ReturnVec4 { src: 12 },
+        ];
+        assert!(super::fuse_mix_clamp(&ops, 16, &mut super::Scratch::default()).is_none());
+
+        // A splat `Mov` not feeding a matching `VecBin` keeps the stream untouched.
+        let ops = vec![
+            Op::Mov { dst: 6, src: 5 },
+            Op::Mov { dst: 7, src: 5 },
+            Op::Sub { dst: 8, a: 1, b: 2 },
+            Op::ReturnVec4 { src: 8 },
+        ];
+        let mut shader = compiled_shader(ops.clone(), 16, Vec::new());
+        super::fold_broadcast_vec_bins(&mut shader, &mut super::Scratch::default());
+        assert_eq!(shader.ops, ops);
+
+        // A splat chain with the wrong `VecBin` lane count also skips without edits.
+        let ops = vec![
+            Op::Mov { dst: 6, src: 5 },
+            Op::Mov { dst: 7, src: 5 },
+            Op::VecBin {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 8,
+                a: 1,
+                b: 5,
+            },
+            Op::ReturnVec4 { src: 8 },
+        ];
+        let mut shader = compiled_shader(ops.clone(), 16, Vec::new());
+        super::fold_broadcast_vec_bins(&mut shader, &mut super::Scratch::default());
+        assert_eq!(shader.ops, ops);
     }
 
     #[test]
