@@ -7,10 +7,104 @@
 //! `u`/`f` suffixes, and the ES 3.00 bitwise and shift operators. Comments are skipped here
 //! so the preprocessor can hand the lexer plain text.
 
+/// Identifiers up to this length are stored inline in the token, so lexing allocates nothing
+/// for the short names most shaders use and `Tok` stays 24 bytes.
+const IDENT_INLINE_MAX: usize = 15;
+
+/// A GLSL identifier, stored inline when short and on the heap otherwise.
+#[derive(Clone)]
+pub enum Ident {
+    Inline { len: u8, bytes: [u8; IDENT_INLINE_MAX] },
+    Heap(Box<str>),
+}
+
+impl Ident {
+    /// Builds an identifier from a slice the lexer already classified as identifier bytes.
+    fn from_lexed(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= IDENT_INLINE_MAX {
+            let mut buf = [0u8; IDENT_INLINE_MAX];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ident::Inline { len: bytes.len() as u8, bytes: buf }
+        } else {
+            Ident::Heap(s.into())
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Ident::Inline { len, bytes } => {
+                std::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or("")
+            }
+            Ident::Heap(s) => s,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Ident::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Ident::Heap(s) => s.as_bytes(),
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        match self {
+            Ident::Inline { .. } => self.as_str().to_string(),
+            Ident::Heap(s) => s.into_string(),
+        }
+    }
+}
+
+impl From<&str> for Ident {
+    fn from(s: &str) -> Self {
+        Ident::from_lexed(s)
+    }
+}
+
+impl std::ops::Deref for Ident {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for Ident {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialEq<str> for Ident {
+    fn eq(&self, other: &str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for Ident {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl std::fmt::Display for Ident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for Ident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Ident>() <= 24);
+
 /// One GLSL token.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
-    Ident(String),
+    Ident(Ident),
     /// An integer literal: no `.`, exponent or `f` suffix.
     Int(i64),
     Float(f32),
@@ -136,25 +230,55 @@ pub fn lex(src: &str) -> Result<Tokens, String> {
 
 /// Appends the tokens of `src`, whose first line is `first_line`, without a closing `Eof`.
 pub fn lex_into(src: &str, first_line: u32, out: &mut Tokens) -> Result<(), String> {
+    lex_impl(src, first_line, out, false)
+}
+
+/// Appends the tokens of `src` while skipping lines that start with `#`. The caller must have
+/// validated that every such line is an ignored directive; line numbers stay unchanged.
+pub fn lex_into_stripping_directives(
+    src: &str,
+    first_line: u32,
+    out: &mut Tokens,
+) -> Result<(), String> {
+    lex_impl(src, first_line, out, true)
+}
+
+fn lex_impl(
+    src: &str,
+    first_line: u32,
+    out: &mut Tokens,
+    strip_directives: bool,
+) -> Result<(), String> {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut line = first_line;
+    let mut at_line_start = true;
     let mut i = 0;
     while i < len {
         let b = bytes[i];
         let class = BYTE_CLASSES[b as usize];
         if class & C_WS != 0 {
-            line += u32::from(class & C_NL != 0);
+            if class & C_NL != 0 {
+                line += 1;
+                at_line_start = true;
+            }
             i += 1;
             continue;
         }
+        if strip_directives && at_line_start && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        at_line_start = false;
         if class & C_IDENT_START != 0 {
             let start = i;
             i += 1;
             while i < len && BYTE_CLASSES[bytes[i] as usize] & C_IDENT != 0 {
                 i += 1;
             }
-            out.push(Tok::Ident(src[start..i].to_string()), line);
+            out.push(Tok::Ident(Ident::from_lexed(&src[start..i])), line);
             continue;
         }
         if class & C_DIGIT != 0 {
@@ -427,6 +551,7 @@ impl Cursor {
         }
     }
 
+    #[inline]
     pub fn eat(&mut self, expected: &Tok) -> bool {
         let found = self.peek() == expected;
         if found {
@@ -444,14 +569,19 @@ impl Cursor {
     }
 
     pub fn expect_ident(&mut self) -> Result<String, String> {
-        match self.bump() {
-            Tok::Ident(s) => Ok(s),
-            other => Err(format!("expected an identifier, found {}", describe(&other))),
+        match self.toks.get(self.pos) {
+            Some(Tok::Ident(s)) => {
+                let name = s.as_str().to_string();
+                self.pos += 1;
+                Ok(name)
+            }
+            Some(other) => Err(format!("expected an identifier, found {}", describe(other))),
+            None => Err(format!("expected an identifier, found {}", describe(&Tok::Eof))),
         }
     }
 
     pub fn is_ident(&self, keyword: &str) -> bool {
-        matches!(self.peek(), Tok::Ident(s) if s == keyword)
+        matches!(self.peek(), Tok::Ident(s) if s.as_bytes() == keyword.as_bytes())
     }
 
     pub fn eat_ident(&mut self, keyword: &str) -> bool {
@@ -655,5 +785,31 @@ mod tests {
         assert_eq!(*c.peek(), Tok::Ident("d".into()));
         let mut c = Cursor::new(lex("(a").expect("lex"));
         assert!(c.skip_balanced(&Tok::LParen, &Tok::RParen).is_err());
+    }
+
+    #[test]
+    fn stripping_directives_keeps_tokens_and_lines() {
+        let src =
+            "#version 300 es\n  #extension GL_EXT_x : enable\nvoid main() {\n  float x = 1.0;\n}\n";
+        let expected = lex("\n  \nvoid main() {\n  float x = 1.0;\n}\n").expect("lex");
+        let mut out = Tokens::default();
+        lex_into_stripping_directives(src, 1, &mut out).expect("lex");
+        let line = out.lines.last().copied().unwrap_or(1);
+        out.push(Tok::Eof, line);
+        assert_eq!(out.toks, expected.toks);
+        assert_eq!(out.lines, expected.lines);
+    }
+
+    #[test]
+    fn short_and_long_identifiers_compare_equal() {
+        let short = Ident::from("gl_Position");
+        let long = Ident::from("gl_MaxCombinedTextureImageUnits");
+        assert_eq!(short.as_str(), "gl_Position");
+        assert_eq!(short.as_bytes(), b"gl_Position");
+        assert_eq!(Tok::Ident(short.clone()), Tok::Ident("gl_Position".into()));
+        assert_eq!(long.as_str(), "gl_MaxCombinedTextureImageUnits");
+        assert_eq!(long.as_bytes(), b"gl_MaxCombinedTextureImageUnits");
+        assert!(long == "gl_MaxCombinedTextureImageUnits");
+        assert!(short != "gl_Positionx");
     }
 }

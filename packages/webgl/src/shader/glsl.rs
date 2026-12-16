@@ -14,7 +14,9 @@ use crate::shader::ir::{
     ShaderStage, UniformDesc, VaryingDesc, MAX_ATTRIB_SLOTS, MAX_MRT_OUTPUTS, MAX_SAMPLERS,
     MAX_VARYING_SLOTS,
 };
-use crate::shader::lex::{describe, lex_into, Cursor, Tok, Tokens};
+use std::borrow::Cow;
+
+use crate::shader::lex::{describe, lex_into_stripping_directives, Cursor, Tok, Tokens};
 use crate::shader::preprocess::{declared_version, preprocess};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,9 +25,35 @@ pub(crate) enum Version {
     Essl300,
 }
 
+/// Fast path for the common exact `#version` prefixes; unusual spacing, leading comments and
+/// malformed directives fall back to the preprocessor's `declared_version`.
+fn declared_version_fast(src: &str) -> Result<Option<u32>, String> {
+    if let Some(rest) = src.strip_prefix("#version 300 es") {
+        if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+            return Ok(Some(300));
+        }
+        return declared_version_slow(src);
+    }
+    if let Some(rest) = src.strip_prefix("#version 100") {
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        if rest.as_bytes()[..line_end].iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(Some(100));
+        }
+        return declared_version_slow(src);
+    }
+    declared_version_slow(src)
+}
+
+/// Cold fallback for unusual `#version` spacing, leading comments or malformed directives.
+#[cold]
+#[inline(never)]
+fn declared_version_slow(src: &str) -> Result<Option<u32>, String> {
+    declared_version(src)
+}
+
 /// Compiles one shader stage to unoptimized bytecode with reflection.
 pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawShader, String> {
-    let version = match (api, declared_version(src)?) {
+    let version = match (api, declared_version_fast(src)?) {
         (GlApi::WebGl1, Some(300)) => {
             return Err(
                 "line 1: WebGL 1 compiles GLSL ES 1.00 only; '#version 300 es' needs WebGL 2".into()
@@ -35,8 +63,8 @@ pub fn compile_stage(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawSha
         _ => Version::Essl100,
     };
     let number = if version == Version::Essl300 { 300 } else { 100 };
-    let text = preprocess(src, number)?;
-    let toks = lex_sized(&text)?;
+    let (text, strip_directives) = prepare_source(src, number)?;
+    let toks = lex_sized(&text, strip_directives)?;
     let mut c = Compiler::new(Cursor::new(toks), version, stage);
     match c.program() {
         Ok(()) => {
@@ -53,15 +81,113 @@ const TOKEN_BYTES_PER_TOK: usize = 3;
 const MAX_TOKEN_RESERVE: usize = 8192;
 
 /// Lexes like `lex`, but pre-sizes the token vectors from the source length.
-fn lex_sized(src: &str) -> Result<Tokens, String> {
+fn lex_sized(src: &str, strip_directives: bool) -> Result<Tokens, String> {
     let reserve = (src.len() / TOKEN_BYTES_PER_TOK).min(MAX_TOKEN_RESERVE);
     let mut out = Tokens::default();
     out.toks.reserve(reserve);
     out.lines.reserve(reserve);
-    lex_into(src, 1, &mut out)?;
+    if strip_directives {
+        lex_into_stripping_directives(src, 1, &mut out)?;
+    } else {
+        crate::shader::lex::lex_into(src, 1, &mut out)?;
+    }
     let line = out.lines.last().copied().unwrap_or(1);
     out.push(Tok::Eof, line);
     Ok(out)
+}
+
+/// True when `s` has a digit-started token ending in `u`/`U`, which ES 3.00 rewrites to
+/// `uint (...)`. Conservative: comments or malformed numbers take the slow path too.
+fn has_unsigned_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
+                i += 1;
+            }
+            let last = bytes[i - 1];
+            if last == b'u' || last == b'U' {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Fast path for sources the preprocessor would only copy: no macros, conditionals or line
+/// continuations, and at most the ignored directives (`#version`, `#extension`, `#pragma`,
+/// `#line`). Returns whether the lexer must skip those directive lines.
+fn fast_source(src: &str) -> Option<bool> {
+    let bytes = src.as_bytes();
+    let mut saw_directive = false;
+    let mut seen_code = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let line_start = i;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let trimmed = src[line_start..i].trim_start();
+        if trimmed.starts_with('#') {
+            let directive = trimmed[1..].trim_start();
+            let name_len =
+                directive.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            let name = &directive[..name_len];
+            let ignorable = match name {
+                "version" => !seen_code,
+                "extension" | "pragma" | "line" | "" => true,
+                _ => false,
+            };
+            if !ignorable {
+                return None;
+            }
+            if name != "version" && !name.is_empty() {
+                seen_code = true;
+            }
+            saw_directive = true;
+        } else {
+            if trimmed.as_bytes().contains(&b'#') {
+                return None;
+            }
+            if !trimmed.is_empty() {
+                seen_code = true;
+            }
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    Some(saw_directive)
+}
+
+/// Returns the text the lexer reads and whether it must skip ignored directive lines: `src`
+/// itself when preprocessing would only copy it, or the preprocessed text otherwise.
+fn prepare_source(src: &str, number: u32) -> Result<(Cow<'_, str>, bool), String> {
+    if !src.is_ascii() {
+        return Ok((Cow::Owned(preprocess_slow(src, number)?), false));
+    }
+    if src.as_bytes().contains(&b'\\') {
+        return Ok((Cow::Owned(preprocess_slow(src, number)?), false));
+    }
+    if number >= 300 && has_unsigned_literal(src) {
+        return Ok((Cow::Owned(preprocess_slow(src, number)?), false));
+    }
+    match fast_source(src) {
+        Some(strip_directives) => Ok((Cow::Borrowed(src), strip_directives)),
+        None => Ok((Cow::Owned(preprocess_slow(src, number)?), false)),
+    }
+}
+
+/// Outlined so the preprocessor stays out of `compile_stage`'s hot path; the extra call sites
+/// keep wasm-opt's single-caller inliner from folding it back in.
+#[cold]
+#[inline(never)]
+fn preprocess_slow(src: &str, number: u32) -> Result<String, String> {
+    preprocess(src, number)
 }
 
 /// Inlined calls nest at most this deep; GLSL ES has no recursion.
@@ -466,7 +592,7 @@ impl Compiler {
                 Tok::Eof => break,
                 Tok::Ident(s) => {
                     for (v, count) in self.varyings.iter().zip(counts.iter_mut()) {
-                        if v.name == *s {
+                        if v.name.as_bytes() == s.as_bytes() {
                             *count += 1;
                             if *count == 2 {
                                 pending -= 1;
@@ -628,7 +754,11 @@ impl Compiler {
                 match self.toks.peek() {
                     Tok::Ident(q) if q == "out" => qual = ParamQual::Out,
                     Tok::Ident(q) if q == "inout" => qual = ParamQual::InOut,
-                    Tok::Ident(q) if matches!(q.as_str(), "in" | "const" | "highp" | "mediump" | "lowp") => {}
+                    Tok::Ident(q)
+                        if matches!(
+                            q.as_bytes(),
+                            b"in" | b"const" | b"highp" | b"mediump" | b"lowp"
+                        ) => {}
                     _ => break,
                 }
                 self.advance();
@@ -1255,24 +1385,26 @@ impl Compiler {
                     uses.token_end = i;
                     return uses;
                 }
-                Tok::Ident(s) => match s.as_str() {
-                    "gl_PointSize" => uses.point_size = true,
-                    "gl_VertexID" => uses.vertex_id = true,
-                    "gl_InstanceID" => uses.instance_id = true,
-                    "gl_FragCoord" => uses.frag_coord = true,
-                    "gl_FrontFacing" => uses.front_facing = true,
-                    "gl_PointCoord" => uses.point_coord = true,
-                    "gl_FragDepth" => uses.frag_depth = true,
-                    "gl_FragDepthEXT" => uses.frag_depth_ext = true,
-                    "gl_MaxVertexAttribs" => uses.max_vertex_attribs = true,
-                    "gl_MaxTextureImageUnits" => uses.max_texture_image_units = true,
-                    "gl_MaxCombinedTextureImageUnits" => uses.max_combined_texture_image_units = true,
-                    "gl_MaxDrawBuffers" => uses.max_draw_buffers = true,
-                    "gl_MaxVertexUniformVectors" => uses.max_vertex_uniform_vectors = true,
-                    "gl_MaxFragmentUniformVectors" => uses.max_fragment_uniform_vectors = true,
-                    "gl_MaxVaryingVectors" => uses.max_varying_vectors = true,
-                    "gl_DepthRange" => uses.depth_range = true,
-                    "gl_FragData" => {
+                Tok::Ident(s) => match s.as_bytes() {
+                    b"gl_PointSize" => uses.point_size = true,
+                    b"gl_VertexID" => uses.vertex_id = true,
+                    b"gl_InstanceID" => uses.instance_id = true,
+                    b"gl_FragCoord" => uses.frag_coord = true,
+                    b"gl_FrontFacing" => uses.front_facing = true,
+                    b"gl_PointCoord" => uses.point_coord = true,
+                    b"gl_FragDepth" => uses.frag_depth = true,
+                    b"gl_FragDepthEXT" => uses.frag_depth_ext = true,
+                    b"gl_MaxVertexAttribs" => uses.max_vertex_attribs = true,
+                    b"gl_MaxTextureImageUnits" => uses.max_texture_image_units = true,
+                    b"gl_MaxCombinedTextureImageUnits" => {
+                        uses.max_combined_texture_image_units = true;
+                    }
+                    b"gl_MaxDrawBuffers" => uses.max_draw_buffers = true,
+                    b"gl_MaxVertexUniformVectors" => uses.max_vertex_uniform_vectors = true,
+                    b"gl_MaxFragmentUniformVectors" => uses.max_fragment_uniform_vectors = true,
+                    b"gl_MaxVaryingVectors" => uses.max_varying_vectors = true,
+                    b"gl_DepthRange" => uses.depth_range = true,
+                    b"gl_FragData" => {
                         if let (Tok::LBracket, Tok::Int(n)) = (self.toks.tok(i + 1), self.toks.tok(i + 2)) {
                             uses.frag_data.push(*n as usize);
                         }
@@ -1380,17 +1512,18 @@ impl Compiler {
         let mut q = Qualifiers::default();
         loop {
             let action = match self.toks.peek() {
-                Tok::Ident(word) => match word.as_str() {
-                    "const" => 1,
-                    "uniform" => 2,
-                    "out" => 3,
-                    "in" => 4,
-                    "varying" => 5,
-                    "attribute" => 6,
-                    "flat" => 7,
-                    "invariant" => 8,
-                    "highp" | "mediump" | "lowp" | "smooth" | "noperspective" | "centroid" | "precise" => 9,
-                    "layout" => 10,
+                Tok::Ident(word) => match word.as_bytes() {
+                    b"const" => 1,
+                    b"uniform" => 2,
+                    b"out" => 3,
+                    b"in" => 4,
+                    b"varying" => 5,
+                    b"attribute" => 6,
+                    b"flat" => 7,
+                    b"invariant" => 8,
+                    b"highp" | b"mediump" | b"lowp" | b"smooth" | b"noperspective" | b"centroid"
+                    | b"precise" => 9,
+                    b"layout" => 10,
                     _ => return Ok(q),
                 },
                 _ => return Ok(q),
@@ -1451,11 +1584,25 @@ impl Compiler {
         self.toks.expect(&Tok::RParen)
     }
 
-    pub(crate) fn is_qualifier(word: &str) -> bool {
+    pub(crate) fn is_qualifier(word: &[u8]) -> bool {
         matches!(
             word,
-            "const" | "highp" | "mediump" | "lowp" | "uniform" | "in" | "out" | "varying" | "attribute"
-                | "flat" | "smooth" | "noperspective" | "centroid" | "invariant" | "precise" | "layout"
+            b"const"
+                | b"highp"
+                | b"mediump"
+                | b"lowp"
+                | b"uniform"
+                | b"in"
+                | b"out"
+                | b"varying"
+                | b"attribute"
+                | b"flat"
+                | b"smooth"
+                | b"noperspective"
+                | b"centroid"
+                | b"invariant"
+                | b"precise"
+                | b"layout"
         )
     }
 
@@ -1474,13 +1621,23 @@ impl Compiler {
                 Err(err_type_needs_es3(name))
             }
         };
-        let vec_size =
-            |prefix: &str| name.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok()).filter(|n| (2..=4).contains(n));
         Ok(Some(match name {
             "float" => Ty::FLOAT,
             "int" => Ty::INT,
             "bool" => Ty::BOOL,
             "uint" => return es3(Ty::INT),
+            "vec2" => Ty::vec(2),
+            "vec3" => Ty::vec(3),
+            "vec4" => Ty::vec(4),
+            "ivec2" => Ty::Vec(Kind::Int, 2),
+            "ivec3" => Ty::Vec(Kind::Int, 3),
+            "ivec4" => Ty::Vec(Kind::Int, 4),
+            "bvec2" => Ty::Vec(Kind::Bool, 2),
+            "bvec3" => Ty::Vec(Kind::Bool, 3),
+            "bvec4" => Ty::Vec(Kind::Bool, 4),
+            "uvec2" => return es3(Ty::Vec(Kind::Int, 2)),
+            "uvec3" => return es3(Ty::Vec(Kind::Int, 3)),
+            "uvec4" => return es3(Ty::Vec(Kind::Int, 4)),
             "mat2" => Ty::mat(2, 2),
             "mat3" => Ty::mat(3, 3),
             "mat4" => Ty::mat(4, 4),
@@ -1499,19 +1656,7 @@ impl Compiler {
             | "isamplerCube" | "usamplerCube" => {
                 return Err(format!("sampler '{name}' can only be a uniform"));
             }
-            _ => {
-                if let Some(n) = vec_size("vec") {
-                    Ty::vec(n)
-                } else if let Some(n) = vec_size("ivec") {
-                    Ty::Vec(Kind::Int, n)
-                } else if let Some(n) = vec_size("bvec") {
-                    Ty::Vec(Kind::Bool, n)
-                } else if let Some(n) = vec_size("uvec") {
-                    return es3(Ty::Vec(Kind::Int, n));
-                } else {
-                    return Ok(None);
-                }
-            }
+            _ => return Ok(None),
         }))
     }
 
@@ -2364,6 +2509,7 @@ impl Compiler {
         Err(msg)
     }
 
+    #[inline(never)]
     fn array_constructor(&mut self, name: &str) -> Result<Val, String> {
         let base = self.type_named(name)?;
         self.toks.expect(&Tok::LBracket)?;
@@ -2445,24 +2591,27 @@ impl Compiler {
             self.recycle_args(args);
             return result;
         }
-        if self.function_overloads(name).is_some() {
-            return self.user_call(name);
-        }
-        if is_texture_function(name) {
-            return self.texture_call(name);
-        }
-        if is_derivative(name) && self.stage != ShaderStage::Fragment {
+        let special = if self.function_overloads(name).is_some() {
+            Some(0usize)
+        } else if is_texture_function(name) {
+            Some(1)
+        } else if is_derivative(name) && self.stage != ShaderStage::Fragment {
             return Err(err_derivative_stage(name));
-        }
-        if self.version != Version::Essl300 && (is_es3_builtin(name) || is_es3_texture(name)) {
+        } else if self.version != Version::Essl300
+            && (is_es3_builtin(name) || is_es3_texture(name))
+        {
             return Err(err_builtin_needs_es3(name));
-        }
-        match name {
-            "modf" => return self.modf_call(),
-            "frexp" => return self.frexp_call(),
-            "bitfieldExtract" => return self.bitfield_extract_call(),
-            "bitfieldInsert" => return self.bitfield_insert_call(),
-            _ => {}
+        } else {
+            match name {
+                "modf" => Some(2),
+                "frexp" => Some(3),
+                "bitfieldExtract" => Some(4),
+                "bitfieldInsert" => Some(5),
+                _ => None,
+            }
+        };
+        if let Some(index) = special {
+            return SPECIAL_CALLS[index](self, name);
         }
         let args = self.value_args()?;
         let first_unsigned = args.first().is_some_and(|a| self.is_unsigned(a));
@@ -2487,6 +2636,7 @@ impl Compiler {
     }
 
     /// `modf(x, out i)`: returns the fractional part and stores the integral part in `i`.
+    #[inline(never)]
     fn modf_call(&mut self) -> Result<Val, String> {
         let x = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -2502,6 +2652,7 @@ impl Compiler {
     }
 
     /// `frexp(x, out e)`: returns the significand in `[0.5, 1)` and stores the exponent in `e`.
+    #[inline(never)]
     fn frexp_call(&mut self) -> Result<Val, String> {
         let x = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -2527,6 +2678,7 @@ impl Compiler {
     }
 
     /// `bitfieldExtract(val, offset, bits)`: sign-extends when `val` is a signed integer.
+    #[inline(never)]
     fn bitfield_extract_call(&mut self) -> Result<Val, String> {
         let val = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -2545,6 +2697,7 @@ impl Compiler {
     }
 
     /// `bitfieldInsert(base, insert, offset, bits)`: the result follows `base`'s signedness.
+    #[inline(never)]
     fn bitfield_insert_call(&mut self) -> Result<Val, String> {
         let base = self.assign()?;
         self.toks.expect(&Tok::Comma)?;
@@ -2564,6 +2717,7 @@ impl Compiler {
         Ok(v)
     }
 
+    #[inline(never)]
     fn texture_call(&mut self, name: &str) -> Result<Val, String> {
         if self.version != Version::Essl300 && is_es3_texture(name) {
             return Err(err_builtin_needs_es3(name));
@@ -2634,6 +2788,7 @@ impl Compiler {
     }
 
     /// Comma-separated arguments up to and including `)`.
+    #[inline(never)]
     fn value_args(&mut self) -> Result<Vec<Val>, String> {
         if self.toks.eat(&Tok::RParen) {
             return Ok(Vec::new());
@@ -2649,6 +2804,7 @@ impl Compiler {
         Ok(args)
     }
 
+    #[inline(never)]
     fn user_call(&mut self, name: &str) -> Result<Val, String> {
         let count = self.argument_count();
         let (candidate_idx, candidate) = {
@@ -2722,6 +2878,7 @@ impl Compiler {
     }
 
     /// Compiles `f`'s body in place of the call, with parameters bound to the arguments.
+    #[inline(never)]
     pub(crate) fn inline(&mut self, f: &Function, args: Vec<Arg>) -> Result<Option<Val>, String> {
         if self.frames.iter().any(|fr| fr.body == f.body) {
             return Err(err_self_recursion(&f.name));
@@ -2942,6 +3099,44 @@ impl Compiler {
         }
     }
 }
+
+/// Special call forms reached through one runtime-indexed table: `wasm-opt -O3` inlines every
+/// single-caller `#[inline(never)]` helper into `Compiler::call`, so table calls keep the user,
+/// texture and bitfield lowering out of it.
+type SpecialCallFn = fn(&mut Compiler, &str) -> Result<Val, String>;
+
+fn call_user_handler(c: &mut Compiler, name: &str) -> Result<Val, String> {
+    c.user_call(name)
+}
+
+fn call_texture_handler(c: &mut Compiler, name: &str) -> Result<Val, String> {
+    c.texture_call(name)
+}
+
+fn call_modf_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.modf_call()
+}
+
+fn call_frexp_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.frexp_call()
+}
+
+fn call_bitfield_extract_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.bitfield_extract_call()
+}
+
+fn call_bitfield_insert_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.bitfield_insert_call()
+}
+
+const SPECIAL_CALLS: [SpecialCallFn; 6] = [
+    call_user_handler,
+    call_texture_handler,
+    call_modf_handler,
+    call_frexp_handler,
+    call_bitfield_extract_handler,
+    call_bitfield_insert_handler,
+];
 
 fn pick_overload_index(overloads: &[Function], args: &[Arg]) -> Option<usize> {
     let fits = |f: &Function, exact: bool| {
@@ -3292,18 +3487,18 @@ impl Compiler {
         let kind = match self.toks.peek() {
             Tok::LBrace => 1,
             Tok::Semi => 2,
-            Tok::Ident(word) => match word.as_str() {
-                "if" => 3,
-                "for" => 4,
-                "while" => 5,
-                "do" => 6,
-                "switch" => 7,
-                "return" => 8,
-                "break" => 9,
-                "continue" => 10,
-                "discard" => 11,
-                "precision" => 12,
-                "struct" => 13,
+            Tok::Ident(word) => match word.as_bytes() {
+                b"if" => 3,
+                b"for" => 4,
+                b"while" => 5,
+                b"do" => 6,
+                b"switch" => 7,
+                b"return" => 8,
+                b"break" => 9,
+                b"continue" => 10,
+                b"discard" => 11,
+                b"precision" => 12,
+                b"struct" => 13,
                 _ => 0,
             },
             _ => 0,
@@ -3349,7 +3544,7 @@ impl Compiler {
 
     fn is_declaration_start(&self) -> Result<bool, String> {
         let Tok::Ident(word) = self.toks.peek() else { return Ok(false) };
-        if Self::is_qualifier(word) {
+        if Self::is_qualifier(word.as_bytes()) {
             return Ok(true);
         }
         Ok(matches!(self.toks.peek_at(1), Tok::Ident(_)) && self.try_type_named(word)?.is_some())
@@ -3578,7 +3773,7 @@ impl Compiler {
             return None;
         }
         self.unroll_tokens_remaining -= cost;
-        Some(Unroll { name: name.clone(), kind, values, count, body })
+        Some(Unroll { name: name.as_str().to_string(), kind, values, count, body })
     }
 
     /// Compiles the body once per trip, with the loop variable as a constant.
@@ -3818,10 +4013,10 @@ impl Compiler {
         let mut has_return = false;
         for i in body_at..end {
             if let Tok::Ident(s) = self.toks.tok(i) {
-                match s.as_str() {
-                    "break" => has_break = true,
-                    "continue" => has_continue = true,
-                    "return" => has_return = true,
+                match s.as_bytes() {
+                    b"break" => has_break = true,
+                    b"continue" => has_continue = true,
+                    b"return" => has_return = true,
                     _ => {}
                 }
             }
@@ -5843,6 +6038,46 @@ void main() { S s[1023]; gl_Position = s[1022].a[0]; }
 "#;
         let shader = ok(fits, ShaderStage::Vertex, GlApi::WebGl2);
         assert!(shader.num_regs >= 1023 * 64, "{} registers", shader.num_regs);
+    }
+
+    #[test]
+    fn fast_path_matches_preprocessor_tokens_and_fallbacks() {
+        let fast_cases = [
+            "#version 300 es\nprecision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}",
+            concat!(
+                "#version 100\n#extension GL_EXT_x : enable\n#line 7\n",
+                "#pragma optimize(on)\nprecision mediump float;\nvoid main(){}"
+            ),
+            "precision highp float;\nvoid main(){float x=1.0;}",
+            "/* a */\nvoid main(){}",
+            "\n  #extension GL_EXT_x : enable\nvoid main(){}",
+        ];
+        for src in fast_cases {
+            assert!(fast_source(src).is_some(), "{src}");
+            let slow = preprocess(src, 300).expect("preprocess");
+            let slow_toks = lex_sized(&slow, false).expect("slow lex");
+            let (text, strip) = prepare_source(src, 300).expect("prepare");
+            let fast_toks = lex_sized(&text, strip).expect("fast lex");
+            assert_eq!(fast_toks.toks, slow_toks.toks, "{src}");
+            assert_eq!(fast_toks.lines, slow_toks.lines, "{src}");
+        }
+        let slow_cases = [
+            "#define X 1\nvoid main(){}",
+            "#if 1\nvoid main(){}\n#endif",
+            "#unknown directive\nvoid main(){}",
+            "void main(){}\n#version 300 es",
+            "// #define X\nvoid main(){}",
+            "/* x */ #version 300 es\nvoid main(){}",
+        ];
+        for src in slow_cases {
+            assert!(fast_source(src).is_none(), "{src}");
+        }
+        // `0u` is rewritten only for ES 3.00, so that version takes the preprocessor path.
+        assert!(matches!(prepare_source("uint x = 0u;\n", 300).expect("prepare").0, Cow::Owned(_)));
+        assert!(matches!(
+            prepare_source("uint x = 0u;\n", 100).expect("prepare").0,
+            Cow::Borrowed(_)
+        ));
     }
 }
 
