@@ -4,6 +4,103 @@
 
 use super::*;
 
+/// Loads one tile-local depth row of four pixels, clamped so the slice bounds check folds.
+/// Callers only pass indices from interior 4x4 super-quads, where `idx + 3 < TILE_PIXELS`.
+#[inline(always)]
+fn load_depth_row(cache: &TileCache, idx: usize) -> Lane4 {
+    let idx = idx.min(TILE_PIXELS - 4);
+    let Some(&[a, b, c, d]) = cache.depth.get(idx..idx + 4) else {
+        return Lane4::splat_f32(1.0);
+    };
+    Lane4::from_f32s(a, b, c, d)
+}
+
+/// Splits two adjacent depth rows into the left and right 2x2 quads, in `[TL, TR, BL, BR]`
+/// lane order.
+#[inline(always)]
+fn split_depth_pair(top: Lane4, bot: Lane4) -> (Lane4, Lane4) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        (
+            Lane4(i8x16_shuffle::<
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+            >(top.0, bot.0)),
+            Lane4(i8x16_shuffle::<
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+            >(top.0, bot.0)),
+        )
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let t = top.to_f32s();
+        let b = bot.to_f32s();
+        (
+            Lane4::from_f32s(t[0], t[1], b[0], b[1]),
+            Lane4::from_f32s(t[2], t[3], b[2], b[3]),
+        )
+    }
+}
+
+/// Loads the 2x2 depth quad at `(qx, qy)` from a tile cache with the row/column mask.
+/// Matches `load_depth_quad`'s cache-present path for in-tile and edge quads alike.
+#[inline(always)]
+fn load_depth_quad_masked(cache: &TileCache, tile: Rect, qx: i32, qy: i32) -> Lane4 {
+    let col = qx - tile.x;
+    let row = qy - tile.y;
+    let load = |dx: i32, dy: i32| {
+        let c = ((col + dx) as usize) & (TILE_SIZE as usize - 1);
+        let r = ((row + dy) as usize) & (TILE_SIZE as usize - 1);
+        cache.depth[(r * TILE_STRIDE + c) & TILE_MASK]
+    };
+    Lane4::from_f32s(load(0, 0), load(1, 0), load(0, 1), load(1, 1))
+}
+
+/// Loads the four 2x2 depth quads of an interior 4x4 super-quad with four 16-byte row loads
+/// instead of sixteen scalar loads. Interior super-quads lie wholly inside the 32x32 tile,
+/// so `sx - tile.x` and `sy - tile.y` are both in `0..=28`.
+#[inline(always)]
+fn load_depth_superquad_interior(cache: &TileCache, tile: Rect, sx: i32, sy: i32) -> [Lane4; 4] {
+    let base = ((sy - tile.y) as usize * TILE_STRIDE + (sx - tile.x) as usize)
+        .min(TILE_PIXELS - 4 - 3 * TILE_STRIDE);
+    let row0 = load_depth_row(cache, base);
+    let row1 = load_depth_row(cache, base + TILE_STRIDE);
+    let row2 = load_depth_row(cache, base + 2 * TILE_STRIDE);
+    let row3 = load_depth_row(cache, base + 3 * TILE_STRIDE);
+    let (q0, q1) = split_depth_pair(row0, row1);
+    let (q2, q3) = split_depth_pair(row2, row3);
+    [q0, q1, q2, q3]
+}
+
 impl<'a> Raster<'a> {
     /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
@@ -16,6 +113,21 @@ impl<'a> Raster<'a> {
         sy: i32,
         lane_count: usize,
     ) -> bool {
+        let Some(cache) = self.cache.as_deref() else {
+            return self.vrs_eval_superquad_no_cache(
+                tri,
+                sx,
+                sy,
+                sx,
+                sy,
+                sx,
+                sy,
+                1 | 2 | 4 | 8 | 64,
+                lane_count,
+                LEQUAL,
+            );
+        };
+        let tile = *self.tile;
         let bias = tri.depth_bias;
         let q = self.batch.vrs_quads;
         let mut any_ok = false;
@@ -35,6 +147,9 @@ impl<'a> Raster<'a> {
         let ec2 = self.consts.ec[2];
         let row2_t = eb2.mul(ys_t).add(ec2);
         let row2_b = eb2.mul(ys_b).add(ec2);
+        let [d0, d1, d2, d3] = load_depth_superquad_interior(cache, tile, sx, sy);
+        let tile_y = tile.y;
+        let mut rows = self.batch.vrs_rows;
         for lane in 0..lane_count {
             let odd_x = lane & 1 != 0;
             let bot_y = lane & 2 != 0;
@@ -56,17 +171,29 @@ impl<'a> Raster<'a> {
             self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
             self.batch.vrs_depth[at] = z;
             let zl = sanitize_depth_lane(z);
-            let cur = self.load_depth_quad_interior(qx, qy);
+            let cur = if bot_y {
+                if odd_x {
+                    d3
+                } else {
+                    d2
+                }
+            } else if odd_x {
+                d1
+            } else {
+                d0
+            };
             let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
             let ok_bits = pass.bitmask();
             self.batch.vrs_mask[at] = 0x0F | ((ok_bits as u16 & 0xFF) << 8);
             if ok_bits != 0 {
-                self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+                rows |= quad_row_mask(qy, tile_y, ok_bits);
                 any_ok = true;
             }
-            self.batch.vrs_c1[lane] = c1c;
-            self.batch.vrs_c2[lane] = c2c;
+            let lane_slot = lane & 3;
+            self.batch.vrs_c1[lane_slot] = c1c;
+            self.batch.vrs_c2[lane_slot] = c2c;
         }
+        self.batch.vrs_rows = rows;
         any_ok
     }
 
@@ -104,6 +231,15 @@ impl<'a> Raster<'a> {
         let ec0 = self.consts.ec[0];
         let ec2 = self.consts.ec[2];
         let inv_area = self.consts.inv_area;
+        let Some(cache) = self.cache.as_deref() else {
+            return self.vrs_eval_superquad_no_cache(
+                tri, sx, sy, x0, y0, x1, y1, flags, lane_count, LEQUAL,
+            );
+        };
+        let tile = *self.tile;
+        let use_simd_depth = has_pixel_test && !scalar_test;
+        let tile_y = tile.y;
+        let mut rows = self.batch.vrs_rows;
         for lane in 0..lane_count {
             let qx = sx + ((lane as i32 & 1) << 1);
             let qy = sy + ((lane as i32 >> 1) << 1);
@@ -168,10 +304,132 @@ impl<'a> Raster<'a> {
             let at = (q + lane) & (VRS_QUADS - 1);
             self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
             self.batch.vrs_depth[at] = z;
+            let ok_bits = if use_simd_depth && cov_bits != 0 {
+                let zl = sanitize_depth_lane(z);
+                let cur = load_depth_quad_masked(cache, tile, qx, qy);
+                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                cov_bits & pass.bitmask()
+            } else {
+                cov_bits
+            };
+            self.batch.vrs_mask[at] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
+            if ok_bits != 0 {
+                rows |= quad_row_mask(qy, tile_y, ok_bits);
+            }
+            if !scalar_test && ok_bits != 0 {
+                any_ok = true;
+            }
+            let lane_slot = lane & 3;
+            self.batch.vrs_c1[lane_slot] = c1c;
+            self.batch.vrs_c2[lane_slot] = c2c;
+        }
+        self.batch.vrs_rows = rows;
+        if scalar_test {
+            any_ok |= self.vrs_sub_scalar_tests(q, lane_count, front);
+        }
+        any_ok
+    }
+
+    /// Cold evaluator for a coarse VRS super-quad without a tile cache: reads depth through
+    /// the per-quad loader and dispatches the depth compare at runtime.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn vrs_eval_superquad_no_cache(
+        &mut self,
+        tri: &PreparedTri,
+        sx: i32,
+        sy: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        flags: u32,
+        lane_count: usize,
+        lequal: bool,
+    ) -> bool {
+        let covered = flags & 1 != 0;
+        let needs_z = flags & 2 != 0;
+        let has_pixel_test = flags & 4 != 0;
+        let simd_z = flags & 8 != 0;
+        let front = flags & 32 != 0;
+        let interior = flags & 64 != 0;
+        let bias = tri.depth_bias;
+        let q = self.batch.vrs_quads;
+        let scalar_test = has_pixel_test && !simd_z;
+        let mut any_ok = false;
+        let ea0 = self.consts.ea[0];
+        let ea2 = self.consts.ea[2];
+        let eb0 = self.consts.eb[0];
+        let eb2 = self.consts.eb[2];
+        let ec0 = self.consts.ec[0];
+        let ec2 = self.consts.ec[2];
+        let inv_area = self.consts.inv_area;
+        for lane in 0..lane_count {
+            let qx = sx + ((lane as i32 & 1) << 1);
+            let qy = sy + ((lane as i32 >> 1) << 1);
+            #[cfg(test)]
+            {
+                self.vrs_sub_quads += 1;
+            }
+            let xs = quad_xs(qx, &self.zless);
+            let ys = quad_ys(qy, &self.zless);
+            let e0 = xs.mul(ea0).add(eb0.mul(ys).add(ec0));
+            let e2 = xs.mul(ea2).add(eb2.mul(ys).add(ec2));
+            let mut cov_bits = if covered {
+                0xF
+            } else {
+                let e1 = xs
+                    .mul(self.consts.ea[1])
+                    .add(self.consts.eb[1].mul(ys).add(self.consts.ec[1]));
+                e0.ge(self.consts.eth[0])
+                    .and(e1.ge(self.consts.eth[1]))
+                    .and(e2.ge(self.consts.eth[2]))
+                    .bitmask()
+            };
+            if cov_bits != 0 && !interior {
+                if qx < x0 {
+                    cov_bits &= !0b0101;
+                }
+                if qx + 1 >= x1 {
+                    cov_bits &= !0b1010;
+                }
+                if qy < y0 {
+                    cov_bits &= !0b0011;
+                }
+                if qy + 1 >= y1 {
+                    cov_bits &= !0b1100;
+                }
+            }
+            let w2 = e0.mul(inv_area);
+            let w1 = e2.mul(inv_area);
+            let w1s = w1.to_f32s();
+            let w2s = w2.to_f32s();
+            let (c1c, c2c) = if cov_bits == 0xF || cov_bits == 0 {
+                (
+                    (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
+                    (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
+                )
+            } else {
+                match (cov_bits.trailing_zeros() as usize) & 3 {
+                    0 => (w1s[0], w2s[0]),
+                    1 => (w1s[1], w2s[1]),
+                    2 => (w1s[2], w2s[2]),
+                    _ => (w1s[3], w2s[3]),
+                }
+            };
+            let z = if needs_z {
+                interp_depth_lane(&self.consts.zc, w1, w2, bias)
+            } else {
+                Lane4::zero()
+            };
+            let at = (q + lane) & (VRS_QUADS - 1);
+            self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
+            self.batch.vrs_depth[at] = z;
             let ok_bits = if !scalar_test && cov_bits != 0 && has_pixel_test {
                 let zl = sanitize_depth_lane(z);
-                let cur = self.load_depth_quad(qx, qy);
-                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                let cur = self.load_depth_quad_interior(qx, qy);
+                let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
                 cov_bits & pass.bitmask()
             } else {
                 cov_bits
@@ -183,8 +441,8 @@ impl<'a> Raster<'a> {
             if !scalar_test && ok_bits != 0 {
                 any_ok = true;
             }
-            self.batch.vrs_c1[lane] = c1c;
-            self.batch.vrs_c2[lane] = c2c;
+            self.batch.vrs_c1[lane & 3] = c1c;
+            self.batch.vrs_c2[lane & 3] = c2c;
         }
         if scalar_test {
             any_ok |= self.vrs_sub_scalar_tests(q, lane_count, front);
@@ -587,7 +845,8 @@ impl<'a> Raster<'a> {
     /// Queues one 2x2 quad as a single centre sample in lane `q` of the 16-lane VRS batch.
     /// Coverage and depth stay full resolution: the four pixels and their own depths are
     /// recorded so the flush writes each one after the shader broadcasts the centre colour.
-    #[inline(never)]
+    /// Staging is inlined into the early-Z walk so a non-full quad pays no call spill.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_vrs_quad(
         &mut self,
@@ -645,9 +904,7 @@ impl<'a> Raster<'a> {
         self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
         self.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
         self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
-        if self.flush_write_depth {
-            self.batch.vrs_depth[q] = z;
-        }
+        self.batch.vrs_depth[q] = z;
         self.batch.cov |= 1 << q;
         let next = q + 1;
         self.batch.vrs_quads = next;
@@ -656,9 +913,16 @@ impl<'a> Raster<'a> {
             self.vrs_quads_pushed += 1;
         }
         if lane == 3 {
-            self.finish_vrs_stage(tri, src);
+            self.finish_vrs_slot(tri, src, next == VRS_QUADS);
         }
-        if next == VRS_QUADS {
+    }
+
+    /// Completes a staged four-lane VRS slot and flushes a full 16-quad batch, sharing one
+    /// out-of-line call site for the inlined per-quad staging path.
+    #[inline(never)]
+    fn finish_vrs_slot(&mut self, tri: &PreparedTri, src: &[f32], full: bool) {
+        self.finish_vrs_stage(tri, src);
+        if full {
             self.flush();
         }
     }
