@@ -2456,6 +2456,21 @@ fn lane16_bits(v: Lane16) -> u16 {
     bits
 }
 
+/// Cold fallback for a missing input or uniform slot; `eval_tape` rejects those tapes first,
+/// so this stays out of line to keep the operand load sequences compact.
+#[cold]
+#[inline(never)]
+fn missing_lane(src: u8, off: usize) -> Lane16 {
+    Lane16::splat_f32(f32::from_bits((src as u32) ^ (off as u32)))
+}
+
+/// Cold quad fallback for a missing input or uniform slot in the per-quad resolver.
+#[cold]
+#[inline(never)]
+fn missing_quad(src: u8, off: usize, q: usize) -> Lane4 {
+    Lane4::splat_f32(f32::from_bits((src as u32) ^ (off as u32) ^ (q as u32)))
+}
+
 /// Resolves one operand lane. The input miss is unreachable after `eval_tape`'s slot check,
 /// so it reuses a temp lane instead of materializing a spilled zero constant.
 #[inline(always)]
@@ -2471,14 +2486,14 @@ fn lane_at<const N: usize>(
         return regs[((src as usize) + off) & (N - 1)];
     }
     match src >> 6 {
-        SRC_INPUT => inputs.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
-            Lane16::splat_f32(f32::from_bits((src as u32) ^ (off as u32)))
-        }),
-        SRC_UNIFORM => Lane16::splat_f32(
-            uniforms.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
-                f32::from_bits((src as u32) ^ (off as u32))
-            }),
-        ),
+        SRC_INPUT => inputs
+            .get((src as usize & 63) + off)
+            .copied()
+            .unwrap_or_else(|| missing_lane(src, off)),
+        SRC_UNIFORM => uniforms
+            .get((src as usize & 63) + off)
+            .map(|&v| Lane16::splat_f32(v))
+            .unwrap_or_else(|| missing_lane(src, off)),
         _ => Lane16::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
     }
 }
@@ -2498,14 +2513,14 @@ fn lane_at_slice(
         return regs[((src as usize) + off) & mask];
     }
     match src >> 6 {
-        SRC_INPUT => inputs.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
-            Lane16::splat_f32(f32::from_bits((src as u32) ^ (off as u32)))
-        }),
-        SRC_UNIFORM => Lane16::splat_f32(
-            uniforms.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
-                f32::from_bits((src as u32) ^ (off as u32))
-            }),
-        ),
+        SRC_INPUT => inputs
+            .get((src as usize & 63) + off)
+            .copied()
+            .unwrap_or_else(|| missing_lane(src, off)),
+        SRC_UNIFORM => uniforms
+            .get((src as usize & 63) + off)
+            .map(|&v| Lane16::splat_f32(v))
+            .unwrap_or_else(|| missing_lane(src, off)),
         _ => Lane16::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
     }
 }
@@ -2527,19 +2542,12 @@ fn lane_at_q_slice(
         return regs[((src as usize) + off) & mask].0[q & 3];
     }
     match src >> 6 {
-        SRC_INPUT => inputs.get((src as usize & 63) + off).map_or_else(
-            || {
-                Lane4::splat_f32(f32::from_bits(
-                    (src as u32) ^ (off as u32) ^ (q as u32),
-                ))
-            },
-            |v| v.0[q & 3],
-        ),
-        SRC_UNIFORM => Lane4::splat_f32(
-            uniforms.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
-                f32::from_bits((src as u32) ^ (off as u32) ^ (q as u32))
-            }),
-        ),
+        SRC_INPUT => inputs
+            .get((src as usize & 63) + off)
+            .map_or_else(|| missing_quad(src, off, q), |v| v.0[q & 3]),
+        SRC_UNIFORM => uniforms
+            .get((src as usize & 63) + off)
+            .map_or_else(|| missing_quad(src, off, q), |&v| Lane4::splat_f32(v)),
         _ => Lane4::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
     }
 }
@@ -2787,9 +2795,9 @@ fn tape_vbin(
         return false;
     };
     match op.kind & 0x1f {
-        K_VADD => map_bin(out, a, b, Lane16::add),
+        K_VADD | K_ADD => map_bin(out, a, b, Lane16::add),
         K_VSUB | K_SUB => map_bin(out, a, b, Lane16::sub),
-        K_VMUL => map_bin(out, a, b, Lane16::mul),
+        K_VMUL | K_MUL => map_bin(out, a, b, Lane16::mul),
         _ => return false,
     }
     true
@@ -3033,10 +3041,10 @@ fn fused_fold_channel<const FMA: bool>(
 ) {
     let d = dst & mask;
     let s = src & mask;
+    let sample = regs[s];
+    let acc = &mut regs[d];
     for q in 0..4 {
-        let acc = regs[d].0[q];
-        let sample = regs[s].0[q];
-        regs[d].0[q] = fused_lane4::<FMA>(sample, w.0[q], acc);
+        acc.0[q] = fused_lane4::<FMA>(sample.0[q], w.0[q], acc.0[q]);
     }
 }
 
@@ -3398,7 +3406,8 @@ fn tape_discard_if(
 ) {
     let mask = regs.len() - 1;
     let cond = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    *discard_mask |= lane16_bits(cond.and(*active));
+    *discard_mask |=
+        if active.mask_all() { lane16_bits(cond) } else { lane16_bits(cond.and(*active)) };
 }
 
 #[inline(never)]
@@ -3415,7 +3424,8 @@ fn tape_discard_cmp(
     let a = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
     let b = lane_at_slice(op.b, 0, regs, mask, inputs, uniforms, consts);
     let cond = cmp_lane16(op.c, a, b);
-    *discard_mask |= lane16_bits(cond.and(*active));
+    *discard_mask |=
+        if active.mask_all() { lane16_bits(cond) } else { lane16_bits(cond.and(*active)) };
 }
 
 #[inline(never)]
@@ -3510,6 +3520,46 @@ fn norm3_quad(x: Lane4, y: Lane4, z: Lane4) -> (Lane4, Lane4, Lane4) {
     (x.mul(inv), y.mul(inv), z.mul(inv))
 }
 
+/// Normalizes two quads together so both square-root and divide chains are in flight.
+#[inline(always)]
+fn norm3_pair(a: [Lane4; 3], b: [Lane4; 3]) -> ([Lane4; 3], [Lane4; 3]) {
+    let d0 = a[0].mul(a[0]).add(a[1].mul(a[1])).add(a[2].mul(a[2]));
+    let d1 = b[0].mul(b[0]).add(b[1].mul(b[1])).add(b[2].mul(b[2]));
+    let lim = Lane4::splat_f32(1e-8);
+    let one = Lane4::splat_f32(1.0);
+    let m0 = d0.max(lim);
+    let m1 = d1.max(lim);
+    let s0 = m0.sqrt();
+    let s1 = m1.sqrt();
+    let inv0 = one.div(s0);
+    let inv1 = one.div(s1);
+    (
+        [a[0].mul(inv0), a[1].mul(inv0), a[2].mul(inv0)],
+        [b[0].mul(inv1), b[1].mul(inv1), b[2].mul(inv1)],
+    )
+}
+
+/// Writes two normalized quads into consecutive quad slots of `out`.
+#[inline(always)]
+fn norm3_store_pair(out: &mut [Lane16; 3], q: usize, a: [Lane4; 3], b: [Lane4; 3]) {
+    out[0].0[q] = a[0];
+    out[1].0[q] = a[1];
+    out[2].0[q] = a[2];
+    out[0].0[q + 1] = b[0];
+    out[1].0[q + 1] = b[1];
+    out[2].0[q + 1] = b[2];
+}
+
+/// Broadcasts one normalized quad into all four quad slots of `out`.
+#[inline(always)]
+fn norm3_store_all(out: &mut [Lane16; 3], n: [Lane4; 3]) {
+    for q in 0..4 {
+        out[0].0[q] = n[0];
+        out[1].0[q] = n[1];
+        out[2].0[q] = n[2];
+    }
+}
+
 #[inline(never)]
 fn tape_norm3(
     regs: &mut [Lane16],
@@ -3529,14 +3579,41 @@ fn tape_norm3(
     let Some(src) = resolve_run3(op.a, head, tail, dst, 3, inputs, uniforms, consts) else {
         return false;
     };
-    for q in 0..4 {
-        let [x, y, z] = src.quad(q);
-        let (nx, ny, nz) = norm3_quad(x, y, z);
-        out[0].0[q] = nx;
-        out[1].0[q] = ny;
-        out[2].0[q] = nz;
+    match src {
+        Run3::Lanes(s) => {
+            let (n0, n1) = norm3_pair(
+                [s[0].0[0], s[1].0[0], s[2].0[0]],
+                [s[0].0[1], s[1].0[1], s[2].0[1]],
+            );
+            norm3_store_pair(out, 0, n0, n1);
+            let (n2, n3) = norm3_pair(
+                [s[0].0[2], s[1].0[2], s[2].0[2]],
+                [s[0].0[3], s[1].0[3], s[2].0[3]],
+            );
+            norm3_store_pair(out, 2, n2, n3);
+        }
+        Run3::Scalars(s) => {
+            let (nx, ny, nz) = norm3_quad(
+                Lane4::splat_f32(s[0]),
+                Lane4::splat_f32(s[1]),
+                Lane4::splat_f32(s[2]),
+            );
+            norm3_store_all(out, [nx, ny, nz]);
+        }
     }
     true
+}
+
+/// Combines one quad of two `norm3` operands before normalizing it.
+#[inline(always)]
+fn norm3_bin_quad(a: Run3, b: Run3, q: usize, sign: Lane4) -> [Lane4; 3] {
+    let av = a.quad(q);
+    let bv = b.quad(q);
+    [
+        av[0].add(bv[0].xor(sign)),
+        av[1].add(bv[1].xor(sign)),
+        av[2].add(bv[2].xor(sign)),
+    ]
 }
 
 #[inline(never)]
@@ -3563,17 +3640,12 @@ fn tape_norm3_bin(
     };
     let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
-    for q in 0..4 {
-        let av = a.quad(q);
-        let bv = b.quad(q);
-        let x = av[0].add(bv[0].xor(sign));
-        let y = av[1].add(bv[1].xor(sign));
-        let z = av[2].add(bv[2].xor(sign));
-        let (nx, ny, nz) = norm3_quad(x, y, z);
-        out[0].0[q] = nx;
-        out[1].0[q] = ny;
-        out[2].0[q] = nz;
-    }
+    let (n0, n1) =
+        norm3_pair(norm3_bin_quad(a, b, 0, sign), norm3_bin_quad(a, b, 1, sign));
+    norm3_store_pair(out, 0, n0, n1);
+    let (n2, n3) =
+        norm3_pair(norm3_bin_quad(a, b, 2, sign), norm3_bin_quad(a, b, 3, sign));
+    norm3_store_pair(out, 2, n2, n3);
     true
 }
 
@@ -3699,7 +3771,6 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
 ) -> bool {
-    let mask = N - 1;
     let consts = &tape.consts;
     let mut regs = [Lane16::zero(); N];
     let at = |src: u8, off: usize, regs: &[Lane16; N]| {
@@ -3769,7 +3840,6 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             }
             continue;
         }
-        let dst = op.dst as usize & mask;
         match kind {
             K_SAMPLE2D => {
                 tape_sample2d(&mut regs, op, inputs, uniforms, consts, samplers, active);
@@ -3784,28 +3854,12 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     tape_discard_cmp(&regs, op, inputs, uniforms, consts, active, m);
                 }
             }
-            K_ADD => {
-                let a = at(op.a, 0, &regs);
-                let b = at(op.b, 0, &regs);
-                regs[dst] = a.add(b);
-            }
-            K_MUL => {
-                let a = at(op.a, 0, &regs);
-                let b = at(op.b, 0, &regs);
-                regs[dst] = a.mul(b);
-            }
-            K_MULADD => {
-                let a = at(op.a, 0, &regs);
-                let b = at(op.b, 0, &regs);
-                let c = at(op.c, 0, &regs);
-                regs[dst] = a.mul_add(b, c);
-            }
             K_LOAD => {
                 if !tape_load(&mut regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
-            K_SUB | K_VADD | K_VSUB | K_VMUL => {
+            K_SUB | K_ADD | K_MUL | K_VADD | K_VSUB | K_VMUL => {
                 if !tape_vbin(&mut regs, op, inputs, uniforms, consts) {
                     return false;
                 }
@@ -3815,7 +3869,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     return false;
                 }
             }
-            K_VFMADDS => {
+            K_VFMADDS | K_MULADD => {
                 if !tape_vfmadds(&mut regs, op, inputs, uniforms, consts) {
                     return false;
                 }
@@ -5590,6 +5644,28 @@ void main() {
                 ops.iter().any(|op| op.kind & 0x1f == kind),
                 "arithmetic op {kind} must be present"
             );
+        }
+    }
+
+    #[test]
+    fn scalar_add_mul_and_muladd_match_the_vm() {
+        const FS: &str = r#"precision highp float;
+varying vec2 v_uv;
+uniform vec4 u_a;
+uniform vec4 u_b;
+void main() {
+  float s = v_uv.x + u_a.x;
+  float t = s * u_a.y;
+  float u = t * u_a.z + u_b.w;
+  gl_FragColor = vec4(t, u, s, 1.0);
+}
+"#;
+        let prog = program(VS_UV, FS);
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let ops = &tape.ops[..tape.len as usize];
+        for kind in [K_ADD, K_MUL, K_MULADD] {
+            assert!(ops.iter().any(|op| op.kind & 0x1f == kind), "op {kind} must be present");
         }
     }
 
