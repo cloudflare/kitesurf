@@ -14,15 +14,21 @@ use crate::shader::ir::CmpOp;
 use crate::math::trunc_i32_bounded_v128;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    f32x4_abs, f32x4_add, f32x4_le, f32x4_mul, f32x4_nearest, f32x4_splat, f32x4_sub, i32x4_shl,
-    v128, v128_xor,
+    f32x4_abs, f32x4_add, f32x4_floor, f32x4_le, f32x4_mul, f32x4_nearest, f32x4_splat, f32x4_sub,
+    i32x4_shl, v128, v128_xor,
 };
 #[cfg(all(
     target_arch = "wasm32",
     target_feature = "simd128",
     target_feature = "relaxed-simd"
 ))]
-use core::arch::wasm32::f32x4_relaxed_madd;
+use core::arch::wasm32::{f32x4_relaxed_madd, f32x4_relaxed_min};
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+use core::arch::wasm32::f32x4_pmin;
 
 /// A comparison tag byte back to `CmpOp`.
 #[inline(always)]
@@ -410,33 +416,33 @@ fn sin_madd(a: v128, b: v128, c: v128) -> v128 {
     }
 }
 
-/// Fast-range `sin` polynomial for one quad, bit-identical to `math`'s wasm `sin_fast_v128`.
+/// Fast-range `sin` polynomial for one quad, bit-identical to `math`'s wasm `sin_fast_v128`,
+/// with the splatted constants passed in so callers share one materialization across quads.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn sin_fast_v128_local(x: v128) -> v128 {
-    const C1: f32 = 0.999_999_2;
-    const C3: f32 = -0.166_656_76;
-    const C5: f32 = 0.008_313_191;
-    const C7: f32 = -0.000_185_225_39;
-    const PI_1: f32 = 3.140_625;
-    const PI_2: f32 = 0.000_961_303_7;
-    const PI_3: f32 = 6.349_878_8e-6;
-    let k = f32x4_add(
-        f32x4_nearest(f32x4_mul(x, f32x4_splat(core::f32::consts::FRAC_1_PI))),
-        f32x4_splat(0.0),
-    );
-    let mut r = f32x4_sub(x, f32x4_mul(k, f32x4_splat(PI_1)));
-    r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(PI_2)));
-    r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(PI_3)));
+#[allow(clippy::too_many_arguments)]
+fn sin_fast_v128_with(
+    x: v128,
+    inv_pi: v128,
+    zero: v128,
+    pi_1: v128,
+    pi_2: v128,
+    pi_3: v128,
+    c1: v128,
+    c3: v128,
+    c5: v128,
+    c7: v128,
+) -> v128 {
+    let k = f32x4_add(f32x4_nearest(f32x4_mul(x, inv_pi)), zero);
+    let mut r = f32x4_sub(x, f32x4_mul(k, pi_1));
+    r = f32x4_sub(r, f32x4_mul(k, pi_2));
+    r = f32x4_sub(r, f32x4_mul(k, pi_3));
+    let sign = i32x4_shl(trunc_i32_bounded_v128(k), 31);
+    let r = v128_xor(r, sign);
     let r2 = f32x4_mul(r, r);
     let r4 = f32x4_mul(r2, r2);
-    let p = sin_madd(
-        r4,
-        sin_madd(f32x4_splat(C7), r2, f32x4_splat(C5)),
-        sin_madd(f32x4_splat(C3), r2, f32x4_splat(C1)),
-    );
-    let y = f32x4_mul(r, p);
-    v128_xor(y, i32x4_shl(trunc_i32_bounded_v128(k), 31))
+    let p = sin_madd(r4, sin_madd(c7, r2, c5), sin_madd(c3, r2, c1));
+    f32x4_mul(r, p)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -467,16 +473,82 @@ fn sin_lane16_in_fast_range(v: Lane16) -> bool {
         .mask_all()
 }
 
+/// A runtime `+-0.0` derived from the op tag's sign bit. Adding it to a finite nonzero
+/// coefficient keeps its bits exact while stopping Binaryen from folding the coefficient into a
+/// `v128.const` per quad, which V8 rematerializes on every use instead of sharing one splat.
+#[inline(always)]
+fn op_signed_zero(op: FastOp) -> f32 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        f32::from_bits((u32::from(op.tag()) << 24) & 0x8000_0000)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let _ = op;
+        0.0
+    }
+}
+
+/// GLSL `fract` over all four quads, sharing one cap splat across quads and matching
+/// `Lane4::fract`'s NaN-preserving bound exactly.
+#[inline(always)]
+fn fract_lane16_with_cap(m: Lane16, zero_f32: f32) -> Lane16 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let cap = f32x4_splat(f32::from_bits(0x3F7F_FFFF) + zero_f32);
+        let frac = |x: v128| -> v128 {
+            let d = f32x4_sub(x, f32x4_floor(x));
+            #[cfg(target_feature = "relaxed-simd")]
+            {
+                f32x4_relaxed_min(cap, d)
+            }
+            #[cfg(not(target_feature = "relaxed-simd"))]
+            {
+                f32x4_pmin(d, cap)
+            }
+        };
+        Lane16([
+            Lane4(frac(m.0[0].0)),
+            Lane4(frac(m.0[1].0)),
+            Lane4(frac(m.0[2].0)),
+            Lane4(frac(m.0[3].0)),
+        ])
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let _ = zero_f32;
+        m.fract()
+    }
+}
+
 /// In-range sine polynomial for all four quads, sharing one materialization of its constants.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn sin_lane16_poly_fast(v: Lane16) -> Lane16 {
+fn sin_lane16_poly_fast(v: Lane16, zero_f32: f32) -> Lane16 {
     let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
+    let z = zero_f32;
+    let inv_pi = f32x4_splat(core::f32::consts::FRAC_1_PI + z);
+    let zero = f32x4_splat(0.0);
+    let pi_1 = f32x4_splat(3.140_625 + z);
+    let pi_2 = f32x4_splat(0.000_961_303_7 + z);
+    let pi_3 = f32x4_splat(6.349_878_8e-6 + z);
+    let c1 = f32x4_splat(0.999_999_2 + z);
+    let c3 = f32x4_splat(-0.166_656_76 + z);
+    let c5 = f32x4_splat(0.008_313_191 + z);
+    let c7 = f32x4_splat(-0.000_185_225_39 + z);
     Lane16([
-        Lane4(sin_fast_v128_local(q0)),
-        Lane4(sin_fast_v128_local(q1)),
-        Lane4(sin_fast_v128_local(q2)),
-        Lane4(sin_fast_v128_local(q3)),
+        Lane4(sin_fast_v128_with(
+            q0, inv_pi, zero, pi_1, pi_2, pi_3, c1, c3, c5, c7,
+        )),
+        Lane4(sin_fast_v128_with(
+            q1, inv_pi, zero, pi_1, pi_2, pi_3, c1, c3, c5, c7,
+        )),
+        Lane4(sin_fast_v128_with(
+            q2, inv_pi, zero, pi_1, pi_2, pi_3, c1, c3, c5, c7,
+        )),
+        Lane4(sin_fast_v128_with(
+            q3, inv_pi, zero, pi_1, pi_2, pi_3, c1, c3, c5, c7,
+        )),
     ])
 }
 
@@ -496,13 +568,14 @@ fn sin_lane16_fast_range(v: Lane16) -> bool {
 
 /// Portable in-range sine polynomial for the hot callers.
 #[inline(always)]
-fn sin_lane16_poly(v: Lane16) -> Lane16 {
+fn sin_lane16_poly(v: Lane16, zero_f32: f32) -> Lane16 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        sin_lane16_poly_fast(v)
+        sin_lane16_poly_fast(v, zero_f32)
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
+        let _ = zero_f32;
         v.sin()
     }
 }
@@ -515,7 +588,7 @@ pub(in crate::shader::vm) fn sin_lane16_fast(v: Lane16) -> Lane16 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         if sin_lane16_in_fast_range(v) {
-            return sin_lane16_poly_fast(v);
+            return sin_lane16_poly_fast(v, 0.0);
         }
         return Lane16([
             Lane4(sin_quad_exact(v.0[0].0)),
@@ -560,13 +633,14 @@ pub(super) fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: F
     let k = usize::from(op.imm() as u8);
     let v = regs[b].mul_add(regs[c], regs[d]);
     if !sin_lane16_fast_range(v) {
-        exec_sin_mul_fract_exact_slow(regs, op);
+        call_exact_sin_fallback(regs, op, op);
         return;
     }
-    let s = sin_lane16_poly(v);
+    let zero = op_signed_zero(op);
+    let s = sin_lane16_poly(v, zero);
     let m = s.mul(regs[k]);
     regs[a] = m;
-    regs[e] = m.fract();
+    regs[e] = fract_lane16_with_cap(m, zero);
 }
 
 /// Exact-sine fallback for `exec_scalar_sin_chain_fast`, recomputing the scalar op and
@@ -599,6 +673,31 @@ pub(super) fn exec_scalar_sin_chain_exact_slow(
     let fr = m.fract();
     regs[usize::from(a2)] = m;
     regs[usize::from(e2)] = fr;
+}
+
+/// Dispatches cold exact-sine fallbacks through a shared runtime-indexed table so TurboFan
+/// keeps both cold exact evaluators out of line instead of inflating the fast polynomial frames.
+type ExactSinFallbackFn = fn(&mut [Lane16; FAST_REG_CAP], FastOp, FastOp);
+
+#[cold]
+#[inline(never)]
+fn exec_sin_mul_fract_exact_slow_pair(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    op: FastOp,
+    _unused: FastOp,
+) {
+    exec_sin_mul_fract_exact_slow(regs, op);
+}
+
+static EXACT_SIN_FALLBACK: [ExactSinFallbackFn; 2] = [
+    exec_scalar_sin_chain_exact_slow,
+    exec_sin_mul_fract_exact_slow_pair,
+];
+
+#[inline(always)]
+fn call_exact_sin_fallback(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op2: FastOp) {
+    let idx = usize::from(op1.tag() == super::Tag::MulAddUnaryMulFract);
+    EXACT_SIN_FALLBACK[idx](regs, op1, op2);
 }
 
 /// Fast all-active form of a fused scalar op and safe-range sine step: the scalar result feeds
@@ -641,12 +740,13 @@ pub(super) fn exec_scalar_sin_chain_fast(
     };
     let v = vb.mul_add(vc, vd);
     if !sin_lane16_fast_range(v) {
-        exec_scalar_sin_chain_exact_slow(regs, op1, op2);
+        call_exact_sin_fallback(regs, op1, op2);
         return;
     }
-    let s = sin_lane16_poly(v);
+    let zero = op_signed_zero(op1);
+    let s = sin_lane16_poly(v, zero);
     let m = s.mul(regs[usize::from(k)]);
-    let fr = m.fract();
+    let fr = fract_lane16_with_cap(m, zero);
     regs[usize::from(a2)] = m;
     regs[usize::from(e2)] = fr;
 }
@@ -822,7 +922,7 @@ pub(super) fn exec_mul_add_unary_sin_fast(
         exec_mul_add_unary_sin_exact_slow(regs, op);
         return;
     }
-    let s = sin_lane16_poly(v);
+    let s = sin_lane16_poly(v, op_signed_zero(op));
     regs[a] = v;
     regs[e] = s;
 }
