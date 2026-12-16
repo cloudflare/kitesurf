@@ -658,51 +658,156 @@ function copyBoaBytes(
   return copied < 0 ? -1 : copied;
 }
 
-/** A float view of a uniform argument, honoring WebGL 2's element-counted sub-range. */
-function floatView(values: unknown, srcOffset?: number, srcLength?: number): Float32Array {
-  const list = values as ArrayLike<number> | null | undefined;
-  if (!list || typeof list.length !== "number") return new Float32Array(0);
-  const offset = Math.max(0, toInt(srcOffset));
-  const length =
-    srcLength === undefined
-      ? Math.max(0, list.length - offset)
-      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
-  if (list instanceof Float32Array && offset + length === list.length && offset === 0) return list;
-  const direct = unwrappedView(values, 4, "Float32Array", Float32Array);
-  if (direct) return direct.subarray(offset, offset + length);
+// Reusable element buffers for uniform uploads, so scalar calls and plain JS arrays never
+// allocate a typed array per call. Each view is copied synchronously into the command buffer
+// or bridge argument before the next call can reuse it.
+const UNIFORM_SCRATCH_SIZE = 64;
+const floatScratch = new Float32Array(UNIFORM_SCRATCH_SIZE);
+const intScratch = new Int32Array(UNIFORM_SCRATCH_SIZE);
+const uintScratch = new Uint32Array(UNIFORM_SCRATCH_SIZE);
+const floatScratchViews: Float32Array[] = [];
+const intScratchViews: Int32Array[] = [];
+const uintScratchViews: Uint32Array[] = [];
+const floatScratchBytes: Uint8Array[] = [];
+const intScratchBytes: Uint8Array[] = [];
+const uintScratchBytes: Uint8Array[] = [];
+for (let i = 0; i <= UNIFORM_SCRATCH_SIZE; i++) {
+  const fv = floatScratch.subarray(0, i);
+  floatScratchViews.push(fv);
+  floatScratchBytes.push(new Uint8Array(fv.buffer, fv.byteOffset, fv.byteLength));
+  const iv = intScratch.subarray(0, i);
+  intScratchViews.push(iv);
+  intScratchBytes.push(new Uint8Array(iv.buffer, iv.byteOffset, iv.byteLength));
+  const uv = uintScratch.subarray(0, i);
+  uintScratchViews.push(uv);
+  uintScratchBytes.push(new Uint8Array(uv.buffer, uv.byteOffset, uv.byteLength));
+}
+const EMPTY_FLOAT32 = floatScratchViews[0];
+const EMPTY_INT32 = intScratchViews[0];
+const EMPTY_UINT32 = uintScratchViews[0];
+let floatScratchBusy = false;
+let intScratchBusy = false;
+let uintScratchBusy = false;
+
+/** Copies a typed-array byte view straight into the command buffer for `tryUniform*`. */
+function copyTypedBytes(
+  value: unknown,
+  _expectedKind: number,
+  _elemOffset: number,
+  _elemCount: number,
+  dst: Uint8Array,
+  dstByteOffset: number,
+): number {
+  if (!(value instanceof Uint8Array)) return -1;
+  const bytes = value.byteLength;
+  if (dstByteOffset + bytes > dst.length) return -(bytes + 2);
+  dst.set(value, dstByteOffset);
+  return bytes;
+}
+
+/** The bytes of a scratch-backed uniform view, or a fresh byte view for user typed arrays. */
+function floatBytesOf(view: Float32Array): Uint8Array {
+  if (view === floatScratchViews[view.length]) return floatScratchBytes[view.length];
+  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+}
+
+function intBytesOf(view: Int32Array): Uint8Array {
+  if (view === intScratchViews[view.length]) return intScratchBytes[view.length];
+  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+}
+
+function copyFloats(list: ArrayLike<number>, offset: number, length: number): Float32Array {
+  if (length <= 0) return EMPTY_FLOAT32;
+  if (length <= UNIFORM_SCRATCH_SIZE && !floatScratchBusy) {
+    const out = floatScratchViews[length];
+    floatScratchBusy = true;
+    try {
+      for (let i = 0; i < length; i++) out[i] = Number(list[offset + i]) || 0;
+    } finally {
+      floatScratchBusy = false;
+    }
+    return out;
+  }
   const out = new Float32Array(length);
   for (let i = 0; i < length; i++) out[i] = Number(list[offset + i]) || 0;
   return out;
 }
 
-function intView(values: unknown, srcOffset?: number, srcLength?: number): Int32Array {
-  const list = values as ArrayLike<number> | null | undefined;
-  if (!list || typeof list.length !== "number") return new Int32Array(0);
-  const offset = Math.max(0, toInt(srcOffset));
-  const length =
-    srcLength === undefined
-      ? Math.max(0, list.length - offset)
-      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
-  const direct = unwrappedView(values, 4, "Int32Array", Int32Array);
-  if (direct) return direct.subarray(offset, offset + length);
+function copyInts(list: ArrayLike<number>, offset: number, length: number): Int32Array {
+  if (length <= 0) return EMPTY_INT32;
+  if (length <= UNIFORM_SCRATCH_SIZE && !intScratchBusy) {
+    const out = intScratchViews[length];
+    intScratchBusy = true;
+    try {
+      for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]);
+    } finally {
+      intScratchBusy = false;
+    }
+    return out;
+  }
   const out = new Int32Array(length);
   for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]);
   return out;
 }
 
-function uintView(values: unknown, srcOffset?: number, srcLength?: number): Uint32Array {
+function copyUints(list: ArrayLike<number>, offset: number, length: number): Uint32Array {
+  if (length <= 0) return EMPTY_UINT32;
+  if (length <= UNIFORM_SCRATCH_SIZE && !uintScratchBusy) {
+    const out = uintScratchViews[length];
+    uintScratchBusy = true;
+    try {
+      for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]) >>> 0;
+    } finally {
+      uintScratchBusy = false;
+    }
+    return out;
+  }
+  const out = new Uint32Array(length);
+  for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]) >>> 0;
+  return out;
+}
+
+/** A float view of a uniform argument, honoring WebGL 2's element-counted sub-range. */
+function floatView(values: unknown, srcOffset?: number, srcLength?: number): Float32Array {
   const list = values as ArrayLike<number> | null | undefined;
-  if (!list || typeof list.length !== "number") return new Uint32Array(0);
+  if (!list || typeof list.length !== "number") return EMPTY_FLOAT32;
   const offset = Math.max(0, toInt(srcOffset));
   const length =
     srcLength === undefined
       ? Math.max(0, list.length - offset)
       : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+  if (list instanceof Float32Array && offset === 0 && length === list.length) return list;
+  const direct = unwrappedView(values, 4, "Float32Array", Float32Array);
+  if (direct) return direct.subarray(offset, offset + length);
+  return copyFloats(list, offset, length);
+}
+
+function intView(values: unknown, srcOffset?: number, srcLength?: number): Int32Array {
+  const list = values as ArrayLike<number> | null | undefined;
+  if (!list || typeof list.length !== "number") return EMPTY_INT32;
+  const offset = Math.max(0, toInt(srcOffset));
+  const length =
+    srcLength === undefined
+      ? Math.max(0, list.length - offset)
+      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+  if (list instanceof Int32Array && offset === 0 && length === list.length) return list;
+  const direct = unwrappedView(values, 4, "Int32Array", Int32Array);
+  if (direct) return direct.subarray(offset, offset + length);
+  return copyInts(list, offset, length);
+}
+
+function uintView(values: unknown, srcOffset?: number, srcLength?: number): Uint32Array {
+  const list = values as ArrayLike<number> | null | undefined;
+  if (!list || typeof list.length !== "number") return EMPTY_UINT32;
+  const offset = Math.max(0, toInt(srcOffset));
+  const length =
+    srcLength === undefined
+      ? Math.max(0, list.length - offset)
+      : Math.min(Math.max(0, toInt(srcLength)), Math.max(0, list.length - offset));
+  if (list instanceof Uint32Array && offset === 0 && length === list.length) return list;
   const direct = unwrappedView(values, 4, "Uint32Array", Uint32Array);
   if (direct) return direct.subarray(offset, offset + length);
-  const out = new Uint32Array(length);
-  for (let i = 0; i < length; i++) out[i] = toInt(list[offset + i]) >>> 0;
-  return out;
+  return copyUints(list, offset, length);
 }
 
 /** The bytes of a buffer or pixel argument, or null for `null` and for unusable values. */
@@ -931,6 +1036,7 @@ interface WebGlShared {
   readonly live: Set<object>;
   readonly samplers: Map<number, WebGLSampler | null>;
   readonly uniformBuffers: Map<number, WebGLBuffer | null>;
+  ensureSize(): void;
   attribBuffer(): WebGLBuffer | null;
   vertexArray: WebGLVertexArrayObject | null;
   transformFeedback: WebGLTransformFeedback | null;
@@ -1085,6 +1191,11 @@ class WebGlContextBase {
     this.#cmd.flush();
   }
 
+  #flushSized(): void {
+    this.#ensureSize();
+    this.#flush();
+  }
+
   // Flushes queued commands before a call that reads wasm state or bypasses the queue.
   #syncReady(): boolean {
     this.#ensureSize();
@@ -1097,7 +1208,6 @@ class WebGlContextBase {
   }
 
   #b(): WebGlCmdBuf {
-    this.#ensureSize();
     return this.#cmd;
   }
 
@@ -1153,6 +1263,7 @@ class WebGlContextBase {
       get cmd() {
         return self.#b();
       },
+      ensureSize: () => self.#ensureSize(),
       get live() {
         return self.#live;
       },
@@ -1216,6 +1327,7 @@ class WebGlContextBase {
   }
 
   #markDrawn(): void {
+    if (this.#drawn && this.#timer !== null) return;
     this.#drawn = true;
     try {
       const pending = getInternalState().pendingCanvasPushes;
@@ -1498,7 +1610,7 @@ class WebGlContextBase {
     const handle = bridge();
     const upload = handle.webglTexImage2DBoa;
     if (typeof upload !== "function") return false;
-    this.#flush();
+    this.#flushSized();
     if (this.#lost) return true;
     let rc = 0;
     try {
@@ -1542,7 +1654,7 @@ class WebGlContextBase {
     const handle = bridge();
     const upload = handle.webglTexSubImage2DBoa;
     if (typeof upload !== "function") return false;
-    this.#flush();
+    this.#flushSized();
     if (this.#lost) return true;
     let rc = 0;
     try {
@@ -1897,6 +2009,7 @@ class WebGlContextBase {
   }
 
   clear(mask: number): void {
+    this.#ensureSize();
     this.#b().clear(mask);
     this.#markDrawn();
   }
@@ -1970,6 +2083,7 @@ class WebGlContextBase {
     width: number,
     height: number,
   ): void {
+    this.#ensureSize();
     this.#b().copyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
     this.#markDrawn();
   }
@@ -2066,11 +2180,13 @@ class WebGlContextBase {
   }
 
   drawArrays(mode: number, first: number, count: number): void {
+    this.#ensureSize();
     this.#b().drawArrays(mode, first, count);
     this.#markDrawn();
   }
 
   drawElements(mode: number, count: number, type: number, offset: number): void {
+    this.#ensureSize();
     this.#b().drawElements(mode, count, type, offset);
     this.#markDrawn();
   }
@@ -2087,11 +2203,11 @@ class WebGlContextBase {
 
   finish(): void {
     // Commands execute synchronously in Rust; ending the frame here would clear the buffer.
-    this.#flush();
+    this.#flushSized();
   }
 
   flush(): void {
-    this.#flush();
+    this.#flushSized();
   }
 
   framebufferRenderbuffer(
@@ -2398,7 +2514,7 @@ class WebGlContextBase {
     if (loc < 0) return null;
     const query = bridge().webglGetUniform;
     if (!query) return null;
-    this.#flush();
+    this.#flushSized();
     try {
       return query(this.#id, WebGlHandle.nameOf(program), loc);
     } catch {
@@ -2420,7 +2536,7 @@ class WebGlContextBase {
     const name = toInt(pname);
     const query = bridge().webglGetVertexAttrib;
     if (query) {
-      this.#flush();
+      this.#flushSized();
       try {
         const raw = query(this.#id, toInt(index) >>> 0, name >>> 0);
         if (name === C1.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) {
@@ -2465,7 +2581,7 @@ class WebGlContextBase {
     const name = toInt(pname);
     const query = bridge().webglGetVertexAttribOffset;
     if (query) {
-      this.#flush();
+      this.#flushSized();
       try {
         return query(this.#id, toInt(index) >>> 0, name >>> 0) | 0;
       } catch {}
@@ -2594,6 +2710,7 @@ class WebGlContextBase {
   }
 
   scissor(x: number, y: number, width: number, height: number): void {
+    this.#ensureSize();
     this.#b().scissor(x, y, width, height);
   }
 
@@ -2727,8 +2844,21 @@ class WebGlContextBase {
     this.#b().texParameteri(target, pname, param);
   }
 
+  // Writes a uniform payload straight into the command buffer from its bytes, so scalar
+  // setters and scratch-backed vectors add no temporary typed-array view.
+  #uniformBytes(op: number, loc: number, transpose: number, bytes: Uint8Array): void {
+    this.#b().tryUniformFloats(copyTypedBytes, op, loc, transpose, bytes, 0, 0);
+  }
+
+  #uniformIntBytes(op: number, loc: number, bytes: Uint8Array): void {
+    this.#b().tryUniformInts(copyTypedBytes, op, loc, bytes, 0, 0);
+  }
+
   uniform1f(location: unknown, x: number): void {
-    this.#b().uniform1fv(WebGLUniformLocation.locationOf(location), [Number(x)]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const values = floatScratchViews[1];
+    values[0] = Number(x);
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, floatScratchBytes[1]);
   }
 
   uniform1fv(
@@ -2739,11 +2869,15 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, data, srcOffset, srcLength)) return;
-    this.#b().uniform1fv(loc, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM1FV, loc, -1, bytes);
   }
 
   uniform1i(location: unknown, x: number): void {
-    this.#b().uniform1iv(WebGLUniformLocation.locationOf(location), [toInt(x)]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const values = intScratchViews[1];
+    values[0] = toInt(x);
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM1IV, loc, intScratchBytes[1]);
   }
 
   uniform1iv(
@@ -2754,11 +2888,18 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaInts(WEBGL_CMD_OP.UNIFORM1IV, loc, data, srcOffset, srcLength)) return;
-    this.#b().uniform1iv(loc, intView(data, srcOffset, srcLength));
+    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM1IV, loc, bytes);
   }
 
   uniform2f(location: unknown, x: number, y: number): void {
-    this.#b().uniform2fv(WebGLUniformLocation.locationOf(location), [Number(x), Number(y)]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const vx = Number(x);
+    const vy = Number(y);
+    const values = floatScratchViews[2];
+    values[0] = vx;
+    values[1] = vy;
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, floatScratchBytes[2]);
   }
 
   uniform2fv(
@@ -2769,11 +2910,18 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, data, srcOffset, srcLength)) return;
-    this.#b().uniform2fv(loc, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM2FV, loc, -1, bytes);
   }
 
   uniform2i(location: unknown, x: number, y: number): void {
-    this.#b().uniform2iv(WebGLUniformLocation.locationOf(location), [toInt(x), toInt(y)]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const vx = toInt(x);
+    const vy = toInt(y);
+    const values = intScratchViews[2];
+    values[0] = vx;
+    values[1] = vy;
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM2IV, loc, intScratchBytes[2]);
   }
 
   uniform2iv(
@@ -2784,15 +2932,20 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaInts(WEBGL_CMD_OP.UNIFORM2IV, loc, data, srcOffset, srcLength)) return;
-    this.#b().uniform2iv(loc, intView(data, srcOffset, srcLength));
+    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM2IV, loc, bytes);
   }
 
   uniform3f(location: unknown, x: number, y: number, z: number): void {
-    this.#b().uniform3fv(WebGLUniformLocation.locationOf(location), [
-      Number(x),
-      Number(y),
-      Number(z),
-    ]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const vx = Number(x);
+    const vy = Number(y);
+    const vz = Number(z);
+    const values = floatScratchViews[3];
+    values[0] = vx;
+    values[1] = vy;
+    values[2] = vz;
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, floatScratchBytes[3]);
   }
 
   uniform3fv(
@@ -2803,11 +2956,20 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, data, srcOffset, srcLength)) return;
-    this.#b().uniform3fv(loc, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM3FV, loc, -1, bytes);
   }
 
   uniform3i(location: unknown, x: number, y: number, z: number): void {
-    this.#b().uniform3iv(WebGLUniformLocation.locationOf(location), [toInt(x), toInt(y), toInt(z)]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const vx = toInt(x);
+    const vy = toInt(y);
+    const vz = toInt(z);
+    const values = intScratchViews[3];
+    values[0] = vx;
+    values[1] = vy;
+    values[2] = vz;
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM3IV, loc, intScratchBytes[3]);
   }
 
   uniform3iv(
@@ -2818,16 +2980,22 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaInts(WEBGL_CMD_OP.UNIFORM3IV, loc, data, srcOffset, srcLength)) return;
-    this.#b().uniform3iv(loc, intView(data, srcOffset, srcLength));
+    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM3IV, loc, bytes);
   }
 
   uniform4f(location: unknown, x: number, y: number, z: number, w: number): void {
-    this.#b().uniform4fv(WebGLUniformLocation.locationOf(location), [
-      Number(x),
-      Number(y),
-      Number(z),
-      Number(w),
-    ]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const vx = Number(x);
+    const vy = Number(y);
+    const vz = Number(z);
+    const vw = Number(w);
+    const values = floatScratchViews[4];
+    values[0] = vx;
+    values[1] = vy;
+    values[2] = vz;
+    values[3] = vw;
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, floatScratchBytes[4]);
   }
 
   uniform4fv(
@@ -2838,16 +3006,22 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaFloats(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, data, srcOffset, srcLength)) return;
-    this.#b().uniform4fv(loc, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM4FV, loc, -1, bytes);
   }
 
   uniform4i(location: unknown, x: number, y: number, z: number, w: number): void {
-    this.#b().uniform4iv(WebGLUniformLocation.locationOf(location), [
-      toInt(x),
-      toInt(y),
-      toInt(z),
-      toInt(w),
-    ]);
+    const loc = WebGLUniformLocation.locationOf(location);
+    const vx = toInt(x);
+    const vy = toInt(y);
+    const vz = toInt(z);
+    const vw = toInt(w);
+    const values = intScratchViews[4];
+    values[0] = vx;
+    values[1] = vy;
+    values[2] = vz;
+    values[3] = vw;
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM4IV, loc, intScratchBytes[4]);
   }
 
   uniform4iv(
@@ -2858,7 +3032,8 @@ class WebGlContextBase {
   ): void {
     const loc = WebGLUniformLocation.locationOf(location);
     if (this.#boaInts(WEBGL_CMD_OP.UNIFORM4IV, loc, data, srcOffset, srcLength)) return;
-    this.#b().uniform4iv(loc, intView(data, srcOffset, srcLength));
+    const bytes = intBytesOf(intView(data, srcOffset, srcLength));
+    this.#uniformIntBytes(WEBGL_CMD_OP.UNIFORM4IV, loc, bytes);
   }
 
   uniformMatrix2fv(
@@ -2879,7 +3054,8 @@ class WebGlContextBase {
       srcLength,
     );
     if (direct) return;
-    this.#b().uniformMatrix2fv(loc, transposed, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX2FV, loc, transposed ? 1 : 0, bytes);
   }
 
   uniformMatrix3fv(
@@ -2900,7 +3076,8 @@ class WebGlContextBase {
       srcLength,
     );
     if (direct) return;
-    this.#b().uniformMatrix3fv(loc, transposed, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX3FV, loc, transposed ? 1 : 0, bytes);
   }
 
   uniformMatrix4fv(
@@ -2921,7 +3098,8 @@ class WebGlContextBase {
       srcLength,
     );
     if (direct) return;
-    this.#b().uniformMatrix4fv(loc, transposed, floatView(data, srcOffset, srcLength));
+    const bytes = floatBytesOf(floatView(data, srcOffset, srcLength));
+    this.#uniformBytes(WEBGL_CMD_OP.UNIFORM_MATRIX4FV, loc, transposed ? 1 : 0, bytes);
   }
 
   useProgram(program: unknown): void {
@@ -3003,6 +3181,7 @@ class WebGlContextBase {
   }
 
   viewport(x: number, y: number, width: number, height: number): void {
+    this.#ensureSize();
     this.#b().viewport(x, y, width, height);
   }
 
@@ -3029,6 +3208,7 @@ class WebGlContextBase {
   }
 
   #drawArraysInstanced(mode: number, first: number, count: number, instanceCount: number): void {
+    this.#ensureSize();
     this.#b().drawArraysInstanced(mode, first, count, instanceCount);
     this.#markDrawn();
   }
@@ -3040,6 +3220,7 @@ class WebGlContextBase {
     offset: number,
     instanceCount: number,
   ): void {
+    this.#ensureSize();
     this.#b().drawElementsInstanced(mode, count, type, offset, instanceCount);
     this.#markDrawn();
   }
@@ -3074,7 +3255,7 @@ class WebGlContextBase {
   // Flushes queued commands and publishes the drawing buffer to the canvas image for 2D reads.
   // The frame stays open, so a preserve-false buffer is not cleared mid-frame.
   __ksFlushForRead(): void {
-    this.#flush();
+    this.#flushSized();
     if (this.#lost || !this.#drawn) return;
     let rc = 0;
     try {
@@ -3194,6 +3375,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     mask: number,
     filter: number,
   ): void {
+    this.__ksBase.ensureSize();
     const cmd = this.__ksBase.cmd;
     cmd.blitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
     this.__ksBase.markDrawn();
@@ -3219,6 +3401,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     values: ArrayLike<number>,
     srcOffset?: number,
   ): void {
+    this.__ksBase.ensureSize();
     this.__ksBase.cmd.clearBufferfv(buffer, drawbuffer, floatView(values, srcOffset));
     this.__ksBase.markDrawn();
   }
@@ -3599,6 +3782,7 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   invalidateFramebuffer(target: number, attachments: ArrayLike<number>): void {
+    this.__ksBase.ensureSize();
     this.__ksBase.cmd.invalidateFramebuffer(
       target,
       Array.from(attachments, (value) => toInt(value) >>> 0),
@@ -3787,7 +3971,9 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   uniform1ui(location: unknown, x: number): void {
-    this.uniform1uiv(location, [toInt(x) >>> 0]);
+    const values = uintScratchViews[1];
+    values[0] = toInt(x) >>> 0;
+    this.#uniformUints(location, 1, values);
   }
 
   uniform1uiv(
@@ -3800,7 +3986,12 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   uniform2ui(location: unknown, x: number, y: number): void {
-    this.uniform2uiv(location, [toInt(x) >>> 0, toInt(y) >>> 0]);
+    const vx = toInt(x) >>> 0;
+    const vy = toInt(y) >>> 0;
+    const values = uintScratchViews[2];
+    values[0] = vx;
+    values[1] = vy;
+    this.#uniformUints(location, 2, values);
   }
 
   uniform2uiv(
@@ -3813,7 +4004,14 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   uniform3ui(location: unknown, x: number, y: number, z: number): void {
-    this.uniform3uiv(location, [toInt(x) >>> 0, toInt(y) >>> 0, toInt(z) >>> 0]);
+    const vx = toInt(x) >>> 0;
+    const vy = toInt(y) >>> 0;
+    const vz = toInt(z) >>> 0;
+    const values = uintScratchViews[3];
+    values[0] = vx;
+    values[1] = vy;
+    values[2] = vz;
+    this.#uniformUints(location, 3, values);
   }
 
   uniform3uiv(
@@ -3826,7 +4024,16 @@ export class WebGL2RenderingContext extends WebGlContextBase {
   }
 
   uniform4ui(location: unknown, x: number, y: number, z: number, w: number): void {
-    this.uniform4uiv(location, [toInt(x) >>> 0, toInt(y) >>> 0, toInt(z) >>> 0, toInt(w) >>> 0]);
+    const vx = toInt(x) >>> 0;
+    const vy = toInt(y) >>> 0;
+    const vz = toInt(z) >>> 0;
+    const vw = toInt(w) >>> 0;
+    const values = uintScratchViews[4];
+    values[0] = vx;
+    values[1] = vy;
+    values[2] = vz;
+    values[3] = vw;
+    this.#uniformUints(location, 4, values);
   }
 
   uniform4uiv(

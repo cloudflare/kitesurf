@@ -1337,7 +1337,7 @@ it("resets WebGL when canvas.width or height is assigned its current value", () 
   try {
     const canvas = new HTMLCanvasElement(
       11,
-      { nodeType: 1, nodeName: "CANVAS", localName: "canvas", nodeValue: null },
+      { nodeType: 1, nodeName: "CANVAS", localName: "canvas", nodeValue: "" },
       InternalElementCtorToken,
     );
     canvas.width = 4;
@@ -1362,6 +1362,94 @@ it("resets WebGL when canvas.width or height is assigned its current value", () 
     Reflect.set(elementAttributes, "get", savedGet);
     Reflect.set(elementAttributes, "set", savedSet);
   }
+});
+
+it("rechecks the canvas size on sized calls and never misses a resize", () => {
+  vi.useFakeTimers();
+  const canvas = { _id: 21, width: 4, height: 4 };
+  try {
+    const ctx = makeWebGLContext(canvas, "webgl2", {});
+    if (!(ctx instanceof WebGL2RenderingContext)) throw new Error("context creation failed");
+    bridge.resizes.length = 0;
+
+    ctx.drawArrays(4, 0, 3);
+    expect(bridge.resizes).toEqual([[21, 4, 4]]);
+    ctx.drawArrays(4, 0, 3);
+    expect(bridge.resizes).toHaveLength(1);
+
+    canvas.width = 8;
+    ctx.drawArrays(4, 0, 3);
+    expect(bridge.resizes.at(-1)).toEqual([21, 8, 4]);
+
+    // Negative control: a state call does not read the canvas, but flush does before draining.
+    canvas.height = 16;
+    ctx.uniform1f({}, 1);
+    expect(bridge.resizes).toHaveLength(2);
+    ctx.flush();
+    expect(bridge.resizes.at(-1)).toEqual([21, 8, 16]);
+
+    canvas.width = 12;
+    ctx.viewport(0, 0, 12, 16);
+    expect(bridge.resizes.at(-1)).toEqual([21, 12, 16]);
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    getInternalState().pendingCanvasPushes.clear();
+  }
+});
+
+it("encodes scalar uniform setters with the same bytes as typed-array vectors", () => {
+  const scalar = encode((ctx) => {
+    ctx.uniform1f({}, 1.5);
+    ctx.uniform2f({}, 1, 2);
+    ctx.uniform3f({}, 1, 2, 3);
+    ctx.uniform4f({}, 1, 2, 3, 4);
+    ctx.uniform1i({}, -1);
+    ctx.uniform2i({}, 1, 2);
+    ctx.uniform3i({}, 1, 2, 3);
+    ctx.uniform4i({}, 1, 2, 3, 4);
+  });
+  const vectors = encode((ctx) => {
+    ctx.uniform1fv({}, new Float32Array([1.5]));
+    ctx.uniform2fv({}, new Float32Array([1, 2]));
+    ctx.uniform3fv({}, new Float32Array([1, 2, 3]));
+    ctx.uniform4fv({}, new Float32Array([1, 2, 3, 4]));
+    ctx.uniform1iv({}, new Int32Array([-1]));
+    ctx.uniform2iv({}, new Int32Array([1, 2]));
+    ctx.uniform3iv({}, new Int32Array([1, 2, 3]));
+    ctx.uniform4iv({}, new Int32Array([1, 2, 3, 4]));
+  });
+  expect([...scalar]).toEqual([...vectors]);
+});
+
+it("encodes plain-array uniform vectors like typed arrays", () => {
+  const floats = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  const matrix = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+  const plain = encode((ctx) => {
+    ctx.uniform3fv({}, [...floats], 1, 3);
+    ctx.uniformMatrix4fv({}, false, matrix);
+    ctx.uniform1iv({}, [1, -2, 3]);
+  });
+  const typed = encode((ctx) => {
+    ctx.uniform3fv({}, floats, 1, 3);
+    ctx.uniformMatrix4fv({}, false, new Float32Array(matrix));
+    ctx.uniform1iv({}, new Int32Array([1, -2, 3]));
+  });
+  expect([...plain]).toEqual([...typed]);
+});
+
+it("sends scalar uint uniforms through the bridge like typed-array vectors", () => {
+  const ctx = context();
+  ctx.uniform1ui({}, 3);
+  ctx.uniform2ui({}, 1, 2);
+  ctx.uniform3ui({}, 4, 5, 6);
+  ctx.uniform4ui({}, 7, 8, 9, 10);
+  expect(bridge.uniformUiv.map((entry) => [entry.components, [...entry.values]])).toEqual([
+    [1, [3]],
+    [2, [1, 2]],
+    [3, [4, 5, 6]],
+    [4, [7, 8, 9, 10]],
+  ]);
 });
 
 it("keeps a 4.5 MiB texImage2D header and payload in one batch", () => {
