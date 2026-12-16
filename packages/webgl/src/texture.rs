@@ -9,13 +9,12 @@ use crate::shader::ir::{TextureSampler, MAX_SAMPLERS};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    f32x4, f32x4_add, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_mul,
-    f32x4_nearest, f32x4_replace_lane, f32x4_splat, i16x8_add, i16x8_mul, i16x8_narrow_i32x4,
-    i16x8_splat, i16x8_sub, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_lt, i32x4_max,
-    i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl, i32x4_shuffle, i32x4_splat, i32x4_sub,
-    i64x2_extract_lane, i8x16_shuffle, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
-    u16x8_narrow_i32x4, u32x4, u32x4_extend_low_u16x8, u32x4_lt, u32x4_shr, u32x4_splat,
-    u8x16_narrow_i16x8, v128, v128_and, v128_or,
+    f32x4, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_mul,
+    f32x4_nearest, f32x4_replace_lane, f32x4_splat, i16x8_add, i16x8_mul, i16x8_splat,
+    i16x8_sub, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_gt, i32x4_lt, i32x4_max,
+    i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
+    i64x2_extract_lane, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_narrow_i32x4,
+    u32x4, u32x4_extend_low_u16x8, u32x4_lt, u32x4_shr, u32x4_splat, v128, v128_and, v128_or,
 };
 
 #[cfg(all(
@@ -3313,62 +3312,10 @@ fn sample_3d_nearest_blend_into<const POT: bool>(
     write_quad_into(out, q, Lane4::transpose4([p0, p1, p2, p3]));
 }
 
-/// Linear 3D texel blend for one lane from resolved tap vectors.
+/// Writes one linear 3D quad from resolved tap vectors, with explicit lanes. Inlined so the
+/// nine tap vectors never cross a wasm ABI boundary, and unpacked to scalars before the lane
+/// loop so the four lanes keep no vector state live across their gathers.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn sample_3d_linear_lane<const L: usize, const POT: bool>(
-    pixels: &[[u8; 4]],
-    w: usize,
-    plane_stride: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    x: QuadAxis,
-    y: QuadAxis,
-    z: QuadAxis,
-    bound: usize,
-    scale: Lane4,
-) -> Lane4 {
-    let x0 = tap_lane::<L>(x.0);
-    let x1 = tap_lane::<L>(x.1);
-    let y0 = tap_lane::<L>(y.0);
-    let y1 = tap_lane::<L>(y.1);
-    let z0 = tap_lane::<L>(z.0);
-    let z1 = tap_lane::<L>(z.1);
-    let (r00, r10, r01, r11) = if POT {
-        let z0b = z0 << plane_shift;
-        let z1b = z1 << plane_shift;
-        let y0b = y0 << w_shift;
-        let y1b = y1 << w_shift;
-        (z0b | y0b, z0b | y1b, z1b | y0b, z1b | y1b)
-    } else {
-        let z0b = z0 * plane_stride;
-        let z1b = z1 * plane_stride;
-        let y0b = y0 * w;
-        let y1b = y1 * w;
-        (z0b + y0b, z0b + y1b, z1b + y0b, z1b + y1b)
-    };
-    let (fx, fy, fz) = (splat_lane4(x.2, L), splat_lane4(y.2, L), splat_lane4(z.2, L));
-    let lo = blend_rgba_splat(
-        fetch_3d_u8::<POT>(pixels, r00 + x0, bound, scale),
-        fetch_3d_u8::<POT>(pixels, r00 + x1, bound, scale),
-        fetch_3d_u8::<POT>(pixels, r10 + x0, bound, scale),
-        fetch_3d_u8::<POT>(pixels, r10 + x1, bound, scale),
-        fx,
-        fy,
-    );
-    let hi = blend_rgba_splat(
-        fetch_3d_u8::<POT>(pixels, r01 + x0, bound, scale),
-        fetch_3d_u8::<POT>(pixels, r01 + x1, bound, scale),
-        fetch_3d_u8::<POT>(pixels, r11 + x0, bound, scale),
-        fetch_3d_u8::<POT>(pixels, r11 + x1, bound, scale),
-        fx,
-        fy,
-    );
-    lerp_lane4_splat(lo, hi, fz)
-}
-
-/// Writes one linear 3D quad from resolved tap vectors, with explicit lanes.
-#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_3d_linear_blend_into<const POT: bool>(
     pixels: &[[u8; 4]],
@@ -3394,22 +3341,45 @@ fn sample_3d_linear_blend_into<const POT: bool>(
     }
     let bound = pixels.len() - 1;
     let scale = Lane4::splat_f32(INV_255);
-    let x = (x0, x1, fx);
-    let y = (y0, y1, fy);
-    let z = (z0, z1, fz);
-    let p0 = sample_3d_linear_lane::<0, POT>(
-        pixels, w, plane_stride, w_shift, plane_shift, x, y, z, bound, scale,
-    );
-    let p1 = sample_3d_linear_lane::<1, POT>(
-        pixels, w, plane_stride, w_shift, plane_shift, x, y, z, bound, scale,
-    );
-    let p2 = sample_3d_linear_lane::<2, POT>(
-        pixels, w, plane_stride, w_shift, plane_shift, x, y, z, bound, scale,
-    );
-    let p3 = sample_3d_linear_lane::<3, POT>(
-        pixels, w, plane_stride, w_shift, plane_shift, x, y, z, bound, scale,
-    );
-    write_quad_into(out, q, Lane4::transpose4([p0, p1, p2, p3]));
+    let (x0, x1, fx) = (tap_array(x0), tap_array(x1), fx.to_f32s());
+    let (y0, y1, fy) = (tap_array(y0), tap_array(y1), fy.to_f32s());
+    let (z0, z1, fz) = (tap_array(z0), tap_array(z1), fz.to_f32s());
+    let mut px = [Lane4::zero(); 4];
+    for l in 0..4 {
+        let (r00, r10, r01, r11) = if POT {
+            let z0b = z0[l] << plane_shift;
+            let z1b = z1[l] << plane_shift;
+            let y0b = y0[l] << w_shift;
+            let y1b = y1[l] << w_shift;
+            (z0b | y0b, z0b | y1b, z1b | y0b, z1b | y1b)
+        } else {
+            let z0b = z0[l] * plane_stride;
+            let z1b = z1[l] * plane_stride;
+            let y0b = y0[l] * w;
+            let y1b = y1[l] * w;
+            (z0b + y0b, z0b + y1b, z1b + y0b, z1b + y1b)
+        };
+        let fx = Lane4::splat_f32(fx[l]);
+        let fy = Lane4::splat_f32(fy[l]);
+        let lo = blend_rgba_splat(
+            fetch_3d_u8::<POT>(pixels, r00 + x0[l], bound, scale),
+            fetch_3d_u8::<POT>(pixels, r00 + x1[l], bound, scale),
+            fetch_3d_u8::<POT>(pixels, r10 + x0[l], bound, scale),
+            fetch_3d_u8::<POT>(pixels, r10 + x1[l], bound, scale),
+            fx,
+            fy,
+        );
+        let hi = blend_rgba_splat(
+            fetch_3d_u8::<POT>(pixels, r01 + x0[l], bound, scale),
+            fetch_3d_u8::<POT>(pixels, r01 + x1[l], bound, scale),
+            fetch_3d_u8::<POT>(pixels, r11 + x0[l], bound, scale),
+            fetch_3d_u8::<POT>(pixels, r11 + x1[l], bound, scale),
+            fx,
+            fy,
+        );
+        px[l] = lerp_lane4_splat(lo, hi, Lane4::splat_f32(fz[l]));
+    }
+    write_quad_into(out, q, Lane4::transpose4(px));
 }
 
 /// Linear plain-POT 3D quad kernel, with both wrap kinds resolved by the caller.
@@ -4458,11 +4428,123 @@ fn sample_cube_face_quad(
     sample_levels_quad(window, ss, ts, state, lod)
 }
 
+/// Resolves one cube face level to POT RGBA8 pixels when the fast linear kernel applies.
+fn cube_pot_level(level: &MipLevel) -> Option<(&[[u8; 4]], u32, u32)> {
+    let (w, h) = (level.width, level.height);
+    if w == 0 || h == 0 || !w.is_power_of_two() || !h.is_power_of_two() || level.is_srgb() {
+        return None;
+    }
+    let TexelData::U8(bytes) = &level.data else { return None };
+    let count = (w as usize).saturating_mul(h as usize);
+    let pixels = bytes.as_chunks::<4>().0.get(..count)?;
+    Some((pixels, w, h))
+}
+
+/// Samples one POT RGBA8 cube face level straight into `out`, false when it does not fit.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_pot_level_into(
+    level: &MipLevel,
+    state: &SamplerState,
+    ss: Lane4,
+    ts: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let Some((pixels, w, h)) = cube_pot_level(level) else { return false };
+    let (Some(ws), Some(wt)) = (fast_wrap(w, state.wrap_s), fast_wrap(h, state.wrap_t)) else {
+        return false;
+    };
+    sample_u8_linear_pot_quad_into(pixels, w as usize, h, ss, ts, ws, wt, out, q);
+    true
+}
+
+/// Blends two POT RGBA8 cube face levels straight into `out`; false when a level fails.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_face_pot_blend_into(
+    low: &MipLevel,
+    high: &MipLevel,
+    state: &SamplerState,
+    ss: Lane4,
+    ts: Lane4,
+    frac: f32,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let Some((low_pix, lw, lh)) = cube_pot_level(low) else { return false };
+    let Some((high_pix, hw, hh)) = cube_pot_level(high) else { return false };
+    let (Some(wsl), Some(wtl)) = (fast_wrap(lw, state.wrap_s), fast_wrap(lh, state.wrap_t)) else {
+        return false;
+    };
+    let (Some(wsh), Some(wth)) = (fast_wrap(hw, state.wrap_s), fast_wrap(hh, state.wrap_t)) else {
+        return false;
+    };
+    let a = sample_u8_linear_pot_quad(low_pix, lw as usize, lh, ss, ts, wsl, wtl);
+    sample_u8_linear_pot_quad_into(high_pix, hw as usize, hh, ss, ts, wsh, wth, out, q);
+    write_lerp_into(out, q, a, quad_color(out, q), Lane4::splat_f32(frac));
+    true
+}
+
+/// Same-face cube linear sampling on the POT RGBA8 leaf kernels for every mip filter, with
+/// the per-level format and wrap checks done once per quad.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_face_pot_linear_into(
+    window: &[MipLevel],
+    dims: (u32, u32),
+    state: &SamplerState,
+    ss: Lane4,
+    ts: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let (w, h) = dims;
+    if w == 0 || h == 0 || !w.is_power_of_two() || !h.is_power_of_two() {
+        return false;
+    }
+    let Some(first) = window.first() else { return false };
+    let single = state.mip_filter == MipFilterMode::None || window.len() <= 1;
+    if single {
+        return sample_cube_pot_level_into(first, state, ss, ts, out, q);
+    }
+    let max = window.len() - 1;
+    let lod = state.implicit_lod(ss, ts, w, h);
+    let (lo, hi, frac) = mip_levels(lod, state.mip_filter, max);
+    let Some(low) = window.get(lo) else { return false };
+    if lo == hi {
+        return sample_cube_pot_level_into(low, state, ss, ts, out, q);
+    }
+    let Some(high) = window.get(hi) else { return false };
+    sample_cube_face_pot_blend_into(low, high, state, ss, ts, frac, out, q)
+}
+
 /// Same-face 4-wide sampling that writes quad `q` into `out`; RGBA8 storage goes straight
 /// to the zero-trap kernels for every mip filter instead of the cold level path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_face_quad_into(
+    window: &[MipLevel],
+    dims: (u32, u32),
+    state: &SamplerState,
+    ss: Lane4,
+    ts: Lane4,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    if state.min_filter == FilterMode::Linear
+        && state.mag_filter == FilterMode::Linear
+        && sample_cube_face_pot_linear_into(window, dims, state, ss, ts, out, q)
+    {
+        return;
+    }
+    sample_cube_face_quad_fallback_into(window, dims, state, ss, ts, out, q);
+}
+
+/// Same-face fallback dispatch for non-linear filters and non-POT or mixed-format levels.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_face_quad_fallback_into(
     window: &[MipLevel],
     dims: (u32, u32),
     state: &SamplerState,
@@ -9813,7 +9895,7 @@ fn fast_taps_pot(rule: TapRule, c: Lane4) -> Option<QuadAxis> {
         TapKind::PotMirror => rule.mirror_coord(c),
         _ => c,
     };
-    let x = c.mul(Lane4::splat_f32(rule.size() as f32)).sub(Lane4::splat_f32(0.5));
+    let x = c.mul_sub(Lane4::splat_f32(rule.size() as f32), Lane4::splat_f32(0.5));
     let fl = x.floor();
     // `|floor| < 1e9` implies `|x| < 1e9`, so it admits the same `i32` fast path.
     if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
@@ -9843,7 +9925,7 @@ fn plain_tap_rule(rule: TapRule) -> Option<(bool, i32)> {
 /// Bilinear taps for one plain POT repeat or clamp axis from its bound.
 #[inline(always)]
 fn fast_taps_plain_bound(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
-    let x = c.mul(Lane4::splat_f32((bound + 1) as f32)).sub(Lane4::splat_f32(0.5));
+    let x = c.mul_sub(Lane4::splat_f32((bound + 1) as f32), Lane4::splat_f32(0.5));
     let fl = x.floor();
     if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
         return None;
@@ -9863,8 +9945,8 @@ fn fast_taps_pot_pair_dyn(
     v: Lane4,
 ) -> Option<(QuadAxis, QuadAxis)> {
     let half = Lane4::splat_f32(0.5);
-    let x = u.mul(Lane4::splat_f32((x_bound + 1) as f32)).sub(half);
-    let y = v.mul(Lane4::splat_f32((y_bound + 1) as f32)).sub(half);
+    let x = u.mul_sub(Lane4::splat_f32((x_bound + 1) as f32), half);
+    let y = v.mul_sub(Lane4::splat_f32((y_bound + 1) as f32), half);
     let (flx, fly) = (x.floor(), y.floor());
     let limit = Lane4::splat_f32(1e9);
     if !flx.abs().lt(limit).and(fly.abs().lt(limit)).mask_all() {
@@ -10233,21 +10315,20 @@ fn masked_taps(
     if pixels.is_empty() {
         return ([0; 4], [0; 4], [0; 4], [0; 4]);
     }
-    // Derive the mask from the slice length so every masked gather is provably in bounds.
-    let mask = pixels.len() - 1;
     let (x0, x1, _) = x;
     let (y0, y1, _) = y;
-    let texel = |index: usize| u32::from_le_bytes(pixels[index & mask]);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         // Rows and offsets stay in `v128`; each scalar `& mask` proves its gather in bounds,
         // so the four loads fuse into `v128.load32_zero`.
+        let mask = pixels.len() - 1;
         let row0 = i32x4_shl(y0, w_shift);
         let row1 = i32x4_shl(y1, w_shift);
         let idx00 = tap_array(v128_or(row0, x0));
         let idx10 = tap_array(v128_or(row0, x1));
         let idx01 = tap_array(v128_or(row1, x0));
         let idx11 = tap_array(v128_or(row1, x1));
+        let texel = |index: usize| u32::from_le_bytes(pixels[index & mask]);
         let (mut p00, mut p10, mut p01, mut p11) = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
         for l in 0..4 {
             p00[l] = texel(idx00[l]);
@@ -10259,6 +10340,9 @@ fn masked_taps(
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
+        // Derive the mask from the slice length so every masked gather is provably in bounds.
+        let mask = pixels.len() - 1;
+        let texel = |index: usize| u32::from_le_bytes(pixels[index & mask]);
         let (x0, x1) = (tap_array(x0), tap_array(x1));
         let (y0, y1) = (tap_array(y0), tap_array(y1));
         let mut p00 = [0u32; 4];
@@ -10405,8 +10489,8 @@ type Weight4 = [i32; 4];
 fn fixed_weights4(f: Lane4) -> Weight4 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let scaled = f32x4_add(f32x4_mul(f.0, f32x4_splat(256.0)), f32x4_splat(0.5));
-        crate::math::trunc_i32_bounded_v128(scaled)
+        let scaled = f.mul_add(Lane4::splat_f32(256.0), Lane4::splat_f32(0.5));
+        crate::math::trunc_i32_bounded_v128(scaled.0)
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -10505,34 +10589,31 @@ fn bilerp_rgba8_quad(
 
 /// Rounds one fixed-point bilerp channel to its 8-bit code, matching the float pack
 /// bit for bit: `(i + 32768) >> 16`, plus the float rounding tie at remainder `0xffff`
-/// for quotients `>= 129`, where `i * INV_255_65536 * 255 + 0.5` rounds up.
+/// for quotients `>= 129`, where `i * INV_255_65536 * 255 + 0.5` rounds up. `i` is in
+/// `0..=0xff0000`, so the signed shift and compare equal the logical ones and stay 1 op.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn round_bilerp_channel_v128(i: v128) -> v128 {
     let t = i32x4_add(i, i32x4_splat(32768));
-    let q = u32x4_shr(t, 16);
+    let q = i32x4_shr(t, 16);
     let tie = i32x4_eq(v128_and(t, i32x4_splat(0xffff)), i32x4_splat(0xffff));
-    let big = i32x4_lt(i32x4_splat(128), q);
+    let big = i32x4_gt(q, i32x4_splat(128));
     i32x4_sub(q, v128_and(tie, big))
 }
 
 /// Packs four channel-major bilerp quads to one interleaved RGBA8 vector, then ORs the
-/// alpha byte mask into every pixel.
+/// alpha byte mask into every pixel. Rounded channels are already `0..=255`, so shifts and
+/// ORs interleave them without saturation narrows or a shuffle mask.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn pack_bilerp_quad_i32(ch: [v128; 4], alpha_mask: v128) -> v128 {
-    let rg = i16x8_narrow_i32x4(
-        round_bilerp_channel_v128(ch[0]),
-        round_bilerp_channel_v128(ch[1]),
-    );
-    let ba = i16x8_narrow_i32x4(
-        round_bilerp_channel_v128(ch[2]),
-        round_bilerp_channel_v128(ch[3]),
-    );
-    let planar = u8x16_narrow_i16x8(rg, ba);
-    let px =
-        i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(planar, planar);
-    v128_or(px, alpha_mask)
+    let r = round_bilerp_channel_v128(ch[0]);
+    let g = round_bilerp_channel_v128(ch[1]);
+    let b = round_bilerp_channel_v128(ch[2]);
+    let a = round_bilerp_channel_v128(ch[3]);
+    let rg = v128_or(r, i32x4_shl(g, 8));
+    let ba = v128_or(i32x4_shl(b, 16), i32x4_shl(a, 24));
+    v128_or(v128_or(rg, ba), alpha_mask)
 }
 
 /// Host replay of [`bilerp_rgba8_quad`]: the same integer arithmetic, lane by lane.
@@ -11481,6 +11562,27 @@ fn sample_u8_linear_pot_quad_into(
     q: usize,
 ) {
     let count = w.saturating_mul(height as usize);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let (Some((xr, xb)), Some((yr, yb))) = (plain_pot_rule(ws), plain_pot_rule(wt)) {
+        let x_size = Lane4::splat_f32((xb + 1) as f32);
+        let y_size = Lane4::splat_f32((yb + 1) as f32);
+        let taps = match (xr, yr) {
+            (true, true) => fast_taps_pot_pair::<true, true>(xb, yb, x_size, y_size, u, v),
+            (true, false) => fast_taps_pot_pair::<true, false>(xb, yb, x_size, y_size, u, v),
+            (false, true) => fast_taps_pot_pair::<false, true>(xb, yb, x_size, y_size, u, v),
+            (false, false) => fast_taps_pot_pair::<false, false>(xb, yb, x_size, y_size, u, v),
+        };
+        let Some((x, y)) = taps else {
+            sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
+            return;
+        };
+        let Some(pix) = pixels.get(..count).filter(|_| count != 0) else {
+            sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
+            return;
+        };
+        blend_quad_masked_into(out, q, pix, w.trailing_zeros(), x, y);
+        return;
+    }
     let taps = match (fast_taps_lane(ws, u), fast_taps_lane(wt, v)) {
         (Some(x), Some(y)) => Some((x, y)),
         _ => None,
@@ -11605,12 +11707,14 @@ fn pot_axis_plain<const REPEAT: bool>(fl: Lane4, hi: v128) -> (Tap4, Tap4) {
 fn fast_taps_pot_pair<const XR: bool, const YR: bool>(
     x_bound: i32,
     y_bound: i32,
+    x_size: Lane4,
+    y_size: Lane4,
     u: Lane4,
     v: Lane4,
 ) -> Option<(QuadAxis, QuadAxis)> {
     let half = Lane4::splat_f32(0.5);
-    let x = u.mul(Lane4::splat_f32((x_bound + 1) as f32)).sub(half);
-    let y = v.mul(Lane4::splat_f32((y_bound + 1) as f32)).sub(half);
+    let x = u.mul_sub(x_size, half);
+    let y = v.mul_sub(y_size, half);
     let (flx, fly) = (x.floor(), y.floor());
     let limit = Lane4::splat_f32(1e9);
     if !flx.abs().lt(limit).and(fly.abs().lt(limit)).mask_all() {
@@ -11629,22 +11733,23 @@ fn sample_u8_linear_pot_4quads_plain<const XR: bool, const YR: bool>(
     pix: &[[u8; 4]],
     x_bound: i32,
     y_bound: i32,
+    w_shift: u32,
+    x_size: Lane4,
+    y_size: Lane4,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
     out: &mut [Lane16; 4],
-    w: u32,
 ) -> bool {
     if pix.is_empty() {
         return false;
     }
-    let w_shift = w.trailing_zeros();
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
         }
         let Some((x, y)) =
-            fast_taps_pot_pair::<XR, YR>(x_bound, y_bound, u.0[q], v.0[q])
+            fast_taps_pot_pair::<XR, YR>(x_bound, y_bound, x_size, y_size, u.0[q], v.0[q])
         else {
             return false;
         };
@@ -11670,18 +11775,21 @@ fn sample_u8_linear_pot_4quads(
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if let (Some((xr, xb)), Some((yr, yb))) = (plain_pot_rule(ws), plain_pot_rule(wt)) {
+        let x_size = Lane4::splat_f32((xb + 1) as f32);
+        let y_size = Lane4::splat_f32((yb + 1) as f32);
+        let w_shift = w.trailing_zeros();
         let ok = match (xr, yr) {
             (true, true) => sample_u8_linear_pot_4quads_plain::<true, true>(
-                pix, xb, yb, u, v, qm, out, w,
+                pix, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
             ),
             (true, false) => sample_u8_linear_pot_4quads_plain::<true, false>(
-                pix, xb, yb, u, v, qm, out, w,
+                pix, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
             ),
             (false, true) => sample_u8_linear_pot_4quads_plain::<false, true>(
-                pix, xb, yb, u, v, qm, out, w,
+                pix, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
             ),
             (false, false) => sample_u8_linear_pot_4quads_plain::<false, false>(
-                pix, xb, yb, u, v, qm, out, w,
+                pix, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
             ),
         };
         if ok {
@@ -11725,6 +11833,8 @@ fn sample_u8_packed_pot_4quads_plain<const XR: bool, const YR: bool>(
     x_bound: i32,
     y_bound: i32,
     w_shift: u32,
+    x_size: Lane4,
+    y_size: Lane4,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
@@ -11738,7 +11848,8 @@ fn sample_u8_packed_pot_4quads_plain<const XR: bool, const YR: bool>(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let Some((x, y)) = fast_taps_pot_pair::<XR, YR>(x_bound, y_bound, u.0[q], v.0[q])
+        let Some((x, y)) =
+            fast_taps_pot_pair::<XR, YR>(x_bound, y_bound, x_size, y_size, u.0[q], v.0[q])
         else {
             return false;
         };
@@ -11814,18 +11925,21 @@ impl Fast2DUnit<'_> {
         if let (Some((xr, xb)), Some((yr, yb))) =
             (plain_pot_rule(self.ws), plain_pot_rule(self.wt))
         {
+            let x_size = Lane4::splat_f32((xb + 1) as f32);
+            let y_size = Lane4::splat_f32((yb + 1) as f32);
+            let w_shift = self.w.trailing_zeros();
             let done = match (xr, yr) {
                 (true, true) => sample_u8_linear_pot_4quads_plain::<true, true>(
-                    self.pixels, xb, yb, u, v, qm, out, self.w,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
                 ),
                 (true, false) => sample_u8_linear_pot_4quads_plain::<true, false>(
-                    self.pixels, xb, yb, u, v, qm, out, self.w,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
                 ),
                 (false, true) => sample_u8_linear_pot_4quads_plain::<false, true>(
-                    self.pixels, xb, yb, u, v, qm, out, self.w,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
                 ),
                 (false, false) => sample_u8_linear_pot_4quads_plain::<false, false>(
-                    self.pixels, xb, yb, u, v, qm, out, self.w,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, out,
                 ),
             };
             if done {
@@ -11876,18 +11990,20 @@ impl Fast2DUnit<'_> {
                 return false;
             };
             let alpha_mask = i32x4_shl(i32x4_splat(alpha_byte as i32), 24);
+            let x_size = Lane4::splat_f32((xb + 1) as f32);
+            let y_size = Lane4::splat_f32((yb + 1) as f32);
             match (xr, yr) {
                 (true, true) => sample_u8_packed_pot_4quads_plain::<true, true>(
-                    self.pixels, xb, yb, w_shift, u, v, qm, alpha_mask, out,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, alpha_mask, out,
                 ),
                 (true, false) => sample_u8_packed_pot_4quads_plain::<true, false>(
-                    self.pixels, xb, yb, w_shift, u, v, qm, alpha_mask, out,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, alpha_mask, out,
                 ),
                 (false, true) => sample_u8_packed_pot_4quads_plain::<false, true>(
-                    self.pixels, xb, yb, w_shift, u, v, qm, alpha_mask, out,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, alpha_mask, out,
                 ),
                 (false, false) => sample_u8_packed_pot_4quads_plain::<false, false>(
-                    self.pixels, xb, yb, w_shift, u, v, qm, alpha_mask, out,
+                    self.pixels, xb, yb, w_shift, x_size, y_size, u, v, qm, alpha_mask, out,
                 ),
             }
         }
