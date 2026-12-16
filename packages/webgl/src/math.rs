@@ -13,7 +13,7 @@ use core::arch::wasm32::{
     f32x4_ne, f32x4_nearest, f32x4_neg, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sqrt, f32x4_sub,
     f32x4_trunc, i32x4, i32x4_add, i32x4_all_true, i32x4_bitmask, i32x4_eq, i32x4_extract_lane,
     i32x4_lt, i32x4_max, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
-    i8x16_bitmask, i8x16_shuffle, u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, u32x4_shr,
+    i8x16_bitmask, i8x16_shuffle, u16x8_extend_low_u8x16, u32x4_extend_low_u16x8,
     v128, v128_and, v128_andnot, v128_any_true, v128_not, v128_or, v128_xor,
 };
 
@@ -360,19 +360,18 @@ fn quadrant_pair_v128(q: v128, sin: v128, cos: v128) -> (v128, v128) {
     (s, c)
 }
 
-/// `log2` core for positive finite input: exponent extraction plus a division-free degree-8
-/// minimax in `f = m - 1` (Estrin, `INV_LN_2` folded into `LOG2_C`). `+inf` and NaN return
-/// `x` so `pow` stays correct without the IEEE tail; other non-positive input is clamped.
+/// `log2` core for positive finite input: subtract the `sqrt(0.5)` bit pattern to split the
+/// exponent and put the mantissa in `[sqrt(0.5), sqrt(2))` without a compare or select, then
+/// evaluate the division-free degree-7 minimax in `f = m - 1` (Estrin, `INV_LN_2` folded into
+/// `LOG2_C`). Non-finite input returns `x` for `pow`; other non-positive input is clamped.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn log2_pos_fast_v128(x: v128) -> v128 {
+    const BIAS_BITS: i32 = 0x3f35_04f3;
     let c = i32x4_max(x, i32x4_splat(f32::MIN_POSITIVE.to_bits() as i32));
-    let exp_i = i32x4_sub(u32x4_shr(c, 23), i32x4_splat(127));
-    let mut e = f32x4_convert_i32x4(exp_i);
-    let mut m = v128_or(v128_and(c, i32x4_splat(0x007f_ffff)), i32x4_splat(0x3f80_0000));
-    let big = f32x4_gt(m, f32x4_splat(core::f32::consts::SQRT_2));
-    m = laneselect(f32x4_mul(m, f32x4_splat(0.5)), m, big);
-    e = laneselect(f32x4_add(e, f32x4_splat(1.0)), e, big);
+    let u = i32x4_sub(c, i32x4_splat(BIAS_BITS));
+    let e = f32x4_convert_i32x4(i32x4_shr(u, 23));
+    let m = i32x4_add(v128_and(u, i32x4_splat(0x007f_ffff)), i32x4_splat(BIAS_BITS));
     let f = f32x4_sub(m, f32x4_splat(1.0));
     let f2 = f32x4_mul(f, f);
     let f4 = f32x4_mul(f2, f2);
@@ -382,8 +381,8 @@ fn log2_pos_fast_v128(x: v128) -> v128 {
     let p67 = madd(f32x4_splat(LOG2_C[7]), f, f32x4_splat(LOG2_C[6]));
     let p = madd(f4, madd(f2, p67, p45), madd(f2, p23, p01));
     let y = madd(f, p, e);
-    let special = v128_or(f32x4_ge(c, f32x4_splat(f32::INFINITY)), f32x4_ne(x, x));
-    laneselect(x, y, special)
+    let nonfinite = f32x4_ne(f32x4_sub(x, x), f32x4_splat(0.0));
+    laneselect(x, y, nonfinite)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -752,13 +751,11 @@ fn host_cos_f32(x: f32) -> f32 {
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn log2_pos_fast_f32(x: f32) -> f32 {
+    const BIAS_BITS: i32 = 0x3f35_04f3;
     let bits = x.max(f32::MIN_POSITIVE).to_bits().max(f32::MIN_POSITIVE.to_bits());
-    let mut e = (bits >> 23) as i32 as f32 - 127.0;
-    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
-    if m > core::f32::consts::SQRT_2 {
-        m *= 0.5;
-        e += 1.0;
-    }
+    let u = bits as i32 - BIAS_BITS;
+    let e = (u >> 23) as f32;
+    let m = f32::from_bits(((u & 0x007f_ffff) + BIAS_BITS) as u32);
     let f = m - 1.0;
     let f2 = f * f;
     let f4 = f2 * f2;
