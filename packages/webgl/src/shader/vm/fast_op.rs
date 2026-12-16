@@ -163,6 +163,9 @@ impl Tag {
     pub(crate) const SubMulMaskedAddChain: u8 = 121;
     pub(crate) const SqrtMulMulAdd: u8 = 122;
     pub(crate) const VecBinSMulMul: u8 = 123;
+    pub(crate) const SubMulAddChain: u8 = 124;
+    pub(crate) const VecBinSmoothU: u8 = 125;
+    pub(crate) const ScalarSinChain: u8 = 126;
 }
 
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.
@@ -1245,12 +1248,19 @@ fn fuse_triple(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     ))
 }
 
-/// Fuses the Mandelbrot inner-loop chain `dot`/`exit`, `SubMul` and `MaskedAddMaskedMulAdd`
-/// into one super-op whose two following words carry the original second and third ops.
-fn fuse_sub_mul_masked_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+/// Fuses the Mandelbrot inner-loop chain `dot`/`exit`, `SubMul`, `MaskedAddMaskedMulAdd` and the
+/// following `MaskedAdd` into one super-op whose next three words carry the original tail ops.
+fn fuse_sub_mul_masked_add_chain(
+    a: FastOp,
+    b: FastOp,
+    c: FastOp,
+    d: FastOp,
+) -> Option<FastOp> {
     if a.tag() != Tag::MulMulAddExitVecBin2
         || b.tag() != Tag::SubMul
         || c.tag() != Tag::MaskedAddMaskedMulAdd
+        || d.tag() != Tag::MaskedAdd
+        || a.e() != CmpOp::Gt as u8
     {
         return None;
     }
@@ -1282,6 +1292,117 @@ fn fuse_sub_mul_masked_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<Fast
         a.e(),
         a.imm(),
     ))
+}
+
+/// Fuses the three-step bilinear mix `SubMulAddFast` sequence into one chain whose next two words
+/// carry the original second and third ops, keeping the intermediate differences and mixes in
+/// registers instead of round-tripping through the register file.
+fn fuse_sub_mul_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+    if a.tag() != Tag::SubMulAddFast
+        || b.tag() != Tag::SubMulAddFast
+        || c.tag() != Tag::SubMulAddFast
+    {
+        return None;
+    }
+    let (a0, d0) = (a.a(), a.d());
+    let (b1, c1, e1) = (b.b(), b.c(), b.e());
+    if b1 == a0 || b1 == d0 || c1 == a0 || c1 == d0 || e1 == a0 || e1 == d0 {
+        return None;
+    }
+    Some(FastOp::new(
+        Tag::SubMulAddChain,
+        a.a(),
+        a.b(),
+        a.c(),
+        a.d(),
+        a.e(),
+        0,
+    ))
+}
+
+/// Fuses `VecBin Mul` (square), `VecBinSMulSub` (`s2 - f*s1` or `f*s1 - s2`) and `VecBin Mul` of
+/// the square by the subtract result into one chain whose next two words carry the original tail
+/// ops, keeping the square and subtract result in registers.
+fn fuse_vec_bin_smooth_u(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+    if a.tag() != Tag::VecBin || b.tag() != Tag::VecBinSMulSub || c.tag() != Tag::VecBin {
+        return None;
+    }
+    let mul = VecBinOp::Mul as u8;
+    if a.e() != mul || c.e() != mul {
+        return None;
+    }
+    let count = a.d();
+    if count == 0 || count > 4 {
+        return None;
+    }
+    if b.imm() & 0xFF != u16::from(count) || c.d() != count {
+        return None;
+    }
+    let src = a.b();
+    if a.c() != src || b.b() != src {
+        return None;
+    }
+    let (f2, t, v, u) = (a.a(), b.a(), b.d(), c.a());
+    if !ranges_disjoint(f2, src, count)
+        || !ranges_disjoint(f2, t, count)
+        || !ranges_disjoint(f2, v, count)
+    {
+        return None;
+    }
+    if !ranges_disjoint_or_same(src, t, count)
+        || !ranges_disjoint_or_same(src, v, count)
+        || !ranges_disjoint_or_same(t, v, count)
+    {
+        return None;
+    }
+    if !ranges_disjoint_or_same(u, f2, count)
+        || !ranges_disjoint_or_same(u, t, count)
+        || !ranges_disjoint_or_same(u, v, count)
+        || !ranges_disjoint_or_same(u, src, count)
+    {
+        return None;
+    }
+    if reg_in_window(b.c(), f2, count) || reg_in_window(b.e(), f2, count) {
+        return None;
+    }
+    if c.b() != f2 || c.c() != v {
+        return None;
+    }
+    Some(FastOp::new(Tag::VecBinSmoothU, a.a(), a.b(), a.c(), a.d(), a.e(), 0))
+}
+
+/// Fuses a scalar `Mul`, `Add` or fast `AddMul` with the following safe-range
+/// `MulAddUnaryMulFract` sine step, forwarding the scalar result into the sine's multiply-add.
+/// The head records the scalar shape in `e` (1 = `Mul`, 2 = `Add`, 3 = fast `AddMul`) and keeps
+/// the original second op word after it.
+fn fuse_scalar_sin_chain(a: FastOp, b: FastOp) -> Option<FastOp> {
+    if b.tag() != Tag::MulAddUnaryMulFract || (b.imm() >> 8) != 0x80 {
+        return None;
+    }
+    match a.tag() {
+        Tag::Mul => Some(FastOp::new(Tag::ScalarSinChain, a.a(), a.b(), a.c(), 0, 1, 0)),
+        Tag::Add => Some(FastOp::new(Tag::ScalarSinChain, a.a(), a.b(), a.c(), 0, 2, 0)),
+        Tag::AddMul if a.imm() & 0x8000 != 0 => {
+            let (a1, d1) = (a.a(), a.d());
+            if d1 == a1 || b.a() != a1 {
+                return None;
+            }
+            let (bb, bc, bd, bk) = (b.b(), b.c(), b.d(), b.imm() as u8);
+            if bb == a1 || bc == a1 || bd == a1 || bk == a1 {
+                return None;
+            }
+            Some(FastOp::new(
+                Tag::ScalarSinChain,
+                a.a(),
+                a.b(),
+                a.c(),
+                a.d(),
+                3,
+                a.imm(),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// Applies the adjacent-op peepholes until no rule fires, remapping jump targets and keeping
@@ -1333,19 +1454,44 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
     let mut map = vec![0u16; n + 1];
     let mut i = 0usize;
     while i < n {
-        if raw[i].tag() == Tag::SubMulMaskedAddChain {
-            if i + 2 >= n || out.len() + 2 > u16::MAX as usize {
-                return None;
+        match raw[i].tag() {
+            Tag::SubMulMaskedAddChain => {
+                if i + 3 >= n || out.len() + 3 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..4 {
+                    out.push(raw[i + k]);
+                    map[i + k] = at + k as u16;
+                }
+                i += 4;
+                continue;
             }
-            let at = u16::try_from(out.len()).ok()?;
-            out.push(raw[i]);
-            out.push(raw[i + 1]);
-            out.push(raw[i + 2]);
-            map[i] = at;
-            map[i + 1] = at + 1;
-            map[i + 2] = at + 2;
-            i += 3;
-            continue;
+            Tag::SubMulAddChain | Tag::VecBinSmoothU => {
+                if i + 2 >= n || out.len() + 2 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..3 {
+                    out.push(raw[i + k]);
+                    map[i + k] = at + k as u16;
+                }
+                i += 3;
+                continue;
+            }
+            Tag::ScalarSinChain => {
+                if i + 1 >= n || out.len() + 1 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                out.push(raw[i]);
+                out.push(raw[i + 1]);
+                map[i] = at;
+                map[i + 1] = at + 1;
+                i += 2;
+                continue;
+            }
+            _ => {}
         }
         // `MaskElse` skips to the following `MaskPop` when no lane is active, so folding the
         // pop into the op still runs it on both paths; the skip target becomes the op after.
@@ -1389,23 +1535,64 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
                 i += 3;
                 continue;
             }
-            if let Some(head) = fuse_sub_mul_masked_add_chain(raw[i], raw[i + 1], raw[i + 2]) {
+            if i + 3 < n && !frozen[i + 3] && !targets[i + 3] {
+                if let Some(head) = fuse_sub_mul_masked_add_chain(
+                    raw[i],
+                    raw[i + 1],
+                    raw[i + 2],
+                    raw[i + 3],
+                ) {
+                    if out.len() + 3 > u16::MAX as usize {
+                        return None;
+                    }
+                    let at = u16::try_from(out.len()).ok()?;
+                    for k in 0..4 {
+                        out.push(if k == 0 { head } else { raw[i + k] });
+                        map[i + k] = at + k as u16;
+                    }
+                    i += 4;
+                    continue;
+                }
+            }
+            if let Some(head) = fuse_sub_mul_add_chain(raw[i], raw[i + 1], raw[i + 2]) {
                 if out.len() + 2 > u16::MAX as usize {
                     return None;
                 }
                 let at = u16::try_from(out.len()).ok()?;
-                out.push(head);
-                out.push(raw[i + 1]);
-                out.push(raw[i + 2]);
-                map[i] = at;
-                map[i + 1] = at + 1;
-                map[i + 2] = at + 2;
+                for k in 0..3 {
+                    out.push(if k == 0 { head } else { raw[i + k] });
+                    map[i + k] = at + k as u16;
+                }
+                i += 3;
+                continue;
+            }
+            if let Some(head) = fuse_vec_bin_smooth_u(raw[i], raw[i + 1], raw[i + 2]) {
+                if out.len() + 2 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..3 {
+                    out.push(if k == 0 { head } else { raw[i + k] });
+                    map[i + k] = at + k as u16;
+                }
                 i += 3;
                 continue;
             }
         }
         let else_heads_target = raw[i].tag() != Tag::MaskElse || targets[i];
         if else_heads_target && i + 1 < n && !frozen[i] && !frozen[i + 1] && !targets[i + 1] {
+            if let Some(head) = fuse_scalar_sin_chain(raw[i], raw[i + 1]) {
+                if out.len() + 1 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                out.push(head);
+                out.push(raw[i + 1]);
+                map[i] = at;
+                map[i + 1] = at + 1;
+                i += 2;
+                continue;
+            }
             let next = if i + 2 < n { raw[i + 2].tag() } else { Tag::Slow };
             if let Some(fused) = fuse_pair(raw[i], raw[i + 1], next) {
                 let at = u16::try_from(out.len()).ok()?;
@@ -2891,17 +3078,18 @@ fn sin_quad_in_fast_range(x: v128) -> bool {
     Lane4(f32x4_le(f32x4_abs(x), f32x4_splat(65_536.0))).mask_all()
 }
 
-/// Slow `sin` for any lane outside the polynomial range, outlined so the fast path keeps one
-/// straight block that shares its polynomial constants across all four quads.
+/// Slow `sin` for one quad outside the polynomial range, outlined with a register-width signature
+/// so the hot caller needs no shadow-stack slot for a by-value `Lane16` argument.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(improper_ctypes_definitions)]
 #[cold]
 #[inline(never)]
-fn sin_lane16_exact(v: Lane16) -> Lane16 {
-    v.sin()
+extern "C" fn sin_quad_exact(q: v128) -> v128 {
+    Lane4::sin(Lane4(q)).0
 }
 
 /// `sin` of a whole 16-lane register: checks all four quads once so the fast polynomial shares
-/// one materialization of its constants, falling back to `Lane16::sin` outside the fast range.
+/// one materialization of its constants, falling back to `Lane4::sin` per quad outside the range.
 #[inline(always)]
 fn sin_lane16_fast(v: Lane16) -> Lane16 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -2919,7 +3107,12 @@ fn sin_lane16_fast(v: Lane16) -> Lane16 {
                 Lane4(sin_fast_v128_local(q3)),
             ]);
         }
-        return sin_lane16_exact(v);
+        return Lane16([
+            Lane4(sin_quad_exact(q0)),
+            Lane4(sin_quad_exact(q1)),
+            Lane4(sin_quad_exact(q2)),
+            Lane4(sin_quad_exact(q3)),
+        ]);
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -2942,6 +3135,88 @@ fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let m = s.mul(regs[k]);
     regs[a] = m;
     regs[e] = m.fract();
+}
+
+/// Fast all-active form of a fused scalar op and safe-range sine step: the scalar result feeds
+/// the sine's multiply-add directly and only the final register writes are stored.
+#[inline(never)]
+fn exec_scalar_sin_chain_fast(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op2: FastOp) {
+    let mut regs = FastRegs(regs);
+    let kind = op1.e();
+    let a1 = op1.a();
+    let out = match kind {
+        1 => {
+            let b = regs.rd(u16::from(op1.b()));
+            let c = if op1.c() == op1.b() { b } else { regs.rd(u16::from(op1.c())) };
+            b.mul(c)
+        }
+        2 => regs.rd(u16::from(op1.b())).add(regs.rd(u16::from(op1.c()))),
+        _ => {
+            let b = regs.rd(u16::from(op1.b()));
+            let c = if op1.c() == op1.b() { b } else { regs.rd(u16::from(op1.c())) };
+            let t = b.add(c);
+            let bimm = op1.imm() as u8;
+            let r = if bimm == a1 { t } else { regs.rd(u16::from(bimm)) };
+            t.mul(r)
+        }
+    };
+    let (a2, e2) = (op2.a(), op2.e());
+    if kind == 3 {
+        let d1 = op1.d();
+        if d1 != a2 && d1 != e2 {
+            regs.wr(u16::from(d1), out);
+        }
+    } else if a1 != a2 && a1 != e2 {
+        regs.wr(u16::from(a1), out);
+    }
+    let fwd = if kind == 3 { op1.d() } else { a1 };
+    let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
+    let b = if ob == fwd { out } else { regs.rd(u16::from(ob)) };
+    let c = if oc == fwd { out } else { regs.rd(u16::from(oc)) };
+    let d = if od == fwd { out } else { regs.rd(u16::from(od)) };
+    let v = b.mul_add(c, d);
+    let s = sin_lane16_fast(v);
+    let kval = regs.rd(u16::from(k));
+    let m = s.mul(kval);
+    let fr = m.fract();
+    if a2 != e2 {
+        regs.wr(u16::from(a2), m);
+    }
+    regs.wr(u16::from(e2), fr);
+}
+
+/// Partial-active fallback for a fused scalar op and sine step: runs the scalar op exactly as the
+/// unfused stream and then the existing masked sine step.
+#[inline(never)]
+fn exec_scalar_sin_chain_masked(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    op1: FastOp,
+    op2: FastOp,
+) {
+    let kind = op1.e();
+    match kind {
+        1 => {
+            let b = regs[usize::from(op1.b())];
+            let c = if op1.c() == op1.b() { b } else { regs[usize::from(op1.c())] };
+            regs[usize::from(op1.a())] = b.mul(c);
+        }
+        2 => {
+            let v = regs[usize::from(op1.b())].add(regs[usize::from(op1.c())]);
+            regs[usize::from(op1.a())] = v;
+        }
+        _ => {
+            let b = regs[usize::from(op1.b())];
+            let c = if op1.c() == op1.b() { b } else { regs[usize::from(op1.c())] };
+            let t = b.add(c);
+            let a = op1.a();
+            let bimm = op1.imm() as u8;
+            let r = if bimm == a { t } else { regs[usize::from(bimm)] };
+            regs[usize::from(a)] = t;
+            regs[usize::from(op1.d())] = t.mul(r);
+        }
+    }
+    exec_sin_mul_fract_masked_fast(regs, active, op2);
 }
 
 /// Partial-active form of `exec_sin_mul_fract_active`: dead quads keep the previous register
@@ -3517,8 +3792,126 @@ fn exec_vec_un_fast(
     }
 }
 
-/// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul` and
-/// `MaskedAddMaskedMulAdd` share the squared components, dot product and updated pair in locals.
+/// Three chained `SubMulAddFast` bilinear-mix steps: the shared temporary subtract and the two
+/// intermediate mixes stay in registers, and the second/third op words supply their operands.
+#[inline(never)]
+fn exec_sub_mul_add_chain(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    op1: FastOp,
+    op2: FastOp,
+    op3: FastOp,
+) {
+    let (a0, b0, c0, d0, e0) = (op1.a(), op1.b(), op1.c(), op1.d(), op1.e());
+    let (a1, b1, c1, d1, e1) = (op2.a(), op2.b(), op2.c(), op2.d(), op2.e());
+    let (a2, b2, c2, d2, e2) = (op3.a(), op3.b(), op3.c(), op3.d(), op3.e());
+    let t1 = regs[usize::from(b0)].sub(regs[usize::from(c0)]);
+    let v1 = t1.mul_add(regs[usize::from(e0)], regs[usize::from(c0)]);
+    let t2 = regs[usize::from(b1)].sub(regs[usize::from(c1)]);
+    let v2 = t2.mul_add(regs[usize::from(e1)], regs[usize::from(c1)]);
+    let pick = |r: u8, regs: &[Lane16; FAST_REG_CAP]| -> Lane16 {
+        if r == d1 {
+            v2
+        } else if r == a1 {
+            t2
+        } else if r == d0 {
+            v1
+        } else if r == a0 {
+            t1
+        } else {
+            regs[usize::from(r)]
+        }
+    };
+    let b = pick(b2, regs);
+    let c = pick(c2, regs);
+    let e = pick(e2, regs);
+    let t3 = b.sub(c);
+    let v3 = t3.mul_add(e, c);
+    let store_a0 = a0 != d0 && a0 != a1 && a0 != d1 && a0 != a2 && a0 != d2;
+    let store_d0 = d0 != a1 && d0 != d1 && d0 != a2 && d0 != d2;
+    let store_a1 = a1 != d1 && a1 != a2 && a1 != d2;
+    let store_d1 = d1 != a2 && d1 != d2;
+    let store_a2 = a2 != d2;
+    if store_a0 {
+        regs[usize::from(a0)] = t1;
+    }
+    if store_d0 {
+        regs[usize::from(d0)] = v1;
+    }
+    if store_a1 {
+        regs[usize::from(a1)] = t2;
+    }
+    if store_d1 {
+        regs[usize::from(d1)] = v2;
+    }
+    if store_a2 {
+        regs[usize::from(a2)] = t3;
+    }
+    regs[usize::from(d2)] = v3;
+}
+
+/// `VecBin Mul` square, `VecBinSMulSub` smooth term and `VecBin Mul` result over the same
+/// register window: the square and subtract result stay in locals instead of round-tripping.
+#[inline(never)]
+fn exec_vec_bin_smooth_u_chain(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    op1: FastOp,
+    op2: FastOp,
+    op3: FastOp,
+) {
+    let mut regs = FastRegs(regs);
+    let count = op1.d();
+    let src = u16::from(op1.b());
+    let dst_f2 = u16::from(op1.a());
+    let dst_t = u16::from(op2.a());
+    let dst_v = u16::from(op2.d());
+    let dst_u = u16::from(op3.a());
+    let s1 = regs.rd(u16::from(op2.c()));
+    let s2 = regs.rd(u16::from(op2.e()));
+    let rev = op2.imm() & 0x100 != 0;
+    let write_f2 = dst_f2 != dst_u;
+    let write_t = dst_t != dst_v && dst_t != dst_u;
+    let write_v = dst_v != dst_u;
+    macro_rules! step {
+        ($i:expr) => {{
+            let i = $i;
+            let f = regs.rd(src + i);
+            let f2 = f.mul(f);
+            if write_f2 {
+                regs.wr(dst_f2 + i, f2);
+            }
+            let t = f.mul(s1);
+            if write_t {
+                regs.wr(dst_t + i, t);
+            }
+            let v = if rev { s2.sub(t) } else { t.sub(s2) };
+            if write_v {
+                regs.wr(dst_v + i, v);
+            }
+            regs.wr(dst_u + i, f2.mul(v));
+        }};
+    }
+    // Fusion only emits counts 1..=4.
+    if count > 0 {
+        let i = 0u16;
+        step!(i);
+    }
+    if count > 1 {
+        let i = 1u16;
+        step!(i);
+    }
+    if count > 2 {
+        let i = 2u16;
+        step!(i);
+    }
+    if count > 3 {
+        let i = 3u16;
+        step!(i);
+    }
+}
+
+/// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul`,
+/// `MaskedAddMaskedMulAdd` and the following `MaskedAdd` share the squared components, dot
+/// product, updated pair and counter increment in locals.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn exec_sub_mul_masked_add_chain(
@@ -3527,6 +3920,7 @@ fn exec_sub_mul_masked_add_chain(
     op1: FastOp,
     op2: FastOp,
     op3: FastOp,
+    op4: FastOp,
     sp: usize,
     all_alive: bool,
 ) -> u64 {
@@ -3535,7 +3929,7 @@ fn exec_sub_mul_masked_add_chain(
     let t = sq.mul(sq);
     let ds = regs[usize::from(rb7.wrapping_add(1))];
     let dot = ds.mul_add(ds, t);
-    let leaving = masks.active.and(cmp_mask_byte(op1.e(), dot, regs[usize::from(rc7)]));
+    let leaving = dot.gt(regs[usize::from(rc7)]).and(masks.active);
     let still = regs[usize::from(rd7)].andnot(leaving);
     regs[usize::from(rd7)] = still;
     let next = st(&masks.stack, sp).and(still);
@@ -3585,6 +3979,22 @@ fn exec_sub_mul_masked_add_chain(
             Lane16::select(next_active, v2, old2)
         };
         regs[mm_dst] = out2;
+        let b4 = regs[usize::from(op4.b())];
+        let c4 = if op4.c() == op4.b() { b4 } else { regs[usize::from(op4.c())] };
+        let v4 = b4.add(c4);
+        let out4 = if all_active {
+            v4
+        } else {
+            let old4 = if op4.a() == op4.b() {
+                b4
+            } else if op4.a() == op4.c() {
+                c4
+            } else {
+                regs[usize::from(op4.a())]
+            };
+            Lane16::select(next_active, v4, old4)
+        };
+        regs[usize::from(op4.a())] = out4;
     }
     u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
@@ -5038,12 +5448,14 @@ pub(super) fn run(
             Tag::SubMulMaskedAddChain => {
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
                 let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+                let op4 = fast_ops.get(pc + 3).copied().unwrap_or(op);
                 let packed = exec_sub_mul_masked_add_chain(
                     &mut *regs.0,
                     &mut *masks,
                     op,
                     op2,
                     op3,
+                    op4,
                     sp,
                     all_alive,
                 );
@@ -5054,7 +5466,28 @@ pub(super) fn run(
                     pc = target as usize;
                     continue;
                 }
+                pc += 3;
+            }
+            Tag::SubMulAddChain => {
+                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+                exec_sub_mul_add_chain(&mut *regs.0, op, op2, op3);
                 pc += 2;
+            }
+            Tag::VecBinSmoothU => {
+                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+                exec_vec_bin_smooth_u_chain(&mut *regs.0, op, op2, op3);
+                pc += 2;
+            }
+            Tag::ScalarSinChain => {
+                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+                if all_active {
+                    exec_scalar_sin_chain_fast(&mut *regs.0, op, op2);
+                } else {
+                    exec_scalar_sin_chain_masked(&mut *regs.0, &masks.active, op, op2);
+                }
+                pc += 1;
             }
             Tag::MulMulAddExitVecBin2 => {
                 let sq = regs.rd(op.rb());
@@ -7050,6 +7483,36 @@ void main() {
             Op::StoreOutput { slot: 3, src: 31 },
         ];
         assert_parity_masks(ops, 40, Vec::new(), &parity_masks());
+    }
+
+    /// `sin_lane16_fast` stays bit-exact with `Lane16::sin` across the fast-range boundary and the
+    /// cold per-quad fallback.
+    #[test]
+    fn sin_lane16_fast_matches_lane16_sin_across_range() {
+        let v = Lane16::from_array([
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            core::f32::consts::PI,
+            -core::f32::consts::PI,
+            65_536.0,
+            -65_536.0,
+            65_536.5,
+            -65_537.0,
+            1.0e6,
+            -1.0e6,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.25,
+        ]);
+        let fast = super::sin_lane16_fast(v);
+        let exact = v.sin();
+        assert_eq!(
+            fast.to_array().map(f32::to_bits),
+            exact.to_array().map(f32::to_bits)
+        );
     }
 
     /// The packed streams of the suite's looped and hash-heavy shaders stay bit-exact to their
