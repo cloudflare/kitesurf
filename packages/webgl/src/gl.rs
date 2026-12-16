@@ -2031,6 +2031,15 @@ pub struct GlContext {
     /// Test-only FBO plane hydration copies, proving zero/clear/version skips retire work.
     #[cfg(test)]
     fbo_hydrate_copies: u64,
+    /// Test-only color plane syncs into their attachments, proving clean planes skip uploads.
+    #[cfg(test)]
+    fbo_sync_color_uploads: u64,
+    /// Test-only depth plane syncs into their attachments, proving read-only depth skips writeback.
+    #[cfg(test)]
+    fbo_sync_depth_uploads: u64,
+    /// Test-only fresh FBO target builds, proving attachment switches reuse targets.
+    #[cfg(test)]
+    fbo_target_builds: u64,
 }
 
 /// One heap-allocated value built in place in a `Vec` buffer. Growing a one-element `Vec`
@@ -2203,6 +2212,12 @@ impl GlContext {
             index_matches: 0,
             #[cfg(test)]
             fbo_hydrate_copies: 0,
+            #[cfg(test)]
+            fbo_sync_color_uploads: 0,
+            #[cfg(test)]
+            fbo_sync_depth_uploads: 0,
+            #[cfg(test)]
+            fbo_target_builds: 0,
         })
     }
 
@@ -6199,7 +6214,32 @@ impl GlContext {
                         && (!is_stencil || fbo.stencil == attachment_value)
                 }
             });
-        self.sync_framebuffer(fbo_id);
+        let partial_color_sync = color_index.is_some_and(|index| {
+            let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+                return false;
+            };
+            match (fbo.colors[index], attachment_value) {
+                (Some(old), Some(new)) if old != new => {
+                    self.attachment_dims(&old) == self.attachment_dims(&new)
+                        && self.attachment_color_format(&old) == self.attachment_color_format(&new)
+                }
+                _ => false,
+            }
+        }) && self.framebuffer_target_matches_attachments(fbo_id);
+        if partial_color_sync {
+            if let Some(index) = color_index {
+                let bit = 1u8 << index;
+                if self
+                    .framebuffers
+                    .get(&fbo_id)
+                    .is_some_and(|fbo| fbo.fbo_dirty_mask & bit != 0)
+                {
+                    self.sync_fbo_mask(fbo_id, bit);
+                }
+            }
+        } else {
+            self.sync_framebuffer(fbo_id);
+        }
         if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
             if let Some(index) = color_index {
                 fbo.colors[index] = attachment_value;
@@ -6534,11 +6574,26 @@ impl GlContext {
                 has_stencil,
             )
         });
+        let old_dirty = if reuse {
+            self.framebuffers
+                .get(&id)
+                .map_or(0, |fbo| fbo.fbo_dirty_mask)
+        } else {
+            0
+        };
         let mut target = if reuse {
             let Some(fbo) = self.framebuffers.get_mut(&id) else {
                 return;
             };
             let mut target = core::mem::replace(&mut fbo.target, empty_target());
+            // Pending dirty planes hold newer bytes than their attachments, so keep their
+            // deferred clear value before resetting the clean tile state.
+            if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
+                target.materialize_depth();
+            }
+            if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
+                target.materialize_stencil();
+            }
             target.clean = Default::default();
             target
         } else {
@@ -6555,13 +6610,18 @@ impl GlContext {
                 self.set_error(constants::INVALID_VALUE);
                 return;
             };
+            #[cfg(test)]
+            {
+                self.fbo_target_builds += 1;
+            }
             target
         };
         for (index, attachment) in colors.iter().enumerate() {
             let Some(attachment) = attachment else {
                 continue;
             };
-            if skip_hydrate & (1u8 << index) != 0 {
+            let bit = 1u8 << index;
+            if old_dirty & bit != 0 || skip_hydrate & bit != 0 {
                 continue;
             }
             let zeroed = self.attachment_is_zero(*attachment);
@@ -6643,7 +6703,9 @@ impl GlContext {
                 zero_color_plane(plane);
             }
         }
-        if let Some(depth_buf) = target.depth.as_mut() {
+        if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
+            // The dirty target plane holds newer bytes than the renderbuffer.
+        } else if let Some(depth_buf) = target.depth.as_mut() {
             let skipped = skip_hydrate & FBO_DEPTH_DIRTY_BIT != 0;
             let zeroed = depth.is_some_and(|attachment| self.attachment_is_zero(attachment));
             if !skipped && zeroed {
@@ -6700,7 +6762,9 @@ impl GlContext {
                 }
             }
         }
-        if let Some(stencil_buf) = target.stencil.as_mut() {
+        if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
+            // The dirty target plane holds newer bytes than the renderbuffer.
+        } else if let Some(stencil_buf) = target.stencil.as_mut() {
             let skipped = skip_hydrate & FBO_STENCIL_DIRTY_BIT != 0;
             let zeroed = stencil.is_some_and(|attachment| self.attachment_is_zero(attachment));
             if !skipped {
@@ -6750,6 +6814,9 @@ impl GlContext {
             fbo.attachments_stale = false;
         }
         self.forget_dirty_fbo(id);
+        if old_dirty != 0 {
+            self.mark_fbo_dirty_mask(id, old_dirty);
+        }
         self.adjust_memory(old, new_bytes);
     }
 
@@ -7594,20 +7661,27 @@ impl GlContext {
         if id == 0 {
             return;
         }
+        let state = &self.draw_state;
+        let writes_color = state.color_mask.iter().any(|&mask| mask);
+        let writes_depth = state.depth.test_enabled && state.depth.write_mask;
+        let writes_stencil = state.stencil.enabled
+            && (state.stencil.front.write_mask != 0 || state.stencil.back.write_mask != 0);
         let mut mask = 0u8;
         if let Some(fbo) = self.framebuffers.get(&id) {
-            for slot in fbo.draw_buffers.iter().flatten() {
-                let index = *slot;
-                if index < MAX_MRT_OUTPUTS
-                    && fbo.target.colors.get(index).is_some_and(Option::is_some)
-                {
-                    mask |= 1u8 << index;
+            if writes_color {
+                for slot in fbo.draw_buffers.iter().flatten() {
+                    let index = *slot;
+                    if index < MAX_MRT_OUTPUTS
+                        && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                    {
+                        mask |= 1u8 << index;
+                    }
                 }
             }
-            if fbo.target.depth.is_some() {
+            if writes_depth && fbo.target.depth.is_some() {
                 mask |= FBO_DEPTH_DIRTY_BIT;
             }
-            if fbo.target.stencil.is_some() {
+            if writes_stencil && fbo.target.stencil.is_some() {
                 mask |= FBO_STENCIL_DIRTY_BIT;
             }
         }
@@ -7647,6 +7721,10 @@ impl GlContext {
                     continue;
                 };
                 written[index] = Some(attachment);
+                #[cfg(test)]
+                {
+                    self.fbo_sync_color_uploads += 1;
+                }
                 Self::sync_color_plane_to_attachment(
                     attachment,
                     plane,
@@ -7660,6 +7738,10 @@ impl GlContext {
             if sync_mask & FBO_DEPTH_DIRTY_BIT != 0 {
                 if let Some(depth_buf) = fbo.target.depth.as_ref() {
                     written[MAX_MRT_OUTPUTS] = depth;
+                    #[cfg(test)]
+                    {
+                        self.fbo_sync_depth_uploads += 1;
+                    }
                     Self::sync_depth_plane_to_attachment(
                         depth,
                         depth_buf,
@@ -8074,23 +8156,55 @@ impl GlContext {
     /// Marks every other FBO that shares the written attachment image as stale.
     #[inline(never)]
     fn invalidate_other_fbo_targets(&mut self, writer_id: u32, attachment: Attachment) {
+        let mut cleared_listing = false;
         for (&fbo_id, fbo) in self.framebuffers.iter_mut() {
             if fbo_id == writer_id || fbo.target_evicted {
                 continue;
             }
-            let shared = fbo
-                .colors
-                .iter()
-                .flatten()
-                .any(|a| Self::same_attachment_image(*a, attachment))
-                || fbo
-                    .depth
-                    .is_some_and(|a| Self::same_attachment_image(a, attachment))
-                || fbo
-                    .stencil
-                    .is_some_and(|a| Self::same_attachment_image(a, attachment));
-            if shared {
-                fbo.attachments_stale = true;
+            let mut shared_mask = 0u8;
+            for (index, shared) in fbo.colors.iter().enumerate() {
+                if shared.is_some_and(|a| Self::same_attachment_image(a, attachment)) {
+                    shared_mask |= 1u8 << index;
+                }
+            }
+            if fbo
+                .depth
+                .is_some_and(|a| Self::same_attachment_image(a, attachment))
+            {
+                shared_mask |= FBO_DEPTH_DIRTY_BIT;
+            }
+            if fbo
+                .stencil
+                .is_some_and(|a| Self::same_attachment_image(a, attachment))
+            {
+                shared_mask |= FBO_STENCIL_DIRTY_BIT;
+            }
+            if shared_mask == 0 {
+                continue;
+            }
+            fbo.attachments_stale = true;
+            // The synced image now holds newer pixels than this target's pending copy.
+            if fbo.fbo_dirty_mask & shared_mask != 0 {
+                fbo.fbo_dirty_mask &= !shared_mask;
+                if fbo.dirty_listed && Self::dirty_texture_mask(fbo, fbo.fbo_dirty_mask) == 0 {
+                    fbo.dirty_listed = false;
+                    cleared_listing = true;
+                }
+            }
+        }
+        if cleared_listing {
+            let mut index = 0;
+            while index < self.dirty_fbos.len() {
+                let id = self.dirty_fbos[index];
+                if self
+                    .framebuffers
+                    .get(&id)
+                    .is_some_and(|fbo| !fbo.dirty_listed)
+                {
+                    self.dirty_fbos.swap_remove(index);
+                } else {
+                    index += 1;
+                }
             }
         }
     }
@@ -8510,9 +8624,10 @@ impl GlContext {
             let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
             let stencil_mask = self.stencil_state.front.write_mask;
             let mut dirty_mask = 0u8;
+            let writes_color = color_mask.iter().any(|&channel| channel);
             if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
                 let draw_buffers = fbo.draw_buffers;
-                if mask & constants::COLOR_BUFFER_BIT != 0 {
+                if mask & constants::COLOR_BUFFER_BIT != 0 && writes_color {
                     for index in draw_buffers.into_iter().flatten() {
                         if fbo.target.colors.get(index).is_some_and(Option::is_some) {
                             fbo.target
@@ -8525,14 +8640,14 @@ impl GlContext {
                 }
                 if mask & constants::DEPTH_BUFFER_BIT != 0 {
                     fbo.target.clear_depth(depth, depth_mask, scissor);
-                    if fbo.target.depth.is_some() {
+                    if depth_mask && fbo.target.depth.is_some() {
                         dirty_mask |= FBO_DEPTH_DIRTY_BIT;
                     }
                 }
                 if mask & constants::STENCIL_BUFFER_BIT != 0 {
                     fbo.target
                         .clear_stencil(stencil_value, stencil_mask, scissor);
-                    if fbo.target.stencil.is_some() {
+                    if stencil_mask != 0 && fbo.target.stencil.is_some() {
                         dirty_mask |= FBO_STENCIL_DIRTY_BIT;
                     }
                 }
@@ -8598,6 +8713,7 @@ impl GlContext {
                         fbo.target
                             .clear_color_attachment(index, rgba, mask, scissor);
                         if index < MAX_MRT_OUTPUTS
+                            && mask.iter().any(|&channel| channel)
                             && fbo.target.colors.get(index).is_some_and(Option::is_some)
                         {
                             1u8 << index
@@ -8629,7 +8745,7 @@ impl GlContext {
                 } else {
                     let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
                         fbo.target.clear_depth(depth, mask, scissor);
-                        if fbo.target.depth.is_some() {
+                        if mask && fbo.target.depth.is_some() {
                             FBO_DEPTH_DIRTY_BIT
                         } else {
                             0
@@ -8687,10 +8803,10 @@ impl GlContext {
             if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
                 fbo.target.clear_depth(depth, depth_mask, scissor);
                 fbo.target.clear_stencil(stencil, stencil_mask, scissor);
-                if fbo.target.depth.is_some() {
+                if depth_mask && fbo.target.depth.is_some() {
                     dirty |= FBO_DEPTH_DIRTY_BIT;
                 }
-                if fbo.target.stencil.is_some() {
+                if stencil_mask != 0 && fbo.target.stencil.is_some() {
                     dirty |= FBO_STENCIL_DIRTY_BIT;
                 }
             }
@@ -26694,5 +26810,583 @@ void main(){
             1,
             "immutable storage must keep its fixed level count"
         );
+    }
+
+    const FBO_TEST_VS: &str = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+        void main(){gl_Position=vec4(a_pos,0.0,1.0);}";
+
+    fn fbo_test_texture(ctx: &mut GlContext, fmt: u32, ty: u32) -> u32 {
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            fmt,
+            8,
+            8,
+            constants::RGBA,
+            ty,
+            None,
+        );
+        tex
+    }
+
+    fn fbo_test_target(ctx: &mut GlContext, colors: &[u32]) -> u32 {
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        for (i, &tex) in colors.iter().enumerate() {
+            ctx.framebuffer_texture_2d(
+                constants::FRAMEBUFFER,
+                constants::COLOR_ATTACHMENT0 + i as u32,
+                constants::TEXTURE_2D,
+                tex,
+                0,
+            );
+        }
+        if colors.len() > 1 {
+            let bufs: Vec<u32> = (0..colors.len() as u32)
+                .map(|i| constants::COLOR_ATTACHMENT0 + i)
+                .collect();
+            ctx.draw_buffers(&bufs);
+        }
+        fbo
+    }
+
+    #[test]
+    fn read_only_depth_draw_skips_depth_dirty_and_writeback() {
+        let mut ctx = context(GlApi::WebGl2);
+        let color = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 8, 8);
+        let fbo = fbo_test_target(&mut ctx, &[color]);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+        ctx.use_program(prog);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        ctx.enable(constants::DEPTH_TEST);
+        ctx.depth_func(constants::LESS);
+        ctx.depth_mask(false);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        {
+            let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+            assert_ne!(entry.fbo_dirty_mask & 1, 0, "color draw must be dirty");
+            assert_eq!(
+                entry.fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT,
+                0,
+                "depthMask(false) draw must not mark depth dirty"
+            );
+        }
+        ctx.sync_framebuffer(fbo);
+        assert_eq!(ctx.fbo_sync_color_uploads, 1);
+        assert_eq!(ctx.fbo_sync_depth_uploads, 0);
+        assert!(ctx.renderbuffers.get(&depth).expect("depth rb").zeroed);
+
+        // Negative control: writing depth marks the plane and syncs it back.
+        ctx.depth_mask(true);
+        ctx.clear_depth(1.0);
+        ctx.clear(constants::DEPTH_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_ne!(
+            ctx.framebuffers.get(&fbo).expect("fbo").fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT,
+            0
+        );
+        ctx.sync_framebuffer(fbo);
+        assert_eq!(ctx.fbo_sync_depth_uploads, 1);
+        let rb = ctx.renderbuffers.get(&depth).expect("depth rb");
+        assert!(!rb.zeroed);
+        assert!(rb.data.iter().any(|&byte| byte != 0));
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn clear_write_masks_gate_dirty_planes() {
+        let mut ctx = context(GlApi::WebGl2);
+        let color = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 8, 8);
+        let fbo = fbo_test_target(&mut ctx, &[color]);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        let dirty_mask = |ctx: &GlContext| ctx.framebuffers.get(&fbo).expect("fbo").fbo_dirty_mask;
+
+        ctx.color_mask(false, false, false, false);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        assert_eq!(dirty_mask(&ctx) & 1, 0, "masked-out color clear is a no-op");
+        ctx.depth_mask(false);
+        ctx.clear(constants::DEPTH_BUFFER_BIT);
+        assert_eq!(
+            dirty_mask(&ctx) & FBO_DEPTH_DIRTY_BIT,
+            0,
+            "masked-out depth clear is a no-op"
+        );
+        ctx.color_mask(true, true, true, true);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        assert_ne!(dirty_mask(&ctx) & 1, 0);
+        ctx.depth_mask(true);
+        ctx.clear(constants::DEPTH_BUFFER_BIT);
+        assert_ne!(dirty_mask(&ctx) & FBO_DEPTH_DIRTY_BIT, 0);
+
+        // Negative controls for the `clearBufferfv` paths.
+        ctx.sync_framebuffer(fbo);
+        ctx.color_mask(false, false, false, false);
+        ctx.clear_bufferfv(constants::COLOR, 0, &[1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dirty_mask(&ctx) & 1, 0);
+        ctx.color_mask(true, true, true, true);
+        ctx.clear_bufferfv(constants::COLOR, 0, &[1.0, 0.0, 0.0, 1.0]);
+        assert_ne!(dirty_mask(&ctx) & 1, 0);
+        ctx.sync_framebuffer(fbo);
+        ctx.depth_mask(false);
+        ctx.clear_bufferfv(constants::DEPTH, 0, &[0.25]);
+        assert_eq!(dirty_mask(&ctx) & FBO_DEPTH_DIRTY_BIT, 0);
+        ctx.depth_mask(true);
+        ctx.clear_bufferfv(constants::DEPTH, 0, &[0.25]);
+        assert_ne!(dirty_mask(&ctx) & FBO_DEPTH_DIRTY_BIT, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn deferred_shared_depth_frame_skips_hydration_and_depth_writeback() {
+        let mut ctx = context(GlApi::WebGl2);
+        let albedo = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let normal = fbo_test_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT);
+        let lit = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 8, 8);
+        let g_fbo = fbo_test_target(&mut ctx, &[albedo, normal]);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        let lit_fbo = fbo_test_target(&mut ctx, &[lit]);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        let g_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nlayout(location=0) out vec4 c0;\n\
+             layout(location=1) out vec4 c1;\nvoid main(){c0=vec4(1.0,0.0,0.0,1.0);\
+             c1=vec4(0.0,1.0,0.0,1.0);}",
+        );
+        let light_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nuniform sampler2D t0;\n\
+             uniform sampler2D t1;\nout vec4 c;\n\
+             void main(){c=texture(t0,vec2(0.5))+texture(t1,vec2(0.5));}",
+        );
+        let t0 = ctx.get_uniform_location(light_prog, "t0");
+        let t1 = ctx.get_uniform_location(light_prog, "t1");
+        ctx.use_program(light_prog);
+        ctx.uniform1i(t0, 0);
+        ctx.uniform1i(t1, 1);
+        let copy_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nuniform sampler2D t0;\n\
+             out vec4 c;\nvoid main(){c=texture(t0,vec2(0.5));}",
+        );
+        let ct0 = ctx.get_uniform_location(copy_prog, "t0");
+        ctx.use_program(copy_prog);
+        ctx.uniform1i(ct0, 0);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        let frame = |ctx: &mut GlContext| {
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, g_fbo);
+            ctx.enable(constants::DEPTH_TEST);
+            ctx.depth_func(constants::LESS);
+            ctx.depth_mask(true);
+            ctx.color_mask(true, true, true, true);
+            ctx.clear_color(0.0, 0.0, 0.0, 0.0);
+            ctx.clear_depth(1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
+            ctx.use_program(g_prog);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, lit_fbo);
+            ctx.depth_mask(false);
+            ctx.depth_func(constants::GREATER);
+            ctx.clear_color(0.03, 0.04, 0.07, 1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            ctx.active_texture(constants::TEXTURE0);
+            ctx.bind_texture(constants::TEXTURE_2D, albedo);
+            ctx.active_texture(constants::TEXTURE1);
+            ctx.bind_texture(constants::TEXTURE_2D, normal);
+            ctx.use_program(light_prog);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+            ctx.disable(constants::DEPTH_TEST);
+            ctx.active_texture(constants::TEXTURE0);
+            ctx.bind_texture(constants::TEXTURE_2D, lit);
+            ctx.use_program(copy_prog);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        };
+        let before = (
+            ctx.fbo_hydrate_copies,
+            ctx.fbo_sync_color_uploads,
+            ctx.fbo_sync_depth_uploads,
+            ctx.fbo_target_builds,
+        );
+        for _ in 0..2 {
+            frame(&mut ctx);
+        }
+        assert_eq!(ctx.fbo_hydrate_copies, before.0);
+        assert_eq!(ctx.fbo_sync_color_uploads, before.1 + 6);
+        assert_eq!(ctx.fbo_sync_depth_uploads, before.2);
+        assert_eq!(ctx.fbo_target_builds, before.3);
+        assert_eq!(
+            ctx.framebuffers.get(&lit_fbo).expect("lit").fbo_dirty_mask,
+            0,
+            "read-only depth draw leaves no stale depth dirty bit"
+        );
+        assert_ne!(
+            ctx.framebuffers.get(&g_fbo).expect("g").fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT,
+            0,
+            "the g-buffer depth pass still marks depth dirty"
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn clear_skips_lit_texture_hydration_but_hydrates_shared_depth() {
+        let mut ctx = context(GlApi::WebGl2);
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 8, 8);
+        let g_tex = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let g_fbo = fbo_test_target(&mut ctx, &[g_tex]);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        ctx.clear_depth(0.25);
+        ctx.clear(constants::DEPTH_BUFFER_BIT);
+        ctx.sync_framebuffer(g_fbo);
+        assert!(!ctx.renderbuffers.get(&depth).expect("depth rb").zeroed);
+
+        let lit = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, lit);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            8,
+            8,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&[7u8; 8 * 8 * 4]),
+        );
+        let lit_fbo = fbo_test_target(&mut ctx, &[lit]);
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        ctx.framebuffers
+            .get_mut(&lit_fbo)
+            .expect("lit")
+            .attachments_stale = true;
+        let before = ctx.fbo_hydrate_copies;
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        assert_eq!(
+            ctx.fbo_hydrate_copies,
+            before + 1,
+            "full color clear skips litTex hydration but hydrates the shared depth"
+        );
+        let depth_value = ctx
+            .framebuffers
+            .get(&lit_fbo)
+            .expect("lit")
+            .target
+            .depth
+            .as_ref()
+            .expect("depth plane")[0];
+        assert!(close(depth_value, 0.25), "shared depth was hydrated");
+
+        // Negative control: a scissored clear hydrates the color plane too.
+        ctx.sync_framebuffer(lit_fbo);
+        ctx.framebuffers
+            .get_mut(&lit_fbo)
+            .expect("lit")
+            .attachments_stale = true;
+        ctx.enable(constants::SCISSOR_TEST);
+        ctx.scissor(0, 0, 4, 4);
+        let before = ctx.fbo_hydrate_copies;
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.disable(constants::SCISSOR_TEST);
+        assert_eq!(
+            ctx.fbo_hydrate_copies,
+            before + 2,
+            "scissored clear hydrates both planes"
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn cubemap_face_switch_syncs_only_changed_face_and_keeps_depth_dirty() {
+        let mut ctx = context(GlApi::WebGl2);
+        let cube = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+        let faces = [
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_X,
+        ];
+        for face in faces {
+            ctx.tex_image_2d(
+                face,
+                0,
+                constants::RGBA8,
+                8,
+                8,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                None,
+            );
+        }
+        for face in [
+            constants::TEXTURE_CUBE_MAP_POSITIVE_Y,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_Y,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_Z,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_Z,
+        ] {
+            ctx.tex_image_2d(
+                face,
+                0,
+                constants::RGBA8,
+                8,
+                8,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                None,
+            );
+        }
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 8, 8);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+            cube,
+            0,
+        );
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        let prog = solid_program(&mut ctx, 0.0, 1.0, 0.0, 1.0);
+        ctx.use_program(prog);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        ctx.enable(constants::DEPTH_TEST);
+        ctx.depth_func(constants::LESS);
+        ctx.depth_mask(true);
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear_depth(1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(
+            ctx.framebuffers.get(&fbo).expect("fbo").fbo_dirty_mask,
+            1 | FBO_DEPTH_DIRTY_BIT
+        );
+        let builds = ctx.fbo_target_builds;
+        // Switching faces syncs only the replaced face; depth stays dirty in the target.
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_X,
+            cube,
+            0,
+        );
+        assert_eq!(ctx.fbo_sync_color_uploads, 1);
+        assert_eq!(ctx.fbo_sync_depth_uploads, 0);
+        assert_eq!(ctx.fbo_target_builds, builds);
+        assert_eq!(
+            ctx.framebuffers.get(&fbo).expect("fbo").fbo_dirty_mask,
+            FBO_DEPTH_DIRTY_BIT
+        );
+        let old_face = ctx
+            .textures
+            .get(&cube)
+            .and_then(|tex| tex.copy_rgba8(0, 0))
+            .expect("face readback");
+        assert_eq!(&old_face.2[0..4], &[0, 255, 0, 255]);
+
+        // Negative control: a full sync flushes the preserved depth plane.
+        ctx.sync_framebuffer(fbo);
+        assert_eq!(ctx.fbo_sync_color_uploads, 1);
+        assert_eq!(ctx.fbo_sync_depth_uploads, 1);
+        let rb = ctx.renderbuffers.get(&depth).expect("depth rb");
+        assert!(!rb.zeroed);
+        assert!(close(
+            f32::from_le_bytes([rb.data[0], rb.data[1], rb.data[2], rb.data[3]]),
+            0.5
+        ));
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn shared_texture_sync_discards_older_dirty_plane() {
+        let mut ctx = context(GlApi::WebGl2);
+        let tex = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let fbo_a = fbo_test_target(&mut ctx, &[tex]);
+        let fbo_b = fbo_test_target(&mut ctx, &[tex]);
+        let red = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+        let green = solid_program(&mut ctx, 0.0, 1.0, 0.0, 1.0);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        ctx.disable(constants::DEPTH_TEST);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo_a);
+        ctx.use_program(red);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo_b);
+        ctx.use_program(green);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo_b);
+        let a = ctx.framebuffers.get(&fbo_a).expect("fbo a");
+        assert!(a.attachments_stale);
+        assert_eq!(a.fbo_dirty_mask & 1, 0, "older shared dirty bit is dropped");
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo_a);
+        assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![0, 255, 0, 255]);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn refresh_preserves_dirty_planes_and_hydrates_clean_ones() {
+        let mut ctx = context(GlApi::WebGl2);
+        let tex = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
+        let fbo = fbo_test_target(&mut ctx, &[tex]);
+        let red = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        ctx.disable(constants::DEPTH_TEST);
+        ctx.use_program(red);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        let before = ctx.fbo_hydrate_copies;
+        ctx.framebuffers
+            .get_mut(&fbo)
+            .expect("fbo")
+            .attachments_stale = true;
+        ctx.ensure_fbo_hydrated(fbo);
+        assert_eq!(
+            ctx.fbo_hydrate_copies, before,
+            "a dirty plane holds newer pixels than its attachment"
+        );
+        assert_ne!(
+            ctx.framebuffers.get(&fbo).expect("fbo").fbo_dirty_mask & 1,
+            0
+        );
+        ctx.sync_framebuffer(fbo);
+        assert_eq!(ctx.fbo_sync_color_uploads, 1);
+        let pixels = ctx
+            .textures
+            .get(&tex)
+            .and_then(|texture| texture.copy_rgba8(0, 0))
+            .expect("texture readback");
+        assert_eq!(&pixels.2[0..4], &[255, 0, 0, 255]);
+
+        // Negative control: a clean stale plane hydrates from its attachment.
+        ctx.framebuffers
+            .get_mut(&fbo)
+            .expect("fbo")
+            .attachments_stale = true;
+        let before = ctx.fbo_hydrate_copies;
+        ctx.ensure_fbo_hydrated(fbo);
+        assert_eq!(ctx.fbo_hydrate_copies, before + 1);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    #[test]
+    fn bloom_chain_has_no_redundant_uploads_or_hydration() {
+        let mut ctx = context(GlApi::WebGl2);
+        let textures: Vec<u32> = (0..7)
+            .map(|_| fbo_test_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT))
+            .collect();
+        let fbos: Vec<u32> = textures
+            .iter()
+            .map(|&tex| fbo_test_target(&mut ctx, &[tex]))
+            .collect();
+        let sample_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nuniform sampler2D t0;\n\
+             out vec4 c;\nvoid main(){c=texture(t0,vec2(0.5));}",
+        );
+        let st0 = ctx.get_uniform_location(sample_prog, "t0");
+        ctx.use_program(sample_prog);
+        ctx.uniform1i(st0, 0);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        let draw_sample = |ctx: &mut GlContext, tex: u32| {
+            ctx.active_texture(constants::TEXTURE0);
+            ctx.bind_texture(constants::TEXTURE_2D, tex);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        };
+        let bloom_frame = |ctx: &mut GlContext| {
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, fbos[0]);
+            ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+            for i in 1..7 {
+                ctx.bind_framebuffer(constants::FRAMEBUFFER, fbos[i]);
+                ctx.clear(constants::COLOR_BUFFER_BIT);
+                draw_sample(ctx, textures[i - 1]);
+            }
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+            draw_sample(ctx, textures[6]);
+        };
+        for _ in 0..2 {
+            let before = (
+                ctx.fbo_hydrate_copies,
+                ctx.fbo_sync_color_uploads,
+                ctx.fbo_target_builds,
+            );
+            bloom_frame(&mut ctx);
+            assert_eq!(ctx.fbo_hydrate_copies, before.0);
+            assert_eq!(ctx.fbo_sync_color_uploads, before.1 + 7);
+            assert_eq!(ctx.fbo_target_builds, before.2);
+        }
+        // Sampling an already-synced attachment uploads nothing.
+        let uploads = ctx.fbo_sync_color_uploads;
+        draw_sample(&mut ctx, textures[6]);
+        assert_eq!(ctx.fbo_sync_color_uploads, uploads);
+        // Negative control: modifying one target uploads only that attachment.
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbos[3]);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        draw_sample(&mut ctx, textures[3]);
+        assert_eq!(ctx.fbo_sync_color_uploads, uploads + 1);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 }
