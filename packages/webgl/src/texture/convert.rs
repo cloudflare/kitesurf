@@ -1,0 +1,999 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+
+/// Nearest mip index for `lod`, matching the non-blending arm of `sample_levels_quad`.
+#[inline(always)]
+pub(super) fn nearest_level(lod: f32, max: usize) -> usize {
+    if !lod.is_finite() || lod <= 0.0 {
+        return 0;
+    }
+    // `round` ties away from zero; on `l >= 0` the trunc form is exact and stays inline.
+    let l = lod.min(max as f32);
+    let t = l.trunc();
+    ((t + if l - t >= 0.5 { 1.0 } else { 0.0 }) as usize).min(max)
+}
+
+/// The `(lo, hi, frac)` pair this sampler blends at `lod`; `hi == lo` when it samples one
+/// level only (nearest mips, a magnified quad, or a LOD at the last level).
+#[inline(always)]
+pub(super) fn mip_levels(lod: f32, mip: MipFilterMode, max: usize) -> (usize, usize, f32) {
+    match mip {
+        MipFilterMode::None => (0, 0, 0.0),
+        MipFilterMode::Nearest => {
+            let index = nearest_level(lod, max);
+            (index, index, 0.0)
+        }
+        MipFilterMode::Linear if !lod.is_finite() || lod <= 0.0 => (0, 0, 0.0),
+        MipFilterMode::Linear => {
+            let l = lod.min(max as f32);
+            let lo = (l.floor() as usize).min(max);
+            (lo, (lo + 1).min(max), l - lo as f32)
+        }
+    }
+}
+
+/// Selects a level only when the existing sampler does not perform a mip blend.
+#[inline(always)]
+pub(super) fn batch_level(lod: f32, mip: MipFilterMode, max: usize) -> Option<usize> {
+    let (lo, hi, _) = mip_levels(lod, mip, max);
+    if lo == hi {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+pub(super) fn opaque_black() -> [Lane4; 4] {
+    [
+        Lane4::zero(),
+        Lane4::zero(),
+        Lane4::zero(),
+        Lane4::splat_f32(1.0),
+    ]
+}
+
+pub(super) fn lanes_from(c: [[f32; 4]; 4]) -> [Lane4; 4] {
+    [
+        Lane4::from_f32s(c[0][0], c[0][1], c[0][2], c[0][3]),
+        Lane4::from_f32s(c[1][0], c[1][1], c[1][2], c[1][3]),
+        Lane4::from_f32s(c[2][0], c[2][1], c[2][2], c[2][3]),
+        Lane4::from_f32s(c[3][0], c[3][1], c[3][2], c[3][3]),
+    ]
+}
+
+/// Per-lane `max(du^2 + dv^2)` of the texel-space UV gradient of one 2x2 quad.
+pub(super) fn quad_rho(u: [f32; 4], v: [f32; 4], width: u32, height: u32) -> [f32; 4] {
+    let w = width as f32;
+    let h = height as f32;
+    // Lane order matches `Lane4::dfdx` (`[TR-TL, TR-TL, BR-BL, BR-BL]`) and
+    // `Lane4::dfdy` (`[TL-BL, TR-BR, TL-BL, TR-BR]`); squared magnitude ignores sign.
+    let dux_top = (u[1] - u[0]) * w;
+    let dux_bot = (u[3] - u[2]) * w;
+    let dvx_top = (v[1] - v[0]) * h;
+    let dvx_bot = (v[3] - v[2]) * h;
+    let duy_left = (u[2] - u[0]) * w;
+    let duy_right = (u[3] - u[1]) * w;
+    let dvy_left = (v[2] - v[0]) * h;
+    let dvy_right = (v[3] - v[1]) * h;
+    let rho_x_top = dux_top * dux_top + dvx_top * dvx_top;
+    let rho_x_bot = dux_bot * dux_bot + dvx_bot * dvx_bot;
+    let rho_y_left = duy_left * duy_left + dvy_left * dvy_left;
+    let rho_y_right = duy_right * duy_right + dvy_right * dvy_right;
+    [
+        rho_x_top.max(rho_y_left),
+        rho_x_top.max(rho_y_right),
+        rho_x_bot.max(rho_y_left),
+        rho_x_bot.max(rho_y_right),
+    ]
+}
+
+/// `0.5 * log2(max(du/dx^2 + dv/dx^2, du/dy^2 + dv/dy^2))` in texel units.
+pub(super) fn quad_lod(u: Lane4, v: Lane4, width: u32, height: u32) -> Lane4 {
+    let rho = quad_rho(u.to_f32s(), v.to_f32s(), width, height);
+    Lane4::from_f32s(rho[0], rho[1], rho[2], rho[3])
+        .log2()
+        .mul(Lane4::splat_f32(0.5))
+}
+
+/// Scalar port of the `Lane4::log2` polynomial (exponent extraction plus the same atanh
+/// series) so `quad_lod_uniform` matches the vector lanes on positive finite rho without
+/// a libm `log2f` call. It does not reproduce `Lane4::log2`'s IEEE results for zero,
+/// negative, infinite or NaN input; callers pass a finite rho, and zero clamps to -126.
+#[inline(always)]
+pub(super) fn fast_log2_f32(x: f32) -> f32 {
+    // Positive floats sort by bit pattern, so the integer max clamps zero, negatives and
+    // denormals to `MIN_POSITIVE`; this scalar copy has no `Lane4::log2` IEEE fixups.
+    let bits = x.max(f32::MIN_POSITIVE).to_bits();
+    let bits = bits.max(f32::MIN_POSITIVE.to_bits());
+    let mut e = (bits >> 23) as i32 as f32 - 127.0;
+    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    // Keep the mantissa in `[sqrt(0.5), sqrt(2)]` so the atanh series converges fast.
+    let big = (m > core::f32::consts::SQRT_2) as u32 as f32;
+    m *= 1.0 - 0.5 * big;
+    e += big;
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let mut p = 1.0 / 7.0;
+    p = p * t2 + 1.0 / 5.0;
+    p = p * t2 + 1.0 / 3.0;
+    p = p * t2 + 1.0;
+    e + (2.0 * t) * p * core::f32::consts::LOG2_E
+}
+
+/// The two texel-space `rho` terms of one 2x2 quad, as `quad_lod_uniform` reduces them.
+#[inline(always)]
+pub(super) fn quad_rho_terms(u: Lane4, v: Lane4, width: Lane4, height: Lane4) -> (Lane4, Lane4) {
+    let dux = u.dfdx().mul(width);
+    let duy = u.dfdy().mul(width);
+    let dvx = v.dfdx().mul(height);
+    let dvy = v.dfdy().mul(height);
+    let rho_x = dux.mul(dux).add(dvx.mul(dvx));
+    let rho_y = duy.mul(duy).add(dvy.mul(dvy));
+    (rho_x, rho_y)
+}
+
+/// Largest texel-space `rho` of one 2x2 quad with pre-splatted axis sizes.
+#[inline(always)]
+pub(super) fn quad_rho_sq_scaled(u: Lane4, v: Lane4, width: Lane4, height: Lane4) -> f32 {
+    let (rho_x, rho_y) = quad_rho_terms(u, v, width, height);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        // Lanes 0/2 of `rho_x` and 0/1 of `rho_y` are the four rho terms.
+        let terms = Lane4(i32x4_shuffle::<0, 2, 4, 5>(rho_x.0, rho_y.0));
+        let pair = Lane4(i32x4_shuffle::<1, 0, 3, 2>(terms.0, terms.0));
+        let m = terms.max(pair);
+        let m2 = Lane4(i32x4_shuffle::<2, 3, 0, 1>(m.0, m.0));
+        f32x4_extract_lane::<0>(m.max(m2).0)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        // Lanes 0/2 of `rho_x` and 0/1 of `rho_y` are the four rho terms; the same
+        // `f32::max` reduction keeps NaN handling identical to the scalar form.
+        let rx = rho_x.to_f32s();
+        let ry = rho_y.to_f32s();
+        rx[0].max(rx[2]).max(ry[0]).max(ry[1])
+    }
+}
+
+/// Largest texel-space `rho` of one 2x2 quad, the scalar reduction `quad_lod_uniform` uses.
+#[inline(always)]
+pub(super) fn quad_rho_sq(u: Lane4, v: Lane4, width: u32, height: u32) -> f32 {
+    quad_rho_sq_scaled(
+        u,
+        v,
+        Lane4::splat_f32(width as f32),
+        Lane4::splat_f32(height as f32),
+    )
+}
+
+/// One LOD for the whole 2x2 quad: `0.5 * log2` of the largest texel-space rho in it.
+#[inline(always)]
+pub(super) fn quad_lod_uniform(u: Lane4, v: Lane4, width: u32, height: u32) -> f32 {
+    // One scalar log2 replaces the four vector lanes; `clamp_lod` bounds the result.
+    fast_log2_f32(quad_rho_sq(u, v, width, height)) * 0.5
+}
+
+pub(super) fn mip_dim(base: u32, level: u32) -> u32 {
+    if base == 0 {
+        0
+    } else {
+        (base >> level.min(31)).max(1)
+    }
+}
+
+/// `floor(log2(max_dim)) + 1`: the most mip levels a `max_dim`-sized image may declare.
+pub(super) fn max_mip_levels(max_dim: u32) -> usize {
+    if max_dim == 0 {
+        return 1;
+    }
+    (u32::BITS - max_dim.leading_zeros()) as usize
+}
+
+pub(super) fn zeroed_texels(width: u32, height: u32, is_float: bool) -> TexelData {
+    zeroed_texels_depth(width, height, 1, is_float)
+}
+
+/// Levels with fewer texels stay in expanded `U8`/`F32` storage so the hot, L2-resident
+/// samplers keep their zero-trap kernels and never pay a per-texel unpack branch.
+pub(super) const PACK_MIN_TEXELS: usize = 262_144;
+
+/// Zeroed payload in the compact variant `format` packs into, matching `pack_decoded`.
+pub(super) fn zeroed_for_format(
+    width: u32,
+    height: u32,
+    depth: u32,
+    format: TexFormat,
+) -> TexelData {
+    let texels = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(depth.max(1) as usize);
+    if format.is_depth() {
+        return TexelData::Depth(vec![0.0; texels]);
+    }
+    if format == TexFormat::Rgba16F {
+        return TexelData::F16(vec![0; texels * 4]);
+    }
+    if format.is_float() || format.is_integer() {
+        return TexelData::F32(vec![0.0; texels * 4]);
+    }
+    if texels >= PACK_MIN_TEXELS {
+        match format {
+            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => {
+                return TexelData::R8(vec![0; texels]);
+            }
+            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => {
+                return TexelData::Rg8(vec![0; texels * 2]);
+            }
+            TexFormat::Rgb8 | TexFormat::Srgb8 => {
+                return TexelData::Rgb8(vec![0; texels * 3 + 1]);
+            }
+            _ => {}
+        }
+    }
+    TexelData::U8(vec![0; texels * 4])
+}
+
+/// Stored bytes one level of `format` holds, matching `zeroed_for_format` and `pack_decoded`.
+pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
+    if format.is_depth() {
+        return texels.saturating_mul(4);
+    }
+    if format == TexFormat::Rgba16F {
+        return texels.saturating_mul(8);
+    }
+    if format.is_float() || format.is_integer() {
+        return texels.saturating_mul(16);
+    }
+    if texels >= PACK_MIN_TEXELS {
+        match format {
+            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => return texels,
+            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => return texels.saturating_mul(2),
+            TexFormat::Rgb8 | TexFormat::Srgb8 => {
+                return texels.saturating_mul(3).saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    texels.saturating_mul(4)
+}
+
+/// Packs one large opaque diffuse level to RGB565, or `None` when it stays expanded.
+#[inline(never)]
+pub(super) fn pack_rgb565_level(level: &MipLevel) -> Option<Vec<u16>> {
+    match &level.data {
+        TexelData::U8(d) if all_opaque(d) && !is_likely_normal_map(d) => {
+            let mut out = Vec::with_capacity(d.len() / 4);
+            for px in d.chunks_exact(4) {
+                out.push(pack565(px[0], px[1], px[2]));
+            }
+            Some(out)
+        }
+        TexelData::Rgb8(d) if !is_likely_normal_map_rgb8(d) => {
+            let mut out = Vec::with_capacity(d.len() / 3);
+            for px in d.chunks_exact(3) {
+                out.push(pack565(px[0], px[1], px[2]));
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// True when every texel of `bytes` has `alpha == 255`.
+pub(super) fn all_opaque(bytes: &[u8]) -> bool {
+    bytes.chunks_exact(4).all(|px| px[3] == 255)
+}
+
+/// Packs a decoded RGBA payload into the compact variant its format keeps. Only applies when
+/// the decoded channels already match the variant, so every read expands bit-exactly.
+pub(super) fn pack_decoded(
+    data: TexelData,
+    format: TexFormat,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> TexelData {
+    let texels = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(depth.max(1) as usize);
+    if texels == 0 {
+        return data;
+    }
+    if format.is_depth() {
+        let TexelData::F32(d) = &data else {
+            return data;
+        };
+        if d.len() < texels * 4
+            || !d
+                .chunks_exact(4)
+                .all(|px| px[0] == px[1] && px[0] == px[2] && px[3] == 1.0)
+        {
+            return data;
+        }
+        return TexelData::Depth(d.chunks_exact(4).map(|px| px[0]).collect());
+    }
+    if texels < PACK_MIN_TEXELS {
+        return data;
+    }
+    let TexelData::U8(d) = &data else { return data };
+    match format {
+        TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => {
+            let packed = match format {
+                TexFormat::Alpha8 => d
+                    .chunks_exact(4)
+                    .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
+                TexFormat::Luminance8 => d
+                    .chunks_exact(4)
+                    .all(|px| px[0] == px[1] && px[0] == px[2] && px[3] == 255),
+                _ => d
+                    .chunks_exact(4)
+                    .all(|px| px[1] == 0 && px[2] == 0 && px[3] == 255),
+            };
+            if !packed {
+                return data;
+            }
+            let channel = if format == TexFormat::Alpha8 { 3 } else { 0 };
+            TexelData::R8(d.chunks_exact(4).map(|px| px[channel]).collect())
+        }
+        TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => {
+            let packed = if format == TexFormat::LuminanceAlpha8 {
+                d.chunks_exact(4).all(|px| px[0] == px[1] && px[0] == px[2])
+            } else {
+                d.chunks_exact(4).all(|px| px[2] == 0 && px[3] == 255)
+            };
+            if !packed {
+                return data;
+            }
+            let mut out = Vec::with_capacity(texels * 2);
+            let luminance_alpha = format == TexFormat::LuminanceAlpha8;
+            for px in d.chunks_exact(4) {
+                if luminance_alpha {
+                    out.extend_from_slice(&[px[0], px[3]]);
+                } else {
+                    out.extend_from_slice(&[px[0], px[1]]);
+                }
+            }
+            TexelData::Rg8(out)
+        }
+        TexFormat::Rgb8 | TexFormat::Srgb8 | TexFormat::Rgba8 | TexFormat::Srgb8Alpha8 => {
+            // An `Rgb8` source expands alpha to 255; an RGBA source must be verified opaque.
+            if !all_opaque(d) {
+                return data;
+            }
+            let mut out = Vec::with_capacity(texels * 3 + 1);
+            for px in d.chunks_exact(4) {
+                out.extend_from_slice(&px[..3]);
+            }
+            out.push(0);
+            TexelData::Rgb8(out)
+        }
+        _ => data,
+    }
+}
+
+/// Zeroed RGBA storage for `depth` images of `width x height`.
+pub(super) fn zeroed_texels_depth(
+    width: u32,
+    height: u32,
+    depth: u32,
+    is_float: bool,
+) -> TexelData {
+    let count = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(depth.max(1) as usize)
+        .saturating_mul(4);
+    if is_float {
+        TexelData::F32(vec![0.0; count])
+    } else {
+        TexelData::U8(vec![0; count])
+    }
+}
+
+/// Reserves the slots below `level` as empty levels: a `texImage2D` at level > 0 leaves every
+/// lower level undefined, so the chain stays incomplete and allocates no texel bytes.
+pub(super) fn ensure_levels(levels: &mut Vec<MipLevel>, level: usize) {
+    while levels.len() < level {
+        levels.push(MipLevel::empty());
+    }
+}
+
+pub(super) fn aligned_stride(row_bytes: usize, alignment: usize) -> usize {
+    let a = alignment.max(1);
+    row_bytes.div_ceil(a) * a
+}
+
+/// Reciprocal of the 8-bit texel range, shared by every U8 normalization site.
+pub(super) const INV_255: f32 = 1.0 / 255.0;
+
+/// Reciprocal of the fixed-point bilinear scale: one texel step is `256 * 256` units.
+pub(super) const INV_255_65536: f32 = 1.0 / (255.0 * 65536.0);
+
+/// Exact IEEE sRGB-to-linear decode for every 8-bit code, indexed by the raw byte.
+#[rustfmt::skip]
+#[allow(clippy::excessive_precision)]
+pub(super) const SRGB_TO_LINEAR: [f32; 256] = [
+    0f32, 0.000303526984f32, 0.000607053967f32, 0.000910580951f32,
+    0.00121410793f32, 0.00151763492f32, 0.0018211619f32, 0.00212468888f32,
+    0.00242821587f32, 0.00273174285f32, 0.00303526984f32, 0.00334653576f32,
+    0.00367650732f32, 0.00402471702f32, 0.00439144204f32, 0.00477695348f32,
+    0.0051815167f32, 0.00560539162f32, 0.00604883302f32, 0.00651209079f32,
+    0.00699541019f32, 0.00749903204f32, 0.00802319299f32, 0.00856812562f32,
+    0.0091340587f32, 0.00972121732f32, 0.010329823f32, 0.010960094f32,
+    0.0116122452f32, 0.0122864884f32, 0.0129830323f32, 0.013702083f32,
+    0.0144438436f32, 0.0152085144f32, 0.0159962934f32, 0.0168073758f32,
+    0.0176419545f32, 0.0185002201f32, 0.019382361f32, 0.0202885631f32,
+    0.0212190104f32, 0.0221738848f32, 0.0231533662f32, 0.0241576324f32,
+    0.0251868596f32, 0.0262412219f32, 0.0273208916f32, 0.0284260395f32,
+    0.0295568344f32, 0.0307134437f32, 0.0318960331f32, 0.0331047666f32,
+    0.0343398068f32, 0.0356013149f32, 0.0368894504f32, 0.0382043716f32,
+    0.0395462353f32, 0.0409151969f32, 0.0423114106f32, 0.0437350293f32,
+    0.0451862044f32, 0.0466650863f32, 0.0481718242f32, 0.049706566f32,
+    0.0512694584f32, 0.052860647f32, 0.0544802764f32, 0.05612849f32,
+    0.0578054302f32, 0.0595112382f32, 0.0612460542f32, 0.0630100177f32,
+    0.0648032667f32, 0.0666259386f32, 0.0684781698f32, 0.0703600957f32,
+    0.0722718507f32, 0.0742135684f32, 0.0761853815f32, 0.0781874218f32,
+    0.0802198203f32, 0.0822827071f32, 0.0843762115f32, 0.086500462f32,
+    0.0886555863f32, 0.0908417112f32, 0.0930589628f32, 0.0953074666f32,
+    0.0975873471f32, 0.0998987282f32, 0.102241733f32, 0.104616484f32,
+    0.107023103f32, 0.109461711f32, 0.111932428f32, 0.114435374f32,
+    0.116970668f32, 0.119538428f32, 0.122138772f32, 0.124771818f32,
+    0.12743768f32, 0.130136477f32, 0.132868322f32, 0.13563333f32,
+    0.138431615f32, 0.141263291f32, 0.144128471f32, 0.147027266f32,
+    0.14995979f32, 0.152926152f32, 0.155926464f32, 0.158960835f32,
+    0.162029376f32, 0.165132195f32, 0.1682694f32, 0.171441101f32,
+    0.174647404f32, 0.177888416f32, 0.181164244f32, 0.184474995f32,
+    0.187820772f32, 0.191201683f32, 0.19461783f32, 0.19806932f32,
+    0.201556254f32, 0.205078736f32, 0.20863687f32, 0.212230757f32,
+    0.2158605f32, 0.2195262f32, 0.223227957f32, 0.226965874f32,
+    0.230740049f32, 0.234550582f32, 0.238397574f32, 0.242281122f32,
+    0.246201327f32, 0.250158285f32, 0.254152094f32, 0.258182853f32,
+    0.262250658f32, 0.266355605f32, 0.270497791f32, 0.274677312f32,
+    0.278894263f32, 0.28314874f32, 0.287440838f32, 0.29177065f32,
+    0.296138271f32, 0.300543794f32, 0.304987314f32, 0.309468923f32,
+    0.313988713f32, 0.318546778f32, 0.323143209f32, 0.327778098f32,
+    0.332451536f32, 0.337163615f32, 0.341914425f32, 0.346704056f32,
+    0.3515326f32, 0.356400144f32, 0.36130678f32, 0.366252596f32,
+    0.37123768f32, 0.376262123f32, 0.381326011f32, 0.386429434f32,
+    0.391572478f32, 0.396755231f32, 0.40197778f32, 0.407240212f32,
+    0.412542613f32, 0.417885071f32, 0.42326767f32, 0.428690497f32,
+    0.434153636f32, 0.439657174f32, 0.445201195f32, 0.450785783f32,
+    0.456411023f32, 0.462077f32, 0.467783796f32, 0.473531496f32,
+    0.479320183f32, 0.48514994f32, 0.49102085f32, 0.496932995f32,
+    0.502886458f32, 0.508881321f32, 0.514917665f32, 0.520995573f32,
+    0.527115126f32, 0.533276404f32, 0.539479489f32, 0.545724461f32,
+    0.552011402f32, 0.55834039f32, 0.564711506f32, 0.571124829f32,
+    0.57758044f32, 0.584078418f32, 0.590618841f32, 0.597201788f32,
+    0.603827339f32, 0.610495571f32, 0.617206562f32, 0.623960392f32,
+    0.630757136f32, 0.637596874f32, 0.644479682f32, 0.651405637f32,
+    0.658374817f32, 0.665387298f32, 0.672443157f32, 0.67954247f32,
+    0.686685312f32, 0.693871761f32, 0.701101892f32, 0.70837578f32,
+    0.715693501f32, 0.723055129f32, 0.73046074f32, 0.737910409f32,
+    0.74540421f32, 0.752942217f32, 0.760524505f32, 0.768151147f32,
+    0.775822218f32, 0.783537792f32, 0.79129794f32, 0.799102738f32,
+    0.806952258f32, 0.814846572f32, 0.822785754f32, 0.830769877f32,
+    0.838799012f32, 0.846873232f32, 0.854992608f32, 0.863157213f32,
+    0.871367119f32, 0.879622397f32, 0.887923118f32, 0.896269353f32,
+    0.904661174f32, 0.913098652f32, 0.921581856f32, 0.930110858f32,
+    0.938685728f32, 0.947306537f32, 0.955973353f32, 0.964686248f32,
+    0.97344529f32, 0.98225055f32, 0.991102097f32, 1f32,
+];
+
+/// Round-half-away-from-zero for non-negative finite values, matching `f32::round` without
+/// the `roundf` call; values at or below zero round to zero.
+#[inline(always)]
+pub(super) fn round_nonneg(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let t = x.trunc();
+    t + if x - t >= 0.5 { 1.0 } else { 0.0 }
+}
+
+/// Quantizes one filtered channel to the nearest sRGB code and decodes it through the LUT.
+/// The clamp bounds the product to `0..=255` (NaN stays NaN), so the signed cast is exact
+/// and costs the 6-op `fptosi` rather than the 13-op unsigned `fptoui` on wasm.
+#[inline(always)]
+pub(super) fn srgb_channel(c: f32) -> f32 {
+    let code = round_nonneg(c.clamp(0.0, 1.0) * 255.0) as i32;
+    SRGB_TO_LINEAR[code.clamp(0, 255) as usize]
+}
+
+/// Decodes the RGB channels of a sampled sRGB texel; alpha stays linear.
+pub(super) fn srgb_rgba(c: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_channel(c[0]),
+        srgb_channel(c[1]),
+        srgb_channel(c[2]),
+        c[3],
+    ]
+}
+
+/// Decodes one RGBA8 sRGB texel to linear RGBA lanes: RGB through the LUT, alpha linear.
+#[inline(always)]
+pub(super) fn srgb_u8_to_lane4(px: [u8; 4]) -> Lane4 {
+    Lane4::from_f32s(
+        SRGB_TO_LINEAR[px[0] as usize],
+        SRGB_TO_LINEAR[px[1] as usize],
+        SRGB_TO_LINEAR[px[2] as usize],
+        px[3] as f32 * INV_255,
+    )
+}
+
+pub(super) fn to_u8(v: f32) -> u8 {
+    round_nonneg(v.clamp(0.0, 1.0) * 255.0) as u8
+}
+
+pub(super) fn from_u8(b: u8) -> f32 {
+    b as f32 * INV_255
+}
+
+/// RGB565 pack: five red bits, six green, five blue, rounded to nearest.
+pub(super) fn pack565(r: u8, g: u8, b: u8) -> u16 {
+    let r5 = (r as u32 * 31 + 127) / 255;
+    let g6 = (g as u32 * 63 + 127) / 255;
+    let b5 = (b as u32 * 31 + 127) / 255;
+    ((r5 << 11) | (g6 << 5) | b5) as u16
+}
+
+/// Expands a 565 field to 8 bits by bit replication, the usual hardware behaviour.
+pub(super) fn expand565_r(v: u16) -> u8 {
+    let r = ((v >> 11) & 0x1f) as u8;
+    (r << 3) | (r >> 2)
+}
+
+pub(super) fn expand565_g(v: u16) -> u8 {
+    let g = ((v >> 5) & 0x3f) as u8;
+    (g << 2) | (g >> 4)
+}
+
+pub(super) fn expand565_b(v: u16) -> u8 {
+    let b = (v & 0x1f) as u8;
+    (b << 3) | (b >> 2)
+}
+
+/// True when a tangent-space normal map's blue channel dominates: at least 92% of sampled
+/// pixels have `b >= 128` and the mean blue is at least 195. Packing one to RGB565 would
+/// colour the dimple rims, so the caller keeps it lossless instead.
+pub(super) fn is_likely_normal_map(rgba: &[u8]) -> bool {
+    normal_map_stats(rgba.chunks_exact(4).map(|px| (px[0], px[1], px[2])))
+}
+
+/// `is_likely_normal_map` for an opaque `Rgb8` payload with no alpha byte.
+pub(super) fn is_likely_normal_map_rgb8(rgb: &[u8]) -> bool {
+    normal_map_stats(rgb.chunks_exact(3).map(|px| (px[0], px[1], px[2])))
+}
+
+/// Shared blue-dominance test over every 16th pixel, so a 4K normal map is cheap to judge.
+pub(super) fn normal_map_stats(pixels: impl Iterator<Item = (u8, u8, u8)>) -> bool {
+    let (mut sampled, mut blue_high, mut blue_sum) = (0usize, 0usize, 0u64);
+    for (i, (_, _, b)) in pixels.enumerate() {
+        if i % 16 != 0 {
+            continue;
+        }
+        sampled += 1;
+        if b >= 128 {
+            blue_high += 1;
+        }
+        blue_sum += u64::from(b);
+    }
+    if sampled == 0 {
+        return false;
+    }
+    let high_ratio = blue_high * 100 >= sampled * 92;
+    let mean_blue = blue_sum / sampled as u64;
+    high_ratio && mean_blue >= 195
+}
+
+/// Encodes one top-down RGBA plane into an existing bottom-up F16 level in place.
+#[inline(never)]
+pub(super) fn encode_f16_flipped(dst: &mut [u16], rgba: &[f32], w: usize, h: usize) {
+    let row_floats = w * 4;
+    if row_floats == 0 || h == 0 {
+        return;
+    }
+    let count = row_floats * h;
+    let src = &rgba[..count];
+    let dst = &mut dst[..count];
+    for (dst_row, src_row) in dst
+        .chunks_exact_mut(row_floats)
+        .zip(src.chunks_exact(row_floats).rev())
+    {
+        encode_f16_row(dst_row, src_row);
+    }
+}
+
+/// Cold fallback for a row block with a subnormal, overflow, infinity or NaN lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+pub(super) fn encode_f16_row_slow_block(dst: &mut [u16], src: &[f32]) {
+    for (out_chunk, in_chunk) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        let h4 = f32_to_f16_x4([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
+        out_chunk.copy_from_slice(&h4);
+    }
+}
+
+/// Encodes one RGBA row into half floats, four pixels per step on wasm32 SIMD128.
+#[inline(always)]
+pub(super) fn encode_f16_row(dst: &mut [u16], src: &[f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let mut src_chunks = src.chunks_exact(16);
+        let mut dst_chunks = dst.chunks_exact_mut(16);
+        let zero = i32x4_splat(0);
+        let abs_mask = i32x4_splat(0x7fff_ffff);
+        for (out_chunk, in_chunk) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+            let p0 = f32x4(in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]);
+            let a0 = v128_and(p0, abs_mask);
+            let n0 = f16_fast_normal_mask(a0);
+            let mut valid = v128_or(n0, i32x4_eq(a0, zero));
+            let h0 = f32_bits_to_f16_fast_lanes(p0, a0, n0);
+            let p1 = f32x4(in_chunk[4], in_chunk[5], in_chunk[6], in_chunk[7]);
+            let a1 = v128_and(p1, abs_mask);
+            let n1 = f16_fast_normal_mask(a1);
+            valid = v128_and(valid, v128_or(n1, i32x4_eq(a1, zero)));
+            let h1 = f32_bits_to_f16_fast_lanes(p1, a1, n1);
+            let p2 = f32x4(in_chunk[8], in_chunk[9], in_chunk[10], in_chunk[11]);
+            let a2 = v128_and(p2, abs_mask);
+            let n2 = f16_fast_normal_mask(a2);
+            valid = v128_and(valid, v128_or(n2, i32x4_eq(a2, zero)));
+            let h2 = f32_bits_to_f16_fast_lanes(p2, a2, n2);
+            let p3 = f32x4(in_chunk[12], in_chunk[13], in_chunk[14], in_chunk[15]);
+            let a3 = v128_and(p3, abs_mask);
+            let n3 = f16_fast_normal_mask(a3);
+            valid = v128_and(valid, v128_or(n3, i32x4_eq(a3, zero)));
+            let h3 = f32_bits_to_f16_fast_lanes(p3, a3, n3);
+            if i8x16_bitmask(valid) == 0xffff {
+                let (lo_dst, hi_dst) = out_chunk.split_at_mut(8);
+                store_u16x8(lo_dst, u16x8_narrow_i32x4(h0, h1));
+                store_u16x8(hi_dst, u16x8_narrow_i32x4(h2, h3));
+            } else {
+                encode_f16_row_slow_block(out_chunk, in_chunk);
+            }
+        }
+        let rem_src = src_chunks.remainder();
+        let rem_dst = dst_chunks.into_remainder();
+        if !rem_src.is_empty() {
+            encode_f16_row_slow_block(rem_dst, rem_src);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for (out_chunk, in_chunk) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            let h4 = f32_to_f16_x4([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
+            out_chunk.copy_from_slice(&h4);
+        }
+    }
+}
+
+/// Decodes a 16-bit IEEE-754 half float into `f32`.
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x03ff) as u32;
+    match exp {
+        0 if mant == 0 => 0.0 * sign,
+        0 => sign * (mant as f32) * (1.0 / 16_777_216.0),
+        0x1f if mant == 0 => sign * f32::INFINITY,
+        0x1f => f32::NAN,
+        _ => sign * f32::from_bits(((exp + 127 - 15) << 23) | (mant << 13)),
+    }
+}
+
+/// Encodes an `f32` as IEEE-754 binary16 with round-to-nearest-even, preserving signed zero,
+/// subnormals, infinities and NaN; out-of-range values become infinity.
+pub(crate) fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        let nan = if mant != 0 { 0x0200 } else { 0 };
+        return sign | 0x7c00 | nan;
+    }
+    let rebias = exp - 112;
+    if rebias >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if rebias <= 0 {
+        if rebias < -10 {
+            return sign;
+        }
+        let shift = (14 - rebias) as u32;
+        let m = mant | 0x0080_0000;
+        let rounded = m + (1 << (shift - 1)) - 1 + ((m >> shift) & 1);
+        return sign | ((rounded >> shift) as u16);
+    }
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    let mut half_exp = rebias as u32;
+    let half_mant = rounded >> 13;
+    if half_mant == 0x400 {
+        half_exp += 1;
+        if half_exp >= 0x1f {
+            return sign | 0x7c00;
+        }
+        return sign | ((half_exp as u16) << 10);
+    }
+    sign | ((half_exp as u16) << 10) | half_mant as u16
+}
+
+/// Slow half-float decode for subnormals, infinity and NaN, from u16-extended lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_to_f32_x4_bits_slow(raw: v128) -> v128 {
+    let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+    let abs = v128_and(raw, i32x4_splat(0x7fff));
+    let exp = u32x4_shr(abs, 10);
+    let mant = v128_and(raw, i32x4_splat(0x03ff));
+    let normal = v128_or(
+        sign,
+        i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+    );
+    let sub_scale = f32x4_splat(1.0 / 16_777_216.0);
+    let sub = v128_or(sign, f32x4_mul(f32x4_convert_i32x4(mant), sub_scale));
+    let inf = v128_or(sign, i32x4_splat(0x7f80_0000));
+    let special = lane_select_i32(
+        inf,
+        i32x4_splat(0x7fc0_0000),
+        i32x4_eq(mant, i32x4_splat(0)),
+    );
+    let low = lane_select_i32(sub, normal, i32x4_eq(exp, i32x4_splat(0)));
+    lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(31)))
+}
+
+/// Decodes four packed half-float channels in a v128; returns the f32 lane bits. Finite
+/// halves (normals, zero and subnormals) take the branchless path, Inf/NaN the slow one.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_to_f32_x4_bits(raw: v128) -> v128 {
+    let raw = u32x4_extend_low_u16x8(raw);
+    let abs = v128_and(raw, i32x4_splat(0x7fff));
+    let is_special = i32x4_ge(abs, i32x4_splat(0x7c00));
+    if i8x16_bitmask(is_special) != 0 {
+        return f16_to_f32_x4_bits_slow(raw);
+    }
+    let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+    let is_sub_or_zero = i32x4_lt(abs, i32x4_splat(0x0400));
+    let normal = i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000));
+    let sub_or_zero = f32x4_mul(f32x4_convert_i32x4(abs), f32x4_splat(1.0 / 16_777_216.0));
+    let mag = lane_select_i32(sub_or_zero, normal, is_sub_or_zero);
+    v128_or(sign, mag)
+}
+
+/// Branchless RGBA16F texel decode covering every finite half (normals, zero and all
+/// subnormals), ORing any Inf/NaN lane mask into `special_acc`. Callers check
+/// `i8x16_bitmask(special_acc) == 0` once per batch, so finite texels never bail out.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_finite_texel(h: [u16; 4], special_acc: v128) -> (Lane4, v128) {
+    let raw = i64x2(
+        (u64::from(h[0])
+            | (u64::from(h[1]) << 16)
+            | (u64::from(h[2]) << 32)
+            | (u64::from(h[3]) << 48)) as i64,
+        0,
+    );
+    let abs32 = v128_and(u32x4_extend_low_u16x8(raw), i32x4_splat(0x7fff));
+    let sign = v128_and(i32x4_extend_low_i16x8(raw), i32x4_splat(i32::MIN));
+    let is_sub_or_zero = i32x4_lt(abs32, i32x4_splat(0x0400));
+    let is_special = i32x4_ge(abs32, i32x4_splat(0x7c00));
+    let special_acc = v128_or(special_acc, is_special);
+    let normal = i32x4_add(i32x4_shl(abs32, 13), i32x4_splat(0x3800_0000));
+    let sub_or_zero = f32x4_mul(f32x4_convert_i32x4(abs32), f32x4_splat(1.0 / 16_777_216.0));
+    let mag = lane_select_i32(sub_or_zero, normal, is_sub_or_zero);
+    (Lane4(v128_or(sign, mag)), special_acc)
+}
+
+/// Fast RGBA16F texel at an index whose slice bound is proven by the caller.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_finite_texel_at(
+    pixels: &[[u16; 4]],
+    index: usize,
+    last: usize,
+    special_acc: v128,
+) -> (Lane4, v128) {
+    f16_finite_texel(pixels[index.min(last)], special_acc)
+}
+
+/// Decodes four half-float channels to f32 lanes; bit-identical to `f16_to_f32`.
+#[inline(always)]
+pub(super) fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let raw = u64::from(h[0])
+            | (u64::from(h[1]) << 16)
+            | (u64::from(h[2]) << 32)
+            | (u64::from(h[3]) << 48);
+        Lane4(f16_to_f32_x4_bits(i64x2(raw as i64, 0)))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        Lane4::from_bits(h.map(f16_to_f32_bits))
+    }
+}
+
+/// Branchless scalar mirror of the SIMD half-to-float bit mapping.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
+    let raw = u32::from(h);
+    let sign = (raw & 0x8000) << 16;
+    let abs = raw & 0x7fff;
+    let exp = abs >> 10;
+    let mant = raw & 0x03ff;
+    let normal = sign | ((abs << 13) + 0x3800_0000);
+    let sub = sign | ((mant as f32) * (1.0 / 16_777_216.0)).to_bits();
+    let special = if mant == 0 {
+        sign | 0x7f80_0000
+    } else {
+        0x7fc0_0000
+    };
+    if exp == 31 {
+        special
+    } else if exp == 0 {
+        sub
+    } else {
+        normal
+    }
+}
+
+/// Lowest normal finite f32 magnitude that converts without subnormal work.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) const F16_FAST_MIN: f32 = f32::from_bits(0x3880_0000);
+
+/// First f32 magnitude whose half value rounds to infinity; at or above takes the slow path.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) const F16_FAST_MAX: f32 = f32::from_bits(0x477f_f000);
+
+/// `0x0fff - 0x3800_0000`: folds exponent rebias and the round-to-nearest-even bias into one add.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) const F16_FAST_ROUND_BIAS: i32 = 0x0fff - 0x3800_0000;
+
+/// Lane mask of `|bits|` values that are normal finite and cannot overflow to infinity.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_fast_normal_mask(abs: v128) -> v128 {
+    v128_and(
+        f32x4_ge(abs, f32x4_splat(F16_FAST_MIN)),
+        f32x4_lt(abs, f32x4_splat(F16_FAST_MAX)),
+    )
+}
+
+/// Converts normal-or-zero lanes to half bits; zero lanes keep only their sign bit.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f32_bits_to_f16_fast_lanes(bits: v128, abs: v128, normal: v128) -> v128 {
+    let sign = i32x4_shl(u32x4_shr(bits, 31), 15);
+    let round_bit = u32x4_shr(i32x4_shl(abs, 18), 31);
+    let rounded = i32x4_add(i32x4_add(abs, i32x4_splat(F16_FAST_ROUND_BIAS)), round_bit);
+    v128_or(sign, v128_and(u32x4_shr(rounded, 13), normal))
+}
+
+/// Cold exact branchless conversion for a quad with a subnormal, overflow, infinity or NaN lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(always)]
+pub(super) fn f32_bits_to_f16_x4_slow(bits: v128) -> v128 {
+    let sign = v128_and(u32x4_shr(bits, 16), i32x4_splat(0x8000));
+    let exp = v128_and(u32x4_shr(bits, 23), i32x4_splat(0xff));
+    let mant = v128_and(bits, i32x4_splat(0x007f_ffff));
+    let rebias = i32x4_sub(exp, i32x4_splat(112));
+    let rounded = i32x4_add(
+        i32x4_add(mant, i32x4_splat(0x0fff)),
+        v128_and(u32x4_shr(mant, 13), i32x4_splat(1)),
+    );
+    let half_mant = u32x4_shr(rounded, 13);
+    let carry = v128_and(u32x4_shr(half_mant, 10), i32x4_splat(1));
+    let half_exp = i32x4_add(rebias, carry);
+    let normal_raw = v128_or(
+        v128_or(sign, i32x4_shl(half_exp, 10)),
+        v128_and(half_mant, i32x4_splat(0x03ff)),
+    );
+    let normal = lane_select_i32(
+        normal_raw,
+        v128_or(sign, i32x4_splat(0x7c00)),
+        i32x4_lt(half_exp, i32x4_splat(0x1f)),
+    );
+    let abs_bits = v128_and(bits, i32x4_splat(0x7fff_ffff));
+    let scaled = f32x4_mul(abs_bits, f32x4_splat(16_777_216.0));
+    let sub = v128_or(
+        sign,
+        crate::math::trunc_i32_bounded_v128(f32x4_nearest(scaled)),
+    );
+    let special = v128_or(
+        sign,
+        v128_or(
+            i32x4_splat(0x7c00),
+            v128_and(i32x4_ne(mant, i32x4_splat(0)), i32x4_splat(0x0200)),
+        ),
+    );
+    let low = lane_select_i32(sub, normal, i32x4_lt(exp, i32x4_splat(113)));
+    lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(255)))
+}
+
+/// Encodes four packed f32 lanes as half bits; bit-identical to `f32_to_f16`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f32_bits_to_f16_x4(bits: v128) -> v128 {
+    let abs = v128_and(bits, i32x4_splat(0x7fff_ffff));
+    let normal = f16_fast_normal_mask(abs);
+    let valid = v128_or(normal, i32x4_eq(abs, i32x4_splat(0)));
+    if i8x16_bitmask(valid) == 0xffff {
+        f32_bits_to_f16_fast_lanes(bits, abs, normal)
+    } else {
+        f32_bits_to_f16_x4_slow(bits)
+    }
+}
+
+/// Stores eight packed half-float lanes to a 16-byte output slice.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn store_u16x8(out: &mut [u16], packed: v128) {
+    let lo = i64x2_extract_lane::<0>(packed) as u64;
+    let hi = i64x2_extract_lane::<1>(packed) as u64;
+    let halves = [
+        lo as u16,
+        (lo >> 16) as u16,
+        (lo >> 32) as u16,
+        (lo >> 48) as u16,
+        hi as u16,
+        (hi >> 16) as u16,
+        (hi >> 32) as u16,
+        (hi >> 48) as u16,
+    ];
+    out.copy_from_slice(&halves);
+}
+
+/// Encodes four f32 lanes as half floats; bit-identical to `f32_to_f16`.
+#[inline(always)]
+pub(super) fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let bits = f32x4(v[0], v[1], v[2], v[3]);
+        let res = f32_bits_to_f16_x4(bits);
+        let packed = u16x8_narrow_i32x4(res, res);
+        let lo = i64x2_extract_lane::<0>(packed) as u64;
+        [
+            lo as u16,
+            (lo >> 16) as u16,
+            (lo >> 32) as u16,
+            (lo >> 48) as u16,
+        ]
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.map(|x| f32_to_f16_bits(x.to_bits()))
+    }
+}
+
+/// Branchless scalar mirror of the SIMD float-to-half bit mapping.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(super) fn f32_to_f16_bits(bits: u32) -> u16 {
+    let sign = (bits >> 16) & 0x8000;
+    let exp = (bits >> 23) & 0xff;
+    let mant = bits & 0x007f_ffff;
+    let rebias = exp as i32 - 112;
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    let half_mant = rounded >> 13;
+    let carry = (half_mant >> 10) & 1;
+    let half_exp = rebias + carry as i32;
+    let normal_raw = sign | ((half_exp as u32) << 10) | (half_mant & 0x03ff);
+    let normal = if half_exp < 0x1f {
+        normal_raw
+    } else {
+        sign | 0x7c00
+    };
+    let scaled = f32::from_bits(bits & 0x7fff_ffff) * 16_777_216.0;
+    let sub = sign | (scaled.round_ties_even() as i32 as u32);
+    let special = sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    if exp == 255 {
+        special as u16
+    } else if exp < 113 {
+        sub as u16
+    } else {
+        normal as u16
+    }
+}

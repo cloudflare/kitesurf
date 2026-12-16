@@ -1,0 +1,2679 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+
+/// Cube batches stay bit-exact for same-face, cross-face and trilinear quads.
+#[test]
+pub(super) fn sample_cube_16_mipmapped_and_cross_face_is_bit_exact() {
+    let tex = mipmapped_cube(8);
+    let mut quads = Vec::new();
+    for face in 0..6 {
+        quads.push(face_quad(face, -0.45, -0.35, 0.5, 0.45));
+    }
+    // A quad across the +X/+Y seam, and one near the +Z face centre.
+    quads.push(([1.0, 0.2, 1.0, 0.3], [0.2, 1.0, 0.3, 1.0], [0.1; 4]));
+    quads.push(([0.0, 0.1, -0.1, 0.2], [0.0, 0.0, 0.1, 0.1], [1.0; 4]));
+    let states = [
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        },
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Nearest,
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        },
+        SamplerState {
+            min_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::MirroredRepeat,
+            ..SamplerState::default()
+        },
+        SamplerState {
+            min_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::None,
+            mag_filter: FilterMode::Nearest,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        },
+    ];
+    for state in states {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        for batch in quads.chunks(4) {
+            let xs: [[f32; 4]; 4] = core::array::from_fn(|i| batch[i].0);
+            let ys: [[f32; 4]; 4] = core::array::from_fn(|i| batch[i].1);
+            let zs: [[f32; 4]; 4] = core::array::from_fn(|i| batch[i].2);
+            let (xs, ys, zs) = (lanes16(&xs), lanes16(&ys), lanes16(&zs));
+            let active = Lane16::all_ones();
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_cube_16(0, &xs, &ys, &zs, &active, &mut out);
+            assert_batch_matches_quads(
+                &out,
+                &active,
+                |q| bound.sample_cube(0, xs.0[q], ys.0[q], zs.0[q]),
+                &format!("{state:?} batch {batch:?}"),
+            );
+        }
+        // Small-step same-face quads are within one U8 step of the scalar reference.
+        for face in 0..6 {
+            let (xs, ys, zs) = face_quad(face, -0.3, -0.2, 0.4, 0.4);
+            let (xq, yq, zq) = (lanes16(&[xs; 4]), lanes16(&[ys; 4]), lanes16(&[zs; 4]));
+            let active = Lane16::all_ones();
+            let mut out = [Lane16::zero(); 4];
+            bound.sample_cube_16(0, &xq, &yq, &zq, &active, &mut out);
+            for q in 0..4 {
+                let want = cube_explicit_lod(&tex, &state, xs, ys, zs);
+                for c in 0..4 {
+                    assert_close(
+                        out[c].0[q].to_f32s()[0],
+                        want[c].to_f32s()[0],
+                        FIXED_STEP,
+                        &format!("{state:?} face {face} q{q} c{c}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Mirrored repeat taps must match the scalar `wrap_coord` at every boundary, POT and NPOT.
+#[test]
+pub(super) fn mirrored_repeat_pot_and_npot_match_the_scalar_reference() {
+    let us = [
+        -1.25f32, -1.0, -0.5, -0.01, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5,
+    ];
+    for (w, h) in [(8, 8), (6, 6)] {
+        let tex = gradient(w, h);
+        let level = &tex.faces[0][0];
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            let state = SamplerState {
+                min_filter: filter,
+                mag_filter: filter,
+                mip_filter: MipFilterMode::None,
+                wrap_s: WrapMode::MirroredRepeat,
+                wrap_t: WrapMode::ClampToEdge,
+                ..SamplerState::default()
+            };
+            let tol = if filter == FilterMode::Nearest {
+                0.0
+            } else {
+                FIXED_STEP
+            };
+            for chunk in us.chunks(4) {
+                let mut quads = [[0.0f32; 4]; 4];
+                for (q, &u) in chunk.iter().enumerate() {
+                    quads[q] = [u; 4];
+                }
+                let u = lanes16(&quads);
+                let v = lanes16(&[[0.3f32; 4]; 4]);
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+                let mut batch = [Lane16::zero(); 4];
+                bound.sample_2d_16(0, &u, &v, &Lane16::all_ones(), &mut batch);
+                for (q, &u0) in chunk.iter().enumerate() {
+                    let want = sample_level(level, u0, 0.3, filter, state.wrap_s, state.wrap_t);
+                    for c in 0..4 {
+                        assert_close(
+                            batch[c].0[q].to_f32s()[0],
+                            want[c],
+                            tol,
+                            &format!("{w}x{h} {filter:?} u={u0} q{q} c{c}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Exact nearest parity for the GLES `mirror(i)` table on a 4-texel axis.
+    let tex = gradient(4, 4);
+    let state = nearest_state(WrapMode::MirroredRepeat);
+    for (u, red) in [
+        (-1.25, 192u32),
+        (-1.0, 192),
+        (-0.5, 64),
+        (-0.01, 0),
+        (0.0, 0),
+        (1.0, 192),
+        (1.5, 64),
+        (2.0, 0),
+        (2.5, 128),
+    ] {
+        assert_eq!(red_u8(sample(&tex, &state, u, 0.1)), red, "u = {u}");
+    }
+}
+
+/// Uniform `lod <= 0` batches bypass level selection; varying LODs keep the per-lane path.
+#[test]
+pub(super) fn magnified_lod_batch_bypasses_level_select_and_keeps_varying_lods() {
+    let tex = upload_u8_chain(&[8, 4, 2]);
+    let active = Lane16::all_ones();
+    let us = [[0.13f32; 4], [0.37; 4], [0.61; 4], [0.89; 4]];
+    let vs = [[0.21f32; 4], [0.43; 4], [0.67; 4], [0.93; 4]];
+    let u = lanes16(&us);
+    let v = lanes16(&vs);
+    let states = [
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        },
+        SamplerState {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::Nearest,
+            wrap_s: WrapMode::MirroredRepeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        },
+    ];
+    for state in states {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        for lod_value in [-2.0f32, -0.5, 0.0] {
+            let lod = Lane16([Lane4::splat_f32(lod_value); 4]);
+            assert!(lod_le_zero(&lod, 0xF), "lod {lod_value}");
+            let mut batch = [Lane16::zero(); 4];
+            bound.sample_2d_lod_16(0, &u, &v, &lod, &active, &mut batch);
+            assert_batch_matches_quads(
+                &batch,
+                &active,
+                |q| bound.sample_2d_lod(0, u.0[q], v.0[q], lod.0[q]),
+                &format!("{state:?} lod {lod_value}"),
+            );
+        }
+        let integer = Lane16([Lane4::splat_f32(1.0); 4]);
+        assert_eq!(uniform_integer_lod(&integer, 0xF, &state, 2), Some(1));
+        let mut batch = [Lane16::zero(); 4];
+        bound.sample_2d_lod_16(0, &u, &v, &integer, &active, &mut batch);
+        assert_batch_matches_quads(
+            &batch,
+            &active,
+            |q| bound.sample_2d_lod(0, u.0[q], v.0[q], integer.0[q]),
+            &format!("{state:?} integer lod"),
+        );
+        let level0 = bound.sample_2d_lod(0, u.0[0], v.0[0], Lane4::zero());
+        assert!(
+            (0..4).any(|c| batch[c].0[0].to_bits() != level0[c].to_bits()),
+            "a uniform integer LOD must not reuse level 0"
+        );
+        // Negative controls: straddling and per-lane LODs must take the per-lane path.
+        let varying = Lane16([
+            Lane4::from_f32s(0.4, 0.9, 1.2, 1.6),
+            Lane4::from_f32s(-0.5, 0.5, -0.5, 0.5),
+            Lane4::from_f32s(1.0, 1.0, 1.0, 1.0),
+            Lane4::from_f32s(f32::NAN, 2.0, 0.0, 1.5),
+        ]);
+        assert!(!lod_le_zero(&varying, 0xF));
+        assert_eq!(uniform_integer_lod(&varying, 0xF, &state, 2), None);
+        let mut batch = [Lane16::zero(); 4];
+        bound.sample_2d_lod_16(0, &u, &v, &varying, &active, &mut batch);
+        assert_batch_matches_quads(
+            &batch,
+            &active,
+            |q| bound.sample_2d_lod(0, u.0[q], v.0[q], varying.0[q]),
+            &format!("{state:?} varying lods"),
+        );
+    }
+    // `min_lod > 0` lifts the LOD off level 0, so the magnification bypass must not fire.
+    let lifted = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        min_lod: 0.5,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, lifted));
+    let lod = Lane16([Lane4::splat_f32(-2.0); 4]);
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_lod_16(0, &u, &v, &lod, &active, &mut batch);
+    assert_batch_matches_quads(
+        &batch,
+        &active,
+        |q| bound.sample_2d_lod(0, u.0[q], v.0[q], lod.0[q]),
+        "min_lod lifted",
+    );
+    let level0 = sample_level(
+        &tex.faces[0][0],
+        u.0[0].to_f32s()[0],
+        v.0[0].to_f32s()[0],
+        FilterMode::Linear,
+        lifted.wrap_s,
+        lifted.wrap_t,
+    );
+    assert!(
+        (0..4).any(|c| batch[c].0[0].to_f32s()[0] != level0[c]),
+        "min_lod = 0.5 must blend mip 1 in"
+    );
+}
+
+/// Divergent mip quads that share a level pair group together and stay per-quad exact.
+#[test]
+pub(super) fn divergent_mip_quads_group_shared_levels_and_match_per_quad() {
+    let tex = upload_u8_chain(&[16, 8, 4, 2]);
+    let active = Lane16::all_ones();
+    // `step` texels of u derivative on the 16-texel base gives quad LOD `log2(step)`.
+    let steps = [1.1f32, 1.4, 2.5, 2.8];
+    let mut us = [[0.0f32; 4]; 4];
+    for q in 0..4 {
+        let s = steps[q] / 16.0;
+        us[q] = [0.25, 0.25 + s, 0.25, 0.25 + s];
+    }
+    let u = lanes16(&us);
+    let v = lanes16(&[[0.375f32; 4]; 4]);
+    let states = [
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        },
+        SamplerState {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        },
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Nearest,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        },
+    ];
+    for state in states {
+        let levels: [(usize, usize); 4] = core::array::from_fn(|q| {
+            let lod = state.clamp_lod(quad_lod_uniform(u.0[q], v.0[q], 16, 16));
+            let (lo, hi, _) = mip_levels(lod, state.mip_filter, 3);
+            (lo, hi)
+        });
+        // Negative control: the batch really is divergent, in two pairs.
+        assert_eq!(levels[0], levels[1], "{levels:?}");
+        assert_eq!(levels[2], levels[3], "{levels:?}");
+        assert_ne!(levels[0], levels[2], "{levels:?}");
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let mut batch = [Lane16::zero(); 4];
+        bound.sample_2d_16(0, &u, &v, &active, &mut batch);
+        assert_batch_matches_quads(
+            &batch,
+            &active,
+            |q| bound.sample_2d(0, u.0[q], v.0[q]),
+            &format!("{state:?} {levels:?}"),
+        );
+    }
+}
+
+/// Batched texel fetches hoist level 0, zero out-of-range texels, and honour the mask.
+#[test]
+pub(super) fn texel_fetch_2d_16_batches_in_bounds_and_zeroes_out_of_bounds() {
+    let tex = gradient(8, 8);
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, SamplerState::default()));
+    let xs = [
+        [-1.0f32, 0.0, 3.0, 7.0],
+        [1.5, 7.0, 8.0, 2.0],
+        [0.0, 4.0, 6.0, 1.0],
+        [3.0, 5.0, 7.0, 9.0],
+    ];
+    let ys = [
+        [0.0f32, 2.0, 8.0, 7.0],
+        [1.0, 3.0, 0.0, 5.0],
+        [0.0, 7.0, 7.0, 1.0],
+        [2.0, 4.0, 6.0, 8.0],
+    ];
+    let x = lanes16(&xs);
+    let y = lanes16(&ys);
+    let active = Lane16::all_ones();
+    let mut out = [Lane16::zero(); 4];
+    bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
+    for q in 0..4 {
+        for l in 0..4 {
+            let (ix, iy) = (xs[q][l], ys[q][l]);
+            let in_bounds = (0.0..8.0).contains(&ix) && (0.0..8.0).contains(&iy);
+            let want = if in_bounds {
+                let x4 = Lane4::splat_f32(ix);
+                let y4 = Lane4::splat_f32(iy);
+                tex.texel_fetch_2d(x4, y4, Lane4::zero())[0].to_f32s()[0]
+            } else {
+                0.0
+            };
+            assert_eq!(out[0].0[q].to_f32s()[l], want, "q{q} l{l} ({ix}, {iy})");
+        }
+    }
+    // The out-of-range lane is `[0, 0, 0, 0]`, not the clamped edge texel.
+    let out_of_range =
+        tex.texel_fetch_2d(Lane4::splat_f32(-1.0), Lane4::splat_f32(8.0), Lane4::zero());
+    assert_eq!(out[1].0[0].to_f32s()[0], 0.0);
+    for channel in out_of_range {
+        assert_eq!(
+            channel.to_f32s(),
+            [0.0; 4],
+            "out-of-range texelFetch is zero"
+        );
+    }
+    // Partial mask: inactive quads are cleared even when `out` arrives dirty.
+    let mut out = [Lane16::splat_f32(7.0); 4];
+    let active = Lane16::from_array(core::array::from_fn(|i| {
+        if i < 4 || (8..12).contains(&i) {
+            1.0
+        } else {
+            0.0
+        }
+    }))
+    .gt(Lane16::zero());
+    bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
+    for q in [1usize, 3] {
+        for (c, channel) in out.iter().enumerate() {
+            assert_eq!(channel.0[q].to_f32s(), [0.0; 4], "inactive q{q} c{c}");
+        }
+    }
+    assert_eq!(out[0].0[0].to_f32s()[0], 0.0);
+    // Varying LOD keeps the per-lane fetch, which zeroes out-of-range texels too.
+    let chain = upload_u8_chain(&[8, 4, 2]);
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &chain, SamplerState::default()));
+    let lod = lanes16(&[[0.0f32, 1.0, 2.0, 0.0]; 4]);
+    let xs = [[0.0f32, 1.0, 1.0, 7.0]; 4];
+    let ys = [[0.0f32, 1.0, 0.0, 7.0]; 4];
+    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let mut out = [Lane16::zero(); 4];
+    bound.texel_fetch_2d_16(0, &x, &y, &lod, &Lane16::all_ones(), &mut out);
+    for q in 0..4 {
+        let want = chain.texel_fetch_2d(x.0[q], y.0[q], lod.0[q]);
+        for c in 0..4 {
+            assert_eq!(
+                out[c].0[q].to_bits(),
+                want[c].to_bits(),
+                "varying lod q{q} c{c}"
+            );
+        }
+    }
+    // A varying LOD that lands out of range on its level is `[0, 0, 0, 0]` as well.
+    let lod2 = lanes16(&[[2.0f32; 4]; 4]);
+    let xo = lanes16(&[[0.0f32, 5.0, 1.0, 2.0]; 4]);
+    let yo = lanes16(&[[0.0f32; 4]; 4]);
+    let mut out = [Lane16::splat_f32(7.0); 4];
+    bound.texel_fetch_2d_16(0, &xo, &yo, &lod2, &Lane16::all_ones(), &mut out);
+    assert_eq!(
+        out[0].0[0].to_f32s()[1],
+        0.0,
+        "lod 2, x = 5 is out of range"
+    );
+    assert_ne!(out[0].0[0].to_f32s()[2], 0.0, "lod 2, x = 1 is in range");
+    // An unbound slot keeps the opaque-black default for active quads.
+    let empty = BoundSamplers::new();
+    let mut out = [Lane16::zero(); 4];
+    empty.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &Lane16::all_ones(), &mut out);
+    assert_eq!(out[3].0[0].to_f32s(), [1.0; 4]);
+    // `texelFetch` indexes stored levels directly; `base_level` must not shift it.
+    let mut bound = BoundSamplers::new();
+    let shifted = SamplerState {
+        base_level: 1,
+        ..SamplerState::default()
+    };
+    assert!(bound.bind(0, &chain, shifted));
+    let mut out = [Lane16::zero(); 4];
+    bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &Lane16::all_ones(), &mut out);
+    let want = chain.texel_fetch_2d(x.0[0], y.0[0], Lane4::zero());
+    for (c, channel) in want.iter().enumerate() {
+        assert_eq!(out[c].0[0].to_bits(), channel.to_bits(), "base_level c{c}");
+    }
+}
+
+/// RGBA32F and depth32F single levels take the SIMD kernel, bit-identical to the scalar path.
+#[test]
+pub(super) fn rgba32f_and_depth32f_single_levels_match_the_scalar_reference() {
+    let mut rgba = Texture::new(TextureTarget::Tex2D);
+    push_float_level(&mut rgba, 8, 8);
+    let mut depth = Texture::new(TextureTarget::Tex2D);
+    let depths: Vec<f32> = (0..64).map(|i| (i as f32) * (1.0 / 64.0)).collect();
+    depth
+        .upload_depth_f32(0, 0, 8, 8, &depths)
+        .expect("depth level");
+    let us = [[0.13f32; 4], [0.37; 4], [0.61; 4], [0.89; 4]];
+    let vs = [[0.21f32; 4], [0.43; 4], [0.67; 4], [0.93; 4]];
+    let u = lanes16(&us);
+    let v = lanes16(&vs);
+    let active = Lane16::all_ones();
+    let lod = Lane16::from_array(core::array::from_fn(|i| (i % 4) as f32 - 1.0));
+    for tex in [&rgba, &depth] {
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            for wrap in [
+                WrapMode::Repeat,
+                WrapMode::ClampToEdge,
+                WrapMode::MirroredRepeat,
+            ] {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: MipFilterMode::None,
+                    wrap_s: wrap,
+                    wrap_t: wrap,
+                    ..SamplerState::default()
+                };
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, tex, state));
+                let mut batch = [Lane16::zero(); 4];
+                bound.sample_2d_16(0, &u, &v, &active, &mut batch);
+                let mut lod_batch = [Lane16::zero(); 4];
+                bound.sample_2d_lod_16(0, &u, &v, &lod, &active, &mut lod_batch);
+                let level = &tex.faces[0][0];
+                // A mirrored axis flips in float space, so it gets a 1e-5 tolerance.
+                let tol = if wrap == WrapMode::MirroredRepeat {
+                    1e-5
+                } else {
+                    0.0
+                };
+                for q in 0..4 {
+                    for l in 0..4 {
+                        let want = sample_level(level, us[q][l], vs[q][l], filter, wrap, wrap);
+                        for (c, &value) in want.iter().enumerate() {
+                            assert_close(
+                                batch[c].0[q].to_f32s()[l],
+                                value,
+                                tol,
+                                &format!("{filter:?} {wrap:?} q{q} l{l} c{c}"),
+                            );
+                            assert_close(
+                                lod_batch[c].0[q].to_f32s()[l],
+                                value,
+                                tol,
+                                &format!("lod {filter:?} {wrap:?} q{q} l{l} c{c}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Negative control: the float path keeps raw values, not U8-quantized ones.
+    let state = SamplerState::default();
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &rgba, state));
+    let mut batch = [Lane16::zero(); 4];
+    bound.sample_2d_16(0, &u, &v, &active, &mut batch);
+    let raw = batch[0].0[0].to_f32s()[0];
+    assert!(
+        (raw * 255.0).fract() > 1e-3,
+        "float sample {raw} was quantized"
+    );
+}
+
+/// Depth32F, R32F and RGBA32F single levels stay bit-exact to the scalar sampler for both
+/// filters and wraps on POT and NPOT sizes, through both 16-lane entry points.
+#[test]
+pub(super) fn depth_and_float_4quad_fast_paths_match_scalar_pot_npot() {
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.02, 0.51, 0.99, 0.25],
+        [-1.2, 1.7, 2.5, -3.9],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.99, 0.01, 0.5, 0.75],
+        [1.3, -2.1, 0.0, 4.4],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    let active = Lane16::all_ones();
+    let lod = Lane16::from_array(core::array::from_fn(|i| (i % 4) as f32 - 1.0));
+    for (w, h) in [(8u32, 8u32), (5, 3), (7, 2)] {
+        let texels = (w * h) as usize;
+        let mut depth = Texture::new(TextureTarget::Tex2D);
+        let depths: Vec<f32> = (0..texels)
+            .map(|i| (i as f32 + 0.25) / texels as f32)
+            .collect();
+        depth
+            .upload_depth_f32(0, 0, w, h, &depths)
+            .expect("depth level");
+
+        let mut r32f = Texture::new(TextureTarget::Tex2D);
+        let mut red_bytes = Vec::with_capacity(texels * 4);
+        for i in 0..texels {
+            red_bytes.extend_from_slice(&((i as f32 + 0.5) * 0.03125).to_le_bytes());
+        }
+        r32f.upload_2d_src(
+            0,
+            0,
+            w,
+            h,
+            TexFormat::Rgba32F,
+            0x1903,
+            TexDataType::Float,
+            Some(&red_bytes),
+            UnpackParams::default(),
+        )
+        .expect("r32f level");
+
+        let mut rgba = Texture::new(TextureTarget::Tex2D);
+        push_float_level(&mut rgba, w, h);
+
+        for tex in [&depth, &r32f, &rgba] {
+            for filter in [FilterMode::Nearest, FilterMode::Linear] {
+                for wrap in [WrapMode::Repeat, WrapMode::ClampToEdge] {
+                    let state = SamplerState {
+                        min_filter: filter,
+                        mag_filter: filter,
+                        mip_filter: MipFilterMode::None,
+                        wrap_s: wrap,
+                        wrap_t: wrap,
+                        ..SamplerState::default()
+                    };
+                    let mut bound = BoundSamplers::new();
+                    assert!(bound.bind(0, tex, state));
+                    let mut batch = [Lane16::zero(); 4];
+                    let mut lod_batch = [Lane16::zero(); 4];
+                    bound.sample_2d_16(0, &u, &v, &active, &mut batch);
+                    bound.sample_2d_lod_16(0, &u, &v, &lod, &active, &mut lod_batch);
+                    let level = &tex.faces[0][0];
+                    for q in 0..4 {
+                        for l in 0..4 {
+                            let want = sample_level(level, us[q][l], vs[q][l], filter, wrap, wrap);
+                            for (c, &value) in want.iter().enumerate() {
+                                let case = format!("{w}x{h} {filter:?} {wrap:?} q{q} l{l} c{c}");
+                                assert_eq!(
+                                    batch[c].0[q].to_f32s()[l].to_bits(),
+                                    value.to_bits(),
+                                    "sample_2d_16 {case}"
+                                );
+                                assert_eq!(
+                                    lod_batch[c].0[q].to_f32s()[l].to_bits(),
+                                    value.to_bits(),
+                                    "sample_2d_lod_16 {case}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Row-major reference for `masked_taps`: the same four texels, addressed without the
+/// POT shift/mask, so the bit tricks are proven equal to plain `y * w + x` indexing.
+pub(super) fn masked_taps_row_major(
+    pixels: &[[u8; 4]],
+    w: usize,
+    x: QuadAxis,
+    y: QuadAxis,
+) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
+    let (x0, x1) = (tap_array(x.0), tap_array(x.1));
+    let (y0, y1) = (tap_array(y.0), tap_array(y.1));
+    let texel = |index: usize| u32::from_le_bytes(pixels.get(index).copied().unwrap_or([0; 4]));
+    let mut p = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
+    for l in 0..4 {
+        let r0 = y0[l] * w;
+        let r1 = y1[l] * w;
+        p.0[l] = texel(r0 + x0[l]);
+        p.1[l] = texel(r0 + x1[l]);
+        p.2[l] = texel(r1 + x0[l]);
+        p.3[l] = texel(r1 + x1[l]);
+    }
+    p
+}
+
+/// The masked POT gather must return the same words as row-major indexing.
+#[test]
+pub(super) fn masked_pot_gathers_match_row_major_indexing_across_wraps() {
+    let wraps = [
+        WrapMode::Repeat,
+        WrapMode::ClampToEdge,
+        WrapMode::MirroredRepeat,
+    ];
+    for &(w, h) in &[(1u32, 1u32), (2, 2), (4, 4), (256, 256)] {
+        let (level, _) = paired_levels(w, h);
+        let TexelData::U8(bytes) = &level.data else {
+            unreachable!("u8 level")
+        };
+        let pixels = bytes.as_chunks::<4>().0;
+        let us = [0.5f32, 0.0, 1.0, 0.999];
+        let vs = [0.5f32, 0.999, 0.0, 1.25];
+        let u = Lane4::from_f32s(us[0], us[1], us[2], us[3]);
+        let v = Lane4::from_f32s(vs[0], vs[1], vs[2], vs[3]);
+        for &wrap_s in &wraps {
+            for &wrap_t in &wraps {
+                let Some(ws) = FastWrap::new(axis_wrap(w, wrap_s)) else {
+                    continue;
+                };
+                let Some(wt) = FastWrap::new(axis_wrap(h, wrap_t)) else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (fast_taps_lane(ws, u), fast_taps_lane(wt, v)) else {
+                    continue;
+                };
+                let masked = masked_taps(pixels, w.trailing_zeros(), x, y);
+                let row_major = masked_taps_row_major(pixels, w as usize, x, y);
+                assert_eq!(masked, row_major, "{w}x{h} {wrap_s:?} {wrap_t:?}");
+            }
+        }
+    }
+}
+
+#[test]
+pub(super) fn red_and_r32f_uploads_expand_alpha_to_one() {
+    let mut red = Texture::new(TextureTarget::Tex2D);
+    red.upload_2d_src(
+        0,
+        0,
+        2,
+        1,
+        TexFormat::R8,
+        0x1903,
+        TexDataType::UnsignedByte,
+        Some(&[128, 64]),
+        UnpackParams::default(),
+    )
+    .expect("RED upload");
+    let (_, _, bytes) = red.copy_rgba8(0, 0).expect("level 0");
+    assert_eq!(bytes, vec![128, 0, 0, 255, 64, 0, 0, 255]);
+
+    let mut rg = Texture::new(TextureTarget::Tex2D);
+    rg.upload_2d_src(
+        0,
+        0,
+        1,
+        1,
+        TexFormat::Rg8,
+        0x8227,
+        TexDataType::UnsignedByte,
+        Some(&[10, 20]),
+        UnpackParams::default(),
+    )
+    .expect("RG upload");
+    assert_eq!(
+        rg.copy_rgba8(0, 0).expect("level 0").2,
+        vec![10, 20, 0, 255]
+    );
+
+    let mut r32f = Texture::new(TextureTarget::Tex2D);
+    let value = 0.25f32.to_le_bytes();
+    r32f.upload_2d_src(
+        0,
+        0,
+        1,
+        1,
+        TexFormat::R8,
+        0x1903,
+        TexDataType::Float,
+        Some(&value),
+        UnpackParams::default(),
+    )
+    .expect("R32F upload");
+    let mut out = [0.0f32; 4];
+    assert!(r32f.copy_level_rgba32f(0, 0, &mut out));
+    assert_eq!(out, [0.25, 0.0, 0.0, 1.0]);
+
+    // A short client buffer is rejected before any level is installed.
+    let mut short = Texture::new(TextureTarget::Tex2D);
+    assert_eq!(
+        short.upload_2d_src(
+            0,
+            0,
+            2,
+            1,
+            TexFormat::R8,
+            0x1903,
+            TexDataType::UnsignedByte,
+            Some(&[1]),
+            UnpackParams::default(),
+        ),
+        Err(0x0501)
+    );
+    assert!(!short.has_level(0, 0));
+}
+
+/// sRGB levels decode RGB through the exact LUT on sample and `texelFetch`.
+#[test]
+pub(super) fn srgb8_alpha8_decodes_with_the_lut() {
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    tex.upload_2d_src(
+        0,
+        0,
+        2,
+        1,
+        TexFormat::Srgb8Alpha8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&[128, 128, 128, 128, 255, 255, 255, 255]),
+        UnpackParams::default(),
+    )
+    .expect("sRGB upload");
+    let state = nearest_state(WrapMode::ClampToEdge);
+    let first = sample_2d_at(&tex, &state, 0.25, 0.5);
+    assert!((first[0] - 0.215_860_5).abs() < 1e-6, "r = {}", first[0]);
+    assert!(
+        (first[3] - 128.0 / 255.0).abs() < 1e-6,
+        "alpha stays linear"
+    );
+    let second = sample_2d_at(&tex, &state, 0.75, 0.5);
+    assert_eq!(second[0], 1.0);
+
+    let fetch = tex.texel_fetch_2d(Lane4::splat_f32(0.0), Lane4::splat_f32(0.0), Lane4::zero());
+    assert!((fetch[0].to_f32s()[0] - 0.215_860_5).abs() < 1e-6);
+}
+
+/// `texStorage2D` with `SRGB8_ALPHA8` must tag every level, so sampling decodes the LUT.
+#[test]
+pub(super) fn allocate_storage_fmt_keeps_the_srgb_tag() {
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    tex.allocate_storage_fmt(1, 1, 1, TexFormat::Srgb8Alpha8)
+        .expect("storage");
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::Srgb8Alpha8));
+    assert!(!tex.is_float_or_int_level(0, 0));
+    tex.sub_image_2d(
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        TexFormat::Srgb8Alpha8,
+        TexDataType::UnsignedByte,
+        &[128, 128, 128, 255],
+        UnpackParams::default(),
+    )
+    .expect("sub image");
+    let state = nearest_state(WrapMode::ClampToEdge);
+    let c = sample_2d_at(&tex, &state, 0.5, 0.5);
+    assert!((c[0] - 0.215_860_5).abs() < 1e-6, "r = {}", c[0]);
+
+    // Negative control: the same byte in an RGBA8 level decodes linearly.
+    let mut linear = Texture::new(TextureTarget::Tex2D);
+    linear
+        .allocate_storage_fmt(1, 1, 1, TexFormat::Rgba8)
+        .expect("storage");
+    assert_eq!(linear.level_format(0, 0), Some(TexFormat::Rgba8));
+    linear
+        .sub_image_2d(
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            &[128, 128, 128, 255],
+            UnpackParams::default(),
+        )
+        .expect("sub image");
+    let c = sample_2d_at(&linear, &state, 0.5, 0.5);
+    assert!((c[0] - 128.0 / 255.0).abs() < 1e-6, "r = {}", c[0]);
+
+    // Float and integer formats allocate `f32` texels; the legacy bool entry point maps to
+    // the format whose storage it names.
+    let mut float = Texture::new(TextureTarget::Tex2D);
+    float
+        .allocate_storage_fmt(1, 1, 1, TexFormat::Rgba32F)
+        .expect("storage");
+    assert_eq!(float.level_format(0, 0), Some(TexFormat::Rgba32F));
+    assert!(float.is_float_or_int_level(0, 0));
+    assert!(!float.is_float_or_int_level(0, 1));
+    let mut legacy = Texture::new(TextureTarget::Tex2D);
+    legacy.allocate_storage(1, 2, 2, true).expect("storage");
+    assert_eq!(legacy.level_format(0, 0), Some(TexFormat::Rgba32F));
+    assert!(legacy.is_float_or_int_level(0, 0));
+    assert_eq!(Texture::new(TextureTarget::Tex2D).level_format(0, 0), None);
+}
+
+/// An FBO writeback must not strip the sRGB tag from the level it rewrites.
+#[test]
+pub(super) fn fbo_writeback_keeps_the_srgb_tag() {
+    let state = nearest_state(WrapMode::ClampToEdge);
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    tex.upload_2d(
+        0,
+        0,
+        1,
+        1,
+        TexFormat::Srgb8Alpha8,
+        TexDataType::UnsignedByte,
+        Some(&[128, 128, 128, 255]),
+        UnpackParams::default(),
+    )
+    .expect("sRGB upload");
+    let before = sample_2d_at(&tex, &state, 0.5, 0.5)[0];
+    tex.upload_2d_flipped(0, 0, 1, 1, &[128, 128, 128, 255]);
+    assert_eq!(tex.level_format(0, 0), Some(TexFormat::Srgb8Alpha8));
+    let after = sample_2d_at(&tex, &state, 0.5, 0.5)[0];
+    assert!((before - after).abs() < 1e-6, "{before} vs {after}");
+
+    // The array writeback path keeps the tag and still decodes the layer.
+    let mut array = Texture::new(TextureTarget::Tex2DArray);
+    array
+        .upload_3d(
+            0,
+            1,
+            1,
+            2,
+            TexFormat::Srgb8Alpha8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&[128, 128, 128, 255, 128, 128, 128, 255]),
+            UnpackParams::default(),
+        )
+        .expect("array upload");
+    array.upload_layer_rgba8_flipped(0, 1, 1, 1, &[128, 128, 128, 255]);
+    assert!(array.level_format(0, 0).is_some_and(|f| f.is_srgb()));
+    let c = sample_array_lane(&array, &state, 0.5, 0.5, 1.0, 0.0);
+    assert!((c[0] - 0.215_860_5).abs() < 1e-6, "layer r = {}", c[0]);
+
+    // Negative control: an RGBA8 level stays RGBA8 and reads back linearly.
+    let mut plain = Texture::new(TextureTarget::Tex2D);
+    plain.upload_2d_flipped(0, 0, 1, 1, &[128, 128, 128, 255]);
+    assert_eq!(plain.level_format(0, 0), Some(TexFormat::Rgba8));
+    let c = sample_2d_at(&plain, &state, 0.5, 0.5)[0];
+    assert!((c - 128.0 / 255.0).abs() < 1e-6, "r = {c}");
+}
+
+/// `texStorage3D` keeps every array layer at every level; only a 3D texture halves z.
+#[test]
+pub(super) fn storage_3d_keeps_array_layers_and_halves_3d_depth() {
+    let mut array = Texture::new(TextureTarget::Tex2DArray);
+    array
+        .storage_3d(4, TexFormat::Rgba8, 8, 8, 8)
+        .expect("array storage");
+    let depths: Vec<u32> = (0..4).map(|l| array.level_depth(0, l)).collect();
+    assert_eq!(depths, vec![8, 8, 8, 8]);
+    assert_eq!(array.level_dims(0, 3), Some((1, 1)));
+    assert_eq!(array.level_bytes(0, 0), 8 * 8 * 8 * 4);
+
+    let mut volume = Texture::new(TextureTarget::Tex3D);
+    volume
+        .storage_3d(4, TexFormat::Rgba8, 8, 8, 8)
+        .expect("3d storage");
+    let depths: Vec<u32> = (0..4).map(|l| volume.level_depth(0, l)).collect();
+    assert_eq!(depths, vec![8, 4, 2, 1]);
+
+    // An array's level count is bounded by its image size, not by the layer count.
+    let mut flat = Texture::new(TextureTarget::Tex2DArray);
+    assert_eq!(flat.storage_3d(4, TexFormat::Rgba8, 2, 2, 64), Err(0x0501));
+    assert!(flat.storage_3d(2, TexFormat::Rgba8, 2, 2, 64).is_ok());
+    assert_eq!(flat.level_depth(0, 1), 64);
+}
+
+/// The upload budget's per-texel width must match what the decoder actually allocates.
+#[test]
+pub(super) fn storage_bytes_per_texel_matches_the_decoder() {
+    let cases = [
+        (
+            TexFormat::Rgba8,
+            0x1908u32,
+            TexDataType::UnsignedByte,
+            4usize,
+        ),
+        (TexFormat::Rgba8, 0x8D99, TexDataType::UnsignedByte, 16),
+        (TexFormat::Rgba8, 0x1908, TexDataType::Float, 16),
+        (TexFormat::Rgba32F, 0x1908, TexDataType::UnsignedByte, 16),
+        (TexFormat::Rgba8Ui, 0x1908, TexDataType::UnsignedByte, 16),
+    ];
+    let bytes = vec![0u8; 64];
+    for (internal, src_format, ty, want) in cases {
+        assert_eq!(
+            Texture::storage_bytes_per_texel(internal, src_format, ty),
+            want
+        );
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d_src(
+            0,
+            0,
+            2,
+            2,
+            internal,
+            src_format,
+            ty,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("upload");
+        assert_eq!(
+            tex.level_bytes(0, 0) / 4,
+            want,
+            "decoder disagrees for {internal:?}"
+        );
+        assert_eq!(tex.is_float_or_int_level(0, 0), want == 16);
+    }
+}
+
+/// `textureCubeLodEXT` must select and blend the requested mip levels.
+#[test]
+pub(super) fn cube_lod_selects_level_zero_one_and_trilinear() {
+    let mut tex = Texture::new(TextureTarget::CubeMap);
+    for face in 0..6 {
+        tex.upload_2d(
+            face,
+            0,
+            4,
+            4,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&[255u8, 0, 0, 255].repeat(16)),
+            UnpackParams::default(),
+        )
+        .expect("level 0");
+        tex.upload_2d(
+            face,
+            1,
+            2,
+            2,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&[0u8, 255, 0, 255].repeat(4)),
+            UnpackParams::default(),
+        )
+        .expect("level 1");
+    }
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    let dir = |lod: f32| {
+        let x = Lane16::splat_f32(0.0);
+        let y = Lane16::splat_f32(0.0);
+        let z = Lane16::splat_f32(1.0);
+        let l = Lane16::splat_f32(lod);
+        let mut out = [Lane16::zero(); 4];
+        bound.sample_cube_lod_16(0, &x, &y, &z, &l, &Lane16::all_ones(), &mut out);
+        [
+            out[0].0[0].to_f32s()[0],
+            out[1].0[0].to_f32s()[0],
+            out[2].0[0].to_f32s()[0],
+        ]
+    };
+    let level0 = dir(0.0);
+    assert!(
+        (level0[0] - 1.0).abs() < 1e-6 && level0[1].abs() < 1e-6,
+        "{level0:?}"
+    );
+    let level1 = dir(1.0);
+    assert!(
+        level1[0].abs() < 1e-6 && (level1[1] - 1.0).abs() < 1e-6,
+        "{level1:?}"
+    );
+    let half = dir(0.5);
+    assert!(
+        (half[0] - 0.5).abs() < 1e-6 && (half[1] - 0.5).abs() < 1e-6,
+        "{half:?}"
+    );
+}
+
+/// `sampler2DShadow` evaluates `D_ref op D_t` (ES 3.0 §3.8.14) and filters the results.
+#[test]
+pub(super) fn shadow_compare_and_pcf_bilinear() {
+    let depth_2x2 = |values: [f32; 4]| {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_depth_f32(0, 0, 2, 2, &values).expect("depth");
+        tex
+    };
+    let uniform = depth_2x2([0.5; 4]);
+    let nearest = SamplerState {
+        min_filter: FilterMode::Nearest,
+        mag_filter: FilterMode::Nearest,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        compare_mode: 0x884E,
+        compare_func: 0x0203,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &uniform, nearest));
+    // `ref_z <= depth` is lit; `ref_z > depth` is shadowed.
+    assert_eq!(shadow_at(&bound, 0.25, 0.25, 0.25), 1.0);
+    assert_eq!(shadow_at(&bound, 0.25, 0.25, 0.75), 0.0);
+    assert_eq!(shadow_at(&bound, 0.75, 0.75, 0.25), 1.0);
+    // GREATER compares the same two operands, so it inverts the LEQUAL result.
+    let greater = SamplerState {
+        compare_func: 0x0204,
+        ..nearest
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &uniform, greater));
+    assert_eq!(shadow_at(&bound, 0.25, 0.25, 0.25), 0.0);
+    assert_eq!(shadow_at(&bound, 0.25, 0.25, 0.75), 1.0);
+    // Half the 2x2 taps pass at `ref_z = 0.5`, so the bilinear PCF is 0.5.
+    let split = depth_2x2([0.2, 0.8, 0.2, 0.8]);
+    let linear = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        ..nearest
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &split, linear));
+    let pcf = shadow_at(&bound, 0.5, 0.5, 0.5);
+    assert!((pcf - 0.5).abs() < 1e-6, "2x2 PCF = {pcf}");
+    // Three of four taps pass here, so GREATER turns 0.75 into 0.25.
+    let asym = depth_2x2([0.2, 0.8, 0.8, 0.8]);
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &asym, linear));
+    let lequal = shadow_at(&bound, 0.5, 0.5, 0.5);
+    assert!((lequal - 0.75).abs() < 1e-6, "LEQUAL PCF = {lequal}");
+    let greater = SamplerState {
+        compare_func: 0x0204,
+        ..linear
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &asym, greater));
+    let flipped = shadow_at(&bound, 0.5, 0.5, 0.5);
+    assert!((flipped - 0.25).abs() < 1e-6, "GREATER PCF = {flipped}");
+}
+
+pub(super) fn gradient_3d(width: u32, height: u32, depth: u32) -> Texture {
+    let mut bytes = Vec::new();
+    for z in 0..depth {
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&[
+                    (x * 37 + y * 11 + z * 5) as u8,
+                    (x * 5 + y * 91 + z * 7) as u8,
+                    (x * 173 + y * 29 + z * 13) as u8,
+                    (x * 61 + y * 7 + z * 3 + 255) as u8,
+                ]);
+            }
+        }
+    }
+    let mut tex = Texture::new(TextureTarget::Tex3D);
+    tex.upload_3d(
+        0,
+        width,
+        height,
+        depth,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&bytes),
+        UnpackParams::default(),
+    )
+    .expect("3d upload");
+    tex
+}
+
+/// Batched 3D RGBA8 sampling must match the per-lane reference across wraps and filters.
+#[test]
+pub(super) fn sample_3d_16_fast_path_matches_per_lane_reference() {
+    let us = [
+        [-1.25f32, -0.0, 0.13, 0.5],
+        [0.87, 1.0, 2.3, 0.0],
+        [-0.7, 0.25, 1.0, 0.75],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.99, 0.01, 0.5, 0.75],
+        [1.3, -2.1, 0.0, 4.4],
+        [0.25, 0.5, 0.75, 0.125],
+    ];
+    let ws = [
+        [0.37f32, 0.81, -0.5, 1.7],
+        [0.0, 0.5, 1.0, 2.5],
+        [-1.1, 0.2, 0.9, 0.4],
+        [0.5, 0.25, 0.75, 0.125],
+    ];
+    let (u, v, w) = (lanes16(&us), lanes16(&vs), lanes16(&ws));
+    let wraps = [
+        WrapMode::Repeat,
+        WrapMode::ClampToEdge,
+        WrapMode::MirroredRepeat,
+    ];
+    let mut fast_hits = 0usize;
+    for (dw, dh, dd) in [(4u32, 4u32, 4u32), (5, 3, 2)] {
+        let tex = gradient_3d(dw, dh, dd);
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            for wrap_s in wraps {
+                for wrap_t in wraps {
+                    for wrap_r in wraps {
+                        let state = SamplerState {
+                            min_filter: filter,
+                            mag_filter: filter,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s,
+                            wrap_t,
+                            wrap_r,
+                            ..SamplerState::default()
+                        };
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        let mut out = [Lane16::zero(); 4];
+                        bound.sample_3d_16(0, &u, &v, &w, &Lane16::all_ones(), &mut out);
+                        let mut fast = [Lane16::zero(); 4];
+                        let fast_ok =
+                            sample_3d_batch_fast(&tex, &state, &u, &v, &w, None, 0xF, &mut fast);
+                        fast_hits += usize::from(fast_ok);
+                        let mirror = [wrap_s, wrap_t, wrap_r].contains(&WrapMode::MirroredRepeat);
+                        let tol = if filter == FilterMode::Linear && mirror {
+                            1e-5
+                        } else {
+                            0.0
+                        };
+                        for q in 0..4 {
+                            for lane in 0..4 {
+                                let want = sample_3d_lane(
+                                    &tex,
+                                    &state,
+                                    us[q][lane],
+                                    vs[q][lane],
+                                    ws[q][lane],
+                                    0.0,
+                                );
+                                for c in 0..4 {
+                                    let got = out[c].0[q].to_f32s()[lane];
+                                    let case = format!(
+                                        "{dw}x{dh}x{dd} {filter:?} {wrap_s:?} \
+                                             {wrap_t:?} {wrap_r:?} q{q} l{lane} c{c}"
+                                    );
+                                    assert_close(got, want[c], tol, &case);
+                                    if fast_ok {
+                                        let got_fast = fast[c].0[q].to_f32s()[lane];
+                                        assert_close(got_fast, want[c], tol, &case);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fast_hits > 0, "3D fast path never selected");
+}
+
+/// Explicit 3D LODs cover single-level plans, mip blends and divergent lane levels.
+#[test]
+pub(super) fn sample_3d_lod_16_matches_per_lane_reference_for_mips_and_edge_lods() {
+    let mut tex = gradient_3d(4, 4, 4);
+    tex.generate_mipmaps();
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.02, 0.51, 0.99, 0.25],
+        [-1.2, 1.7, 2.5, -3.9],
+        [0.5, 0.25, 0.75, 0.125],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.99, 0.01, 0.5, 0.75],
+        [1.3, -2.1, 0.0, 4.4],
+        [0.25, 0.5, 0.75, 0.125],
+    ];
+    let ws = [
+        [0.37f32, 0.81, -0.5, 1.7],
+        [0.0, 0.5, 1.0, 2.5],
+        [-1.1, 0.2, 0.9, 0.4],
+        [0.5, 0.25, 0.75, 0.125],
+    ];
+    let (u, v, w) = (lanes16(&us), lanes16(&vs), lanes16(&ws));
+    let lods = [
+        Lane16::splat_f32(0.0),
+        Lane16::splat_f32(1.0),
+        Lane16::splat_f32(1.5),
+        Lane16::from_array(core::array::from_fn(|i| (i % 4) as f32 * 0.5)),
+        Lane16::from_array(core::array::from_fn(|i| {
+            if i % 4 == 0 {
+                f32::NAN
+            } else {
+                1.2
+            }
+        })),
+    ];
+    for mip in [
+        MipFilterMode::None,
+        MipFilterMode::Nearest,
+        MipFilterMode::Linear,
+    ] {
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            let state = SamplerState {
+                min_filter: filter,
+                mag_filter: filter,
+                mip_filter: mip,
+                wrap_s: WrapMode::MirroredRepeat,
+                wrap_t: WrapMode::ClampToEdge,
+                wrap_r: WrapMode::Repeat,
+                ..SamplerState::default()
+            };
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, state));
+            for lod in &lods {
+                let mut out = [Lane16::zero(); 4];
+                bound.sample_3d_lod_16(0, &u, &v, &w, lod, &Lane16::all_ones(), &mut out);
+                for q in 0..4 {
+                    for lane in 0..4 {
+                        let want = sample_3d_lane(
+                            &tex,
+                            &state,
+                            us[q][lane],
+                            vs[q][lane],
+                            ws[q][lane],
+                            lod.0[q].to_f32s()[lane],
+                        );
+                        for c in 0..4 {
+                            let got = out[c].0[q].to_f32s()[lane];
+                            let tol = if filter == FilterMode::Linear {
+                                1e-5
+                            } else {
+                                0.0
+                            };
+                            assert_close(
+                                got,
+                                want[c],
+                                tol,
+                                &format!("{mip:?} {filter:?} q{q} l{lane} c{c}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn gradient_array(width: u32, height: u32, layers: u32) -> Texture {
+    let mut bytes = Vec::new();
+    for z in 0..layers {
+        for y in 0..height {
+            for x in 0..width {
+                bytes.extend_from_slice(&[
+                    (x * 37 + y * 11 + z * 5) as u8,
+                    (x * 5 + y * 91 + z * 7) as u8,
+                    (x * 173 + y * 29 + z * 13) as u8,
+                    (x * 61 + y * 7 + z * 3 + 255) as u8,
+                ]);
+            }
+        }
+    }
+    let mut tex = Texture::new(TextureTarget::Tex2DArray);
+    tex.upload_3d(
+        0,
+        width,
+        height,
+        layers,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&bytes),
+        UnpackParams::default(),
+    )
+    .expect("array upload");
+    tex
+}
+
+/// Mixed-layer array batches take the batched RGBA8 path and match the scalar reference.
+#[test]
+pub(super) fn sample_array_16_fast_path_matches_per_lane_reference() {
+    let us = [
+        [-1.25f32, -0.0, 0.13, 0.5],
+        [0.87, 1.0, 2.3, 0.0],
+        [-0.7, 0.25, 1.0, 0.75],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.99, 0.01, 0.5, 0.75],
+        [1.3, -2.1, 0.0, 4.4],
+        [0.25, 0.5, 0.75, 0.125],
+    ];
+    let layers = lanes16(&[
+        [-1.0f32, 0.0, 1.5, 2.9],
+        [f32::NAN, f32::INFINITY, 0.49, 1.51],
+        [2.0, 0.5, 1.0, -3.0],
+        [0.0, 1.0, 0.0, 1.0],
+    ]);
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    let wraps = [
+        WrapMode::Repeat,
+        WrapMode::ClampToEdge,
+        WrapMode::MirroredRepeat,
+    ];
+    let mut fast_hits = 0usize;
+    for (aw, ah, al) in [(4u32, 4u32, 3u32), (5, 3, 2)] {
+        let tex = gradient_array(aw, ah, al);
+        assert_eq!(uniform_array_layer(&layers, 0xF, al), None);
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            for wrap_s in wraps {
+                for wrap_t in wraps {
+                    let state = SamplerState {
+                        min_filter: filter,
+                        mag_filter: filter,
+                        mip_filter: MipFilterMode::None,
+                        wrap_s,
+                        wrap_t,
+                        ..SamplerState::default()
+                    };
+                    let mut bound = BoundSamplers::new();
+                    assert!(bound.bind(0, &tex, state));
+                    let mut out = [Lane16::zero(); 4];
+                    bound.sample_2d_array_16(0, &u, &v, &layers, &Lane16::all_ones(), &mut out);
+                    let (levels, _) = tex.level_window(0, &state).expect("window");
+                    let mut fast = [Lane16::zero(); 4];
+                    let fast_ok =
+                        sample_array_16_fast(levels, &state, &u, &v, &layers, None, 0xF, &mut fast);
+                    fast_hits += usize::from(fast_ok);
+                    let mirror = [wrap_s, wrap_t].contains(&WrapMode::MirroredRepeat);
+                    let tol = if filter == FilterMode::Linear && mirror {
+                        1e-5
+                    } else {
+                        0.0
+                    };
+                    for q in 0..4 {
+                        for lane in 0..4 {
+                            let want = sample_array_lane(
+                                &tex,
+                                &state,
+                                us[q][lane],
+                                vs[q][lane],
+                                layers.0[q].to_f32s()[lane],
+                                0.0,
+                            );
+                            for c in 0..4 {
+                                let got = out[c].0[q].to_f32s()[lane];
+                                let case = format!(
+                                    "{aw}x{ah}x{al} {filter:?} {wrap_s:?} \
+                                         {wrap_t:?} q{q} l{lane} c{c}"
+                                );
+                                assert_close(got, want[c], tol, &case);
+                                if fast_ok {
+                                    let got_fast = fast[c].0[q].to_f32s()[lane];
+                                    assert_close(got_fast, want[c], tol, &case);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(fast_hits > 0, "array fast path never selected");
+}
+
+/// Array explicit LODs and sRGB levels keep parity with the per-lane reference.
+#[test]
+pub(super) fn sample_array_lod_16_matches_per_lane_reference_for_mips_and_srgb() {
+    let mut tex = gradient_array(4, 4, 3);
+    tex.generate_mipmaps();
+    let us = [
+        [0.13f32, 0.37, 0.61, 0.89],
+        [0.02, 0.51, 0.99, 0.25],
+        [-1.2, 1.7, 2.5, -3.9],
+        [0.5, 0.25, 0.75, 0.125],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.99, 0.01, 0.5, 0.75],
+        [1.3, -2.1, 0.0, 4.4],
+        [0.25, 0.5, 0.75, 0.125],
+    ];
+    let layers = lanes16(&[
+        [-1.0f32, 0.0, 1.5, 2.9],
+        [f32::NAN, f32::INFINITY, 0.49, 1.51],
+        [2.0, 0.5, 1.0, -3.0],
+        [0.0, 1.0, 0.0, 1.0],
+    ]);
+    let (u, v) = (lanes16(&us), lanes16(&vs));
+    let lods = [
+        Lane16::splat_f32(0.0),
+        Lane16::splat_f32(1.0),
+        Lane16::splat_f32(1.5),
+        Lane16::from_array(core::array::from_fn(|i| (i % 4) as f32 * 0.5)),
+    ];
+    for mip in [
+        MipFilterMode::None,
+        MipFilterMode::Nearest,
+        MipFilterMode::Linear,
+    ] {
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            let state = SamplerState {
+                min_filter: filter,
+                mag_filter: filter,
+                mip_filter: mip,
+                wrap_s: WrapMode::Repeat,
+                wrap_t: WrapMode::ClampToEdge,
+                ..SamplerState::default()
+            };
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, state));
+            for lod in &lods {
+                let mut out = [Lane16::zero(); 4];
+                bound.sample_2d_array_lod_16(
+                    0,
+                    &u,
+                    &v,
+                    &layers,
+                    lod,
+                    &Lane16::all_ones(),
+                    &mut out,
+                );
+                for q in 0..4 {
+                    for lane in 0..4 {
+                        let want = sample_array_lane(
+                            &tex,
+                            &state,
+                            us[q][lane],
+                            vs[q][lane],
+                            layers.0[q].to_f32s()[lane],
+                            lod.0[q].to_f32s()[lane],
+                        );
+                        for c in 0..4 {
+                            let got = out[c].0[q].to_f32s()[lane];
+                            assert_close(
+                                got,
+                                want[c],
+                                0.0,
+                                &format!("{mip:?} {filter:?} q{q} l{lane} c{c}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut srgb = gradient_array(2, 2, 2);
+    srgb.faces[0][0].format = TexFormat::Srgb8Alpha8;
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        mip_filter: MipFilterMode::None,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &srgb, state));
+    let u2 = Lane16::splat_f32(0.25);
+    let v2 = Lane16::splat_f32(0.75);
+    let l2 = Lane16::splat_f32(1.0);
+    let mut out = [Lane16::zero(); 4];
+    bound.sample_2d_array_16(0, &u2, &v2, &l2, &Lane16::all_ones(), &mut out);
+    let want = sample_array_lane(&srgb, &state, 0.25, 0.75, 1.0, 0.0);
+    for c in 0..4 {
+        assert_close(
+            out[c].0[0].to_f32s()[0],
+            want[c],
+            0.0,
+            &format!("srgb channel {c}"),
+        );
+    }
+}
+
+pub(super) fn gradient_depth(width: u32, height: u32) -> Texture {
+    let mut depths = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            depths.push(((x * 7 + y * 13) % 17) as f32 / 16.0);
+        }
+    }
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    tex.upload_depth_f32(0, 0, width, height, &depths)
+        .expect("depth");
+    tex
+}
+
+/// Batched shadow sampling matches the per-lane reference for all formats and wraps.
+#[test]
+pub(super) fn sample_2d_shadow_16_fast_path_matches_per_lane_reference() {
+    let us = [
+        [-1.25f32, -0.0, 0.13, 0.5],
+        [0.87, 1.0, 2.3, 0.0],
+        [-0.7, 0.25, 1.0, 0.75],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let vs = [
+        [0.21f32, 0.43, 0.67, 0.93],
+        [0.99, 0.01, 0.5, 0.75],
+        [1.3, -2.1, 0.0, 4.4],
+        [0.25, 0.5, 0.75, 0.125],
+    ];
+    let refs = [
+        [0.0f32, 0.25, 0.5, 0.75],
+        [1.0, -1.0, 2.0, 0.3],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.6],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let active = Lane16([
+        Lane4::all_ones(),
+        Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+        Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
+        Lane4::all_ones(),
+    ]);
+    let (u, v, rz) = (lanes16(&us), lanes16(&vs), lanes16(&refs));
+    let wraps = [
+        WrapMode::Repeat,
+        WrapMode::ClampToEdge,
+        WrapMode::MirroredRepeat,
+    ];
+    let funcs = [
+        0x0200u32, 0x0201, 0x0202, 0x0203, 0x0204, 0x0205, 0x0206, 0x1234,
+    ];
+    let mut textures = Vec::new();
+    for (w, h) in [(4u32, 4u32), (5, 3)] {
+        textures.push(gradient_depth(w, h));
+        let mut f32_tex = Texture::new(TextureTarget::Tex2D);
+        let mut floats = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x * 7 + y * 13) % 17) as f32 / 16.0;
+                floats.extend_from_slice(&[d, 0.0, 0.0, 1.0]);
+            }
+        }
+        f32_tex.upload_rgba32f(0, 0, w, h, &floats).expect("f32");
+        textures.push(f32_tex);
+        let mut u8_tex = Texture::new(TextureTarget::Tex2D);
+        let mut bytes = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let d = (((x * 7 + y * 13) % 17) * 255 / 16) as u8;
+                bytes.extend_from_slice(&[d, 0, 0, 255]);
+            }
+        }
+        u8_tex
+            .upload_2d(
+                0,
+                0,
+                w,
+                h,
+                TexFormat::Rgba8,
+                TexDataType::UnsignedByte,
+                Some(&bytes),
+                UnpackParams::default(),
+            )
+            .expect("u8");
+        textures.push(u8_tex);
+    }
+    for tex in &textures {
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            for wrap_s in wraps {
+                for wrap_t in wraps {
+                    let mirror = [wrap_s, wrap_t].contains(&WrapMode::MirroredRepeat);
+                    let tol = if filter == FilterMode::Linear && mirror {
+                        1e-5
+                    } else {
+                        0.0
+                    };
+                    for &func in &funcs {
+                        let state = SamplerState {
+                            min_filter: filter,
+                            mag_filter: filter,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s,
+                            wrap_t,
+                            compare_mode: 0x884E,
+                            compare_func: func,
+                            ..SamplerState::default()
+                        };
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, tex, state));
+                        let out = bound.sample_2d_shadow_16(0, &u, &v, &rz, &active);
+                        let got = out.to_array();
+                        for q in 0..4 {
+                            for lane in 0..4 {
+                                let is_active = lane_f32(active.0[q], lane) != 0.0;
+                                let want = if is_active {
+                                    sample_shadow_lane(
+                                        tex,
+                                        &state,
+                                        lane_f32(u.0[q], lane).to_bits(),
+                                        lane_f32(v.0[q], lane).to_bits(),
+                                        lane_f32(rz.0[q], lane).to_bits(),
+                                    )
+                                } else {
+                                    0.0
+                                };
+                                let idx = q * 4 + lane;
+                                assert_close(
+                                    got[idx],
+                                    want,
+                                    tol,
+                                    &format!(
+                                        "{filter:?} {wrap_s:?} {wrap_t:?} {func:#x} \
+                                             q{q} l{lane}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Truncated float and byte texels read as zero like the scalar shadow reference.
+#[test]
+pub(super) fn sample_2d_shadow_16_truncated_sources_match_scalar() {
+    for (format, data) in [
+        (
+            TexFormat::Rgba32F,
+            TexelData::F32(vec![0.25, 0.75, 0.5, 1.0, 0.1]),
+        ),
+        (TexFormat::Rgba8, TexelData::U8(vec![64, 128, 192, 255, 32])),
+    ] {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.faces[0].push(MipLevel {
+            width: 2,
+            height: 2,
+            depth: 1,
+            format,
+            data,
+        });
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            compare_mode: 0x884E,
+            compare_func: 0x0203,
+            ..SamplerState::default()
+        };
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let u = lanes16(&[[0.25, 0.75, 0.25, 0.75]; 4]);
+        let v = lanes16(&[[0.25, 0.25, 0.75, 0.75]; 4]);
+        let rz = Lane16::splat_f32(0.5);
+        let active = Lane16::all_ones();
+        let out = bound
+            .sample_2d_shadow_16(0, &u, &v, &rz, &active)
+            .to_array();
+        for q in 0..4 {
+            for lane in 0..4 {
+                let want = sample_shadow_lane(
+                    &tex,
+                    &state,
+                    lane_f32(u.0[q], lane).to_bits(),
+                    lane_f32(v.0[q], lane).to_bits(),
+                    0.5f32.to_bits(),
+                );
+                assert_eq!(
+                    out[q * 4 + lane].to_bits(),
+                    want.to_bits(),
+                    "{format:?} q{q} l{lane}"
+                );
+            }
+        }
+    }
+}
+
+/// Tight clamp depth shadow kernel matches scalar at edges, out-of-range coordinates,
+/// partial active masks, and special reference depths for both compares and filters.
+#[test]
+pub(super) fn sample_2d_shadow_depth_clamp_fast_path_matches_scalar_at_edges() {
+    let us = [
+        [-0.25f32, 0.0, 0.999, 1.0],
+        [1.25, 0.5, -1.5, 2.0],
+        [0.5, 0.0, 0.25, 0.75],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.125],
+    ];
+    let vs = [
+        [0.0f32, 0.999, 1.0, -0.25],
+        [0.25, 1.25, 0.5, -1.0],
+        [1.0, 0.0, 0.75, 0.25],
+        [0.5, 0.5, 0.5, 0.5],
+    ];
+    let refs = [
+        [0.0f32, 0.25, 0.5, 0.75],
+        [1.0, -0.0, 1.5, -0.5],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.125],
+        [0.5, 0.25, 0.75, 0.0],
+    ];
+    let active = Lane16([
+        Lane4::all_ones(),
+        Lane4::from_f32s(1.0, 0.0, 1.0, 0.0),
+        Lane4::zero(),
+        Lane4::from_f32s(0.0, 1.0, 0.0, 1.0),
+    ]);
+    let (u, v, rz) = (lanes16(&us), lanes16(&vs), lanes16(&refs));
+    for (w, h) in [(8u32, 8u32), (5, 3)] {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        let depths: Vec<f32> = (0..(w * h) as usize)
+            .map(|i| ((i * 7) % 17) as f32 / 16.0)
+            .collect();
+        tex.upload_depth_f32(0, 0, w, h, &depths)
+            .expect("depth level");
+        for filter in [FilterMode::Nearest, FilterMode::Linear] {
+            for func in [0x0201u32, 0x0203] {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: MipFilterMode::None,
+                    wrap_s: WrapMode::ClampToEdge,
+                    wrap_t: WrapMode::ClampToEdge,
+                    compare_mode: 0x884E,
+                    compare_func: func,
+                    ..SamplerState::default()
+                };
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+                let got = bound
+                    .sample_2d_shadow_16(0, &u, &v, &rz, &active)
+                    .to_array();
+                for q in 0..4 {
+                    for l in 0..4 {
+                        let is_active = lane_f32(active.0[q], l) != 0.0;
+                        let want = if is_active {
+                            sample_shadow_lane(
+                                &tex,
+                                &state,
+                                lane_f32(u.0[q], l).to_bits(),
+                                lane_f32(v.0[q], l).to_bits(),
+                                lane_f32(rz.0[q], l).to_bits(),
+                            )
+                        } else {
+                            0.0
+                        };
+                        assert_eq!(
+                            got[q * 4 + l].to_bits(),
+                            want.to_bits(),
+                            "{w}x{h} {filter:?} {func:#x} q{q} l{l}"
+                        );
+                    }
+                }
+            }
+        }
+        // Negative control: a non-clamp wrap keeps the generic path and matches scalar.
+        let state = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::ClampToEdge,
+            compare_mode: 0x884E,
+            compare_func: 0x0203,
+            ..SamplerState::default()
+        };
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, state));
+        let got = bound
+            .sample_2d_shadow_16(0, &u, &v, &rz, &active)
+            .to_array();
+        for q in 0..4 {
+            for l in 0..4 {
+                let is_active = lane_f32(active.0[q], l) != 0.0;
+                let want = if is_active {
+                    sample_shadow_lane(
+                        &tex,
+                        &state,
+                        lane_f32(u.0[q], l).to_bits(),
+                        lane_f32(v.0[q], l).to_bits(),
+                        lane_f32(rz.0[q], l).to_bits(),
+                    )
+                } else {
+                    0.0
+                };
+                assert_eq!(
+                    got[q * 4 + l].to_bits(),
+                    want.to_bits(),
+                    "repeat {w}x{h} q{q} l{l}"
+                );
+            }
+        }
+    }
+}
+
+/// A single layer for the whole batch takes the 16-wide kernel and must match the per-lane
+/// `sample_array_lane` reference, including when the lanes disagree on the layer.
+#[test]
+pub(super) fn array_same_layer_batch_matches_the_per_lane_reference() {
+    let mut tex = Texture::new(TextureTarget::Tex2DArray);
+    // 5x3, three layers, NPOT so the row-major gather is the one under test.
+    let mut data = Vec::new();
+    for layer in 0..3u32 {
+        for y in 0..3u32 {
+            for x in 0..5u32 {
+                data.extend_from_slice(&[
+                    (x * 37 + y * 11 + layer * 5) as u8,
+                    (x * 5 + y * 91 + layer) as u8,
+                    (x * 173 + y * 29) as u8,
+                    255,
+                ]);
+            }
+        }
+    }
+    tex.upload_3d(
+        0,
+        5,
+        3,
+        3,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&data),
+        UnpackParams::default(),
+    )
+    .expect("array upload");
+    let us = [-1.25f32, 0.0, 0.5, 1.0];
+    let vs = [0.0f32, 0.25, 0.75, 1.0];
+    let uq: [[f32; 4]; 4] = core::array::from_fn(|q| [us[q]; 4]);
+    let vq: [[f32; 4]; 4] = core::array::from_fn(|q| [vs[q]; 4]);
+    let (u, v) = (lanes16(&uq), lanes16(&vq));
+    let wraps = [
+        WrapMode::Repeat,
+        WrapMode::ClampToEdge,
+        WrapMode::MirroredRepeat,
+    ];
+    for filter in [FilterMode::Linear, FilterMode::Nearest] {
+        let tol = if filter == FilterMode::Linear {
+            FIXED_STEP
+        } else {
+            0.0
+        };
+        for wrap_s in wraps {
+            for wrap_t in wraps {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: MipFilterMode::None,
+                    wrap_s,
+                    wrap_t,
+                    ..SamplerState::default()
+                };
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+                // One layer for all 16 lanes, and a second batch that mixes layers per lane.
+                let batches = [
+                    Lane16::splat_f32(1.0),
+                    Lane16::from_array(core::array::from_fn(|i| (i % 3) as f32)),
+                ];
+                for layers in batches {
+                    let mut out = [Lane16::zero(); 4];
+                    bound.sample_2d_array_16(0, &u, &v, &layers, &Lane16::all_ones(), &mut out);
+                    for q in 0..4 {
+                        for lane in 0..4 {
+                            let layer = layers.0[q].to_f32s()[lane];
+                            let want = sample_array_lane(&tex, &state, us[q], vs[q], layer, 0.0);
+                            for c in 0..4 {
+                                assert_close(
+                                    out[c].0[q].to_f32s()[lane],
+                                    want[c],
+                                    tol,
+                                    &format!("{filter:?} {wrap_s:?} {wrap_t:?} q{q} l{lane} c{c}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Explicit-LOD cube batches match the per-lane scalar sampler bit for bit for RGBA16F
+/// across all six faces, integer and fractional LODs, and cross-face quads.
+#[test]
+pub(super) fn cube_lod_16_f16_matches_scalar_bit_exact_across_faces_and_lods() {
+    let mut tex = Texture::new(TextureTarget::CubeMap);
+    for face in 0..6u32 {
+        for (level, size) in [(0usize, 4u32), (1, 2), (2, 1)] {
+            let mut bytes = Vec::new();
+            for y in 0..size {
+                for x in 0..size {
+                    let rgba = [
+                        (x as f32 + face as f32 * 0.25 + level as f32) * 0.125 - 0.5,
+                        (y as f32 - face as f32 * 0.125) * 0.25,
+                        ((x + y + face + level as u32) % 4) as f32 * 0.25 - 0.375,
+                        if (x + y + face) % 3 == 0 { 0.0 } else { 1.0 },
+                    ];
+                    for h in rgba.map(f32_to_f16) {
+                        bytes.extend_from_slice(&h.to_le_bytes());
+                    }
+                }
+            }
+            tex.upload_2d(
+                face as usize,
+                level,
+                size,
+                size,
+                TexFormat::Rgba16F,
+                TexDataType::HalfFloat,
+                Some(&bytes),
+                UnpackParams::default(),
+            )
+            .expect("cube f16 upload");
+        }
+    }
+    let dirs: [[[f32; 3]; 4]; 4] = [
+        [
+            [1.0, 0.1, -0.2],
+            [1.0, 0.3, 0.1],
+            [1.0, -0.2, 0.25],
+            [1.0, -0.35, -0.15],
+        ],
+        [
+            [0.2, 1.0, 0.3],
+            [-0.15, 1.0, -0.25],
+            [0.35, 1.0, 0.1],
+            [-0.3, 1.0, -0.4],
+        ],
+        [
+            [-0.2, 0.15, 1.0],
+            [0.3, -0.25, 1.0],
+            [-0.4, -0.1, 1.0],
+            [0.1, 0.35, 1.0],
+        ],
+        [
+            [-1.0, 0.2, 0.3],
+            [0.1, -1.0, 0.2],
+            [0.2, 0.3, -1.0],
+            [1.0, 0.1, -0.2],
+        ],
+    ];
+    let xq: [[f32; 4]; 4] = core::array::from_fn(|q| core::array::from_fn(|l| dirs[q][l][0]));
+    let yq: [[f32; 4]; 4] = core::array::from_fn(|q| core::array::from_fn(|l| dirs[q][l][1]));
+    let zq: [[f32; 4]; 4] = core::array::from_fn(|q| core::array::from_fn(|l| dirs[q][l][2]));
+    let (x, y, z) = (lanes16(&xq), lanes16(&yq), lanes16(&zq));
+    for wrap in [WrapMode::ClampToEdge, WrapMode::Repeat] {
+        for mip in [
+            MipFilterMode::None,
+            MipFilterMode::Nearest,
+            MipFilterMode::Linear,
+        ] {
+            for filter in [FilterMode::Linear, FilterMode::Nearest] {
+                let state = SamplerState {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    mip_filter: mip,
+                    wrap_s: wrap,
+                    wrap_t: wrap,
+                    ..SamplerState::default()
+                };
+                let mut bound = BoundSamplers::new();
+                assert!(bound.bind(0, &tex, state));
+                for lod in [0.0f32, 0.5, 1.0, 1.25, 2.0, 3.0] {
+                    let l = Lane16::splat_f32(lod);
+                    let mut out = [Lane16::zero(); 4];
+                    bound.sample_cube_lod_16(0, &x, &y, &z, &l, &Lane16::all_ones(), &mut out);
+                    for q in 0..4 {
+                        let want = tex.sample_cube_lod(&state, x.0[q], y.0[q], z.0[q], l.0[q]);
+                        for c in 0..4 {
+                            for lane in 0..4 {
+                                assert_eq!(
+                                    out[c].0[q].to_f32s()[lane].to_bits(),
+                                    want[c].to_f32s()[lane].to_bits(),
+                                    "{wrap:?} {mip:?} {filter:?} lod {lod} q{q} c{c} l{lane}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Same-face cube quads at an explicit LOD take the 16-wide kernel; the per-lane
+/// `sample_cube_lod` reference must agree within one fixed-point step.
+#[test]
+pub(super) fn cube_lod_same_face_matches_the_per_lane_sampler() {
+    let mut tex = Texture::new(TextureTarget::CubeMap);
+    for face in 0..6 {
+        let bytes: Vec<u8> = (0..9)
+            .flat_map(|i| {
+                let face = face as u32;
+                [
+                    (i * 7 + face * 3) as u8,
+                    (i * 11) as u8,
+                    (i * 5 + face) as u8,
+                    255,
+                ]
+            })
+            .collect();
+        tex.upload_2d(
+            face,
+            0,
+            3,
+            3,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("face level 0");
+        tex.upload_2d(
+            face,
+            1,
+            1,
+            1,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&[10u8, 20, 30, 255]),
+            UnpackParams::default(),
+        )
+        .expect("face level 1");
+    }
+    // Four directions that all land on +Z, so the quad stays on one face.
+    let dirs = [
+        [0.05f32, 0.05, 1.0],
+        [0.1, -0.05, 1.0],
+        [-0.1, 0.1, 1.0],
+        [0.0, -0.1, 1.0],
+    ];
+    let xq: [[f32; 4]; 4] = core::array::from_fn(|q| [dirs[q][0]; 4]);
+    let yq: [[f32; 4]; 4] = core::array::from_fn(|q| [dirs[q][1]; 4]);
+    let zq: [[f32; 4]; 4] = core::array::from_fn(|q| [dirs[q][2]; 4]);
+    let (x, y, z) = (lanes16(&xq), lanes16(&yq), lanes16(&zq));
+    for mip in [
+        MipFilterMode::None,
+        MipFilterMode::Nearest,
+        MipFilterMode::Linear,
+    ] {
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            let state = SamplerState {
+                min_filter: filter,
+                mag_filter: filter,
+                mip_filter: mip,
+                wrap_s: WrapMode::ClampToEdge,
+                wrap_t: WrapMode::ClampToEdge,
+                ..SamplerState::default()
+            };
+            let mut bound = BoundSamplers::new();
+            assert!(bound.bind(0, &tex, state));
+            let tol = if filter == FilterMode::Linear {
+                FIXED_STEP
+            } else {
+                0.0
+            };
+            for lod in [0.0f32, 0.5, 1.0, 3.0] {
+                let l = Lane16::splat_f32(lod);
+                let mut out = [Lane16::zero(); 4];
+                bound.sample_cube_lod_16(0, &x, &y, &z, &l, &Lane16::all_ones(), &mut out);
+                for (q, d) in dirs.iter().enumerate() {
+                    let want = tex.sample_cube_lod(
+                        &state,
+                        Lane4::splat_f32(d[0]),
+                        Lane4::splat_f32(d[1]),
+                        Lane4::splat_f32(d[2]),
+                        Lane4::splat_f32(lod),
+                    );
+                    for c in 0..4 {
+                        for lane in 0..4 {
+                            assert_close(
+                                out[c].0[q].to_f32s()[lane],
+                                want[c].to_f32s()[lane],
+                                tol,
+                                &format!("{mip:?} {filter:?} lod {lod} q{q} c{c} l{lane}"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A plain top-down `RGBA` upload is one contiguous copy and must match the decoder,
+/// while every `UNPACK` transform still runs through the general path.
+#[test]
+pub(super) fn direct_rgba_upload_matches_the_decoder_and_keeps_unpack_transforms() {
+    let bytes: Vec<u8> = (0..16u32 * 4).map(|i| (i * 7) as u8).collect();
+    let mut direct = Texture::new(TextureTarget::Tex2D);
+    direct
+        .upload_2d_src(
+            0,
+            0,
+            4,
+            4,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("direct upload");
+    assert_eq!(direct.copy_rgba8(0, 0).expect("level 0").2, bytes);
+    // Negative control: `flip_y` still reverses the rows.
+    let mut flipped = Texture::new(TextureTarget::Tex2D);
+    flipped
+        .upload_2d_src(
+            0,
+            0,
+            4,
+            4,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams {
+                flip_y: true,
+                ..UnpackParams::default()
+            },
+        )
+        .expect("flipped upload");
+    let want: Vec<u8> = (0..4)
+        .rev()
+        .flat_map(|row| bytes[row * 16..row * 16 + 16].to_vec())
+        .collect();
+    assert_eq!(flipped.copy_rgba8(0, 0).expect("level 0").2, want);
+    // Negative control: a padded row stride still decodes row by row.
+    let mut padded = Vec::new();
+    for row in 0..3usize {
+        padded.extend_from_slice(&bytes[row * 16..row * 16 + 12]);
+        padded.extend_from_slice(&[0u8; 4]);
+    }
+    let mut wide = Texture::new(TextureTarget::Tex2D);
+    wide.upload_2d_src(
+        0,
+        0,
+        3,
+        3,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&padded),
+        UnpackParams {
+            alignment: 8,
+            ..UnpackParams::default()
+        },
+    )
+    .expect("padded upload");
+    let got = wide.copy_rgba8(0, 0).expect("level 0").2;
+    let want: Vec<u8> = (0..3)
+        .flat_map(|row| bytes[row * 16..row * 16 + 12].to_vec())
+        .collect();
+    assert_eq!(got, want, "padded rows decode to the same texels");
+    // A short buffer is rejected before any level is installed.
+    let mut short = Texture::new(TextureTarget::Tex2D);
+    assert_eq!(
+        short.upload_2d_src(
+            0,
+            0,
+            4,
+            4,
+            TexFormat::Rgba8,
+            0x1908,
+            TexDataType::UnsignedByte,
+            Some(&bytes[..60]),
+            UnpackParams::default(),
+        ),
+        Err(0x0501)
+    );
+    assert!(!short.has_level(0, 0));
+    // `RGBA32F` keeps its bits through the same contiguous path.
+    let mut floats = Vec::new();
+    for i in 0..4u32 {
+        for c in 0..4u32 {
+            floats.extend_from_slice(&((i * 4 + c) as f32 * 0.25).to_le_bytes());
+        }
+    }
+    let mut ftex = Texture::new(TextureTarget::Tex2D);
+    ftex.upload_2d_src(
+        0,
+        0,
+        2,
+        2,
+        TexFormat::Rgba32F,
+        0x1908,
+        TexDataType::Float,
+        Some(&floats),
+        UnpackParams::default(),
+    )
+    .expect("float upload");
+    let mut out = [0.0f32; 16];
+    assert!(ftex.copy_level_rgba32f(0, 0, &mut out));
+    for (i, slot) in out.iter().enumerate() {
+        assert_eq!(
+            slot.to_bits(),
+            (i as f32 * 0.25).to_bits(),
+            "float texel {i}"
+        );
+    }
+}
+
+/// `texelFetch` batches `RGBA32F` levels with no normalization and the same zero fill.
+#[test]
+pub(super) fn texel_fetch_2d_16_batches_float_levels() {
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    let mut bytes = Vec::new();
+    for i in 0..6u32 {
+        for c in 0..4u32 {
+            bytes.extend_from_slice(&((i * 4 + c) as f32 + 0.5).to_le_bytes());
+        }
+    }
+    tex.upload_2d_src(
+        0,
+        0,
+        3,
+        2,
+        TexFormat::Rgba32F,
+        0x1908,
+        TexDataType::Float,
+        Some(&bytes),
+        UnpackParams::default(),
+    )
+    .expect("float upload");
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, SamplerState::default()));
+    let xs = [
+        [-1.0f32, 0.0, 2.0, 3.0],
+        [1.0, 2.0, 0.0, 1.0],
+        [0.0, 2.0, 1.0, 3.0],
+        [1.0, 0.0, 2.0, 1.0],
+    ];
+    let ys = [
+        [0.0f32, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 2.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [2.0, 0.0, 1.0, 1.0],
+    ];
+    let x = lanes16(&xs);
+    let y = lanes16(&ys);
+    let mut out = [Lane16::zero(); 4];
+    bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &Lane16::all_ones(), &mut out);
+    for q in 0..4 {
+        for lane in 0..4 {
+            let (ix, iy) = (xs[q][lane], ys[q][lane]);
+            let want = if (0.0..3.0).contains(&ix) && (0.0..2.0).contains(&iy) {
+                let index = iy as usize * 3 + ix as usize;
+                index as f32 * 4.0 + 0.5
+            } else {
+                0.0
+            };
+            assert_eq!(
+                out[0].0[q].to_f32s()[lane],
+                want,
+                "q{q} l{lane} ({ix}, {iy})"
+            );
+        }
+    }
+    // Negative control: the U8 path normalizes, this one keeps the raw float.
+    assert!(out[0].0[0].to_f32s()[1] > 1.0);
+}
+
+/// RGBA32F `texelFetch` batches and 4-lane fetches stay bit-exact in bounds and zero
+/// outside `0..w x 0..h`, including negative, over-width, over-height and partial masks.
+#[test]
+pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_masks() {
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    let mut floats = Vec::new();
+    for i in 0..6u32 {
+        floats.extend_from_slice(&[
+            i as f32 + 0.125,
+            -(i as f32) * 0.5,
+            -0.0,
+            f32::from_bits(0x7fc0_0000 | i),
+        ]);
+    }
+    tex.faces[0].push(MipLevel {
+        width: 3,
+        height: 2,
+        depth: 1,
+        format: TexFormat::Rgba32F,
+        data: TexelData::F32(floats.clone()),
+    });
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, SamplerState::default()));
+    let xs = [
+        [-1.0f32, 0.0, 2.0, 3.0],
+        [1.0, 2.0, 0.0, 1.0],
+        [0.0, 2.0, 1.0, 3.0],
+        [1.0, 0.0, 2.0, 1.0],
+    ];
+    let ys = [
+        [0.0f32, 1.0, 0.0, 1.0],
+        [1.0, 0.0, 2.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [2.0, 0.0, 1.0, 1.0],
+    ];
+    let (x, y) = (lanes16(&xs), lanes16(&ys));
+    let active = Lane16::from_array(core::array::from_fn(|i| {
+        if i < 4 || (8..12).contains(&i) {
+            1.0
+        } else {
+            0.0
+        }
+    }))
+    .gt(Lane16::zero());
+    let mut out = [Lane16::splat_f32(7.0); 4];
+    bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
+    let expected = |ix: f32, iy: f32, c: usize| -> f32 {
+        if ix >= 0.0 && ix < 3.0 && iy >= 0.0 && iy < 2.0 {
+            floats[(iy as usize * 3 + ix as usize) * 4 + c]
+        } else {
+            0.0
+        }
+    };
+    for q in 0..4 {
+        let on = q == 0 || q == 2;
+        for lane in 0..4 {
+            for c in 0..4 {
+                let want = if on {
+                    expected(xs[q][lane], ys[q][lane], c)
+                } else {
+                    0.0
+                };
+                assert_eq!(
+                    out[c].0[q].to_f32s()[lane].to_bits(),
+                    want.to_bits(),
+                    "batch q{q} l{lane} c{c}"
+                );
+            }
+        }
+    }
+    for q in 0..4 {
+        let xq = Lane4::from_f32s(xs[q][0], xs[q][1], xs[q][2], xs[q][3]);
+        let yq = Lane4::from_f32s(ys[q][0], ys[q][1], ys[q][2], ys[q][3]);
+        let got = tex.texel_fetch_2d(xq, yq, Lane4::zero());
+        for c in 0..4 {
+            for lane in 0..4 {
+                let want = expected(xs[q][lane], ys[q][lane], c);
+                assert_eq!(
+                    got[c].to_f32s()[lane].to_bits(),
+                    want.to_bits(),
+                    "lane4 q{q} l{lane} c{c}"
+                );
+            }
+        }
+    }
+}
+
+/// 2D-array layers are selected independently and mip each layer on its own.
+#[test]
+pub(super) fn tex_2d_array_layer_selection_and_mipmaps() {
+    let mut tex = Texture::new(TextureTarget::Tex2DArray);
+    let mut data = [255u8, 0, 0, 255].repeat(4);
+    data.extend([0u8, 255, 0, 255].repeat(4));
+    tex.upload_3d(
+        0,
+        2,
+        2,
+        2,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&data),
+        UnpackParams::default(),
+    )
+    .expect("array upload");
+    assert_eq!(tex.level_depth(0, 0), 2);
+    let state = nearest_state(WrapMode::ClampToEdge);
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    let u = Lane16::splat_f32(0.5);
+    let v = Lane16::splat_f32(0.5);
+    for (layer, want) in [(0.0f32, [255u8, 0, 0, 255]), (1.0, [0, 255, 0, 255])] {
+        let layer = Lane16::splat_f32(layer);
+        let mut out = [Lane16::zero(); 4];
+        bound.sample_2d_array_16(0, &u, &v, &layer, &Lane16::all_ones(), &mut out);
+        let got = [
+            out[0].0[0].to_f32s()[0],
+            out[1].0[0].to_f32s()[0],
+            out[2].0[0].to_f32s()[0],
+            out[3].0[0].to_f32s()[0],
+        ];
+        assert_texel(got, want);
+    }
+    tex.generate_mipmaps();
+    assert_eq!(tex.level_dims(0, 1), Some((1, 1)));
+    assert_eq!(tex.level_depth(0, 1), 2);
+    let mut out = [0u8; 4];
+    assert!(tex.copy_layer_rgba8_flipped(1, 1, &mut out));
+    assert_eq!(out, [0, 255, 0, 255], "each layer keeps its own color");
+}
+
+/// 3D sampling interpolates across `z` when the filter is `LINEAR`.
+#[test]
+pub(super) fn tex_3d_trilinear_z_interpolation() {
+    let mut tex = Texture::new(TextureTarget::Tex3D);
+    tex.upload_3d(
+        0,
+        1,
+        1,
+        2,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&[0, 0, 0, 255, 255, 255, 255, 255]),
+        UnpackParams::default(),
+    )
+    .expect("3d upload");
+    assert_eq!(tex.level_depth(0, 0), 2);
+    let state = SamplerState {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+        wrap_r: WrapMode::ClampToEdge,
+        ..SamplerState::default()
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, state));
+    assert_eq!(bound.texture_size_3d(0, 0), (1, 1, 2));
+    let u = Lane16::splat_f32(0.5);
+    let v = Lane16::splat_f32(0.5);
+    let w = Lane16::splat_f32(0.5);
+    let mut out = [Lane16::zero(); 4];
+    bound.sample_3d_16(0, &u, &v, &w, &Lane16::all_ones(), &mut out);
+    assert!((out[0].0[0].to_f32s()[0] - 0.5).abs() < 1e-6);
+    // Negative control: the nearest filter picks one plane, not the midpoint.
+    let nearest = SamplerState {
+        min_filter: FilterMode::Nearest,
+        mag_filter: FilterMode::Nearest,
+        ..state
+    };
+    let mut bound = BoundSamplers::new();
+    assert!(bound.bind(0, &tex, nearest));
+    let mut out = [Lane16::zero(); 4];
+    bound.sample_3d_16(0, &u, &v, &w, &Lane16::all_ones(), &mut out);
+    let r = out[0].0[0].to_f32s()[0];
+    assert!(r == 0.0 || r == 1.0, "nearest z = {r}");
+}
+
+/// `DEPTH_STENCIL`/`UNSIGNED_INT_24_8` uploads decode the packed 24:8 word.
+#[test]
+pub(super) fn depth24_stencil8_upload_decodes_depth() {
+    let mut tex = Texture::new(TextureTarget::Tex2D);
+    let packed = ((0x80_0000u32) << 8) | 0xAB;
+    tex.upload_2d_src(
+        0,
+        0,
+        1,
+        1,
+        TexFormat::Depth24Stencil8,
+        0x84F9,
+        TexDataType::UnsignedInt248,
+        Some(&packed.to_le_bytes()),
+        UnpackParams::default(),
+    )
+    .expect("depth stencil upload");
+    assert_eq!(tex.level_is_float(0, 0), Some(true));
+    let mut out = [0.0f32; 1];
+    assert!(tex.copy_level_depth_f32(0, 0, &mut out));
+    assert!((out[0] - 0.5).abs() < 1e-6, "depth = {}", out[0]);
+    assert!(TexFormat::Depth24Stencil8.is_depth());
+}
+
+/// Integer formats keep raw values and out-of-range fetches read zero.
+#[test]
+pub(super) fn r32i_and_rgba8ui_texel_fetch_are_exact() {
+    let mut signed = Texture::new(TextureTarget::Tex2D);
+    signed
+        .upload_2d_src(
+            0,
+            0,
+            1,
+            1,
+            TexFormat::R32I,
+            0x8D94,
+            TexDataType::Int,
+            Some(&(-7i32).to_le_bytes()),
+            UnpackParams::default(),
+        )
+        .expect("R32I upload");
+    assert!(TexFormat::R32I.is_integer());
+    let fetch = signed.texel_fetch_2d(Lane4::zero(), Lane4::zero(), Lane4::zero());
+    assert_eq!(fetch[0].to_f32s()[0], -7.0);
+    assert_eq!(fetch[1].to_f32s()[0], 0.0);
+    assert_eq!(fetch[3].to_f32s()[0], 1.0);
+    let oob = signed.texel_fetch_2d(Lane4::splat_f32(4.0), Lane4::zero(), Lane4::zero());
+    assert_eq!(oob[0].to_f32s()[0], 0.0);
+
+    let mut unsigned = Texture::new(TextureTarget::Tex2D);
+    unsigned
+        .upload_2d_src(
+            0,
+            0,
+            1,
+            1,
+            TexFormat::Rgba8Ui,
+            0x8D99,
+            TexDataType::UnsignedByte,
+            Some(&[10, 20, 30, 40]),
+            UnpackParams::default(),
+        )
+        .expect("RGBA8UI upload");
+    let fetch = unsigned.texel_fetch_2d(Lane4::zero(), Lane4::zero(), Lane4::zero());
+    assert_eq!(
+        [
+            fetch[0].to_f32s()[0],
+            fetch[1].to_f32s()[0],
+            fetch[2].to_f32s()[0],
+            fetch[3].to_f32s()[0],
+        ],
+        [10.0, 20.0, 30.0, 40.0]
+    );
+}
+
+/// `UNPACK_SKIP_IMAGES` skips whole source images, not rows.
+#[test]
+pub(super) fn upload_3d_respects_skip_images_and_image_height() {
+    let mut tex = Texture::new(TextureTarget::Tex3D);
+    let data: Vec<u8> = (0..4u8).flat_map(|v| [v, v, v, 255]).collect();
+    let unpack = UnpackParams {
+        alignment: 1,
+        image_height: 1,
+        skip_images: 1,
+        ..UnpackParams::default()
+    };
+    tex.upload_3d(
+        0,
+        1,
+        1,
+        2,
+        TexFormat::Rgba8,
+        0x1908,
+        TexDataType::UnsignedByte,
+        Some(&data),
+        unpack,
+    )
+    .expect("skipped 3d upload");
+    let mut first = [0u8; 4];
+    let mut second = [0u8; 4];
+    assert!(tex.copy_layer_rgba8_flipped(0, 0, &mut first));
+    assert!(tex.copy_layer_rgba8_flipped(0, 1, &mut second));
+    assert_eq!(first, [1, 1, 1, 255]);
+    assert_eq!(second, [2, 2, 2, 255]);
+}
+
+/// Uploading one flipped layer round-trips and leaves the other layers untouched.
+#[test]
+pub(super) fn layer_flipped_upload_and_copy_round_trip() {
+    let plane = plane_rgba8(2, 2);
+    let mut tex = Texture::new(TextureTarget::Tex2DArray);
+    tex.upload_layer_rgba8_flipped(0, 1, 2, 2, &plane);
+    assert_eq!(tex.level_depth(0, 0), 2);
+    let mut back = vec![0u8; plane.len()];
+    assert!(tex.copy_layer_rgba8_flipped(0, 1, &mut back));
+    assert_eq!(back, plane);
+    let mut layer0 = vec![7u8; plane.len()];
+    assert!(tex.copy_layer_rgba8_flipped(0, 0, &mut layer0));
+    assert!(layer0.iter().all(|b| *b == 0), "untouched layer stays zero");
+    // A short destination and an out-of-range layer fail without touching the buffer.
+    let mut short = vec![9u8; plane.len() - 1];
+    assert!(!tex.copy_layer_rgba8_flipped(0, 1, &mut short));
+    assert!(short.iter().all(|b| *b == 9));
+    assert!(!tex.copy_layer_rgba8_flipped(0, 2, &mut back));
+}
+
+/// `texelFetch` batches share loads for row/column reductions and stay bit-exact for NaN,
+/// infinities, negative fractions and out-of-range lanes on both U8 and F32 levels.
+#[test]
+pub(super) fn texel_fetch_2d_16_shares_row_loads_and_matches_nan_and_inf_lanes() {
+    let mut f32_tex = Texture::new(TextureTarget::Tex2D);
+    push_float_level(&mut f32_tex, 8, 8);
+    let u8_tex = gradient(8, 8);
+    // A uniform quad, a shared row pair, a shared texel, and the edge coordinate forms.
+    let xs = [
+        [3.0f32, 3.0, 3.0, 3.0],
+        [2.0, 2.0, 5.0, 5.0],
+        [0.0, -1.0, -1.0, 0.0],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5],
+    ];
+    let ys = [
+        [4.0f32, 4.0, 4.0, 4.0],
+        [1.0, 1.0, 6.0, 6.0],
+        [0.0, -1.0, -1.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+    // Huge, fractional and edge coordinates, plus another in-range row share.
+    let xs2 = [
+        [7.0f32, 7.0, 7.0, 7.0],
+        [1.5, 1.5, 6.999, -0.0],
+        [8.0, 0.0, 3.0, 7.0],
+        [3.0e9, -3.0e9, f32::MAX, f32::MIN],
+    ];
+    let ys2 = [
+        [7.0f32, 7.0, 7.0, 7.0],
+        [2.5, 2.5, 6.999, -0.0],
+        [0.0, 8.0, 0.0, 8.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+    let zero = Lane16::zero();
+    for tex in [&u8_tex, &f32_tex] {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, tex, SamplerState::default()));
+        for (xs, ys) in [(&xs, &ys), (&xs2, &ys2)] {
+            let (x, y) = (lanes16(xs), lanes16(ys));
+            let mut out = [Lane16::splat_f32(9.0); 4];
+            bound.texel_fetch_2d_16(0, &x, &y, &zero, &Lane16::all_ones(), &mut out);
+            for q in 0..4 {
+                let want = tex.texel_fetch_2d(x.0[q], y.0[q], Lane4::zero());
+                for (c, channel) in want.iter().enumerate() {
+                    assert_eq!(out[c].0[q].to_bits(), channel.to_bits(), "{xs:?} q{q} c{c}");
+                }
+            }
+        }
+        // Negative control: an out-of-range lane sharing texel 0 with an in-range lane
+        // is still zeroed by the mask, so a shared load cannot leak its neighbour.
+        let x = lanes16(&[[0.0f32, -1.0, -1.0, 0.0]; 4]);
+        let y = lanes16(&[[0.0f32, -1.0, -1.0, 0.0]; 4]);
+        let mut out = [Lane16::zero(); 4];
+        bound.texel_fetch_2d_16(0, &x, &y, &zero, &Lane16::all_ones(), &mut out);
+        let want = tex.texel_fetch_2d(x.0[0], y.0[0], Lane4::zero());
+        for (c, channel) in want.iter().enumerate() {
+            assert_eq!(
+                out[c].0[0].to_bits(),
+                channel.to_bits(),
+                "shared texel 0 c{c}"
+            );
+        }
+        assert_eq!(
+            out[0].0[0].to_f32s()[1],
+            0.0,
+            "out-of-range lane stays zero"
+        );
+    }
+}
