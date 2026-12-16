@@ -103,6 +103,44 @@ fn with_context<R>(
     }
 }
 
+/// Byte-exact slice equality with a 64-byte SIMD128 scan on wasm32.
+#[inline]
+fn rgba_slices_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, u8x16_eq, u64x2, v128, v128_and};
+        let load = |chunk: &[u8; 16]| -> v128 {
+            let words = chunk.as_chunks::<8>().0;
+            u64x2(u64::from_le_bytes(words[0]), u64::from_le_bytes(words[1]))
+        };
+        let (blocks_a, rem_a) = a.as_chunks::<64>();
+        let (blocks_b, rem_b) = b.as_chunks::<64>();
+        for (block_a, block_b) in blocks_a.iter().zip(blocks_b) {
+            let lanes_a = block_a.as_chunks::<16>().0;
+            let lanes_b = block_b.as_chunks::<16>().0;
+            let eq01 = v128_and(
+                u8x16_eq(load(&lanes_a[0]), load(&lanes_b[0])),
+                u8x16_eq(load(&lanes_a[1]), load(&lanes_b[1])),
+            );
+            let eq23 = v128_and(
+                u8x16_eq(load(&lanes_a[2]), load(&lanes_b[2])),
+                u8x16_eq(load(&lanes_a[3]), load(&lanes_b[3])),
+            );
+            if i8x16_bitmask(v128_and(eq01, eq23)) != 0xFFFF {
+                return false;
+            }
+        }
+        rem_a == rem_b
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        a == b
+    }
+}
+
 // Zero-copy `texImage2D` from a boa buffer: the upload reads the view's bytes
 // in place. Returns 1 when handled, 0 for a non-boa value, -1 without a
 // context, -2 on a borrow conflict, and -3 after a panic drops the context.
@@ -723,7 +761,7 @@ impl DomHandle {
                     *prev_w == width
                         && *prev_h == height
                         && match frame.upgrade() {
-                            Some(last) => last.as_slice() == pixels,
+                            Some(last) => rgba_slices_equal(last.as_slice(), pixels),
                             None => image_hash_u64(pixels) == *prev_hash,
                         }
                 });
@@ -1706,4 +1744,75 @@ fn parameter_int(value: Option<ParameterValue>) -> i32 {
 /// Serializes `value` for the shim, or returns `null` when it cannot be represented.
 fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
     serde_wasm_bindgen::to_value(value).unwrap_or(JsValue::NULL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgba_slices_equal;
+
+    #[test]
+    fn rgba_slices_equal_matches_equality_on_all_lengths() {
+        assert!(rgba_slices_equal(&[], &[]));
+        for len in [0usize, 1, 15, 16, 63, 64, 65, 127, 128, 129, 256, 4097] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert!(rgba_slices_equal(&bytes, &bytes.clone()), "len {len}");
+        }
+    }
+
+    #[test]
+    fn rgba_slices_equal_rejects_length_mismatch() {
+        let bytes: Vec<u8> = (0..130).map(|i| (i * 37 + 11) as u8).collect();
+        for len in 0..bytes.len() {
+            assert!(!rgba_slices_equal(&bytes[..len], &bytes), "prefix {len}");
+            assert!(!rgba_slices_equal(&bytes, &bytes[..len]), "prefix {len}");
+        }
+    }
+
+    #[test]
+    fn rgba_slices_equal_detects_single_bit_at_every_offset() {
+        for len in [1usize, 15, 16, 63, 64, 65, 127, 128, 129, 130] {
+            let base: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            for offset in 0..len {
+                for bit in [0x01u8, 0x80] {
+                    let mut flipped = base.clone();
+                    flipped[offset] ^= bit;
+                    assert!(
+                        !rgba_slices_equal(&base, &flipped),
+                        "len {len} offset {offset}"
+                    );
+                    assert!(
+                        !rgba_slices_equal(&flipped, &base),
+                        "len {len} offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgba_slices_equal_detects_each_lane_and_tail_diff() {
+        let base: Vec<u8> = (0..130).map(|i| (i * 37 + 11) as u8).collect();
+        for offset in [
+            0usize, 15, 16, 31, 32, 47, 48, 63, 64, 79, 80, 95, 96, 111, 112, 127, 128, 129,
+        ] {
+            let mut changed = base.clone();
+            changed[offset] ^= 0x80;
+            assert!(!rgba_slices_equal(&base, &changed), "offset {offset}");
+        }
+        for len in [65usize, 127, 129] {
+            let mut tail = base[..len].to_vec();
+            tail[len - 1] ^= 1;
+            assert!(!rgba_slices_equal(&base[..len], &tail), "tail len {len}");
+        }
+    }
+
+    #[test]
+    fn rgba_slices_equal_accepts_full_hd_frame() {
+        let frame: Vec<u8> = (0..1920 * 1080 * 4).map(|i| (i % 251) as u8).collect();
+        assert!(rgba_slices_equal(&frame, &frame.clone()));
+        let mut changed = frame.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        assert!(!rgba_slices_equal(&frame, &changed));
+    }
 }
