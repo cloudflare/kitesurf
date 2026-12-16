@@ -111,8 +111,7 @@ const FRAG_COORD_MASK: u16 = (1 << builtin_id::FRAG_COORD_X)
     | (1 << builtin_id::FRAG_COORD_Z)
     | (1 << builtin_id::FRAG_COORD_W);
 /// `builtin_id::*` bits that fill the per-quad `gl_FragCoord.xy` slots.
-const FRAG_COORD_XY_MASK: u16 =
-    (1 << builtin_id::FRAG_COORD_X) | (1 << builtin_id::FRAG_COORD_Y);
+const FRAG_COORD_XY_MASK: u16 = (1 << builtin_id::FRAG_COORD_X) | (1 << builtin_id::FRAG_COORD_Y);
 /// `builtin_id::*` bit that fills the per-quad `gl_FragCoord.w` slot.
 const FRAG_COORD_W_MASK: u16 = 1 << builtin_id::FRAG_COORD_W;
 /// Relative edge margin proving a tile corner is strictly inside despite f32 rounding.
@@ -239,7 +238,11 @@ fn row_range_mask(lo: usize, hi: usize) -> u32 {
     if lo >= hi {
         return 0;
     }
-    let upper = if hi >= TILE_SIZE as usize { !0u32 } else { (1u32 << hi) - 1 };
+    let upper = if hi >= TILE_SIZE as usize {
+        !0u32
+    } else {
+        (1u32 << hi) - 1
+    };
     let lower = if lo == 0 { 0 } else { (1u32 << lo) - 1 };
     upper & !lower
 }
@@ -393,9 +396,7 @@ fn pack_u8x4(c: [f32; 4]) -> [u8; 4] {
     let i32s = pack_u8_lanes(Lane4::from_f32s(c[0], c[1], c[2], c[3]));
     #[cfg(target_feature = "relaxed-simd")]
     {
-        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(
-            i32s, i32s,
-        );
+        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(i32s, i32s);
         (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes()
     }
     #[cfg(not(target_feature = "relaxed-simd"))]
@@ -420,9 +421,7 @@ fn pack_u8x4_scalar(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
     let i32s = pack_u8_lanes(Lane4::from_f32s(r, g, b, a));
     #[cfg(target_feature = "relaxed-simd")]
     {
-        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(
-            i32s, i32s,
-        );
+        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(i32s, i32s);
         (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes()
     }
     #[cfg(not(target_feature = "relaxed-simd"))]
@@ -449,7 +448,10 @@ fn pack_rgba8_quad(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
     #[cfg(target_feature = "relaxed-simd")]
     let px = v128_or(
         v128_or(pack_u8_lanes(r), i32x4_shl(pack_u8_lanes(g), 8)),
-        v128_or(i32x4_shl(pack_u8_lanes(b), 16), i32x4_shl(pack_u8_lanes(a), 24)),
+        v128_or(
+            i32x4_shl(pack_u8_lanes(b), 16),
+            i32x4_shl(pack_u8_lanes(a), 24),
+        ),
     );
     #[cfg(not(target_feature = "relaxed-simd"))]
     let px = {
@@ -473,7 +475,10 @@ fn pack_rgba8_quad_or_words(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u3
     #[cfg(target_feature = "relaxed-simd")]
     let px = v128_or(
         v128_or(pack_u8_lanes(r), i32x4_shl(pack_u8_lanes(g), 8)),
-        v128_or(i32x4_shl(pack_u8_lanes(b), 16), i32x4_shl(pack_u8_lanes(a), 24)),
+        v128_or(
+            i32x4_shl(pack_u8_lanes(b), 16),
+            i32x4_shl(pack_u8_lanes(a), 24),
+        ),
     );
     #[cfg(not(target_feature = "relaxed-simd"))]
     let px = {
@@ -544,19 +549,31 @@ fn pack_rgba8_quad(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
 /// Opaque alpha for an `alpha: false` buffer; the other channels pass through unchanged.
 #[inline(always)]
 fn force_alpha(rgba: [f32; 4], force: bool) -> [f32; 4] {
-    if force { [rgba[0], rgba[1], rgba[2], 1.0] } else { rgba }
+    if force {
+        [rgba[0], rgba[1], rgba[2], 1.0]
+    } else {
+        rgba
+    }
 }
 
 /// Packed `px | 0xFF00_0000`: the RGBA8 alpha byte becomes 255.
 #[inline(always)]
 fn force_alpha_packed(px: [u8; 4], force: bool) -> [u8; 4] {
-    if force { [px[0], px[1], px[2], 255] } else { px }
+    if force {
+        [px[0], px[1], px[2], 255]
+    } else {
+        px
+    }
 }
 
 /// An `alpha: false` buffer has no alpha channel, so `COLOR_WRITEMASK` cannot suppress it.
 #[inline(always)]
 fn force_alpha_mask(mask: [bool; 4], force: bool) -> [bool; 4] {
-    if force { [mask[0], mask[1], mask[2], true] } else { mask }
+    if force {
+        [mask[0], mask[1], mask[2], true]
+    } else {
+        mask
+    }
 }
 
 /// ORs `alpha_or` (`0` or `0xFF00_0000`) into one packed RGBA8 pixel, so a forced
@@ -609,11 +626,7 @@ struct PreparedTri {
 /// `1 / inv_w[0]` when every vertex shares one finite positive reciprocal, else `0.0`.
 #[inline(always)]
 fn tri_affine_inv_inv_w(iw: [f32; 3]) -> f32 {
-    if iw[0] >= f32::MIN_POSITIVE
-        && iw[0].is_finite()
-        && iw[0] == iw[1]
-        && iw[1] == iw[2]
-    {
+    if iw[0] >= f32::MIN_POSITIVE && iw[0].is_finite() && iw[0] == iw[1] && iw[1] == iw[2] {
         1.0 / iw[0]
     } else {
         0.0
@@ -901,7 +914,8 @@ impl DrawCtx<'_> {
 }
 
 /// Opaque, depth-tested, single-RGBA8 draw: the tile cache can early-Z and pack bytes.
-/// `LEQUAL` (the Three.js and MapLibre default) shares the path with `LESS`.
+/// `LEQUAL` (the Three.js and MapLibre default) shares the path with `LESS`; `EQUAL` with
+/// `depthMask(false)` (the depth-prepass shade pass) shares it too because depth never changes.
 fn opaque_draw(
     state: &DrawState,
     writes_color: bool,
@@ -917,7 +931,8 @@ fn opaque_draw(
         && fast_color.is_none()
         && !state.stencil.enabled
         && state.depth.test_enabled
-        && matches!(state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+        && (matches!(state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+            || (state.depth.func == CompareFunc::Equal && !state.depth.write_mask))
         && !state.blend.enabled
         && state.color_mask == [true; 4]
 }
@@ -993,10 +1008,42 @@ enum BlendFastKind {
     SrcAlphaOne { alpha: SrcAlphaOneAlpha },
     /// `DST_COLOR` / `ZERO` for both RGB and alpha (multiply): `src * dst`.
     Multiply,
+    /// `SUBTRACT` RGB with `ONE` / `ONE`, `ADD` alpha with `ONE` / `ONE`: `src - dst`.
+    SubtractOneOne,
+    /// `REVERSE_SUBTRACT` RGB with `ONE` / `ONE`, `ADD` alpha with `ONE` / `ONE`: `dst - src`.
+    ReverseSubtractOneOne,
+    /// `ADD` with `CONSTANT_ALPHA` / `ONE_MINUS_CONSTANT_ALPHA` on every channel.
+    ConstantAlpha(u32),
+    /// `SRC_COLOR` / `ONE_MINUS_SRC_COLOR` RGB, `ONE` / `ONE_MINUS_SRC_ALPHA` alpha, RGB
+    /// `ADD` and alpha `SUBTRACT`: `src * src + dst * (1 - src)` and `a - dst.a * (1 - a)`.
+    SrcColorSubtractAlpha,
+    /// `CONSTANT_COLOR` / `ONE` RGB and `ONE` / `ONE_MINUS_CONSTANT_ALPHA` alpha, RGB `ADD`
+    /// and alpha `REVERSE_SUBTRACT`: `src * c + dst` and `dst.a * (1 - c.a) - a`.
+    ConstantColorReverseAlpha([u32; 4]),
+    /// `ONE` / `ONE_MINUS_SRC_COLOR` RGB and `ONE` / `ONE_MINUS_SRC_COLOR` alpha (screen):
+    /// `src + dst * (1 - src)`.
+    Screen,
     /// `MIN` for both equations: component-wise `min`, blend factors ignored.
     Min,
     /// `MAX` for both equations: component-wise `max`, blend factors ignored.
     Max,
+}
+
+impl BlendFastKind {
+    /// True for the additive canvas blend families whose result can leave `0..=1` (subtract
+    /// goes negative), so the cached pack clamps to the scalar `pack_u8` range first.
+    #[inline(always)]
+    fn needs_unit_clamp(self) -> bool {
+        matches!(
+            self,
+            BlendFastKind::SubtractOneOne
+                | BlendFastKind::ReverseSubtractOneOne
+                | BlendFastKind::ConstantAlpha(_)
+                | BlendFastKind::SrcColorSubtractAlpha
+                | BlendFastKind::ConstantColorReverseAlpha(_)
+                | BlendFastKind::Screen
+        )
+    }
 }
 
 /// Single-RGBA8, unstencilled blend draw whose factors collapse to one SIMD formula.
@@ -1011,7 +1058,8 @@ fn blend_fast_kind(
         || matches!(
             state.depth.func,
             CompareFunc::Less | CompareFunc::Lequal | CompareFunc::Always
-        );
+        )
+        || (state.depth.func == CompareFunc::Equal && !state.depth.write_mask);
     if !writes_color
         || color_outputs != 1
         || !color_is_rgba8
@@ -1023,6 +1071,9 @@ fn blend_fast_kind(
     {
         return BlendFastKind::None;
     }
+    let one = |f: BlendFactor| f == BlendFactor::One;
+    let all_one =
+        one(blend.src_rgb) && one(blend.dst_rgb) && one(blend.src_alpha) && one(blend.dst_alpha);
     // MIN/MAX ignore every blend factor, so only the equations matter.
     if blend.eq_rgb == BlendEquation::Min && blend.eq_alpha == BlendEquation::Min {
         return BlendFastKind::Min;
@@ -1030,38 +1081,79 @@ fn blend_fast_kind(
     if blend.eq_rgb == BlendEquation::Max && blend.eq_alpha == BlendEquation::Max {
         return BlendFastKind::Max;
     }
-    if blend.eq_rgb != BlendEquation::Add || blend.eq_alpha != BlendEquation::Add {
-        // The one separate-alpha formula that is still a single SIMD expression:
-        // RGB `SRC_ALPHA`/`ONE_MINUS_SRC_ALPHA` Add, alpha `ONE`/`ONE_MINUS_SRC_ALPHA`
-        // with ReverseSubtract (the `rast/blend-separate-func` shape).
-        if blend.eq_rgb == BlendEquation::Add
-            && blend.eq_alpha == BlendEquation::ReverseSubtract
-            && blend.src_rgb == BlendFactor::SrcAlpha
+    // The canvas `subtract` / `reverse-subtract` families: RGB subtract with `ONE`/`ONE`
+    // factors and additive alpha.
+    if blend.eq_alpha == BlendEquation::Add && all_one {
+        if blend.eq_rgb == BlendEquation::Subtract {
+            return BlendFastKind::SubtractOneOne;
+        }
+        if blend.eq_rgb == BlendEquation::ReverseSubtract {
+            return BlendFastKind::ReverseSubtractOneOne;
+        }
+    }
+    if blend.eq_rgb == BlendEquation::Add && blend.eq_alpha == BlendEquation::ReverseSubtract {
+        if blend.src_rgb == BlendFactor::SrcAlpha
             && blend.dst_rgb == BlendFactor::OneMinusSrcAlpha
             && blend.src_alpha == BlendFactor::One
             && blend.dst_alpha == BlendFactor::OneMinusSrcAlpha
         {
             return BlendFastKind::SrcAlphaAlphaReverse;
         }
+        // `CONSTANT_COLOR`/`ONE` RGB with `ONE`/`ONE_MINUS_CONSTANT_ALPHA` reverse alpha.
+        if blend.src_rgb == BlendFactor::ConstantColor
+            && blend.dst_rgb == BlendFactor::One
+            && blend.src_alpha == BlendFactor::One
+            && blend.dst_alpha == BlendFactor::OneMinusConstantAlpha
+        {
+            return BlendFastKind::ConstantColorReverseAlpha(
+                blend.constant_color.map(f32::to_bits),
+            );
+        }
         return BlendFastKind::None;
     }
-    if blend.src_rgb == BlendFactor::SrcAlpha
-        && blend.dst_rgb == BlendFactor::OneMinusSrcAlpha
-    {
+    if blend.eq_rgb == BlendEquation::Add && blend.eq_alpha == BlendEquation::Subtract {
+        if blend.src_rgb == BlendFactor::SrcColor
+            && blend.dst_rgb == BlendFactor::OneMinusSrcColor
+            && blend.src_alpha == BlendFactor::One
+            && blend.dst_alpha == BlendFactor::OneMinusSrcAlpha
+        {
+            return BlendFastKind::SrcColorSubtractAlpha;
+        }
+        return BlendFastKind::None;
+    }
+    if blend.eq_rgb != BlendEquation::Add || blend.eq_alpha != BlendEquation::Add {
+        return BlendFastKind::None;
+    }
+    if blend.src_rgb == BlendFactor::SrcAlpha && blend.dst_rgb == BlendFactor::OneMinusSrcAlpha {
         if blend.src_alpha == BlendFactor::SrcAlpha
             && blend.dst_alpha == BlendFactor::OneMinusSrcAlpha
         {
             return BlendFastKind::SrcAlpha { alpha_one: false };
         }
-        if blend.src_alpha == BlendFactor::One
-            && blend.dst_alpha == BlendFactor::OneMinusSrcAlpha
-        {
+        if blend.src_alpha == BlendFactor::One && blend.dst_alpha == BlendFactor::OneMinusSrcAlpha {
             return BlendFastKind::SrcAlpha { alpha_one: true };
         }
         if blend.src_alpha == BlendFactor::Zero && blend.dst_alpha == BlendFactor::One {
             return BlendFastKind::SrcAlphaKeepAlpha;
         }
         return BlendFastKind::None;
+    }
+    if blend.src_rgb == BlendFactor::ConstantAlpha
+        && blend.dst_rgb == BlendFactor::OneMinusConstantAlpha
+        && blend.src_alpha == BlendFactor::ConstantAlpha
+        && blend.dst_alpha == BlendFactor::OneMinusConstantAlpha
+    {
+        return BlendFastKind::ConstantAlpha(blend.constant_color[3].to_bits());
+    }
+    if blend.src_rgb == BlendFactor::One
+        && blend.dst_rgb == BlendFactor::OneMinusSrcColor
+        && blend.src_alpha == BlendFactor::One
+        && matches!(
+            blend.dst_alpha,
+            BlendFactor::OneMinusSrcColor | BlendFactor::OneMinusSrcAlpha
+        )
+    {
+        return BlendFastKind::Screen;
     }
     if blend.src_rgb == BlendFactor::One
         && blend.dst_rgb == BlendFactor::OneMinusSrcAlpha
@@ -1089,7 +1181,10 @@ fn blend_fast_kind(
         return BlendFastKind::SrcAlphaOne { alpha };
     }
     // DstAlpha and DstColor both scale alpha by the destination alpha.
-    let alpha_dst = matches!(blend.src_alpha, BlendFactor::DstColor | BlendFactor::DstAlpha);
+    let alpha_dst = matches!(
+        blend.src_alpha,
+        BlendFactor::DstColor | BlendFactor::DstAlpha
+    );
     if blend.src_rgb == BlendFactor::DstColor
         && blend.dst_rgb == BlendFactor::Zero
         && alpha_dst
@@ -1164,9 +1259,7 @@ fn blend_fast_color(
             match alpha {
                 SrcAlphaOneAlpha::SrcAlpha => sa.mul(sa).add(d3),
                 SrcAlphaOneAlpha::One => sa.add(d3),
-                SrcAlphaOneAlpha::Keep => {
-                    sa.mul(Lane4::zero()).add(d3.mul(Lane4::splat_f32(1.0)))
-                }
+                SrcAlphaOneAlpha::Keep => sa.mul(Lane4::zero()).add(d3.mul(Lane4::splat_f32(1.0))),
             },
         ),
         // `dst * 0.0` keeps signed zero and NaN bit-identical to `blend_rgba`.
@@ -1176,6 +1269,53 @@ fn blend_fast_color(
             sb.mul(d2).add(d2.mul(Lane4::zero())),
             sa.mul(d3).add(d3.mul(Lane4::zero())),
         ),
+        // The canvas blend families below keep the scalar `blend_rgba` multiply/add order
+        // (no fused multiply-add) so every packed byte matches the general path.
+        BlendFastKind::SubtractOneOne => (sr.sub(d0), sg.sub(d1), sb.sub(d2), sa.add(d3)),
+        BlendFastKind::ReverseSubtractOneOne => (d0.sub(sr), d1.sub(sg), d2.sub(sb), sa.add(d3)),
+        BlendFastKind::ConstantAlpha(bits) => {
+            let c = f32::from_bits(bits);
+            let k = Lane4::splat_f32(c);
+            let inv_k = Lane4::splat_f32(1.0 - c);
+            (
+                sr.mul(k).add(d0.mul(inv_k)),
+                sg.mul(k).add(d1.mul(inv_k)),
+                sb.mul(k).add(d2.mul(inv_k)),
+                sa.mul(k).add(d3.mul(inv_k)),
+            )
+        }
+        BlendFastKind::SrcColorSubtractAlpha => {
+            let inv_r = Lane4::splat_f32(1.0).sub(sr);
+            let inv_g = Lane4::splat_f32(1.0).sub(sg);
+            let inv_b = Lane4::splat_f32(1.0).sub(sb);
+            (
+                sr.mul(sr).add(d0.mul(inv_r)),
+                sg.mul(sg).add(d1.mul(inv_g)),
+                sb.mul(sb).add(d2.mul(inv_b)),
+                sa.sub(d3.mul(inv)),
+            )
+        }
+        BlendFastKind::ConstantColorReverseAlpha(bits) => {
+            let c = bits.map(f32::from_bits);
+            let inv_ca = 1.0 - c[3];
+            (
+                sr.mul(Lane4::splat_f32(c[0])).add(d0),
+                sg.mul(Lane4::splat_f32(c[1])).add(d1),
+                sb.mul(Lane4::splat_f32(c[2])).add(d2),
+                d3.mul(Lane4::splat_f32(inv_ca)).sub(sa),
+            )
+        }
+        BlendFastKind::Screen => {
+            let inv_r = Lane4::splat_f32(1.0).sub(sr);
+            let inv_g = Lane4::splat_f32(1.0).sub(sg);
+            let inv_b = Lane4::splat_f32(1.0).sub(sb);
+            (
+                sr.add(d0.mul(inv_r)),
+                sg.add(d1.mul(inv_g)),
+                sb.add(d2.mul(inv_b)),
+                sa.add(d3.mul(inv)),
+            )
+        }
         BlendFastKind::Min => (sr.min(d0), sg.min(d1), sb.min(d2), sa.min(d3)),
         BlendFastKind::Max => (sr.max(d0), sg.max(d1), sb.max(d2), sa.max(d3)),
         BlendFastKind::None => (sr, sg, sb, sa),
@@ -1453,9 +1593,69 @@ fn blend_fast_vrs_coeffs(
             Lane4::from_f32s(r, g, b, a),
             0,
         ),
-        BlendFastKind::Min => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 1),
-        BlendFastKind::Max => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 2),
-        BlendFastKind::None => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 0),
+        // Mode `3` keeps the scalar multiply/add order with no fused multiply-add, so these
+        // canvas families match `blend_rgba` bit for bit.
+        BlendFastKind::SubtractOneOne => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::splat_f32(1.0),
+            Lane4::from_f32s(-1.0, -1.0, -1.0, 1.0),
+            3,
+        ),
+        BlendFastKind::ReverseSubtractOneOne => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::from_f32s(-1.0, -1.0, -1.0, 1.0),
+            Lane4::splat_f32(1.0),
+            3,
+        ),
+        BlendFastKind::ConstantAlpha(bits) => {
+            let c = f32::from_bits(bits);
+            let inv_c = 1.0 - c;
+            (
+                Lane4::from_f32s(r, g, b, a),
+                Lane4::splat_f32(c),
+                Lane4::splat_f32(inv_c),
+                3,
+            )
+        }
+        BlendFastKind::SrcColorSubtractAlpha => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::from_f32s(r, g, b, 1.0),
+            Lane4::from_f32s(1.0 - r, 1.0 - g, 1.0 - b, a - 1.0),
+            3,
+        ),
+        BlendFastKind::ConstantColorReverseAlpha(bits) => {
+            let c = bits.map(f32::from_bits);
+            (
+                Lane4::from_f32s(r, g, b, a),
+                Lane4::from_f32s(c[0], c[1], c[2], -1.0),
+                Lane4::from_f32s(1.0, 1.0, 1.0, 1.0 - c[3]),
+                3,
+            )
+        }
+        BlendFastKind::Screen => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::splat_f32(1.0),
+            Lane4::from_f32s(1.0 - r, 1.0 - g, 1.0 - b, inv),
+            3,
+        ),
+        BlendFastKind::Min => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::zero(),
+            Lane4::zero(),
+            1,
+        ),
+        BlendFastKind::Max => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::zero(),
+            Lane4::zero(),
+            2,
+        ),
+        BlendFastKind::None => (
+            Lane4::from_f32s(r, g, b, a),
+            Lane4::zero(),
+            Lane4::zero(),
+            0,
+        ),
     }
 }
 
@@ -1464,7 +1664,11 @@ fn blend_fast_vrs_coeffs(
 fn blend_minmax_px(dst: [u8; 4], src: [u8; 4], max: bool) -> [u8; 4] {
     let mut out = [0u8; 4];
     for c in 0..4 {
-        out[c] = if max { dst[c].max(src[c]) } else { dst[c].min(src[c]) };
+        out[c] = if max {
+            dst[c].max(src[c])
+        } else {
+            dst[c].min(src[c])
+        };
     }
     out
 }
@@ -1486,7 +1690,9 @@ fn src_lanes_in_unit(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> bool {
     let bs = sb.to_f32s();
     let as_ = sa.to_f32s();
     (0..4).all(|i| {
-        [rs[i], gs[i], bs[i], as_[i]].iter().all(|&v| v >= 0.0 && v <= 1.0)
+        [rs[i], gs[i], bs[i], as_[i]]
+            .iter()
+            .all(|&v| v >= 0.0 && v <= 1.0)
     })
 }
 
@@ -1537,8 +1743,7 @@ fn blend_fixed_pixel(kind: BlendFixedKind, src: [u8; 4], dst: [u8; 4]) -> [u8; 4
         }
         BlendFixedKind::Premult => {
             for (c, slot) in out.iter_mut().enumerate() {
-                let v = u32::from(src[c])
-                    + fp_div255_scalar(u32::from(dst[c]) * inv);
+                let v = u32::from(src[c]) + fp_div255_scalar(u32::from(dst[c]) * inv);
                 *slot = v.min(255) as u8;
             }
         }
@@ -1584,7 +1789,11 @@ fn blend_fixed_pair_u16(kind: BlendFixedKind, src: v128, dst: v128) -> v128 {
     let inv = i16x8_sub(i16x8_splat(255), a);
     match kind {
         BlendFixedKind::SrcAlpha { alpha_one } => {
-            let s = if alpha_one { fixed_alpha_lanes(src, 255) } else { src };
+            let s = if alpha_one {
+                fixed_alpha_lanes(src, 255)
+            } else {
+                src
+            };
             let sum = i16x8_add(i16x8_mul(s, a), i16x8_mul(dst, inv));
             fp_div255_v128(sum)
         }
@@ -1701,7 +1910,10 @@ fn blend_cached_fixed_quad_kind(
 ) -> [[u8; 4]; 4] {
     let packed = v128_or(
         v128_or(pack_u8_lanes(sr), i32x4_shl(pack_u8_lanes(sg), 8)),
-        v128_or(i32x4_shl(pack_u8_lanes(sb), 16), i32x4_shl(pack_u8_lanes(sa), 24)),
+        v128_or(
+            i32x4_shl(pack_u8_lanes(sb), 16),
+            i32x4_shl(pack_u8_lanes(sa), 24),
+        ),
     );
     let out01 = blend_fixed_pair_u16(
         fixed,
@@ -1733,6 +1945,29 @@ fn blend_cached_fixed_quad(
     Some(blend_cached_fixed_quad_kind(fixed, sr, sg, sb, sa, dst))
 }
 
+/// Clamps additive canvas blend outputs into the scalar `pack_u8` range before packing.
+#[inline(always)]
+fn clamp_blend_channels(
+    kind: BlendFastKind,
+    r: Lane4,
+    g: Lane4,
+    b: Lane4,
+    a: Lane4,
+) -> (Lane4, Lane4, Lane4, Lane4) {
+    if kind.needs_unit_clamp() {
+        let zero = Lane4::zero();
+        let one = Lane4::splat_f32(1.0);
+        (
+            r.max(zero).min(one),
+            g.max(zero).min(one),
+            b.max(zero).min(one),
+            a.max(zero).min(one),
+        )
+    } else {
+        (r, g, b, a)
+    }
+}
+
 /// Float fast blend for a cached quad, outlined on wasm so the fixed-point path stays small.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
@@ -1751,6 +1986,7 @@ fn blend_cached_float_fast_quad(
         Lane4::from_u8x4(dst[3]),
     ]);
     let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
+    let (or_, og, ob, oa) = clamp_blend_channels(kind, or_, og, ob, oa);
     pack_rgba8_quad_finite(or_, og, ob, oa)
 }
 
@@ -1794,6 +2030,7 @@ fn blend_cached_fast_quad(
             Lane4::from_u8x4(dst[3]),
         ]);
         let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
+        let (or_, og, ob, oa) = clamp_blend_channels(kind, or_, og, ob, oa);
         Some(pack_rgba8_quad_finite(or_, og, ob, oa))
     }
 }
@@ -1872,6 +2109,43 @@ fn flush_vrs_opaque(
         }
         let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
+        let px = packed[lane];
+        if m == 0xF {
+            let at2 = at0 + TILE_STRIDE;
+            if write_depth {
+                let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
+                let zs = zl.to_f32s();
+                store_f32_pair(&mut cache.depth, at0, [zs[0], zs[1]]);
+                store_f32_pair(&mut cache.depth, at2, [zs[2], zs[3]]);
+                if track {
+                    tainted |= note_block_quad(
+                        hiz_written,
+                        hiz_written_z,
+                        px0,
+                        py0,
+                        tile_x,
+                        tile_y,
+                        zs[0],
+                        zs[1],
+                        zs[2],
+                        zs[3],
+                        non_finite,
+                        0xF,
+                    );
+                }
+            }
+            if let Some(row) = cache.color.get_mut(at0..at0 + 2) {
+                if let Ok(row) = <&mut [[u8; 4]; 2]>::try_from(row) {
+                    *row = [px, px];
+                }
+            }
+            if let Some(row) = cache.color.get_mut(at2..at2 + 2) {
+                if let Ok(row) = <&mut [[u8; 4]; 2]>::try_from(row) {
+                    *row = [px, px];
+                }
+            }
+            continue;
+        }
         let at1 = (at0 + 1) & TILE_MASK;
         let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
         let at3 = (at2 + 1) & TILE_MASK;
@@ -1879,24 +2153,17 @@ fn flush_vrs_opaque(
             let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
             let zs = zl.to_f32s();
             let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
-            if m == 0xF {
+            if m & 1 != 0 {
                 cache.depth[at0] = z0;
+            }
+            if m & 2 != 0 {
                 cache.depth[at1] = z1;
+            }
+            if m & 4 != 0 {
                 cache.depth[at2] = z2;
+            }
+            if m & 8 != 0 {
                 cache.depth[at3] = z3;
-            } else {
-                if m & 1 != 0 {
-                    cache.depth[at0] = z0;
-                }
-                if m & 2 != 0 {
-                    cache.depth[at1] = z1;
-                }
-                if m & 4 != 0 {
-                    cache.depth[at2] = z2;
-                }
-                if m & 8 != 0 {
-                    cache.depth[at3] = z3;
-                }
             }
             if track {
                 tainted |= note_block_quad(
@@ -1915,25 +2182,17 @@ fn flush_vrs_opaque(
                 );
             }
         }
-        let px = packed[lane];
-        if m == 0xF {
+        if m & 1 != 0 {
             cache.color[at0] = px;
+        }
+        if m & 2 != 0 {
             cache.color[at1] = px;
+        }
+        if m & 4 != 0 {
             cache.color[at2] = px;
+        }
+        if m & 8 != 0 {
             cache.color[at3] = px;
-        } else {
-            if m & 1 != 0 {
-                cache.color[at0] = px;
-            }
-            if m & 2 != 0 {
-                cache.color[at1] = px;
-            }
-            if m & 4 != 0 {
-                cache.color[at2] = px;
-            }
-            if m & 8 != 0 {
-                cache.color[at3] = px;
-            }
         }
     }
     tainted
@@ -1967,18 +2226,21 @@ fn flush_vrs_blend(
         }
         let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
         let at0 = ((py0 - tile_y) as usize * TILE_STRIDE + (px0 - tile_x) as usize) & TILE_MASK;
-        let at1 = (at0 + 1) & TILE_MASK;
-        let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
-        let at3 = (at2 + 1) & TILE_MASK;
+        let (at1, at2, at3) = if m == 0xF {
+            let at2 = at0 + TILE_STRIDE;
+            (at0 + 1, at2, at2 + 1)
+        } else {
+            let at1 = (at0 + 1) & TILE_MASK;
+            let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+            (at1, at2, (at2 + 1) & TILE_MASK)
+        };
         if write_depth {
             let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
             let zs = zl.to_f32s();
             let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
             if m == 0xF {
-                cache.depth[at0] = z0;
-                cache.depth[at1] = z1;
-                cache.depth[at2] = z2;
-                cache.depth[at3] = z3;
+                store_f32_pair(&mut cache.depth, at0, [zs[0], zs[1]]);
+                store_f32_pair(&mut cache.depth, at2, [zs[2], zs[3]]);
             } else {
                 if m & 1 != 0 {
                     cache.depth[at0] = z0;
@@ -2018,15 +2280,11 @@ fn flush_vrs_blend(
         if let Some(fixed) = fixed_kind {
             let src = Lane4::from_f32s(r, g, b, a);
             if channels_in_unit(src) {
-                blend_fast_vrs_quad_fixed(
-                    cache, fixed, at0, at1, at2, at3, alpha_or, src, m,
-                );
+                blend_fast_vrs_quad_fixed(cache, fixed, at0, at1, at2, at3, alpha_or, src, m);
                 continue;
             }
         }
-        blend_fast_vrs_quad_float(
-            cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m,
-        );
+        blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, m);
     }
     tainted
 }
@@ -2107,6 +2365,7 @@ fn blend_fast_vrs_quad_float(
         let out = match mode {
             1 => src.min(d),
             2 => src.max(d),
+            3 => src.mul(mul).add(d.mul(factor)),
             _ => src.mul_add(mul, d.mul(factor)),
         };
         or_packed_px(out.to_u8x4(), alpha_or)
@@ -2162,15 +2421,11 @@ fn blend_fast_vrs_quad(
     if let Some(fixed) = blend_fixed_kind(kind) {
         let src = Lane4::from_f32s(r, g, b, a);
         if channels_in_unit(src) {
-            blend_fast_vrs_quad_fixed(
-                cache, fixed, at0, at1, at2, at3, alpha_or, src, qm,
-            );
+            blend_fast_vrs_quad_fixed(cache, fixed, at0, at1, at2, at3, alpha_or, src, qm);
             return;
         }
     }
-    blend_fast_vrs_quad_float(
-        cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, qm,
-    );
+    blend_fast_vrs_quad_float(cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, qm);
 }
 
 /// Reusable scratch for cold polygon clipping and triangle fanning.
@@ -2406,7 +2661,12 @@ impl Rasterizer {
                 zc: [Lane4::zero(); 3],
                 inv_area: Lane4::zero(),
             },
-            tile: Rect { x: 0, y: 0, w: 0, h: 0 },
+            tile: Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
             max_scratch_bytes: usize::MAX,
             last_draw_oom: false,
             line_batching: true,
@@ -2631,7 +2891,9 @@ impl Rasterizer {
         {
             return;
         }
-        let Some(clip) = clip_rect(state, target) else { return };
+        let Some(clip) = clip_rect(state, target) else {
+            return;
+        };
         let vary_stride = program.total_varying_slots as usize;
         if vary_stride > MAX_VARYING_SLOTS {
             return;
@@ -2738,13 +3000,19 @@ impl Rasterizer {
             }
             _ => None,
         };
-        ctx_box.fast_packed =
-            ctx_box.fast_rgba.map(|rgba| force_alpha_packed(rgba.map(pack_u8), force_opaque_alpha));
-        // The tile cache covers the common single-linear-RGBA8-attachment case only.
+        ctx_box.fast_packed = ctx_box
+            .fast_rgba
+            .map(|rgba| force_alpha_packed(rgba.map(pack_u8), force_opaque_alpha));
+        // The tile cache covers the common single-linear-RGBA8-attachment case, plus
+        // depth-only FBOs (no color plane) whose triangles only write depth.
+        let depth_only_target = target.colors.iter().all(Option::is_none);
+        let triangle_mode = matches!(
+            mode,
+            PrimitiveMode::Triangles | PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan
+        );
         let use_cache = !frag_depth
-            && color_is_rgba8
-            && color_outputs <= 1
-            && state.draw_buffers[0] == Some(0);
+            && ((color_is_rgba8 && color_outputs <= 1 && state.draw_buffers[0] == Some(0))
+                || (depth_only_target && triangle_mode && !writes_color && color_outputs == 0));
         #[cfg(test)]
         let use_cache = use_cache && !self.force_untiled;
         // Points, lines, and every cache-bypassing draw commit straight to the target,
@@ -2859,7 +3127,11 @@ impl Rasterizer {
                         None => self.native_kernel.as_ref(),
                     }
                 };
-                let cache = if use_cache { Some(&mut self.cache) } else { None };
+                let cache = if use_cache {
+                    Some(&mut self.cache)
+                } else {
+                    None
+                };
                 raster = Raster::new(
                     &mut ctx_box,
                     &self.tris,
@@ -2972,11 +3244,15 @@ impl Rasterizer {
         }
         if n <= SORT_INSERTION_MAX {
             for i in 1..n {
-                let Some(&cur) = self.sort_a.get(i) else { continue };
+                let Some(&cur) = self.sort_a.get(i) else {
+                    continue;
+                };
                 let key = (cur >> 32) as u32;
                 let mut j = i;
                 while j > 0 {
-                    let Some(&prev) = self.sort_a.get(j - 1) else { break };
+                    let Some(&prev) = self.sort_a.get(j - 1) else {
+                        break;
+                    };
                     if (prev >> 32) as u32 <= key {
                         break;
                     }
@@ -3012,9 +3288,19 @@ impl Rasterizer {
                 sum += count;
             }
             if src_is_a {
-                radix_scatter(&self.sort_a, &mut self.sort_b, &mut self.radix_counts[..], shift);
+                radix_scatter(
+                    &self.sort_a,
+                    &mut self.sort_b,
+                    &mut self.radix_counts[..],
+                    shift,
+                );
             } else {
-                radix_scatter(&self.sort_b, &mut self.sort_a, &mut self.radix_counts[..], shift);
+                radix_scatter(
+                    &self.sort_b,
+                    &mut self.sort_a,
+                    &mut self.radix_counts[..],
+                    shift,
+                );
             }
             src_is_a = !src_is_a;
             passes += 1;
@@ -3055,7 +3341,8 @@ impl Rasterizer {
             self.bin_offsets.push(acc);
         }
         self.bin_cursor.clear();
-        self.bin_cursor.extend_from_slice(&self.bin_offsets[..tile_count]);
+        self.bin_cursor
+            .extend_from_slice(&self.bin_offsets[..tile_count]);
         self.bin_tris.clear();
         if self.bin_tris.try_reserve_exact(total).is_err() {
             self.bin_offsets.clear();
@@ -3068,12 +3355,24 @@ impl Rasterizer {
             for &entry in &self.sort_a {
                 let tri = entry as u32;
                 if let Some(&range) = self.tri_tiles.get(tri as usize) {
-                    scatter_tri_bins(&mut self.bin_cursor, &mut self.bin_tris, tiles_x, tri, range);
+                    scatter_tri_bins(
+                        &mut self.bin_cursor,
+                        &mut self.bin_tris,
+                        tiles_x,
+                        tri,
+                        range,
+                    );
                 }
             }
         } else {
             for (tri, &range) in self.tri_tiles.iter().enumerate() {
-                scatter_tri_bins(&mut self.bin_cursor, &mut self.bin_tris, tiles_x, tri as u32, range);
+                scatter_tri_bins(
+                    &mut self.bin_cursor,
+                    &mut self.bin_tris,
+                    tiles_x,
+                    tri as u32,
+                    range,
+                );
             }
         }
     }
@@ -3081,13 +3380,28 @@ impl Rasterizer {
     /// True when the live scratch, including `total` bin entries, fits the cap.
     fn bins_fit_scratch(&self, total: usize) -> bool {
         let bytes = (|| -> Option<usize> {
-            let tris = self.tris.len().checked_mul(core::mem::size_of::<PreparedTri>())?;
+            let tris = self
+                .tris
+                .len()
+                .checked_mul(core::mem::size_of::<PreparedTri>())?;
             let vary = self.vary.len().checked_mul(core::mem::size_of::<f32>())?;
-            let tiles = self.tri_tiles.len().checked_mul(core::mem::size_of::<[i32; 4]>())?;
-            let counts = self.bin_counts.len().checked_mul(core::mem::size_of::<u32>())?;
+            let tiles = self
+                .tri_tiles
+                .len()
+                .checked_mul(core::mem::size_of::<[i32; 4]>())?;
+            let counts = self
+                .bin_counts
+                .len()
+                .checked_mul(core::mem::size_of::<u32>())?;
             let bins = total.checked_mul(core::mem::size_of::<u32>())?;
-            let sort_a = self.sort_a.capacity().checked_mul(core::mem::size_of::<u64>())?;
-            let sort_b = self.sort_b.capacity().checked_mul(core::mem::size_of::<u64>())?;
+            let sort_a = self
+                .sort_a
+                .capacity()
+                .checked_mul(core::mem::size_of::<u64>())?;
+            let sort_b = self
+                .sort_b
+                .capacity()
+                .checked_mul(core::mem::size_of::<u64>())?;
             tris.checked_add(vary)?
                 .checked_add(tiles)?
                 .checked_add(counts)?
@@ -3153,7 +3467,9 @@ fn clip_halfspace(
     let n = n.min(MAX_CLIP_VERTS);
     for i in 0..n {
         let next = if i + 1 == n { 0 } else { i + 1 };
-        let (Some(arow), Some(brow)) = (poly.get(i), poly.get(next)) else { continue };
+        let (Some(arow), Some(brow)) = (poly.get(i), poly.get(next)) else {
+            continue;
+        };
         let a = arow.get(..stride).unwrap_or(&[]);
         let b = brow.get(..stride).unwrap_or(&[]);
         let fa = clip_plane_distance(plane, a);
@@ -3315,7 +3631,10 @@ fn sanitize_depth_lane_masked(z: Lane4) -> (Lane4, u32) {
     let one = Lane4::splat_f32(1.0);
     let finite = z.abs().lt(Lane4::splat_f32(f32::INFINITY));
     let clamped = z.max(Lane4::zero()).min(one);
-    (Lane4::select(finite, clamped, one), (!finite.bitmask()) & 0xF)
+    (
+        Lane4::select(finite, clamped, one),
+        (!finite.bitmask()) & 0xF,
+    )
 }
 
 fn stencil_face(state: &DrawState, front: bool) -> &StencilFace {
@@ -3415,20 +3734,32 @@ fn write_pixel_color_slow(
 ) {
     let force = state.force_opaque_alpha;
     let mask = force_alpha_mask(state.color_mask, force);
-    let Some(att) = state.draw_buffers.get(i).copied().flatten() else { return };
-    let Some(Some(plane)) = target.colors.get_mut(att) else { return };
-    let color = || [
-        f32::from_bits(r_bits),
-        f32::from_bits(g_bits),
-        f32::from_bits(b_bits),
-        f32::from_bits(a_bits),
-    ];
+    let Some(att) = state.draw_buffers.get(i).copied().flatten() else {
+        return;
+    };
+    let Some(Some(plane)) = target.colors.get_mut(att) else {
+        return;
+    };
+    let color = || {
+        [
+            f32::from_bits(r_bits),
+            f32::from_bits(g_bits),
+            f32::from_bits(b_bits),
+            f32::from_bits(a_bits),
+        ]
+    };
     let (out, packed) = if state.blend.enabled {
         let dst = plane.read_rgba(idx);
-        (force_alpha(blend_rgba(color(), dst, &state.blend), force), None)
+        (
+            force_alpha(blend_rgba(color(), dst, &state.blend), force),
+            None,
+        )
     } else if state.color_mask == [true; 4] {
         let c = color();
-        (force_alpha(c, force), Some(force_alpha_packed(pack_u8x4(c), force)))
+        (
+            force_alpha(c, force),
+            Some(force_alpha_packed(pack_u8x4(c), force)),
+        )
     } else {
         (force_alpha(color(), force), None)
     };
@@ -3484,7 +3815,12 @@ fn linear_blend_kind(blend: &BlendState) -> Option<LinearBlendKind> {
     if blend.eq_rgb != BlendEquation::Add || blend.eq_alpha != BlendEquation::Add {
         return None;
     }
-    match (blend.src_rgb, blend.dst_rgb, blend.src_alpha, blend.dst_alpha) {
+    match (
+        blend.src_rgb,
+        blend.dst_rgb,
+        blend.src_alpha,
+        blend.dst_alpha,
+    ) {
         (
             BlendFactor::SrcAlpha,
             BlendFactor::OneMinusSrcAlpha,
@@ -3575,14 +3911,24 @@ fn blend_linear_px(dst: [u8; 4], src: [f32; 4], kind: LinearBlendKind) -> [u8; 4
             sa * sa + d[3],
         ],
     };
-    [pack_u8(out[0]), pack_u8(out[1]), pack_u8(out[2]), pack_u8(out[3])]
+    [
+        pack_u8(out[0]),
+        pack_u8(out[1]),
+        pack_u8(out[2]),
+        pack_u8(out[3]),
+    ]
 }
 
 /// One destination channel of a packed RGBA8 quad as `0.0..=255.0` float lanes.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn dst_channel(words: [u32; 4], shift: u32) -> Lane4 {
-    let v = i32x4(words[0] as i32, words[1] as i32, words[2] as i32, words[3] as i32);
+    let v = i32x4(
+        words[0] as i32,
+        words[1] as i32,
+        words[2] as i32,
+        words[3] as i32,
+    );
     let c = v128_and(i32x4_shr(v, shift), i32x4_splat(0xFF));
     Lane4(f32x4_convert_u32x4(c))
 }
@@ -3701,14 +4047,15 @@ fn write_pixel_color(
     a: f32,
 ) {
     if !state.blend.enabled && state.color_mask == [true; 4] {
-        let Some(att) = state.draw_buffers.get(i).copied().flatten() else { return };
-        let Some(Some(plane)) = target.colors.get_mut(att) else { return };
+        let Some(att) = state.draw_buffers.get(i).copied().flatten() else {
+            return;
+        };
+        let Some(Some(plane)) = target.colors.get_mut(att) else {
+            return;
+        };
         match &mut *plane {
             ColorPlane::Rgba8(px) if !px.srgb => {
-                let packed = force_alpha_packed(
-                    pack_u8x4([r, g, b, a]),
-                    state.force_opaque_alpha,
-                );
+                let packed = force_alpha_packed(pack_u8x4([r, g, b, a]), state.force_opaque_alpha);
                 let base = idx * 4;
                 if let Some(dst) = px.bytes.get_mut(base..base + 4) {
                     for (d, s) in dst.iter_mut().zip(packed) {
@@ -3731,8 +4078,12 @@ fn write_pixel_color(
         }
     } else if state.blend.enabled && state.color_mask == [true; 4] {
         if let Some(kind) = linear_blend_kind(&state.blend) {
-            let Some(att) = state.draw_buffers.get(i).copied().flatten() else { return };
-            let Some(Some(plane)) = target.colors.get_mut(att) else { return };
+            let Some(att) = state.draw_buffers.get(i).copied().flatten() else {
+                return;
+            };
+            let Some(Some(plane)) = target.colors.get_mut(att) else {
+                return;
+            };
             if let ColorPlane::Rgba8(px) = &mut *plane {
                 if !px.srgb {
                     let base = idx * 4;
@@ -3773,7 +4124,9 @@ fn write_pixel(
 ) {
     write_pixel_planes(state, target, idx, depth, front);
     for (i, color) in colors.iter().enumerate().take(color_count) {
-        write_pixel_color(state, target, idx, i, color[0], color[1], color[2], color[3]);
+        write_pixel_color(
+            state, target, idx, i, color[0], color[1], color[2], color[3],
+        );
     }
 }
 
@@ -3811,7 +4164,9 @@ fn write_pixel_one(
 /// One color output of one batch lane, as scalar channels with no array in the caller.
 #[inline(always)]
 fn batch_out_rgba(batch: &Batch, o: usize, lane: usize) -> (f32, f32, f32, f32) {
-    let Some(row) = batch.outs.get(o) else { return (0.0, 0.0, 0.0, 0.0) };
+    let Some(row) = batch.outs.get(o) else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
     (
         lane16_of(&row[0], lane),
         lane16_of(&row[1], lane),
@@ -3837,24 +4192,44 @@ fn write_pixel_att(
 }
 
 /// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
+/// The `[f32; 4]` assignment lowers to one `v128.load`/`v128.store` pair on wasm.
 #[inline(always)]
 fn store_f32_pixel(floats: &mut [f32], base: usize, src: [f32; 4], additive: bool, force: bool) {
     let Some(dst) = floats.get_mut(base..base + 4) else {
         return;
     };
-    let out = if additive {
+    let Ok(dst) = <&mut [f32; 4]>::try_from(dst) else {
+        return;
+    };
+    let mut out = if additive {
+        let cur = *dst;
         [
-            src[0] + dst[0],
-            src[1] + dst[1],
-            src[2] + dst[2],
-            src[3] + dst[3],
+            src[0] + cur[0],
+            src[1] + cur[1],
+            src[2] + cur[2],
+            src[3] + cur[3],
         ]
     } else {
         src
     };
-    let out = force_alpha(out, force);
-    dst.copy_from_slice(&out);
+    if force {
+        out[3] = 1.0;
+    }
+    *dst = out;
 }
+
+/// Stores one `Rgba32F` row pair, lowering to a single 64-bit store on wasm.
+#[inline(always)]
+fn store_f32_pair(floats: &mut [f32], base: usize, src: [f32; 2]) {
+    let Some(dst) = floats.get_mut(base..base + 2) else {
+        return;
+    };
+    if let Ok(dst) = <&mut [f32; 2]>::try_from(dst) {
+        *dst = src;
+    }
+}
+
+
 
 /// MRT untiled commit: reads the lane's outputs from the batch, outlined for clean codegen.
 #[inline(never)]
@@ -3982,7 +4357,7 @@ fn cache_commit_planes(ctx: &DrawCtx, cache: &mut TileCache, idx: usize, depth: 
 
 #[inline(always)]
 fn cache_read_rgba(cache: &TileCache, idx: usize) -> [f32; 4] {
-    cache.color[idx & TILE_MASK].map(|b| b as f32 / 255.0)
+    div_255(Lane4::from_u8x4(cache.color[idx & TILE_MASK])).to_f32s()
 }
 
 /// Byte mask of the channels a write leaves untouched (`0xFF` for disabled lanes).
@@ -4013,8 +4388,8 @@ fn write_rgba8_px_masked(bytes: &mut [u8], idx: usize, px: [u8; 4], keep: u32) {
     let base = idx * 4;
     if let Some(dst) = bytes.get_mut(base..base + 4) {
         let cur = [dst[0], dst[1], dst[2], dst[3]];
-        let out = ((u32::from_le_bytes(cur) & keep) | (u32::from_le_bytes(px) & !keep))
-            .to_le_bytes();
+        let out =
+            ((u32::from_le_bytes(cur) & keep) | (u32::from_le_bytes(px) & !keep)).to_le_bytes();
         dst.copy_from_slice(&out);
     }
 }
@@ -4131,7 +4506,11 @@ fn load_color_rows(
     let gx = (tile.x / TILE_SIZE) as usize;
     let gy = (tile.y / TILE_SIZE) as usize;
     let clean = grid_aligned && target.is_color0_tile_clean(gx, gy);
-    let clear = if clean { target.clear_color0_val() } else { [0; 4] };
+    let clear = if clean {
+        target.clear_color0_val()
+    } else {
+        [0; 4]
+    };
     let plane = match target.colors[0].as_ref() {
         Some(ColorPlane::Rgba8(plane)) if !clean => Some(plane),
         _ => None,
@@ -4147,9 +4526,10 @@ fn load_color_rows(
             }
         } else if let Some(plane) = plane {
             let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
-            if let (Some(row), Some(src_row)) =
-                (cache.color.get_mut(dst..dst + tw), plane.get(src..src + tw * 4))
-            {
+            if let (Some(row), Some(src_row)) = (
+                cache.color.get_mut(dst..dst + tw),
+                plane.get(src..src + tw * 4),
+            ) {
                 row.as_flattened_mut().copy_from_slice(src_row);
             }
         }
@@ -4178,8 +4558,7 @@ fn load_tile(
     let rows = row_min.clamp(0, TILE_SIZE) as usize..row_max.clamp(0, TILE_SIZE) as usize;
     let (row_lo, row_hi) = (rows.start, rows.end);
     // Only a tile aligned to the 32x32 grid maps to one clean bit; any offset stays a load.
-    let grid_aligned =
-        (tile.x & (TILE_SIZE - 1)) == 0 && (tile.y & (TILE_SIZE - 1)) == 0;
+    let grid_aligned = (tile.x & (TILE_SIZE - 1)) == 0 && (tile.y & (TILE_SIZE - 1)) == 0;
     let gx = (tile.x / TILE_SIZE) as usize;
     let gy = (tile.y / TILE_SIZE) as usize;
     cache.loaded_color = 0;
@@ -4205,9 +4584,10 @@ fn load_tile(
                 let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
                 let dst = r * TILE_STRIDE;
                 // A valid tile always fits, so the row copy is unchanged; `get` avoids a trap.
-                let (Some(row), Some(src_row)) =
-                    (cache.color.get_mut(dst..dst + tw), plane.get(src..src + tw * 4))
-                else {
+                let (Some(row), Some(src_row)) = (
+                    cache.color.get_mut(dst..dst + tw),
+                    plane.get(src..src + tw * 4),
+                ) else {
                     continue;
                 };
                 row.as_flattened_mut().copy_from_slice(src_row);
@@ -4217,8 +4597,10 @@ fn load_tile(
     }
     if plan.depth_load {
         // Hi-Z is only sound while depth can only decrease, i.e. `LESS`/`LEQUAL`.
-        let depth_func_ok =
-            matches!(ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
+        let depth_func_ok = matches!(
+            ctx.state.depth.func,
+            CompareFunc::Less | CompareFunc::Lequal
+        );
         let clean_aligned = grid_aligned && target.is_depth_tile_clean(gx, gy);
         // A deferred plane holds stale bytes outside its still-clean tiles, so a tile that
         // will be read or stored first gets its clear value back in the backing plane.
@@ -4260,8 +4642,11 @@ fn load_tile(
             }
             // A persisted whole-tile bound replaces the 1 KB scan; otherwise only a busy bin
             // pays for it, and only block-aligned rows make the scan whole-tile valid.
-            let persisted =
-                if persistent && grid_aligned { target.tile_hiz_max(gx, gy) } else { None };
+            let persisted = if persistent && grid_aligned {
+                target.tile_hiz_max(gx, gy)
+            } else {
+                None
+            };
             if let Some(hiz) = persisted {
                 cache.hiz_max = hiz;
                 cache.hiz_valid = depth_func_ok;
@@ -4305,9 +4690,10 @@ fn load_tile(
             for r in rows {
                 let src = (tile.y as usize + r) * width + tile.x as usize;
                 let dst = r * TILE_STRIDE;
-                let (Some(row), Some(src_row)) =
-                    (cache.stencil.get_mut(dst..dst + tw), plane.get(src..src + tw))
-                else {
+                let (Some(row), Some(src_row)) = (
+                    cache.stencil.get_mut(dst..dst + tw),
+                    plane.get(src..src + tw),
+                ) else {
                     continue;
                 };
                 row.copy_from_slice(src_row);
@@ -4784,9 +5170,10 @@ fn store_tile(
                     bits &= bits - 1;
                     let dst = (tile.y as usize + r) * row_bytes + x_byte;
                     let src = r * TILE_STRIDE;
-                    let (Some(row), Some(dst_row)) =
-                        (cache.color.get(src..src + tw), plane.get_mut(dst..dst + copy_bytes))
-                    else {
+                    let (Some(row), Some(dst_row)) = (
+                        cache.color.get(src..src + tw),
+                        plane.get_mut(dst..dst + copy_bytes),
+                    ) else {
                         continue;
                     };
                     dst_row.copy_from_slice(row.as_flattened());
@@ -4826,9 +5213,10 @@ fn store_tile(
                     bits &= bits - 1;
                     let dst = (tile.y as usize + r) * width + tile.x as usize;
                     let src = r * TILE_STRIDE;
-                    let (Some(row), Some(dst_row)) =
-                        (cache.stencil.get(src..src + tw), plane.get_mut(dst..dst + tw))
-                    else {
+                    let (Some(row), Some(dst_row)) = (
+                        cache.stencil.get(src..src + tw),
+                        plane.get_mut(dst..dst + tw),
+                    ) else {
                         continue;
                     };
                     dst_row.copy_from_slice(row);
@@ -4908,7 +5296,11 @@ fn reserve_within<T>(vec: &mut Vec<T>, need: usize, cap: usize) -> bool {
 #[inline]
 fn f32_sort_key(v: f32) -> u32 {
     let b = v.to_bits();
-    let mask = if (b as i32) < 0 { u32::MAX } else { 0x8000_0000 };
+    let mask = if (b as i32) < 0 {
+        u32::MAX
+    } else {
+        0x8000_0000
+    };
     b ^ mask
 }
 
@@ -4941,9 +5333,13 @@ fn radix_scatter(from: &[u64], to: &mut [u64], counts: &mut [u32], shift: u32) {
 fn count_tri_bins(bin_counts: &mut [u32], tiles_x: i32, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
     let span = (tx1 - tx0 + 1) as usize;
     for ty in ty0..=ty1 {
-        let Ok(start) = usize::try_from(ty * tiles_x + tx0) else { continue };
+        let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
+            continue;
+        };
         let end = start.saturating_add(span).min(bin_counts.len());
-        let Some(row) = bin_counts.get_mut(start..end) else { continue };
+        let Some(row) = bin_counts.get_mut(start..end) else {
+            continue;
+        };
         for count in row {
             *count += 1;
         }
@@ -4964,7 +5360,9 @@ fn scatter_tri_bins(
             if tile < 0 {
                 continue;
             }
-            let Some(slot) = bin_cursor.get_mut(tile as usize) else { continue };
+            let Some(slot) = bin_cursor.get_mut(tile as usize) else {
+                continue;
+            };
             let at = *slot as usize;
             if let Some(dst) = bin_tris.get_mut(at) {
                 *dst = tri;
@@ -5025,8 +5423,13 @@ impl Binner<'_> {
         let tris = tris.checked_mul(core::mem::size_of::<PreparedTri>() + SORT_BYTES_PER_TRI)?;
         let vary = vary.checked_mul(core::mem::size_of::<f32>())?;
         let tiles = tiles.checked_mul(core::mem::size_of::<[i32; 4]>())?;
-        let counts = self.bin_counts.len().checked_mul(core::mem::size_of::<u32>())?;
-        tris.checked_add(vary)?.checked_add(tiles)?.checked_add(counts)
+        let counts = self
+            .bin_counts
+            .len()
+            .checked_mul(core::mem::size_of::<u32>())?;
+        tris.checked_add(vary)?
+            .checked_add(tiles)?
+            .checked_add(counts)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -5123,7 +5526,9 @@ impl Binner<'_> {
             [pb[0], pb[1], zb, iwb],
             [pc[0], pc[1], zc, iwc],
         ];
-        let Some(prepared) = self.prepare(&proj[0], &proj[1], &proj[2], true) else { return };
+        let Some(prepared) = self.prepare(&proj[0], &proj[1], &proj[2], true) else {
+            return;
+        };
         let slots = ctx.vary_stride;
         let Some(add_vary) = slots.checked_mul(3) else {
             self.oom = true;
@@ -5139,10 +5544,21 @@ impl Binner<'_> {
         }
         let vary_base = self.vary.len();
         let hdr = CLIP_HEADER_FLOATS;
-        let avail = a.len().min(b.len()).min(c.len()).saturating_sub(hdr).min(slots);
-        let Some(av) = a.get(hdr..hdr + avail) else { return };
-        let Some(bv) = b.get(hdr..hdr + avail) else { return };
-        let Some(cv) = c.get(hdr..hdr + avail) else { return };
+        let avail = a
+            .len()
+            .min(b.len())
+            .min(c.len())
+            .saturating_sub(hdr)
+            .min(slots);
+        let Some(av) = a.get(hdr..hdr + avail) else {
+            return;
+        };
+        let Some(bv) = b.get(hdr..hdr + avail) else {
+            return;
+        };
+        let Some(cv) = c.get(hdr..hdr + avail) else {
+            return;
+        };
         let (v0, v1, v2, iw1, iw2) = if prepared.swapped {
             (av, cv, bv, proj[2][3], proj[1][3])
         } else {
@@ -5157,7 +5573,8 @@ impl Binner<'_> {
                 (x0, x1, x2)
             };
             // `admit` already reserved this triple, so the extend cannot grow the arena.
-            self.vary.extend_from_slice(&[a0, (b0 - a0) * iw1, (c0 - a0) * iw2]);
+            self.vary
+                .extend_from_slice(&[a0, (b0 - a0) * iw1, (c0 - a0) * iw2]);
         }
         // Slots past the vertex stride read as 0.0, matching `vert_varying`'s fallback.
         if avail < slots {
@@ -5177,7 +5594,14 @@ impl Binner<'_> {
         scratch: &mut ClipScratch,
     ) {
         let stride = a.len();
-        let ClipScratch { poly, scratch: buf, proj, va, vb, vc } = scratch;
+        let ClipScratch {
+            poly,
+            scratch: buf,
+            proj,
+            va,
+            vb,
+            vc,
+        } = scratch;
         for (dst, &src) in poly[0].iter_mut().zip(a) {
             *dst = src;
         }
@@ -5217,8 +5641,7 @@ impl Binner<'_> {
             && b.get(3).copied().unwrap_or(0.0) > 0.0
             && c.get(3).copied().unwrap_or(0.0) > 0.0;
         for i in 1..n - 1 {
-            let (Some(row0), Some(row_i), Some(row_i1)) =
-                (buf.first(), buf.get(i), buf.get(i + 1))
+            let (Some(row0), Some(row_i), Some(row_i1)) = (buf.first(), buf.get(i), buf.get(i + 1))
             else {
                 continue;
             };
@@ -5244,8 +5667,7 @@ impl Binner<'_> {
                     vert_varying(row_i1, s)
                 };
             }
-            let (Some(p0), Some(pi), Some(pi1)) =
-                (proj.first(), proj.get(i), proj.get(i + 1))
+            let (Some(p0), Some(pi), Some(pi1)) = (proj.first(), proj.get(i), proj.get(i + 1))
             else {
                 continue;
             };
@@ -5380,7 +5802,9 @@ impl Binner<'_> {
         vc: &[f32],
         winding_known: bool,
     ) {
-        let Some(p) = self.prepare(a, b, c, winding_known) else { return };
+        let Some(p) = self.prepare(a, b, c, winding_known) else {
+            return;
+        };
         let Some(add_vary) = va.len().checked_mul(3) else {
             self.oom = true;
             return;
@@ -5394,7 +5818,11 @@ impl Binner<'_> {
             return;
         }
         let vary_base = self.vary.len();
-        let (o0, o1, o2) = if p.swapped { (va, vc, vb) } else { (va, vb, vc) };
+        let (o0, o1, o2) = if p.swapped {
+            (va, vc, vb)
+        } else {
+            (va, vb, vc)
+        };
         let (iw1, iw2) = if p.swapped { (iw2, iw1) } else { (iw1, iw2) };
         for ((&a, &b), &c) in o0.iter().zip(o1).zip(o2) {
             self.vary.push(a);
@@ -5676,7 +6104,11 @@ fn write_sampled_quad_batch_fallback(
         Lane16([Lane4::all_ones(); 4])
     } else {
         Lane16(core::array::from_fn(|q| {
-            if q < n { Lane4::all_ones() } else { Lane4::zero() }
+            if q < n {
+                Lane4::all_ones()
+            } else {
+                Lane4::zero()
+            }
         }))
     };
     let u16 = Lane16(*u_buf);
@@ -5685,12 +6117,8 @@ fn write_sampled_quad_batch_fallback(
     unit.sample_into(&u16, &v16, &active, &mut rgba);
     let mut rows = 0u32;
     for q in 0..n {
-        let [p0, p1, p2, p3] = pack_rgba8_quad(
-            rgba[0].0[q],
-            rgba[1].0[q],
-            rgba[2].0[q],
-            rgba[3].0[q],
-        );
+        let [p0, p1, p2, p3] =
+            pack_rgba8_quad(rgba[0].0[q], rgba[1].0[q], rgba[2].0[q], rgba[3].0[q]);
         let px = [
             [p0[0], p0[1], p0[2], p0[3] | alpha_byte],
             [p1[0], p1[1], p1[2], p1[3] | alpha_byte],
@@ -5701,8 +6129,7 @@ fn write_sampled_quad_batch_fallback(
         let qy = qy_buf[q];
         let cov = cov_buf[q];
         if cov == 0xF {
-            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize)
-                & TILE_MASK;
+            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
             cache.color[lane0] = px[0];
             cache.color[(lane0 + 1) & TILE_MASK] = px[1];
             cache.color[(lane0 + TILE_STRIDE) & TILE_MASK] = px[2];
@@ -5714,8 +6141,7 @@ fn write_sampled_quad_batch_fallback(
                 m &= m - 1;
                 let p = qx + (i as i32 & 1);
                 let y = qy + (i as i32 >> 1);
-                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize)
-                    & TILE_MASK;
+                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize) & TILE_MASK;
                 cache.color[idx] = px[i & 3];
             }
         }
@@ -5746,16 +6172,7 @@ fn write_sampled_quad_batch(
     let mut px = [[0u8; 4]; 16];
     if !unit.sample_u8_packed_4quads(&u16, &v16, qm, alpha_byte, &mut px) {
         return write_sampled_quad_batch_fallback(
-            cache,
-            tile,
-            unit,
-            u_buf,
-            v_buf,
-            qx_buf,
-            qy_buf,
-            cov_buf,
-            n,
-            alpha_byte,
+            cache, tile, unit, u_buf, v_buf, qx_buf, qy_buf, cov_buf, n, alpha_byte,
         );
     }
     let mut rows = 0u32;
@@ -5767,8 +6184,7 @@ fn write_sampled_quad_batch(
         let qy = qy_buf[ql];
         let cov = cov_buf[ql];
         if cov == 0xF {
-            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize)
-                & TILE_MASK;
+            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
             cache.color[lane0] = p0;
             cache.color[(lane0 + 1) & TILE_MASK] = p1;
             cache.color[(lane0 + TILE_STRIDE) & TILE_MASK] = p2;
@@ -5780,8 +6196,7 @@ fn write_sampled_quad_batch(
                 m &= m - 1;
                 let p = qx + (i as i32 & 1);
                 let y = qy + (i as i32 >> 1);
-                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize)
-                    & TILE_MASK;
+                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize) & TILE_MASK;
                 cache.color[idx] = px[base + (i & 3)];
             }
         }
@@ -5815,15 +6230,13 @@ fn write_sampled_quad_strip_fallback(
     let Some((head, tail)) = cache.color.split_at_mut_checked(base + TILE_STRIDE) else {
         return;
     };
-    let Some(top) = head.get_mut(base..base + 8) else { return };
+    let Some(top) = head.get_mut(base..base + 8) else {
+        return;
+    };
     let Some(bot) = tail.get_mut(..8) else { return };
     for q in 0..4 {
-        let [p0, p1, p2, p3] = pack_rgba8_quad(
-            rgba[0].0[q],
-            rgba[1].0[q],
-            rgba[2].0[q],
-            rgba[3].0[q],
-        );
+        let [p0, p1, p2, p3] =
+            pack_rgba8_quad(rgba[0].0[q], rgba[1].0[q], rgba[2].0[q], rgba[3].0[q]);
         let at = q * 2;
         top[at] = [p0[0], p0[1], p0[2], p0[3] | alpha_byte];
         top[at + 1] = [p1[0], p1[1], p1[2], p1[3] | alpha_byte];
@@ -5938,6 +6351,10 @@ struct Raster<'a> {
     quad_skip_weights: bool,
     /// Depth func is `LEQUAL`, so early-Z accepts equal depth instead of rejecting it.
     lequal: bool,
+    /// Depth func is `EQUAL` with `depthMask(false)`: SIMD early-Z writes color only.
+    equal_zless: bool,
+    /// Depth-only draw: no color, no discard/stencil/frag-depth, so skip shading entirely.
+    depth_only: bool,
     /// Whole-program native fragment kernel, or `None` when the VM must shade.
     native_kernel: Option<&'a NativeFragKernel>,
     /// Native color kernel on the opaque early-Z path, so `flush` packs `outs` directly.
@@ -6053,6 +6470,80 @@ fn cold_vrs_f32_additive(r: &mut Raster<'_>) {
 /// `0` = opaque, `1` = additive.
 const VRS_F32_FLUSH: [VrsF32FlushFn; 2] = [cold_vrs_f32_opaque, cold_vrs_f32_additive];
 
+/// Runtime-indexed VRS cache flush dispatch, keeping the opaque and blend commit loops
+/// out of `cold_flush_vrs` so its frame and code stay small.
+type VrsCacheFlushFn = for<'a, 'b, 'c, 'd> fn(
+    &'a mut TileCache,
+    &'b Batch,
+    i32,
+    i32,
+    usize,
+    bool,
+    bool,
+    u32,
+    BlendFastKind,
+    &'c mut [u64; 16],
+    &'d mut [f32; 16],
+) -> bool;
+
+fn vrs_cache_flush_opaque(
+    cache: &mut TileCache,
+    batch: &Batch,
+    tile_x: i32,
+    tile_y: i32,
+    n: usize,
+    write_depth: bool,
+    track: bool,
+    alpha_or: u32,
+    _kind: BlendFastKind,
+    hiz_written: &mut [u64; 16],
+    hiz_written_z: &mut [f32; 16],
+) -> bool {
+    flush_vrs_opaque(
+        cache,
+        batch,
+        tile_x,
+        tile_y,
+        n,
+        write_depth,
+        track,
+        alpha_or,
+        hiz_written,
+        hiz_written_z,
+    )
+}
+
+fn vrs_cache_flush_blend(
+    cache: &mut TileCache,
+    batch: &Batch,
+    tile_x: i32,
+    tile_y: i32,
+    n: usize,
+    write_depth: bool,
+    track: bool,
+    alpha_or: u32,
+    kind: BlendFastKind,
+    hiz_written: &mut [u64; 16],
+    hiz_written_z: &mut [f32; 16],
+) -> bool {
+    flush_vrs_blend(
+        cache,
+        batch,
+        tile_x,
+        tile_y,
+        n,
+        write_depth,
+        track,
+        alpha_or,
+        kind,
+        hiz_written,
+        hiz_written_z,
+    )
+}
+
+/// `0` = opaque, `1` = fast blend.
+const VRS_CACHE_FLUSH: [VrsCacheFlushFn; 2] = [vrs_cache_flush_opaque, vrs_cache_flush_blend];
+
 type Rgba8TargetFlushFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32) -> bool;
 
 fn target_flush_none(_r: &mut Raster<'_>, _mask: u32) -> bool {
@@ -6094,7 +6585,11 @@ fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask: u32) -> bo
             && py0 >= 0
             && (px0 as usize) + 1 < width
             && (py0 as usize) + 1 < height;
-        let top = if full { (py0 as usize * width + px0 as usize) * 4 } else { 0 };
+        let top = if full {
+            (py0 as usize * width + px0 as usize) * 4
+        } else {
+            0
+        };
         let bot = top + width * 4;
         let mut dst = [0u32; 4];
         if full {
@@ -6393,15 +6888,29 @@ fn tile_walk_solid(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32)
 fn tile_walk_sampled(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, aux: u32) {
     r.tile_tri_sampled_opaque(tri, tile, (aux & 0xFF) as u8, (aux >> 8) as u16);
 }
+fn tile_walk_equal(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
+    r.tile_tri_equal_zless(tri, tile);
+}
+fn tile_walk_depth_only_less(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
+    r.tile_tri_depth_only::<false>(tri, tile);
+}
+fn tile_walk_depth_only_lequal(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
+    r.tile_tri_depth_only::<true>(tri, tile);
+}
 
-/// `(code << 1) | lequal`: `0` = VRS coarse, `1` = solid/stencil, `2` = sampled.
-const TILE_WALK: [TileWalkFn; 6] = [
+/// `(code << 1) | lequal`: `0` = VRS coarse, `1` = solid/stencil, `2` = sampled,
+/// `3` = equal early-Z, `4` = depth-only.
+const TILE_WALK: [TileWalkFn; 10] = [
     tile_walk_vrs_coarse,
     tile_walk_vrs_coarse,
     tile_walk_solid,
     tile_walk_solid,
     tile_walk_sampled,
     tile_walk_sampled,
+    tile_walk_equal,
+    tile_walk_equal,
+    tile_walk_depth_only_less,
+    tile_walk_depth_only_lequal,
 ];
 
 /// Runtime-indexed point/line dispatch, keeping both loops out of `draw_primitives_with`.
@@ -6526,7 +7035,10 @@ impl<'a> Raster<'a> {
             && !ctx.state.stencil.enabled
             && ctx.state.depth.test_enabled
             && ctx.state.depth.write_mask
-            && matches!(ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+            && matches!(
+                ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            )
             && (matches!(native_kernel, Some(NativeFragKernel::VaryingColor { .. }))
                 || matches!(
                     ctx.fast_color,
@@ -6540,7 +7052,11 @@ impl<'a> Raster<'a> {
         let flush_depth_test = ctx.state.depth.test_enabled && ctx.has_depth;
         let flush_write_depth = flush_depth_test && ctx.state.depth.write_mask;
         let flush_depth_func = ctx.state.depth.func;
-        let flush_alpha_or = if ctx.force_opaque_alpha { 0xFF00_0000 } else { 0 };
+        let flush_alpha_or = if ctx.force_opaque_alpha {
+            0xFF00_0000
+        } else {
+            0
+        };
         let flush_vrs_2x2 = ctx.vrs_2x2;
         // A shader with derivatives or implicit-LOD sampling reads neighbouring quad lanes,
         // so it must keep the per-pixel path; the reflection flag survives compaction.
@@ -6550,6 +7066,28 @@ impl<'a> Raster<'a> {
             && native_kernel.is_none()
             && !ctx.program.fs.reflection.needs_quad_neighbours;
         let lequal = ctx.state.depth.func == CompareFunc::Lequal;
+        let equal_zless = cache.is_some()
+            && ctx.has_depth
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && !ctx.state.stencil.enabled
+            && ctx.state.depth.test_enabled
+            && ctx.state.depth.func == CompareFunc::Equal
+            && !ctx.state.depth.write_mask
+            && ctx.builtin_mask & FRAG_COORD_MASK == 0
+            && (fast_opaque || blend_fast != BlendFastKind::None);
+        let depth_only = cache.is_some()
+            && !ctx.writes_color
+            && ctx.has_depth
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && !ctx.state.stencil.enabled
+            && ctx.state.depth.test_enabled
+            && ctx.state.depth.write_mask
+            && matches!(
+                ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            );
         let need_inv_w =
             ctx.vary_stride != 0 || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_W) != 0;
         let needs_z = ctx.needs_depth || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
@@ -6580,6 +7118,7 @@ impl<'a> Raster<'a> {
         // packing with no helper lanes.
         let vrs_coarse = vrs
             && cache.is_some()
+            && ctx.state.depth.func != CompareFunc::Equal
             && (ctx.samplers.any_mip_or_dual_filter()
                 || ctx.program.fs.uses_explicit_derivatives());
         // Without a depth test no depth write can happen, so the tile cache must not
@@ -6623,6 +7162,8 @@ impl<'a> Raster<'a> {
             quad_generic,
             quad_skip_weights,
             lequal,
+            equal_zless,
+            depth_only,
             native_kernel,
             native_opaque,
             native_pack,
@@ -6685,14 +7226,7 @@ impl<'a> Raster<'a> {
     /// Rasterizes one tile's bin: loads its rows, walks the selected triangle path, then
     /// stores the dirty rows and updates the persistent Hi-Z bound.
     #[inline(never)]
-    fn run_tile(
-        &mut self,
-        bin_tris: &[u32],
-        tx: i32,
-        ty: i32,
-        start: usize,
-        end: usize,
-    ) {
+    fn run_tile(&mut self, bin_tris: &[u32], tx: i32, ty: i32, start: usize, end: usize) {
         let tris = self.tris;
         let clip = self.ctx.clip;
         let width = self.target.width as i32;
@@ -6706,17 +7240,12 @@ impl<'a> Raster<'a> {
         let fast_opaque_discard = self.fast_opaque_discard;
         let opaque_untested = self.opaque_untested;
         let native_opaque = self.native_opaque;
-        // Depth-only draws get the same SIMD early-Z walk, with the flush writing depth alone.
-        let native_depth = matches!(self.native_kernel, Some(NativeFragKernel::DepthOnly))
-            && !self.ctx.writes_color
-            && self.ctx.has_depth
-            && !self.ctx.state.stencil.enabled
-            && self.ctx.state.depth.test_enabled
-            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
+        let equal_zless = self.equal_zless;
+        let depth_only = self.depth_only;
         // Blended, untested draws need no per-quad depth work, so they share the cheap
         // coverage loop; unlike opaque draws they must still load the destination color.
-        let blend_untested = self.blend_fast != BlendFastKind::None
-            && !self.ctx.state.depth.test_enabled;
+        let blend_untested =
+            self.blend_fast != BlendFastKind::None && !self.ctx.state.depth.test_enabled;
         // Float draws bypass the cache, so their opaque and additive passes share the
         // untested walk too while no depth test is active.
         let f32_untested = self.f32_flush_kind != 0 && !self.ctx.state.depth.test_enabled;
@@ -6733,12 +7262,16 @@ impl<'a> Raster<'a> {
             && self.ctx.state.color_mask == [true; 4]
             && self.ctx.has_depth
             && self.ctx.state.depth.test_enabled
-            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
+            && matches!(
+                self.ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            );
         let sampled_opaque = if self.cache.is_some() && self.ctx.opaque_direct_color {
             self.ctx.fast_color.and_then(|fast| match fast {
-                TrivialFragment::Sampled2D { sampler_slot, uv_varying_slot } => {
-                    Some((sampler_slot, uv_varying_slot))
-                }
+                TrivialFragment::Sampled2D {
+                    sampler_slot,
+                    uv_varying_slot,
+                } => Some((sampler_slot, uv_varying_slot)),
                 _ => None,
             })
         } else {
@@ -6767,13 +7300,17 @@ impl<'a> Raster<'a> {
         self.hiz.tri_blocks = 0;
         self.hiz.tainted = false;
         // One slice covers every triangle in this tile, so the loops index it unchecked.
-        let Some(bin) = bin_tris.get(start..end) else { return };
+        let Some(bin) = bin_tris.get(start..end) else {
+            return;
+        };
         // Only the rows any binned triangle touches need loading and storing.
         let th = (self.target.height as i32 - tile.y).clamp(0, TILE_SIZE);
         let mut row_min = TILE_SIZE;
         let mut row_max = 0;
         for &t in bin {
-            let Some(tri) = tris.get(t as usize) else { continue };
+            let Some(tri) = tris.get(t as usize) else {
+                continue;
+            };
             let lo = (tri.min[1].max(tile.y) - tile.y).clamp(0, TILE_SIZE);
             let hi = (tri.max[1].min(tile.y + th) - tile.y).clamp(0, TILE_SIZE);
             if lo < row_min {
@@ -6823,7 +7360,9 @@ impl<'a> Raster<'a> {
                 .is_some_and(|tri| tri_covers_tile(tri, tile, clip, width, height))
         };
         let skip_load = color_only
-            && ((opaque_untested && bin.len() == 1 && bin.first().is_some_and(|&t| covers_tile(t)))
+            && ((opaque_untested
+                && bin.len() == 1
+                && bin.first().is_some_and(|&t| covers_tile(t)))
                 || (sampled_opaque.is_some() && bin.iter().any(|&t| covers_tile(t))));
         if !skip_load {
             self.load_tile_rows(row_min, row_max, bin.len());
@@ -6845,7 +7384,22 @@ impl<'a> Raster<'a> {
                 };
                 TILE_WALK[2 | usize::from(self.lequal)](self, tri, tile, 0);
             }
-        } else if fast_opaque {
+        } else if depth_only {
+            for &t in bin {
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
+                TILE_WALK[8 | usize::from(self.lequal)](self, tri, tile, 0);
+            }
+        } else if equal_zless {
+            for &t in bin {
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
+                TILE_WALK[6 | usize::from(self.lequal)](self, tri, tile, 0);
+            }
+            self.flush();
+        } else if fast_opaque && self.ctx.state.depth.func != CompareFunc::Equal {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
         } else if fast_opaque_discard {
@@ -6854,7 +7408,7 @@ impl<'a> Raster<'a> {
             // early is exact; `flush_discard_cached` re-tests after the shader runs.
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
-        } else if native_opaque || native_depth {
+        } else if native_opaque {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
         } else if self.opaque_const {
@@ -6862,7 +7416,9 @@ impl<'a> Raster<'a> {
             self.flush();
         } else if opaque_untested || blend_untested || f32_untested {
             for &t in bin {
-                let Some(tri) = tris.get(t as usize) else { continue };
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
                 self.tile_tri_opaque_untested(tri, tile);
             }
             self.flush();
@@ -6870,7 +7426,10 @@ impl<'a> Raster<'a> {
             && self.ctx.has_depth
             && !self.ctx.frag_depth
             && self.ctx.state.depth.test_enabled
-            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+            && matches!(
+                self.ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            )
         {
             // Fast-blend draws with an early-Z-capable depth func share the opaque
             // early-Z walk; `flush` re-tests depth and blends in draw order.
@@ -6889,7 +7448,9 @@ impl<'a> Raster<'a> {
             }
         } else {
             for &t in bin {
-                let Some(tri) = tris.get(t as usize) else { continue };
+                let Some(tri) = tris.get(t as usize) else {
+                    continue;
+                };
                 self.tile_tri_generic(tri, tile);
             }
             self.flush();
@@ -6907,21 +7468,20 @@ impl<'a> Raster<'a> {
             && !self.ctx.state.stencil.enabled
             && !self.ctx.frag_depth
             && self.ctx.state.depth.test_enabled
-            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+            && matches!(
+                self.ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            )
     }
 
     /// True when every binned triangle is conservatively behind `hiz` over the 8x8 blocks
     /// its clipped tile box touches, so no fragment of the tile can pass the depth test.
-    fn bin_occluded(
-        &self,
-        bin: &[u32],
-        tris: &[PreparedTri],
-        tile: Rect,
-        hiz: &[f32; 16],
-    ) -> bool {
+    fn bin_occluded(&self, bin: &[u32], tris: &[PreparedTri], tile: Rect, hiz: &[f32; 16]) -> bool {
         let lequal = self.lequal;
         for &t in bin {
-            let Some(tri) = tris.get(t as usize) else { continue };
+            let Some(tri) = tris.get(t as usize) else {
+                continue;
+            };
             let x0 = tri.min[0].max(tile.x);
             let x1 = tri.max[0].min(tile.x + tile.w);
             let y0 = tri.min[1].max(tile.y);
@@ -6962,7 +7522,9 @@ impl<'a> Raster<'a> {
             return;
         }
         let ctx = self.ctx;
-        let Some(cache) = self.cache.as_ref() else { return };
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
         let dirty = cache.dirty_depth != 0;
         let valid = cache.hiz_valid && cache.hiz_full;
         let blocks = cache.hiz_max;
@@ -6972,7 +7534,10 @@ impl<'a> Raster<'a> {
         if !dirty || !write_depth {
             return;
         }
-        let monotone = matches!(ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
+        let monotone = matches!(
+            ctx.state.depth.func,
+            CompareFunc::Less | CompareFunc::Lequal
+        );
         // A non-finite depth stored as 1.0, or a depth function that can raise depth, can
         // exceed the bound this tile inherited, so both must drop the target's bound.
         if tainted || !monotone {
@@ -7016,7 +7581,9 @@ impl<'a> Raster<'a> {
     fn tile_bin_opaque_zless(&mut self, bin: &[u32], tris: &[PreparedTri], tile: Rect) {
         let lequal = self.lequal;
         for &t in bin {
-            let Some(tri) = tris.get(t as usize) else { continue };
+            let Some(tri) = tris.get(t as usize) else {
+                continue;
+            };
             if lequal {
                 self.tile_tri_opaque_zless::<true>(tri, tile);
             } else {
@@ -7047,7 +7614,9 @@ impl<'a> Raster<'a> {
     #[inline(never)]
     fn load_color_rows_slow(&mut self, missing: u32) {
         let loaded = {
-            let Some(cache) = self.cache.as_mut() else { return };
+            let Some(cache) = self.cache.as_mut() else {
+                return;
+            };
             load_color_rows(cache, self.target, *self.tile, missing)
         };
         #[cfg(test)]
@@ -7069,7 +7638,16 @@ impl<'a> Raster<'a> {
         #[cfg(not(test))]
         let persistent = true;
         if let Some(cache) = self.cache.as_mut() {
-            load_tile(cache, self.target, tile, ctx, row_min, row_max, bin_len, persistent);
+            load_tile(
+                cache,
+                self.target,
+                tile,
+                ctx,
+                row_min,
+                row_max,
+                bin_len,
+                persistent,
+            );
         }
         let write_depth = self.ctx.state.depth.test_enabled && self.ctx.state.depth.write_mask;
         // A discarded fragment writes no depth, so a full quad's `ok_bits` cannot prove
@@ -7113,7 +7691,9 @@ impl<'a> Raster<'a> {
     fn test_px_cache(&mut self, px: i32, py: i32, depth: f32, front: bool) -> bool {
         let ctx = self.ctx;
         let tile = *self.tile;
-        let Some(cache) = self.cache.as_mut() else { return false };
+        let Some(cache) = self.cache.as_mut() else {
+            return false;
+        };
         let idx = ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK;
         test_pixel_cache(ctx, cache, idx, depth, front)
     }
@@ -7266,7 +7846,10 @@ impl<'a> Raster<'a> {
     /// Marks the batch as spanning triangles when the previous triangle left quads queued.
     #[inline(always)]
     fn begin_tri(&mut self) {
-        debug_assert_eq!(self.batch.vrs_stage_len, 0, "VRS stage must be flushed before a tri");
+        debug_assert_eq!(
+            self.batch.vrs_stage_len, 0,
+            "VRS stage must be flushed before a tri"
+        );
         self.batch.multi_tri |= self.pending_len() > 0;
     }
 
@@ -7275,7 +7858,9 @@ impl<'a> Raster<'a> {
     /// super-quad, so shading it at full resolution is cheaper.
     fn run_vrs_tile(&mut self, bin: &[u32], tris: &[PreparedTri], tile: Rect) {
         for &t in bin {
-            let Some(tri) = tris.get(t as usize) else { continue };
+            let Some(tri) = tris.get(t as usize) else {
+                continue;
+            };
             let x0 = tri.min[0].max(tile.x);
             let x1 = tri.max[0].min(tile.x + tile.w);
             let y0 = tri.min[1].max(tile.y);
@@ -7310,7 +7895,10 @@ impl<'a> Raster<'a> {
         } else if self.opaque_untested || !tested {
             self.tile_tri_opaque_untested(tri, tile);
         } else if self.blend_fast != BlendFastKind::None
-            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+            && matches!(
+                self.ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            )
         {
             self.tile_tri_opaque_zless_any(tri, tile);
         } else {
@@ -7566,15 +8154,20 @@ impl<'a> Raster<'a> {
         let front = tri.front_facing;
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
-        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
-        let needs_z = self.ctx.needs_depth
-            || self.ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let needs_z =
+            self.ctx.needs_depth || self.ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
         let has_pixel_test = self.ctx.has_pixel_test;
         let simd_z = self.cache.is_some()
             && self.ctx.has_depth
             && self.ctx.state.depth.test_enabled
             && !self.ctx.state.stencil.enabled
-            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
+            && matches!(
+                self.ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            );
         let lequal = self.lequal;
         // A box whose four corner samples all pass every fill rule needs no per-sub-quad
         // edge compare: coverage is the bounds mask alone.
@@ -7614,7 +8207,12 @@ impl<'a> Raster<'a> {
             }
             if stride != 0 {
                 let scale = tri.inv_area * tri.inv_inv_w;
-                let Batch { affine_base, affine_dx, affine_dy, .. } = &mut *self.batch;
+                let Batch {
+                    affine_base,
+                    affine_dx,
+                    affine_dy,
+                    ..
+                } = &mut *self.batch;
                 for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
                     let [a, d1, d2] = v else { continue };
                     let s1 = *d1 * scale;
@@ -7633,7 +8231,12 @@ impl<'a> Raster<'a> {
             if direct_affine && stride != 0 {
                 let y_top = sy as f32 + 1.0;
                 let y_bot = sy as f32 + 3.0;
-                let Batch { affine_row, affine_base, affine_dy, .. } = &mut *self.batch;
+                let Batch {
+                    affine_row,
+                    affine_base,
+                    affine_dy,
+                    ..
+                } = &mut *self.batch;
                 for i in 0..stride {
                     let top = affine_base[i] + affine_dy[i] * y_top;
                     let bot = affine_base[i] + affine_dy[i] * y_bot;
@@ -7671,8 +8274,7 @@ impl<'a> Raster<'a> {
                 {
                     self.flush();
                 }
-                let interior =
-                    sx >= x0 && sx + 4 <= x1 && sy >= y0 && sy + 4 <= y1;
+                let interior = sx >= x0 && sx + 4 <= x1 && sy >= y0 && sy + 4 <= y1;
                 if direct_affine && interior {
                     let mut q = self.batch.vrs_quads;
                     if q + 4 > VRS_QUADS {
@@ -7714,14 +8316,16 @@ impl<'a> Raster<'a> {
                             for i in 0..stride {
                                 let dx = Lane4::splat_f32(affine_dx[i]);
                                 let row_base = affine_row[i];
-                                let Some(out) = fs_in.get_mut(i) else { continue };
+                                let Some(out) = fs_in.get_mut(i) else {
+                                    continue;
+                                };
                                 out.0[slot] = row_base.add(dx.mul(xs_centers));
                             }
                         }
                     }
                     self.batch.vrs_quads = q + 4;
-                    self.batch.vrs_rows |= quad_row_mask(sy, tile.y, 0xF)
-                        | quad_row_mask(sy + 2, tile.y, 0xF);
+                    self.batch.vrs_rows |=
+                        quad_row_mask(sy, tile.y, 0xF) | quad_row_mask(sy + 2, tile.y, 0xF);
                     #[cfg(test)]
                     {
                         self.vrs_quads_pushed += 4;
@@ -7761,6 +8365,346 @@ impl<'a> Raster<'a> {
                 sx += 4;
             }
             sy += 4;
+        }
+    }
+
+    /// Early-Z `EQUAL` walk with `depthMask(false)`: the SIMD `z == cur` test runs before
+    /// queueing, so occluded quads skip shading and the flush writes color only.
+    #[inline(never)]
+    fn tile_tri_equal_zless(&mut self, tri: &PreparedTri, tile: Rect) {
+        self.begin_tri();
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if self.pending_len() > 0 && tri.front_facing != self.batch.front {
+            self.flush();
+        }
+        zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
+        if covered {
+            self.equal_span::<true>(tri, x0, y0, x1, y1);
+        } else {
+            self.equal_span::<false>(tri, x0, y0, x1, y1);
+        }
+        self.finish_staged_vrs(tri);
+    }
+
+    /// One clipped box of the `EQUAL` early-Z walk, row by row.
+    #[inline(never)]
+    fn equal_span<const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let mut qy = y0 & !1;
+        while qy < y1 {
+            let ys = quad_ys(qy, &self.zless);
+            self.zless.ey = [
+                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+            ];
+            let row_interior = qy >= y0 && qy + 1 < y1;
+            let mut qx = x_start;
+            while qx < x1 {
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                self.equal_quad::<COVERED>(tri, qx, qy, interior, src);
+                qx += 2;
+            }
+            qy += 2;
+        }
+    }
+
+    /// One `EQUAL` early-Z quad: coverage, depth compare, and queue only the passing lanes.
+    #[inline(never)]
+    fn equal_quad<const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        interior: bool,
+        src: &[f32],
+    ) {
+        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let (cov_bits, e0, e2) = if COVERED {
+            let mut cov = 0xF;
+            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+            if cov == 0 {
+                return;
+            }
+            let xs = quad_xs(qx, &self.zless);
+            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+            (cov, e0, e2)
+        } else {
+            let xs = quad_xs(qx, &self.zless);
+            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+            let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
+            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+            let mut cov = e0
+                .ge(self.zless.eth[0])
+                .and(e1.ge(self.zless.eth[1]))
+                .and(e2.ge(self.zless.eth[2]))
+                .bitmask();
+            if cov == 0 {
+                return;
+            }
+            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+            if cov == 0 {
+                return;
+            }
+            (cov, e0, e2)
+        };
+        let inv_area = self.zless.inv_area;
+        let w2 = e0.mul(inv_area);
+        let w1 = e2.mul(inv_area);
+        let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
+        let cur = self.load_depth_quad(qx, qy);
+        let ok_bits = cov_bits & sanitize_depth_lane(z).eq(cur).bitmask();
+        if ok_bits == 0 {
+            return;
+        }
+        if self.vrs {
+            self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        } else {
+            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        }
+    }
+
+    /// Depth-only fast rasterizer: SIMD early-Z test, direct depth tile writes, and Hi-Z
+    /// block coverage tracking with no `fs_in` interpolation or fragment shading.
+    #[inline(never)]
+    fn tile_tri_depth_only<const LEQUAL: bool>(&mut self, tri: &PreparedTri, tile: Rect) {
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
+        if covered {
+            self.depth_only_span::<LEQUAL, true>(tri, x0, y0, x1, y1);
+        } else {
+            self.depth_only_span::<LEQUAL, false>(tri, x0, y0, x1, y1);
+        }
+        self.tighten_hiz(tri);
+    }
+
+    /// One clipped box of the depth-only walk, with the same 8x8 Hi-Z block skips as
+    /// the early-Z opaque walk.
+    #[inline(never)]
+    fn depth_only_span<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let tile = *self.tile;
+        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let bx0 = ((x0 - tile.x) >> 3) as u32;
+        let bx1 = ((x1 - 1 - tile.x) >> 3) as u32;
+        let x_blocks = ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0;
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let mut qy = y0 & !1;
+        while qy < y1 {
+            let ly = qy - tile.y;
+            if skip_blocks != 0 && (ly as u32) < TILE_SIZE as u32 && (ly & 7) == 0 {
+                let by = (ly >> 3) as u32;
+                let row = x_blocks << (by << 2);
+                if skip_blocks & row == row {
+                    #[cfg(test)]
+                    if let Some(cache) = self.cache.as_mut() {
+                        let rows = ((y1.min(qy + 8) - qy + 1) / 2) as usize;
+                        let cols = ((x1 - x_start + 1) / 2) as usize;
+                        cache.hiz_skips += rows * cols;
+                    }
+                    qy += 8;
+                    continue;
+                }
+            }
+            let ys = quad_ys(qy, &self.zless);
+            self.zless.ey = [
+                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+            ];
+            let row_interior = qy >= y0 && qy + 1 < y1;
+            let mut qx = x_start;
+            while qx < x1 {
+                let lx = qx - tile.x;
+                if skip_blocks != 0
+                    && (lx & 7) != 7
+                    && (ly & 7) != 7
+                    && skip_blocks & (1 << hiz_block_local(lx, ly)) != 0
+                {
+                    #[cfg(test)]
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.hiz_skips += 1;
+                    }
+                    qx += 2;
+                    continue;
+                }
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                self.depth_only_quad::<LEQUAL, COVERED>(qx, qy, interior);
+                qx += 2;
+            }
+            qy += 2;
+        }
+    }
+
+    /// One depth-only quad: coverage, depth compare, and a direct write of the passing lanes.
+    #[inline(never)]
+    fn depth_only_quad<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        qx: i32,
+        qy: i32,
+        interior: bool,
+    ) {
+        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let (cov_bits, e0, e2) = if COVERED {
+            let mut cov = 0xF;
+            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+            if cov == 0 {
+                return;
+            }
+            let xs = quad_xs(qx, &self.zless);
+            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+            (cov, e0, e2)
+        } else {
+            let xs = quad_xs(qx, &self.zless);
+            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+            let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
+            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+            let mut cov = e0
+                .ge(self.zless.eth[0])
+                .and(e1.ge(self.zless.eth[1]))
+                .and(e2.ge(self.zless.eth[2]))
+                .bitmask();
+            if cov == 0 {
+                return;
+            }
+            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+            if cov == 0 {
+                return;
+            }
+            (cov, e0, e2)
+        };
+        let inv_area = self.zless.inv_area;
+        let w2 = e0.mul(inv_area);
+        let w1 = e2.mul(inv_area);
+        let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
+        let zl = sanitize_depth_lane(z);
+        let cur = self.load_depth_quad(qx, qy);
+        let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+        let ok_bits = cov_bits & pass.bitmask();
+        if ok_bits == 0 {
+            return;
+        }
+        let tile = *self.tile;
+        let base = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
+        let at1 = (base + 1) & TILE_MASK;
+        let at2 = (base + TILE_STRIDE) & TILE_MASK;
+        let at3 = (at2 + 1) & TILE_MASK;
+        let zs = zl.to_f32s();
+        {
+            let Some(cache) = self.cache.as_mut() else {
+                return;
+            };
+            if ok_bits == 0xF {
+                cache.depth[base] = zs[0];
+                cache.depth[at1] = zs[1];
+                cache.depth[at2] = zs[2];
+                cache.depth[at3] = zs[3];
+                cache.dirty_depth |= row_mask(base) | row_mask(at2);
+            } else {
+                if ok_bits & 1 != 0 {
+                    cache.depth[base] = zs[0];
+                    cache.dirty_depth |= row_mask(base);
+                }
+                if ok_bits & 2 != 0 {
+                    cache.depth[at1] = zs[1];
+                    cache.dirty_depth |= row_mask(at1);
+                }
+                if ok_bits & 4 != 0 {
+                    cache.depth[at2] = zs[2];
+                    cache.dirty_depth |= row_mask(at2);
+                }
+                if ok_bits & 8 != 0 {
+                    cache.depth[at3] = zs[3];
+                    cache.dirty_depth |= row_mask(at3);
+                }
+            }
+        }
+        if self.hiz_track {
+            self.note_hiz_written(qx, qy, ok_bits);
         }
     }
 
@@ -7812,7 +8756,9 @@ impl<'a> Raster<'a> {
         // exact and keeps no vector live across the per-quad call or loop stack checks.
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
-        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
@@ -7862,8 +8808,7 @@ impl<'a> Raster<'a> {
         }
         if !interior {
             // Only quads straddling the triangle bounds need the per-edge lane mask.
-            let (bx0, by0, bx1, by1) =
-                (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+            let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
             if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
                 if qx < bx0 {
                     cov_bits &= !0b0101;
@@ -8049,7 +8994,10 @@ impl<'a> Raster<'a> {
     ) {
         let const_inv_inv_w = self.zless.const_inv_inv_w;
         let q = self.batch.quads;
-        debug_assert_eq!(self.batch.vrs_quads, 0, "a per-quad batch must not hold VRS slots");
+        debug_assert_eq!(
+            self.batch.vrs_quads, 0,
+            "a per-quad batch must not hold VRS slots"
+        );
         if q == 0 {
             self.batch.front = tri.front_facing;
         }
@@ -8282,7 +9230,10 @@ impl<'a> Raster<'a> {
         src: &[f32],
     ) {
         let q = self.batch.vrs_quads;
-        debug_assert_eq!(self.batch.quads, 0, "a VRS batch must not hold per-quad slots");
+        debug_assert_eq!(
+            self.batch.quads, 0,
+            "a VRS batch must not hold per-quad slots"
+        );
         if q == 0 {
             self.batch.front = tri.front_facing;
         }
@@ -8343,15 +9294,12 @@ impl<'a> Raster<'a> {
     /// Queues one whole 4x4 super-quad as a single `Lane4` group, interpolating all four
     /// centres with one vector expression per varying instead of four scalar lane writes.
     #[inline(never)]
-    fn push_vrs_group(
-        &mut self,
-        tri: &PreparedTri,
-        bc1: Lane4,
-        bc2: Lane4,
-        src: &[f32],
-    ) {
+    fn push_vrs_group(&mut self, tri: &PreparedTri, bc1: Lane4, bc2: Lane4, src: &[f32]) {
         let q = self.batch.vrs_quads;
-        debug_assert_eq!(self.batch.quads, 0, "a VRS batch must not hold per-quad slots");
+        debug_assert_eq!(
+            self.batch.quads, 0,
+            "a VRS batch must not hold per-quad slots"
+        );
         if q + 4 > VRS_QUADS {
             return;
         }
@@ -8489,7 +9437,9 @@ impl<'a> Raster<'a> {
         if self.batch.fs_in.len() < stride {
             return false;
         }
-        let Some(src) = src.get(..stride * 3) else { return false };
+        let Some(src) = src.get(..stride * 3) else {
+            return false;
+        };
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
@@ -8573,7 +9523,9 @@ impl<'a> Raster<'a> {
         if ctx.builtin_mask & FRAG_COORD_W_MASK != 0 {
             self.batch.inv_w[ql] = inv_w;
         }
-        let Some(src) = src.get(..stride * 3) else { return };
+        let Some(src) = src.get(..stride * 3) else {
+            return;
+        };
         for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
             let [a, d1, d2] = v else { continue };
             out.0[ql] = Lane4::splat_f32(*a)
@@ -8604,8 +9556,6 @@ impl<'a> Raster<'a> {
             self.batch.frag_y[ql] = Lane4::splat_f32(h).sub(ys);
         }
     }
-
-
 
     /// Fast path 1: depth-free solid fill or stencil-only mask, no VM or blend.
     #[inline(never)]
@@ -8646,7 +9596,9 @@ impl<'a> Raster<'a> {
                 if !full_width {
                     self.ensure_color_rows(rows);
                 }
-                let Some(cache) = self.cache.as_mut() else { return };
+                let Some(cache) = self.cache.as_mut() else {
+                    return;
+                };
                 if lx0 == 0 && lx1 == TILE_STRIDE && ly0 == 0 && ly1 == TILE_SIZE as usize {
                     cache.color.fill(px);
                 } else {
@@ -8696,7 +9648,9 @@ impl<'a> Raster<'a> {
         if !write_color {
             return;
         }
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let front = tri.front_facing;
         // Sample points are half-integers, so adding 2.0 to them is exact: no edge drift.
         let x_start = x0 & !1;
@@ -8794,7 +9748,9 @@ impl<'a> Raster<'a> {
             && face.zpass == StencilOp::Replace
             && face.write_mask == 0xFF;
         if fast_replace && box_interior(tri, x0, y0, x1, y1) {
-            let Some(cache) = self.cache.as_mut() else { return };
+            let Some(cache) = self.cache.as_mut() else {
+                return;
+            };
             let lx0 = (x0 - tile.x) as usize;
             let lx1 = (x1 - tile.x) as usize;
             let ly0 = (y0 - tile.y) as usize;
@@ -8834,7 +9790,9 @@ impl<'a> Raster<'a> {
             Lane4::splat_f32(edges[2].c),
         ];
         self.zless.eth = edge_thresholds(&edges);
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let x_start = x0 & !1;
         let mut qy = y0 & !1;
         while qy < y1 {
@@ -8961,7 +9919,9 @@ impl<'a> Raster<'a> {
         y1: i32,
         interior: bool,
     ) -> bool {
-        let Some(px) = self.const_color_px(tri) else { return false };
+        let Some(px) = self.const_color_px(tri) else {
+            return false;
+        };
         if !tri.inv_area.is_finite() {
             return false;
         }
@@ -8987,11 +9947,17 @@ impl<'a> Raster<'a> {
         };
         if const_span_safe(tri) {
             match const_zraw {
-                Some(_) => self.tile_const_color_span::<LEQUAL, true>(
-                    tri, x0, y0, x1, y1, px, skip_blocks,
-                ),
+                Some(_) => {
+                    self.tile_const_color_span::<LEQUAL, true>(tri, x0, y0, x1, y1, px, skip_blocks)
+                }
                 None => self.tile_const_color_span::<LEQUAL, false>(
-                    tri, x0, y0, x1, y1, px, skip_blocks,
+                    tri,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    px,
+                    skip_blocks,
                 ),
             }
             return true;
@@ -9009,8 +9975,11 @@ impl<'a> Raster<'a> {
         ) {
             return ctx.fast_packed;
         }
-        let NativeFragKernel::VaryingColor { slot, has_alpha, alpha_const } =
-            *self.native_kernel?
+        let NativeFragKernel::VaryingColor {
+            slot,
+            has_alpha,
+            alpha_const,
+        } = *self.native_kernel?
         else {
             return None;
         };
@@ -9086,8 +10055,12 @@ impl<'a> Raster<'a> {
         #[cfg(test)]
         let mut loaded = 0usize;
         {
-            let Raster { cache, target, hiz, .. } = self;
-            let Some(cache) = cache.as_deref_mut() else { return };
+            let Raster {
+                cache, target, hiz, ..
+            } = self;
+            let Some(cache) = cache.as_deref_mut() else {
+                return;
+            };
             let hiz_written = &mut hiz.written;
             let hiz_blocks = &mut hiz.tri_blocks;
             let mut dirty_c = cache.dirty_color;
@@ -9154,8 +10127,12 @@ impl<'a> Raster<'a> {
         #[cfg(test)]
         let mut loaded = 0usize;
         {
-            let Raster { cache, target, hiz, .. } = self;
-            let Some(cache) = cache.as_deref_mut() else { return };
+            let Raster {
+                cache, target, hiz, ..
+            } = self;
+            let Some(cache) = cache.as_deref_mut() else {
+                return;
+            };
             let hiz_written = &mut hiz.written;
             let hiz_blocks = &mut hiz.tri_blocks;
             let mut dirty_c = cache.dirty_color;
@@ -9182,8 +10159,11 @@ impl<'a> Raster<'a> {
                 while x < x1 {
                     let col = (x - tile.x) as usize;
                     let idx = (row * TILE_STRIDE + col) & TILE_MASK;
-                    let pass =
-                        if LEQUAL { z <= cache.depth[idx] } else { z < cache.depth[idx] };
+                    let pass = if LEQUAL {
+                        z <= cache.depth[idx]
+                    } else {
+                        z < cache.depth[idx]
+                    };
                     if pass {
                         row_pass |= 1u32 << (col as u32);
                     }
@@ -9265,8 +10245,12 @@ impl<'a> Raster<'a> {
         #[cfg(test)]
         let mut loaded = 0usize;
         {
-            let Raster { cache, target, hiz, .. } = self;
-            let Some(cache) = cache.as_deref_mut() else { return };
+            let Raster {
+                cache, target, hiz, ..
+            } = self;
+            let Some(cache) = cache.as_deref_mut() else {
+                return;
+            };
             let hiz_written = &mut hiz.written;
             let hiz_blocks = &mut hiz.tri_blocks;
             let mut dirty_c = cache.dirty_color;
@@ -9337,9 +10321,8 @@ impl<'a> Raster<'a> {
                 }
                 let row_pass = if CONST_Z {
                     let z_const = sanitize_depth(tri.z[0] + tri.depth_bias);
-                    let packed = const_z_row_pass::<LEQUAL>(
-                        cache, tile, lo, hi, py, z_const, skip_blocks,
-                    );
+                    let packed =
+                        const_z_row_pass::<LEQUAL>(cache, tile, lo, hi, py, z_const, skip_blocks);
                     #[cfg(test)]
                     {
                         cache.hiz_skips += (packed >> 32) as usize;
@@ -9388,7 +10371,11 @@ impl<'a> Raster<'a> {
                     #[cfg(not(test))]
                     let _ = n;
                 }
-                let z_const = if CONST_Z { sanitize_depth(tri.z[0] + tri.depth_bias) } else { 0.0 };
+                let z_const = if CONST_Z {
+                    sanitize_depth(tri.z[0] + tri.depth_bias)
+                } else {
+                    0.0
+                };
                 let mut m = row_pass;
                 while m != 0 {
                     let lx = m.trailing_zeros() as usize;
@@ -9467,7 +10454,9 @@ impl<'a> Raster<'a> {
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
         // The binner always appends `3 * vary_stride` interleaved varying values per triangle.
-        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
         // A batch left by another triangle can only hold quads at other pixels, so its
         // front-facing mismatch can flush once here instead of once per quad below.
         if self.pending_len() > 0 && tri.front_facing != self.batch.front {
@@ -9528,9 +10517,7 @@ impl<'a> Raster<'a> {
                     qx += 2;
                     continue;
                 }
-                let pair_ok = qx + 2 < x1
-                    && pair_y
-                    && (lx as u32) <= (TILE_SIZE - 4) as u32;
+                let pair_ok = qx + 2 < x1 && pair_y && (lx as u32) <= (TILE_SIZE - 4) as u32;
                 if pair_ok {
                     let lxb = lx + 2;
                     let skip_b = skip_blocks != 0
@@ -9557,7 +10544,9 @@ impl<'a> Raster<'a> {
     /// Blocks whose stored `max_z` proves every sample behind them fails the depth test.
     #[inline(always)]
     fn hiz_skip_mask<const LEQUAL: bool>(&self, tri: &PreparedTri) -> u16 {
-        let Some(cache) = self.cache.as_ref() else { return 0 };
+        let Some(cache) = self.cache.as_ref() else {
+            return 0;
+        };
         if !cache.hiz_valid {
             return 0;
         }
@@ -9596,7 +10585,9 @@ impl<'a> Raster<'a> {
             return;
         }
         let finite = tri.z.iter().all(|z| z.is_finite()) && tri.depth_bias.is_finite();
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         if !finite {
             // A non-finite depth is stored as 1.0, which can exceed any bound this draw
             // inherited, so the tile must never be persisted from this state.
@@ -9998,8 +10989,7 @@ impl<'a> Raster<'a> {
             // covered tiles keep the generic quad loop or the full-tile walk.
             let simple = ctx.vary_stride == 0 && !self.needs_z;
             let edges = tri.edges();
-            let exact_axis =
-                affine && !simple && edges[0].b == 0.0 && edges[2].a == 0.0;
+            let exact_axis = affine && !simple && edges[0].b == 0.0 && edges[2].a == 0.0;
             let affine_strip = exact_axis || (affine && !self.needs_z);
             let call_affine = covered && affine_strip;
             if call_affine || covers_tile {
@@ -10045,7 +11035,9 @@ impl<'a> Raster<'a> {
         self.zless.bias = tri.depth_bias;
         let stride = ctx.vary_stride;
         let vary = self.vary;
-        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
         let vrs = self.vrs;
         // Sample points are half-integers, so adding 2.0 to them is exact: no edge drift.
         let x_start = x0 & !1;
@@ -10097,17 +11089,7 @@ impl<'a> Raster<'a> {
                         if vrs {
                             self.push_vrs_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
                         } else {
-                            self.queue_fine_quad(
-                                tri,
-                                qx,
-                                qy,
-                                cov_bits,
-                                cov_bits,
-                                w1,
-                                w2,
-                                z,
-                                src,
-                            );
+                            self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
                         }
                     }
                 }
@@ -10136,7 +11118,9 @@ impl<'a> Raster<'a> {
         let stride = ctx.vary_stride;
         let vary = self.vary;
         let base = tri.vary_base;
-        let Some(src) = vary.get(base..base + 3 * stride) else { return };
+        let Some(src) = vary.get(base..base + 3 * stride) else {
+            return;
+        };
         // This path fills whole strips from slot 0, so any queued batch lands first.
         if self.pending_len() > 0 || self.batch.multi_tri {
             self.flush();
@@ -10188,7 +11172,12 @@ impl<'a> Raster<'a> {
         // generic two-step varying form collapses to one row term and one column term.
         let exact_axis = !simple && edges[0].b == 0.0 && edges[2].a == 0.0;
         if exact_axis {
-            let Batch { affine_base, affine_dx, affine_dy, .. } = &mut *self.batch;
+            let Batch {
+                affine_base,
+                affine_dx,
+                affine_dy,
+                ..
+            } = &mut *self.batch;
             for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
                 let [a, d1, d2] = v else { continue };
                 affine_base[i] = *a;
@@ -10197,7 +11186,12 @@ impl<'a> Raster<'a> {
             }
         } else if stride != 0 {
             let scale = tri.inv_area * pw_scale;
-            let Batch { affine_base, affine_dx, affine_dy, .. } = &mut *self.batch;
+            let Batch {
+                affine_base,
+                affine_dx,
+                affine_dy,
+                ..
+            } = &mut *self.batch;
             for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
                 let [a, d1, d2] = v else { continue };
                 let s1 = *d1 * scale;
@@ -10242,8 +11236,11 @@ impl<'a> Raster<'a> {
             let row_interior = qy >= y_int0 && qy < y_int1;
             self.zless.ey[0] = self.zless.eb[0].mul(ys).add(self.zless.ec[0]);
             self.zless.ey[2] = self.zless.eb[2].mul(ys).add(self.zless.ec[2]);
-            let frag_y =
-                if need_xy_builtin { Lane4::splat_f32(height).sub(ys) } else { zero };
+            let frag_y = if need_xy_builtin {
+                Lane4::splat_f32(height).sub(ys)
+            } else {
+                zero
+            };
             let mut exact_z_row = zero;
             if row_interior {
                 if exact_axis {
@@ -10262,8 +11259,12 @@ impl<'a> Raster<'a> {
                         exact_z_row = zc[0].add(w1.mul(zc[1]));
                     }
                     if stride != 0 {
-                        let Batch { affine_row, affine_base, affine_dy, .. } =
-                            &mut *self.batch;
+                        let Batch {
+                            affine_row,
+                            affine_base,
+                            affine_dy,
+                            ..
+                        } = &mut *self.batch;
                         for i in 0..stride {
                             affine_row[i] = Lane4::splat_f32(affine_base[i])
                                 .add(Lane4::splat_f32(affine_dy[i]).mul(pw1));
@@ -10272,7 +11273,12 @@ impl<'a> Raster<'a> {
                 } else if stride != 0 {
                     let y_top = qy as f32 + 0.5;
                     let y_bot = qy as f32 + 1.5;
-                    let Batch { affine_row, affine_base, affine_dy, .. } = &mut *self.batch;
+                    let Batch {
+                        affine_row,
+                        affine_base,
+                        affine_dy,
+                        ..
+                    } = &mut *self.batch;
                     for i in 0..stride {
                         let base = affine_base[i];
                         let dy = affine_dy[i];
@@ -10326,8 +11332,7 @@ impl<'a> Raster<'a> {
                                 bqx[ql] = slot_qx;
                                 bqy[ql] = qy;
                                 if needs_z {
-                                    let z = exact_z_row
-                                        .add(affine_col_w2[col0 + ql].mul(zc2));
+                                    let z = exact_z_row.add(affine_col_w2[col0 + ql].mul(zc2));
                                     depth[ql] = if bias != 0.0 {
                                         z.add(Lane4::splat_f32(bias))
                                     } else {
@@ -10348,10 +11353,11 @@ impl<'a> Raster<'a> {
                                 for i in 0..stride {
                                     let d = Lane4::splat_f32(affine_dx[i]);
                                     let row = affine_row[i];
-                                    let Some(out) = fs_in.get_mut(i) else { continue };
+                                    let Some(out) = fs_in.get_mut(i) else {
+                                        continue;
+                                    };
                                     for ql in 0..QUADS_PER_BATCH {
-                                        out.0[ql] =
-                                            row.add(d.mul(affine_col_pw2[col0 + ql]));
+                                        out.0[ql] = row.add(d.mul(affine_col_pw2[col0 + ql]));
                                     }
                                 }
                             }
@@ -10474,12 +11480,12 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         self.batch.front = tri.front_facing;
-        self.zless.const_inv_inv_w =
-            if tri.inv_w[0] == tri.inv_w[1] && tri.inv_w[1] == tri.inv_w[2] {
-                Some(Lane4::splat_f32(1.0).div(Lane4::splat_f32(tri.inv_w[0])))
-            } else {
-                None
-            };
+        self.zless.const_inv_inv_w = if tri.inv_w[0] == tri.inv_w[1] && tri.inv_w[1] == tri.inv_w[2]
+        {
+            Some(Lane4::splat_f32(1.0).div(Lane4::splat_f32(tri.inv_w[0])))
+        } else {
+            None
+        };
         let edges = tri.edges();
         self.zless.ea = [
             Lane4::splat_f32(edges[0].a),
@@ -10506,7 +11512,9 @@ impl<'a> Raster<'a> {
         let vary = self.vary;
         let base = tri.vary_base;
         let stride = ctx.vary_stride;
-        let Some(src) = vary.get(base..base + 3 * stride) else { return };
+        let Some(src) = vary.get(base..base + 3 * stride) else {
+            return;
+        };
         // A full tile is 32x32 pixels: 16 quad rows of 4 strips of 4 quads. Counted loops
         // avoid the optimizer's overflow-guard split around runtime `tile + TILE_SIZE` bounds.
         let mut qy = tile.y;
@@ -10541,14 +11549,7 @@ impl<'a> Raster<'a> {
     /// stays live across the quad's varying loop.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn untested_full_quad(
-        &mut self,
-        qx: i32,
-        qy: i32,
-        ql: usize,
-        needs_z: bool,
-        src: &[f32],
-    ) {
+    fn untested_full_quad(&mut self, qx: i32, qy: i32, ql: usize, needs_z: bool, src: &[f32]) {
         let xs = quad_xs(qx, &self.zless);
         let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
         let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
@@ -10621,10 +11622,7 @@ impl<'a> Raster<'a> {
         });
         let fast_unit = ctx.samplers.fast_2d_unit(sampler_slot);
         if let (Some(unit), Some(inv_inv_w)) = (fast_unit, const_inv_inv_w) {
-            if (x1 - x0) >= 4
-                && (y1 - y0) >= 4
-                && box_interior(tri, x0, y0, x1, y1)
-            {
+            if (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1) {
                 self.tile_tri_sampled_opaque_interior(
                     tri,
                     tile,
@@ -10639,7 +11637,9 @@ impl<'a> Raster<'a> {
                 return;
             }
         }
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         // Sample points are half-integers, so adding 2.0 to them is exact: no edge drift.
         let x_start = x0 & !1;
         let mut u_buf = [Lane4::zero(); 4];
@@ -10658,9 +11658,7 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let (u_row, v_row) = match affine_grads {
-                Some((_, guy, guc, _, gvy, gvc)) => {
-                    (guy.mul_add(ys, guc), gvy.mul_add(ys, gvc))
-                }
+                Some((_, guy, guc, _, gvy, gvc)) => (guy.mul_add(ys, guc), gvy.mul_add(ys, gvc)),
                 None => (Lane4::zero(), Lane4::zero()),
             };
             let mut qx = x_start;
@@ -10697,8 +11695,8 @@ impl<'a> Raster<'a> {
                             None => {
                                 let w1 = e2.mul(self.zless.inv_area);
                                 let w2 = e0.mul(self.zless.inv_area);
-                                let inv_inv_w = Lane4::splat_f32(1.0)
-                                    .div(inv_w_of(&self.zless.iwc, w1, w2));
+                                let inv_inv_w =
+                                    Lane4::splat_f32(1.0).div(inv_w_of(&self.zless.iwc, w1, w2));
                                 let pw1 = w1.mul(inv_inv_w);
                                 let pw2 = w2.mul(inv_inv_w);
                                 (
@@ -10716,16 +11714,8 @@ impl<'a> Raster<'a> {
                             pending += 1;
                             if pending == QUADS_PER_BATCH {
                                 rows_acc |= write_sampled_quad_batch(
-                                    cache,
-                                    tile,
-                                    unit,
-                                    &u_buf,
-                                    &v_buf,
-                                    &qx_buf,
-                                    &qy_buf,
-                                    &cov_buf,
-                                    pending,
-                                    alpha_byte,
+                                    cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf,
+                                    pending, alpha_byte,
                                 );
                                 pending = 0;
                             }
@@ -10776,15 +11766,7 @@ impl<'a> Raster<'a> {
         if let Some(unit) = fast_unit {
             if pending != 0 {
                 rows_acc |= write_sampled_quad_batch(
-                    cache,
-                    tile,
-                    unit,
-                    &u_buf,
-                    &v_buf,
-                    &qx_buf,
-                    &qy_buf,
-                    &cov_buf,
-                    pending,
+                    cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf, pending,
                     alpha_byte,
                 );
             }
@@ -10804,14 +11786,26 @@ impl<'a> Raster<'a> {
         let scale = zless.inv_area.mul(inv_inv_w);
         let (u0, ud1, ud2) = u_tri;
         let (v0, vd1, vd2) = v_tri;
-        let (u0, u1, u2) = (Lane4::splat_f32(u0), Lane4::splat_f32(ud1), Lane4::splat_f32(ud2));
-        let (v0, v1, v2) = (Lane4::splat_f32(v0), Lane4::splat_f32(vd1), Lane4::splat_f32(vd2));
+        let (u0, u1, u2) = (
+            Lane4::splat_f32(u0),
+            Lane4::splat_f32(ud1),
+            Lane4::splat_f32(ud2),
+        );
+        let (v0, v1, v2) = (
+            Lane4::splat_f32(v0),
+            Lane4::splat_f32(vd1),
+            Lane4::splat_f32(vd2),
+        );
         let gux = u2.mul_add(zless.ea[0], u1.mul(zless.ea[2])).mul(scale);
         let guy = u2.mul_add(zless.eb[0], u1.mul(zless.eb[2])).mul(scale);
-        let guc = u2.mul_add(zless.ec[0], u1.mul(zless.ec[2])).mul_add(scale, u0);
+        let guc = u2
+            .mul_add(zless.ec[0], u1.mul(zless.ec[2]))
+            .mul_add(scale, u0);
         let gvx = v2.mul_add(zless.ea[0], v1.mul(zless.ea[2])).mul(scale);
         let gvy = v2.mul_add(zless.eb[0], v1.mul(zless.eb[2])).mul(scale);
-        let gvc = v2.mul_add(zless.ec[0], v1.mul(zless.ec[2])).mul_add(scale, v0);
+        let gvc = v2
+            .mul_add(zless.ec[0], v1.mul(zless.ec[2]))
+            .mul_add(scale, v0);
         (gux, guy, guc, gvx, gvy, gvc)
     }
 
@@ -10837,7 +11831,9 @@ impl<'a> Raster<'a> {
         let s = uv_varying_slot as usize;
         let vary = self.vary;
         let base = tri.vary_base;
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let x_start = x0 & !1;
         let y_start = y0 & !1;
         let x_int0 = (x0 + 1) & !1;
@@ -10867,16 +11863,7 @@ impl<'a> Raster<'a> {
                         v_buf[k] = gvx.mul_add(xs, v_row);
                         xs = xs.add(two);
                     }
-                    write_sampled_quad_strip(
-                        cache,
-                        tile,
-                        unit,
-                        &u_buf,
-                        &v_buf,
-                        qx,
-                        qy,
-                        alpha_byte,
-                    );
+                    write_sampled_quad_strip(cache, tile, unit, &u_buf, &v_buf, qx, qy, alpha_byte);
                     qx += 2 * QUADS_PER_BATCH as i32;
                 }
                 strips_end = qx;
@@ -10938,16 +11925,8 @@ impl<'a> Raster<'a> {
                         pending += 1;
                         if pending == QUADS_PER_BATCH {
                             write_sampled_quad_batch(
-                                cache,
-                                tile,
-                                unit,
-                                &u_buf,
-                                &v_buf,
-                                &qx_buf,
-                                &qy_buf,
-                                &cov_buf,
-                                pending,
-                                alpha_byte,
+                                cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf,
+                                pending, alpha_byte,
                             );
                             pending = 0;
                         }
@@ -10959,20 +11938,10 @@ impl<'a> Raster<'a> {
         }
         if pending != 0 {
             write_sampled_quad_batch(
-                cache,
-                tile,
-                unit,
-                &u_buf,
-                &v_buf,
-                &qx_buf,
-                &qy_buf,
-                &cov_buf,
-                pending,
-                alpha_byte,
+                cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf, pending, alpha_byte,
             );
         }
-        cache.dirty_color |=
-            row_range_mask((y0 - tile.y) as usize, (y1 - tile.y) as usize);
+        cache.dirty_color |= row_range_mask((y0 - tile.y) as usize, (y1 - tile.y) as usize);
     }
 
     /// Loads two horizontally adjacent 2x2 depth quads from the cache: two row loads
@@ -11000,7 +11969,9 @@ impl<'a> Raster<'a> {
         };
         let tile = *self.tile;
         let idx = (qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize;
-        let Some(&[a, b, c, d]) = cache.depth.get(idx..idx + 4) else { return None };
+        let Some(&[a, b, c, d]) = cache.depth.get(idx..idx + 4) else {
+            return None;
+        };
         let top = Lane4::from_f32s(a, b, c, d);
         let bot_idx = idx + TILE_STRIDE;
         let Some(&[e, f, g, h]) = cache.depth.get(bot_idx..bot_idx + 4) else {
@@ -11009,12 +11980,42 @@ impl<'a> Raster<'a> {
         let bot = Lane4::from_f32s(e, f, g, h);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            let a = Lane4(i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23>(
-                top.0, bot.0,
-            ));
-            let b = Lane4(i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31>(
-                top.0, bot.0,
-            ));
+            let a = Lane4(i8x16_shuffle::<
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                16,
+                17,
+                18,
+                19,
+                20,
+                21,
+                22,
+                23,
+            >(top.0, bot.0));
+            let b = Lane4(i8x16_shuffle::<
+                8,
+                9,
+                10,
+                11,
+                12,
+                13,
+                14,
+                15,
+                24,
+                25,
+                26,
+                27,
+                28,
+                29,
+                30,
+                31,
+            >(top.0, bot.0));
             Some((a, b))
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -11032,7 +12033,10 @@ impl<'a> Raster<'a> {
     #[cold]
     #[inline(never)]
     fn load_depth_pair_fallback(&self, qx: i32, qy: i32) -> (Lane4, Lane4) {
-        (self.load_depth_quad(qx, qy), self.load_depth_quad(qx + 2, qy))
+        (
+            self.load_depth_quad(qx, qy),
+            self.load_depth_quad(qx + 2, qy),
+        )
     }
 
     /// Loads a 2x2 depth quad whose four pixels the caller proved lie inside the tile.
@@ -11069,7 +12073,12 @@ impl<'a> Raster<'a> {
                 }
                 buf.get(yu * width + xu).copied().unwrap_or(1.0)
             };
-            return Lane4::from_f32s(load(qx, qy), load(qx + 1, qy), load(qx, qy + 1), load(qx + 1, qy + 1));
+            return Lane4::from_f32s(
+                load(qx, qy),
+                load(qx + 1, qy),
+                load(qx, qy + 1),
+                load(qx + 1, qy + 1),
+            );
         };
         let tile = *self.tile;
         let col = qx - tile.x;
@@ -11166,7 +12175,10 @@ impl<'a> Raster<'a> {
                     );
                 }
             }
-            TrivialFragment::Sampled2D { sampler_slot, uv_varying_slot } => {
+            TrivialFragment::Sampled2D {
+                sampler_slot,
+                uv_varying_slot,
+            } => {
                 let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w_of(iwc, w1, w2));
                 let pw1 = w1.mul(inv_inv_w);
                 let pw2 = w2.mul(inv_inv_w);
@@ -11203,7 +12215,10 @@ impl<'a> Raster<'a> {
     /// across the call; `sink` is never read.
     #[inline(never)]
     fn flush(&mut self) {
-        debug_assert_eq!(self.batch.vrs_stage_len, 0, "VRS stage must be flushed before flush");
+        debug_assert_eq!(
+            self.batch.vrs_stage_len, 0,
+            "VRS stage must be flushed before flush"
+        );
         self.zless.sink = self.zless.sink.wrapping_add(1);
         if self.vrs && self.batch.vrs_quads == 0 {
             self.batch.multi_tri = false;
@@ -11245,10 +12260,18 @@ impl<'a> Raster<'a> {
             self.reset_batch();
             return;
         }
-        let alive_bits = if ctx.uses_discard { alive_bitmask(cov, alive) } else { cov };
+        let alive_bits = if ctx.uses_discard {
+            alive_bitmask(cov, alive)
+        } else {
+            cov
+        };
         if self.blend_fast != BlendFastKind::None {
             // Discard defers the depth test to this flush; otherwise early-Z already ran.
-            let write_mask = if ctx.uses_discard { alive_bits } else { alive_bits & early };
+            let write_mask = if ctx.uses_discard {
+                alive_bits
+            } else {
+                alive_bits & early
+            };
             if write_mask != 0 {
                 self.flush_alpha_blend_cached(write_mask);
             }
@@ -11267,7 +12290,11 @@ impl<'a> Raster<'a> {
             self.reset_batch();
             return;
         }
-        let code = if ctx.frag_depth { usize::from(!single) } else { 2 };
+        let code = if ctx.frag_depth {
+            usize::from(!single)
+        } else {
+            2
+        };
         LATE_COLD_FLUSH[code](self, alive_bits, early, front);
         self.reset_batch();
     }
@@ -11297,37 +12324,25 @@ impl<'a> Raster<'a> {
         self.ensure_color_rows(rows);
         {
             let batch = &*self.batch;
-            let Some(cache) = self.cache.as_deref_mut() else { return };
+            let Some(cache) = self.cache.as_deref_mut() else {
+                return;
+            };
             let hiz_written = &mut self.hiz.written;
             let hiz_written_z = &mut self.hiz.written_z;
-            let tainted = if kind == BlendFastKind::None {
-                flush_vrs_opaque(
-                    cache,
-                    batch,
-                    tile.x,
-                    tile.y,
-                    n,
-                    write_depth,
-                    track,
-                    alpha_or,
-                    hiz_written,
-                    hiz_written_z,
-                )
-            } else {
-                flush_vrs_blend(
-                    cache,
-                    batch,
-                    tile.x,
-                    tile.y,
-                    n,
-                    write_depth,
-                    track,
-                    alpha_or,
-                    kind,
-                    hiz_written,
-                    hiz_written_z,
-                )
-            };
+            let code = usize::from(kind != BlendFastKind::None);
+            let tainted = VRS_CACHE_FLUSH[code](
+                cache,
+                batch,
+                tile.x,
+                tile.y,
+                n,
+                write_depth,
+                track,
+                alpha_or,
+                kind,
+                hiz_written,
+                hiz_written_z,
+            );
             cache.dirty_color |= rows;
             if write_depth {
                 cache.dirty_depth |= rows;
@@ -11509,6 +12524,27 @@ impl<'a> Raster<'a> {
             } else {
                 [0.0; 4]
             };
+            let full = m == 0xF
+                && px0 >= 0
+                && py0 >= 0
+                && (px0 as usize) + 1 < width
+                && (py0 as usize) + 1 < height;
+            if full {
+                let idx = py0 as usize * width + px0 as usize;
+                if write_depth {
+                    if let Some(buf) = depth.as_mut() {
+                        store_f32_pair(buf, idx, [zs[0], zs[1]]);
+                        store_f32_pair(buf, idx + width, [zs[2], zs[3]]);
+                    }
+                }
+                let mut i = 0usize;
+                while i < 4 {
+                    let at = idx + (i >> 1) * width + (i & 1);
+                    store_f32_pixel(floats, at * 4, color, additive, force);
+                    i += 1;
+                }
+                continue;
+            }
             if write_depth {
                 if let Some(buf) = depth.as_mut() {
                     for li in 0..4usize {
@@ -11557,7 +12593,12 @@ impl<'a> Raster<'a> {
                     return active;
                 }
             } else {
-                let Batch { fs_in, outs, tape_regs, .. } = &mut *self.batch;
+                let Batch {
+                    fs_in,
+                    outs,
+                    tape_regs,
+                    ..
+                } = &mut *self.batch;
                 if kernel.uses_discard() {
                     let mut discard_mask = 0u16;
                     if kernel.eval_color_discard(
@@ -11600,8 +12641,19 @@ impl<'a> Raster<'a> {
     fn exec_frag_aux(&mut self, kernel: &NativeFragKernel, cov: u32) -> bool {
         let ctx = self.ctx;
         let active = mask16(cov);
-        let Batch { fs_in, outs, tape_regs, frag_x, frag_y, .. } = &mut *self.batch;
-        let aux = TapeAux { frag_x: &*frag_x, frag_y: &*frag_y, deriv_scale: 1.0 };
+        let Batch {
+            fs_in,
+            outs,
+            tape_regs,
+            frag_x,
+            frag_y,
+            ..
+        } = &mut *self.batch;
+        let aux = TapeAux {
+            frag_x: &*frag_x,
+            frag_y: &*frag_y,
+            deriv_scale: 1.0,
+        };
         kernel.eval_color_ctx(
             fs_in.as_slice(),
             ctx.fs_uniforms,
@@ -11626,7 +12678,12 @@ impl<'a> Raster<'a> {
                     Some(coarse) => coarse,
                     None => ctx.samplers,
                 };
-                let Batch { fs_in, outs, tape_regs, .. } = &mut *self.batch;
+                let Batch {
+                    fs_in,
+                    outs,
+                    tape_regs,
+                    ..
+                } = &mut *self.batch;
                 if kernel.eval_color(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
@@ -11654,7 +12711,9 @@ impl<'a> Raster<'a> {
         if !(ctx.state.depth.test_enabled && ctx.state.depth.write_mask && ctx.has_depth) {
             return;
         }
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         for q in 0..self.batch.quads {
             let ql = q & QUAD_MASK;
             let lane0 = ql * 4;
@@ -11667,9 +12726,8 @@ impl<'a> Raster<'a> {
             let zs = sanitize_depth_lane(self.batch.depth[ql]).to_f32s();
             let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
             if qm == 0xF {
-                let idx = ((py0 - tile.y) as usize * TILE_STRIDE
-                    + (px0 - tile.x) as usize)
-                    & TILE_MASK;
+                let idx =
+                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
                 cache.depth[idx] = z0;
                 cache.depth[(idx + 1) & TILE_MASK] = z1;
                 cache.depth[(idx + TILE_STRIDE) & TILE_MASK] = z2;
@@ -11684,8 +12742,8 @@ impl<'a> Raster<'a> {
                 let li = i & 3;
                 let px_i = px0 + (li as i32 & 1);
                 let py_i = py0 + (li as i32 >> 1);
-                let at = ((py_i - tile.y) as usize * TILE_STRIDE + (px_i - tile.x) as usize)
-                    & TILE_MASK;
+                let at =
+                    ((py_i - tile.y) as usize * TILE_STRIDE + (px_i - tile.x) as usize) & TILE_MASK;
                 cache.depth[at] = match li {
                     0 => z0,
                     1 => z1,
@@ -11703,7 +12761,8 @@ impl<'a> Raster<'a> {
         // A coarse VRS batch packs 4x4 super-quad centres, so implicit LOD needs the -1 bias
         // and an explicit derivative must halve its two-pixel lane difference.
         let coarse = (self.vrs && self.vrs_coarse).then(|| CoarseLodSampler::new(ctx.samplers));
-        self.vm.set_deriv_scale(if coarse.is_some() { 0.5 } else { 1.0 });
+        self.vm
+            .set_deriv_scale(if coarse.is_some() { 0.5 } else { 1.0 });
         let samplers: &dyn TextureSampler = match &coarse {
             Some(coarse) => coarse,
             None => ctx.samplers,
@@ -11723,8 +12782,11 @@ impl<'a> Raster<'a> {
                 self.batch.builtins.frag_coord_w = Lane16(self.batch.inv_w);
             }
             if mask & (1 << builtin_id::FRONT_FACING) != 0 {
-                self.batch.builtins.front_facing =
-                    if front { Lane16::all_ones() } else { Lane16::zero() };
+                self.batch.builtins.front_facing = if front {
+                    Lane16::all_ones()
+                } else {
+                    Lane16::zero()
+                };
             }
             // Point coords stay zero unless `draw_points` filled the quad slots.
             if mask & (1 << builtin_id::POINT_COORD_X) != 0 {
@@ -11735,10 +12797,17 @@ impl<'a> Raster<'a> {
             }
         }
         if !self.vm_ready {
-            self.vm.init_draw(&ctx.program.fs, ctx.fs_uniforms, samplers);
+            self.vm
+                .init_draw(&ctx.program.fs, ctx.fs_uniforms, samplers);
             self.vm_ready = true;
         }
-        let Batch { fs_in, outs, builtins, zero_builtins, .. } = &mut *self.batch;
+        let Batch {
+            fs_in,
+            outs,
+            builtins,
+            zero_builtins,
+            ..
+        } = &mut *self.batch;
         // A shader with no builtin load never reads the table, so the cached zero copy is free.
         let table: &FragmentBuiltins = if mask != 0 { builtins } else { zero_builtins };
         self.vm.exec_fragment(
@@ -11777,9 +12846,17 @@ impl<'a> Raster<'a> {
         }
         let rows = self.batch.rows;
         self.ensure_color_rows(rows);
-        let Some(cache) = self.cache.as_deref_mut() else { return };
+        let Some(cache) = self.cache.as_deref_mut() else {
+            return;
+        };
         let batch = &*self.batch;
-        let TileCache { color, depth, dirty_color, dirty_depth, .. } = cache;
+        let TileCache {
+            color,
+            depth,
+            dirty_color,
+            dirty_depth,
+            ..
+        } = cache;
         let mut dirty_c = *dirty_color;
         let mut dirty_d = *dirty_depth;
         for q in 0..batch.quads {
@@ -11808,9 +12885,8 @@ impl<'a> Raster<'a> {
                 (0.0, 0.0, 0.0, 0.0)
             };
             if qm == 0xF {
-                let idx = ((py0 - tile.y) as usize * TILE_STRIDE
-                    + (px0 - tile.x) as usize)
-                    & TILE_MASK;
+                let idx =
+                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
                 if write_depth {
                     depth[idx] = z0;
                     depth[(idx + 1) & TILE_MASK] = z1;
@@ -11893,9 +12969,15 @@ impl<'a> Raster<'a> {
         self.ensure_color_rows(rows);
         let vrs_2x2 = self.flush_vrs_2x2;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let fixed_kind = if vrs_2x2 { blend_fixed_kind(kind) } else { None };
+        let fixed_kind = if vrs_2x2 {
+            blend_fixed_kind(kind)
+        } else {
+            None
+        };
         let batch = &*self.batch;
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let mut dirty_c = 0u32;
         let mut dirty_d = 0u32;
         for q in 0..batch.quads {
@@ -11915,7 +12997,11 @@ impl<'a> Raster<'a> {
             let at1 = row0 * TILE_STRIDE + col1;
             let at2 = row1 * TILE_STRIDE + col0;
             let at3 = row1 * TILE_STRIDE + col1;
-            let zl = if depth_test { sanitize_depth_lane(batch.depth[ql]) } else { Lane4::zero() };
+            let zl = if depth_test {
+                sanitize_depth_lane(batch.depth[ql])
+            } else {
+                Lane4::zero()
+            };
             let (z0, z1, z2, z3) = if write_depth {
                 let zs = zl.to_f32s();
                 (zs[0], zs[1], zs[2], zs[3])
@@ -11934,6 +13020,7 @@ impl<'a> Raster<'a> {
                 let pass = match func {
                     CompareFunc::Less => zl.lt(cur),
                     CompareFunc::Lequal => zl.le(cur),
+                    CompareFunc::Equal => zl.eq(cur),
                     _ => Lane4::all_ones(),
                 };
                 qm &= pass.bitmask();
@@ -11967,7 +13054,12 @@ impl<'a> Raster<'a> {
                     }
                 }
             }
-            let dst = [cache.color[at0], cache.color[at1], cache.color[at2], cache.color[at3]];
+            let dst = [
+                cache.color[at0],
+                cache.color[at1],
+                cache.color[at2],
+                cache.color[at3],
+            ];
             let sr = batch.outs[0][0].0[ql];
             let sg = batch.outs[0][1].0[ql];
             let sb = batch.outs[0][2].0[ql];
@@ -11980,8 +13072,7 @@ impl<'a> Raster<'a> {
                 _ => blend_cached_generic_quad(kind, vrs_2x2, sr, sg, sb, sa, dst),
             };
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            let [p0, p1, p2, p3] =
-                blend_cached_generic_quad(kind, vrs_2x2, sr, sg, sb, sa, dst);
+            let [p0, p1, p2, p3] = blend_cached_generic_quad(kind, vrs_2x2, sr, sg, sb, sa, dst);
             let p0 = or_packed_px(p0, alpha_or);
             let p1 = or_packed_px(p1, alpha_or);
             let p2 = or_packed_px(p2, alpha_or);
@@ -12026,7 +13117,11 @@ impl<'a> Raster<'a> {
         let func = ctx.state.depth.func;
         let lequal = func == CompareFunc::Lequal;
         let simd_test = test && matches!(func, CompareFunc::Less | CompareFunc::Lequal);
-        let alpha_or = if ctx.force_opaque_alpha { 0xFF00_0000 } else { 0 };
+        let alpha_or = if ctx.force_opaque_alpha {
+            0xFF00_0000
+        } else {
+            0
+        };
         if self.cache.is_none() {
             return;
         }
@@ -12040,7 +13135,9 @@ impl<'a> Raster<'a> {
         }
         self.ensure_color_rows(rows);
         let batch = &*self.batch;
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let mut full_quads = 0usize;
         for q in 0..batch.quads {
             let ql = q & QUAD_MASK;
@@ -12062,9 +13159,8 @@ impl<'a> Raster<'a> {
             let zs = zl.to_f32s();
             let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
             if !ctx.force_opaque_alpha && qm == 0xF {
-                let idx = ((py0 - tile.y) as usize * TILE_STRIDE
-                    + (px0 - tile.x) as usize)
-                    & TILE_MASK;
+                let idx =
+                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
                 let at1 = (idx + 1) & TILE_MASK;
                 let at2 = (idx + TILE_STRIDE) & TILE_MASK;
                 let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
@@ -12108,8 +13204,8 @@ impl<'a> Raster<'a> {
                 let li = i & 3;
                 let px_i = px0 + (li as i32 & 1);
                 let py_i = py0 + (li as i32 >> 1);
-                let at = ((py_i - tile.y) as usize * TILE_STRIDE + (px_i - tile.x) as usize)
-                    & TILE_MASK;
+                let at =
+                    ((py_i - tile.y) as usize * TILE_STRIDE + (px_i - tile.x) as usize) & TILE_MASK;
                 let z = match li {
                     0 => z0,
                     1 => z1,
@@ -12170,7 +13266,11 @@ impl<'a> Raster<'a> {
             } else {
                 7
             };
-            let mask = if ctx.uses_discard { alive_bits } else { alive_bits & early };
+            let mask = if ctx.uses_discard {
+                alive_bits
+            } else {
+                alive_bits & early
+            };
             if mask != 0 && RGBA8_TARGET_FLUSH[usize::from(code & 7)](self, mask) {
                 return;
             }
@@ -12256,7 +13356,9 @@ impl<'a> Raster<'a> {
         }
         self.ensure_color_rows(rows);
         let batch = &*self.batch;
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let mut dirty_c = 0u32;
         let mut dirty_d = 0u32;
         let mut dirty_s = 0u32;
@@ -12282,9 +13384,8 @@ impl<'a> Raster<'a> {
                 [0.0; 4]
             };
             if qm == 0xF {
-                let idx = ((py0 - tile.y) as usize * TILE_STRIDE
-                    + (px0 - tile.x) as usize)
-                    & TILE_MASK;
+                let idx =
+                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
                 let at1 = (idx + 1) & TILE_MASK;
                 let at2 = (idx + TILE_STRIDE) & TILE_MASK;
                 let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
@@ -12370,7 +13471,9 @@ impl<'a> Raster<'a> {
         }
         self.ensure_color_rows(rows);
         let batch = &*self.batch;
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let mut dirty_c = 0u32;
         let mut dirty_s = 0u32;
         for q in 0..batch.quads {
@@ -12389,9 +13492,8 @@ impl<'a> Raster<'a> {
             let px0 = batch.qx[ql];
             let py0 = batch.qy[ql];
             if qm == 0xF {
-                let idx = ((py0 - tile.y) as usize * TILE_STRIDE
-                    + (px0 - tile.x) as usize)
-                    & TILE_MASK;
+                let idx =
+                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
                 let at2 = (idx + TILE_STRIDE) & TILE_MASK;
                 cache.color[idx] = p0;
                 cache.color[(idx + 1) & TILE_MASK] = p1;
@@ -12484,7 +13586,9 @@ impl<'a> Raster<'a> {
             return false;
         }
         for i in 0..count {
-            let Some(att) = ctx.state.draw_buffers[i] else { return false };
+            let Some(att) = ctx.state.draw_buffers[i] else {
+                return false;
+            };
             let supported = match self.target.colors.get(att) {
                 Some(Some(ColorPlane::Rgba32F(_))) => true,
                 Some(Some(ColorPlane::Rgba8(px))) => !px.srgb,
@@ -12529,7 +13633,9 @@ impl<'a> Raster<'a> {
             }
         }
         for i in 0..count {
-            let Some(att) = ctx.state.draw_buffers[i] else { continue };
+            let Some(att) = ctx.state.draw_buffers[i] else {
+                continue;
+            };
             match colors.get_mut(att) {
                 Some(Some(ColorPlane::Rgba32F(floats))) => {
                     for q in 0..batch.quads {
@@ -12678,7 +13784,10 @@ impl<'a> Raster<'a> {
             && ctx.color_outputs == 1
             && !ctx.state.blend.enabled
             && ctx.state.depth.test_enabled
-            && matches!(ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal)
+            && matches!(
+                ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            )
             && ctx.state.draw_buffers[0] == Some(0);
         if fast {
             let code = usize::from(self.cache.is_none());
@@ -12751,7 +13860,9 @@ impl<'a> Raster<'a> {
         let ctx = self.ctx;
         let tile = *self.tile;
         let batch = &*self.batch;
-        let Some(cache) = self.cache.as_mut() else { return };
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
         let state = ctx.state;
         let lequal = state.depth.func == CompareFunc::Lequal;
         let write_depth = state.depth.write_mask;
@@ -12857,7 +13968,9 @@ impl<'a> Raster<'a> {
             return false;
         }
         let width = target.width as usize;
-        let Some(depth_buf) = target.depth.as_mut() else { return false };
+        let Some(depth_buf) = target.depth.as_mut() else {
+            return false;
+        };
         let Some(Some(ColorPlane::Rgba8(px))) = target.colors.get_mut(0) else {
             return false;
         };
@@ -13023,14 +14136,22 @@ impl<'a> Raster<'a> {
             let size = size.clamp(1.0, MAX_POINT_SIZE);
             let left = pos[0] - size * 0.5;
             let top = pos[1] - size * 0.5;
-            let x0 = ((left - 0.5).ceil() as i32).max(clip.x).min(clip.x + clip.w);
-            let x1 = ((left + size - 0.5).ceil() as i32).max(clip.x).min(clip.x + clip.w);
+            let x0 = ((left - 0.5).ceil() as i32)
+                .max(clip.x)
+                .min(clip.x + clip.w);
+            let x1 = ((left + size - 0.5).ceil() as i32)
+                .max(clip.x)
+                .min(clip.x + clip.w);
             let y0 = ((top - 0.5).ceil() as i32).max(clip.y).min(clip.y + clip.h);
-            let y1 = ((top + size - 0.5).ceil() as i32).max(clip.y).min(clip.y + clip.h);
+            let y1 = ((top + size - 0.5).ceil() as i32)
+                .max(clip.y)
+                .min(clip.y + clip.h);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
-            let vary = v.get(CLIP_HEADER_FLOATS..CLIP_HEADER_FLOATS + vary_stride).unwrap_or(&[]);
+            let vary = v
+                .get(CLIP_HEADER_FLOATS..CLIP_HEADER_FLOATS + vary_stride)
+                .unwrap_or(&[]);
             let z = sanitize_depth(depth);
             // A depth-tested sprite that overlaps a queued quad must test against its writes.
             if early_test
@@ -13338,7 +14459,11 @@ impl<'a> Raster<'a> {
             }
             let z = z0 + (z1 - z0) * t;
             for off in lo..=hi {
-                let (px, py) = if along_y { (cx + off, cy) } else { (cx, cy + off) };
+                let (px, py) = if along_y {
+                    (cx + off, cy)
+                } else {
+                    (cx, cy + off)
+                };
                 let slot = ((off + 4) as usize) & 15;
                 if self.batch.line_last[slot] == (px, py) {
                     continue;
@@ -13457,7 +14582,10 @@ impl<'a> Raster<'a> {
         if ctx.writes_color {
             if let Some(trivial) = ctx.fast_color {
                 let sampled = match trivial {
-                    TrivialFragment::Sampled2D { sampler_slot, uv_varying_slot } => {
+                    TrivialFragment::Sampled2D {
+                        sampler_slot,
+                        uv_varying_slot,
+                    } => {
                         let s = uv_varying_slot as usize;
                         let u = self.batch.line_vary.get(s).copied().unwrap_or(0.0);
                         let v = self.batch.line_vary.get(s + 1).copied().unwrap_or(0.0);
@@ -13499,12 +14627,17 @@ impl<'a> Raster<'a> {
                     frag_coord_y: Lane16::splat_f32(ctx.height - (py as f32 + 0.5)),
                     frag_coord_z: Lane16::splat_f32(z),
                     frag_coord_w: Lane16::splat_f32(inv_w),
-                    front_facing: if front { Lane16::all_ones() } else { Lane16::zero() },
+                    front_facing: if front {
+                        Lane16::all_ones()
+                    } else {
+                        Lane16::zero()
+                    },
                     point_coord_x: Lane16::splat_f32(point[0]),
                     point_coord_y: Lane16::splat_f32(point[1]),
                 };
                 if !self.vm_ready {
-                    self.vm.init_draw(&ctx.program.fs, ctx.fs_uniforms, ctx.samplers);
+                    self.vm
+                        .init_draw(&ctx.program.fs, ctx.fs_uniforms, ctx.samplers);
                     self.vm_ready = true;
                 }
                 // One pixel per call has no neighbouring lane, so no coarse derivative scale.
@@ -13536,7 +14669,11 @@ impl<'a> Raster<'a> {
         {
             return;
         }
-        let count = if ctx.writes_color { ctx.color_outputs } else { 0 };
+        let count = if ctx.writes_color {
+            ctx.color_outputs
+        } else {
+            0
+        };
         write_pixel(ctx.state, self.target, idx, z, front, &colors, count);
     }
 }
@@ -13670,8 +14807,20 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
     #[test]
     fn finite_pack_matches_pack_u8_on_bounded_values() {
         let values = [
-            -1.0f32, -0.5, -0.0, 0.0, 1.0 / 255.0, 0.5, 0.75, 1.0, 1.5, 2.0, 0.1, 0.9,
-            0.333_333_34, 1.999_999_9,
+            -1.0f32,
+            -0.5,
+            -0.0,
+            0.0,
+            1.0 / 255.0,
+            0.5,
+            0.75,
+            1.0,
+            1.5,
+            2.0,
+            0.1,
+            0.9,
+            0.333_333_34,
+            1.999_999_9,
         ];
         for &v in &values {
             if v < 0.0 {
@@ -13692,13 +14841,18 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             let got = pack_rgba8_quad_finite(lr, lg, lb, la);
             let (rs, gs, bs, as_) = (lr.to_f32s(), lg.to_f32s(), lb.to_f32s(), la.to_f32s());
             for i in 0..4 {
-                let want = [pack_u8(rs[i]), pack_u8(gs[i]), pack_u8(bs[i]), pack_u8(as_[i])];
+                let want = [
+                    pack_u8(rs[i]),
+                    pack_u8(gs[i]),
+                    pack_u8(bs[i]),
+                    pack_u8(as_[i]),
+                ];
                 assert_eq!(got[i], want, "quad {:?} lane {i}", (r, g, b, a));
             }
         }
     }
 
-    fn fast_blend_kinds() -> [BlendFastKind; 12] {
+    fn fast_blend_kinds() -> [BlendFastKind; 18] {
         [
             BlendFastKind::SrcAlpha { alpha_one: false },
             BlendFastKind::SrcAlpha { alpha_one: true },
@@ -13706,10 +14860,22 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             BlendFastKind::SrcAlphaAlphaReverse,
             BlendFastKind::Premult,
             BlendFastKind::OneOne,
-            BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::SrcAlpha },
-            BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::One },
-            BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::Keep },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::SrcAlpha,
+            },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::One,
+            },
+            BlendFastKind::SrcAlphaOne {
+                alpha: SrcAlphaOneAlpha::Keep,
+            },
             BlendFastKind::Multiply,
+            BlendFastKind::SubtractOneOne,
+            BlendFastKind::ReverseSubtractOneOne,
+            BlendFastKind::ConstantAlpha(0.55f32.to_bits()),
+            BlendFastKind::SrcColorSubtractAlpha,
+            BlendFastKind::ConstantColorReverseAlpha([0.3f32, 0.7, 0.5, 0.4].map(f32::to_bits)),
+            BlendFastKind::Screen,
             BlendFastKind::Min,
             BlendFastKind::Max,
         ]
@@ -13719,10 +14885,25 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
     #[test]
     fn cached_fast_blend_matches_float_reference_across_kinds_and_edge_alphas() {
         let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
-        let colors = [[0.8f32, 0.1, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 1.0], [0.3, 0.6, 0.9]];
+        let colors = [
+            [0.8f32, 0.1, 0.2],
+            [0.0, 1.0, 0.5],
+            [1.0, 1.0, 1.0],
+            [0.3, 0.6, 0.9],
+        ];
         let dst_sets = [
-            [[0u8, 0, 0, 0], [1, 2, 3, 4], [127, 128, 129, 130], [255, 254, 253, 252]],
-            [[13, 38, 64, 255], [143, 46, 41, 194], [84, 125, 46, 161], [80, 188, 141, 156]],
+            [
+                [0u8, 0, 0, 0],
+                [1, 2, 3, 4],
+                [127, 128, 129, 130],
+                [255, 254, 253, 252],
+            ],
+            [
+                [13, 38, 64, 255],
+                [143, 46, 41, 194],
+                [84, 125, 46, 161],
+                [80, 188, 141, 156],
+            ],
         ];
         for kind in fast_blend_kinds() {
             for alpha in alphas {
@@ -13738,7 +14919,8 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                             continue;
                         };
                         assert_eq!(
-                            fast, reference,
+                            fast,
+                            reference,
                             "{kind:?} alpha={alpha} color={:?}",
                             (r, g, b)
                         );
@@ -13760,31 +14942,27 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         let dst = dst_sets[0];
         let one = Lane4::splat_f32(0.5);
         let bad = Lane4::from_f32s(1.5, 0.2, 0.3, 0.5);
-        assert!(
-            blend_cached_fast_quad(
-                BlendFastKind::SrcAlpha { alpha_one: false },
-                false,
-                bad,
-                one,
-                one,
-                one,
-                dst,
-            )
-            .is_none()
-        );
+        assert!(blend_cached_fast_quad(
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            false,
+            bad,
+            one,
+            one,
+            one,
+            dst,
+        )
+        .is_none());
         let bad_alpha = Lane4::from_f32s(1.3, 0.5, 0.5, 0.5);
-        assert!(
-            blend_cached_fast_quad(
-                BlendFastKind::SrcAlpha { alpha_one: false },
-                false,
-                one,
-                one,
-                one,
-                bad_alpha,
-                dst,
-            )
-            .is_none()
-        );
+        assert!(blend_cached_fast_quad(
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            false,
+            one,
+            one,
+            one,
+            bad_alpha,
+            dst,
+        )
+        .is_none());
     }
 
     /// Fixed-point `u16x8` blending must stay within one LSB of the float formula across
@@ -13796,27 +14974,60 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             assert_eq!(fp_div255_scalar(x), want, "x={x}");
         }
         let kinds = [
-            (BlendFixedKind::SrcAlpha { alpha_one: false }, BlendFastKind::SrcAlpha { alpha_one: false }),
-            (BlendFixedKind::SrcAlpha { alpha_one: true }, BlendFastKind::SrcAlpha { alpha_one: true }),
+            (
+                BlendFixedKind::SrcAlpha { alpha_one: false },
+                BlendFastKind::SrcAlpha { alpha_one: false },
+            ),
+            (
+                BlendFixedKind::SrcAlpha { alpha_one: true },
+                BlendFastKind::SrcAlpha { alpha_one: true },
+            ),
             (BlendFixedKind::Premult, BlendFastKind::Premult),
             (
-                BlendFixedKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::SrcAlpha },
-                BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::SrcAlpha },
+                BlendFixedKind::SrcAlphaOne {
+                    alpha: SrcAlphaOneAlpha::SrcAlpha,
+                },
+                BlendFastKind::SrcAlphaOne {
+                    alpha: SrcAlphaOneAlpha::SrcAlpha,
+                },
             ),
             (
-                BlendFixedKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::One },
-                BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::One },
+                BlendFixedKind::SrcAlphaOne {
+                    alpha: SrcAlphaOneAlpha::One,
+                },
+                BlendFastKind::SrcAlphaOne {
+                    alpha: SrcAlphaOneAlpha::One,
+                },
             ),
             (
-                BlendFixedKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::Keep },
-                BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::Keep },
+                BlendFixedKind::SrcAlphaOne {
+                    alpha: SrcAlphaOneAlpha::Keep,
+                },
+                BlendFastKind::SrcAlphaOne {
+                    alpha: SrcAlphaOneAlpha::Keep,
+                },
             ),
         ];
         let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
-        let colors = [[0.8f32, 0.1, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 1.0], [0.3, 0.6, 0.9]];
+        let colors = [
+            [0.8f32, 0.1, 0.2],
+            [0.0, 1.0, 0.5],
+            [1.0, 1.0, 1.0],
+            [0.3, 0.6, 0.9],
+        ];
         let dst_sets = [
-            [[0u8, 0, 0, 0], [1, 2, 3, 4], [127, 128, 129, 130], [255, 254, 253, 252]],
-            [[13, 38, 64, 255], [143, 46, 41, 194], [84, 125, 46, 161], [80, 188, 141, 156]],
+            [
+                [0u8, 0, 0, 0],
+                [1, 2, 3, 4],
+                [127, 128, 129, 130],
+                [255, 254, 253, 252],
+            ],
+            [
+                [13, 38, 64, 255],
+                [143, 46, 41, 194],
+                [84, 125, 46, 161],
+                [80, 188, 141, 156],
+            ],
         ];
         for (fixed_kind, fast_kind) in kinds {
             assert_eq!(blend_fixed_kind(fast_kind), Some(fixed_kind));
@@ -13872,7 +15083,12 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             cache
         };
         let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
-        let colors = [[0.8f32, 0.1, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 1.0], [0.3, 0.6, 0.9]];
+        let colors = [
+            [0.8f32, 0.1, 0.2],
+            [0.0, 1.0, 0.5],
+            [1.0, 1.0, 1.0],
+            [0.3, 0.6, 0.9],
+        ];
         let at_sets = [[160usize, 161, 192, 193], [1023, 0, 31, 32]];
         let masks = [0xFu32, 0x5, 0xA, 0x1, 0x8, 0x3, 0xC];
         for kind in fast_blend_kinds() {
@@ -13884,14 +15100,24 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                             let base = make_cache();
                             let mut full = make_cache();
                             blend_fast_vrs_quad(
-                                &mut full, kind, at[0], at[1], at[2], at[3], alpha_or, r,
-                                g, b, alpha, 0xF,
+                                &mut full, kind, at[0], at[1], at[2], at[3], alpha_or, r, g, b,
+                                alpha, 0xF,
                             );
                             for qm in masks {
                                 let mut partial = make_cache();
                                 blend_fast_vrs_quad(
-                                    &mut partial, kind, at[0], at[1], at[2], at[3],
-                                    alpha_or, r, g, b, alpha, qm,
+                                    &mut partial,
+                                    kind,
+                                    at[0],
+                                    at[1],
+                                    at[2],
+                                    at[3],
+                                    alpha_or,
+                                    r,
+                                    g,
+                                    b,
+                                    alpha,
+                                    qm,
                                 );
                                 for i in 0..4 {
                                     let idx = at[i] & TILE_MASK;
@@ -13901,7 +15127,8 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                                         base.color[idx]
                                     };
                                     assert_eq!(
-                                        partial.color[idx], want,
+                                        partial.color[idx],
+                                        want,
                                         "{kind:?} alpha={alpha} color={:?} at={at:?} \
                                          qm={qm:#x} force={force} lane {i}",
                                         (r, g, b)
@@ -13939,7 +15166,10 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         for c in cases {
             assert_eq!(pack_u8x4([c; 4]), [pack_u8(c); 4], "channel {c}");
         }
-        assert_eq!(pack_u8x4([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]), [0, 255, 0, 128]);
+        assert_eq!(
+            pack_u8x4([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]),
+            [0, 255, 0, 128]
+        );
         // A quad of NaN keeps the saturating pack's zero bytes, and one of `+inf` its 255s.
         let nan = Lane4::splat_f32(f32::NAN);
         let inf = Lane4::splat_f32(f32::INFINITY);
@@ -13970,8 +15200,7 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                 u32::from_le_bytes(dst[2]),
                 u32::from_le_bytes(dst[3]),
             ];
-            blend_target_quad_kind::<KIND>(sr, sg, sb, sa, words, alpha_or)
-                .map(|w| w.to_le_bytes())
+            blend_target_quad_kind::<KIND>(sr, sg, sb, sa, words, alpha_or).map(|w| w.to_le_bytes())
         }
         let kinds = [
             (0u8, None),
@@ -13983,8 +15212,18 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             (6, Some(LinearBlendKind::SrcAlphaOne)),
         ];
         let dst_sets = [
-            [[0, 0, 0, 0], [1, 2, 3, 4], [127, 128, 129, 130], [255, 254, 253, 252]],
-            [[13, 38, 64, 255], [143, 46, 41, 194], [84, 125, 46, 161], [80, 188, 141, 156]],
+            [
+                [0, 0, 0, 0],
+                [1, 2, 3, 4],
+                [127, 128, 129, 130],
+                [255, 254, 253, 252],
+            ],
+            [
+                [13, 38, 64, 255],
+                [143, 46, 41, 194],
+                [84, 125, 46, 161],
+                [80, 188, 141, 156],
+            ],
         ];
         let color_sets = [
             [
@@ -14027,10 +15266,9 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                         };
                         for i in 0..4 {
                             let want = match kind {
-                                Some(kind) => force_alpha_packed(
-                                    blend_linear_px(dst[i], src[i], kind),
-                                    force,
-                                ),
+                                Some(kind) => {
+                                    force_alpha_packed(blend_linear_px(dst[i], src[i], kind), force)
+                                }
                                 None => force_alpha_packed(pack_u8x4(src[i]), force),
                             };
                             assert_eq!(
@@ -14048,7 +15286,12 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                 [b, b.wrapping_mul(3), b.wrapping_mul(7), b],
                 [255 - b, b.wrapping_mul(5), b.wrapping_mul(11), 255 - b],
                 [b, 255 - b, b, 255 - b],
-                [b.wrapping_mul(13), b.wrapping_mul(17), b.wrapping_mul(19), b],
+                [
+                    b.wrapping_mul(13),
+                    b.wrapping_mul(17),
+                    b.wrapping_mul(19),
+                    b,
+                ],
             ];
             let src = [[0.8, 0.1, 0.2, 0.5]; 4];
             let got = quad::<1>(src, dst, false);
@@ -14068,7 +15311,10 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         let v = Lane4::from_f32s(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5);
         assert_eq!(clamp_u8_lanes(v).to_f32s(), [0.0, 1.0, 0.0, 0.5]);
         let nan = clamp_u8_lanes(Lane4::splat_f32(f32::NAN)).to_f32s();
-        assert!(nan.iter().all(|x| *x == 0.0), "NaN must be 0 before the trunc: {nan:?}");
+        assert!(
+            nan.iter().all(|x| *x == 0.0),
+            "NaN must be 0 before the trunc: {nan:?}"
+        );
     }
 
     fn program2(vs: &str, fs: &str) -> CompiledProgram {
@@ -14086,13 +15332,22 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
 
     fn state(w: u32, h: u32) -> DrawState {
         DrawState {
-            viewport: Rect { x: 0, y: 0, w: w as i32, h: h as i32 },
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
             ..DrawState::default()
         }
     }
 
     fn vertex(x: f32, y: f32, z: f32, w: f32) -> ClipVertex {
-        ClipVertex { clip: [x, y, z, w], point_size: 1.0, varyings: [0.0; MAX_VARYING_SLOTS] }
+        ClipVertex {
+            clip: [x, y, z, w],
+            point_size: 1.0,
+            varyings: [0.0; MAX_VARYING_SLOTS],
+        }
     }
 
     /// Packs fixed-size test vertices into the compact stride `program`'s varyings need.
@@ -14129,7 +15384,12 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
     fn pixel(t: &RenderTarget, x: usize, y: usize) -> [u8; 4] {
         let bytes = t.primary_rgba8().expect("rgba8 attachment");
         let base = (y * t.width as usize + x) * 4;
-        [bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3]]
+        [
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]
     }
 
     fn red() -> CompiledProgram {
@@ -14315,7 +15575,11 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
     }
 
     fn fullscreen(z: f32) -> [ClipVertex; 3] {
-        [vertex(-1.0, -1.0, z, 1.0), vertex(3.0, -1.0, z, 1.0), vertex(-1.0, 3.0, z, 1.0)]
+        [
+            vertex(-1.0, -1.0, z, 1.0),
+            vertex(3.0, -1.0, z, 1.0),
+            vertex(-1.0, 3.0, z, 1.0),
+        ]
     }
 
     #[test]
@@ -14349,7 +15613,10 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
 
     /// WebGL 1 fragment shader writing `gl_FragDepthEXT` to a constant.
     fn fs_frag_depth(depth: f32, color: [f32; 4]) -> String {
-        let rgba = format!("vec4({:?}, {:?}, {:?}, {:?})", color[0], color[1], color[2], color[3]);
+        let rgba = format!(
+            "vec4({:?}, {:?}, {:?}, {:?})",
+            color[0], color[1], color[2], color[3]
+        );
         format!(
             "#extension GL_EXT_frag_depth : enable\nprecision highp float;\n\
              void main() {{ gl_FragDepthEXT = {depth:?}; gl_FragColor = {rgba}; }}"
@@ -14363,18 +15630,38 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         st.depth = depth_state();
         // Clip z 0.0 is window depth 0.5; clip z 0.6 is 0.8.
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &near, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &near,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 4, 4), [255, 0, 0, 255]);
         assert!((t.depth.as_ref().unwrap()[4 * 8 + 4] - 0.5).abs() < 1e-6);
 
         // The far triangle interpolates to 0.8 but writes 0.2, so it wins the LESS test.
         let writing = program(VS_BASIC, &fs_frag_depth(0.2, [0.0, 1.0, 0.0, 1.0]));
         assert!(writing.fs.reflection.writes_frag_depth);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.6), &writing, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.6),
+            &writing,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 4, 4), [0, 255, 0, 255]);
         let depth = t.depth.as_ref().expect("depth buffer");
-        assert!((depth[4 * 8 + 4] - 0.2).abs() < 1e-6, "wrote {}", depth[4 * 8 + 4]);
-        assert!((depth[4 * 8 + 1] - 0.2).abs() < 1e-6, "wrote {}", depth[4 * 8 + 1]);
+        assert!(
+            (depth[4 * 8 + 4] - 0.2).abs() < 1e-6,
+            "wrote {}",
+            depth[4 * 8 + 4]
+        );
+        assert!(
+            (depth[4 * 8 + 1] - 0.2).abs() < 1e-6,
+            "wrote {}",
+            depth[4 * 8 + 1]
+        );
     }
 
     #[test]
@@ -14383,13 +15670,29 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         let mut st = state(8, 8);
         st.depth = depth_state();
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &near, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &near,
+            &st,
+            &mut t,
+        );
         // Negative control: 0.9 is behind the stored 0.5, so nothing may change.
         let losing = program(VS_BASIC, &fs_frag_depth(0.9, [0.0, 1.0, 0.0, 1.0]));
-        draw(PrimitiveMode::Triangles, &fullscreen(0.6), &losing, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.6),
+            &losing,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 4, 4), [255, 0, 0, 255]);
         let depth = t.depth.as_ref().expect("depth buffer");
-        assert!((depth[4 * 8 + 4] - 0.5).abs() < 1e-6, "wrote {}", depth[4 * 8 + 4]);
+        assert!(
+            (depth[4 * 8 + 4] - 0.5).abs() < 1e-6,
+            "wrote {}",
+            depth[4 * 8 + 4]
+        );
     }
 
     #[test]
@@ -14399,12 +15702,24 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         // A written depth above 1.0 clamps to 1.0 and loses to the cleared buffer.
         let high = program(VS_BASIC, &fs_frag_depth(4.0, [0.0, 1.0, 0.0, 1.0]));
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &high, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &high,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 4, 4), [0, 0, 0, 0]);
         assert_eq!(t.depth.as_ref().unwrap()[4 * 8 + 4], 1.0);
         // A negative depth clamps to 0.0 and writes.
         let low = program(VS_BASIC, &fs_frag_depth(-2.0, [0.0, 1.0, 0.0, 1.0]));
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &low, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &low,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 4, 4), [0, 255, 0, 255]);
         assert_eq!(t.depth.as_ref().unwrap()[4 * 8 + 4], 0.0);
     }
@@ -14426,7 +15741,13 @@ void main() {
         st.depth = depth_state();
         let mut t = target(8, 8);
         t.clear_depth(0.5, true, None);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &prog, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &prog,
+            &st,
+            &mut t,
+        );
         let depth = t.depth.as_ref().expect("depth buffer");
         for x in 0..8usize {
             let expected_depth = if x < 4 { 0.1 } else { 0.5 };
@@ -14435,7 +15756,11 @@ void main() {
                 "column {x} wrote {}",
                 depth[4 * 8 + x]
             );
-            let expected = if x < 4 { [255, 0, 0, 255] } else { [0, 0, 0, 0] };
+            let expected = if x < 4 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
             assert_eq!(pixel(&t, x, 4), expected, "column {x}");
         }
     }
@@ -14445,11 +15770,23 @@ void main() {
         let prog = program(VS_BASIC, &fs_const([0.21586, 0.21586, 0.21586, 1.0]));
         let st = state(4, 4);
         let mut linear = RenderTarget::new(4, 4, false, false).expect("target");
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &prog, &st, &mut linear);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &prog,
+            &st,
+            &mut linear,
+        );
         assert_eq!(pixel(&linear, 1, 1), [55, 55, 55, 255]);
         let mut srgb = RenderTarget::with_colors(4, 4, &[ColorFormat::Srgb8Alpha8], false, false)
             .expect("target");
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &prog, &st, &mut srgb);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &prog,
+            &st,
+            &mut srgb,
+        );
         assert_eq!(pixel(&srgb, 1, 1), [128, 128, 128, 255]);
     }
 
@@ -14460,12 +15797,24 @@ void main() {
             zpass: StencilOp::Replace,
             ..StencilFace::default()
         };
-        StencilState { enabled: true, front: face, back: face }
+        StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        }
     }
 
     fn equal_stencil() -> StencilState {
-        let face = StencilFace { func: CompareFunc::Equal, ref_val: 1, ..StencilFace::default() };
-        StencilState { enabled: true, front: face, back: face }
+        let face = StencilFace {
+            func: CompareFunc::Equal,
+            ref_val: 1,
+            ..StencilFace::default()
+        };
+        StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        }
     }
 
     #[test]
@@ -14476,7 +15825,13 @@ void main() {
         st.stencil = replace_stencil();
         st.color_mask = [false; 4];
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &left_half_quad(), &red, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &left_half_quad(),
+            &red,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 1, 4), [0, 0, 0, 0]);
         assert_eq!(pixel(&t, 6, 4), [0, 0, 0, 0]);
         let stencil = t.stencil.as_ref().expect("stencil buffer");
@@ -14485,7 +15840,13 @@ void main() {
 
         st.color_mask = [true; 4];
         st.stencil = equal_stencil();
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &green, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &green,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 1, 4), [0, 255, 0, 255]);
         assert_eq!(pixel(&t, 6, 4), [0, 0, 0, 0]);
     }
@@ -14504,7 +15865,13 @@ void main() {
         let mut st = state(8, 8);
         st.depth = depth_state();
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &prog, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &prog,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 1, 4), [0, 0, 0, 0]);
         assert_eq!(pixel(&t, 6, 4), [255, 0, 0, 255]);
         let depth = t.depth.as_ref().expect("depth buffer");
@@ -14553,7 +15920,10 @@ void main() { fragColor = vec4(v_p, 0.0, 0.0, 1.0); }
         // Barycentrics at (2.5, 3.5): 0.125 / 0.5625 / 0.3125 with 1/w = 1, 1/3, 1/3.
         let expect = (0.125f32 / (0.125 + 0.875 / 3.0) * 255.0).round() as i32;
         let actual = pixel(&t, 2, 3);
-        assert!((actual[0] as i32 - expect).abs() <= 1, "smooth = {actual:?}, expected {expect}");
+        assert!(
+            (actual[0] as i32 - expect).abs() <= 1,
+            "smooth = {actual:?}, expected {expect}"
+        );
         assert_eq!(actual[3], 255);
 
         let mut t = target(8, 8);
@@ -14605,7 +15975,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
         assert_eq!(pixel(&t, 64, 64), drawn);
         assert_eq!(pixel(&t, 32, 32), drawn);
         assert_eq!(pixel(&t, 95, 95), drawn);
-        assert_eq!(pixel(&t, 31, 31), clear, "clamped point escaped its 64 px box");
+        assert_eq!(
+            pixel(&t, 31, 31),
+            clear,
+            "clamped point escaped its 64 px box"
+        );
         assert_eq!(pixel(&t, 96, 96), clear);
         assert_eq!(pixel(&t, 0, 0), clear);
 
@@ -14613,7 +15987,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
         for size in [0.0, -3.0] {
             let mut t = target(128, 128);
             draw(PrimitiveMode::Points, &[point(size)], &prog, &st, &mut t);
-            assert_eq!(pixel(&t, 63, 63), drawn, "size {size} must clamp to one pixel");
+            assert_eq!(
+                pixel(&t, 63, 63),
+                drawn,
+                "size {size} must clamp to one pixel"
+            );
             assert_eq!(pixel(&t, 64, 64), clear, "size {size} must not grow");
         }
 
@@ -14648,7 +16026,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
         draw(PrimitiveMode::Points, &[point(2.0)], &prog, &st, &mut t);
         for y in 0..8usize {
             for x in 0..8usize {
-                assert_eq!(pixel(&t, x, y), clear, "pixel ({x}, {y}) past the far plane");
+                assert_eq!(
+                    pixel(&t, x, y),
+                    clear,
+                    "pixel ({x}, {y}) past the far plane"
+                );
             }
         }
     }
@@ -14697,10 +16079,7 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
         let Some(clip) = clip_rect(st, t) else { return };
         let count = effective_color_outputs(1, st, t);
         for v in verts {
-            if !(v.clip[3] > 0.0
-                && v.clip[2] + v.clip[3] >= 0.0
-                && v.clip[2] <= v.clip[3])
-            {
+            if !(v.clip[3] > 0.0 && v.clip[2] + v.clip[3] >= 0.0 && v.clip[2] <= v.clip[3]) {
                 continue;
             }
             let Some((pos, depth, _inv_w)) = project_clip(v.clip, st, t.height as f32) else {
@@ -14721,7 +16100,10 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
             let discard = shader.uses_discard();
             for py in y0..y1 {
                 for px in x0..x1 {
-                    let pc = [(px as f32 + 0.5 - left) / size, (py as f32 + 0.5 - top) / size];
+                    let pc = [
+                        (px as f32 + 0.5 - left) / size,
+                        (py as f32 + 0.5 - top) / size,
+                    ];
                     let idx = py as usize * t.width as usize + px as usize;
                     if !discard && !test_pixel(st, t, idx, z, true) {
                         continue;
@@ -14741,7 +16123,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }
     }
 
     fn assert_same_target(actual: &RenderTarget, expected: &RenderTarget, label: &str) {
-        assert_eq!(actual.primary_rgba8(), expected.primary_rgba8(), "{label}: color");
+        assert_eq!(
+            actual.primary_rgba8(),
+            expected.primary_rgba8(),
+            "{label}: color"
+        );
         assert_eq!(actual.depth, expected.depth, "{label}: depth");
         assert_eq!(actual.stencil, expected.stencil, "{label}: stencil");
     }
@@ -14847,7 +16233,13 @@ void main() {
         let mut expected = target(32, 32);
         actual.clear_color([0.0, 0.0, 1.0, 1.0], [true; 4], None);
         expected.clear_color([0.0, 0.0, 1.0, 1.0], [true; 4], None);
-        draw(PrimitiveMode::Points, &[blend_point], &solid, &st, &mut actual);
+        draw(
+            PrimitiveMode::Points,
+            &[blend_point],
+            &solid,
+            &st,
+            &mut actual,
+        );
         reference_points(
             &[blend_point],
             &st,
@@ -14871,7 +16263,13 @@ void main() {
         expected.clear_depth(0.5, true, None);
         // The reference writes the plane directly, so it must not stay deferred.
         expected.materialize_depth();
-        draw(PrimitiveMode::Points, &[forced], &forced_prog, &st, &mut actual);
+        draw(
+            PrimitiveMode::Points,
+            &[forced],
+            &forced_prog,
+            &st,
+            &mut actual,
+        );
         reference_points(
             &[forced],
             &st,
@@ -14918,8 +16316,18 @@ void main() {
             verts.push(v);
         }
         let cases: [(&str, &CompiledProgram, Option<BlendState>, bool); 6] = [
-            ("discard src-alpha", &disc_prog, Some(src_alpha_blend(false)), false),
-            ("discard src-alpha force", &disc_prog, Some(src_alpha_blend(false)), true),
+            (
+                "discard src-alpha",
+                &disc_prog,
+                Some(src_alpha_blend(false)),
+                false,
+            ),
+            (
+                "discard src-alpha force",
+                &disc_prog,
+                Some(src_alpha_blend(false)),
+                true,
+            ),
             ("discard premult", &disc_prog, Some(premult_blend()), false),
             ("discard add", &disc_prog, Some(one_one_blend()), false),
             ("opaque", &opaque_prog, None, false),
@@ -14950,7 +16358,10 @@ void main() {
                 &mut fast,
                 &mut vm,
             );
-            assert!(raster.rgba8_target_flushes > 0, "{label}: fast flush must run");
+            assert!(
+                raster.rgba8_target_flushes > 0,
+                "{label}: fast flush must run"
+            );
             let mut raster = Rasterizer::new();
             let generic_st = generic_state(st);
             let mut vm = ShaderVm::new();
@@ -14964,7 +16375,10 @@ void main() {
                 &mut generic,
                 &mut vm,
             );
-            assert_eq!(raster.rgba8_target_flushes, 0, "{label}: generic path must not flush");
+            assert_eq!(
+                raster.rgba8_target_flushes, 0,
+                "{label}: generic path must not flush"
+            );
             assert_identical(&fast, &generic);
         }
     }
@@ -15089,15 +16503,27 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
         };
         let near_prog = program2(
             VS2,
-            &make_fs([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.25, 0.5, 0.75, 1.0]),
+            &make_fs(
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.25, 0.5, 0.75, 1.0],
+            ),
         );
         let far_prog = program2(
             VS2,
-            &make_fs([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+            &make_fs(
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ),
         );
         let part_prog = program2(
             VS2,
-            &make_fs([0.5, 0.5, 0.5, 1.0], [0.25, 0.25, 0.25, 1.0], [0.0, 0.0, 0.0, 1.0]),
+            &make_fs(
+                [0.5, 0.5, 0.5, 1.0],
+                [0.25, 0.25, 0.25, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ),
         );
         let mut t = target(16, 16);
         t.colors[0] = Some(ColorPlane::new_rgba32f(16, 16));
@@ -15125,7 +16551,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
                 assert_eq!(&v[base..base + 4], expect, "plane {plane} pixel ({x},{y})");
             }
         };
-        let near_px = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.25, 0.5, 0.75, 1.0]];
+        let near_px = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.25, 0.5, 0.75, 1.0],
+        ];
         check_px(&t, 8, 8, near_px);
         assert!((t.depth.as_ref().expect("depth")[8 * 16 + 8] - 0.25).abs() < 1e-6);
         // The far draw is fully occluded by the near draw's stored depth.
@@ -15139,7 +16569,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
             vertex(-1.0, 0.0, -0.75, 1.0),
         ];
         draw(PrimitiveMode::Triangles, &part, &part_prog, &st, &mut t);
-        let part_px = [[0.5, 0.5, 0.5, 1.0], [0.25, 0.25, 0.25, 1.0], [0.0, 0.0, 0.0, 1.0]];
+        let part_px = [
+            [0.5, 0.5, 0.5, 1.0],
+            [0.25, 0.25, 0.25, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         check_px(&t, 2, 12, part_px);
         check_px(&t, 12, 2, near_px);
     }
@@ -15187,7 +16621,11 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
         };
         let fast = render(&st);
         let reference = render(&generic_state(st));
-        assert_eq!(fast.primary_rgba8(), reference.primary_rgba8(), "attachment 0");
+        assert_eq!(
+            fast.primary_rgba8(),
+            reference.primary_rgba8(),
+            "attachment 0"
+        );
         assert_eq!(fast.depth, reference.depth, "depth");
         assert_eq!(fast.stencil, reference.stencil, "stencil");
         for att in 0..MAX_MRT_OUTPUTS {
@@ -15237,15 +16675,27 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
         st.depth = depth_state();
         st.draw_buffers = [Some(0), Some(1), None, None];
         draw(PrimitiveMode::Triangles, &verts, &prog, &st, &mut t);
-        assert_eq!(pixel(&t, 6, 6), [255, 0, 0, 255], "color output 0 stays red");
+        assert_eq!(
+            pixel(&t, 6, 6),
+            [255, 0, 0, 255],
+            "color output 0 stays red"
+        );
         let bytes = match t.colors[1].as_ref().expect("second plane") {
             crate::target::ColorPlane::Rgba8(v) => v.clone(),
             _ => panic!("expected an RGBA8 plane"),
         };
         let base = (6 * 8 + 6) * 4;
-        assert_eq!(&bytes[base..base + 4], &[0, 255, 0, 255], "output 1 is not depth");
+        assert_eq!(
+            &bytes[base..base + 4],
+            &[0, 255, 0, 255],
+            "output 1 is not depth"
+        );
         let depth = t.depth.as_ref().expect("depth buffer");
-        assert!((depth[6 * 8 + 6] - 0.25).abs() < 1e-6, "wrote {}", depth[6 * 8 + 6]);
+        assert!(
+            (depth[6 * 8 + 6] - 0.25).abs() < 1e-6,
+            "wrote {}",
+            depth[6 * 8 + 6]
+        );
     }
 
     #[test]
@@ -15268,9 +16718,20 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
     fn viewport_and_scissor_clip_the_draw() {
         let prog = red();
         let mut st = state(8, 8);
-        st.viewport = Rect { x: 2, y: 2, w: 4, h: 4 };
+        st.viewport = Rect {
+            x: 2,
+            y: 2,
+            w: 4,
+            h: 4,
+        };
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &prog, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &prog,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 3, 3), [255, 0, 0, 255]);
         assert_eq!(pixel(&t, 5, 5), [255, 0, 0, 255]);
         assert_eq!(pixel(&t, 1, 3), [0, 0, 0, 0]);
@@ -15278,9 +16739,20 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
         assert_eq!(pixel(&t, 3, 1), [0, 0, 0, 0]);
         assert_eq!(pixel(&t, 3, 6), [0, 0, 0, 0]);
 
-        st.scissor = Some(Rect { x: 3, y: 3, w: 2, h: 2 });
+        st.scissor = Some(Rect {
+            x: 3,
+            y: 3,
+            w: 2,
+            h: 2,
+        });
         let mut t = target(8, 8);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &prog, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &prog,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 3, 3), [255, 0, 0, 255]);
         assert_eq!(pixel(&t, 4, 4), [255, 0, 0, 255]);
         assert_eq!(pixel(&t, 2, 2), [0, 0, 0, 0]);
@@ -15311,7 +16783,12 @@ void main() { gl_FragColor = v_color; }
         assert_eq!(pixel(&t, 0, 7), [0, 0, 0, 0]);
 
         let mut constant = red();
-        let red_bits = [1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()];
+        let red_bits = [
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ];
         constant.fs.reflection.trivial = Some(TrivialFragment::ConstantColor(red_bits));
         constant.fs.ops.clear();
         let mut t = target(8, 8);
@@ -15361,7 +16838,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
 "#;
         let prog = program(VS, FS);
         assert!(
-            matches!(prog.fs.reflection.trivial, Some(TrivialFragment::Sampled2D { .. })),
+            matches!(
+                prog.fs.reflection.trivial,
+                Some(TrivialFragment::Sampled2D { .. })
+            ),
             "fragment shader is not a Sampled2D trivial pattern"
         );
         let st = state(8, 8);
@@ -15421,11 +16901,20 @@ void main() { gl_FragColor = v_color; }
         ];
         draw(PrimitiveMode::Triangles, &verts, &prog, &st, &mut t);
         let near_a = pixel(&t, 0, 7);
-        assert!(near_a[0] > 200 && near_a[1] < 64 && near_a[2] < 64, "near a = {near_a:?}");
+        assert!(
+            near_a[0] > 200 && near_a[1] < 64 && near_a[2] < 64,
+            "near a = {near_a:?}"
+        );
         let near_b = pixel(&t, 7, 7);
-        assert!(near_b[1] > 200 && near_b[0] < 64 && near_b[2] < 64, "near b = {near_b:?}");
+        assert!(
+            near_b[1] > 200 && near_b[0] < 64 && near_b[2] < 64,
+            "near b = {near_b:?}"
+        );
         let near_c = pixel(&t, 4, 1);
-        assert!(near_c[2] > 180 && near_c[0] < 64 && near_c[1] < 80, "near c = {near_c:?}");
+        assert!(
+            near_c[2] > 180 && near_c[0] < 64 && near_c[1] < 80,
+            "near c = {near_c:?}"
+        );
     }
 
     #[test]
@@ -15455,11 +16944,21 @@ void main() {
             ]
         };
         draw(PrimitiveMode::Triangles, &quad(0.5), &fill, &st, &mut t);
-        draw(PrimitiveMode::Triangles, &quad(0.25), &discarding, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &quad(0.25),
+            &discarding,
+            &st,
+            &mut t,
+        );
         let depth = t.depth.as_ref().expect("depth attachment");
         for y in 0..16usize {
             for x in 0..16usize {
-                let want = if x < 8 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+                let want = if x < 8 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
                 assert_eq!(pixel(&t, x, y), want, "pixel ({x}, {y})");
                 let z = if x < 8 { 0.75 } else { 0.625 };
                 assert!((depth[y * 16 + x] - z).abs() < 1e-6, "depth ({x}, {y})");
@@ -15487,7 +16986,14 @@ void main() {
         assert!(r.uses_discard && r.trivial.is_none() && r.color_output_count == 1);
         let mut st = state(w, h);
         st.depth = depth_state();
-        assert!(opaque_discard_draw(&st, true, 1, r.uses_discard, r.trivial, true));
+        assert!(opaque_discard_draw(
+            &st,
+            true,
+            1,
+            r.uses_discard,
+            r.trivial,
+            true
+        ));
         assert!(!opaque_discard_draw(
             &generic_state(st),
             true,
@@ -15510,25 +17016,29 @@ void main() {
         };
         let mut cutouts = Vec::new();
         // Window z 0.25 on the right only; the left half discards.
-        cutouts.extend_from_slice(&quad(
-            -0.5,
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0, 1.0],
-        ));
+        cutouts.extend_from_slice(&quad(-0.5, [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0]));
         // Window z 0.4 on the left only, overlapping the first quad's tile.
-        cutouts.extend_from_slice(&quad(
-            -0.2,
-            [0.0, 1.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0, 0.0],
-        ));
+        cutouts.extend_from_slice(&quad(-0.2, [0.0, 1.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]));
         let render = |st: &DrawState| {
             let mut t = target(w, h);
             let green = [0.0, 1.0, 0.0, 1.0];
-            draw(PrimitiveMode::Triangles, &quad(0.0, green, green), &fill, st, &mut t);
+            draw(
+                PrimitiveMode::Triangles,
+                &quad(0.0, green, green),
+                &fill,
+                st,
+                &mut t,
+            );
             draw(PrimitiveMode::Triangles, &cutouts, &cutout, st, &mut t);
             // Nearer than the background but farther than the surviving cutout lane.
             let yellow = [1.0, 1.0, 0.0, 1.0];
-            draw(PrimitiveMode::Triangles, &quad(-0.25, yellow, yellow), &fill, st, &mut t);
+            draw(
+                PrimitiveMode::Triangles,
+                &quad(-0.25, yellow, yellow),
+                &fill,
+                st,
+                &mut t,
+            );
             t
         };
         let fast = render(&st);
@@ -15551,7 +17061,14 @@ void main() {
         // `LEQUAL` (the three.js default) shares the same early-Z cutout path.
         let mut lequal = st;
         lequal.depth.func = CompareFunc::Lequal;
-        assert!(opaque_discard_draw(&lequal, true, 1, r.uses_discard, r.trivial, true));
+        assert!(opaque_discard_draw(
+            &lequal,
+            true,
+            1,
+            r.uses_discard,
+            r.trivial,
+            true
+        ));
         let fast = render(&lequal);
         assert_identical(&fast, &render(&generic_state(lequal)));
     }
@@ -15572,7 +17089,10 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
 
     fn untested_program() -> CompiledProgram {
         let prog = program(VS_UNTESTED, FS_UNTESTED);
-        assert!(prog.fs.reflection.trivial.is_none(), "shader must use the VM path");
+        assert!(
+            prog.fs.reflection.trivial.is_none(),
+            "shader must use the VM path"
+        );
         prog
     }
 
@@ -15621,7 +17141,13 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
     fn opaque_untested_matches_generic_on_a_70x50_quad() {
         let prog = untested_program();
         let st = state(70, 50);
-        assert!(opaque_untested_draw(&st, true, 1, false, prog.fs.reflection.trivial));
+        assert!(opaque_untested_draw(
+            &st,
+            true,
+            1,
+            false,
+            prog.fs.reflection.trivial
+        ));
         assert!(!opaque_untested_draw(
             &generic_state(st),
             true,
@@ -15634,14 +17160,22 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
         let generic = render_untested(&prog, &generic_state(st), &verts, 70, 50);
         assert_identical(&fast, &generic);
         // DepthMask stays true by default, but no depth test means no depth or stencil write.
-        assert!(fast.depth.as_ref().is_some_and(|d| d.iter().all(|&z| z == 1.0)));
-        assert!(fast.stencil.as_ref().is_some_and(|s| s.iter().all(|&v| v == 0)));
+        assert!(fast
+            .depth
+            .as_ref()
+            .is_some_and(|d| d.iter().all(|&z| z == 1.0)));
+        assert!(fast
+            .stencil
+            .as_ref()
+            .is_some_and(|s| s.iter().all(|&v| v == 0)));
         // The two-triangle quad shades every pixel exactly once.
         for y in 0..50usize {
             for x in 0..70usize {
                 let got = pixel(&fast, x, y);
                 assert!(
-                    got.iter().zip([64, 128, 191, 255]).all(|(a, b)| a.abs_diff(b) <= 1),
+                    got.iter()
+                        .zip([64, 128, 191, 255])
+                        .all(|(a, b)| a.abs_diff(b) <= 1),
                     "pixel ({x}, {y}) = {got:?}"
                 );
             }
@@ -15652,7 +17186,13 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
     fn opaque_untested_full_tile_matches_generic() {
         let prog = untested_program();
         let st = state(96, 96);
-        assert!(opaque_untested_draw(&st, true, 1, false, prog.fs.reflection.trivial));
+        assert!(opaque_untested_draw(
+            &st,
+            true,
+            1,
+            false,
+            prog.fs.reflection.trivial
+        ));
         let verts = [
             varying(-1.0, -1.0, 0.0, 1.0, &[1.0, 0.0, 0.0, 1.0]),
             varying(3.0, -1.0, 0.0, 1.0, &[1.0, 0.0, 0.0, 1.0]),
@@ -15672,10 +17212,20 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
             &mut vm,
         );
         assert_eq!(raster.tris.len(), 1);
-        let clip = Rect { x: 0, y: 0, w: 96, h: 96 };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 96,
+            h: 96,
+        };
         for ty in 0..3 {
             for tx in 0..3 {
-                let tile = Rect { x: tx * 32, y: ty * 32, w: 32, h: 32 };
+                let tile = Rect {
+                    x: tx * 32,
+                    y: ty * 32,
+                    w: 32,
+                    h: 32,
+                };
                 assert!(
                     tri_covers_tile(&raster.tris[0], tile, clip, 96, 96),
                     "tile ({tx}, {ty}) must take the full-tile shortcut"
@@ -15718,13 +17268,27 @@ void main() {
 }
 "#;
         let prog = program(VS_UNTESTED, FS_COORD_VARY);
-        assert!(prog.fs.reflection.trivial.is_none(), "shader must use the VM path");
+        assert!(
+            prog.fs.reflection.trivial.is_none(),
+            "shader must use the VM path"
+        );
         assert_ne!(prog.fs.reflection.builtin_mask & FRAG_COORD_MASK, 0);
         let mut st = state(70, 50);
         // Odd viewport origin makes the tile grid unaligned to quads and leaves a partial
         // bottom row, exercising box-edge and leftover quads in the covered path.
-        st.viewport = Rect { x: 1, y: 1, w: 69, h: 49 };
-        assert!(opaque_untested_draw(&st, true, 1, false, prog.fs.reflection.trivial));
+        st.viewport = Rect {
+            x: 1,
+            y: 1,
+            w: 69,
+            h: 49,
+        };
+        assert!(opaque_untested_draw(
+            &st,
+            true,
+            1,
+            false,
+            prog.fs.reflection.trivial
+        ));
         let verts = [
             varying(-1.0, -1.0, -0.5, 1.0, &[1.0, 0.2, 0.1, 0.5]),
             varying(3.0, -1.0, 0.5, 1.0, &[0.1, 0.9, 0.3, 0.75]),
@@ -15749,9 +17313,36 @@ void main() {
         // covered by `box_interior` and still takes the covered fast path.
         assert_eq!(raster.tris.len(), 1);
         let tri = &raster.tris[0];
-        let clip = Rect { x: 1, y: 0, w: 69, h: 49 };
-        assert!(tri_covers_tile(tri, Rect { x: 1, y: 0, w: 32, h: 32 }, clip, 70, 50));
-        assert!(!tri_covers_tile(tri, Rect { x: 65, y: 32, w: 32, h: 32 }, clip, 70, 50));
+        let clip = Rect {
+            x: 1,
+            y: 0,
+            w: 69,
+            h: 49,
+        };
+        assert!(tri_covers_tile(
+            tri,
+            Rect {
+                x: 1,
+                y: 0,
+                w: 32,
+                h: 32
+            },
+            clip,
+            70,
+            50
+        ));
+        assert!(!tri_covers_tile(
+            tri,
+            Rect {
+                x: 65,
+                y: 32,
+                w: 32,
+                h: 32
+            },
+            clip,
+            70,
+            50
+        ));
         assert!(box_interior(tri, 65, 32, 70, 49));
         assert!(tri_const_inv_inv_w(tri.inv_w).is_some());
     }
@@ -15794,9 +17385,27 @@ void main() {
         let w = 70u32;
         let h = 50u32;
         let mut verts = Vec::new();
-        verts.extend_from_slice(&translucent_quad(w, h, (0, 0, 70, 50), 0.0, [0.9, 0.2, 0.1, 0.6]));
-        verts.extend_from_slice(&translucent_quad(w, h, (20, 10, 70, 50), 0.0, [0.1, 0.8, 0.2, 0.5]));
-        verts.extend_from_slice(&translucent_quad(w, h, (4, 2, 66, 48), 0.0, [0.2, 0.3, 0.9, 0.7]));
+        verts.extend_from_slice(&translucent_quad(
+            w,
+            h,
+            (0, 0, 70, 50),
+            0.0,
+            [0.9, 0.2, 0.1, 0.6],
+        ));
+        verts.extend_from_slice(&translucent_quad(
+            w,
+            h,
+            (20, 10, 70, 50),
+            0.0,
+            [0.1, 0.8, 0.2, 0.5],
+        ));
+        verts.extend_from_slice(&translucent_quad(
+            w,
+            h,
+            (4, 2, 66, 48),
+            0.0,
+            [0.2, 0.3, 0.9, 0.7],
+        ));
         let mut st = state(w, h);
         st.blend = src_alpha_blend(false);
         assert!(matches!(
@@ -15875,7 +17484,12 @@ void main() {
     fn opaque_untested_never_bypasses_scissor() {
         let prog = untested_program();
         let mut st = state(96, 96);
-        st.scissor = Some(Rect { x: 40, y: 40, w: 20, h: 20 });
+        st.scissor = Some(Rect {
+            x: 40,
+            y: 40,
+            w: 20,
+            h: 20,
+        });
         let verts = [
             varying(-1.0, -1.0, 0.0, 1.0, &[1.0, 0.0, 0.0, 1.0]),
             varying(3.0, -1.0, 0.0, 1.0, &[1.0, 0.0, 0.0, 1.0]),
@@ -15922,9 +17536,7 @@ void main() {
         if derivatives {
             fs.push_str("  s += dFdx(v0) * 0.01;\n");
         }
-        fs.push_str(
-            "  gl_FragColor = vec4(s, s * 0.7 + 0.15, s * 0.4 + 0.3, 1.0);\n}\n",
-        );
+        fs.push_str("  gl_FragColor = vec4(s, s * 0.7 + 0.15, s * 0.4 + 0.3, 1.0);\n}\n");
         program(&vs, &fs)
     }
 
@@ -15957,11 +17569,19 @@ void main() {
         for n in 1..=8usize {
             let prog = affine_varying_program(n, false);
             assert_eq!(prog.total_varying_slots as usize, n);
-            assert!(prog.fs.reflection.trivial.is_none(), "shader must use the VM path");
+            assert!(
+                prog.fs.reflection.trivial.is_none(),
+                "shader must use the VM path"
+            );
             let verts = affine_triangle(n);
             for &(w, h) in &sizes {
                 let mut st = state(w, h);
-                st.viewport = Rect { x: 1, y: 1, w: w as i32 - 2, h: h as i32 - 2 };
+                st.viewport = Rect {
+                    x: 1,
+                    y: 1,
+                    w: w as i32 - 2,
+                    h: h as i32 - 2,
+                };
                 let mut fast = target(w, h);
                 let mut raster = Rasterizer::new();
                 let mut vm = ShaderVm::new();
@@ -16004,7 +17624,12 @@ void main() {
             }
             multi.extend_from_slice(&verts);
             let mut st = state(w, h);
-            st.viewport = Rect { x: 1, y: 1, w: w as i32 - 2, h: h as i32 - 2 };
+            st.viewport = Rect {
+                x: 1,
+                y: 1,
+                w: w as i32 - 2,
+                h: h as i32 - 2,
+            };
             let mut fast = target(w, h);
             let mut raster = Rasterizer::new();
             let mut vm = ShaderVm::new();
@@ -16117,14 +17742,38 @@ void main() {
             varying(0.2, -0.5, -0.9, 1.0, &[1.0, 1.0, 0.0, 1.0]),
         ];
         let far = [
-            varying(clip_x(30, 96), clip_y(0, 64), 0.9, 1.0, &[1.0, 0.0, 1.0, 1.0]),
-            varying(clip_x(95, 96), clip_y(10, 64), 0.9, 1.0, &[1.0, 0.0, 1.0, 1.0]),
-            varying(clip_x(30, 96), clip_y(60, 64), 0.9, 1.0, &[1.0, 0.0, 1.0, 1.0]),
+            varying(
+                clip_x(30, 96),
+                clip_y(0, 64),
+                0.9,
+                1.0,
+                &[1.0, 0.0, 1.0, 1.0],
+            ),
+            varying(
+                clip_x(95, 96),
+                clip_y(10, 64),
+                0.9,
+                1.0,
+                &[1.0, 0.0, 1.0, 1.0],
+            ),
+            varying(
+                clip_x(30, 96),
+                clip_y(60, 64),
+                0.9,
+                1.0,
+                &[1.0, 0.0, 1.0, 1.0],
+            ),
         ];
         let render = |st: &DrawState| {
             let mut t = target(96, 64);
             // A depth-free black background leaves depth at 1.0 and fills every pixel.
-            draw(PrimitiveMode::Triangles, &fullscreen(0.0), &black, &state(96, 64), &mut t);
+            draw(
+                PrimitiveMode::Triangles,
+                &fullscreen(0.0),
+                &black,
+                &state(96, 64),
+                &mut t,
+            );
             for verts in [&big[..], &near[..], &far[..]] {
                 draw(PrimitiveMode::Triangles, verts, &prog, st, &mut t);
             }
@@ -16147,7 +17796,10 @@ void main() {
         assert!((depth[40 * 96 + 48] - 0.05).abs() < 1e-5, "near depth");
         // The base triangle's depth ramps across its face, so a wrong `tri_lane` delta
         // or a stale batch depth shows up here; 0.3682813 is its barycentric value at (40, 26).
-        assert!((depth[26 * 96 + 40] - 0.368_281_3).abs() < 1e-5, "base depth");
+        assert!(
+            (depth[26 * 96 + 40] - 0.368_281_3).abs() < 1e-5,
+            "base depth"
+        );
         // Outside the base triangle the far triangle is nearest, so it must shade there.
         assert_eq!(pixel(&fast, 88, 13), [255, 0, 255, 255]);
         assert!((depth[13 * 96 + 88] - 0.95).abs() < 1e-5, "far depth");
@@ -16203,9 +17855,27 @@ void main() {
 
         // A thin triangle crossing the x = 32 seam: neither touched tile is fully covered.
         let crossing = [
-            varying(clip_x(20, 64), clip_y(16, 64), 0.0, 1.0, &[1.0, 1.0, 0.0, 1.0]),
-            varying(clip_x(44, 64), clip_y(16, 64), 0.0, 1.0, &[1.0, 1.0, 0.0, 1.0]),
-            varying(clip_x(32, 64), clip_y(20, 64), 0.0, 1.0, &[1.0, 1.0, 0.0, 1.0]),
+            varying(
+                clip_x(20, 64),
+                clip_y(16, 64),
+                0.0,
+                1.0,
+                &[1.0, 1.0, 0.0, 1.0],
+            ),
+            varying(
+                clip_x(44, 64),
+                clip_y(16, 64),
+                0.0,
+                1.0,
+                &[1.0, 1.0, 0.0, 1.0],
+            ),
+            varying(
+                clip_x(32, 64),
+                clip_y(20, 64),
+                0.0,
+                1.0,
+                &[1.0, 1.0, 0.0, 1.0],
+            ),
         ];
         let mut raster = Rasterizer::new();
         let mut vm = ShaderVm::new();
@@ -16277,7 +17947,13 @@ void main() { gl_FragColor = vec4(gl_FragCoord.w, gl_FragCoord.z, 0.0, 1.0); }
         let prog = untested_program();
         let st = state(w, h);
         let mut t = target(w, h);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &base, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &base,
+            &st,
+            &mut t,
+        );
         let mut verts = Vec::new();
         let mut probes = Vec::new();
         for ty in 0..2i32 {
@@ -16301,7 +17977,11 @@ void main() { gl_FragColor = vec4(gl_FragCoord.w, gl_FragCoord.z, 0.0, 1.0); }
         }
         for (x, y, color) in probes {
             let want = color.map(pack_u8);
-            assert_eq!(pixel(&t, x as usize, y as usize), want, "quad at ({x}, {y})");
+            assert_eq!(
+                pixel(&t, x as usize, y as usize),
+                want,
+                "quad at ({x}, {y})"
+            );
         }
     }
 
@@ -16326,7 +18006,11 @@ void main() {
             enabled: true,
             src_rgb: BlendFactor::SrcAlpha,
             dst_rgb: BlendFactor::OneMinusSrcAlpha,
-            src_alpha: if alpha_one { BlendFactor::One } else { BlendFactor::SrcAlpha },
+            src_alpha: if alpha_one {
+                BlendFactor::One
+            } else {
+                BlendFactor::SrcAlpha
+            },
             dst_alpha: BlendFactor::OneMinusSrcAlpha,
             ..BlendState::default()
         }
@@ -16401,7 +18085,11 @@ void main() {
 
     /// `blendEquation(MAX)` with factors the equation must ignore.
     fn max_blend() -> BlendState {
-        BlendState { eq_rgb: BlendEquation::Max, eq_alpha: BlendEquation::Max, ..min_blend() }
+        BlendState {
+            eq_rgb: BlendEquation::Max,
+            eq_alpha: BlendEquation::Max,
+            ..min_blend()
+        }
     }
 
     /// `blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ZERO, ONE)` with `Add`.
@@ -16432,9 +18120,16 @@ void main() {
     }
 
     fn alpha_program(discard: bool) -> CompiledProgram {
-        let fs = if discard { FS_VARY_ALPHA_DISCARD } else { FS_VARY_ALPHA };
+        let fs = if discard {
+            FS_VARY_ALPHA_DISCARD
+        } else {
+            FS_VARY_ALPHA
+        };
         let prog = program(VS_VARY, fs);
-        assert!(prog.fs.reflection.trivial.is_none(), "shader must use the VM path");
+        assert!(
+            prog.fs.reflection.trivial.is_none(),
+            "shader must use the VM path"
+        );
         prog
     }
 
@@ -16665,8 +18360,11 @@ void main() {
         let clear = [0.05, 0.15, 0.25, 1.0];
         let verts = blend_cases(w, h, [0.8, 0.1, 0.2, 0.5], [0.1, 0.6, 0.9, 0.4]);
         let prog = alpha_program(false);
-        let alphas =
-            [SrcAlphaOneAlpha::SrcAlpha, SrcAlphaOneAlpha::One, SrcAlphaOneAlpha::Keep];
+        let alphas = [
+            SrcAlphaOneAlpha::SrcAlpha,
+            SrcAlphaOneAlpha::One,
+            SrcAlphaOneAlpha::Keep,
+        ];
         for alpha in alphas {
             let blend = src_alpha_one_blend(alpha);
             for func in [
@@ -16687,7 +18385,10 @@ void main() {
                             ..DepthState::default()
                         };
                     }
-                    assert_eq!(blend_fast_kind(&st, true, 1, true), BlendFastKind::SrcAlphaOne { alpha });
+                    assert_eq!(
+                        blend_fast_kind(&st, true, 1, true),
+                        BlendFastKind::SrcAlphaOne { alpha }
+                    );
                     let fast = render_blended(&prog, &st, &verts, w, h, clear);
                     let reference = render_blended(&prog, &generic_state(st), &verts, w, h, clear);
                     assert_pixels_close(&fast, &reference, 0);
@@ -16712,8 +18413,14 @@ void main() {
         let verts = blend_cases(w, h, [0.8, 0.1, 0.2, 0.5], [0.1, 0.6, 0.9, 0.4]);
         let prog = alpha_program(false);
         let kinds = [
-            (src_alpha_keep_alpha_blend(), BlendFastKind::SrcAlphaKeepAlpha),
-            (src_alpha_alpha_reverse_blend(), BlendFastKind::SrcAlphaAlphaReverse),
+            (
+                src_alpha_keep_alpha_blend(),
+                BlendFastKind::SrcAlphaKeepAlpha,
+            ),
+            (
+                src_alpha_alpha_reverse_blend(),
+                BlendFastKind::SrcAlphaAlphaReverse,
+            ),
         ];
         for (blend, kind) in kinds {
             for func in [
@@ -16773,10 +18480,20 @@ void main() {
             &mut vm,
         );
         assert_eq!(raster.tris.len(), 1);
-        let clip = Rect { x: 0, y: 0, w: w as i32, h: h as i32 };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: w as i32,
+            h: h as i32,
+        };
         for ty in 0..2 {
             for tx in 0..2 {
-                let tile = Rect { x: tx * 32, y: ty * 32, w: 32, h: 32 };
+                let tile = Rect {
+                    x: tx * 32,
+                    y: ty * 32,
+                    w: 32,
+                    h: 32,
+                };
                 assert!(
                     tri_covers_tile(&raster.tris[0], tile, clip, w as i32, h as i32),
                     "tile ({tx}, {ty}) must take the full-tile shortcut"
@@ -16785,7 +18502,11 @@ void main() {
         }
         let expected = blend_rgba(src, clear, &st.blend).map(pack_u8);
         for (x, y) in [(16usize, 16usize), (48, 16), (16, 48), (48, 48)] {
-            assert_eq!(pixel(&fast, x, y), expected, "background lost at ({x}, {y})");
+            assert_eq!(
+                pixel(&fast, x, y),
+                expected,
+                "background lost at ({x}, {y})"
+            );
         }
         // A skipped load would blend against black instead of the cleared background.
         assert_ne!(pixel(&fast, 32, 32), [128, 0, 0, 64]);
@@ -16854,10 +18575,16 @@ void main() {
         st.blend = multiply_blend();
         assert_eq!(blend_fast_kind(&st, true, 1, true), BlendFastKind::Multiply);
         // DstAlpha scales alpha exactly like DstColor, so it shares the multiply formula.
-        st.blend = BlendState { src_alpha: BlendFactor::DstAlpha, ..multiply_blend() };
+        st.blend = BlendState {
+            src_alpha: BlendFactor::DstAlpha,
+            ..multiply_blend()
+        };
         assert_eq!(blend_fast_kind(&st, true, 1, true), BlendFastKind::Multiply);
         // `src_a = ONE` is a different alpha formula, so it must stay general.
-        st.blend = BlendState { src_alpha: BlendFactor::One, ..multiply_blend() };
+        st.blend = BlendState {
+            src_alpha: BlendFactor::One,
+            ..multiply_blend()
+        };
         assert_eq!(blend_fast_kind(&st, true, 1, true), BlendFastKind::None);
         st.blend = min_blend();
         assert_eq!(blend_fast_kind(&st, true, 1, true), BlendFastKind::Min);
@@ -16875,33 +18602,63 @@ void main() {
         let blue = [0.0, 0.0, 1.0, 1.0];
         let mut st = state(16, 16);
         st.depth = depth_state();
-        assert!(opaque_draw(&st, true, 1, r.uses_discard, r.trivial, true), "LESS fast path");
+        assert!(
+            opaque_draw(&st, true, 1, r.uses_discard, r.trivial, true),
+            "LESS fast path"
+        );
 
         let render = |st: &DrawState| {
             let mut t = target(16, 16);
-            draw(PrimitiveMode::Triangles, &colored_quad(red), &prog, st, &mut t);
-            draw(PrimitiveMode::Triangles, &colored_quad(blue), &prog, st, &mut t);
+            draw(
+                PrimitiveMode::Triangles,
+                &colored_quad(red),
+                &prog,
+                st,
+                &mut t,
+            );
+            draw(
+                PrimitiveMode::Triangles,
+                &colored_quad(blue),
+                &prog,
+                st,
+                &mut t,
+            );
             t
         };
         let less = render(&st);
         let less_reference = render(&generic_state(st));
         assert_identical(&less, &less_reference);
-        assert_eq!(pixel(&less, 8, 8), [255, 0, 0, 255], "LESS must keep the first color");
+        assert_eq!(
+            pixel(&less, 8, 8),
+            [255, 0, 0, 255],
+            "LESS must keep the first color"
+        );
         assert!((less.depth.as_ref().expect("depth")[8 * 16 + 8] - 0.5).abs() < 1e-6);
 
         st.depth.func = CompareFunc::Lequal;
-        assert!(opaque_draw(&st, true, 1, r.uses_discard, r.trivial, true), "LEQUAL fast path");
+        assert!(
+            opaque_draw(&st, true, 1, r.uses_discard, r.trivial, true),
+            "LEQUAL fast path"
+        );
         let lequal = render(&st);
         let lequal_reference = render(&generic_state(st));
         assert_identical(&lequal, &lequal_reference);
-        assert_eq!(pixel(&lequal, 8, 8), [0, 0, 255, 255], "LEQUAL must overwrite equal depth");
+        assert_eq!(
+            pixel(&lequal, 8, 8),
+            [0, 0, 255, 255],
+            "LEQUAL must overwrite equal depth"
+        );
 
         // Negative control: funcs outside the fast path stay on the generic loop and
         // still reject equal depth (NOTEQUAL must keep the first color).
         st.depth.func = CompareFunc::Notequal;
         assert!(!opaque_draw(&st, true, 1, r.uses_discard, r.trivial, true));
         let notequal = render(&st);
-        assert_eq!(pixel(&notequal, 8, 8), [255, 0, 0, 255], "NOTEQUAL must reject equal depth");
+        assert_eq!(
+            pixel(&notequal, 8, 8),
+            [255, 0, 0, 255],
+            "NOTEQUAL must reject equal depth"
+        );
         let notequal_reference = render(&generic_state(st));
         assert_identical(&notequal, &notequal_reference);
     }
@@ -16932,10 +18689,17 @@ void main() { gl_FragColor = vec4(v_p, 0.0, 0.0, 1.0); }
         let b = varying(1.0, 0.0, 0.0, 1.0, &[1.0]);
         let mut t = target(8, 8);
         draw(PrimitiveMode::Lines, &[a, b], &prog, &st, &mut t);
-        assert_eq!(pixel(&t, 4, 4), [0, 0, 0, 0], "clipped-away pixel must stay clear");
+        assert_eq!(
+            pixel(&t, 4, 4),
+            [0, 0, 0, 0],
+            "clipped-away pixel must stay clear"
+        );
         let start = pixel(&t, 5, 4)[0] as i32;
         let end = pixel(&t, 7, 4)[0] as i32;
-        assert!((start - 170).abs() <= 2, "clipped start red = {start}, want 170");
+        assert!(
+            (start - 170).abs() <= 2,
+            "clipped start red = {start}, want 170"
+        );
         assert!((end - 227).abs() <= 2, "clipped end red = {end}, want 227");
 
         // Negative control: an unclipped line keeps interpolating end to end.
@@ -16980,7 +18744,11 @@ void main() { gl_FragColor = vec4(v_p, 0.0, 0.0, 1.0); }
         assert_clean(&t, drawn, clear);
         for y in 0..16usize {
             for x in 0..16usize {
-                assert_eq!(pixel(&t, x, y), clear, "pixel ({x}, {y}) beyond the far plane");
+                assert_eq!(
+                    pixel(&t, x, y),
+                    clear,
+                    "pixel ({x}, {y}) beyond the far plane"
+                );
             }
         }
 
@@ -17075,19 +18843,21 @@ void main() { gl_FragColor = vec4(v_p, 0.0, 0.0, 1.0); }
         let prog = alpha_program(false);
         let red = [1.0, 0.0, 0.0, 1.0];
         let blue = [0.0, 0.0, 1.0, 1.0];
-        let line = |x0: i32, y0: i32, x1: i32, y1: i32, c0: [f32; 4], c1: [f32; 4],
-                    z0: f32, z1: f32| {
-            [
-                varying(clip_x(x0, w), clip_y(y0, h), z0, 1.0, &c0),
-                varying(clip_x(x1, w), clip_y(y1, h), z1, 1.0, &c1),
-            ]
-        };
-        let check = |name: &str, prog: &CompiledProgram, st: &DrawState,
-                     verts: &[ClipVertex]| {
+        let line =
+            |x0: i32, y0: i32, x1: i32, y1: i32, c0: [f32; 4], c1: [f32; 4], z0: f32, z1: f32| {
+                [
+                    varying(clip_x(x0, w), clip_y(y0, h), z0, 1.0, &c0),
+                    varying(clip_x(x1, w), clip_y(y1, h), z1, 1.0, &c1),
+                ]
+            };
+        let check = |name: &str, prog: &CompiledProgram, st: &DrawState, verts: &[ClipVertex]| {
             let batched = render_lines(prog, st, verts, w, h, clear, true);
             let reference = render_lines(prog, st, verts, w, h, clear, false);
             assert_identical(&batched, &reference);
-            assert!(batched.primary_rgba8().is_some(), "{name}: missing color plane");
+            assert!(
+                batched.primary_rgba8().is_some(),
+                "{name}: missing color plane"
+            );
         };
 
         let horizontal = line(0, 4, 32, 4, red, blue, 0.0, 0.0);
@@ -17105,14 +18875,37 @@ void main() { gl_FragColor = vec4(v_p, 0.0, 0.0, 1.0); }
             for y in 3..=6usize {
                 assert_eq!(pixel(&wide, x, y), [255, 0, 0, 255], "width 4 ({x}, {y})");
             }
-            assert_eq!(pixel(&wide, x, 2), [13, 38, 64, 255], "width 4 row 2 at {x}");
-            assert_eq!(pixel(&wide, x, 7), [13, 38, 64, 255], "width 4 row 7 at {x}");
+            assert_eq!(
+                pixel(&wide, x, 2),
+                [13, 38, 64, 255],
+                "width 4 row 2 at {x}"
+            );
+            assert_eq!(
+                pixel(&wide, x, 7),
+                [13, 38, 64, 255],
+                "width 4 row 7 at {x}"
+            );
         }
 
-        check("vertical", &prog, &st, &line(8, 0, 8, 16, red, blue, 0.0, 0.0));
-        check("diagonal", &prog, &st, &line(2, 1, 30, 15, red, blue, 0.0, 0.0));
+        check(
+            "vertical",
+            &prog,
+            &st,
+            &line(8, 0, 8, 16, red, blue, 0.0, 0.0),
+        );
+        check(
+            "diagonal",
+            &prog,
+            &st,
+            &line(2, 1, 30, 15, red, blue, 0.0, 0.0),
+        );
         // The first endpoint is behind the near plane, so clipping rewrites its position.
-        check("near-clipped", &prog, &st, &line(0, 4, 32, 4, red, blue, -3.0, 0.0));
+        check(
+            "near-clipped",
+            &prog,
+            &st,
+            &line(0, 4, 32, 4, red, blue, -3.0, 0.0),
+        );
 
         let mut depth = state(w, h);
         depth.depth = depth_state();
@@ -17131,7 +18924,12 @@ void main() { gl_FragColor = vec4(v_p, 0.0, 0.0, 1.0); }
         check("force-alpha", &prog, &blend, &horizontal);
 
         let mut scissor = state(w, h);
-        scissor.scissor = Some(Rect { x: 3, y: 2, w: 20, h: 6 });
+        scissor.scissor = Some(Rect {
+            x: 3,
+            y: 2,
+            w: 20,
+            h: 6,
+        });
         check("scissor", &prog, &scissor, &horizontal);
 
         let mut stencil = state(w, h);
@@ -17141,7 +18939,11 @@ void main() { gl_FragColor = vec4(v_p, 0.0, 0.0, 1.0); }
             zpass: StencilOp::Replace,
             ..StencilFace::default()
         };
-        stencil.stencil = StencilState { enabled: true, front: face, back: face };
+        stencil.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
         check("stencil", &prog, &stencil, &horizontal);
 
         // A varying alpha below 0.25 discards half of the line.
@@ -17164,7 +18966,12 @@ void main() {
         let coord = program(VS_VARY, FS_COORD);
         let mut coord_st = state(w, h);
         coord_st.depth = depth_state();
-        check("frag-coord", &coord, &coord_st, &line(0, 4, 32, 4, red, blue, -0.5, 0.5));
+        check(
+            "frag-coord",
+            &coord,
+            &coord_st,
+            &line(0, 4, 32, 4, red, blue, -0.5, 0.5),
+        );
     }
 
     /// `compact_for_program` empties `fs.ops`, so the line guard must read the reflection
@@ -17265,39 +19072,71 @@ void main() {
         // Textured shader: compaction empties `ops`, but the reflection flag still fires.
         let mut sampled = program2(VS_UV, FS_SAMPLE);
         sampled.fs.compact_for_program();
-        assert!(sampled.fs.ops.is_empty(), "link lowering must empty the wide stream");
-        assert!(sampled.fs.reflection.needs_quad_neighbours, "sampling needs quad neighbours");
+        assert!(
+            sampled.fs.ops.is_empty(),
+            "link lowering must empty the wide stream"
+        );
+        assert!(
+            sampled.fs.reflection.needs_quad_neighbours,
+            "sampling needs quad neighbours"
+        );
         assert!(
             !sampled.fs.uses_explicit_derivatives(),
             "a compacted sampler has no derivative op"
         );
-        let probe = LineProbe { calls: 0.into(), mixed: 0.into() };
+        let probe = LineProbe {
+            calls: 0.into(),
+            mixed: 0.into(),
+        };
         let (sampled_t, sampled_batched) = render(&sampled, &probe);
-        assert!(!sampled_batched, "textured lines must not use the 16-lane batch");
-        assert!(probe.calls.get() > 0, "textured lines must sample per pixel");
-        assert_eq!(probe.mixed.get(), 0, "per-pixel lines must splat one UV into all lanes");
+        assert!(
+            !sampled_batched,
+            "textured lines must not use the 16-lane batch"
+        );
+        assert!(
+            probe.calls.get() > 0,
+            "textured lines must sample per pixel"
+        );
+        assert_eq!(
+            probe.mixed.get(),
+            0,
+            "per-pixel lines must splat one UV into all lanes"
+        );
         assert_eq!(pixel(&sampled_t, 0, 4)[3], 255, "the line must be shaded");
 
         // Derivative shader: the per-pixel path splats one varying into all lanes, so
         // both derivatives are exactly zero; the batched path would differ.
         let mut deriv = program2(VS_UV, FS_DERIV);
         deriv.fs.compact_for_program();
-        assert!(deriv.fs.reflection.needs_quad_neighbours, "dFdx reads neighbouring lanes");
+        assert!(
+            deriv.fs.reflection.needs_quad_neighbours,
+            "dFdx reads neighbouring lanes"
+        );
         assert!(
             deriv.fs.uses_explicit_derivatives(),
             "RareMath keeps the wide stream, so the derivative flag survives compaction"
         );
         let (deriv_t, deriv_batched) = render(&deriv, &NullSampler);
-        assert!(!deriv_batched, "derivative lines must not use the 16-lane batch");
+        assert!(
+            !deriv_batched,
+            "derivative lines must not use the 16-lane batch"
+        );
         for x in 0..w as usize {
-            assert_eq!(pixel(&deriv_t, x, 4), [0, 0, 0, 255], "dFdx/dFdy must be zero at {x}");
+            assert_eq!(
+                pixel(&deriv_t, x, 4),
+                [0, 0, 0, 255],
+                "dFdx/dFdy must be zero at {x}"
+            );
         }
 
         // Negative control: a compacted pure-ALU shader still takes the 16-lane batch.
         let mut alu = alpha_program(false);
         alu.fs.compact_for_program();
         assert!(alu.fs.fast_ops.is_some(), "pure ALU must lower");
-        assert!(!alu.fs.reflection.needs_quad_neighbours, "pure ALU reads no quad neighbours");
+        assert!(
+            !alu.fs.reflection.needs_quad_neighbours,
+            "pure ALU reads no quad neighbours"
+        );
         let (_, alu_batched) = render(&alu, &NullSampler);
         assert!(alu_batched, "pure-ALU lines must keep the 16-lane batch");
     }
@@ -17324,10 +19163,20 @@ void main() { fragColor = vec4(dFdx(gl_FragCoord.x), dFdy(gl_FragCoord.y), 0.0, 
             vertex(-1.0, 3.0, 0.0, 1.0),
         ];
         let mut t = target(w, h);
-        draw(PrimitiveMode::Triangles, &verts, &prog, &state(w, h), &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &verts,
+            &prog,
+            &state(w, h),
+            &mut t,
+        );
         for y in 0..h as usize {
             for x in 0..w as usize {
-                assert_eq!(pixel(&t, x, y), [255, 255, 0, 255], "derivative sign at ({x}, {y})");
+                assert_eq!(
+                    pixel(&t, x, y),
+                    [255, 255, 0, 255],
+                    "derivative sign at ({x}, {y})"
+                );
             }
         }
     }
@@ -17385,7 +19234,10 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
             _ => panic!("expected an RGBA8 plane"),
         };
         assert_eq!(plane(&fast), plane(&reference));
-        assert!(plane(&fast).iter().any(|b| *b != 0), "second plane stayed empty");
+        assert!(
+            plane(&fast).iter().any(|b| *b != 0),
+            "second plane stayed empty"
+        );
     }
 
     /// A near-eye `w` makes the screen deltas huge, so the f32 area products overflow and
@@ -17403,7 +19255,10 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
         let project = |v: &ClipVertex| project_clip(v.clip, &st, 16.0).expect("projects").0;
         let (pa, pb, pc) = (project(&a), project(&b), project(&c));
         let area32 = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
-        assert!(!area32.is_finite(), "the f32 area must overflow for this case: {area32}");
+        assert!(
+            !area32.is_finite(),
+            "the f32 area must overflow for this case: {area32}"
+        );
 
         let mut raster = Rasterizer::new();
         let mut vm = ShaderVm::new();
@@ -17419,12 +19274,20 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
             &mut vm,
         );
         assert_eq!(raster.tris.len(), 1, "near-eye triangle was dropped");
-        assert_eq!(raster.tris[0].min, [0, 0], "prepared triangle must span the viewport");
+        assert_eq!(
+            raster.tris[0].min,
+            [0, 0],
+            "prepared triangle must span the viewport"
+        );
         assert_eq!(raster.tris[0].max, [16, 16]);
         assert!(raster.tris[0].inv_area.is_finite() && raster.tris[0].inv_area > 0.0);
         for y in 0..16usize {
             for x in 0..16usize {
-                assert_eq!(pixel(&t, x, y), drawn, "near-eye triangle missed ({x}, {y})");
+                assert_eq!(
+                    pixel(&t, x, y),
+                    drawn,
+                    "near-eye triangle missed ({x}, {y})"
+                );
             }
         }
 
@@ -17473,7 +19336,11 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
             &mut vm,
         );
         assert!(raster.last_draw_oom(), "over-budget draw must report OOM");
-        assert_eq!(pixel(&t, 512, 512), [0, 0, 0, 0], "rejected draw writes no pixels");
+        assert_eq!(
+            pixel(&t, 512, 512),
+            [0, 0, 0, 0],
+            "rejected draw writes no pixels"
+        );
         let allocated = raster.tris.capacity() * core::mem::size_of::<PreparedTri>()
             + raster.vary.capacity() * core::mem::size_of::<f32>()
             + raster.tri_tiles.capacity() * core::mem::size_of::<[i32; 4]>()
@@ -17481,7 +19348,10 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
             + raster.bin_tris.capacity() * core::mem::size_of::<u32>()
             + raster.sort_a.capacity() * core::mem::size_of::<u64>()
             + raster.sort_b.capacity() * core::mem::size_of::<u64>();
-        assert!(allocated <= budget, "scratch allocated {allocated} B over {budget} B");
+        assert!(
+            allocated <= budget,
+            "scratch allocated {allocated} B over {budget} B"
+        );
 
         // Negative control: a small triangle under the same cap draws and reports no OOM.
         let mut raster = Rasterizer::new();
@@ -17531,8 +19401,15 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
             &mut t,
             &mut vm,
         );
-        assert!(raster.last_draw_oom(), "point draw must stop at the quad cap");
-        assert_eq!(pixel(&t, 32, 32), [255, 0, 0, 255], "the first quads must still shade");
+        assert!(
+            raster.last_draw_oom(),
+            "point draw must stop at the quad cap"
+        );
+        assert_eq!(
+            pixel(&t, 32, 32),
+            [255, 0, 0, 255],
+            "the first quads must still shade"
+        );
 
         // 256 long segments would shade 32k line fragments; the cap stops the first one.
         let mut lines = Vec::new();
@@ -17553,8 +19430,15 @@ void main() { a = v_color; b = vec4(1.0 - v_color.r, 0.5, v_color.b, 1.0); }
             &mut t,
             &mut vm,
         );
-        assert!(raster.last_draw_oom(), "line draw must stop at the quad cap");
-        assert_eq!(pixel(&t, 0, 0), [255, 0, 0, 255], "the first fragments must still shade");
+        assert!(
+            raster.last_draw_oom(),
+            "line draw must stop at the quad cap"
+        );
+        assert_eq!(
+            pixel(&t, 0, 0),
+            [255, 0, 0, 255],
+            "the first fragments must still shade"
+        );
 
         // Negative control: a small point fits the cap and reports no OOM.
         let mut raster = Rasterizer::new();
@@ -17600,7 +19484,11 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
             plain.force_opaque_alpha = false;
             let mut t = plain_target();
             draw(PrimitiveMode::Triangles, &quad, prog, &plain, &mut t);
-            assert_eq!(pixel(&t, 1, 4)[3], 64, "shader alpha must survive when not forced");
+            assert_eq!(
+                pixel(&t, 1, 4)[3],
+                64,
+                "shader alpha must survive when not forced"
+            );
         }
     }
 
@@ -17620,7 +19508,11 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
         st.force_opaque_alpha = false;
         let mut t = RenderTarget::new(8, 8, false, false).expect("render target");
         draw(PrimitiveMode::Triangles, &verts, &prog, &st, &mut t);
-        assert_eq!(pixel(&t, 1, 4), [128, 0, 0, 64], "blend alpha without the flag");
+        assert_eq!(
+            pixel(&t, 1, 4),
+            [128, 0, 0, 64],
+            "blend alpha without the flag"
+        );
     }
 
     /// The discard fast path must force alpha only on surviving lanes.
@@ -17642,15 +19534,26 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
         st.force_opaque_alpha = true;
         let mut t = target(8, 8);
         draw(PrimitiveMode::Triangles, &verts, &prog, &st, &mut t);
-        assert_eq!(pixel(&t, 1, 4), [0, 0, 0, 0], "discarded lane must stay untouched");
+        assert_eq!(
+            pixel(&t, 1, 4),
+            [0, 0, 0, 0],
+            "discarded lane must stay untouched"
+        );
         assert_eq!(pixel(&t, 6, 4)[3], 255, "forced discard alpha");
 
         st.force_opaque_alpha = false;
         let mut t = target(8, 8);
         draw(PrimitiveMode::Triangles, &verts, &prog, &st, &mut t);
         let kept = pixel(&t, 6, 4)[3];
-        assert!(kept > 0 && kept < 255, "shader alpha must survive when not forced: {kept}");
-        assert_eq!(pixel(&t, 1, 4), [0, 0, 0, 0], "discarded lane must stay untouched");
+        assert!(
+            kept > 0 && kept < 255,
+            "shader alpha must survive when not forced: {kept}"
+        );
+        assert_eq!(
+            pixel(&t, 1, 4),
+            [0, 0, 0, 0],
+            "discarded lane must stay untouched"
+        );
     }
 
     /// Points and lines commit through `shade_one`, which must force alpha too.
@@ -17698,18 +19601,42 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
             let mut st = state(8, 8);
             st.force_opaque_alpha = force;
             let mut t = RenderTarget::new(8, 8, false, false).expect("render target");
-            draw(PrimitiveMode::Triangles, &left_half_quad(), &red, &st, &mut t);
+            draw(
+                PrimitiveMode::Triangles,
+                &left_half_quad(),
+                &red,
+                &st,
+                &mut t,
+            );
             st.force_opaque_alpha = false;
             st.blend = keep_dst;
-            draw(PrimitiveMode::Triangles, &left_half_quad(), &blue, &st, &mut t);
+            draw(
+                PrimitiveMode::Triangles,
+                &left_half_quad(),
+                &blue,
+                &st,
+                &mut t,
+            );
             t
         };
         let opaque = render(true);
-        assert_eq!(pixel(&opaque, 1, 4), [255, 0, 0, 255], "stored dst alpha must be 255");
-        assert_eq!(pixel(&opaque, 6, 4), [0, 0, 0, 0], "untouched pixel changed");
+        assert_eq!(
+            pixel(&opaque, 1, 4),
+            [255, 0, 0, 255],
+            "stored dst alpha must be 255"
+        );
+        assert_eq!(
+            pixel(&opaque, 6, 4),
+            [0, 0, 0, 0],
+            "untouched pixel changed"
+        );
         // Negative control: a shader alpha left in the buffer drives the later factor.
         let translucent = render(false);
-        assert_eq!(pixel(&translucent, 1, 4)[3], 64, "dst alpha must be the stored 0.25");
+        assert_eq!(
+            pixel(&translucent, 1, 4)[3],
+            64,
+            "dst alpha must be the stored 0.25"
+        );
     }
 
     /// Barycentrics of one sample point, matching the per-quad edge evaluation order.
@@ -17756,11 +19683,17 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
         let (a, b, c) = (1.0 * tri.inv_w[0], 0.0, 0.0);
         let exact = a * inv_inv_w + (b - a) * pw1 + (c - a) * pw2;
         let naive = a + (b - a) * pw1 + (c - a) * pw2;
-        assert!((exact - naive).abs() > 0.1, "case must separate the forms: {exact} vs {naive}");
+        assert!(
+            (exact - naive).abs() > 0.1,
+            "case must separate the forms: {exact} vs {naive}"
+        );
         let got = pixel(&fast, 2, 3)[0] as i32;
         let want = pack_u8(exact) as i32;
         assert!((got - want).abs() <= 1, "rendered {got}, want {want}");
-        assert!((got - pack_u8(naive) as i32).abs() > 1, "naive identity must not match");
+        assert!(
+            (got - pack_u8(naive) as i32).abs() > 1,
+            "naive identity must not match"
+        );
         // The generic tile path must agree byte for byte on the same varying.
         let generic = render_untested(&prog, &generic_state(st), &verts, 8, 8);
         assert_identical(&fast, &generic);
@@ -17776,8 +19709,19 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
             [1.0, 1.0001, 1.0002],
             [0.01, 1.0, 100.0],
         ];
-        let values = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.25, 0.5, 0.75], [1.0, 1.0, 1.0]];
-        let samples = [(0.0f32, 0.0f32), (0.5, 0.5), (0.25, 0.5), (0.75, 0.25), (0.1, 0.8)];
+        let values = [
+            [1.0f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.25, 0.5, 0.75],
+            [1.0, 1.0, 1.0],
+        ];
+        let samples = [
+            (0.0f32, 0.0f32),
+            (0.5, 0.5),
+            (0.25, 0.5),
+            (0.75, 0.25),
+            (0.1, 0.8),
+        ];
         let mut worst = 0i32;
         for iw in w_sets {
             for v in values {
@@ -17795,11 +19739,17 @@ void main() { gl_FragColor = vec4(v_color.rgb, 0.25); }
                         + ((v[2] - v[0]) * iw[2]) * (w[2] * inv_inv_w);
                     let delta = (pack_u8(old) as i32 - pack_u8(new) as i32).abs();
                     worst = worst.max(delta);
-                    assert!(delta <= 1, "old {old} new {new} for iw {iw:?} v {v:?} w {w:?}");
+                    assert!(
+                        delta <= 1,
+                        "old {old} new {new} for iw {iw:?} v {v:?} w {w:?}"
+                    );
                 }
             }
         }
-        assert_eq!(worst, 0, "pre-scaled form must be bit-identical, got {worst} LSB");
+        assert_eq!(
+            worst, 0,
+            "pre-scaled form must be bit-identical, got {worst} LSB"
+        );
     }
 
     /// The sampled-opaque path divides the two-weight plane by `1/w`; an affine
@@ -17821,7 +19771,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
 "#;
         let prog = program(VS, FS);
         assert!(
-            matches!(prog.fs.reflection.trivial, Some(TrivialFragment::Sampled2D { .. })),
+            matches!(
+                prog.fs.reflection.trivial,
+                Some(TrivialFragment::Sampled2D { .. })
+            ),
             "fragment shader is not a Sampled2D trivial pattern"
         );
         let st = state(8, 8);
@@ -17855,7 +19808,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
         let want = pack_u8(exact_u) as i32;
         assert!((got - want).abs() <= 1, "u = {got}, want {want}");
         // Negative control: the affine (unprojected) barycentric value is a different texel.
-        assert!((got - pack_u8(w[1] + w[2]) as i32).abs() > 1, "affine u must not match");
+        assert!(
+            (got - pack_u8(w[1] + w[2]) as i32).abs() > 1,
+            "affine u must not match"
+        );
     }
 
     /// A VM-path shader that passes the varying alpha through, so blending sees it.
@@ -17869,7 +19825,8 @@ void main() { gl_FragColor = v_color; }
     }
 
     /// One draw call in a differential sequence.
-    struct TestDraw<'a> {        mode: PrimitiveMode,
+    struct TestDraw<'a> {
+        mode: PrimitiveMode,
         verts: &'a [ClipVertex],
         prog: &'a CompiledProgram,
         state: &'a DrawState,
@@ -17956,7 +19913,10 @@ void main() { gl_FragColor = v_color; }
             &mut t,
             &mut vm,
         );
-        assert!(raster.store_rows_written > 0, "the first draw must store its rows");
+        assert!(
+            raster.store_rows_written > 0,
+            "the first draw must store its rows"
+        );
         let color = t.primary_rgba8().unwrap().to_vec();
         let depth = t.depth.clone().unwrap();
         let stencil = t.stencil.clone().unwrap();
@@ -17971,7 +19931,10 @@ void main() { gl_FragColor = v_color; }
             &mut t,
             &mut vm,
         );
-        assert_eq!(raster.store_rows_written, 0, "a fully occluded draw stored rows");
+        assert_eq!(
+            raster.store_rows_written, 0,
+            "a fully occluded draw stored rows"
+        );
         assert_eq!(raster.cache.dirty_color, 0);
         assert_eq!(raster.cache.dirty_depth, 0);
         assert_eq!(raster.cache.dirty_stencil, 0);
@@ -18071,9 +20034,17 @@ void main() { gl_FragColor = v_color; }
             0,
             [1.0, 0.0, 0.0, 1.0],
             [true; 4],
-            Some(Rect { x: 0, y: 0, w: 16, h: 16 }),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                w: 16,
+                h: 16,
+            }),
         );
-        assert!(!t.is_color0_tile_clean(0, 0), "a scissored clear is not a whole-tile value");
+        assert!(
+            !t.is_color0_tile_clean(0, 0),
+            "a scissored clear is not a whole-tile value"
+        );
         t.clear_color_attachment(0, [0.0, 1.0, 0.0, 1.0], [true; 4], None);
         assert!(t.is_color0_tile_clean(0, 0));
         assert_eq!(t.clear_color0_val(), [0, 255, 0, 255]);
@@ -18087,7 +20058,12 @@ void main() { gl_FragColor = v_color; }
                 0,
                 [1.0, 0.0, 0.0, 1.0],
                 [true; 4],
-                Some(Rect { x: 0, y: 0, w: 16, h: 16 }),
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 16,
+                    h: 16,
+                }),
             );
         };
         let (tiled, _) = assert_tiled_matches_untiled(
@@ -18115,7 +20091,11 @@ void main() { gl_FragColor = v_color; }
         };
         let mut st = state(32, 32);
         st.depth = depth_state();
-        st.stencil = StencilState { enabled: true, front: face, back: face };
+        st.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
         let verts = colored_quad([1.0, 0.0, 0.0, 1.0]);
         let setup = |t: &mut RenderTarget| {
             t.clear_depth(0.1, true, None);
@@ -18136,9 +20116,18 @@ void main() { gl_FragColor = v_color; }
             &mut vm,
         );
         // The triangle at depth 0.5 fails LESS, so only the zfail stencil write lands.
-        assert_ne!(raster.cache.dirty_stencil, 0, "a zfail write must mark the stencil row");
-        assert_eq!(raster.cache.dirty_color, 0, "a rejected pixel writes no color");
-        assert!(raster.store_rows_written > 0, "the stencil row must be stored");
+        assert_ne!(
+            raster.cache.dirty_stencil, 0,
+            "a zfail write must mark the stencil row"
+        );
+        assert_eq!(
+            raster.cache.dirty_color, 0,
+            "a rejected pixel writes no color"
+        );
+        assert!(
+            raster.store_rows_written > 0,
+            "the stencil row must be stored"
+        );
         assert_eq!(t.stencil.as_ref().unwrap()[0], 0xAB);
         assert!(t.primary_rgba8().unwrap().iter().all(|&b| b == 0));
 
@@ -18185,7 +20174,10 @@ void main() { gl_FragColor = v_color; }
             &mut t,
             &mut vm,
         );
-        assert!(!t.is_color0_tile_clean(0, 0), "an untiled point draw must invalidate the bit");
+        assert!(
+            !t.is_color0_tile_clean(0, 0),
+            "an untiled point draw must invalidate the bit"
+        );
         raster.draw_primitives(
             PrimitiveMode::Triangles,
             &tri,
@@ -18220,7 +20212,11 @@ void main() { gl_FragColor = v_color; }
         assert_identical(&t, &reference);
         // The blend must see the green point pixel as its destination, not the clear black.
         let center = pixel(&t, 15, 15);
-        assert_eq!(center, [0, 128, 128, 255], "point pixel did not reach the blend");
+        assert_eq!(
+            center,
+            [0, 128, 128, 255],
+            "point pixel did not reach the blend"
+        );
     }
 
     /// Smooth, non-trivial fragment shader: a quad-centre sample is accurate but not exact.
@@ -18294,7 +20290,11 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
 
     /// VRS parity gate: per-pixel depth, exact silhouette, and at least `min_psnr` on colour.
     fn assert_vrs_parity(exact: &RenderTarget, vrs: &RenderTarget, min_psnr: f64) {
-        assert_eq!(exact.depth.as_deref(), vrs.depth.as_deref(), "VRS depth is not per-pixel");
+        assert_eq!(
+            exact.depth.as_deref(),
+            vrs.depth.as_deref(),
+            "VRS depth is not per-pixel"
+        );
         let (pe, pv) = (exact.primary_rgba8().unwrap(), vrs.primary_rgba8().unwrap());
         let mut max_diff = 0u8;
         for (ce, cv) in pe.chunks_exact(4).zip(pv.chunks_exact(4)) {
@@ -18348,12 +20348,7 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
         let mut bytes = Vec::with_capacity(32 * 32 * 4);
         for y in 0..32u32 {
             for x in 0..32u32 {
-                bytes.extend_from_slice(&[
-                    (x * 8) as u8,
-                    (y * 8) as u8,
-                    ((x + y) * 4) as u8,
-                    255,
-                ]);
+                bytes.extend_from_slice(&[(x * 8) as u8, (y * 8) as u8, ((x + y) * 4) as u8, 255]);
             }
         }
         let mut tex = Texture::new(TextureTarget::Tex2D);
@@ -18589,7 +20584,10 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
         let verts = smooth_triangle();
         let mut fast = f32_target(w, h);
         let (_, flushes, _) = draw_f32_target(&mut fast, &vary_prog, &st, &verts, false, false);
-        assert!(flushes > 0, "trivial varying float draw must use the batched flush");
+        assert!(
+            flushes > 0,
+            "trivial varying float draw must use the batched flush"
+        );
         let mut reference = f32_target(w, h);
         let generic = generic_state(st);
         draw_f32_target(&mut reference, &vary_prog, &generic, &verts, false, true);
@@ -18655,9 +20653,8 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
         let prog = program(VS_VARY, FS_SMOOTH);
         let (w, h) = (37u32, 29u32);
         let make = || {
-            let mut t =
-                RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
-                    .expect("f32 target");
+            let mut t = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
+                .expect("f32 target");
             if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
                 for (i, x) in v.iter_mut().enumerate() {
                     *x = ((i % 17) as f32 - 5.0) * 0.125;
@@ -18688,7 +20685,10 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
                 verts.push(varying(x, y, 0.0, 1.0, &c));
             }
         }
-        for (label, blend) in [("additive", one_one_blend()), ("opaque", BlendState::default())] {
+        for (label, blend) in [
+            ("additive", one_one_blend()),
+            ("opaque", BlendState::default()),
+        ] {
             let mut st = state(w, h);
             st.blend = blend;
             for vrs in [false, true] {
@@ -18706,7 +20706,10 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
                     &mut fast,
                     &mut vm,
                 );
-                assert!(raster.f32_fast_flushes > 0, "{label} vrs={vrs}: fast float flush");
+                assert!(
+                    raster.f32_fast_flushes > 0,
+                    "{label} vrs={vrs}: fast float flush"
+                );
                 let mut reference = make();
                 let mut ref_raster = Rasterizer::new();
                 ref_raster.set_vrs_2x2(vrs);
@@ -18815,9 +20818,16 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
 
         let mae = covered_mae(&exact, &vrs);
         assert!(mae > 0.0, "VRS must actually shade quad centres");
-        assert!(mae < 1.0, "smooth VRS colour error must stay under one byte: {mae}");
+        assert!(
+            mae < 1.0,
+            "smooth VRS colour error must stay under one byte: {mae}"
+        );
         // Native-resolution depth writes must stay bit-identical to the per-pixel path.
-        assert_eq!(exact.depth.as_deref(), vrs.depth.as_deref(), "VRS depth is not per-pixel");
+        assert_eq!(
+            exact.depth.as_deref(),
+            vrs.depth.as_deref(),
+            "VRS depth is not per-pixel"
+        );
         // Coverage is native-resolution: the silhouette is exactly the exact path's.
         let (pe, pv) = (exact.primary_rgba8().unwrap(), vrs.primary_rgba8().unwrap());
         for (ce, cv) in pe.chunks_exact(4).zip(pv.chunks_exact(4)) {
@@ -18907,7 +20917,11 @@ void main() {
         for y in 0..128usize {
             for x in 0..128usize {
                 let o = (y * 128 + x) * 4;
-                assert_eq!(pe[o + 3], pv[o + 3], "VRS must preserve native silhouette coverage");
+                assert_eq!(
+                    pe[o + 3],
+                    pv[o + 3],
+                    "VRS must preserve native silhouette coverage"
+                );
                 if pe[o + 3] == 0 {
                     continue;
                 }
@@ -18985,7 +20999,10 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
 "#;
         let prog = program(VS_UV, FS_TEX);
         assert!(prog.fs.reflection.trivial.is_none(), "must use the VM path");
-        assert!(prog.fs.reflection.needs_quad_neighbours, "texture2D reads lanes");
+        assert!(
+            prog.fs.reflection.needs_quad_neighbours,
+            "texture2D reads lanes"
+        );
         assert!(!prog.fs.uses_explicit_derivatives());
         let tex = linear_texture();
         let mut bound = BoundSamplers::new();
@@ -19027,7 +21044,10 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
             ..SamplerState::default()
         };
         assert!(bound.bind(0, &tex, sampler));
-        assert!(bound.any_mip_or_dual_filter(), "a mip chain needs the coarse packing");
+        assert!(
+            bound.any_mip_or_dual_filter(),
+            "a mip chain needs the coarse packing"
+        );
         let mut st = state(64, 64);
         st.depth = depth_state();
         let verts = uv_quad();
@@ -19051,7 +21071,10 @@ void main() {
 }
 "#;
         let prog = program(VS_UV, FS);
-        assert!(prog.fs.reflection.needs_quad_neighbours, "textureCube reads lanes");
+        assert!(
+            prog.fs.reflection.needs_quad_neighbours,
+            "textureCube reads lanes"
+        );
         assert!(!prog.fs.uses_explicit_derivatives());
         let tex = rgba_cube(32);
         let mut bound = BoundSamplers::new();
@@ -19062,7 +21085,10 @@ void main() {
             ..SamplerState::default()
         };
         assert!(bound.bind(0, &tex, sampler));
-        assert!(bound.any_mip_or_dual_filter(), "a cube mip chain needs the coarse packing");
+        assert!(
+            bound.any_mip_or_dual_filter(),
+            "a cube mip chain needs the coarse packing"
+        );
         let mut st = state(64, 64);
         st.depth = depth_state();
         let verts = uv_quad();
@@ -19087,13 +21113,19 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 0.5); }
         st.depth = depth_state();
         st.blend = blend_src_alpha();
         assert!(
-            matches!(blend_fast_kind(&st, true, 1, true), BlendFastKind::SrcAlpha { .. }),
+            matches!(
+                blend_fast_kind(&st, true, 1, true),
+                BlendFastKind::SrcAlpha { .. }
+            ),
             "the draw must reach the fast blend family"
         );
         let verts = smooth_triangle();
         let exact = render_with_vrs(&prog, &st, &verts, 64, 64, false);
         let vrs = render_with_vrs(&prog, &st, &verts, 64, 64, true);
-        assert!(covered_mae(&exact, &vrs) > 0.0, "VRS must shade quad centres");
+        assert!(
+            covered_mae(&exact, &vrs) > 0.0,
+            "VRS must shade quad centres"
+        );
         assert_vrs_parity(&exact, &vrs, 34.0);
     }
 
@@ -19121,6 +21153,68 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 0.5); }
             max_blend(),
             src_alpha_keep_alpha_blend(),
             src_alpha_alpha_reverse_blend(),
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::One,
+                eq_rgb: BlendEquation::Subtract,
+                eq_alpha: BlendEquation::Add,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::One,
+                eq_rgb: BlendEquation::ReverseSubtract,
+                eq_alpha: BlendEquation::Add,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::ConstantAlpha,
+                dst_rgb: BlendFactor::OneMinusConstantAlpha,
+                src_alpha: BlendFactor::ConstantAlpha,
+                dst_alpha: BlendFactor::OneMinusConstantAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::Add,
+                constant_color: [0.65, 0.35, 0.85, 0.55],
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::SrcColor,
+                dst_rgb: BlendFactor::OneMinusSrcColor,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::Subtract,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::ConstantColor,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusConstantAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::ReverseSubtract,
+                constant_color: [0.3, 0.7, 0.5, 0.4],
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::OneMinusSrcColor,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcColor,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::Add,
+                ..BlendState::default()
+            },
         ];
         for blend in blends {
             for force in [false, true] {
@@ -19152,8 +21246,7 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 0.5); }
         let mut st = state(32, 32);
         st.depth = depth_state();
         let exact = render_with_sampler(&prog, &st, &verts, 32, 32, false, &NullSampler).0;
-        let (vrs, pushed) =
-            render_with_sampler(&prog, &st, &verts, 32, 32, true, &NullSampler);
+        let (vrs, pushed) = render_with_sampler(&prog, &st, &verts, 32, 32, true, &NullSampler);
         assert!(pushed > 0, "the draw must queue VRS quad centres");
         assert_identical(&exact, &vrs);
     }
@@ -19180,12 +21273,19 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 0.5); }
         for write_mask in [false, true] {
             for func in [CompareFunc::Less, CompareFunc::Lequal] {
                 let mut st = state(w, h);
-                st.depth =
-                    DepthState { test_enabled: true, write_mask, func, ..DepthState::default() };
+                st.depth = DepthState {
+                    test_enabled: true,
+                    write_mask,
+                    func,
+                    ..DepthState::default()
+                };
                 st.blend = src_alpha_blend(false);
                 assert_ne!(blend_fast_kind(&st, true, 1, true), BlendFastKind::None);
                 let generic = generic_state(st);
-                assert_eq!(blend_fast_kind(&generic, true, 1, true), BlendFastKind::None);
+                assert_eq!(
+                    blend_fast_kind(&generic, true, 1, true),
+                    BlendFastKind::None
+                );
                 let fast = render_blended(&prog, &st, &verts, w, h, clear);
                 let reference = render_blended(&prog, &generic, &verts, w, h, clear);
                 assert_identical(&fast, &reference);
@@ -19222,7 +21322,10 @@ void main() {
         let verts = uv_quad();
         let exact = render_with_sampler(&prog, &st, &verts, 64, 64, false, &bound).0;
         let (vrs, pushed) = render_with_sampler(&prog, &st, &verts, 64, 64, true, &bound);
-        assert!(pushed >= 4, "a derivative draw must push whole coarse super-quads");
+        assert!(
+            pushed >= 4,
+            "a derivative draw must push whole coarse super-quads"
+        );
         assert_vrs_parity(&exact, &vrs, 40.0);
     }
 
@@ -19254,7 +21357,10 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
             ..SamplerState::default()
         };
         assert!(bound.bind(0, tex, sampler));
-        assert!(bound.any_mip_or_dual_filter(), "a mip chain needs the coarse packing");
+        assert!(
+            bound.any_mip_or_dual_filter(),
+            "a mip chain needs the coarse packing"
+        );
         bound
     }
 
@@ -19328,9 +21434,15 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
         };
         let (exact, exact_pushed, _, _, _) = render(false);
         let (vrs, pushed, subs, skips, tiles_skipped) = render(true);
-        assert_eq!(pushed, 0, "the 8x8 bound must reject every super-quad of the occluded draw");
+        assert_eq!(
+            pushed, 0,
+            "the 8x8 bound must reject every super-quad of the occluded draw"
+        );
         assert_eq!(exact_pushed, 0, "the per-quad path must reject it too");
-        assert_eq!(subs, 0, "a rejected block must cost no sub-quad edge or depth work");
+        assert_eq!(
+            subs, 0,
+            "a rejected block must cost no sub-quad edge or depth work"
+        );
         // The persisted whole-tile bound may reject the draw before the per-block walk.
         assert!(
             skips > 0 || tiles_skipped > 0,
@@ -19365,8 +21477,14 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
             &mut t,
             &mut vm,
         );
-        assert!(raster.vrs_quads_pushed > 0, "a nearer draw must walk its super-quads");
-        assert!(raster.vrs_sub_quads > 0, "a nearer draw must evaluate sub-quads");
+        assert!(
+            raster.vrs_quads_pushed > 0,
+            "a nearer draw must walk its super-quads"
+        );
+        assert!(
+            raster.vrs_sub_quads > 0,
+            "a nearer draw must evaluate sub-quads"
+        );
     }
 
     /// A tile that mixes 5x5 triangles with large ones switches packing between them without
@@ -19419,7 +21537,10 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb * 0.75, 1.0); }
         let (exact, exact_pushed) = render(false);
         let (vrs, pushed) = render(true);
         assert_eq!(exact_pushed, 0, "the per-quad path pushes no VRS centres");
-        assert!(pushed >= 4, "the large triangles must still take the coarse walk");
+        assert!(
+            pushed >= 4,
+            "the large triangles must still take the coarse walk"
+        );
         assert_vrs_parity(&exact, &vrs, 34.0);
     }
 
@@ -19508,7 +21629,10 @@ void main() {
                     &mut vm,
                 );
             }
-            (start.elapsed().as_secs_f64() * 1000.0 / frames as f64, pixel(&t, 256, 256))
+            (
+                start.elapsed().as_secs_f64() * 1000.0 / frames as f64,
+                pixel(&t, 256, 256),
+            )
         };
         for (name, src) in [("1-tap", FS), ("32-sin", FS_HEAVY)] {
             let (exact, ep) = time(src, false);
@@ -19660,7 +21784,11 @@ void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 0.25); }
         let native = render_textured(&prog, &st, &verts, &[], false);
         let reference = render_textured(&prog, &st, &verts, &[], true);
         assert_identical(&native, &reference);
-        assert_eq!(pixel(&native, 32, 32)[3], 64, "literal alpha must land in the tile");
+        assert_eq!(
+            pixel(&native, 32, 32)[3],
+            64,
+            "literal alpha must land in the tile"
+        );
     }
 
     #[test]
@@ -19734,7 +21862,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_scale + u_bias; }
         assert_identical(&deferred, &reference);
         let depth = deferred.depth.as_ref().unwrap();
         assert_eq!(depth[0], 0.5, "the drawn fragment must win");
-        assert_eq!(depth[16], 0.9, "untouched row of a partially drawn tile is stale");
+        assert_eq!(
+            depth[16], 0.9,
+            "untouched row of a partially drawn tile is stale"
+        );
         assert_eq!(depth[40 * 64 + 40], 0.9, "an untouched tile is stale");
     }
 
@@ -19749,7 +21880,11 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_scale + u_bias; }
             ref_val: 0x07,
             ..StencilFace::default()
         };
-        st.stencil = StencilState { enabled: true, front: replace, back: replace };
+        st.stencil = StencilState {
+            enabled: true,
+            front: replace,
+            back: replace,
+        };
         let verts = pixel_quad(0, 0, 8, 8, 0.0);
         let render = |defer: bool| {
             let mut t = target(64, 64);
@@ -19766,7 +21901,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_scale + u_bias; }
         assert_identical(&deferred, &reference);
         let stencil = deferred.stencil.as_ref().unwrap();
         assert_eq!(stencil[0], 0x07, "the drawn fragment must win");
-        assert_eq!(stencil[16], 0x2A, "untouched row of a partially drawn tile is stale");
+        assert_eq!(
+            stencil[16], 0x2A,
+            "untouched row of a partially drawn tile is stale"
+        );
     }
 
     /// A second deferred clear replaces the previous frame's depth everywhere it was not
@@ -19778,15 +21916,31 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_scale + u_bias; }
         st.depth = depth_state();
         let mut t = target(64, 64);
         t.clear_depth(0.95, true, None);
-        draw(PrimitiveMode::Triangles, &pixel_quad(0, 0, 8, 8, 0.0), &prog, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &pixel_quad(0, 0, 8, 8, 0.0),
+            &prog,
+            &st,
+            &mut t,
+        );
         t.clear_depth(0.9, true, None);
         // Only tile (1, 0) is redrawn after the second clear.
-        draw(PrimitiveMode::Triangles, &pixel_quad(32, 0, 40, 8, 0.0), &prog, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &pixel_quad(32, 0, 40, 8, 0.0),
+            &prog,
+            &st,
+            &mut t,
+        );
         t.materialize_depth();
         let depth = t.depth.as_ref().unwrap();
         assert_eq!(depth[0], 0.9, "the first frame's depth must be gone");
         assert_eq!(depth[32], 0.5, "the second frame's fragment must land");
-        assert_eq!(depth[32 * 64 + 48], 0.9, "an untouched tile must hold the new clear");
+        assert_eq!(
+            depth[32 * 64 + 48],
+            0.9,
+            "an untouched tile must hold the new clear"
+        );
     }
 
     /// The kernel cached at link time must shade exactly like the per-draw recognition path,
@@ -19846,8 +22000,14 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
             let (uncached, uncached_native) = render(None, mask);
             let (cached_target, cached_native) = render(cached, mask);
             assert_identical(&uncached, &cached_target);
-            assert!(uncached_native, "uncached draw recognizes into the reusable slot");
-            assert!(!cached_native, "a cached draw borrows the kernel without copying it");
+            assert!(
+                uncached_native,
+                "uncached draw recognizes into the reusable slot"
+            );
+            assert!(
+                !cached_native,
+                "a cached draw borrows the kernel without copying it"
+            );
             // A cached miss disables the native kernel instead of recognizing again.
             let (miss_target, miss_native) = render(Some(None), mask);
             assert_identical(&uncached, &miss_target);
@@ -19958,7 +22118,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
             &mut t,
             &mut vm,
         );
-        assert!(raster.store_rows_written > 0, "the near draw must store its rows");
+        assert!(
+            raster.store_rows_written > 0,
+            "the near draw must store its rows"
+        );
         let color = t.primary_rgba8().unwrap().to_vec();
         let depth = t.depth.clone().unwrap();
         raster.draw_primitives(
@@ -19971,7 +22134,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
             &mut t,
             &mut vm,
         );
-        assert_eq!(raster.store_rows_written, 0, "Hi-Z must reject the occluded far draw");
+        assert_eq!(
+            raster.store_rows_written, 0,
+            "Hi-Z must reject the occluded far draw"
+        );
         // The persisted whole-tile bound may reject the draw before the per-block walk.
         assert!(
             raster.cache.hiz_skips > 0 || raster.hiz_tiles_skipped > 0,
@@ -19985,8 +22151,18 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
             true,
             |_| {},
             &[
-                TestDraw { mode: PrimitiveMode::Triangles, verts: &near, prog: &prog, state: &st },
-                TestDraw { mode: PrimitiveMode::Triangles, verts: &far, prog: &prog, state: &st },
+                TestDraw {
+                    mode: PrimitiveMode::Triangles,
+                    verts: &near,
+                    prog: &prog,
+                    state: &st,
+                },
+                TestDraw {
+                    mode: PrimitiveMode::Triangles,
+                    verts: &far,
+                    prog: &prog,
+                    state: &st,
+                },
             ],
         );
         assert_identical(&t, &reference);
@@ -20031,8 +22207,18 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
             true,
             |_| {},
             &[
-                TestDraw { mode: PrimitiveMode::Triangles, verts: &far, prog: &prog, state: &st },
-                TestDraw { mode: PrimitiveMode::Triangles, verts: &near, prog: &prog, state: &st },
+                TestDraw {
+                    mode: PrimitiveMode::Triangles,
+                    verts: &far,
+                    prog: &prog,
+                    state: &st,
+                },
+                TestDraw {
+                    mode: PrimitiveMode::Triangles,
+                    verts: &near,
+                    prog: &prog,
+                    state: &st,
+                },
             ],
         );
         assert_identical(&correct, &reference);
@@ -20114,8 +22300,16 @@ void main() {
             }],
         );
         assert_identical(&tiled, &untiled);
-        assert_eq!(pixel(&tiled, 8, 32), [0, 255, 0, 255], "B must draw the left half");
-        assert_eq!(pixel(&tiled, 56, 32), [255, 0, 0, 255], "A must draw the right half");
+        assert_eq!(
+            pixel(&tiled, 8, 32),
+            [0, 255, 0, 255],
+            "B must draw the left half"
+        );
+        assert_eq!(
+            pixel(&tiled, 56, 32),
+            [255, 0, 0, 255],
+            "A must draw the right half"
+        );
     }
 
     #[test]
@@ -20150,12 +22344,19 @@ void main() {
                 &mut t,
                 &mut vm,
             );
-            assert!(raster.cache.hiz_skips > 0 || !corrupt, "the corrupt bound must skip quads");
+            assert!(
+                raster.cache.hiz_skips > 0 || !corrupt,
+                "the corrupt bound must skip quads"
+            );
             t
         };
         let correct = render(false);
         let corrupted = render(true);
-        assert_eq!(pixel(&correct, 32, 32), [255, 0, 0, 255], "near draw must win");
+        assert_eq!(
+            pixel(&correct, 32, 32),
+            [255, 0, 0, 255],
+            "near draw must win"
+        );
         assert_ne!(
             pixel(&corrupted, 32, 32),
             pixel(&correct, 32, 32),
@@ -20228,10 +22429,23 @@ void main() {
                 },
             ];
             let (tiled, skips) = tiled_tile_skips(64, 64, &draws);
-            assert_eq!(skips[0], 0, "{func:?}: the first draw has no persisted bound");
-            assert!(skips[1] > 0, "{func:?}: the occluded opaque draw must skip tiles");
-            assert!(skips[2] > 0, "{func:?}: the occluded blended draw must skip tiles");
-            assert_eq!(pixel(&tiled, 32, 32), [255, 0, 0, 255], "{func:?}: front must survive");
+            assert_eq!(
+                skips[0], 0,
+                "{func:?}: the first draw has no persisted bound"
+            );
+            assert!(
+                skips[1] > 0,
+                "{func:?}: the occluded opaque draw must skip tiles"
+            );
+            assert!(
+                skips[2] > 0,
+                "{func:?}: the occluded blended draw must skip tiles"
+            );
+            assert_eq!(
+                pixel(&tiled, 32, 32),
+                [255, 0, 0, 255],
+                "{func:?}: front must survive"
+            );
             let (reference, _) = render_sequence(64, 64, true, |_| {}, &draws);
             assert_identical(&tiled, &reference);
         }
@@ -20251,11 +22465,20 @@ void main() {
                 prog: &prog,
                 state: &st,
             },
-            TestDraw { mode: PrimitiveMode::Triangles, verts: &near, prog: &prog, state: &st },
+            TestDraw {
+                mode: PrimitiveMode::Triangles,
+                verts: &near,
+                prog: &prog,
+                state: &st,
+            },
         ];
         let (tiled, skips) = tiled_tile_skips(64, 64, &draws);
         assert_eq!(skips[1], 0, "a nearer draw must not be rejected");
-        assert_eq!(pixel(&tiled, 32, 32), [0, 255, 0, 255], "the nearer draw must overwrite");
+        assert_eq!(
+            pixel(&tiled, 32, 32),
+            [0, 255, 0, 255],
+            "the nearer draw must overwrite"
+        );
         let (reference, _) = render_sequence(64, 64, true, |_| {}, &draws);
         assert_identical(&tiled, &reference);
     }
@@ -20291,8 +22514,15 @@ void main() {
             },
         ];
         let (tiled, skips) = tiled_tile_skips(64, 64, &draws);
-        assert_eq!(skips[2], 0, "a GREATER draw must drop the bound, not leave a stale one");
-        assert_eq!(pixel(&tiled, 32, 32), [0, 0, 255, 255], "the middle draw must beat 0.9");
+        assert_eq!(
+            skips[2], 0,
+            "a GREATER draw must drop the bound, not leave a stale one"
+        );
+        assert_eq!(
+            pixel(&tiled, 32, 32),
+            [0, 0, 255, 255],
+            "the middle draw must beat 0.9"
+        );
         let (reference, _) = render_sequence(64, 64, true, |_| {}, &draws);
         assert_identical(&tiled, &reference);
     }
@@ -20323,8 +22553,15 @@ void main() {
             },
         ];
         let (tiled, skips) = tiled_tile_skips(64, 64, &draws);
-        assert_eq!(skips[1], 0, "the polygon offset must be part of the lower bound");
-        assert_eq!(pixel(&tiled, 32, 32), [0, 255, 0, 255], "the offset draw must pass 0.2");
+        assert_eq!(
+            skips[1], 0,
+            "the polygon offset must be part of the lower bound"
+        );
+        assert_eq!(
+            pixel(&tiled, 32, 32),
+            [0, 255, 0, 255],
+            "the offset draw must pass 0.2"
+        );
         let (reference, _) = render_sequence(64, 64, true, |_| {}, &draws);
         assert_identical(&tiled, &reference);
     }
@@ -20336,7 +22573,12 @@ void main() {
         st.depth = depth_state();
         let front = untested_fullscreen(-0.6, [1.0, 0.0, 0.0, 1.0]); // window 0.2
         let over_clear = untested_fullscreen(-0.2, [0.0, 1.0, 0.0, 1.0]); // window 0.4
-        let clear = Rect { x: 0, y: 56, w: 8, h: 8 }; // GL bottom-left: top-down (0, 0)
+        let clear = Rect {
+            x: 0,
+            y: 56,
+            w: 8,
+            h: 8,
+        }; // GL bottom-left: top-down (0, 0)
         let mut t = target(64, 64);
         let mut raster = Rasterizer::new();
         let mut vm = ShaderVm::new();
@@ -20350,10 +22592,17 @@ void main() {
             &mut t,
             &mut vm,
         );
-        assert!(t.tile_hiz_max(0, 0).is_some(), "the front draw must persist a bound");
+        assert!(
+            t.tile_hiz_max(0, 0).is_some(),
+            "the front draw must persist a bound"
+        );
         // Raise one 8x8 corner to 0.5; the tile's old 0.2 bound is now wrong.
         t.clear_depth(0.5, true, Some(clear));
-        assert_eq!(t.tile_hiz_max(0, 0), None, "a scissored clear must drop the bound");
+        assert_eq!(
+            t.tile_hiz_max(0, 0),
+            None,
+            "a scissored clear must drop the bound"
+        );
         raster.draw_primitives(
             PrimitiveMode::Triangles,
             &over_clear,
@@ -20364,7 +22613,11 @@ void main() {
             &mut t,
             &mut vm,
         );
-        assert_eq!(pixel(&t, 4, 4), [0, 255, 0, 255], "the draw must fill the cleared corner");
+        assert_eq!(
+            pixel(&t, 4, 4),
+            [0, 255, 0, 255],
+            "the draw must fill the cleared corner"
+        );
         // Reference: the same clear between draws on the per-pixel path.
         let mut reference = target(64, 64);
         let mut untiled = Rasterizer::new();
@@ -20403,7 +22656,10 @@ varying vec2 v_uv;
 void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
 "#;
         let prog = program(VS_UV, FS);
-        assert!(prog.fs.reflection.trivial.is_none(), "the modulated shader is not trivial");
+        assert!(
+            prog.fs.reflection.trivial.is_none(),
+            "the modulated shader is not trivial"
+        );
         assert!(
             recognize_fast_kernel(&prog, true, true).is_some_and(NativeFragKernel::writes_color),
             "the test needs a native color kernel"
@@ -20415,7 +22671,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
         let verts = uv_quad();
         let exact = render_with_sampler(&prog, &st, &verts, 64, 64, false, &bound).0;
         let (vrs, pushed) = render_with_sampler(&prog, &st, &verts, 64, 64, true, &bound);
-        assert!(pushed > 0, "the native kernel must still pack coarse VRS quads");
+        assert!(
+            pushed > 0,
+            "the native kernel must still pack coarse VRS quads"
+        );
         assert_vrs_parity(&exact, &vrs, 42.0);
     }
 
@@ -20486,7 +22745,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
                     &mut vm,
                 );
             }
-            (start.elapsed().as_secs_f64() * 1000.0, raster.hiz_tiles_skipped)
+            (
+                start.elapsed().as_secs_f64() * 1000.0,
+                raster.hiz_tiles_skipped,
+            )
         };
         let (baseline, base_skips) = time(false);
         let (persistent, skips) = time(true);
@@ -20498,7 +22760,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
         );
         assert_eq!(base_skips, 0, "the baseline must not skip whole tiles");
         assert!(skips > 0, "the persistent bound must skip whole tiles");
-        assert!(persistent < baseline, "the persistent bound must not be slower");
+        assert!(
+            persistent < baseline,
+            "the persistent bound must not be slower"
+        );
     }
 
     /// Clip-space `x` for the fractional top-left pixel boundary `s` of a `w`-wide target.
@@ -20539,10 +22804,17 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             &mut t,
             &mut vm,
         );
-        assert!(raster.tris.is_empty(), "micro-triangles must not be prepared");
+        assert!(
+            raster.tris.is_empty(),
+            "micro-triangles must not be prepared"
+        );
         for y in 0..8usize {
             for x in 0..8usize {
-                assert_eq!(pixel(&t, x, y), [0, 0, 0, 0], "micro-triangle wrote ({x}, {y})");
+                assert_eq!(
+                    pixel(&t, x, y),
+                    [0, 0, 0, 0],
+                    "micro-triangle wrote ({x}, {y})"
+                );
             }
         }
 
@@ -20565,7 +22837,11 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             &mut t,
             &mut vm,
         );
-        assert_eq!(raster.tris.len(), 1, "centre-covering triangle must be prepared");
+        assert_eq!(
+            raster.tris.len(),
+            1,
+            "centre-covering triangle must be prepared"
+        );
         assert_eq!(pixel(&t, 5, 5), [255, 0, 0, 255]);
         assert_eq!(pixel(&t, 6, 5), [0, 0, 0, 0]);
         assert_eq!(pixel(&t, 5, 6), [0, 0, 0, 0]);
@@ -20627,11 +22903,16 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
         assert!(sorted_raster.sort_active, "back-to-front draw must sort");
         assert!(!reference_raster.sort_active, "disabled sort must skip");
         // The nearest layer (smallest `z`) must come first in the emitted bin order.
-        let order: Vec<usize> = sorted_raster.bin_tris.iter().map(|&tri| tri as usize).collect();
+        let order: Vec<usize> = sorted_raster
+            .bin_tris
+            .iter()
+            .map(|&tri| tri as usize)
+            .collect();
         assert_eq!(order.len(), 16, "full-target triangles land in one tile");
         assert!(
-            order.windows(2).all(|w| zmin(&sorted_raster.tris[w[0]])
-                <= zmin(&sorted_raster.tris[w[1]])),
+            order
+                .windows(2)
+                .all(|w| zmin(&sorted_raster.tris[w[0]]) <= zmin(&sorted_raster.tris[w[1]])),
             "sorted triangles must be nearest-first"
         );
         assert!(zmin(&sorted_raster.tris[order[0]]) < zmin(&sorted_raster.tris[order[15]]));
@@ -20739,7 +23020,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             expected.sort_by(|&a, &b| {
                 zmin(&raster.tris[a as usize]).total_cmp(&zmin(&raster.tris[b as usize]))
             });
-            assert_eq!(order, expected, "stable sort must preserve draw order for equal z_min");
+            assert_eq!(
+                order, expected,
+                "stable sort must preserve draw order for equal z_min"
+            );
         }
     }
 
@@ -20767,7 +23051,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             &mut t,
             &mut vm,
         );
-        assert!(raster.solid_path_tiles > 0, "depth-free solid fill must use the solid path");
+        assert!(
+            raster.solid_path_tiles > 0,
+            "depth-free solid fill must use the solid path"
+        );
         assert_eq!(pixel(&t, 4, 4), [255, 0, 0, 255]);
         t.materialize_depth();
         assert!(
@@ -20793,10 +23080,17 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             &mut t,
             &mut vm,
         );
-        assert_eq!(raster.solid_path_tiles, 0, "a depth-tested draw is not the solid path");
+        assert_eq!(
+            raster.solid_path_tiles, 0,
+            "a depth-tested draw is not the solid path"
+        );
         t.materialize_depth();
         assert!(
-            t.depth.as_ref().unwrap().iter().any(|&z| (z - 0.5).abs() < 1e-6),
+            t.depth
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|&z| (z - 0.5).abs() < 1e-6),
             "DEPTH_TEST on must write depth"
         );
 
@@ -20804,7 +23098,13 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
         let frag_depth = program(VS_BASIC, &fs_frag_depth(0.2, [0.0, 1.0, 0.0, 1.0]));
         let mut t = target(32, 32);
         t.clear_depth(0.75, true, None);
-        draw(PrimitiveMode::Triangles, &fullscreen(0.0), &frag_depth, &st, &mut t);
+        draw(
+            PrimitiveMode::Triangles,
+            &fullscreen(0.0),
+            &frag_depth,
+            &st,
+            &mut t,
+        );
         assert_eq!(pixel(&t, 4, 4), [0, 255, 0, 255]);
         t.materialize_depth();
         assert!(t.depth.as_ref().unwrap().iter().all(|&z| z == 0.75));
@@ -20837,7 +23137,10 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             &mut t,
             &mut vm,
         );
-        assert!(raster.color_rows_loaded > 0, "the near draw loads the rows it writes");
+        assert!(
+            raster.color_rows_loaded > 0,
+            "the near draw loads the rows it writes"
+        );
         let color = t.primary_rgba8().unwrap().to_vec();
         let depth = t.depth.clone().unwrap();
         raster.draw_primitives(
@@ -20850,9 +23153,18 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
             &mut t,
             &mut vm,
         );
-        assert_eq!(raster.color_rows_loaded, 0, "an occluded draw must load no color rows");
-        assert_eq!(raster.cache.loaded_color, 0, "deferred color rows stay unloaded");
-        assert_eq!(raster.store_rows_written, 0, "an occluded draw stores no rows");
+        assert_eq!(
+            raster.color_rows_loaded, 0,
+            "an occluded draw must load no color rows"
+        );
+        assert_eq!(
+            raster.cache.loaded_color, 0,
+            "deferred color rows stay unloaded"
+        );
+        assert_eq!(
+            raster.store_rows_written, 0,
+            "an occluded draw stores no rows"
+        );
         assert_eq!(t.primary_rgba8().unwrap(), color.as_slice());
         assert_eq!(t.depth.as_ref().unwrap(), &depth);
 
@@ -20881,8 +23193,16 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
         assert_eq!(raster.color_rows_loaded, 1, "only the written row loads");
         assert_eq!(raster.cache.loaded_color, 1u32 << 4);
         assert_eq!(pixel(&tiled, 0, 4), [255, 0, 0, 255]);
-        assert_eq!(pixel(&tiled, 8, 4), [51, 102, 153, 255], "neighbor pixel preserved");
-        assert_eq!(pixel(&tiled, 0, 5), [51, 102, 153, 255], "neighbor row preserved");
+        assert_eq!(
+            pixel(&tiled, 8, 4),
+            [51, 102, 153, 255],
+            "neighbor pixel preserved"
+        );
+        assert_eq!(
+            pixel(&tiled, 0, 5),
+            [51, 102, 153, 255],
+            "neighbor row preserved"
+        );
         let (reference, _) = render_sequence(
             32,
             32,
@@ -20923,9 +23243,21 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
         );
         assert_eq!(raster.color_rows_loaded, 1, "the blend loads only its row");
         assert_eq!(raster.cache.loaded_color, 1u32 << 4);
-        assert_eq!(pixel(&tiled, 8, 4), [51, 102, 153, 255], "neighbor pixel preserved");
-        assert_eq!(pixel(&tiled, 0, 5), [51, 102, 153, 255], "neighbor row preserved");
-        assert_ne!(pixel(&tiled, 0, 4), [51, 102, 153, 255], "the blended row changed");
+        assert_eq!(
+            pixel(&tiled, 8, 4),
+            [51, 102, 153, 255],
+            "neighbor pixel preserved"
+        );
+        assert_eq!(
+            pixel(&tiled, 0, 5),
+            [51, 102, 153, 255],
+            "neighbor row preserved"
+        );
+        assert_ne!(
+            pixel(&tiled, 0, 4),
+            [51, 102, 153, 255],
+            "the blended row changed"
+        );
         let (reference, _) = render_sequence(
             32,
             32,
@@ -20970,11 +23302,30 @@ void main() {
             &mut t,
             &mut vm,
         );
-        assert!(raster.discard_full_quads > 0, "surviving full quads take the fast path");
-        assert_eq!(pixel(&t, 5, 26), [0, 0, 0, 0], "partial quad discarded pixel");
-        assert_ne!(pixel(&t, 4, 26), [0, 0, 0, 0], "partial quad surviving pixel");
-        assert_eq!(pixel(&t, 0, 31), [0, 0, 0, 0], "all-discarded quad stays clear");
-        assert_eq!(t.depth.as_ref().unwrap()[31 * 32], 1.0, "discard keeps depth");
+        assert!(
+            raster.discard_full_quads > 0,
+            "surviving full quads take the fast path"
+        );
+        assert_eq!(
+            pixel(&t, 5, 26),
+            [0, 0, 0, 0],
+            "partial quad discarded pixel"
+        );
+        assert_ne!(
+            pixel(&t, 4, 26),
+            [0, 0, 0, 0],
+            "partial quad surviving pixel"
+        );
+        assert_eq!(
+            pixel(&t, 0, 31),
+            [0, 0, 0, 0],
+            "all-discarded quad stays clear"
+        );
+        assert_eq!(
+            t.depth.as_ref().unwrap()[31 * 32],
+            1.0,
+            "discard keeps depth"
+        );
         let (reference, _) = render_sequence(
             32,
             32,
@@ -21053,7 +23404,10 @@ void main() {
         };
         let check = |prog: &CompiledProgram, verts: &[ClipVertex], label: &str| {
             let kernel = recognize_fast_kernel(prog, true, true).expect("discard kernel");
-            assert!(matches!(kernel, NativeFragKernel::Micro(_)), "{label}: {kernel:?}");
+            assert!(
+                matches!(kernel, NativeFragKernel::Micro(_)),
+                "{label}: {kernel:?}"
+            );
             assert!(kernel.uses_discard(), "{label}: expected a discard tape");
             let native = render(prog, verts, false);
             let reference = render(prog, verts, true);
@@ -21072,7 +23426,11 @@ void main() {
             varying(-1.0, 1.0, -0.5, 1.0, &[1.0, 0.25, 0.0, 0.0]),
         ];
         let native = check(&cutout, &cutout_verts, "alpha cutout");
-        assert_eq!(pixel(&native, 4, 16), [0, 0, 0, 0], "left alpha zero must discard");
+        assert_eq!(
+            pixel(&native, 4, 16),
+            [0, 0, 0, 0],
+            "left alpha zero must discard"
+        );
         assert!(pixel(&native, 28, 16)[3] > 128, "right alpha must survive");
         let depth = native.depth.as_ref().expect("depth attachment");
         assert_eq!(depth[16 * 32 + 4], 1.0, "discarded lane keeps clear depth");
@@ -21086,8 +23444,16 @@ void main() {
             varying(-1.0, 3.0, -0.5, 1.0, &[0.0, 1.0, 0.0, 0.0, 2.0, 0.0]),
         ];
         let native = check(&clip, &clip_verts, "clipping");
-        assert_eq!(pixel(&native, 16, 4), [0, 0, 0, 0], "clipped lane must discard");
-        assert_eq!(pixel(&native, 16, 28)[3], 255, "unclipped lane must survive");
+        assert_eq!(
+            pixel(&native, 16, 4),
+            [0, 0, 0, 0],
+            "clipped lane must discard"
+        );
+        assert_eq!(
+            pixel(&native, 16, 28)[3],
+            255,
+            "unclipped lane must survive"
+        );
     }
 
     /// Odd scissor origins clip quads to `tile.x - 1` / `tile.y - 1`, so lazy color-row
@@ -21096,9 +23462,24 @@ void main() {
     fn odd_scissor_origin_depth_and_blend_do_not_panic() {
         let prog = varying_program();
         let scissors = [
-            Rect { x: 1, y: 0, w: 63, h: 64 },
-            Rect { x: 0, y: 1, w: 64, h: 63 },
-            Rect { x: 0, y: 1, w: 64, h: 62 },
+            Rect {
+                x: 1,
+                y: 0,
+                w: 63,
+                h: 64,
+            },
+            Rect {
+                x: 0,
+                y: 1,
+                w: 64,
+                h: 63,
+            },
+            Rect {
+                x: 0,
+                y: 1,
+                w: 64,
+                h: 62,
+            },
         ];
         for scissor in scissors {
             let mut st = state(64, 64);
@@ -21126,15 +23507,28 @@ void main() {
     fn odd_scissor_origin_preserves_neighbor_pixels() {
         let prog = varying_program();
         let mut st = state(64, 64);
-        st.scissor = Some(Rect { x: 1, y: 1, w: 63, h: 63 });
+        st.scissor = Some(Rect {
+            x: 1,
+            y: 1,
+            w: 63,
+            h: 63,
+        });
         st.depth = depth_state();
         let mut t = target(64, 64);
         t.clear_color([1.0, 0.0, 0.0, 1.0], [true; 4], None);
         let verts = translucent_quad(64, 64, (1, 2, 2, 4), -0.5, [0.0, 0.0, 1.0, 1.0]);
         draw(PrimitiveMode::Triangles, &verts, &prog, &st, &mut t);
         assert_eq!(pixel(&t, 1, 3), [0, 0, 255, 255], "blue inside quad");
-        assert_eq!(pixel(&t, 20, 2), [255, 0, 0, 255], "row 2 neighbor must stay red");
-        assert_eq!(pixel(&t, 20, 3), [255, 0, 0, 255], "row 3 neighbor must stay red");
+        assert_eq!(
+            pixel(&t, 20, 2),
+            [255, 0, 0, 255],
+            "row 2 neighbor must stay red"
+        );
+        assert_eq!(
+            pixel(&t, 20, 3),
+            [255, 0, 0, 255],
+            "row 3 neighbor must stay red"
+        );
     }
 
     /// Constant-color varying triangles match the VM and untiled paths, including the
@@ -21349,7 +23743,12 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
                 prog: &prog,
                 state: &st,
             },
-            TestDraw { mode: PrimitiveMode::Triangles, verts: &far, prog: &prog, state: &st },
+            TestDraw {
+                mode: PrimitiveMode::Triangles,
+                verts: &far,
+                prog: &prog,
+                state: &st,
+            },
         ];
         let (reference, _) = render_sequence(64, 64, true, |_| {}, &draws);
         assert_identical(&t, &reference);
@@ -21391,8 +23790,14 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
             if layer == 0 {
                 assert!(raster.store_rows_written > 0, "first layer must draw");
             } else {
-                assert_eq!(raster.store_rows_written, 0, "layer {layer} must store no rows");
-                assert_eq!(raster.hiz_tiles_skipped, 6, "layer {layer} must skip every tile");
+                assert_eq!(
+                    raster.store_rows_written, 0,
+                    "layer {layer} must store no rows"
+                );
+                assert_eq!(
+                    raster.hiz_tiles_skipped, 6,
+                    "layer {layer} must skip every tile"
+                );
             }
         }
         assert_eq!(pixel(&t, 48, 32), [64, 128, 191, 255]);
@@ -21437,7 +23842,11 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
             }],
         );
         assert_identical(&fast, &untiled);
-        assert_ne!(pixel(&fast, 4, 10), pixel(&fast, 58, 4), "varying color must stay gradient");
+        assert_ne!(
+            pixel(&fast, 4, 10),
+            pixel(&fast, 58, 4),
+            "varying color must stay gradient"
+        );
 
         let mut flat = colored_quad([1.0, 0.0, 0.0, 0.25]);
         for v in &mut flat {
@@ -21490,12 +23899,7 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
     }
 
     /// Scalar reference for one 2x2 VRS quad centre, matching the pre-staging formula.
-    fn vrs_scalar_center(
-        tri: &PreparedTri,
-        w1: Lane4,
-        w2: Lane4,
-        src: &[f32],
-    ) -> (Vec<f32>, f32) {
+    fn vrs_scalar_center(tri: &PreparedTri, w1: Lane4, w2: Lane4, src: &[f32]) -> (Vec<f32>, f32) {
         let w1s = w1.to_f32s();
         let w2s = w2.to_f32s();
         let c1 = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
@@ -21522,15 +23926,18 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
         if want.is_nan() {
             assert!(got.is_nan(), "{what}: got {got}, want NaN");
         } else {
-            assert_eq!(got.to_bits(), want.to_bits(), "{what}: got {got}, want {want}");
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{what}: got {got}, want {want}"
+            );
         }
     }
 
     fn fill_vrs_sentinel(raster: &mut Raster<'_>, vary_stride: usize) {
         for v in 0..vary_stride {
             for slot in 0..QUADS_PER_BATCH {
-                raster.batch.fs_in[v].0[slot] =
-                    Lane4::from_f32s(100.0, 101.0, 102.0, 103.0);
+                raster.batch.fs_in[v].0[slot] = Lane4::from_f32s(100.0, 101.0, 102.0, 103.0);
             }
         }
         for slot in 0..QUADS_PER_BATCH {
@@ -21547,14 +23954,24 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
         let mut vm = ShaderVm::new();
         let mut hiz = HizState::default();
         let mut consts = VrsConsts::default();
-        let mut tile = Rect { x: 0, y: 0, w: 32, h: 32 };
+        let mut tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
         let samplers = NullSampler;
         let mut ctx = Box::new(DrawCtx {
             program: &prog,
             fs_uniforms: &[],
             samplers: &samplers,
             state: &st,
-            clip: Rect { x: 0, y: 0, w: 32, h: 32 },
+            clip: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
             height: 32.0,
             vary_stride,
             flat_mask: 0,
@@ -21611,8 +24028,7 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
         for n in [1usize, 2, 3, 4, 5, 16] {
             with_vrs_raster(&vary, stride, |raster| {
                 fill_vrs_sentinel(raster, stride);
-                let mut exp_v =
-                    vec![[[100.0f32, 101.0, 102.0, 103.0]; QUADS_PER_BATCH]; stride];
+                let mut exp_v = vec![[[100.0f32, 101.0, 102.0, 103.0]; QUADS_PER_BATCH]; stride];
                 let mut exp_depth = [[-7.0f32, -8.0, -9.0, -10.0]; QUADS_PER_BATCH];
                 for i in 0..n {
                     let (w1, w2) = ws(i);
@@ -21703,17 +24119,7 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
                             0.85 + k * 0.02,
                         );
                         let z = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
-                        raster.push_vrs_quad(
-                            tri,
-                            q as i32 * 2,
-                            0,
-                            0xF,
-                            0xF,
-                            w1,
-                            w2,
-                            z,
-                            src,
-                        );
+                        raster.push_vrs_quad(tri, q as i32 * 2, 0, 0xF, 0xF, w1, w2, z, src);
                         let (vals, zc) = vrs_scalar_center(tri, w1, w2, src);
                         let slot = (q >> 2) & QUAD_MASK;
                         let lane = q & 3;
@@ -21753,8 +24159,14 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
         let src = [0.4f32, 0.7, -0.5];
         let vary = src;
         let cases = [
-            ("non_positive", vrs_test_tri([0.0, -1.0, -2.0], [-0.2, 0.3, 0.4])),
-            ("crosses_zero", vrs_test_tri([0.5, -1.0, 0.75], [0.1, -0.4, 0.2])),
+            (
+                "non_positive",
+                vrs_test_tri([0.0, -1.0, -2.0], [-0.2, 0.3, 0.4]),
+            ),
+            (
+                "crosses_zero",
+                vrs_test_tri([0.5, -1.0, 0.75], [0.1, -0.4, 0.2]),
+            ),
             ("nan", vrs_test_tri([f32::NAN, 0.5, 1.0], [0.0, 0.5, -0.5])),
         ];
         for (name, tri) in cases {
@@ -21847,12 +24259,18 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
             ("keep_alpha", src_alpha_keep_alpha_blend()),
             ("premult", premult_blend()),
             ("one_one", one_one_blend()),
-            ("src_alpha_one", src_alpha_one_blend(SrcAlphaOneAlpha::SrcAlpha)),
+            (
+                "src_alpha_one",
+                src_alpha_one_blend(SrcAlphaOneAlpha::SrcAlpha),
+            ),
             (
                 "src_alpha_one_alpha_one",
                 src_alpha_one_blend(SrcAlphaOneAlpha::One),
             ),
-            ("src_alpha_one_keep", src_alpha_one_blend(SrcAlphaOneAlpha::Keep)),
+            (
+                "src_alpha_one_keep",
+                src_alpha_one_blend(SrcAlphaOneAlpha::Keep),
+            ),
             (
                 "reverse_subtract",
                 BlendState {
@@ -21940,7 +24358,11 @@ void main() { gl_FragColor = vec4(v_rgb, 0.5); }
                     ((x * 17 + y * 29) % 256) as u8,
                     ((x * x * 7 + y * 13) % 256) as u8,
                     ((x * 3 + y * y * 5) % 256) as u8,
-                    if alpha_ramp { ((x * 7 + y * 5) % 256) as u8 } else { 255 },
+                    if alpha_ramp {
+                        ((x * 7 + y * 5) % 256) as u8
+                    } else {
+                        255
+                    },
                 ]);
             }
         }
@@ -22008,7 +24430,11 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
             Some(TrivialFragment::Sampled2D { .. })
         ));
         let tex = sampled_pot_texture(32, 32, true);
-        let wraps = [WrapMode::ClampToEdge, WrapMode::Repeat, WrapMode::MirroredRepeat];
+        let wraps = [
+            WrapMode::ClampToEdge,
+            WrapMode::Repeat,
+            WrapMode::MirroredRepeat,
+        ];
         for &wrap in &wraps {
             for force_alpha in [false, true] {
                 let mut bound = BoundSamplers::new();
@@ -22018,15 +24444,25 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
                     ..SamplerState::default()
                 };
                 assert!(bound.bind(0, &tex, sampler));
-                assert!(bound.fast_2d_unit(0).is_some(), "POT linear unit must resolve");
+                assert!(
+                    bound.fast_2d_unit(0).is_some(),
+                    "POT linear unit must resolve"
+                );
                 let scalar = ScalarSampler(&bound);
-                assert!(scalar.fast_2d_unit(0).is_none(), "scalar wrapper must hide the unit");
+                assert!(
+                    scalar.fast_2d_unit(0).is_none(),
+                    "scalar wrapper must hide the unit"
+                );
 
                 // Huge triangle covering the whole target, so every tile is interior.
                 let cover = |x: f32, y: f32, z: f32, w: f32| {
                     varying(x, y, z, w, &[x * 0.5 + 0.5, (1.0 - y) * 0.5])
                 };
-                let affine_verts = [cover(-3.0, 3.0, 0.0, 1.0), cover(7.0, 3.0, 0.0, 1.0), cover(-3.0, -7.0, 0.0, 1.0)];
+                let affine_verts = [
+                    cover(-3.0, 3.0, 0.0, 1.0),
+                    cover(7.0, 3.0, 0.0, 1.0),
+                    cover(-3.0, -7.0, 0.0, 1.0),
+                ];
                 let mut st = state(64, 64);
                 st.force_opaque_alpha = force_alpha;
                 let fast = render_sampled_opaque(&prog, &st, &affine_verts, &bound, 64, 64);
@@ -22047,7 +24483,12 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
                 // Odd scissor origin plus a diagonal quad exercises partial edge quads.
                 let mut st = state(70, 50);
                 st.force_opaque_alpha = force_alpha;
-                st.scissor = Some(Rect { x: 1, y: 1, w: 69, h: 49 });
+                st.scissor = Some(Rect {
+                    x: 1,
+                    y: 1,
+                    w: 69,
+                    h: 49,
+                });
                 let quad = [
                     varying(-1.0, -1.0, 0.0, 1.0, &[0.0, 1.0]),
                     varying(1.0, -1.0, 0.0, 1.0, &[1.0, 1.0]),
@@ -22069,7 +24510,9 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
                     let pa = a.primary_rgba8().unwrap();
                     let pb = b.primary_rgba8().unwrap();
                     assert!(
-                        pa.chunks_exact(4).zip(pb.chunks_exact(4)).any(|(x, y)| x[3] != y[3]),
+                        pa.chunks_exact(4)
+                            .zip(pb.chunks_exact(4))
+                            .any(|(x, y)| x[3] != y[3]),
                         "force_opaque_alpha must affect sampled alpha"
                     );
                 }
@@ -22081,7 +24524,15 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
     /// for bit across POT sizes, wraps, odd tile rects, partial coverage, and forced alpha.
     #[test]
     fn sampled_opaque_packed_strip_and_batch_match_sample_into_pack() {
-        let sizes = [(1u32, 1u32), (2, 2), (4, 4), (8, 4), (4, 8), (16, 16), (32, 32)];
+        let sizes = [
+            (1u32, 1u32),
+            (2, 2),
+            (4, 4),
+            (8, 4),
+            (4, 8),
+            (16, 16),
+            (32, 32),
+        ];
         let wraps = [
             (WrapMode::Repeat, WrapMode::Repeat),
             (WrapMode::ClampToEdge, WrapMode::Repeat),
@@ -22107,8 +24558,18 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
             );
         }
         let tiles = [
-            Rect { x: 1, y: 3, w: 32, h: 32 },
-            Rect { x: 2, y: 2, w: 32, h: 32 },
+            Rect {
+                x: 1,
+                y: 3,
+                w: 32,
+                h: 32,
+            },
+            Rect {
+                x: 2,
+                y: 2,
+                w: 32,
+                h: 32,
+            },
         ];
         let strip_pos = [(2, 4), (26, 32)];
         let mut checked = 0usize;
@@ -22116,7 +24577,11 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
             let tex = sampled_pot_texture(w, h, true);
             for &(wrap_s, wrap_t) in &wraps {
                 let mut bound = BoundSamplers::new();
-                let sampler = SamplerState { wrap_s, wrap_t, ..SamplerState::default() };
+                let sampler = SamplerState {
+                    wrap_s,
+                    wrap_t,
+                    ..SamplerState::default()
+                };
                 assert!(bound.bind(0, &tex, sampler));
                 let unit = bound.fast_2d_unit(0).expect("POT linear unit");
                 let mirrored = matches!(wrap_s, WrapMode::MirroredRepeat)
@@ -22172,16 +24637,8 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
                         for n in 1..=4usize {
                             let mut got = TileCache::default();
                             let rows = write_sampled_quad_batch(
-                                &mut got,
-                                tile,
-                                unit,
-                                &u_buf,
-                                &v_buf,
-                                &qx_buf,
-                                &qy_buf,
-                                &cov_buf,
-                                n,
-                                alpha_byte,
+                                &mut got, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf,
+                                n, alpha_byte,
                             );
                             let mut want = TileCache::default();
                             let mut want_rows = 0u32;
@@ -22189,7 +24646,11 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
                                 Lane16([Lane4::all_ones(); 4])
                             } else {
                                 Lane16(core::array::from_fn(|q| {
-                                    if q < n { Lane4::all_ones() } else { Lane4::zero() }
+                                    if q < n {
+                                        Lane4::all_ones()
+                                    } else {
+                                        Lane4::zero()
+                                    }
                                 }))
                             };
                             let mut rgba = [Lane16::zero(); 4];
@@ -22255,7 +24716,12 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
         let unit = bound.fast_2d_unit(0).expect("POT linear unit");
         let huge_u = [Lane4::splat_f32(1e30); 4];
         let huge_v = [Lane4::splat_f32(0.5); 4];
-        let tile = Rect { x: 0, y: 0, w: 32, h: 32 };
+        let tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
         let mut probe = [[0u8; 4]; 16];
         assert!(!unit.sample_u8_packed_4quads(
             &Lane16(huge_u),
@@ -22271,12 +24737,8 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
         let active = Lane16([Lane4::all_ones(); 4]);
         unit.sample_into(&Lane16(huge_u), &Lane16(huge_v), &active, &mut rgba);
         for q in 0..4 {
-            let [p0, p1, p2, p3] = pack_rgba8_quad(
-                rgba[0].0[q],
-                rgba[1].0[q],
-                rgba[2].0[q],
-                rgba[3].0[q],
-            );
+            let [p0, p1, p2, p3] =
+                pack_rgba8_quad(rgba[0].0[q], rgba[1].0[q], rgba[2].0[q], rgba[3].0[q]);
             let at = 2 * q;
             want.color[at] = [p0[0], p0[1], p0[2], p0[3] | 0xFF];
             want.color[at + 1] = [p1[0], p1[1], p1[2], p1[3] | 0xFF];
@@ -22292,7 +24754,11 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
     fn sampled_opaque_packed_render_matches_scalar_across_pot_sizes() {
         let prog = program(VS_SAMPLED_UV, FS_SAMPLED_UV);
         let sizes = [(1u32, 1u32), (2, 4), (4, 2), (8, 8), (16, 4)];
-        let wraps = [WrapMode::ClampToEdge, WrapMode::Repeat, WrapMode::MirroredRepeat];
+        let wraps = [
+            WrapMode::ClampToEdge,
+            WrapMode::Repeat,
+            WrapMode::MirroredRepeat,
+        ];
         let quad = [
             varying(-1.0, -1.0, 0.0, 1.0, &[-0.25, 1.25]),
             varying(1.0, -1.0, 0.0, 1.0, &[1.25, 1.25]),
@@ -22305,13 +24771,22 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
             let tex = sampled_pot_texture(w, h, true);
             for &wrap in &wraps {
                 let mut bound = BoundSamplers::new();
-                let sampler = SamplerState { wrap_s: wrap, wrap_t: wrap, ..SamplerState::default() };
+                let sampler = SamplerState {
+                    wrap_s: wrap,
+                    wrap_t: wrap,
+                    ..SamplerState::default()
+                };
                 assert!(bound.bind(0, &tex, sampler));
                 let scalar = ScalarSampler(&bound);
                 for force_alpha in [false, true] {
                     let mut st = state(37, 29);
                     st.force_opaque_alpha = force_alpha;
-                    st.scissor = Some(Rect { x: 1, y: 1, w: 35, h: 27 });
+                    st.scissor = Some(Rect {
+                        x: 1,
+                        y: 1,
+                        w: 35,
+                        h: 27,
+                    });
                     let fast = render_sampled_opaque(&prog, &st, &quad, &bound, 37, 29);
                     let slow = render_sampled_opaque(&prog, &st, &quad, &scalar, 37, 29);
                     assert_identical(&fast, &slow);
@@ -22389,7 +24864,10 @@ void main() { v_depth = a_depth; gl_Position = vec4(a_pos, 0.0, 1.0); }
             ..DepthState::default()
         };
         let verts = fullscreen(0.6);
-        let render = |prog: &CompiledProgram, st: &DrawState, verts: &[ClipVertex], init_d: f32,
+        let render = |prog: &CompiledProgram,
+                      st: &DrawState,
+                      verts: &[ClipVertex],
+                      init_d: f32,
                       init_c: [f32; 4]| {
             let fast = render_frag_depth_draw(prog, st, verts, 8, 8, init_d, init_c, false);
             let slow = render_frag_depth_draw(prog, st, verts, 8, 8, init_d, init_c, true);
@@ -22462,7 +24940,11 @@ void main() {
             ..StencilFace::default()
         };
         let mut stencil_st = st;
-        stencil_st.stencil = StencilState { enabled: true, front: face, back: face };
+        stencil_st.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
         let fast = render(&green, &stencil_st, &verts, 0.9, init_color);
         assert_eq!(pixel(&fast, 4, 4), [0, 255, 0, 255]);
         assert_eq!(fast.stencil.as_ref().unwrap()[4 * 8 + 4], 0x33);
@@ -22475,7 +24957,12 @@ void main() {
         force_opaque_alpha: bool,
     ) -> DrawState {
         let mut st = state(32, 32);
-        st.depth = DepthState { test_enabled: true, write_mask, func, ..DepthState::default() };
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask,
+            func,
+            ..DepthState::default()
+        };
         st.color_mask = color_mask;
         st.force_opaque_alpha = force_opaque_alpha;
         st
@@ -22496,10 +24983,8 @@ void main() {
         batch.depth[0] = Lane4::from_f32s(0.4, 0.6, 0.2, 0.95);
         batch.depth[1] = Lane4::from_f32s(0.3, 0.5, 0.7, 0.1);
         let slot = frag_out::DEPTH as usize;
-        batch.outs[slot / 4][slot % 4].0[0] =
-            Lane4::from_f32s(0.2, 0.9, f32::NAN, -2.0);
-        batch.outs[slot / 4][slot % 4].0[1] =
-            Lane4::from_f32s(4.0, f32::INFINITY, 0.25, 0.85);
+        batch.outs[slot / 4][slot % 4].0[0] = Lane4::from_f32s(0.2, 0.9, f32::NAN, -2.0);
+        batch.outs[slot / 4][slot % 4].0[1] = Lane4::from_f32s(4.0, f32::INFINITY, 0.25, 0.85);
         batch.outs[0][0].0[0] = Lane4::from_f32s(1.0, 0.5, 0.25, 0.75);
         batch.outs[0][1].0[0] = Lane4::from_f32s(0.0, 0.25, 0.5, 0.75);
         batch.outs[0][2].0[0] = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
@@ -22512,11 +24997,7 @@ void main() {
 
     type CachedFlushOut = (Vec<[u8; 4]>, Vec<f32>, Vec<u8>, u32, u32, u32);
 
-    fn run_cached_frag_depth(
-        st: &DrawState,
-        force_scalar: bool,
-        alive: u32,
-    ) -> CachedFlushOut {
+    fn run_cached_frag_depth(st: &DrawState, force_scalar: bool, alive: u32) -> CachedFlushOut {
         let prog = red();
         let mut t = target(32, 32);
         let mut batch = Box::new(Batch::default());
@@ -22527,7 +25008,12 @@ void main() {
         let mut vm = ShaderVm::new();
         let mut hiz = HizState::default();
         let mut consts = VrsConsts::default();
-        let mut tile = Rect { x: 0, y: 0, w: 32, h: 32 };
+        let mut tile = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
         let samplers = NullSampler;
         {
             let mut ctx = Box::new(DrawCtx {
@@ -22535,7 +25021,12 @@ void main() {
                 fs_uniforms: &[],
                 samplers: &samplers,
                 state: st,
-                clip: Rect { x: 0, y: 0, w: 32, h: 32 },
+                clip: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                },
                 height: 32.0,
                 vary_stride: 0,
                 flat_mask: 0,
@@ -22592,13 +25083,29 @@ void main() {
             (CompareFunc::Less, true, [true; 4], false, 0xFF),
             (CompareFunc::Lequal, true, [true; 4], false, 0x0F),
             (CompareFunc::Less, false, [true; 4], false, 0xFF),
-            (CompareFunc::Less, true, [true, false, true, false], false, 0xFF),
-            (CompareFunc::Lequal, true, [false, false, false, false], true, 0xFF),
-            (CompareFunc::Less, true, [true, true, false, true], true, 0x35),
+            (
+                CompareFunc::Less,
+                true,
+                [true, false, true, false],
+                false,
+                0xFF,
+            ),
+            (
+                CompareFunc::Lequal,
+                true,
+                [false, false, false, false],
+                true,
+                0xFF,
+            ),
+            (
+                CompareFunc::Less,
+                true,
+                [true, true, false, true],
+                true,
+                0x35,
+            ),
         ];
-        for (i, &(func, write_mask, color_mask, force_alpha, alive)) in
-            cases.iter().enumerate()
-        {
+        for (i, &(func, write_mask, color_mask, force_alpha, alive)) in cases.iter().enumerate() {
             let st = cached_frag_depth_state(func, write_mask, color_mask, force_alpha);
             let fast = run_cached_frag_depth(&st, false, alive);
             let slow = run_cached_frag_depth(&st, true, alive);
@@ -22613,12 +25120,279 @@ void main() {
             ..StencilFace::default()
         };
         let mut st = cached_frag_depth_state(CompareFunc::Less, true, [true; 4], false);
-        st.stencil = StencilState { enabled: true, front: face, back: face };
+        st.stencil = StencilState {
+            enabled: true,
+            front: face,
+            back: face,
+        };
         let fast = run_cached_frag_depth(&st, false, 0xFF);
         let slow = run_cached_frag_depth(&st, true, 0xFF);
         assert_eq!(fast, slow, "stencil fallback must match scalar");
         assert_eq!(fast.2[0], 0x3C, "stencil zpass must still run");
-        assert_eq!(fast.2[1], 0, "a failing depth lane must not write stencil zpass");
+        assert_eq!(
+            fast.2[1], 0,
+            "a failing depth lane must not write stencil zpass"
+        );
         assert_eq!(fast.5 & 1, 1, "stencil row must be marked dirty");
+    }
+
+    /// Equal-depth prepass shading with `depthMask(false)` must match the generic path bit
+    /// for bit, and the balanced VRS packing must keep per-pixel depth and silhouette.
+    #[test]
+    fn equal_depth_write_false_matches_generic_and_vrs() {
+        let (w, h) = (64u32, 64u32);
+        let clear = [0.05, 0.15, 0.25, 1.0];
+        let prog = alpha_program(false);
+        let prepass_verts = translucent_quad(w, h, (0, 0, 64, 64), -0.5, [0.0, 0.0, 0.0, 1.0]);
+        let mut prepass = state(w, h);
+        prepass.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        prepass.color_mask = [false; 4];
+        let mut equal_verts = Vec::new();
+        equal_verts.extend_from_slice(&translucent_quad(
+            w,
+            h,
+            (4, 4, 52, 48),
+            -0.5,
+            [0.8, 0.2, 0.1, 1.0],
+        ));
+        equal_verts.extend_from_slice(&translucent_quad(
+            w,
+            h,
+            (20, 10, 60, 58),
+            -0.5,
+            [0.1, 0.7, 0.3, 1.0],
+        ));
+        // A far quad must fail the EQUAL test everywhere.
+        equal_verts.extend_from_slice(&translucent_quad(
+            w,
+            h,
+            (0, 0, 64, 64),
+            0.0,
+            [0.9, 0.9, 0.9, 1.0],
+        ));
+        let mut equal = state(w, h);
+        equal.depth = DepthState {
+            test_enabled: true,
+            write_mask: false,
+            func: CompareFunc::Equal,
+            ..DepthState::default()
+        };
+
+        let mut fast = target(w, h);
+        fast.clear_color(clear, [true; 4], None);
+        draw(
+            PrimitiveMode::Triangles,
+            &prepass_verts,
+            &prog,
+            &prepass,
+            &mut fast,
+        );
+        draw(
+            PrimitiveMode::Triangles,
+            &equal_verts,
+            &prog,
+            &equal,
+            &mut fast,
+        );
+
+        let mut reference = target(w, h);
+        reference.clear_color(clear, [true; 4], None);
+        draw(
+            PrimitiveMode::Triangles,
+            &prepass_verts,
+            &prog,
+            &prepass,
+            &mut reference,
+        );
+        draw(
+            PrimitiveMode::Triangles,
+            &equal_verts,
+            &prog,
+            &generic_state(equal),
+            &mut reference,
+        );
+        assert_identical(&fast, &reference);
+
+        let mut vrs = target(w, h);
+        vrs.clear_color(clear, [true; 4], None);
+        draw(
+            PrimitiveMode::Triangles,
+            &prepass_verts,
+            &prog,
+            &prepass,
+            &mut vrs,
+        );
+        let mut raster = Rasterizer::new();
+        raster.set_vrs_2x2(true);
+        let mut vm = ShaderVm::new();
+        raster.draw_primitives(
+            PrimitiveMode::Triangles,
+            &equal_verts,
+            &prog,
+            &[],
+            &NullSampler,
+            &equal,
+            &mut vrs,
+            &mut vm,
+        );
+        assert!(
+            raster.vrs_quads_pushed > 0,
+            "Equal VRS must queue quad centres"
+        );
+        assert_vrs_parity(&fast, &vrs, 34.0);
+    }
+
+    /// Depth-only draws must skip shading and write the same depth as the generic path for
+    /// both a masked color target and a depth-only FBO, leaving color untouched.
+    #[test]
+    fn depth_only_fast_path_matches_generic_and_leaves_color_untouched() {
+        let (w, h) = (48u32, 40u32);
+        let clear = [0.2, 0.3, 0.4, 1.0];
+        let prog = alpha_program(false);
+        let verts = blend_cases(w, h, [0.8, 0.1, 0.2, 0.5], [0.1, 0.6, 0.9, 0.4]);
+
+        let mut masked = state(w, h);
+        masked.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        masked.color_mask = [false; 4];
+        let mut fast = target(w, h);
+        fast.clear_color(clear, [true; 4], None);
+        let mut reference = target(w, h);
+        reference.clear_color(clear, [true; 4], None);
+        let mut untouched = target(w, h);
+        untouched.clear_color(clear, [true; 4], None);
+        draw(PrimitiveMode::Triangles, &verts, &prog, &masked, &mut fast);
+        draw(
+            PrimitiveMode::Triangles,
+            &verts,
+            &prog,
+            &generic_state(masked),
+            &mut reference,
+        );
+        assert_identical(&fast, &reference);
+        assert_eq!(fast.primary_rgba8(), untouched.primary_rgba8());
+        assert!(fast.depth.as_ref().unwrap().iter().any(|z| *z < 1.0));
+
+        let mut depth_only = state(w, h);
+        depth_only.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Lequal,
+            ..DepthState::default()
+        };
+        let mut fast = RenderTarget::with_colors(w, h, &[], true, false).expect("depth target");
+        let mut reference =
+            RenderTarget::with_colors(w, h, &[], true, false).expect("depth target");
+        draw(
+            PrimitiveMode::Triangles,
+            &verts,
+            &prog,
+            &depth_only,
+            &mut fast,
+        );
+        draw(
+            PrimitiveMode::Triangles,
+            &verts,
+            &prog,
+            &generic_state(depth_only),
+            &mut reference,
+        );
+        assert_identical(&fast, &reference);
+        assert!(fast.depth.as_ref().unwrap().iter().any(|z| *z < 1.0));
+    }
+
+    /// The canvas blend families routed through the 4-wide cached SIMD path must stay
+    /// bit-identical to the scalar `blend_rgba` general path, including forced alpha.
+    #[test]
+    fn simd_canvas_blend_modes_match_scalar_reference() {
+        let (w, h) = (70u32, 50u32);
+        let clear = [0.08, 0.08, 0.12, 1.0];
+        let verts = blend_cases(w, h, [0.8, 0.1, 0.2, 0.5], [0.1, 0.6, 0.9, 0.4]);
+        let prog = alpha_program(false);
+        let modes = [
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::One,
+                eq_rgb: BlendEquation::Subtract,
+                eq_alpha: BlendEquation::Add,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::One,
+                eq_rgb: BlendEquation::ReverseSubtract,
+                eq_alpha: BlendEquation::Add,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::ConstantAlpha,
+                dst_rgb: BlendFactor::OneMinusConstantAlpha,
+                src_alpha: BlendFactor::ConstantAlpha,
+                dst_alpha: BlendFactor::OneMinusConstantAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::Add,
+                constant_color: [0.65, 0.35, 0.85, 0.55],
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::SrcColor,
+                dst_rgb: BlendFactor::OneMinusSrcColor,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::Subtract,
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::ConstantColor,
+                dst_rgb: BlendFactor::One,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusConstantAlpha,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::ReverseSubtract,
+                constant_color: [0.3, 0.7, 0.5, 0.4],
+                ..BlendState::default()
+            },
+            BlendState {
+                enabled: true,
+                src_rgb: BlendFactor::One,
+                dst_rgb: BlendFactor::OneMinusSrcColor,
+                src_alpha: BlendFactor::One,
+                dst_alpha: BlendFactor::OneMinusSrcColor,
+                eq_rgb: BlendEquation::Add,
+                eq_alpha: BlendEquation::Add,
+                ..BlendState::default()
+            },
+        ];
+        for blend in modes {
+            for force in [false, true] {
+                let mut st = state(w, h);
+                st.blend = blend;
+                st.force_opaque_alpha = force;
+                assert_ne!(blend_fast_kind(&st, true, 1, true), BlendFastKind::None);
+                let fast = render_blended(&prog, &st, &verts, w, h, clear);
+                let reference = render_blended(&prog, &generic_state(st), &verts, w, h, clear);
+                assert_pixels_close(&fast, &reference, 0);
+                assert_eq!(fast.depth, reference.depth);
+            }
+        }
     }
 }
