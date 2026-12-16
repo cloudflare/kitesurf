@@ -25,12 +25,12 @@ pub(super) fn sample_2d_packed(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_sampled_quad_batch_fallback(
+fn write_sampled_quad_batch_fallback(
     cache: &mut TileCache,
     tile: Rect,
-    unit: Fast2DUnit<'_>,
-    u_buf: &[Lane4; 4],
-    v_buf: &[Lane4; 4],
+    unit: &Fast2DUnit<'_>,
+    u_buf: &Lane16,
+    v_buf: &Lane16,
     qx_buf: &[i32; 4],
     qy_buf: &[i32; 4],
     cov_buf: &[u32; 4],
@@ -48,10 +48,8 @@ pub(super) fn write_sampled_quad_batch_fallback(
             }
         }))
     };
-    let u16 = Lane16(*u_buf);
-    let v16 = Lane16(*v_buf);
     let mut rgba = [Lane16::zero(); 4];
-    unit.sample_into(&u16, &v16, &active, &mut rgba);
+    unit.sample_into(u_buf, v_buf, &active, &mut rgba);
     let mut rows = 0u32;
     for q in 0..n {
         let [p0, p1, p2, p3] =
@@ -91,23 +89,21 @@ pub(super) fn write_sampled_quad_batch_fallback(
 /// The packed kernel returns interleaved RGBA8 quads directly, with no f32 pack pass.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_sampled_quad_batch(
+fn write_sampled_quad_batch_into(
     cache: &mut TileCache,
     tile: Rect,
-    unit: Fast2DUnit<'_>,
-    u_buf: &[Lane4; 4],
-    v_buf: &[Lane4; 4],
+    unit: &Fast2DUnit<'_>,
+    u_buf: &Lane16,
+    v_buf: &Lane16,
     qx_buf: &[i32; 4],
     qy_buf: &[i32; 4],
     cov_buf: &[u32; 4],
+    px: &mut [[u8; 4]; 16],
     n: usize,
     alpha_byte: u8,
 ) -> u32 {
-    let u16 = Lane16(*u_buf);
-    let v16 = Lane16(*v_buf);
     let qm = ((1u16 << n.min(QUADS_PER_BATCH)) - 1) as u8;
-    let mut px = [[0u8; 4]; 16];
-    if !unit.sample_u8_packed_4quads(&u16, &v16, qm, alpha_byte, &mut px) {
+    if !unit.sample_u8_packed_4quads(u_buf, v_buf, qm, alpha_byte, px) {
         return write_sampled_quad_batch_fallback(
             cache, tile, unit, u_buf, v_buf, qx_buf, qy_buf, cov_buf, n, alpha_byte,
         );
@@ -142,25 +138,47 @@ pub(super) fn write_sampled_quad_batch(
     rows
 }
 
-/// Cold sampled-strip fallback for mirrored wraps or UVs past the packed kernel range.
-#[cold]
-#[inline(never)]
+/// Test-only entry preserving the `[Lane4; 4]` buffer signature used by unit tests.
+#[cfg(test)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_sampled_quad_strip_fallback(
+pub(super) fn write_sampled_quad_batch(
     cache: &mut TileCache,
     tile: Rect,
     unit: Fast2DUnit<'_>,
     u_buf: &[Lane4; 4],
     v_buf: &[Lane4; 4],
+    qx_buf: &[i32; 4],
+    qy_buf: &[i32; 4],
+    cov_buf: &[u32; 4],
+    n: usize,
+    alpha_byte: u8,
+) -> u32 {
+    let u16 = Lane16(*u_buf);
+    let v16 = Lane16(*v_buf);
+    let mut px = [[0u8; 4]; 16];
+    write_sampled_quad_batch_into(
+        cache, tile, &unit, &u16, &v16, qx_buf, qy_buf, cov_buf, &mut px, n, alpha_byte,
+    )
+}
+
+/// Cold sampled-strip fallback for mirrored wraps or UVs past the packed kernel range.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_sampled_quad_strip_fallback(
+    cache: &mut TileCache,
+    tile: Rect,
+    unit: &Fast2DUnit<'_>,
+    u_buf: &Lane16,
+    v_buf: &Lane16,
     qx: i32,
     qy: i32,
     alpha_byte: u8,
 ) {
     let active = Lane16([Lane4::all_ones(); 4]);
-    let u16 = Lane16(*u_buf);
-    let v16 = Lane16(*v_buf);
     let mut rgba = [Lane16::zero(); 4];
-    unit.sample_into(&u16, &v16, &active, &mut rgba);
+    unit.sample_into(u_buf, v_buf, &active, &mut rgba);
     let ly = (qy - tile.y) as usize;
     let lx = (qx - tile.x) as usize;
     let base = ly * TILE_STRIDE + lx;
@@ -182,9 +200,84 @@ pub(super) fn write_sampled_quad_strip_fallback(
     }
 }
 
+/// Splits the 4 interleaved quad results into the 8-pixel top and bottom rows of the
+/// tile cache. On wasm each quad is one 16-byte load and each row two 16-byte stores.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn write_sampled_strip_rows(cache: &mut TileCache, base: usize, px: &[[u8; 4]; 16]) {
+    let flat = px.as_flattened();
+    let (quads, _) = flat.as_chunks::<16>();
+    let load = |q: usize| -> v128 {
+        let (words, _) = quads[q].as_chunks::<8>();
+        u64x2(u64::from_le_bytes(words[0]), u64::from_le_bytes(words[1]))
+    };
+    let (q0, q1, q2, q3) = (load(0), load(1), load(2), load(3));
+    let top01 = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23>(q0, q1);
+    let top23 = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23>(q2, q3);
+    let bot01 =
+        i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31>(q0, q1);
+    let bot23 =
+        i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31>(q2, q3);
+    let store = |dst: &mut [[u8; 4]], v01: v128, v23: v128| {
+        let (chunks, _) = dst.as_flattened_mut().as_chunks_mut::<8>();
+        chunks[0] = core::arch::wasm32::u64x2_extract_lane::<0>(v01).to_le_bytes();
+        chunks[1] = core::arch::wasm32::u64x2_extract_lane::<1>(v01).to_le_bytes();
+        chunks[2] = core::arch::wasm32::u64x2_extract_lane::<0>(v23).to_le_bytes();
+        chunks[3] = core::arch::wasm32::u64x2_extract_lane::<1>(v23).to_le_bytes();
+    };
+    if let Some(top) = cache.color.get_mut(base..base + 8) {
+        store(top, top01, top23);
+    }
+    let bot_base = base + TILE_STRIDE;
+    if let Some(bot) = cache.color.get_mut(bot_base..bot_base + 8) {
+        store(bot, bot01, bot23);
+    }
+}
+
+/// Splits the 4 interleaved quad results into the 8-pixel top and bottom rows of the
+/// tile cache.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn write_sampled_strip_rows(cache: &mut TileCache, base: usize, px: &[[u8; 4]; 16]) {
+    let top_px = [px[0], px[1], px[4], px[5], px[8], px[9], px[12], px[13]];
+    let bot_px = [px[2], px[3], px[6], px[7], px[10], px[11], px[14], px[15]];
+    if let Some(top) = cache.color.get_mut(base..base + 8) {
+        top.copy_from_slice(&top_px);
+    }
+    let bot_base = base + TILE_STRIDE;
+    if let Some(bot) = cache.color.get_mut(bot_base..bot_base + 8) {
+        bot.copy_from_slice(&bot_px);
+    }
+}
+
 /// Writes four horizontally adjacent fully covered sampled quads as one 16-lane sample
 /// batch. The caller proved all four quads lie inside the tile, so each pixel row is one
 /// contiguous 8-pixel copy and no per-pixel coverage or row mask is needed.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_sampled_quad_strip_into(
+    cache: &mut TileCache,
+    tile: Rect,
+    unit: &Fast2DUnit<'_>,
+    u_buf: &Lane16,
+    v_buf: &Lane16,
+    px: &mut [[u8; 4]; 16],
+    qx: i32,
+    qy: i32,
+    alpha_byte: u8,
+) {
+    if !unit.sample_u8_packed_4quads(u_buf, v_buf, 0xF, alpha_byte, px) {
+        write_sampled_quad_strip_fallback(cache, tile, unit, u_buf, v_buf, qx, qy, alpha_byte);
+        return;
+    }
+    let ly = (qy - tile.y) as usize;
+    let lx = (qx - tile.x) as usize;
+    let base = ly * TILE_STRIDE + lx;
+    write_sampled_strip_rows(cache, base, px);
+}
+
+/// Test-only entry preserving the `[Lane4; 4]` buffer signature used by unit tests.
+#[cfg(test)]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_sampled_quad_strip(
@@ -200,22 +293,7 @@ pub(super) fn write_sampled_quad_strip(
     let u16 = Lane16(*u_buf);
     let v16 = Lane16(*v_buf);
     let mut px = [[0u8; 4]; 16];
-    if !unit.sample_u8_packed_4quads(&u16, &v16, 0xF, alpha_byte, &mut px) {
-        write_sampled_quad_strip_fallback(cache, tile, unit, u_buf, v_buf, qx, qy, alpha_byte);
-        return;
-    }
-    let ly = (qy - tile.y) as usize;
-    let lx = (qx - tile.x) as usize;
-    let base = ly * TILE_STRIDE + lx;
-    let top_px = [px[0], px[1], px[4], px[5], px[8], px[9], px[12], px[13]];
-    let bot_px = [px[2], px[3], px[6], px[7], px[10], px[11], px[14], px[15]];
-    if let Some(top) = cache.color.get_mut(base..base + 8) {
-        top.copy_from_slice(&top_px);
-    }
-    let bot_base = base + TILE_STRIDE;
-    if let Some(bot) = cache.color.get_mut(bot_base..bot_base + 8) {
-        bot.copy_from_slice(&bot_px);
-    }
+    write_sampled_quad_strip_into(cache, tile, &unit, &u16, &v16, &mut px, qx, qy, alpha_byte);
 }
 
 impl<'a> Raster<'a> {
@@ -287,7 +365,7 @@ impl<'a> Raster<'a> {
                     x1,
                     y1,
                     uv_varying_slot,
-                    unit,
+                    &unit,
                     inv_inv_w,
                 );
                 return;
@@ -298,8 +376,9 @@ impl<'a> Raster<'a> {
         };
         // Sample points are half-integers, so adding 2.0 to them is exact: no edge drift.
         let x_start = x0 & !1;
-        let mut u_buf = [Lane4::zero(); 4];
-        let mut v_buf = [Lane4::zero(); 4];
+        let mut u_buf = Lane16::zero();
+        let mut v_buf = Lane16::zero();
+        let mut px = [[0u8; 4]; 16];
         let mut qx_buf = [0i32; 4];
         let mut qy_buf = [0i32; 4];
         let mut cov_buf = [0u32; 4];
@@ -362,16 +441,16 @@ impl<'a> Raster<'a> {
                             }
                         };
                         if let Some(unit) = fast_unit {
-                            u_buf[pending] = u;
-                            v_buf[pending] = v;
+                            u_buf.0[pending] = u;
+                            v_buf.0[pending] = v;
                             qx_buf[pending] = qx;
                             qy_buf[pending] = qy;
                             cov_buf[pending] = cov_bits;
                             pending += 1;
                             if pending == QUADS_PER_BATCH {
-                                rows_acc |= write_sampled_quad_batch(
-                                    cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf,
-                                    pending, alpha_byte,
+                                rows_acc |= write_sampled_quad_batch_into(
+                                    cache, tile, &unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf,
+                                    &mut px, pending, alpha_byte,
                                 );
                                 pending = 0;
                             }
@@ -421,9 +500,9 @@ impl<'a> Raster<'a> {
         }
         if let Some(unit) = fast_unit {
             if pending != 0 {
-                rows_acc |= write_sampled_quad_batch(
-                    cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf, pending,
-                    alpha_byte,
+                rows_acc |= write_sampled_quad_batch_into(
+                    cache, tile, &unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf, &mut px,
+                    pending, alpha_byte,
                 );
             }
             cache.dirty_color |= rows_acc;
@@ -479,7 +558,7 @@ impl<'a> Raster<'a> {
         x1: i32,
         y1: i32,
         uv_varying_slot: u16,
-        unit: Fast2DUnit<'_>,
+        unit: &Fast2DUnit<'_>,
         inv_inv_w: Lane4,
     ) {
         let ctx = self.ctx;
@@ -500,8 +579,9 @@ impl<'a> Raster<'a> {
         let v_tri = vary_triple(vary, base, s + 1);
         let (gux, guy, guc, gvx, gvy, gvc) =
             Self::affine_uv_grads(&self.zless, inv_inv_w, u_tri, v_tri);
-        let mut u_buf = [Lane4::zero(); 4];
-        let mut v_buf = [Lane4::zero(); 4];
+        let mut u_buf = Lane16::zero();
+        let mut v_buf = Lane16::zero();
+        let mut px = [[0u8; 4]; 16];
         let mut strips_end = x_int0;
         let mut qy = y_start;
         while qy < y1 {
@@ -515,11 +595,13 @@ impl<'a> Raster<'a> {
                     let mut xs = quad_xs(qx, &self.zless);
                     let two = self.zless.two;
                     for k in 0..QUADS_PER_BATCH {
-                        u_buf[k] = gux.mul_add(xs, u_row);
-                        v_buf[k] = gvx.mul_add(xs, v_row);
+                        u_buf.0[k] = gux.mul_add(xs, u_row);
+                        v_buf.0[k] = gvx.mul_add(xs, v_row);
                         xs = xs.add(two);
                     }
-                    write_sampled_quad_strip(cache, tile, unit, &u_buf, &v_buf, qx, qy, alpha_byte);
+                    write_sampled_quad_strip_into(
+                        cache, tile, unit, &u_buf, &v_buf, &mut px, qx, qy, alpha_byte,
+                    );
                     qx += 2 * QUADS_PER_BATCH as i32;
                 }
                 strips_end = qx;
@@ -573,16 +655,16 @@ impl<'a> Raster<'a> {
                     }
                     if cov != 0 {
                         let xs = quad_xs(qx, &self.zless);
-                        u_buf[pending] = gux.mul_add(xs, u_row);
-                        v_buf[pending] = gvx.mul_add(xs, v_row);
+                        u_buf.0[pending] = gux.mul_add(xs, u_row);
+                        v_buf.0[pending] = gvx.mul_add(xs, v_row);
                         qx_buf[pending] = qx;
                         qy_buf[pending] = qy;
                         cov_buf[pending] = cov;
                         pending += 1;
                         if pending == QUADS_PER_BATCH {
-                            write_sampled_quad_batch(
+                            write_sampled_quad_batch_into(
                                 cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf,
-                                pending, alpha_byte,
+                                &mut px, pending, alpha_byte,
                             );
                             pending = 0;
                         }
@@ -593,8 +675,9 @@ impl<'a> Raster<'a> {
             qy += 2;
         }
         if pending != 0 {
-            write_sampled_quad_batch(
-                cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf, pending, alpha_byte,
+            write_sampled_quad_batch_into(
+                cache, tile, unit, &u_buf, &v_buf, &qx_buf, &qy_buf, &cov_buf, &mut px, pending,
+                alpha_byte,
             );
         }
         cache.dirty_color |= row_range_mask((y0 - tile.y) as usize, (y1 - tile.y) as usize);
