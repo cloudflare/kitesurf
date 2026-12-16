@@ -73,6 +73,9 @@ const MAX_PARSE_DEPTH: usize = 128;
 /// Callee names up to this length are copied to the stack instead of the heap.
 const MAX_STACK_IDENT: usize = 24;
 
+/// Most call-argument buffers kept for reuse across calls in one stage.
+const MAX_ARG_POOL: usize = 8;
+
 /// Largest array length a declaration or constructor may request.
 const MAX_ARRAY_LEN: u32 = 4096;
 
@@ -229,8 +232,8 @@ pub(crate) struct Compiler {
     pub color_out: Vec<(String, u16)>,
     /// `gl_FragData[i]` registers for the indices the source writes.
     pub frag_data: Vec<(usize, Val)>,
-    /// Vertex varyings to store when `main` finishes: name, scalar slot, type.
-    pub varying_out: Vec<(String, u16, Ty)>,
+    /// Vertex varyings to store when `main` finishes: index into `varyings`, scalar slot, type.
+    pub varying_out: Vec<(usize, u16, Ty)>,
     pub attrib_index: u32,
     pub varying_slots: u16,
     pub point_size: bool,
@@ -246,6 +249,8 @@ pub(crate) struct Compiler {
     depth: usize,
     /// Body tokens times trips the remaining unrolled loops may still compile.
     pub unroll_tokens_remaining: usize,
+    /// Reusable call-argument buffers, one per nested call depth.
+    arg_pool: Vec<Vec<Val>>,
 }
 
 impl Compiler {
@@ -255,7 +260,7 @@ impl Compiler {
             b: Builder::new(),
             version,
             stage,
-            functions: Vec::with_capacity(4),
+            functions: Vec::new(),
             frames: Vec::new(),
             loops: Vec::new(),
             break_stack: Vec::new(),
@@ -281,6 +286,7 @@ impl Compiler {
             unsigned: Vec::new(),
             depth: 0,
             unroll_tokens_remaining: UNROLL_TOKEN_BUDGET,
+            arg_pool: Vec::new(),
         }
     }
 
@@ -453,6 +459,7 @@ impl Compiler {
             heap_counts.resize(self.varyings.len(), 0);
             &mut heap_counts[..]
         };
+        let mut pending = self.varyings.len();
         let mut i = 0;
         loop {
             match self.toks.tok(i) {
@@ -461,20 +468,26 @@ impl Compiler {
                     for (v, count) in self.varyings.iter().zip(counts.iter_mut()) {
                         if v.name == *s {
                             *count += 1;
+                            if *count == 2 {
+                                pending -= 1;
+                            }
                         }
+                    }
+                    if pending == 0 {
+                        break;
                     }
                 }
                 _ => {}
             }
             i += 1;
         }
-        let mut active = Vec::with_capacity(self.varyings.len());
-        for (v, count) in self.varyings.drain(..).zip(counts.iter()) {
-            if *count > 1 {
-                active.push(v);
-            }
-        }
-        active
+        let mut i = 0;
+        self.varyings.retain(|_| {
+            let used = counts[i] > 1;
+            i += 1;
+            used
+        });
+        std::mem::take(&mut self.varyings)
     }
 
     fn color_output_count(&self) -> u8 {
@@ -483,8 +496,8 @@ impl Compiler {
         from_outs.max(from_data).max(1)
     }
 
-    pub(crate) fn find_function(&self, name: &str, params: usize) -> Option<Function> {
-        self.function_overloads(name)?.iter().find(|f| f.params.len() == params).cloned()
+    pub(crate) fn find_function(&self, name: &str, params: usize) -> Option<&Function> {
+        self.function_overloads(name)?.iter().find(|f| f.params.len() == params)
     }
 
     fn function_overloads(&self, name: &str) -> Option<&[Function]> {
@@ -861,12 +874,12 @@ impl Compiler {
     }
 
     /// Reserves `ty`'s scalars in the flat uniform buffer, records reflection, and loads it.
-    fn flatten_uniform_value(&mut self, name: &str, ty: &Ty, block: Option<&str>) -> Result<Val, String> {
+    fn flatten_uniform_value(&mut self, name: String, ty: &Ty, block: Option<&str>) -> Result<Val, String> {
         if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
             let mut parts = Vec::with_capacity(fields.len());
             for field in fields {
                 let field_name = format!("{name}.{}", field.name);
-                parts.push(self.flatten_uniform_value(&field_name, &field.ty, block)?);
+                parts.push(self.flatten_uniform_value(field_name, &field.ty, block)?);
             }
             return self.b.join(ty, &parts);
         }
@@ -875,7 +888,7 @@ impl Compiler {
                 let mut parts = Vec::with_capacity(*len as usize);
                 for i in 0..*len {
                     let element = format!("{name}[{i}]");
-                    parts.push(self.flatten_uniform_value(&element, elem, block)?);
+                    parts.push(self.flatten_uniform_value(element, elem, block)?);
                 }
                 return self.b.join(ty, &parts);
             }
@@ -892,7 +905,7 @@ impl Compiler {
             .checked_add(u16::try_from(total).map_err(|_| "uniform is too large".to_string())?)
             .ok_or("too many uniform scalars")?;
         self.uniforms.push(UniformDesc {
-            name: name.to_string(),
+            name,
             ty: gl_type_of(elem),
             array_len: len,
             is_array,
@@ -913,10 +926,10 @@ impl Compiler {
             let (ty, len) = self.apply_array(ty, array, None)?;
             self.check_lanes(&ty, || format!("uniform '{name}'"))?;
             if let Some(kind) = sampler_kind(type_name) {
-                self.sampler_uniform(&name, kind, len, is_array)?;
+                self.sampler_uniform(name, kind, len, is_array)?;
             } else {
                 let _ = quals;
-                let value = self.flatten_uniform_value(&name, &ty, None)?;
+                let value = self.flatten_uniform_value(name.clone(), &ty, None)?;
                 let binding = self.b.declare(name, value, false);
                 if Self::is_unsigned_name(type_name) {
                     self.mark_unsigned(&binding.val);
@@ -936,21 +949,22 @@ impl Compiler {
                 ArraySuffix::Sized(n) => (n, true),
                 ArraySuffix::Unsized => return Err(format!("sampler array '{name}' needs a size")),
             };
-            self.sampler_uniform(&name, kind, len, is_array)?;
+            self.sampler_uniform(name, kind, len, is_array)?;
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
         }
     }
 
-    fn sampler_uniform(&mut self, name: &str, kind: SamplerKind, len: u32, is_array: bool) -> Result<(), String> {
+    fn sampler_uniform(&mut self, name: String, kind: SamplerKind, len: u32, is_array: bool) -> Result<(), String> {
         let slot = self.sampler_count;
         let count = u8::try_from(len).map_err(|_| format!("sampler array '{name}' is too large"))?;
         self.sampler_count = self.sampler_count.checked_add(count).ok_or("too many samplers")?;
         let gl = sampler_gl_type(kind);
-        self.set_sampler(name.to_string(), (slot, kind, gl, len));
+        let desc_name = name.clone();
+        self.set_sampler(name, (slot, kind, gl, len));
         self.uniforms.push(UniformDesc {
-            name: name.to_string(),
+            name: desc_name,
             ty: gl,
             array_len: len,
             is_array,
@@ -1008,6 +1022,7 @@ impl Compiler {
             let slot = self.varying_slots;
             let count = u16::try_from(ty.lanes()).map_err(|_| "varying is too large".to_string())?;
             self.varying_slots = self.varying_slots.checked_add(count).ok_or("too many varying slots")?;
+            let index = self.varyings.len();
             self.varyings.push(VaryingDesc {
                 name: name.clone(),
                 location: quals.location,
@@ -1017,8 +1032,8 @@ impl Compiler {
                 slot_start: slot,
             });
             let value = self.b.alloc(&ty);
-            self.b.declare(name.clone(), value, true);
-            self.varying_out.push((name, slot, ty));
+            self.b.declare(name, value, true);
+            self.varying_out.push((index, slot, ty));
             if !self.toks.eat(&Tok::Comma) {
                 return self.toks.expect(&Tok::Semi);
             }
@@ -1273,14 +1288,15 @@ impl Compiler {
     fn store_stage_outputs(&mut self) -> Result<(), String> {
         match self.stage {
             ShaderStage::Vertex => {
-                let pos = self.b.lookup("gl_Position").ok_or("missing gl_Position")?.value();
+                let pos = self.b.lookup_ref("gl_Position").ok_or("missing gl_Position")?.value();
                 self.b.store_output(vert_out::POSITION, &pos);
                 if self.point_size {
-                    let size = self.b.lookup("gl_PointSize").ok_or("missing gl_PointSize")?.value();
+                    let size = self.b.lookup_ref("gl_PointSize").ok_or("missing gl_PointSize")?.value();
                     self.b.store_output(vert_out::POINT_SIZE, &size);
                 }
-                for (name, slot, _) in &self.varying_out {
-                    let value = self.b.lookup(name).ok_or_else(|| format!("missing varying '{name}'"))?.value();
+                for (index, slot, _) in &self.varying_out {
+                    let name = self.varyings.get(*index).map(|v| v.name.as_str()).ok_or("missing varying")?;
+                    let value = self.b.lookup_ref(name).ok_or_else(|| format!("missing varying '{name}'"))?.value();
                     self.b.store_output(vert_out::VARYING_BASE + *slot, &value);
                 }
             }
@@ -1299,11 +1315,11 @@ impl Compiler {
                     _ => None,
                 };
                 if let Some(name) = single_zero.filter(|_| self.frag_data.is_empty()) {
-                    let value = self.b.lookup(name).ok_or_else(|| format!("missing output '{name}'"))?.value();
+                    let value = self.b.lookup_ref(name).ok_or_else(|| format!("missing output '{name}'"))?.value();
                     self.b.return_vec4(&value)?;
                 } else {
                     for (name, slot) in &self.color_out {
-                        let value = self.b.lookup(name).ok_or_else(|| format!("missing output '{name}'"))?.value();
+                        let value = self.b.lookup_ref(name).ok_or_else(|| format!("missing output '{name}'"))?.value();
                         self.b.store_output(*slot, &value);
                     }
                 }
@@ -1720,39 +1736,75 @@ impl Arg {
 }
 
 /// Builtins GLSL ES 1.00 lacks.
-const ES3_BUILTINS: &[&str] = &[
-    "trunc", "round", "roundEven", "sinh", "cosh", "tanh", "isnan", "isinf", "floatBitsToInt",
-    "intBitsToFloat", "floatBitsToUint", "uintBitsToFloat", "transpose", "determinant", "inverse",
-    "outerProduct", "asinh", "acosh", "atanh", "modf", "packUnorm2x16", "unpackUnorm2x16",
-    "packSnorm2x16", "unpackSnorm2x16", "packUnorm4x8", "unpackUnorm4x8", "packHalf2x16",
-    "unpackHalf2x16", "packSnorm4x8", "unpackSnorm4x8", "bitCount", "findLSB", "findMSB",
-    "bitfieldReverse", "bitfieldExtract", "bitfieldInsert", "ldexp", "frexp",
-];
-const DERIVATIVES: [&str; 3] = ["dFdx", "dFdy", "fwidth"];
+fn is_es3_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "trunc" | "round" | "roundEven" | "sinh" | "cosh" | "tanh" | "isnan" | "isinf"
+            | "floatBitsToInt" | "intBitsToFloat" | "floatBitsToUint" | "uintBitsToFloat"
+            | "transpose" | "determinant" | "inverse" | "outerProduct" | "asinh" | "acosh"
+            | "atanh" | "modf" | "packUnorm2x16" | "unpackUnorm2x16" | "packSnorm2x16"
+            | "unpackSnorm2x16" | "packUnorm4x8" | "unpackUnorm4x8" | "packHalf2x16"
+            | "unpackHalf2x16" | "packSnorm4x8" | "unpackSnorm4x8" | "bitCount" | "findLSB"
+            | "findMSB" | "bitfieldReverse" | "bitfieldExtract" | "bitfieldInsert" | "ldexp"
+            | "frexp"
+    )
+}
+
+/// Texture builtins GLSL ES 1.00 lacks.
+fn is_es3_texture(name: &str) -> bool {
+    matches!(
+        name,
+        "texture" | "textureLod" | "texelFetch" | "textureSize" | "textureGrad"
+            | "textureProjLod" | "textureOffset" | "texelFetchOffset" | "textureLodOffset"
+            | "textureGradOffset" | "textureProjOffset" | "textureProjGrad"
+    )
+}
+
+fn is_derivative(name: &str) -> bool {
+    matches!(name, "dFdx" | "dFdy" | "fwidth")
+}
+
 /// Builtins whose result is a `uint`, so a following `>>` is logical.
-const UINT_BUILTINS: &[&str] = &[
-    "floatBitsToUint",
-    "packUnorm2x16",
-    "packSnorm2x16",
-    "packUnorm4x8",
-    "packSnorm4x8",
-    "packHalf2x16",
-];
-const TEXTURE_FUNCTIONS: &[&str] = &[
-    "texture", "texture2D", "texture2DLod", "texture2DLodEXT", "texture2DProj", "texture2DProjLod",
-    "textureProj", "textureProjLod", "textureCube", "textureCubeLod", "textureCubeLodEXT",
-    "textureLod", "texelFetch", "textureSize", "textureGrad", "texture2DGradEXT",
-    "textureCubeGradEXT", "textureOffset", "texelFetchOffset", "textureLodOffset",
-    "textureGradOffset", "textureProjOffset", "textureProjGrad", "texture2DProjGradEXT",
-];
-const TEXTURE_ES3: &[&str] = &[
-    "texture", "textureLod", "texelFetch", "textureSize", "textureGrad", "textureProjLod",
-    "textureOffset", "texelFetchOffset", "textureLodOffset", "textureGradOffset",
-    "textureProjOffset", "textureProjGrad",
-];
+fn is_uint_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "floatBitsToUint"
+            | "packUnorm2x16"
+            | "packSnorm2x16"
+            | "packUnorm4x8"
+            | "packSnorm4x8"
+            | "packHalf2x16"
+    )
+}
 
 fn is_texture_function(name: &str) -> bool {
-    TEXTURE_FUNCTIONS.contains(&name)
+    matches!(
+        name,
+        "texture"
+            | "texture2D"
+            | "texture2DLod"
+            | "texture2DLodEXT"
+            | "texture2DProj"
+            | "texture2DProjLod"
+            | "textureProj"
+            | "textureProjLod"
+            | "textureCube"
+            | "textureCubeLod"
+            | "textureCubeLodEXT"
+            | "textureLod"
+            | "texelFetch"
+            | "textureSize"
+            | "textureGrad"
+            | "texture2DGradEXT"
+            | "textureCubeGradEXT"
+            | "textureOffset"
+            | "texelFetchOffset"
+            | "textureLodOffset"
+            | "textureGradOffset"
+            | "textureProjOffset"
+            | "textureProjGrad"
+            | "texture2DProjGradEXT"
+    )
 }
 
 enum AssignOp {
@@ -1800,7 +1852,7 @@ impl Compiler {
 
     fn assign_inner(&mut self) -> Result<Val, String> {
         let start = self.toks.pos;
-        if let Some(place) = self.place_path()? {
+        if let Some(place) = self.place_path(true)? {
             let op = match self.toks.peek() {
                 Tok::Eq => Some(AssignOp::Plain),
                 Tok::PlusEq => Some(AssignOp::Arith(Arith::Add)),
@@ -1851,8 +1903,28 @@ impl Compiler {
         self.ternary()
     }
 
+    /// True when the identifier at `pos` is followed by a `.field` / `.swizzle` / constant-index
+    /// path ending at an assignment or `++`/`--`, or by a `[` that `place_path` must parse in full.
+    fn place_maybe_written(&self) -> bool {
+        let mut i = self.toks.pos + 1;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Dot if matches!(self.toks.tok(i + 1), Tok::Ident(_)) => i += 2,
+                Tok::LBracket
+                    if matches!(self.toks.tok(i + 1), Tok::Int(n) if (0..=i64::from(MAX_ARRAY_LEN)).contains(n))
+                        && *self.toks.tok(i + 2) == Tok::RBracket =>
+                {
+                    i += 3;
+                }
+                Tok::Dot | Tok::LBracket => return true,
+                t => return is_assignment_op(t),
+            }
+        }
+    }
+
     /// Parses `name(.field | .swizzle | [index])*` if `name` is a mutable variable.
-    fn place_path(&mut self) -> Result<Option<Place>, String> {
+    /// With `target_only`, a path no assignment follows is rejected before building a place.
+    fn place_path(&mut self, target_only: bool) -> Result<Option<Place>, String> {
         let start = self.toks.pos;
         let Tok::Ident(name) = self.toks.peek() else { return Ok(None) };
         if *self.toks.peek_at(1) == Tok::LParen {
@@ -1860,6 +1932,9 @@ impl Compiler {
         }
         if name == "gl_FragData" {
             return self.frag_data_place();
+        }
+        if target_only && !self.place_maybe_written() {
+            return Ok(None);
         }
         let Some(binding) = self.b.lookup_ref(name) else { return Ok(None) };
         if !binding.mutable {
@@ -2175,7 +2250,7 @@ impl Compiler {
     }
 
     fn required_place(&mut self, what: impl FnOnce() -> String) -> Result<Place, String> {
-        let path = self.place_path()?.ok_or_else(|| err_needs_writable(&what()))?;
+        let path = self.place_path(false)?.ok_or_else(|| err_needs_writable(&what()))?;
         Ok(path)
     }
 
@@ -2303,10 +2378,13 @@ impl Compiler {
         let args = self.value_args()?;
         let len = len.unwrap_or(args.len() as u32);
         if len == 0 || len > MAX_ARRAY_LEN {
+            self.recycle_args(args);
             return Err(err_array_size(len));
         }
         let ty = Ty::array(base, len);
-        self.b.construct(&ty, &args)
+        let result = self.b.construct(&ty, &args);
+        self.recycle_args(args);
+        result
     }
 
     // -- Calls ---------------------------------------------------------------------------------
@@ -2350,14 +2428,22 @@ impl Compiler {
     fn call(&mut self, name: &str) -> Result<Val, String> {
         if let Some(ty) = self.try_type_named(name)? {
             let args = self.value_args()?;
-            let v = self.b.construct(&ty, &args)?;
-            if Self::is_unsigned_name(name) {
-                return Ok(self.unsigned_result(v));
-            }
-            if Self::is_signed_int_name(name) {
-                return self.signed_result(v, &args);
-            }
-            return Ok(v);
+            let v = match self.b.construct(&ty, &args) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.recycle_args(args);
+                    return Err(e);
+                }
+            };
+            let result = if Self::is_unsigned_name(name) {
+                Ok(self.unsigned_result(v))
+            } else if Self::is_signed_int_name(name) {
+                self.signed_result(v, &args)
+            } else {
+                Ok(v)
+            };
+            self.recycle_args(args);
+            return result;
         }
         if self.function_overloads(name).is_some() {
             return self.user_call(name);
@@ -2365,32 +2451,26 @@ impl Compiler {
         if is_texture_function(name) {
             return self.texture_call(name);
         }
-        if DERIVATIVES.contains(&name) && self.stage != ShaderStage::Fragment {
+        if is_derivative(name) && self.stage != ShaderStage::Fragment {
             return Err(err_derivative_stage(name));
         }
-        if (ES3_BUILTINS.contains(&name) || TEXTURE_ES3.contains(&name)) && self.version != Version::Essl300 {
+        if self.version != Version::Essl300 && (is_es3_builtin(name) || is_es3_texture(name)) {
             return Err(err_builtin_needs_es3(name));
         }
-        if name == "modf" {
-            return self.modf_call();
-        }
-        if name == "frexp" {
-            return self.frexp_call();
-        }
-        if name == "bitfieldExtract" {
-            return self.bitfield_extract_call();
-        }
-        if name == "bitfieldInsert" {
-            return self.bitfield_insert_call();
+        match name {
+            "modf" => return self.modf_call(),
+            "frexp" => return self.frexp_call(),
+            "bitfieldExtract" => return self.bitfield_extract_call(),
+            "bitfieldInsert" => return self.bitfield_insert_call(),
+            _ => {}
         }
         let args = self.value_args()?;
         let first_unsigned = args.first().is_some_and(|a| self.is_unsigned(a));
-        let v = self
-            .b
-            .call_builtin(name, &args, first_unsigned)
-            .unwrap_or_else(|| Err(err_unknown_function(name)))?;
+        let built = self.b.call_builtin(name, &args, first_unsigned);
+        self.recycle_args(args);
+        let v = built.unwrap_or_else(|| Err(err_unknown_function(name)))?;
         // `floatBitsToUint` reinterprets in place, so only a private result keeps the tag.
-        if UINT_BUILTINS.contains(&name) {
+        if is_uint_builtin(name) {
             self.mark_fresh_unsigned(&v);
         } else if name == "floatBitsToInt" {
             self.clear_unsigned(&v);
@@ -2485,7 +2565,7 @@ impl Compiler {
     }
 
     fn texture_call(&mut self, name: &str) -> Result<Val, String> {
-        if TEXTURE_ES3.contains(&name) && self.version != Version::Essl300 {
+        if self.version != Version::Essl300 && is_es3_texture(name) {
             return Err(err_builtin_needs_es3(name));
         }
         let mut sampler_buf = [0u8; MAX_STACK_IDENT];
@@ -2512,12 +2592,13 @@ impl Compiler {
             }
         };
         let (slot, kind) = self.resolve_sampler(sampler_name)?;
-        let mut args = Vec::with_capacity(4);
+        let mut args = self.take_args();
         while self.toks.eat(&Tok::Comma) {
             args.push(self.assign()?);
         }
         self.toks.expect(&Tok::RParen)?;
         let v = self.b.call_texture(name, slot, kind, &args)?;
+        self.recycle_args(args);
         if kind.is_unsigned_int() {
             self.mark_unsigned(&v);
         }
@@ -2539,12 +2620,25 @@ impl Compiler {
         Ok((slot, kind))
     }
 
+    /// A cleared argument buffer from the pool, so a call allocates only at a new nesting depth.
+    fn take_args(&mut self) -> Vec<Val> {
+        self.arg_pool.pop().unwrap_or_else(|| Vec::with_capacity(4))
+    }
+
+    /// Returns a finished argument buffer to the pool, keeping at most `MAX_ARG_POOL`.
+    fn recycle_args(&mut self, mut args: Vec<Val>) {
+        args.clear();
+        if self.arg_pool.len() < MAX_ARG_POOL {
+            self.arg_pool.push(args);
+        }
+    }
+
     /// Comma-separated arguments up to and including `)`.
     fn value_args(&mut self) -> Result<Vec<Val>, String> {
         if self.toks.eat(&Tok::RParen) {
             return Ok(Vec::new());
         }
-        let mut args = Vec::with_capacity(4);
+        let mut args = self.take_args();
         loop {
             args.push(self.assign()?);
             if !self.toks.eat(&Tok::Comma) {
@@ -3488,13 +3582,15 @@ impl Compiler {
     }
 
     /// Compiles the body once per trip, with the loop variable as a constant.
-    fn unrolled(&mut self, unroll: Unroll) -> Result<(), String> {
+    fn unrolled(&mut self, mut unroll: Unroll) -> Result<(), String> {
         for i in 0..unroll.count {
             let v = f32::from_bits(unroll.values[i]);
             self.toks.pos = unroll.body;
             self.b.push_scope();
             let c = self.b.constant(unroll.kind, v);
-            self.b.declare(unroll.name.clone(), c, false);
+            let name =
+                if i + 1 == unroll.count { std::mem::take(&mut unroll.name) } else { unroll.name.clone() };
+            self.b.declare(name, c, false);
             let r = self.scoped_stmt();
             self.b.pop_scope();
             r?;
