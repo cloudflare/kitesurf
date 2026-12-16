@@ -1008,6 +1008,8 @@ const SRC_CONST: u8 = 3;
 
 /// Tape temporary count; operand indices mask with it so no bounds check runs.
 const MAX_TEMPS: usize = 32;
+/// Fixed 32-lane temporary file shared by every tape kernel.
+type TapeRegs = [Lane16; MAX_TEMPS];
 /// Longest tape a kernel stores; covers Aquarium's specialized `diffuse_fog` stage.
 const MAX_TAPE_OPS: usize = 64;
 /// Most texture samples a tape may carry; covers the nine-tap bloom blur.
@@ -1089,26 +1091,66 @@ const K_SUB_DIV_CLAMP: u8 = 0x80 | K_CLAMP;
 const K_LEN2: u8 = 0x80 | K_SQRT;
 const K_MULADD_SIN: u8 = 0x80 | K_MULADD;
 
-/// One native SIMD micro-op. `kind` holds the opcode in its low five bits and `width - 1` in
-/// bits 5-6; `dst` names a temporary run base. `a`, `b` and `c` are operand bytes, except
-/// `K_SAMPLE2D` puts its sampler unit and `K_CMP`/`K_DISCARD_CMP` their comparison in `c`.
-/// Fused sample ops split their 4-bit sampler slot across `kind` bit 7 and `dst` bits 5-7.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One native SIMD micro-op. The packed head holds `kind` in its low byte (opcode in its low
+/// five bits, `width - 1` in bits 5-6), `dst` next, then operands `a` and `b`; `c` holds the
+/// fifth operand byte, or the sampler unit for `K_SAMPLE2D` and comparison for
+/// `K_CMP`/`K_DISCARD_CMP`. Fused samples split their sampler slot across `kind` and `dst` bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C, packed)]
 pub(crate) struct MicroOp {
-    kind: u8,
-    dst: u8,
-    a: u8,
-    b: u8,
+    head: u32,
     c: u8,
 }
 
+impl core::fmt::Debug for MicroOp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MicroOp")
+            .field("kind", &self.kind())
+            .field("dst", &self.dst())
+            .field("a", &self.a())
+            .field("b", &self.b())
+            .field("c", &self.c())
+            .finish()
+    }
+}
+
 impl MicroOp {
-    const NONE: Self = Self { kind: 0, dst: 0, a: 0, b: 0, c: 0 };
+    const NONE: Self = Self { head: 0, c: 0 };
+
+    #[inline(always)]
+    fn new(kind: u8, dst: u8, a: u8, b: u8, c: u8) -> Self {
+        Self { head: u32::from_le_bytes([kind, dst, a, b]), c }
+    }
+
+    #[inline(always)]
+    fn kind(&self) -> u8 {
+        self.head as u8
+    }
+
+    #[inline(always)]
+    fn dst(&self) -> u8 {
+        (self.head >> 8) as u8
+    }
+
+    #[inline(always)]
+    fn a(&self) -> u8 {
+        (self.head >> 16) as u8
+    }
+
+    #[inline(always)]
+    fn b(&self) -> u8 {
+        (self.head >> 24) as u8
+    }
+
+    #[inline(always)]
+    fn c(&self) -> u8 {
+        self.c
+    }
 
     /// Packs the opcode, destination and UV operands so a run scan compares one word.
     #[inline(always)]
     fn head_key(&self) -> u32 {
-        u32::from_le_bytes([self.kind, self.dst, self.a, self.b])
+        self.head
     }
 }
 
@@ -1187,6 +1229,33 @@ struct RawOp {
     dv: RVal,
     /// Sampler unit for sample ops or flags for fused ops.
     imm: u8,
+}
+
+impl RawOp {
+    #[inline(always)]
+    fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    #[inline(always)]
+    fn dst(&self) -> u16 {
+        self.dst
+    }
+
+    #[inline(always)]
+    fn a(&self) -> [RVal; 4] {
+        self.a
+    }
+
+    #[inline(always)]
+    fn b(&self) -> [RVal; 4] {
+        self.b
+    }
+
+    #[inline(always)]
+    fn c(&self) -> [RVal; 4] {
+        self.c
+    }
 }
 
 /// Marks an operand the op does not read.
@@ -1270,8 +1339,8 @@ fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
 /// Collects the temporaries one op reads, for the last-use pass.
 fn raw_reads(op: &RawOp, out: &mut [u16; 16]) -> usize {
     let mut n = 0;
-    let ol = operand_lanes(op.kind, op.width);
-    for (vals, lanes) in [(&op.a, ol[0]), (&op.b, ol[1]), (&op.c, ol[2]), (&op.d, ol[3])] {
+    let ol = operand_lanes(op.kind(), op.width);
+    for (vals, lanes) in [(&op.a(), ol[0]), (&op.b(), ol[1]), (&op.c(), ol[2]), (&op.d, ol[3])] {
         for &v in &vals[..lanes as usize] {
             if let RVal::Temp(r) = v {
                 if n < out.len() {
@@ -1448,8 +1517,8 @@ fn source_masks(raw: &[RawOp]) -> (u64, u64, u8, bool) {
     let (mut any_uv, mut any_other) = (false, false);
     let mut reads = 0u32;
     for op in raw {
-        let ol = operand_lanes(op.kind, op.width);
-        for (vals, lanes) in [(&op.a, ol[0]), (&op.b, ol[1]), (&op.c, ol[2]), (&op.d, ol[3])] {
+        let ol = operand_lanes(op.kind(), op.width);
+        for (vals, lanes) in [(&op.a(), ol[0]), (&op.b(), ol[1]), (&op.c(), ol[2]), (&op.d, ol[3])] {
             for &v in &vals[..lanes as usize] {
                 mark_source(v, &mut input, &mut uniform, &mut constant);
                 if matches!(v, RVal::Input(_) | RVal::Uniform(_) | RVal::Const(_)) {
@@ -1463,7 +1532,7 @@ fn source_masks(raw: &[RawOp]) -> (u64, u64, u8, bool) {
                 reads += 1;
             }
         }
-        if matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
+        if matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
             if op.imm & UV_PATH_BIT != 0 {
                 any_uv = true;
             }
@@ -1552,7 +1621,7 @@ fn enc_run(
     *used |= run_mask(dst, lanes);
     for (k, &v) in vals.iter().enumerate().take(lanes as usize) {
         let src = enc_scalar(v, map, hoist, inputs, uniforms)?;
-        push_op(tape, op_len, MicroOp { kind: K_MOV, dst: dst + k as u8, a: src, b: 0, c: 0 })?;
+        push_op(tape, op_len, MicroOp::new(K_MOV, dst + k as u8, src, 0, 0))?;
     }
     Some((SRC_TEMP << 6) | dst)
 }
@@ -1570,7 +1639,7 @@ fn reg_live_after(raw: &[RawOp], out_vals: &[RVal; 4], start: usize, reg: u16) -
         if reads[..n].contains(&reg) {
             return true;
         }
-        if reg >= op.dst && reg < op.dst + u16::from(op.lanes) {
+        if reg >= op.dst() && reg < op.dst() + u16::from(op.lanes) {
             return false;
         }
     }
@@ -1583,9 +1652,9 @@ fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
     while i + 1 < raw.len() {
         let sample = raw[i];
         let consumer = raw[i + 1];
-        let madd = consumer.kind == K_VFMADDS;
-        let muls = consumer.kind == K_VMULS;
-        if sample.kind != K_SAMPLE2D
+        let madd = consumer.kind() == K_VFMADDS;
+        let muls = consumer.kind() == K_VMULS;
+        if sample.kind() != K_SAMPLE2D
             || sample.width != 4
             || sample.lanes != 4
             || sample.imm >= 8
@@ -1600,22 +1669,22 @@ fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             continue;
         }
         let wn = u16::from(width);
-        let sbase = sample.dst;
-        let dst = consumer.dst;
+        let sbase = sample.dst();
+        let dst = consumer.dst();
         let sample_lanes =
-            (0..wn).all(|k| consumer.a[k as usize] == RVal::Temp(sbase + k));
+            (0..wn).all(|k| consumer.a()[k as usize] == RVal::Temp(sbase + k));
         let dst_clear = runs_disjoint(dst, wn, sbase, 4);
-        let weight_clear = !matches!(consumer.b[0], RVal::Temp(r) if sbase <= r && r < sbase + 4);
+        let weight_clear = !matches!(consumer.b()[0], RVal::Temp(r) if sbase <= r && r < sbase + 4);
         let sample_clear = (sbase..sbase + 4).all(|r| !reg_live_after(raw, out_vals, i + 2, r));
         let mut acc_ok = true;
         let mut acc_base = 0u16;
         if madd {
-            match consumer.c[0] {
+            match consumer.c()[0] {
                 RVal::Temp(r) => acc_base = r,
                 _ => acc_ok = false,
             }
             if acc_ok {
-                acc_ok = (0..wn).all(|k| consumer.c[k as usize] == RVal::Temp(acc_base + k));
+                acc_ok = (0..wn).all(|k| consumer.c()[k as usize] == RVal::Temp(acc_base + k));
             }
             if acc_ok {
                 let same = acc_base == dst;
@@ -1635,10 +1704,10 @@ fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             width,
             dst,
             lanes: consumer.lanes,
-            a: sample.a,
-            b: sample.b,
-            c: consumer.b,
-            d: if madd { consumer.c } else { [RVal::Unused; 4] },
+            a: sample.a(),
+            b: sample.b(),
+            c: consumer.b(),
+            d: if madd { consumer.c() } else { [RVal::Unused; 4] },
             du: RVal::Unused,
             dv: RVal::Unused,
             imm: sample.imm,
@@ -1655,54 +1724,54 @@ fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
     while i + 1 < raw.len() {
         let first = raw[i];
         let second = raw[i + 1];
-        if matches!(first.kind, K_VADD | K_VSUB)
+        if matches!(first.kind(), K_VADD | K_VSUB)
             && first.width == 3
             && first.lanes == 3
-            && second.kind == K_NORM3
+            && second.kind() == K_NORM3
             && second.width == 3
             && second.lanes == 3
         {
             let lanes_ok =
-                (0..3).all(|k| second.a[k] == RVal::Temp(first.dst + k as u16));
+                (0..3).all(|k| second.a()[k] == RVal::Temp(first.dst() + k as u16));
             let dead = (0..3)
-                .all(|r| !reg_live_after(raw, out_vals, i + 2, first.dst + r));
+                .all(|r| !reg_live_after(raw, out_vals, i + 2, first.dst() + r));
             if lanes_ok && dead {
                 raw[i] = RawOp {
                     kind: K_NORM3_BIN,
                     width: 3,
-                    dst: second.dst,
+                    dst: second.dst(),
                     lanes: 3,
-                    a: first.a,
-                    b: first.b,
+                    a: first.a(),
+                    b: first.b(),
                     c: [RVal::Unused; 4],
                     d: [RVal::Unused; 4],
                     du: RVal::Unused,
                     dv: RVal::Unused,
-                    imm: u8::from(first.kind == K_VSUB),
+                    imm: u8::from(first.kind() == K_VSUB),
                 };
                 raw.remove(i + 1);
                 i += 1;
                 continue;
             }
         }
-        if first.kind == K_DOT3
+        if first.kind() == K_DOT3
             && first.width == 3
             && first.lanes == 1
-            && second.kind == K_MAX
+            && second.kind() == K_MAX
             && second.width == 1
             && second.lanes == 1
-            && second.a[0] == RVal::Temp(first.dst)
-            && !matches!(second.b[0], RVal::Temp(r) if r == first.dst)
-            && !reg_live_after(raw, out_vals, i + 2, first.dst)
+            && second.a()[0] == RVal::Temp(first.dst())
+            && !matches!(second.b()[0], RVal::Temp(r) if r == first.dst())
+            && !reg_live_after(raw, out_vals, i + 2, first.dst())
         {
             raw[i] = RawOp {
                 kind: K_DOT3_MAX,
                 width: 3,
-                dst: second.dst,
+                dst: second.dst(),
                 lanes: 1,
-                a: first.a,
-                b: first.b,
-                c: second.b,
+                a: first.a(),
+                b: first.b(),
+                c: second.b(),
                 d: [RVal::Unused; 4],
                 du: RVal::Unused,
                 dv: RVal::Unused,
@@ -1729,40 +1798,40 @@ fn fuse_sin_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
         let first = raw[i];
         let second = raw[i + 1];
         let scalar = first.width == 1 && first.lanes == 1;
-        let feeds = second.kind == K_EXT
+        let feeds = second.kind() == K_EXT
             && second.width == 1
             && second.lanes == 1
-            && second.a[0] == RVal::Temp(first.dst)
-            && (first.dst == second.dst
-                || !reg_live_after(raw, out_vals, i + 2, first.dst));
+            && second.a()[0] == RVal::Temp(first.dst())
+            && (first.dst() == second.dst()
+                || !reg_live_after(raw, out_vals, i + 2, first.dst()));
         let trig = matches!(second.imm, EXT_SIN | EXT_COS);
         if !(scalar && feeds && trig) {
             i += 1;
             continue;
         }
-        let fused = if first.kind == K_MUL {
+        let fused = if first.kind() == K_MUL {
             RawOp {
                 kind: K_EXT,
                 width: 1,
-                dst: second.dst,
+                dst: second.dst(),
                 lanes: 1,
-                a: first.a,
-                b: first.b,
+                a: first.a(),
+                b: first.b(),
                 c: [RVal::Unused; 4],
                 d: [RVal::Unused; 4],
                 du: RVal::Unused,
                 dv: RVal::Unused,
                 imm: if second.imm == EXT_SIN { EXT_MUL_SIN } else { EXT_MUL_COS },
             }
-        } else if first.kind == K_MULADD && second.imm == EXT_SIN {
+        } else if first.kind() == K_MULADD && second.imm == EXT_SIN {
             RawOp {
                 kind: K_MULADD_SIN,
                 width: 1,
-                dst: second.dst,
+                dst: second.dst(),
                 lanes: 1,
-                a: first.a,
-                b: first.b,
-                c: first.c,
+                a: first.a(),
+                b: first.b(),
+                c: first.c(),
                 d: [RVal::Unused; 4],
                 du: RVal::Unused,
                 dv: RVal::Unused,
@@ -1821,38 +1890,38 @@ fn fuse_len2(
     out_vals: &[RVal; 4],
     i: usize,
 ) -> Option<RawOp> {
-    if first.kind != K_MUL
+    if first.kind() != K_MUL
         || first.width != 1
         || first.lanes != 1
-        || second.kind != K_MULADD
+        || second.kind() != K_MULADD
         || second.width != 1
         || second.lanes != 1
-        || third.kind != K_SQRT
+        || third.kind() != K_SQRT
         || third.width != 1
         || third.lanes != 1
     {
         return None;
     }
-    if first.a[0] != first.b[0]
-        || second.a[0] != second.b[0]
-        || second.c[0] != RVal::Temp(first.dst)
-        || third.a[0] != RVal::Temp(second.dst)
+    if first.a()[0] != first.b()[0]
+        || second.a()[0] != second.b()[0]
+        || second.c()[0] != RVal::Temp(first.dst())
+        || third.a()[0] != RVal::Temp(second.dst())
     {
         return None;
     }
-    let (x, y) = (first.a[0], second.a[0]);
+    let (x, y) = (first.a()[0], second.a()[0]);
     for v in [x, y] {
         if let RVal::Temp(r) = v {
-            if r == first.dst || r == second.dst {
+            if r == first.dst() || r == second.dst() {
                 return None;
             }
         }
     }
-    let dst = third.dst;
-    if first.dst != dst && reg_live_after(raw, out_vals, i + 3, first.dst) {
+    let dst = third.dst();
+    if first.dst() != dst && reg_live_after(raw, out_vals, i + 3, first.dst()) {
         return None;
     }
-    if second.dst != dst && reg_live_after(raw, out_vals, i + 3, second.dst) {
+    if second.dst() != dst && reg_live_after(raw, out_vals, i + 3, second.dst()) {
         return None;
     }
     Some(RawOp {
@@ -1880,19 +1949,19 @@ fn fuse_sub_div_clamp(
     i: usize,
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> Option<RawOp> {
-    if first.kind != K_SUB
+    if first.kind() != K_SUB
         || first.width != 1
         || first.lanes != 1
-        || second.kind != K_DIV
+        || second.kind() != K_DIV
         || second.width != 1
         || second.lanes != 1
-        || third.kind != K_CLAMP
+        || third.kind() != K_CLAMP
         || third.width != 1
         || third.lanes != 1
     {
         return None;
     }
-    if second.a[0] != RVal::Temp(first.dst) || third.a[0] != RVal::Temp(second.dst) {
+    if second.a()[0] != RVal::Temp(first.dst()) || third.a()[0] != RVal::Temp(second.dst()) {
         return None;
     }
     let const_bits = |v: RVal| -> Option<u32> {
@@ -1903,19 +1972,19 @@ fn fuse_sub_div_clamp(
             _ => None,
         }
     };
-    if const_bits(third.b[0]) != Some(0.0f32.to_bits())
-        || const_bits(third.c[0]) != Some(1.0f32.to_bits())
+    if const_bits(third.b()[0]) != Some(0.0f32.to_bits())
+        || const_bits(third.c()[0]) != Some(1.0f32.to_bits())
     {
         return None;
     }
-    if matches!(second.b[0], RVal::Temp(r) if r == first.dst) {
+    if matches!(second.b()[0], RVal::Temp(r) if r == first.dst()) {
         return None;
     }
-    let dst = third.dst;
-    if first.dst != dst && reg_live_after(raw, out_vals, i + 3, first.dst) {
+    let dst = third.dst();
+    if first.dst() != dst && reg_live_after(raw, out_vals, i + 3, first.dst()) {
         return None;
     }
-    if second.dst != dst && reg_live_after(raw, out_vals, i + 3, second.dst) {
+    if second.dst() != dst && reg_live_after(raw, out_vals, i + 3, second.dst()) {
         return None;
     }
     Some(RawOp {
@@ -1923,9 +1992,9 @@ fn fuse_sub_div_clamp(
         width: 1,
         dst,
         lanes: 1,
-        a: [first.a[0], RVal::Unused, RVal::Unused, RVal::Unused],
-        b: [first.b[0], RVal::Unused, RVal::Unused, RVal::Unused],
-        c: [second.b[0], RVal::Unused, RVal::Unused, RVal::Unused],
+        a: [first.a()[0], RVal::Unused, RVal::Unused, RVal::Unused],
+        b: [first.b()[0], RVal::Unused, RVal::Unused, RVal::Unused],
+        c: [second.b()[0], RVal::Unused, RVal::Unused, RVal::Unused],
         d: [RVal::Unused; 4],
         du: RVal::Unused,
         dv: RVal::Unused,
@@ -1941,7 +2010,7 @@ fn fuse_vmul_pair(
     out_vals: &[RVal; 4],
     i: usize,
 ) -> Option<RawOp> {
-    if first.kind != K_VMULS
+    if first.kind() != K_VMULS
         || first.width == 0
         || first.width > 4
         || first.lanes != first.width
@@ -1951,12 +2020,12 @@ fn fuse_vmul_pair(
     let width = first.width;
     if second.width != width
         || second.lanes != width
-        || !temp_run(&second.a, width, first.dst)
-        || !runs_disjoint(first.dst, u16::from(width), second.dst, u16::from(width))
+        || !temp_run(&second.a(), width, first.dst())
+        || !runs_disjoint(first.dst(), u16::from(width), second.dst(), u16::from(width))
     {
         return None;
     }
-    let kind = match second.kind {
+    let kind = match second.kind() {
         K_EXT => match second.imm {
             EXT_VADDS => K_VMUL_ADD,
             EXT_VSUBS => K_VMUL_SUB,
@@ -1966,21 +2035,21 @@ fn fuse_vmul_pair(
         K_VMULS => K_VMUL_MUL,
         _ => return None,
     };
-    if matches!(second.b[0], RVal::Temp(r) if r >= first.dst && r < first.dst + u16::from(width))
+    if matches!(second.b()[0], RVal::Temp(r) if r >= first.dst() && r < first.dst() + u16::from(width))
     {
         return None;
     }
-    if run_live_after(raw, out_vals, i + 2, first.dst, width) {
+    if run_live_after(raw, out_vals, i + 2, first.dst(), width) {
         return None;
     }
     Some(RawOp {
         kind,
         width,
-        dst: second.dst,
+        dst: second.dst(),
         lanes: width,
-        a: first.a,
-        b: first.b,
-        c: [second.b[0], RVal::Unused, RVal::Unused, RVal::Unused],
+        a: first.a(),
+        b: first.b(),
+        c: [second.b()[0], RVal::Unused, RVal::Unused, RVal::Unused],
         d: [RVal::Unused; 4],
         du: RVal::Unused,
         dv: RVal::Unused,
@@ -1990,7 +2059,7 @@ fn fuse_vmul_pair(
 
 /// True when a raw op writes `reg`.
 fn op_writes(op: &RawOp, reg: u16) -> bool {
-    reg >= op.dst && reg < op.dst + u16::from(op.lanes)
+    reg >= op.dst() && reg < op.dst() + u16::from(op.lanes)
 }
 
 /// Index of the last op before `before` that writes `reg`.
@@ -2008,10 +2077,10 @@ fn neg_source(raw: &[RawOp], before: usize, v: RVal) -> Option<RVal> {
     let RVal::Temp(s) = v else { return None };
     let d = last_write(raw, before, s)?;
     let op = &raw[d];
-    if op.kind != K_NEG || op.width != 1 || op.lanes != 1 || op.dst != s {
+    if op.kind() != K_NEG || op.width != 1 || op.lanes != 1 || op.dst() != s {
         return None;
     }
-    let x = op.a[0];
+    let x = op.a()[0];
     if x == RVal::Unused || x == RVal::Temp(s) {
         return None;
     }
@@ -2041,14 +2110,14 @@ fn resolve_uv_coord(raw: &[RawOp], i: usize, v: RVal) -> Option<UvCoord> {
     let plain = UvCoord { base: v, delta: RVal::Unused, sub: false };
     let Some(d) = last_write(raw, i, t) else { return Some(plain) };
     let op = &raw[d];
-    if op.kind == K_NEG && op.width == 1 && op.lanes == 1 && op.dst == t {
+    if op.kind() == K_NEG && op.width == 1 && op.lanes == 1 && op.dst() == t {
         return None;
     }
-    if !matches!(op.kind, K_ADD | K_SUB) || op.width != 1 || op.lanes != 1 || op.dst != t {
+    if !matches!(op.kind(), K_ADD | K_SUB) || op.width != 1 || op.lanes != 1 || op.dst() != t {
         return Some(plain);
     }
-    let base = op.a[0];
-    let mut delta = op.b[0];
+    let base = op.a()[0];
+    let mut delta = op.b()[0];
     if base == RVal::Unused
         || delta == RVal::Unused
         || base == RVal::Temp(t)
@@ -2063,7 +2132,7 @@ fn resolve_uv_coord(raw: &[RawOp], i: usize, v: RVal) -> Option<UvCoord> {
             }
         }
     }
-    let mut sub = op.kind == K_SUB;
+    let mut sub = op.kind() == K_SUB;
     if let Some(x) = neg_source(raw, i, delta) {
         if x == RVal::Temp(t) || x == RVal::Unused {
             return None;
@@ -2089,8 +2158,8 @@ fn resolve_uv_pair(raw: &[RawOp], i: usize, u_src: RVal, v_src: RVal) -> Option<
             if let Some(d) = last_write(raw, i, base_t) {
                 let op = raw[d];
                 let vector =
-                    matches!(op.kind, K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
-                if vector && op.dst == base_t && last_write(raw, i, base_t + 1) == Some(d) {
+                    matches!(op.kind(), K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
+                if vector && op.dst() == base_t && last_write(raw, i, base_t + 1) == Some(d) {
                     let u_lane = if tu == base_t { 0 } else { 1 };
                     let v_lane = 1 - u_lane;
                     let mut coords = [UvCoord {
@@ -2099,8 +2168,8 @@ fn resolve_uv_pair(raw: &[RawOp], i: usize, u_src: RVal, v_src: RVal) -> Option<
                         sub: false,
                     }; 2];
                     for (lane, slot) in coords.iter_mut().enumerate() {
-                        let base = op.a[lane];
-                        let mut delta = op.b[lane];
+                        let base = op.a()[lane];
+                        let mut delta = op.b()[lane];
                         if base == RVal::Unused || delta == RVal::Unused {
                             return None;
                         }
@@ -2114,7 +2183,7 @@ fn resolve_uv_pair(raw: &[RawOp], i: usize, u_src: RVal, v_src: RVal) -> Option<
                                 }
                             }
                         }
-                        let mut sub = op.kind == K_VSUB;
+                        let mut sub = op.kind() == K_VSUB;
                         if let Some(x) = neg_source(raw, i, delta) {
                             if x == RVal::Unused {
                                 return None;
@@ -2157,11 +2226,11 @@ fn fuse_uv_offsets(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
     let mut resolved: Vec<(usize, UvCoord, UvCoord)> = Vec::new();
     for i in 0..raw.len() {
         let op = raw[i];
-        let fused = matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD);
+        let fused = matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD);
         if !fused || op.width == 0 || op.width > 4 || op.lanes != op.width {
             continue;
         }
-        let Some((u, v)) = resolve_uv_pair(raw, i, op.a[0], op.b[0]) else {
+        let Some((u, v)) = resolve_uv_pair(raw, i, op.a()[0], op.b()[0]) else {
             continue;
         };
         if u.delta != RVal::Unused || v.delta != RVal::Unused {
@@ -2218,10 +2287,10 @@ fn fuse_uv_offsets(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
         while i < raw.len() {
             let op = raw[i];
             let scalar =
-                matches!(op.kind, K_ADD | K_SUB | K_NEG) && op.width == 1 && op.lanes == 1;
-            let vector = matches!(op.kind, K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
+                matches!(op.kind(), K_ADD | K_SUB | K_NEG) && op.width == 1 && op.lanes == 1;
+            let vector = matches!(op.kind(), K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
             if (scalar || vector)
-                && !run_live_after(raw, out_vals, i + 1, op.dst, op.lanes)
+                && !run_live_after(raw, out_vals, i + 1, op.dst(), op.lanes)
             {
                 raw.remove(i);
                 changed = true;
@@ -2257,7 +2326,7 @@ fn mark_dead_reads(raw: &[RawOp], num_regs: usize, out_vals: &[RVal; 4]) -> Vec<
             }
         }
         for k in 0..op.lanes as u16 {
-            let r = op.dst + k;
+            let r = op.dst() + k;
             // An in-place op still reads the old value of a destination lane before writing it.
             if !reads[..n].contains(&r) {
                 if let Some(slot) = next.get_mut(r as usize) {
@@ -2291,13 +2360,7 @@ fn emit_hoist_group(
         push_op(
             tape,
             op_len,
-            MicroOp {
-                kind: K_LOAD | (width_bits << 5),
-                dst: *next_slot,
-                a: (tag << 6) | start as u8,
-                b: 0,
-                c: 0,
-            },
+            MicroOp::new(K_LOAD | (width_bits << 5), *next_slot, (tag << 6) | start as u8, 0, 0),
         )?;
         *next_slot += count as u8;
         mask &= !(((1u64 << count) - 1) << start);
@@ -2355,9 +2418,9 @@ fn encode_tape_ops(
     let mut uv_count = 0usize;
     let mut delta_count = 0usize;
     for (i, op) in raw.iter().enumerate() {
-        let lanes = operand_lanes(op.kind, op.width);
+        let lanes = operand_lanes(op.kind(), op.width);
         let a = enc_run(
-            &op.a,
+            &op.a(),
             lanes[0],
             &map,
             hoist,
@@ -2368,7 +2431,7 @@ fn encode_tape_ops(
             op_len,
         )?;
         let b = enc_run(
-            &op.b,
+            &op.b(),
             lanes[1],
             &map,
             hoist,
@@ -2379,7 +2442,7 @@ fn encode_tape_ops(
             op_len,
         )?;
         let c = enc_run(
-            &op.c,
+            &op.c(),
             lanes[2],
             &map,
             hoist,
@@ -2389,7 +2452,7 @@ fn encode_tape_ops(
             tape,
             op_len,
         )?;
-        let fused_sample = matches!(op.kind, K_SAMPLE2D_MADD | K_SAMPLE2D_MULS);
+        let fused_sample = matches!(op.kind(), K_SAMPLE2D_MADD | K_SAMPLE2D_MULS);
         let uv = fused_sample && op.imm & UV_PATH_BIT != 0;
         if uv {
             let mut coord = |delta: RVal, sub: bool| -> Option<u8> {
@@ -2409,7 +2472,7 @@ fn encode_tape_ops(
             tape.uv_ops[uv_count] = un | (vn << 4);
             uv_count += 1;
         }
-        let base = if op.kind == K_SAMPLE2D_MADD {
+        let base = if op.kind() == K_SAMPLE2D_MADD {
             let acc = run_is_contiguous(&op.d, lanes[3], &map)?;
             if acc >= 64 {
                 return None;
@@ -2420,28 +2483,26 @@ fn encode_tape_ops(
         };
         // Allocate before releasing, so a source never shares a run with its own result.
         for k in 0..op.lanes as u16 {
-            if let Some(slot) = map.get_mut(op.dst as usize + k as usize) {
+            if let Some(slot) = map.get_mut(op.dst() as usize + k as usize) {
                 if *slot != u8::MAX {
                     *used &= !(1u32 << *slot);
                 }
             }
         }
         let width_bits = op.width.saturating_sub(1) & 3;
-        let c_byte = if matches!(
-            op.kind,
-            K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_NORM3_BIN | K_EXT
-        ) {
+        let c_byte = if matches!(op.kind(), K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_EXT) {
             op.imm
         } else {
             c
         };
-        let kind = op.kind | (width_bits << 5) | if uv { 1u8 << 7 } else { 0 };
+        let sub_bit = if op.kind() == K_NORM3_BIN && op.imm != 0 { 1u8 << 7 } else { 0 };
+        let kind = op.kind() | (width_bits << 5) | if uv { 1u8 << 7 } else { 0 } | sub_bit;
         let dst_bits = if fused_sample { base | ((op.imm & 7) << 5) } else { base };
-        push_op(tape, op_len, MicroOp { kind, dst: dst_bits, a, b, c: c_byte })?;
+        push_op(tape, op_len, MicroOp::new(kind, dst_bits, a, b, c_byte))?;
         if !fused_sample {
             *used |= run_mask(base, op.lanes);
             for k in 0..op.lanes as u16 {
-                *map.get_mut(op.dst as usize + k as usize)? = base + k as u8;
+                *map.get_mut(op.dst() as usize + k as usize)? = base + k as u8;
             }
         }
         let n = raw_reads(op, &mut reads);
@@ -2460,7 +2521,7 @@ fn encode_tape_ops(
             // Bind the result after releasing sources, which may share an IR register.
             *used |= run_mask(base, op.lanes);
             for k in 0..op.lanes as u16 {
-                *map.get_mut(op.dst as usize + k as usize)? = base + k as u8;
+                *map.get_mut(op.dst() as usize + k as usize)? = base + k as u8;
             }
         }
     }
@@ -2474,13 +2535,13 @@ fn encode_tape_ops(
     let mut has_fused = false;
     let mut uses_aux = false;
     for op in &tape.ops[..*op_len] {
-        let kind = op.kind & 0x1f;
-        let width = usize::from((op.kind >> 5) & 3) + 1;
-        let dst = op.dst & (MAX_TEMPS as u8 - 1);
-        let ext = kind == K_DOT3_MAX && op.kind & 0x80 != 0;
+        let kind = op.kind() & 0x1f;
+        let width = usize::from((op.kind() >> 5) & 3) + 1;
+        let dst = op.dst() & (MAX_TEMPS as u8 - 1);
+        let ext = kind == K_DOT3_MAX && op.kind() & 0x80 != 0;
         if ext
             && matches!(
-                op.c,
+                op.c(),
                 EXT_DFDX | EXT_DFDY | EXT_FWIDTH | EXT_FRAG_X | EXT_FRAG_Y
             )
         {
@@ -2506,7 +2567,7 @@ fn encode_tape_ops(
         }
         if matches!(kind, K_SAMPLE2D_MADD | K_SAMPLE2D_MULS) {
             has_fused = true;
-            if op.kind & 0x80 != 0 || (op.a < 64 && op.b < 64) {
+            if op.kind() & 0x80 != 0 || (op.a() < 64 && op.b() < 64) {
                 needs_scratch = true;
             }
         }
@@ -2912,7 +2973,7 @@ fn missing_quad(src: u8, off: usize, q: usize) -> Lane4 {
 fn lane_at_slice(
     src: u8,
     off: usize,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     mask: usize,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -2941,7 +3002,7 @@ fn lane_at_q_slice(
     src: u8,
     off: usize,
     q: usize,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     mask: usize,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3174,18 +3235,18 @@ fn resolve_run3<'a>(
 /// Loads a hoisted contiguous input, uniform or literal run into its temporary slots.
 #[inline(never)]
 fn tape_load(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
     let Some(out) = regs.get_mut(dst..dst + width) else { return false };
-    let base = (op.a & 63) as usize;
-    match op.a >> 6 {
+    let base = (op.a() & 63) as usize;
+    match op.a() >> 6 {
         SRC_INPUT => {
             let Some(src) = inputs.get(base..base + width) else { return false };
             out.copy_from_slice(src);
@@ -3205,66 +3266,67 @@ fn tape_load(
     true
 }
 
+/// Resolves one operand lane as a whole 16-lane register; scalar sources splat all four quads.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lane16_src(
+    src: u8,
+    off: usize,
+    regs: &TapeRegs,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> Lane16 {
+    if src < 64 {
+        return regs[((src as usize) + off) & (MAX_TEMPS - 1)];
+    }
+    match src >> 6 {
+        SRC_INPUT => inputs.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
+            Lane16::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32)))
+        }),
+        SRC_UNIFORM => Lane16::splat_f32(
+            uniforms
+                .get((src as usize & 63) + off)
+                .copied()
+                .unwrap_or_else(|| f32::from_bits(u32::from(src) ^ (off as u32))),
+        ),
+        _ => Lane16::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
+    }
+}
+
 /// Evaluates a scalar or vector lane op across the four quads of every lane in the run.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_vbin(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + width > regs.len() {
+    let head = op.head_key();
+    let width = usize::from(((head >> 5) & 3) as u8) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = usize::from((head >> 8) as u8) & mask;
+    if dst + width > MAX_TEMPS {
         return false;
     }
-    let kind = op.kind & 0x1f;
+    let kind = (head & 0x1f) as u8;
+    let a = (head >> 16) as u8;
+    let b = (head >> 24) as u8;
     for k in 0..width {
-        let (a0, a1, a2, a3) = lane_quads(op.a, k, regs, mask, inputs, uniforms, consts);
-        let (b0, b1, b2, b3) = lane_quads(op.b, k, regs, mask, inputs, uniforms, consts);
-        let out = &mut regs[dst + k];
-        match kind {
-            K_VADD | K_ADD => {
-                out.0[0] = a0.add(b0);
-                out.0[1] = a1.add(b1);
-                out.0[2] = a2.add(b2);
-                out.0[3] = a3.add(b3);
-            }
-            K_VSUB | K_SUB => {
-                out.0[0] = a0.sub(b0);
-                out.0[1] = a1.sub(b1);
-                out.0[2] = a2.sub(b2);
-                out.0[3] = a3.sub(b3);
-            }
-            K_VMUL | K_MUL => {
-                out.0[0] = a0.mul(b0);
-                out.0[1] = a1.mul(b1);
-                out.0[2] = a2.mul(b2);
-                out.0[3] = a3.mul(b3);
-            }
-            K_DIV => {
-                out.0[0] = a0.div(b0);
-                out.0[1] = a1.div(b1);
-                out.0[2] = a2.div(b2);
-                out.0[3] = a3.div(b3);
-            }
-            K_MAX => {
-                out.0[0] = a0.max(b0);
-                out.0[1] = a1.max(b1);
-                out.0[2] = a2.max(b2);
-                out.0[3] = a3.max(b3);
-            }
-            K_MIN => {
-                out.0[0] = a0.min(b0);
-                out.0[1] = a1.min(b1);
-                out.0[2] = a2.min(b2);
-                out.0[3] = a3.min(b3);
-            }
+        let av = lane16_src(a, k, regs, inputs, uniforms, consts);
+        let bv = lane16_src(b, k, regs, inputs, uniforms, consts);
+        let out = &mut regs[(dst + k) & mask];
+        *out = match kind {
+            K_VADD | K_ADD => av.add(bv),
+            K_VSUB | K_SUB => av.sub(bv),
+            K_VMUL | K_MUL => av.mul(bv),
+            K_DIV => av.div(bv),
+            K_MAX => av.max(bv),
+            K_MIN => av.min(bv),
             _ => return false,
-        }
+        };
     }
     true
 }
@@ -3273,21 +3335,21 @@ fn tape_vbin(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_clamp(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if width != 1 || dst + width > regs.len() {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if width != 1 || dst + width > MAX_TEMPS {
         return false;
     }
-    let x = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-    let lo = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
-    let hi = quads_of(lane_src(op.c, 0, regs, mask, inputs, uniforms, consts));
+    let x = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+    let lo = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let hi = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
     let out = &mut regs[dst];
     for q in 0..4 {
         out.0[q] = x[q].max(lo[q]).min(hi[q]);
@@ -3299,25 +3361,25 @@ fn tape_clamp(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_vmuls(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + width > regs.len() {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
         return false;
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out, tail) = rest.split_at_mut(width);
-    let Some(a) = resolve_run(op.a, width, head, tail, dst, width, inputs, uniforms, consts)
+    let Some(a) = resolve_run(op.a(), width, head, tail, dst, width, inputs, uniforms, consts)
     else {
         return false;
     };
-    let Some(s) = resolve_run1(op.b, head, tail, dst, width, inputs, uniforms, consts)
+    let Some(s) = resolve_run1(op.b(), head, tail, dst, width, inputs, uniforms, consts)
     else {
         return false;
     };
@@ -3341,22 +3403,22 @@ fn tape_vmuls(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_vfmadds(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + width > regs.len() {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
         return false;
     }
-    let s = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+    let s = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
     for k in 0..width {
-        let a = quads_of(lane_src(op.a, k, regs, mask, inputs, uniforms, consts));
-        let c = quads_of(lane_src(op.c, k, regs, mask, inputs, uniforms, consts));
+        let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
+        let c = quads_of(lane_src(op.c(), k, regs, mask, inputs, uniforms, consts));
         let out = &mut regs[(dst + k) & mask];
         for q in 0..4 {
             out.0[q] = a[q].mul_add(s[q], c[q]);
@@ -3369,21 +3431,21 @@ fn tape_vfmadds(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sub_div_clamp(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if width != 1 || dst + width > regs.len() {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if width != 1 || dst + width > MAX_TEMPS {
         return false;
     }
-    let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-    let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
-    let c = quads_of(lane_src(op.c, 0, regs, mask, inputs, uniforms, consts));
+    let a = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+    let b = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let c = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
     let zero = Lane4::zero();
     let one = Lane4::splat_f32(1.0);
     let out = &mut regs[dst];
@@ -3397,23 +3459,23 @@ fn tape_sub_div_clamp(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_vmul_chain(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + width > regs.len() {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
         return false;
     }
-    let kind = op.kind & 0x1f;
-    let s1 = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
-    let s2 = quads_of(lane_src(op.c, 0, regs, mask, inputs, uniforms, consts));
+    let kind = op.kind() & 0x1f;
+    let s1 = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let s2 = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
     for k in 0..width {
-        let a = quads_of(lane_src(op.a, k, regs, mask, inputs, uniforms, consts));
+        let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
         let out = &mut regs[(dst + k) & mask];
         for q in 0..4 {
             let product = a[q].mul(s1[q]);
@@ -3431,12 +3493,12 @@ fn tape_vmul_chain(
 /// Borrows `u`/`v` and the four output lanes straight out of `regs` when both inputs are
 /// temporary registers outside the output window, so a sample writes in place.
 fn sample_window(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     dst: usize,
     u_src: u8,
     v_src: u8,
 ) -> Option<(&Lane16, &Lane16, &mut [Lane16; 4])> {
-    let n = regs.len();
+    let n = MAX_TEMPS;
     if u_src >> 6 != SRC_TEMP || v_src >> 6 != SRC_TEMP || dst + 4 > n {
         return None;
     }
@@ -3458,7 +3520,7 @@ fn sample_window(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3466,9 +3528,9 @@ fn tape_sample2d(
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) {
-    let dst = op.dst as usize & (regs.len() - 1);
-    if let Some((u, v, out)) = sample_window(regs, dst, op.a, op.b) {
-        samplers.sample_2d_16(op.c, u, v, active, out);
+    let dst = op.dst() as usize & (MAX_TEMPS - 1);
+    if let Some((u, v, out)) = sample_window(regs, dst, op.a(), op.b()) {
+        samplers.sample_2d_16(op.c(), u, v, active, out);
         return;
     }
     tape_sample2d_slow(regs, dst, op, inputs, uniforms, consts, samplers, active);
@@ -3479,7 +3541,7 @@ fn tape_sample2d(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_slow(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     dst: usize,
     op: &MicroOp,
     inputs: &[Lane16],
@@ -3488,11 +3550,11 @@ fn tape_sample2d_slow(
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) {
-    let mask = regs.len() - 1;
-    let u = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let v = lane_at_slice(op.b, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let u = lane_at_slice(op.a(), 0, regs, mask, inputs, uniforms, consts);
+    let v = lane_at_slice(op.b(), 0, regs, mask, inputs, uniforms, consts);
     if let Some(out) = regs.get_mut(dst..dst + 4).and_then(|s| s.try_into().ok()) {
-        samplers.sample_2d_16(op.c, &u, &v, active, out);
+        samplers.sample_2d_16(op.c(), &u, &v, active, out);
         return;
     }
     tape_sample2d_wrapped(regs, dst, op, &u, &v, samplers, active);
@@ -3503,7 +3565,7 @@ fn tape_sample2d_slow(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_wrapped(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     dst: usize,
     op: &MicroOp,
     u: &Lane16,
@@ -3511,9 +3573,9 @@ fn tape_sample2d_wrapped(
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) {
-    let mask = regs.len() - 1;
+    let mask = MAX_TEMPS - 1;
     let mut sampled = [Lane16::zero(); 4];
-    samplers.sample_2d_16(op.c, u, v, active, &mut sampled);
+    samplers.sample_2d_16(op.c(), u, v, active, &mut sampled);
     for k in 0..4 {
         regs[(dst + k) & mask] = sampled[k];
     }
@@ -3521,7 +3583,7 @@ fn tape_sample2d_wrapped(
 
 /// Sampler slot packed into a fused sample op's `dst` bits 5-7.
 fn fused_sampler(op: &MicroOp) -> u8 {
-    op.dst >> 5
+    op.dst() >> 5
 }
 
 /// Samples one fused tap on the resolved unit when the run has one, so a multi-tap shader
@@ -3565,7 +3627,7 @@ fn fused_lane4<const FMA: bool>(sample: Lane4, w: Lane4, acc: Lane4) -> Lane4 {
 /// two channel values stay within eight XMM registers.
 #[inline(always)]
 fn fused_fold_channel<const FMA: bool>(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     mask: usize,
     dst: usize,
     src: usize,
@@ -3585,7 +3647,7 @@ fn fused_fold_channel<const FMA: bool>(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_fused<const FMA: bool>(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3594,20 +3656,20 @@ fn tape_sample2d_fused<const FMA: bool>(
     active: &Lane16,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let scratch = regs.len() - 4;
-    let dst = (op.dst as usize & 31) & mask;
-    if op.a < 64 && op.b < 64 {
-        let u = op.a as usize & (MAX_TEMPS - 1);
-        let v = op.b as usize & (MAX_TEMPS - 1);
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let scratch = MAX_TEMPS - 4;
+    let dst = (op.dst() as usize & 31) & mask;
+    if op.a() < 64 && op.b() < 64 {
+        let u = op.a() as usize & (MAX_TEMPS - 1);
+        let v = op.b() as usize & (MAX_TEMPS - 1);
         let (before, out_slice) = regs.split_at_mut(scratch);
         let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else { return };
         let (Some(u_ref), Some(v_ref)) = (before.get(u), before.get(v)) else { return };
         sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
-    } else if op.a >> 6 == SRC_INPUT && op.b >> 6 == SRC_INPUT {
-        let Some(u_ref) = inputs.get((op.a & 63) as usize) else { return };
-        let Some(v_ref) = inputs.get((op.b & 63) as usize) else { return };
+    } else if op.a() >> 6 == SRC_INPUT && op.b() >> 6 == SRC_INPUT {
+        let Some(u_ref) = inputs.get((op.a() & 63) as usize) else { return };
+        let Some(v_ref) = inputs.get((op.b() & 63) as usize) else { return };
         let (_, out_slice) = regs.split_at_mut(scratch);
         let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else { return };
         sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
@@ -3615,7 +3677,7 @@ fn tape_sample2d_fused<const FMA: bool>(
         tape_sample2d_fused_slow::<FMA>(regs, op, inputs, uniforms, consts, samplers, active);
         return;
     }
-    let w = scalar_lane(op.c, regs, mask, inputs, uniforms, consts);
+    let w = scalar_lane(op.c(), regs, mask, inputs, uniforms, consts);
     fused_fold_channel::<FMA>(regs, mask, dst, scratch, &w);
     if width > 1 {
         fused_fold_channel::<FMA>(regs, mask, dst + 1, scratch + 1, &w);
@@ -3631,7 +3693,7 @@ fn tape_sample2d_fused<const FMA: bool>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_muls(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3646,7 +3708,7 @@ fn tape_sample2d_muls(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_madd(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3732,7 +3794,7 @@ fn apply_scalar_offset(base: Lane16, packed: u8, scalar: &[f32; MAX_UV_DELTAS]) 
 #[inline(always)]
 fn uv_base(
     src: u8,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     mask: usize,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3762,7 +3824,7 @@ fn uv_base(
 #[inline(always)]
 fn scalar_lane(
     src: u8,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     mask: usize,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3793,7 +3855,7 @@ fn scalar_lane(
 fn uv_coord(
     src: u8,
     delta_id: u8,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     mask: usize,
     tape: &MicroTape,
     inputs: &[Lane16],
@@ -3819,7 +3881,7 @@ fn uv_coord(
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_uv<const FMA: bool>(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     packed: u8,
     inputs: &[Lane16],
@@ -3830,26 +3892,26 @@ fn tape_sample2d_uv<const FMA: bool>(
     deltas: &UvDeltas,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let scratch = regs.len() - 4;
-    let dst = (op.dst as usize & 31) & mask;
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let scratch = MAX_TEMPS - 4;
+    let dst = (op.dst() as usize & 31) & mask;
     let u: Lane16;
     let v: Lane16;
-    if deltas.all_scalar && op.a >> 6 == SRC_INPUT && op.b >> 6 == SRC_INPUT {
+    if deltas.all_scalar && op.a() >> 6 == SRC_INPUT && op.b() >> 6 == SRC_INPUT {
         let u_base = inputs
-            .get((op.a & 63) as usize)
+            .get((op.a() & 63) as usize)
             .copied()
-            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(op.a))));
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(op.a()))));
         u = apply_scalar_offset(u_base, packed & 0x0f, &deltas.scalar);
         let v_base = inputs
-            .get((op.b & 63) as usize)
+            .get((op.b() & 63) as usize)
             .copied()
-            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(op.b))));
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(op.b()))));
         v = apply_scalar_offset(v_base, packed >> 4, &deltas.scalar);
     } else {
         u = uv_coord(
-            op.a,
+            op.a(),
             packed & 0x0f,
             regs,
             mask,
@@ -3859,7 +3921,7 @@ fn tape_sample2d_uv<const FMA: bool>(
             deltas,
         );
         v = uv_coord(
-            op.b,
+            op.b(),
             packed >> 4,
             regs,
             mask,
@@ -3874,7 +3936,7 @@ fn tape_sample2d_uv<const FMA: bool>(
         let Some(out) = <&mut [Lane16; 4]>::try_from(scratch_slice).ok() else { return };
         sample_2d_16_with(unit, samplers, fused_sampler(op), &u, &v, active, out);
     }
-    let w = scalar_lane(op.c, regs, mask, inputs, uniforms, &tape.consts);
+    let w = scalar_lane(op.c(), regs, mask, inputs, uniforms, &tape.consts);
     fused_fold_channel::<FMA>(regs, mask, dst, scratch, &w);
     if width > 1 {
         fused_fold_channel::<FMA>(regs, mask, dst + 1, scratch + 1, &w);
@@ -3892,7 +3954,7 @@ fn tape_sample2d_uv<const FMA: bool>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_fused_slow<const FMA: bool>(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -3900,12 +3962,12 @@ fn tape_sample2d_fused_slow<const FMA: bool>(
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) {
-    let mask = regs.len() - 1;
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let dst = op.dst as usize & mask;
-    let u = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let v = lane_at_slice(op.b, 0, regs, mask, inputs, uniforms, consts);
-    let w = lane_at_slice(op.c, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let dst = op.dst() as usize & mask;
+    let u = lane_at_slice(op.a(), 0, regs, mask, inputs, uniforms, consts);
+    let v = lane_at_slice(op.b(), 0, regs, mask, inputs, uniforms, consts);
+    let w = lane_at_slice(op.c(), 0, regs, mask, inputs, uniforms, consts);
     let mut sampled = [Lane16::zero(); 4];
     samplers.sample_2d_16(fused_sampler(op), &u, &v, active, &mut sampled);
     for k in 0..width {
@@ -3918,7 +3980,7 @@ fn tape_sample2d_fused_slow<const FMA: bool>(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_muls_uv(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     packed: u8,
     inputs: &[Lane16],
@@ -3937,7 +3999,7 @@ fn tape_sample2d_muls_uv(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sample2d_madd_uv(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     packed: u8,
     inputs: &[Lane16],
@@ -3965,7 +4027,7 @@ fn fold_channel_lane(acc: &mut Lane16, sample: &Lane16, w: &Lane16) {
 /// hoisting the base coordinates and folding through disjoint accumulator and scratch slices.
 #[inline(never)]
 fn tape_sample2d_madd_uv_run(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     ops: &[MicroOp],
     uv_ops: &[u8],
     run: &RunCtx<'_, '_>,
@@ -3978,32 +4040,32 @@ fn tape_sample2d_madd_uv_run(
     let consts = run.consts;
     let active = run.active;
     let scalar = &run.deltas.scalar;
-    let kind = first.kind;
+    let kind = first.kind();
     let width = usize::from((kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let scratch = regs.len() - 4;
-    let dst = (first.dst as usize & 31) & mask;
+    let mask = MAX_TEMPS - 1;
+    let scratch = MAX_TEMPS - 4;
+    let dst = (first.dst() as usize & 31) & mask;
     let (head, tail) = regs.split_at_mut(scratch);
     let Ok(scratch_arr) = <&mut [Lane16; 4]>::try_from(tail) else { return 0 };
     let Some(acc) = head.get_mut(dst..dst + width) else { return 0 };
     let u_base = inputs
-        .get((first.a & 63) as usize)
+        .get((first.a() & 63) as usize)
         .copied()
-        .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.a))));
+        .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.a()))));
     let v_base = inputs
-        .get((first.b & 63) as usize)
+        .get((first.b() & 63) as usize)
         .copied()
-        .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.b))));
+        .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.b()))));
     let first_key = first.head_key();
     let mut used = 0usize;
     for (op, &packed) in ops.iter().zip(uv_ops) {
-        if op.head_key() != first_key || op.c < (SRC_CONST << 6) {
+        if op.head_key() != first_key || op.c() < (SRC_CONST << 6) {
             break;
         }
         let u = apply_scalar_offset(u_base, packed & 0x0f, scalar);
         let v = apply_scalar_offset(v_base, packed >> 4, scalar);
         unit.sample_into(&u, &v, active, scratch_arr);
-        let w = Lane16::splat_f32(consts[(op.c as usize) & (MAX_TAPE_CONSTS - 1)]);
+        let w = Lane16::splat_f32(consts[(op.c() as usize) & (MAX_TAPE_CONSTS - 1)]);
         fold_channel_lane(&mut acc[0], &scratch_arr[0], &w);
         if width > 1 {
             fold_channel_lane(&mut acc[1], &scratch_arr[1], &w);
@@ -4029,7 +4091,7 @@ fn discard_bits(cond: Lane4, active: Lane4, all: bool) -> u16 {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_discard_if(
-    regs: &[Lane16],
+    regs: &TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -4037,8 +4099,8 @@ fn tape_discard_if(
     active: &Lane16,
     discard_mask: &mut u16,
 ) {
-    let mask = regs.len() - 1;
-    let cond = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+    let mask = MAX_TEMPS - 1;
+    let cond = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
     let all = active.mask_all();
     let mut bits = 0u16;
     for q in 0..4 {
@@ -4050,7 +4112,7 @@ fn tape_discard_if(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_discard_cmp(
-    regs: &[Lane16],
+    regs: &TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -4058,10 +4120,10 @@ fn tape_discard_cmp(
     active: &Lane16,
     discard_mask: &mut u16,
 ) {
-    let mask = regs.len() - 1;
-    let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-    let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
-    let cond = match op.c {
+    let mask = MAX_TEMPS - 1;
+    let a = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+    let b = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let cond = match op.c() {
         CMP_LT => [a[0].lt(b[0]), a[1].lt(b[1]), a[2].lt(b[2]), a[3].lt(b[3])],
         CMP_LE => [a[0].le(b[0]), a[1].le(b[1]), a[2].le(b[2]), a[3].le(b[3])],
         CMP_GT => [a[0].gt(b[0]), a[1].gt(b[1]), a[2].gt(b[2]), a[3].gt(b[3])],
@@ -4080,17 +4142,17 @@ fn tape_discard_cmp(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_select(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    let cond = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-    let t = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
-    let f = quads_of(lane_src(op.c, 0, regs, mask, inputs, uniforms, consts));
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let cond = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+    let t = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let f = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
     for q in 0..4 {
         regs[dst].0[q] = Lane4::select(cond[q], t[q], f[q]);
     }
@@ -4100,7 +4162,7 @@ fn tape_select(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_pow_quad(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     dst: usize,
     q: usize,
     op: &MicroOp,
@@ -4108,22 +4170,22 @@ fn tape_pow_quad(
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let a = lane_at_q_slice(op.a, 0, q, regs, mask, inputs, uniforms, consts);
-    let b = lane_at_q_slice(op.b, 0, q, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let a = lane_at_q_slice(op.a(), 0, q, regs, mask, inputs, uniforms, consts);
+    let b = lane_at_q_slice(op.b(), 0, q, regs, mask, inputs, uniforms, consts);
     regs[dst].0[q] = a.pow(b);
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_pow(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let dst = op.dst as usize & (regs.len() - 1);
+    let dst = op.dst() as usize & (MAX_TEMPS - 1);
     for q in 0..4 {
         tape_pow_quad(regs, dst, q, op, inputs, uniforms, consts);
     }
@@ -4132,26 +4194,26 @@ fn tape_pow(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sqrt(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if op.kind & 0x80 != 0 {
-        let x = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-        let y = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if op.kind() & 0x80 != 0 {
+        let x = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+        let y = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
         let out = &mut regs[dst];
         for q in 0..4 {
             out.0[q] = y[q].mul_add(y[q], x[q].mul(x[q])).sqrt();
         }
         return;
     }
-    let quads = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+    let quads = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
     let out = &mut regs[dst];
-    if op.kind & 0x1f == K_SQRT {
+    if op.kind() & 0x1f == K_SQRT {
         for q in 0..4 {
             out.0[q] = quads[q].sqrt();
         }
@@ -4165,25 +4227,25 @@ fn tape_sqrt(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_dot3(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + 1 > regs.len() {
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + 1 > MAX_TEMPS {
         return false;
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(1);
     let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else { return false };
-    let Some(a) = resolve_run3(op.a, head, tail, dst, 1, inputs, uniforms, consts)
+    let Some(a) = resolve_run3(op.a(), head, tail, dst, 1, inputs, uniforms, consts)
     else {
         return false;
     };
-    let Some(b) = resolve_run3(op.b, head, tail, dst, 1, inputs, uniforms, consts)
+    let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts)
     else {
         return false;
     };
@@ -4248,21 +4310,21 @@ fn norm3_store_all(out: &mut [Lane16; 3], n: [Lane4; 3]) {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_norm3(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + 3 > regs.len() {
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + 3 > MAX_TEMPS {
         return false;
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(3);
     let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else { return false };
-    let Some(src) = resolve_run3(op.a, head, tail, dst, 3, inputs, uniforms, consts)
+    let Some(src) = resolve_run3(op.a(), head, tail, dst, 3, inputs, uniforms, consts)
     else {
         return false;
     };
@@ -4291,116 +4353,77 @@ fn tape_norm3(
     true
 }
 
+/// Resolves one operand's quads `q` and `q + 1` as three components, splatting scalar runs.
+#[inline(always)]
+fn run3_quad_pair(run: &Run3, q: usize) -> ([Lane4; 3], [Lane4; 3]) {
+    match run {
+        Run3::Lanes(s) => (
+            [s[0].0[q], s[1].0[q], s[2].0[q]],
+            [s[0].0[q + 1], s[1].0[q + 1], s[2].0[q + 1]],
+        ),
+        Run3::Scalars(s) => {
+            let v = [
+                Lane4::splat_f32(s[0]),
+                Lane4::splat_f32(s[1]),
+                Lane4::splat_f32(s[2]),
+            ];
+            (v, v)
+        }
+    }
+}
+
+/// Adds, normalizes and stores one pair of quads `q` and `q + 1` from two resolved runs.
+#[inline(always)]
+fn norm3_bin_pair(a: &Run3, b: &Run3, out: &mut [Lane16; 3], sign: Lane4, q: usize) {
+    let (a0, a1) = run3_quad_pair(a, q);
+    let (b0, b1) = run3_quad_pair(b, q);
+    let (n0, n1) = norm3_pair(
+        [
+            a0[0].add(b0[0].xor(sign)),
+            a0[1].add(b0[1].xor(sign)),
+            a0[2].add(b0[2].xor(sign)),
+        ],
+        [
+            a1[0].add(b1[0].xor(sign)),
+            a1[1].add(b1[1].xor(sign)),
+            a1[2].add(b1[2].xor(sign)),
+        ],
+    );
+    norm3_store_pair(out, q, n0, n1);
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_norm3_bin(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + 3 > regs.len() {
+    let head = op.head_key();
+    let mask = MAX_TEMPS - 1;
+    let dst = usize::from((head >> 8) as u8) & mask;
+    let a_src = (head >> 16) as u8;
+    let b_src = (head >> 24) as u8;
+    let sign_bits = if head & 0x80 != 0 { 0x8000_0000u32 } else { 0 };
+    if dst + 3 > MAX_TEMPS {
         return false;
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(3);
     let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else { return false };
-    let Some(a) = resolve_run3(op.a, head, tail, dst, 3, inputs, uniforms, consts)
+    let Some(a) = resolve_run3(a_src, head, tail, dst, 3, inputs, uniforms, consts)
     else {
         return false;
     };
-    let Some(b) = resolve_run3(op.b, head, tail, dst, 3, inputs, uniforms, consts)
+    let Some(b) = resolve_run3(b_src, head, tail, dst, 3, inputs, uniforms, consts)
     else {
         return false;
     };
-    let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
-    match (a, b) {
-        (Run3::Lanes(a), Run3::Lanes(b)) => {
-            let (n0, n1) = norm3_pair(
-                [
-                    a[0].0[0].add(b[0].0[0].xor(sign)),
-                    a[1].0[0].add(b[1].0[0].xor(sign)),
-                    a[2].0[0].add(b[2].0[0].xor(sign)),
-                ],
-                [
-                    a[0].0[1].add(b[0].0[1].xor(sign)),
-                    a[1].0[1].add(b[1].0[1].xor(sign)),
-                    a[2].0[1].add(b[2].0[1].xor(sign)),
-                ],
-            );
-            norm3_store_pair(out, 0, n0, n1);
-            let (n2, n3) = norm3_pair(
-                [
-                    a[0].0[2].add(b[0].0[2].xor(sign)),
-                    a[1].0[2].add(b[1].0[2].xor(sign)),
-                    a[2].0[2].add(b[2].0[2].xor(sign)),
-                ],
-                [
-                    a[0].0[3].add(b[0].0[3].xor(sign)),
-                    a[1].0[3].add(b[1].0[3].xor(sign)),
-                    a[2].0[3].add(b[2].0[3].xor(sign)),
-                ],
-            );
-            norm3_store_pair(out, 2, n2, n3);
-        }
-        (Run3::Lanes(a), Run3::Scalars(b)) => {
-            let b0 = Lane4::splat_f32(b[0]).xor(sign);
-            let b1 = Lane4::splat_f32(b[1]).xor(sign);
-            let b2 = Lane4::splat_f32(b[2]).xor(sign);
-            let (n0, n1) = norm3_pair(
-                [a[0].0[0].add(b0), a[1].0[0].add(b1), a[2].0[0].add(b2)],
-                [a[0].0[1].add(b0), a[1].0[1].add(b1), a[2].0[1].add(b2)],
-            );
-            norm3_store_pair(out, 0, n0, n1);
-            let (n2, n3) = norm3_pair(
-                [a[0].0[2].add(b0), a[1].0[2].add(b1), a[2].0[2].add(b2)],
-                [a[0].0[3].add(b0), a[1].0[3].add(b1), a[2].0[3].add(b2)],
-            );
-            norm3_store_pair(out, 2, n2, n3);
-        }
-        (Run3::Scalars(a), Run3::Lanes(b)) => {
-            let a0 = Lane4::splat_f32(a[0]);
-            let a1 = Lane4::splat_f32(a[1]);
-            let a2 = Lane4::splat_f32(a[2]);
-            let (n0, n1) = norm3_pair(
-                [
-                    a0.add(b[0].0[0].xor(sign)),
-                    a1.add(b[1].0[0].xor(sign)),
-                    a2.add(b[2].0[0].xor(sign)),
-                ],
-                [
-                    a0.add(b[0].0[1].xor(sign)),
-                    a1.add(b[1].0[1].xor(sign)),
-                    a2.add(b[2].0[1].xor(sign)),
-                ],
-            );
-            norm3_store_pair(out, 0, n0, n1);
-            let (n2, n3) = norm3_pair(
-                [
-                    a0.add(b[0].0[2].xor(sign)),
-                    a1.add(b[1].0[2].xor(sign)),
-                    a2.add(b[2].0[2].xor(sign)),
-                ],
-                [
-                    a0.add(b[0].0[3].xor(sign)),
-                    a1.add(b[1].0[3].xor(sign)),
-                    a2.add(b[2].0[3].xor(sign)),
-                ],
-            );
-            norm3_store_pair(out, 2, n2, n3);
-        }
-        (Run3::Scalars(a), Run3::Scalars(b)) => {
-            let (nx, ny, nz) = norm3_quad(
-                Lane4::splat_f32(a[0]).add(Lane4::splat_f32(b[0]).xor(sign)),
-                Lane4::splat_f32(a[1]).add(Lane4::splat_f32(b[1]).xor(sign)),
-                Lane4::splat_f32(a[2]).add(Lane4::splat_f32(b[2]).xor(sign)),
-            );
-            norm3_store_all(out, [nx, ny, nz]);
-        }
+    for q in (0..4).step_by(2) {
+        norm3_bin_pair(&a, &b, out, sign, q);
     }
     true
 }
@@ -4409,29 +4432,29 @@ fn tape_norm3_bin(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_dot3_max(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if dst + 1 > regs.len() {
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + 1 > MAX_TEMPS {
         return false;
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(1);
     let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else { return false };
-    let Some(a) = resolve_run3(op.a, head, tail, dst, 1, inputs, uniforms, consts)
+    let Some(a) = resolve_run3(op.a(), head, tail, dst, 1, inputs, uniforms, consts)
     else {
         return false;
     };
-    let Some(b) = resolve_run3(op.b, head, tail, dst, 1, inputs, uniforms, consts)
+    let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts)
     else {
         return false;
     };
-    let Some(cap) = resolve_run1(op.c, head, tail, dst, 1, inputs, uniforms, consts)
+    let Some(cap) = resolve_run1(op.c(), head, tail, dst, 1, inputs, uniforms, consts)
     else {
         return false;
     };
@@ -4449,23 +4472,23 @@ fn tape_dot3_max(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_cold_op(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let kind = op.kind & 0x1f;
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
+    let kind = op.kind() & 0x1f;
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
     match kind {
         K_MOV => {
-            let v = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let v = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
             regs[dst] = Lane16(v);
         }
         K_NEG => {
-            let v = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let v = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
             let mut out = [Lane4::zero(); 4];
             for q in 0..4 {
                 out[q] = v[q].neg();
@@ -4473,10 +4496,10 @@ fn tape_cold_op(
             regs[dst] = Lane16(out);
         }
         K_CMP => {
-            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let a = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
             let mut out = [Lane4::zero(); 4];
-            match op.c {
+            match op.c() {
                 CMP_LT => {
                     for q in 0..4 {
                         out[q] = a[q].lt(b[q]);
@@ -4511,8 +4534,8 @@ fn tape_cold_op(
             regs[dst] = Lane16(out);
         }
         K_AND => {
-            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
-            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let a = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
             let mut out = [Lane4::zero(); 4];
             for q in 0..4 {
                 out[q] = a[q].and(b[q]);
@@ -4522,7 +4545,7 @@ fn tape_cold_op(
         K_VFMADD => {
             for k in 0..width {
                 let x = quads_of(lane_src(
-                    op.a,
+                    op.a(),
                     k,
                     regs,
                     mask,
@@ -4531,7 +4554,7 @@ fn tape_cold_op(
                     consts,
                 ));
                 let y = quads_of(lane_src(
-                    op.b,
+                    op.b(),
                     k,
                     regs,
                     mask,
@@ -4540,7 +4563,7 @@ fn tape_cold_op(
                     consts,
                 ));
                 let z = quads_of(lane_src(
-                    op.c,
+                    op.c(),
                     k,
                     regs,
                     mask,
@@ -4767,7 +4790,7 @@ fn cos_lane16_slow(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16)
 fn lane_quads(
     src: u8,
     off: usize,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     mask: usize,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -4782,15 +4805,15 @@ fn lane_quads(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sin(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    let (x0, x1, x2, x3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let (x0, x1, x2, x3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
     sin_quads_into(x0, x1, x2, x3, &mut regs[dst]);
 }
 
@@ -4798,16 +4821,16 @@ fn tape_sin(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sin_mul(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    let (a0, a1, a2, a3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let (b0, b1, b2, b3) = lane_quads(op.b, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let (a0, a1, a2, a3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
+    let (b0, b1, b2, b3) = lane_quads(op.b(), 0, regs, mask, inputs, uniforms, consts);
     let x0 = a0.mul(b0);
     let x1 = a1.mul(b1);
     let x2 = a2.mul(b2);
@@ -4819,17 +4842,17 @@ fn tape_sin_mul(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_sin_madd(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    let (a0, a1, a2, a3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let (b0, b1, b2, b3) = lane_quads(op.b, 0, regs, mask, inputs, uniforms, consts);
-    let (c0, c1, c2, c3) = lane_quads(op.c, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let (a0, a1, a2, a3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
+    let (b0, b1, b2, b3) = lane_quads(op.b(), 0, regs, mask, inputs, uniforms, consts);
+    let (c0, c1, c2, c3) = lane_quads(op.c(), 0, regs, mask, inputs, uniforms, consts);
     let x0 = a0.mul_add(b0, c0);
     let x1 = a1.mul_add(b1, c1);
     let x2 = a2.mul_add(b2, c2);
@@ -4841,16 +4864,16 @@ fn tape_sin_madd(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_cos_mul(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    let (a0, a1, a2, a3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let (b0, b1, b2, b3) = lane_quads(op.b, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let (a0, a1, a2, a3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
+    let (b0, b1, b2, b3) = lane_quads(op.b(), 0, regs, mask, inputs, uniforms, consts);
     let x0 = a0.mul(b0);
     let x1 = a1.mul(b1);
     let x2 = a2.mul(b2);
@@ -4861,19 +4884,19 @@ fn tape_cos_mul(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_cos_abs(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    if op.c == EXT_COS {
-        let (x0, x1, x2, x3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if op.c() == EXT_COS {
+        let (x0, x1, x2, x3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
         cos_quads_into(x0, x1, x2, x3, &mut regs[dst]);
     } else {
-        let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
+        let v = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts);
         regs[dst] = v.abs();
     }
 }
@@ -4881,7 +4904,7 @@ fn tape_cos_abs(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_deriv(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
@@ -4889,10 +4912,10 @@ fn tape_deriv(
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
     let Some(aux) = aux else { return false };
-    let mask = regs.len() - 1;
-    let dst = op.dst as usize & mask;
-    let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
-    let d = match op.c {
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let v = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts);
+    let d = match op.c() {
         EXT_DFDX => v.dfdx(),
         EXT_DFDY => v.dfdy(),
         _ => v.fwidth(),
@@ -4908,22 +4931,22 @@ fn tape_deriv(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_vbin_s(
-    regs: &mut [Lane16],
+    regs: &mut TapeRegs,
     op: &MicroOp,
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    let mask = regs.len() - 1;
-    let width = usize::from((op.kind >> 5) & 3) + 1;
-    let dst = op.dst as usize & mask;
-    if dst + width > regs.len() {
+    let mask = MAX_TEMPS - 1;
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
         return false;
     }
-    let s = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
-    let code = op.c;
+    let s = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let code = op.c();
     for k in 0..width {
-        let a = quads_of(lane_src(op.a, k, regs, mask, inputs, uniforms, consts));
+        let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
         let out = &mut regs[(dst + k) & mask];
         for q in 0..4 {
             out.0[q] = match code {
@@ -4972,7 +4995,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         if FUSED {
             op_pos += 1;
         }
-        let kind = op.kind & 0x1f;
+        let kind = op.kind() & 0x1f;
         if FUSED && kind.wrapping_sub(K_SAMPLE2D_MULS) < 2 {
             // A fused sample op resolves its unit once per run of taps that share it, so a
             // 9-tap blur reuses one level, filter and wrap resolution instead of per tap.
@@ -4982,13 +5005,13 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             }
             let unit = run_ctx.fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
             if kind == K_SAMPLE2D_MADD {
-                if op.kind & 0x80 != 0 {
-                    let regs = &mut tape_regs[..N];
+                if op.kind() & 0x80 != 0 {
+                    let regs = &mut *tape_regs;
                     let run_ok = unit.is_some()
                         && run_ctx.deltas.all_scalar
-                        && op.a >> 6 == SRC_INPUT
-                        && op.b >> 6 == SRC_INPUT
-                        && op.c >= (SRC_CONST << 6);
+                        && op.a() >> 6 == SRC_INPUT
+                        && op.b() >> 6 == SRC_INPUT
+                        && op.c() >= (SRC_CONST << 6);
                     let used = if run_ok {
                         tape_sample2d_madd_uv_run(
                             regs,
@@ -5019,13 +5042,13 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         unit,
                     );
                 } else {
-                    let regs = &mut tape_regs[..N];
+                    let regs = &mut *tape_regs;
                     tape_sample2d_madd(
                         regs, op, inputs, uniforms, consts, samplers, active, unit,
                     );
                 }
-            } else if op.kind & 0x80 != 0 {
-                let regs = &mut tape_regs[..N];
+            } else if op.kind() & 0x80 != 0 {
+                let regs = &mut *tape_regs;
                 let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
                 uv_i += 1;
                 tape_sample2d_muls_uv(
@@ -5041,14 +5064,14 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     unit,
                 );
             } else {
-                let regs = &mut tape_regs[..N];
+                let regs = &mut *tape_regs;
                 tape_sample2d_muls(
                     regs, op, inputs, uniforms, consts, samplers, active, unit,
                 );
             }
             continue;
         }
-        let regs = &mut tape_regs[..N];
+        let regs = &mut *tape_regs;
         match kind {
             K_SAMPLE2D => {
                 tape_sample2d(regs, op, inputs, uniforms, consts, samplers, active);
@@ -5069,7 +5092,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_VMULS => {
-                if op.kind & 0x80 != 0 {
+                if op.kind() & 0x80 != 0 {
                     if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
                         return false;
                     }
@@ -5078,7 +5101,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_VADD | K_VSUB | K_VMUL => {
-                if op.kind & 0x80 != 0 {
+                if op.kind() & 0x80 != 0 {
                     if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
                         return false;
                     }
@@ -5092,7 +5115,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_CLAMP => {
-                if op.kind & 0x80 != 0 {
+                if op.kind() & 0x80 != 0 {
                     if !tape_sub_div_clamp(regs, op, inputs, uniforms, consts) {
                         return false;
                     }
@@ -5106,7 +5129,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_MULADD => {
-                if op.kind & 0x80 != 0 {
+                if op.kind() & 0x80 != 0 {
                     tape_sin_madd(regs, op, inputs, uniforms, consts);
                 } else if !tape_vfmadds(regs, op, inputs, uniforms, consts) {
                     return false;
@@ -5121,12 +5144,12 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_DOT3_MAX => {
-                if op.kind & 0x80 != 0 {
-                    match op.c {
+                if op.kind() & 0x80 != 0 {
+                    match op.c() {
                         EXT_FRAG_X | EXT_FRAG_Y => {
                             let Some(aux) = aux else { return false };
-                            let dst = op.dst as usize & (N - 1);
-                            regs[dst] = Lane16(if op.c == EXT_FRAG_X {
+                            let dst = op.dst() as usize & (N - 1);
+                            regs[dst] = Lane16(if op.c() == EXT_FRAG_X {
                                 *aux.frag_x
                             } else {
                                 *aux.frag_y
@@ -5170,8 +5193,40 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         }
     }
     let Some(out) = outs.first_mut() else { return false };
-    tape_out(tape, &tape_regs[..N], inputs, uniforms, consts, out);
+    tape_out(tape, tape_regs, inputs, uniforms, out);
     true
+}
+
+/// Copies one temporary tape output lane into `out`.
+#[inline(never)]
+fn tape_out_temp(regs: &TapeRegs, src: u8, out: &mut Lane16) {
+    *out = regs[usize::from(src) & (MAX_TEMPS - 1)];
+}
+
+/// Resolves one scalar or varying tape output lane into `out`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_out_scalar(
+    src: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    out: &mut Lane16,
+) {
+    let slot = (src & 63) as usize;
+    *out = match src >> 6 {
+        SRC_INPUT => inputs
+            .get(slot)
+            .copied()
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(src)))),
+        SRC_UNIFORM => Lane16::splat_f32(
+            uniforms
+                .get(slot)
+                .copied()
+                .unwrap_or_else(|| f32::from_bits(u32::from(src))),
+        ),
+        _ => Lane16::splat_f32(consts[usize::from(src) & (MAX_TAPE_CONSTS - 1)]),
+    };
 }
 
 /// Resolves the four tape output lanes into `out`; shared by every `eval_tape_ops` copy.
@@ -5179,23 +5234,19 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
 #[allow(clippy::too_many_arguments)]
 fn tape_out(
     tape: &MicroTape,
-    regs: &[Lane16],
+    regs: &TapeRegs,
     inputs: &[Lane16],
     uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
     out: &mut [Lane16; 4],
 ) {
+    let consts = &tape.consts;
     let out_src = u32::from_le_bytes(tape.out);
-    let mask = regs.len() - 1;
     for (ch, slot) in out.iter_mut().enumerate() {
         let src = (out_src >> (ch * 8)) as u8;
-        match lane_src(src, 0, regs, mask, inputs, uniforms, consts) {
-            LaneSrc::Lane(v) => *slot = *v,
-            LaneSrc::Splat(s) => {
-                for q in 0..4 {
-                    slot.0[q] = s;
-                }
-            }
+        if src < 64 {
+            tape_out_temp(regs, src, slot);
+        } else {
+            tape_out_scalar(src, inputs, uniforms, consts, slot);
         }
     }
 }
@@ -5874,10 +5925,10 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         let taps = ops
             .iter()
-            .filter(|op| matches!(op.kind & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
+            .filter(|op| matches!(op.kind() & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
             .count();
         assert_eq!(taps, 9, "blur9 fuses every tap");
-        let packed = ops.iter().filter(|op| op.kind & 0x80 != 0).count();
+        let packed = ops.iter().filter(|op| op.kind() & 0x80 != 0).count();
         assert_eq!(packed, 8, "eight offset taps ride the packed-UV path");
         assert_eq!(taps - packed, 1, "the base tap has no offset to pack");
 
@@ -6553,10 +6604,10 @@ void main() {
         assert!(tape.needs_scratch(), "fused taps reserve the scratch lanes");
         assert!(tape.has_fused());
         let ops = &tape.ops[..tape.len as usize];
-        let fused_muls = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MULS).count();
-        let fused_madd = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MADD).count();
+        let fused_muls = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS).count();
+        let fused_madd = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MADD).count();
         assert_eq!((fused_muls, fused_madd), (1, 8), "one mul tap and eight madd taps fuse");
-        let uv_path = ops.iter().filter(|op| op.kind & 0x80 != 0).count();
+        let uv_path = ops.iter().filter(|op| op.kind() & 0x80 != 0).count();
         assert_eq!(uv_path, 8, "the eight shifted taps take the shifted-sample path");
         assert_eq!(
             tape.uv_deltas[..2].iter().filter(|&&d| d != 0).count(),
@@ -6596,10 +6647,10 @@ void main() {
         assert!(tape.needs_scratch());
         assert!(tape.has_fused());
         assert!(usize::from(tape.num_temps) <= MAX_TEMPS - 4);
-        let fused_muls = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MULS).count();
-        let fused_madd = ops.iter().filter(|op| op.kind & 0x1f == K_SAMPLE2D_MADD).count();
+        let fused_muls = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS).count();
+        let fused_madd = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MADD).count();
         assert_eq!((fused_muls, fused_madd), (1, 8), "one mul tap and eight madd taps fuse");
-        let uv_path = ops.iter().filter(|op| op.kind & 0x80 != 0).count();
+        let uv_path = ops.iter().filter(|op| op.kind() & 0x80 != 0).count();
         assert_eq!(uv_path, 8, "the eight shifted taps take the shifted-sample path");
         assert_eq!(tape.uv_delta_count, 8, "all eight scalar UV offsets fit");
     }
@@ -6745,9 +6796,9 @@ void main() {
         let kernel = parity_compiled(&prog, 64);
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         let ops = &tape.ops[..tape.len as usize];
-        assert!(ops.iter().any(|op| op.kind & 0x1f == K_SAMPLE2D), "sample must stay unfused");
+        assert!(ops.iter().any(|op| op.kind() & 0x1f == K_SAMPLE2D), "sample must stay unfused");
         assert!(
-            !ops.iter().any(|op| matches!(op.kind & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)),
+            !ops.iter().any(|op| matches!(op.kind() & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)),
             "a later read of the sample temp forbids fusion"
         );
     }
@@ -6759,8 +6810,8 @@ void main() {
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         assert_eq!(tape.len, 11, "lit_sphere fuses sub/norm3 and dot3/max pairs");
         let ops = &tape.ops[..tape.len as usize];
-        let norm3_bin = ops.iter().filter(|op| op.kind & 0x1f == K_NORM3_BIN).count();
-        let dot3_max = ops.iter().filter(|op| op.kind & 0x1f == K_DOT3_MAX).count();
+        let norm3_bin = ops.iter().filter(|op| op.kind() & 0x1f == K_NORM3_BIN).count();
+        let dot3_max = ops.iter().filter(|op| op.kind() & 0x1f == K_DOT3_MAX).count();
         assert_eq!((norm3_bin, dot3_max), (3, 2));
     }
 
@@ -6782,7 +6833,7 @@ void main() {
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         let ops = &tape.ops[..tape.len as usize];
         assert!(
-            ops.iter().any(|op| op.kind & 0x1f == K_SAMPLE2D_MULS),
+            ops.iter().any(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS),
             "the sample and weight still fuse when the offset temp is read later"
         );
     }
@@ -6828,8 +6879,8 @@ void main() {
         ];
         fuse_uv_offsets(&mut raw, &out_vals);
         assert_eq!(raw.len(), 1, "the dead offset op is dropped");
-        assert_eq!(raw[0].a[0], RVal::Input(0));
-        assert_eq!(raw[0].b[0], RVal::Input(1));
+        assert_eq!(raw[0].a()[0], RVal::Input(0));
+        assert_eq!(raw[0].b()[0], RVal::Input(1));
         assert_eq!(raw[0].du, RVal::Uniform(0));
         assert_eq!(raw[0].dv, RVal::Unused);
         assert_eq!(raw[0].imm & UV_PATH_BIT, UV_PATH_BIT);
@@ -6860,9 +6911,9 @@ void main() {
         fuse_uv_offsets(&mut raw, &out_vals);
         let sample = raw
             .iter()
-            .find(|op| matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
+            .find(|op| matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
             .expect("sample stays");
-        assert_eq!(sample.a[0], RVal::Temp(10), "a clobbered base forbids fusion");
+        assert_eq!(sample.a()[0], RVal::Temp(10), "a clobbered base forbids fusion");
         assert_eq!(sample.du, RVal::Unused);
         assert_eq!(sample.imm & UV_PATH_BIT, 0);
     }
@@ -6911,7 +6962,7 @@ void main() {
         let unfused = raw
             .iter()
             .filter(|op| {
-                matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
+                matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
                     && op.imm & UV_PATH_BIT == 0
             })
             .count();
@@ -6930,7 +6981,7 @@ void main() {
         let unfused = raw
             .iter()
             .filter(|op| {
-                matches!(op.kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
+                matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
                     && op.imm & UV_PATH_BIT == 0
             })
             .count();
@@ -6955,7 +7006,7 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         assert_eq!(ops.len(), 3, "single-use textured multiply needs no hoist loads");
         assert!(
-            ops.iter().all(|op| op.kind & 0x1f != K_LOAD),
+            ops.iter().all(|op| op.kind() & 0x1f != K_LOAD),
             "single-use sources must not hoist"
         );
         assert!(tape.num_temps <= 16, "without hoisting the tape fits the 16-temp file");
@@ -6973,7 +7024,7 @@ void main() {
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         let ops = &tape.ops[..tape.len as usize];
         assert!(
-            ops.iter().any(|op| op.kind & 0x1f == K_LOAD),
+            ops.iter().any(|op| op.kind() & 0x1f == K_LOAD),
             "reused sources still hoist"
         );
     }
@@ -7006,7 +7057,7 @@ void main() {
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         let ops = &tape.ops[..tape.len as usize];
         assert!(
-            ops.iter().all(|op| op.kind & 0x1f != K_LOAD),
+            ops.iter().all(|op| op.kind() & 0x1f != K_LOAD),
             "water reads each source once"
         );
         assert!(tape.num_temps <= 16);
@@ -7032,7 +7083,7 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         for kind in [K_VSUB, K_VADD, K_VMUL, K_SUB] {
             assert!(
-                ops.iter().any(|op| op.kind & 0x1f == kind),
+                ops.iter().any(|op| op.kind() & 0x1f == kind),
                 "arithmetic op {kind} must be present"
             );
         }
@@ -7056,7 +7107,7 @@ void main() {
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         let ops = &tape.ops[..tape.len as usize];
         for kind in [K_ADD, K_MUL, K_MULADD] {
-            assert!(ops.iter().any(|op| op.kind & 0x1f == kind), "op {kind} must be present");
+            assert!(ops.iter().any(|op| op.kind() & 0x1f == kind), "op {kind} must be present");
         }
     }
 
@@ -7081,7 +7132,7 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         for kind in [K_NORM3, K_NORM3_BIN, K_DOT3_MAX] {
             assert!(
-                ops.iter().any(|op| op.kind & 0x1f == kind),
+                ops.iter().any(|op| op.kind() & 0x1f == kind),
                 "normalize/dot op {kind} must be present"
             );
         }
@@ -7208,8 +7259,8 @@ void main() {
         for code in [EXT_FRAG_X, EXT_FRAG_Y, EXT_FWIDTH, EXT_SIN] {
             assert!(
                 ops.iter().any(|op| {
-                    (op.kind & 0x80 != 0 && op.c == code)
-                        || (code == EXT_SIN && op.kind == K_MULADD_SIN)
+                    (op.kind() & 0x80 != 0 && op.c() == code)
+                        || (code == EXT_SIN && op.kind() == K_MULADD_SIN)
                 }),
                 "missing extension op {code}"
             );
@@ -7260,7 +7311,7 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         for code in [EXT_DFDX, EXT_DFDY] {
             assert!(
-                ops.iter().any(|op| op.kind & 0x80 != 0 && op.c == code),
+                ops.iter().any(|op| op.kind() & 0x80 != 0 && op.c() == code),
                 "missing derivative op {code}"
             );
         }
@@ -7362,8 +7413,8 @@ void main() {
         for code in [EXT_COS, EXT_ABS] {
             assert!(
                 ops.iter().any(|op| {
-                    (op.kind & 0x80 != 0 && op.c == code)
-                        || (code == EXT_COS && op.kind == K_EXT && op.c == EXT_MUL_COS)
+                    (op.kind() & 0x80 != 0 && op.c() == code)
+                        || (code == EXT_COS && op.kind() == K_EXT && op.c() == EXT_MUL_COS)
                 }),
                 "missing extension op {code}"
             );
@@ -7382,7 +7433,7 @@ void main() {
         let kernel = recognize(&prog, true).expect("sprite recognized");
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
         let ops = &tape.ops[..tape.len as usize];
-        let fused = |base: u8| ops.iter().any(|op| op.kind & 0x80 != 0 && op.kind & 0x1f == base);
+        let fused = |base: u8| ops.iter().any(|op| op.kind() & 0x80 != 0 && op.kind() & 0x1f == base);
         assert!(fused(K_VSUB), "vUv * 2.0 - 1.0 fuses into one op");
         assert!(fused(K_SQRT), "length(p) fuses the multiply, multiply-add and root");
         assert!(fused(K_CLAMP), "clamp((1 - r) / edge, 0, 1) fuses into one op");
