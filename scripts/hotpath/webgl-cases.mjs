@@ -19,6 +19,9 @@ import {
   sphereGeometry,
   uniformLocation,
 } from "./webgl-helpers.mjs";
+import { createCorpus2dSimWebglCases } from "./webgl-corpus-2d-sim.mjs";
+import { createCorpus3dWebglCases } from "./webgl-corpus-3d.mjs";
+import { createCorpusApiWebglCases } from "./webgl-corpus-api.mjs";
 import { registerWebglExtraCases } from "./webgl-extra-cases.mjs";
 import { createRealWebglCases } from "./webgl-real-cases.mjs";
 import { registerWebglSuiteCases } from "./webgl-suite-cases.mjs";
@@ -729,7 +732,14 @@ export function registerWebglCases({ run }) {
 
   registerWebglSuiteCases({ runWebgl });
   registerWebglExtraCases({ runWebgl });
-  for (const { name, fn, setup, batch, timing } of createRealWebglCases()) {
-    runWebgl(name, fn, setup, batch, timing);
+  for (const list of [
+    createRealWebglCases(),
+    createCorpus3dWebglCases(),
+    createCorpus2dSimWebglCases(),
+    createCorpusApiWebglCases(),
+  ]) {
+    for (const { name, fn, setup, batch, timing } of list) {
+      runWebgl(name, fn, setup, batch, timing);
+    }
   }
 }
