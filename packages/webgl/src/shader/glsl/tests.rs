@@ -1,0 +1,2900 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use std::cell::RefCell;
+
+use super::*;
+use crate::math::{Lane16, Lane4};
+use crate::shader::ir::{
+    frag_out, needs_quad_neighbours, BitUnOp, CompiledShader, NullSampler, Op, TextureSampler,
+    MAX_MRT_OUTPUTS,
+};
+use crate::shader::codegen::MAX_RAW_OPS;
+use crate::shader::opt::optimize_and_verify;
+use crate::shader::vm::{FragmentBuiltins, ShaderVm};
+
+fn compile(src: &str, stage: ShaderStage, api: GlApi) -> Result<RawShader, String> {
+    compile_stage(src, stage, api)
+}
+
+fn ok(src: &str, stage: ShaderStage, api: GlApi) -> RawShader {
+    match compile(src, stage, api) {
+        Ok(s) => s,
+        Err(e) => panic!("{e}\n{src}"),
+    }
+}
+
+fn err(src: &str, stage: ShaderStage, api: GlApi) -> String {
+    match compile(src, stage, api) {
+        Ok(_) => panic!("expected an error:\n{src}"),
+        Err(e) => e,
+    }
+}
+
+const BLINN_VS: &str = r#"
+precision highp float;
+attribute vec3 a_position;
+attribute vec3 a_normal;
+attribute vec2 a_uv;
+uniform mat4 u_model;
+uniform mat4 u_viewProj;
+uniform mat3 u_normalMatrix;
+varying vec3 v_worldPos;
+varying vec3 v_normal;
+varying vec2 v_uv;
+void main() {
+  vec4 world = u_model * vec4(a_position, 1.0);
+  v_worldPos = world.xyz;
+  v_normal = normalize(u_normalMatrix * a_normal);
+  v_uv = a_uv;
+  gl_Position = u_viewProj * world;
+}
+"#;
+
+const BLINN_FS: &str = r#"
+precision highp float;
+varying vec3 v_worldPos;
+varying vec3 v_normal;
+varying vec2 v_uv;
+uniform sampler2D u_albedo;
+uniform vec3 u_eye;
+uniform vec3 u_lightPos[3];
+uniform vec3 u_lightColor[3];
+void main() {
+  vec3 n = normalize(v_normal);
+  vec3 albedo = texture2D(u_albedo, v_uv).rgb;
+  vec3 color = albedo * 0.05;
+  for (int i = 0; i < 3; i++) {
+    vec3 L = u_lightPos[i] - v_worldPos;
+    float d = length(L);
+    vec3 l = L / d;
+    float diff = max(dot(n, l), 0.0);
+    vec3 V = normalize(u_eye - v_worldPos);
+    vec3 H = normalize(l + V);
+    float spec = pow(max(dot(n, H), 0.0), 64.0);
+    color += (albedo * diff + vec3(spec)) * u_lightColor[i] / (1.0 + 0.1 * d * d);
+  }
+  gl_FragColor = vec4(color, 1.0);
+}
+"#;
+
+#[test]
+fn blinn_phong_compiles_with_reflection() {
+    let vs = ok(BLINN_VS, ShaderStage::Vertex, GlApi::WebGl1);
+    assert_eq!(vs.stage, ShaderStage::Vertex);
+    assert_eq!(vs.reflection.attributes.len(), 3);
+    assert_eq!(vs.reflection.attributes[0].name, "a_position");
+    assert_eq!(vs.reflection.attributes[0].ty, GlType::Vec3);
+    assert_eq!(vs.reflection.varyings.len(), 3);
+    assert_eq!(vs.reflection.varyings[0].slot_start, 0);
+    assert_eq!(vs.reflection.varyings[1].slot_start, 3);
+    assert_eq!(vs.reflection.uniform_f32_count, 16 + 16 + 9);
+    assert!(vs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::StoreOutput { slot: 0, .. })));
+
+    let fs = ok(BLINN_FS, ShaderStage::Fragment, GlApi::WebGl1);
+    assert_eq!(fs.reflection.sampler_count, 1);
+    assert_eq!(fs.reflection.color_output_count, 1);
+    assert!(!fs.reflection.uses_discard);
+    let light = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_lightPos")
+        .expect("u_lightPos");
+    assert_eq!(light.array_len, 3);
+    assert_eq!(light.ty, GlType::Vec3);
+    let albedo = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_albedo")
+        .expect("u_albedo");
+    assert_eq!(albedo.sampler_slot, Some(0));
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Sample2D { sampler: 0, .. })));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::ReturnVec4 { .. })));
+}
+
+const MAPLIBRE_VS: &str = r#"
+precision mediump float;
+uniform mat4 u_matrix;uniform bool u_flat;uniform float u_size[4];
+attribute vec2 a_pos;attribute float a_size;
+varying vec2 v_pos;
+void main(){v_pos=a_pos;gl_Position=u_matrix*vec4(a_pos,0.0,1.0);}
+"#;
+
+const MAPLIBRE_FS: &str = r#"
+precision mediump float;
+uniform sampler2D u_image;uniform float u_opacity;uniform bool u_flat;
+varying vec2 v_pos;
+float unpack_float(vec4 v){return dot(v,vec4(1.0,1.0/255.0,1.0/65025.0,1.0/16581375.0));}
+void main(){vec2 uv=v_pos;vec4 c=texture2D(u_image,uv);if(u_flat){gl_FragColor=vec4(c.rgb*u_opacity,1.0);return;}float d=unpack_float(c);vec2 p=gl_FragCoord.xy;gl_FragColor=vec4(vec3(d)*u_opacity,p.x*0.0);}
+"#;
+
+#[test]
+fn maplibre_minified_compiles() {
+    let vs = ok(MAPLIBRE_VS, ShaderStage::Vertex, GlApi::WebGl1);
+    assert_eq!(vs.reflection.attributes.len(), 2);
+    assert_eq!(vs.reflection.varyings.len(), 1);
+    let weights = vs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_size")
+        .expect("u_size");
+    assert_eq!(weights.array_len, 4);
+
+    let fs = ok(MAPLIBRE_FS, ShaderStage::Fragment, GlApi::WebGl1);
+    assert_eq!(
+        fs.reflection
+            .uniforms
+            .iter()
+            .filter(|u| u.sampler_slot.is_some())
+            .count(),
+        1
+    );
+    // The helper's early `return` and `main`'s early `return` both lower to control flow.
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::MaskPush { .. })));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::ReturnVec4 { .. })));
+}
+
+const THREE_VS: &str = r#"
+precision highp float;
+attribute vec3 a_position;
+attribute vec3 a_normal;
+uniform mat4 u_modelView;
+varying vec3 v_normal;
+varying vec3 v_view;
+void main(){vec4 mv=u_modelView*vec4(a_position,1.0);v_view=mv.xyz;v_normal=a_normal;gl_Position=mv;}
+"#;
+
+const THREE_FS: &str = r#"
+#define PI 3.141592653589793
+precision highp float;
+struct Light{vec3 pos;vec3 color;};
+uniform Light u_light;
+uniform samplerCube u_envMap;
+varying vec3 v_normal;
+varying vec3 v_view;
+void main(){vec3 n=normalize(v_normal);vec3 L=normalize(u_light.pos-v_view);float d=max(dot(n,L),0.0);if(d<0.001)discard;vec3 env=textureCube(u_envMap,reflect(-v_view,n)).rgb;gl_FragColor=vec4(u_light.color*d+env*PI*0.01,1.0);}
+"#;
+
+#[test]
+fn threejs_struct_and_cube_compile() {
+    ok(THREE_VS, ShaderStage::Vertex, GlApi::WebGl1);
+    let fs = ok(THREE_FS, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(fs.reflection.uses_discard);
+    let pos = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_light.pos")
+        .expect("u_light.pos");
+    assert_eq!(pos.ty, GlType::Vec3);
+    let color = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_light.color")
+        .expect("u_light.color");
+    assert_eq!(color.ty, GlType::Vec3);
+    assert!(fs
+        .reflection
+        .uniforms
+        .iter()
+        .any(|u| u.name == "u_envMap" && u.ty == GlType::SamplerCube));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::SampleCube { .. })));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::Discard)));
+}
+
+const ES3_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+uniform Scene { mat4 mvp; vec4 fog; };
+flat out int v_id;
+out vec3 v_normal;
+void main(){v_id=gl_VertexID+gl_InstanceID;v_normal=a_normal;gl_Position=mvp*vec4(a_position,1.0);}
+"#;
+
+const ES3_FS: &str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+flat in int v_id;
+in vec3 v_normal;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main(){vec4 c=texelFetch(u_tex,ivec2(gl_FragCoord.xy),0);vec3 n=normalize(v_normal);float edge=dFdx(n.x)+dFdy(n.y);fragColor=vec4(c.rgb*edge+vec3(float(v_id)*0.0),1.0);}
+"#;
+
+#[test]
+fn essl300_features_compile() {
+    let vs = ok(ES3_VS, ShaderStage::Vertex, GlApi::WebGl2);
+    assert_eq!(vs.reflection.attributes[0].location, Some(0));
+    assert_eq!(vs.reflection.attributes[1].location, Some(1));
+    assert_eq!(vs.reflection.attributes[0].slot_start, 0);
+    assert_eq!(vs.reflection.attributes[1].slot_start, 4);
+    assert!(vs
+        .reflection
+        .varyings
+        .iter()
+        .any(|v| v.name == "v_id" && v.flat));
+    let mvp = vs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "Scene.mvp")
+        .expect("Scene.mvp");
+    assert_eq!(mvp.ty, GlType::Mat4);
+    assert_eq!(mvp.block_name.as_deref(), Some("Scene"));
+    assert!(vs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::LoadBuiltin { id, .. } if *id == builtin_id::VERTEX_ID)));
+
+    let fs = ok(ES3_FS, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 1);
+    assert!(fs
+        .reflection
+        .varyings
+        .iter()
+        .any(|v| v.name == "v_id" && v.flat));
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TexelFetch2D { .. })));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::DfDx { .. })));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::DfDy { .. })));
+}
+
+#[test]
+fn negative_cases_return_errors() {
+    let recursion = err(
+            "precision highp float;\nfloat f(float x){return f(x);}\nvoid main(){gl_FragColor=vec4(f(1.0));}",
+            ShaderStage::Fragment,
+            GlApi::WebGl1,
+        );
+    assert!(recursion.contains("recursion"), "{recursion}");
+
+    let version = err(ES3_FS, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(version.contains("WebGL 1"), "{version}");
+
+    let syntax = err(
+        "precision highp float;\nvoid main( { gl_FragColor = vec4(1.0); }",
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+    assert!(syntax.starts_with("line "), "{syntax}");
+
+    let vertex_discard = err("void main(){discard;}", ShaderStage::Vertex, GlApi::WebGl1);
+    assert!(vertex_discard.contains("discard"), "{vertex_discard}");
+}
+
+#[test]
+fn overload_calling_another_overload_inlines() {
+    let src = r#"
+precision highp float;
+float sampleLum(vec2 uv) { return uv.x + uv.y; }
+float sampleLum(vec2 uv, float bias) { return sampleLum(uv) + bias; }
+void main() { gl_FragColor = vec4(sampleLum(vec2(0.25, 0.5), 0.125)); }
+"#;
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl1, &[], &NullSampler);
+    assert!(alive.all_true());
+    assert_eq!(outputs[0][0].to_array()[0], 0.875);
+}
+
+#[test]
+fn direct_recursion_still_rejected() {
+    let src = concat!(
+        "precision highp float;\n",
+        "float f(float x){return f(x);}\n",
+        "void main(){gl_FragColor=vec4(f(1.0));}"
+    );
+    let e = err(src, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("recursion is not allowed"), "{e}");
+}
+
+#[test]
+fn mutual_recursion_across_overloads_still_rejected() {
+    let src = concat!(
+        "precision highp float;\n",
+        "float f(float x){return f(x, 1.0);}\n",
+        "float f(float x, float y){return f(x);}\n",
+        "void main(){gl_FragColor=vec4(f(1.0));}"
+    );
+    let e = err(src, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("recursion is not allowed"), "{e}");
+}
+
+#[test]
+fn gl_frag_data_writes_multiple_attachments() {
+    let src = "precision mediump float;\nvoid main(){gl_FragData[1]=vec4(1.0);gl_FragData[0]=vec4(0.5);}\n";
+    let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl1);
+    assert_eq!(fs.reflection.color_output_count, 2);
+    let slots: Vec<u16> = fs
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::StoreOutput { slot, .. } => Some(*slot),
+            _ => None,
+        })
+        .collect();
+    assert!(slots.contains(&0) && slots.contains(&4), "{slots:?}");
+}
+
+#[test]
+fn struct_array_and_block_uniforms_flatten() {
+    let src = r#"#version 300 es
+precision highp float;
+struct Light { vec3 pos; vec3 color; };
+uniform Light u_lights[2];
+uniform Scene { mat4 viewProj; } scene;
+out vec4 fragColor;
+void main() {
+  vec3 c = u_lights[0].pos + u_lights[1].color + scene.viewProj[3].xyz;
+  fragColor = vec4(c, 1.0);
+}
+"#;
+    let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let names: Vec<&str> = fs
+        .reflection
+        .uniforms
+        .iter()
+        .map(|u| u.name.as_str())
+        .collect();
+    for want in [
+        "u_lights[0].pos",
+        "u_lights[0].color",
+        "u_lights[1].pos",
+        "u_lights[1].color",
+        "Scene.viewProj",
+    ] {
+        assert!(names.contains(&want), "missing {want}: {names:?}");
+    }
+    let block = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "Scene.viewProj")
+        .expect("block");
+    assert_eq!(block.block_name.as_deref(), Some("Scene"));
+    assert_eq!(fs.reflection.uniform_f32_count, 12 + 16);
+}
+
+#[test]
+fn arrays_construct_index_and_length() {
+    let src = r#"
+precision highp float;
+uniform float u_weights[4];
+void main() {
+  float k[3] = float[3](0.25, 0.5, 0.25);
+  int i = 1;
+  float acc = k[0] * u_weights[0] + k[i] * u_weights[1];
+  float n = float(k.length());
+  gl_FragColor = vec4(acc, n, k[2], 1.0);
+}
+"#;
+    let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let w = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_weights")
+        .expect("u_weights");
+    assert_eq!(w.array_len, 4);
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::Select { .. })));
+}
+
+/// More varying declarations than `MAX_VARYING_SLOTS` still filter by static use.
+#[test]
+fn fragment_varyings_past_the_slot_limit_filter_by_use() {
+    let mut src = String::from("precision highp float;\n");
+    for i in 0..70 {
+        src.push_str(&format!("varying float v{i};\n"));
+    }
+    src.push_str("void main(){ gl_FragColor = vec4(v69, 0.0, 0.0, 1.0); }\n");
+    let fs = ok(&src, ShaderStage::Fragment, GlApi::WebGl1);
+    assert_eq!(fs.reflection.varyings.len(), 1);
+    assert_eq!(fs.reflection.varyings[0].name, "v69");
+}
+
+#[test]
+fn invariant_statements_are_accepted() {
+    let src = r#"
+precision highp float;
+varying vec2 v_pos;
+invariant v_pos;
+invariant gl_Position;
+void main(){v_pos=vec2(0.0);gl_Position=vec4(1.0);}
+"#;
+    let vs = ok(src, ShaderStage::Vertex, GlApi::WebGl1);
+    assert_eq!(vs.reflection.varyings.len(), 1);
+}
+
+#[test]
+fn repeated_swizzle_is_only_rejected_as_an_assignment_target() {
+    let src = r#"
+precision highp float;
+void main() {
+  vec4 comp = vec4(1.0);
+  comp -= comp.xxyz * vec4(0.25);
+  gl_FragColor = comp;
+}
+"#;
+    ok(src, ShaderStage::Fragment, GlApi::WebGl1);
+
+    let bad = r#"
+precision highp float;
+void main() {
+  vec4 comp = vec4(1.0);
+  comp.xxyz = vec4(0.0);
+  gl_FragColor = comp;
+}
+"#;
+    let e = err(bad, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("repeats a component"), "{e}");
+}
+
+fn fragment_builtins() -> FragmentBuiltins {
+    FragmentBuiltins {
+        frag_coord_x: Lane16::zero(),
+        frag_coord_y: Lane16::zero(),
+        frag_coord_z: Lane16::zero(),
+        frag_coord_w: Lane16::splat_f32(1.0),
+        front_facing: Lane16::all_ones(),
+        point_coord_x: Lane16::zero(),
+        point_coord_y: Lane16::zero(),
+    }
+}
+
+/// Compiles, optimizes and executes a fragment shader over all 16 lanes.
+fn run_fragment(
+    src: &str,
+    api: GlApi,
+    inputs: &[Lane16],
+    samplers: &dyn TextureSampler,
+) -> ([[Lane16; 4]; MAX_MRT_OUTPUTS], Lane16) {
+    let raw = ok(src, ShaderStage::Fragment, api);
+    let shader: CompiledShader = optimize_and_verify(raw).expect("optimizer accepts the shader");
+    let mut vm = ShaderVm::new();
+    vm.init_draw(&shader, &[], samplers);
+    let mut outputs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+    let alive = vm.exec_fragment(
+        &shader,
+        &[],
+        samplers,
+        &fragment_builtins(),
+        inputs,
+        Lane16::all_ones(),
+        &mut outputs,
+    );
+    (outputs, alive)
+}
+
+const SAMPLE_COLOR: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+
+/// Records the sampler slots and explicit LODs the VM asks for.
+struct RecordingSampler {
+    size: (f32, f32),
+    slots: RefCell<Vec<u8>>,
+    lods: RefCell<Vec<[f32; 4]>>,
+    us: RefCell<Vec<[f32; 4]>>,
+    fetches: RefCell<Vec<[f32; 4]>>,
+}
+
+impl RecordingSampler {
+    fn new(size: (f32, f32)) -> Self {
+        Self {
+            size,
+            slots: RefCell::new(Vec::new()),
+            lods: RefCell::new(Vec::new()),
+            us: RefCell::new(Vec::new()),
+            fetches: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn color() -> [Lane4; 4] {
+        SAMPLE_COLOR.map(Lane4::splat_f32)
+    }
+}
+
+impl TextureSampler for RecordingSampler {
+    fn sample_2d(&self, sampler: u8, u: Lane4, _v: Lane4) -> [Lane4; 4] {
+        self.slots.borrow_mut().push(sampler);
+        self.us.borrow_mut().push(u.to_f32s());
+        Self::color()
+    }
+
+    fn sample_2d_lod(&self, _sampler: u8, _u: Lane4, _v: Lane4, lod: Lane4) -> [Lane4; 4] {
+        self.lods.borrow_mut().push(lod.to_f32s());
+        Self::color()
+    }
+
+    fn sample_cube(&self, _sampler: u8, _x: Lane4, _y: Lane4, _z: Lane4) -> [Lane4; 4] {
+        Self::color()
+    }
+
+    fn texel_fetch_2d(&self, _sampler: u8, x: Lane4, _y: Lane4, _lod: Lane4) -> [Lane4; 4] {
+        self.fetches.borrow_mut().push(x.to_f32s());
+        Self::color()
+    }
+
+    fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {
+        self.size
+    }
+}
+
+#[test]
+fn sampler_function_param_inlines_and_samples_correctly() {
+    let src = r#"
+precision highp float;
+uniform sampler2D u_unused;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+vec4 helper(sampler2D s, vec2 uv) { return texture2D(s, uv); }
+vec4 outer(sampler2D t, vec2 uv) { return helper(t, uv); }
+void main() { gl_FragColor = outer(u_tex, v_uv); }
+"#;
+    let samplers = RecordingSampler::new((1.0, 1.0));
+    let inputs = vec![Lane16::splat_f32(0.5), Lane16::splat_f32(0.5)];
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl1, &inputs, &samplers);
+    assert!(alive.all_true());
+    assert_eq!(
+        *samplers.slots.borrow(),
+        vec![1u8; 4],
+        "u_tex is sampler slot 1"
+    );
+    for (c, want) in SAMPLE_COLOR.iter().enumerate() {
+        for lane in outputs[0][c].to_array() {
+            assert!((lane - want).abs() < 1e-6, "channel {c}: {lane} != {want}");
+        }
+    }
+}
+
+#[test]
+fn sampler_local_var_still_rejected() {
+    let src = "precision highp float;\nvoid main(){sampler2D local_s;gl_FragColor=vec4(1.0);}";
+    let e = err(src, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("can only be a uniform"), "{e}");
+}
+
+#[test]
+fn texture_bias_and_texture_grad_compute_lod() {
+    let bias_src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+void main() { fragColor = texture(u_tex, v_uv, 2.0); }
+"#;
+    let uv = Lane16::from_array(core::array::from_fn(|i| i as f32 * 0.125));
+    let inputs = [uv, Lane16::zero()];
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let (_, alive) = run_fragment(bias_src, GlApi::WebGl2, &inputs, &samplers);
+    assert!(alive.all_true());
+    let lods = samplers.lods.borrow();
+    assert_eq!(lods.len(), 4);
+    for quad in lods.iter() {
+        for lod in quad {
+            assert!((lod - 3.0).abs() < 1e-4, "bias lod {lod}");
+        }
+    }
+    drop(lods);
+
+    let grad_src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+void main() { fragColor = textureGrad(u_tex, v_uv, vec2(0.25, 0.0), vec2(0.0, 0.25)); }
+"#;
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let (_, alive) = run_fragment(grad_src, GlApi::WebGl2, &inputs, &samplers);
+    assert!(alive.all_true());
+    let lods = samplers.lods.borrow();
+    assert_eq!(lods.len(), 4);
+    for quad in lods.iter() {
+        for lod in quad {
+            assert!((lod - 1.0).abs() < 1e-4, "grad lod {lod}");
+        }
+    }
+    drop(lods);
+
+    // The ES 1.00 spellings lower through the same bias / gradient paths.
+    let es1_bias = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_tex, v_uv, 2.0); }
+"#;
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let (_, alive) = run_fragment(es1_bias, GlApi::WebGl1, &inputs, &samplers);
+    assert!(alive.all_true());
+    assert_eq!(samplers.lods.borrow().len(), 4);
+
+    let es1_grad = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2DGradEXT(u_tex, v_uv, vec2(0.25, 0.0), vec2(0.0, 0.25)); }
+"#;
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let (_, alive) = run_fragment(es1_grad, GlApi::WebGl1, &inputs, &samplers);
+    assert!(alive.all_true());
+    assert_eq!(samplers.lods.borrow().len(), 4);
+
+    ok(
+            "precision highp float;\nuniform samplerCube u_c;\nvarying vec3 v_d;\nvoid main(){gl_FragColor=textureCube(u_c,v_d,1.0);}",
+            ShaderStage::Fragment,
+            GlApi::WebGl1,
+        );
+}
+
+#[test]
+fn switch_case_fallthrough_default_and_nested_loop_break() {
+    let src = r#"#version 300 es
+precision highp float;
+in float v_sel;
+out vec4 fragColor;
+void main() {
+  int sel = int(v_sel);
+  float result = -1.0;
+  for (int outer = 0; outer < 2; outer++) {
+    switch (sel) {
+      case 0:
+        result = 10.0;
+        break;
+        result = -5.0;
+      case 1:
+      case 2:
+        result = 20.0;
+        break;
+      case 3:
+        result = 0.0;
+        for (int i = 0; i < 10; i++) {
+          if (i == 3) break;
+          result += 1.0;
+        }
+        break;
+      default:
+        result = 99.0;
+    }
+    result += float(outer);
+  }
+  fragColor = vec4(result, 0.0, 0.0, 1.0);
+}
+"#;
+    let values: [f32; 16] = core::array::from_fn(|i| match i % 5 {
+        0 => 0.0,
+        1 => 1.0,
+        2 => 2.0,
+        3 => 3.0,
+        _ => 99.0,
+    });
+    let (outputs, alive) = run_fragment(
+        src,
+        GlApi::WebGl2,
+        &[Lane16::from_array(values)],
+        &NullSampler,
+    );
+    assert!(alive.all_true());
+    let got = outputs[0][0].to_array();
+    let want = values.map(|v| match v as i32 {
+        0 => 11.0,
+        1 | 2 => 21.0,
+        3 => 4.0,
+        _ => 100.0,
+    });
+    for lane in 0..16 {
+        assert!(
+            (got[lane] - want[lane]).abs() < 1e-6,
+            "lane {lane}: {} != {}",
+            got[lane],
+            want[lane]
+        );
+        assert!((outputs[0][3].to_array()[lane] - 1.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn struct_inline_variable_and_noperspective_compile() {
+    let src = r#"#version 300 es
+precision highp float;
+struct Light { vec3 pos; vec3 color; } light;
+out vec4 fragColor;
+void main(){ fragColor = vec4(light.pos + light.color, 1.0); }
+"#;
+    let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::ReturnVec4 { .. })));
+
+    let vs = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+noperspective out vec2 v_uv;
+void main(){ v_uv = a_pos; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+    ok(vs, ShaderStage::Vertex, GlApi::WebGl2);
+}
+
+#[test]
+fn std140_block_layout_pads_vec3_float_and_arrays() {
+    let src = r#"#version 300 es
+precision highp float;
+uniform Block { vec3 v; float f; float arr[2]; mat3 m; } blk;
+out vec4 fragColor;
+void main(){ fragColor = vec4(blk.v + vec3(blk.f + blk.arr[1]) + blk.m[0], 1.0); }
+"#;
+    let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let offset = |name: &str| {
+        fs.reflection
+            .uniforms
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| u.offset)
+            .unwrap_or(u16::MAX)
+    };
+    assert_eq!(offset("Block.v"), 0);
+    assert_eq!(offset("Block.f"), 3);
+    assert_eq!(offset("Block.arr"), 4);
+    assert_eq!(offset("Block.m"), 12);
+    assert_eq!(fs.reflection.uniform_f32_count, 24);
+}
+
+#[test]
+fn fragment_output_locations_follow_layout_qualifiers() {
+    let single = r#"#version 300 es
+precision highp float;
+layout(location = 2) out vec4 c;
+void main(){ c = vec4(1.0); }
+"#;
+    let fs = ok(single, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 3);
+    assert!(
+        fs.ops
+            .iter()
+            .any(|op| matches!(op, Op::StoreOutput { slot: 8, .. })),
+        "{:?}",
+        fs.ops
+    );
+
+    let spread = r#"#version 300 es
+precision highp float;
+layout(location = 0) out vec4 a;
+layout(location = 2) out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(2.0); }
+"#;
+    let fs = ok(spread, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 3);
+    let slots: Vec<u16> = fs
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::StoreOutput { slot, .. } => Some(*slot),
+            _ => None,
+        })
+        .collect();
+    assert!(slots.contains(&0) && slots.contains(&8), "{slots:?}");
+
+    let dup = r#"#version 300 es
+precision highp float;
+layout(location = 1) out vec4 a;
+layout(location = 1) out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(2.0); }
+"#;
+    let e = err(dup, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("share location"), "{e}");
+
+    let gap = r#"#version 300 es
+precision highp float;
+layout(location = 1) out vec4 a;
+out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(2.0); }
+"#;
+    let fs = ok(gap, ShaderStage::Fragment, GlApi::WebGl2);
+    let slots: Vec<u16> = fs
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::StoreOutput { slot, .. } => Some(*slot),
+            _ => None,
+        })
+        .collect();
+    assert!(slots.contains(&4) && slots.contains(&0), "{slots:?}");
+    assert_eq!(fs.reflection.color_output_count, 2);
+}
+
+/// MapLibre's prelude and body both declare `fragColor`; the second is the same variable.
+#[test]
+fn redeclared_fragment_output_reuses_its_location() {
+    let maplibre = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+out highp vec4 fragColor;
+void main(){ fragColor = vec4(1.0, 0.25, 0.5, 1.0); }
+"#;
+    let fs = ok(maplibre, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 1);
+    assert!(
+        fs.ops.iter().any(|op| matches!(op, Op::ReturnVec4 { .. })),
+        "{:?}",
+        fs.ops
+    );
+    assert!(
+        !fs.ops.iter().any(|op| matches!(op, Op::StoreOutput { .. })),
+        "{:?}",
+        fs.ops
+    );
+    let (outputs, alive) = run_fragment(maplibre, GlApi::WebGl2, &[], &NullSampler);
+    assert!(alive.all_true());
+    for (channel, want) in [1.0, 0.25, 0.5, 1.0].into_iter().enumerate() {
+        assert_eq!(
+            outputs[0][channel].to_array()[0],
+            want,
+            "location 0 channel {channel}"
+        );
+    }
+}
+
+#[test]
+fn distinct_fragment_outputs_keep_their_own_locations() {
+    let distinct = r#"#version 300 es
+precision highp float;
+out vec4 a;
+out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(0.5); }
+"#;
+    let fs = ok(distinct, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 2);
+    let slots: Vec<u16> = fs
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::StoreOutput { slot, .. } => Some(*slot),
+            _ => None,
+        })
+        .collect();
+    assert!(slots.contains(&0) && slots.contains(&4), "{slots:?}");
+
+    let explicit = r#"#version 300 es
+precision highp float;
+layout(location = 0) out vec4 a;
+layout(location = 1) out vec4 b;
+void main(){ a = vec4(1.0); b = vec4(0.5); }
+"#;
+    let fs = ok(explicit, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 2);
+
+    // The same name at the same explicit location is still one variable.
+    let same = r#"#version 300 es
+precision highp float;
+layout(location = 0) out vec4 a;
+layout(location = 0) out vec4 a;
+void main(){ a = vec4(1.0); }
+"#;
+    let fs = ok(same, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(fs.reflection.color_output_count, 1);
+
+    // A redeclaration that moves the name to another location is rejected.
+    let conflict = r#"#version 300 es
+precision highp float;
+layout(location = 0) out vec4 a;
+layout(location = 1) out vec4 a;
+void main(){ a = vec4(1.0); }
+"#;
+    let e = err(conflict, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(e.contains("redeclared at location 1"), "{e}");
+}
+
+#[test]
+fn parse_and_array_caps_fail_cleanly() {
+    let deep = format!(
+        "precision highp float;\nvoid main(){{ gl_FragColor = vec4({}1.0{}); }}",
+        "(".repeat(200),
+        ")".repeat(200)
+    );
+    let e = err(&deep, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("nest"), "{e}");
+
+    let big = "precision highp float;\nvoid main(){ float a[5000]; gl_FragColor = vec4(a[0]); }";
+    let e = err(big, ShaderStage::Fragment, GlApi::WebGl1);
+    assert!(e.contains("array size"), "{e}");
+}
+
+#[test]
+fn es3_inverse_hyperbolic_and_modf_execute() {
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(asinh(1.0), acosh(2.0), atanh(0.5), 1.0); }
+"#;
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl2, &[], &NullSampler);
+    assert!(alive.all_true());
+    let got: Vec<f32> = (0..3).map(|c| outputs[0][c].to_array()[0]).collect();
+    assert!((got[0] - 0.8813736).abs() < 1e-4, "{got:?}");
+    assert!((got[1] - 1.316_958).abs() < 1e-4, "{got:?}");
+    assert!((got[2] - 0.54930615).abs() < 1e-4, "{got:?}");
+
+    let modf = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ float ip; float frac = modf(-2.75, ip); fragColor = vec4(ip, frac, 0.0, 1.0); }
+"#;
+    let (outputs, alive) = run_fragment(modf, GlApi::WebGl2, &[], &NullSampler);
+    assert!(alive.all_true());
+    assert!((outputs[0][0].to_array()[0] + 2.0).abs() < 1e-6);
+    assert!((outputs[0][1].to_array()[0] + 0.75).abs() < 1e-6);
+}
+
+#[test]
+fn nested_same_name_macro_evaluates() {
+    let src = r#"
+precision highp float;
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+void main(){ gl_FragColor = vec4(float(MAX(MAX(1, 2), 3))); }
+"#;
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl1, &[], &NullSampler);
+    assert!(alive.all_true());
+    assert_eq!(outputs[0][0].to_array()[0], 3.0);
+}
+
+#[test]
+fn depth_range_and_limit_constants_compile() {
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(gl_DepthRange.near + gl_DepthRange.far + gl_DepthRange.diff,
+                   float(gl_MaxVertexAttribs + gl_MaxDrawBuffers), 0.0, 1.0);
+}
+"#;
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl2, &[], &NullSampler);
+    assert!(alive.all_true());
+    assert!((outputs[0][0].to_array()[0] - 2.0).abs() < 1e-6);
+    assert!((outputs[0][1].to_array()[0] - 20.0).abs() < 1e-6);
+}
+
+#[test]
+fn pack_and_unpack_unorm2x16_round_trip() {
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uint p = packUnorm2x16(vec2(0.25, 0.0));
+  fragColor = vec4(unpackUnorm2x16(p), 0.0, 1.0);
+}
+"#;
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl2, &[], &NullSampler);
+    assert!(alive.all_true());
+    let x = outputs[0][0].to_array()[0];
+    let y = outputs[0][1].to_array()[0];
+    assert!((x - 0.25).abs() < 1e-3, "{x}");
+    assert!(y.abs() < 1e-6, "{y}");
+}
+
+/// Compiles, optimizes and runs a fragment shader with `uniforms` bound.
+fn run_fragment_uniforms(
+    src: &str,
+    api: GlApi,
+    uniforms: &[f32],
+    samplers: &dyn TextureSampler,
+) -> [[Lane16; 4]; MAX_MRT_OUTPUTS] {
+    let raw = ok(src, ShaderStage::Fragment, api);
+    let shader: CompiledShader = optimize_and_verify(raw).expect("optimizer accepts the shader");
+    let mut vm = ShaderVm::new();
+    vm.init_draw(&shader, uniforms, samplers);
+    let mut outputs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+    let alive = vm.exec_fragment(
+        &shader,
+        uniforms,
+        samplers,
+        &fragment_builtins(),
+        &[],
+        Lane16::all_ones(),
+        &mut outputs,
+    );
+    assert!(alive.all_true());
+    outputs
+}
+
+fn red_channel(src: &str, uniforms: &[f32]) -> f32 {
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, uniforms, &NullSampler);
+    outputs[0][0].to_array()[0]
+}
+
+#[test]
+fn lazy_ternary_with_texture_call_skips_untaken_arm() {
+    let src = r#"#version 300 es
+precision highp float;
+uniform bool u_flag;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+float sampleShadow(vec2 uv) { return texture(u_tex, uv).r; }
+void main() {
+  float s = u_flag ? sampleShadow(v_uv) : 1.0;
+  fragColor = vec4(vec3(s), 1.0);
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPush { .. })));
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskElse { .. })));
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPop)));
+    let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
+    assert!(compiled
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. })));
+    assert!(compiled
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::MaskElse { .. })));
+    assert!(compiled.ops.iter().any(|op| matches!(op, Op::MaskPop)));
+
+    let samplers = RecordingSampler::new((1.0, 1.0));
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[0.0], &samplers);
+    assert!(
+        samplers.slots.borrow().is_empty(),
+        "false u_flag must skip the sample"
+    );
+    for lane in outputs[0][0].to_array() {
+        assert!((lane - 1.0).abs() < 1e-6, "false lane {lane}");
+    }
+
+    let samplers = RecordingSampler::new((1.0, 1.0));
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[f32::from_bits(u32::MAX)], &samplers);
+    assert_eq!(
+        samplers.slots.borrow().len(),
+        4,
+        "true u_flag samples each quad"
+    );
+    for lane in outputs[0][0].to_array() {
+        assert!((lane - SAMPLE_COLOR[0]).abs() < 1e-6, "true lane {lane}");
+    }
+}
+
+#[test]
+fn lazy_ternary_with_texture_call_runs_only_taken_lanes() {
+    let src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec4 v_data;
+out vec4 fragColor;
+float sampleShadow(vec2 uv) { return texture(u_tex, uv).r; }
+void main() {
+  float s = v_data.w > 0.5 ? sampleShadow(v_data.xy) : 1.0;
+  fragColor = vec4(vec3(s), 1.0);
+}
+"#;
+    let flags: [f32; 16] = core::array::from_fn(|i| match i {
+        4 | 8..=11 => 1.0,
+        _ => 0.0,
+    });
+    let inputs = [
+        Lane16::zero(),
+        Lane16::zero(),
+        Lane16::zero(),
+        Lane16::from_array(flags),
+    ];
+    let samplers = RecordingSampler::new((1.0, 1.0));
+    let (outputs, alive) = run_fragment(src, GlApi::WebGl2, &inputs, &samplers);
+    assert!(alive.all_true());
+    // Quad 0 is all false, quad 1 has one true lane, quad 2 is all true, quad 3 is all false.
+    assert_eq!(samplers.slots.borrow().len(), 2, "only active quads sample");
+    let got = outputs[0][0].to_array();
+    for lane in 0..16 {
+        let want = if flags[lane] > 0.5 {
+            SAMPLE_COLOR[0]
+        } else {
+            1.0
+        };
+        assert!(
+            (got[lane] - want).abs() < 1e-6,
+            "lane {lane}: {} != {want}",
+            got[lane]
+        );
+    }
+}
+
+#[test]
+fn ternary_side_effects_mutate_only_the_taken_arm() {
+    let src = r#"#version 300 es
+precision highp float;
+in float v_flag;
+out vec4 fragColor;
+void main() {
+  float x = 0.0;
+  float y = 0.0;
+  bool c = v_flag > 0.5;
+  float z = c ? (x += 1.0) : (y += 1.0);
+  fragColor = vec4(x, y, z, 1.0);
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPush { .. })));
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskElse { .. })));
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPop)));
+    let flags: [f32; 16] = core::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { 0.0 });
+    let (outputs, alive) = run_fragment(
+        src,
+        GlApi::WebGl2,
+        &[Lane16::from_array(flags)],
+        &NullSampler,
+    );
+    assert!(alive.all_true());
+    let xs = outputs[0][0].to_array();
+    let ys = outputs[0][1].to_array();
+    let zs = outputs[0][2].to_array();
+    for lane in 0..16 {
+        let (want_x, want_y) = if flags[lane] > 0.5 {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        };
+        assert!(
+            (xs[lane] - want_x).abs() < 1e-6,
+            "lane {lane} x={}",
+            xs[lane]
+        );
+        assert!(
+            (ys[lane] - want_y).abs() < 1e-6,
+            "lane {lane} y={}",
+            ys[lane]
+        );
+        assert!((zs[lane] - 1.0).abs() < 1e-6, "lane {lane} z={}", zs[lane]);
+    }
+}
+
+#[test]
+fn simple_math_ternary_stays_branchless_select() {
+    let src = r#"#version 300 es
+precision highp float;
+in float a;
+out vec4 fragColor;
+void main() {
+  vec4 c = a > 0.0 ? vec4(1.0) : vec4(0.0);
+  float m = a > 0.0 ? max(a, 0.0) : 0.0;
+  fragColor = c + vec4(vec3(m), 0.0);
+}
+"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(raw.ops.iter().any(|op| matches!(op, Op::Select { .. })));
+    assert!(!raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::MaskPush { .. } | Op::MaskElse { .. } | Op::MaskPop)));
+    let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
+    assert!(compiled
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Select { .. } | Op::VecSelect { .. })));
+    assert!(!compiled.ops.iter().any(|op| matches!(
+        op,
+        Op::MaskPush { .. } | Op::IfCmp { .. } | Op::MaskElse { .. } | Op::MaskPop
+    )));
+}
+
+#[test]
+fn for_continue_skips_only_the_rest_of_that_iteration() {
+    let skip_tail = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ float acc = 0.0; for (int i = 0; i < 8; i++) { if (i == 3) { continue; } acc += 1.0; } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(skip_tail, &[]), 7.0);
+
+    let keep_head = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ float acc = 0.0; for (int i = 0; i < 8; i++) { acc += 1.0; if (i == 3) { continue; } acc += 10.0; } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(keep_head, &[]), 78.0);
+
+    let nested = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ float acc = 0.0; for (int i = 0; i < 4; i++) { for (int j = 0; j < 9; j++) { if (j == 4) { continue; } acc += 1.0; } } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(nested, &[]), 32.0);
+}
+
+#[test]
+fn for_continue_skips_only_the_rest_of_that_iteration_dynamic_bounds() {
+    let skip_tail = r#"#version 300 es
+precision highp float;
+uniform int u_n;
+out vec4 fragColor;
+void main(){ float acc = 0.0; for (int i = 0; i < u_n; i++) { if (i == 3) { continue; } acc += 1.0; } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(skip_tail, &[8.0]), 7.0);
+
+    let keep_head = r#"#version 300 es
+precision highp float;
+uniform int u_n;
+out vec4 fragColor;
+void main(){ float acc = 0.0; for (int i = 0; i < u_n; i++) { acc += 1.0; if (i == 3) { continue; } acc += 10.0; } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(keep_head, &[8.0]), 78.0);
+
+    let nested = r#"#version 300 es
+precision highp float;
+uniform int u_outer;
+uniform int u_inner;
+out vec4 fragColor;
+void main(){ float acc = 0.0; for (int i = 0; i < u_outer; i++) { for (int j = 0; j < u_inner; j++) { if (j == 4) { continue; } acc += 1.0; } } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(nested, &[4.0, 9.0]), 32.0);
+}
+
+#[test]
+fn nested_constant_loops_share_one_unroll_budget() {
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  float d = 0.0;
+  for (int a = 0; a < 16; a++)
+  for (int b = 0; b < 16; b++)
+  for (int c = 0; c < 16; c++)
+  for (int e = 0; e < 16; e++)
+  for (int f = 0; f < 16; f++)
+    d += float(a + b + c + e + f);
+  fragColor = vec4(d, 0.0, 0.0, 1.0);
+}
+"#;
+    match compile(src, ShaderStage::Fragment, GlApi::WebGl2) {
+        Ok(raw) => assert!(raw.ops.len() <= MAX_RAW_OPS, "{} ops", raw.ops.len()),
+        Err(e) => assert!(e.contains("ops"), "unexpected error: {e}"),
+    }
+}
+
+#[test]
+fn while_and_do_continue_skip_only_the_rest_of_that_iteration() {
+    let while_src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ float acc = 0.0; int i = 0; while (i < 8) { if (i == 3) { i++; continue; } acc += 1.0; i++; } fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(while_src, &[]), 7.0);
+
+    let do_src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ float acc = 0.0; int i = 0; do { i++; if (i == 4) { continue; } acc += 1.0; } while (i < 8); fragColor = vec4(acc, 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(do_src, &[]), 7.0);
+}
+
+#[test]
+fn std140_block_members_carry_offsets_strides_and_layout_flag() {
+    let src = r#"#version 300 es
+precision highp float;
+layout(std140) uniform U {
+  mat2 m2;
+  mat3 m3;
+  float f4[4];
+  vec2 v23[3];
+  vec3 v32[2];
+  mat3 m32[2];
+} u;
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(u.m2[0].x + u.m3[0].x + u.f4[1] + u.v23[1].x + u.v32[1].x + u.m32[1][0].x, 0.0, 0.0, 1.0);
+}
+"#;
+    let fs = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    let member = |name: &str| {
+        fs.reflection
+            .uniforms
+            .iter()
+            .find(|u| u.name == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let expected = [
+        ("U.m2", GlType::Mat2, 1u32, 0u16, 0u16),
+        ("U.m3", GlType::Mat3, 1, 8, 0),
+        ("U.f4", GlType::Float, 4, 20, 4),
+        ("U.v23", GlType::Vec2, 3, 36, 4),
+        ("U.v32", GlType::Vec3, 2, 48, 4),
+        ("U.m32", GlType::Mat3, 2, 56, 12),
+    ];
+    for (name, ty, len, offset, stride) in expected {
+        let u = member(name);
+        assert_eq!(u.ty, ty, "{name} type");
+        assert_eq!(u.array_len, len, "{name} length");
+        assert_eq!(u.offset, offset, "{name} offset");
+        assert_eq!(u.array_stride, stride, "{name} stride");
+        assert!(u.is_std140, "{name} must be a std140 member");
+    }
+    assert_eq!(fs.reflection.uniform_f32_count, 80);
+
+    let plain = r#"#version 300 es
+precision highp float;
+uniform vec3 u_light[2];
+out vec4 fragColor;
+void main(){ fragColor = vec4(u_light[1], 1.0); }
+"#;
+    let fs = ok(plain, ShaderStage::Fragment, GlApi::WebGl2);
+    let light = fs
+        .reflection
+        .uniforms
+        .iter()
+        .find(|u| u.name == "u_light")
+        .expect("u_light");
+    assert_eq!(
+        light.array_stride, 0,
+        "a packed uniform array has no std140 stride"
+    );
+    assert!(!light.is_std140);
+}
+
+#[test]
+fn pack_and_unpack_half2x16_use_ieee_binary16() {
+    let packed = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(float(packHalf2x16(vec2(1.0, 0.0))), 0.0, 0.0, 1.0); }
+"#;
+    assert_eq!(red_channel(packed, &[]), 15360.0, "half(1.0) is 0x3C00");
+
+    let unpacked = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(unpackHalf2x16(0x3C00), 0.0, 1.0); }
+"#;
+    let outputs = run_fragment_uniforms(unpacked, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 1.0);
+    assert_eq!(outputs[0][1].to_array()[0], 0.0);
+
+    let roundtrip = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){ fragColor = vec4(unpackHalf2x16(packHalf2x16(vec2(0.5, -2.0))), 0.0, 1.0); }
+"#;
+    let outputs = run_fragment_uniforms(roundtrip, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 0.5);
+    assert_eq!(outputs[0][1].to_array()[0], -2.0);
+
+    let specials = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(
+    float(packHalf2x16(vec2(0.0, 65504.0))),
+    float(packHalf2x16(vec2(-0.0, 1e9))),
+    unpackHalf2x16(0x7BFF).x,
+    1.0);
+}
+"#;
+    let outputs = run_fragment_uniforms(specials, GlApi::WebGl2, &[], &NullSampler);
+    let max_half = outputs[0][0].to_array()[0];
+    assert_eq!(
+        max_half as u32, 0x7BFF_0000,
+        "half(65504) is 0x7BFF in the high half"
+    );
+    let signed = outputs[0][1].to_array()[0];
+    assert_eq!(
+        signed as u32, 0x7C00_8000,
+        "half(-0.0) is 0x8000 and overflow clamps to 0x7C00"
+    );
+    assert_eq!(
+        outputs[0][2].to_array()[0],
+        65504.0,
+        "0x7BFF decodes to 65504"
+    );
+}
+
+#[test]
+fn unsigned_right_shift_is_logical() {
+    // The breaker repro: `packHalf2x16(vec2(0.0, -1.0))` is 0xBC00_0000, so `>> 16u` is
+    // 0xBC00 (48128) and not the 0xFFFF_BC00 an arithmetic shift sign-extends to.
+    let inline = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  fragColor = vec4(float(packHalf2x16(vec2(0.0, -1.0)) >> 16u), 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(inline, &[]), 48128.0);
+
+    let declared = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uint p = packHalf2x16(vec2(0.0, -1.0));
+  fragColor = vec4(float(p >> 16u), 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(declared, &[]), 48128.0);
+
+    let vector = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uvec2 u = uvec2(0xBC000000u, 1u);
+  fragColor = vec4(float(u.x >> 24u), float(u.y), 0.0, 1.0);
+}
+"#;
+    let outputs = run_fragment_uniforms(vector, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(
+        outputs[0][0].to_array()[0],
+        188.0,
+        "0xBC000000u >> 24u is 0x00BC"
+    );
+    assert_eq!(outputs[0][1].to_array()[0], 1.0);
+}
+
+#[test]
+fn int_right_shift_still_sign_extends() {
+    // Negative control: the same syntax on a signed literal keeps arithmetic semantics.
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  int lo = -16 >> 2;
+  int hi = int(0xBC000000) >> 24;
+  fragColor = vec4(float(lo), float(hi), 0.0, 1.0);
+}
+"#;
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], -4.0, "int(-16) >> 2 is -4");
+    assert_eq!(
+        outputs[0][1].to_array()[0],
+        -68.0,
+        "int(0xBC000000) >> 24 is 0xFFFF_FFBC"
+    );
+}
+
+#[test]
+fn unsigned_lowering_picks_the_logical_shift_opcode() {
+    // The negative control for the tag propagation: the same expression on a signed operand
+    // must still lower to the arithmetic `BitOp::Shr`, and only the unsigned one is `UShr`.
+    let shifts = |src: &str| -> Vec<BitOp> {
+        // The frontend's lowering is what the finding is about: the value tests below run
+        // the same expressions through the optimizer and the VM.
+        let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+        raw.ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::BitBin { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect()
+    };
+    let unsigned = r#"#version 300 es
+precision highp float;
+uniform uint u_p;
+out vec4 fragColor;
+void main(){ fragColor = vec4(float((u_p + 0u) >> 24u), 0.0, 0.0, 1.0); }
+"#;
+    let found = shifts(unsigned);
+    assert!(found.contains(&BitOp::UShr), "{found:?}");
+    assert!(!found.contains(&BitOp::Shr), "{found:?}");
+
+    let signed = r#"#version 300 es
+precision highp float;
+uniform int u_p;
+out vec4 fragColor;
+void main(){ fragColor = vec4(float((u_p + 0) >> 24), 0.0, 0.0, 1.0); }
+"#;
+    let found = shifts(signed);
+    assert!(found.contains(&BitOp::Shr), "{found:?}");
+    assert!(!found.contains(&BitOp::UShr), "{found:?}");
+
+    // The uniform path runs end to end: 0xBC000000u >> 24u is 188, not the sign-extended -68.
+    let uniform = r#"#version 300 es
+precision highp float;
+uniform uint u_p;
+out vec4 fragColor;
+void main(){ fragColor = vec4(float((u_p + 0u) >> 24u), 0.0, 0.0, 1.0); }
+"#;
+    let value = red_channel(uniform, &[0xBC00_0000u32 as f32]);
+    assert_eq!(value, 188.0, "a uniform uint keeps its tag through `+`");
+}
+
+#[test]
+fn unsigned_tag_survives_every_integer_expression() {
+    // The five breaker W1 residuals: an arithmetic producer used to lose the `uint` tag, so
+    // `>>` sign-extended and `(p + 0u) >> 24u` came out 0xFFFF_FFBC instead of 0xBC.
+    let arithmetic = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uint p = 0xBC000000u;
+  fragColor = vec4(float((p + 0u) >> 24u), float((p * 1u) >> 24u),
+                   float((p - 0u) >> 24u), float((~0u) >> 24u));
+}
+"#;
+    let outputs = run_fragment_uniforms(arithmetic, GlApi::WebGl2, &[], &NullSampler);
+    for (channel, want) in [(0, 188.0), (1, 188.0), (2, 188.0), (3, 255.0)] {
+        assert_eq!(outputs[0][channel].to_array()[0], want, "channel {channel}");
+    }
+
+    // The hash idiom `(h * K) >> k`, plus the other producers the tag must cross: a product
+    // overflowing into bit 31, `u - 1u`, `-u` and `u % m`. The VM holds integers in `f32`, so
+    // `K` stays exactly representable here; a 32-bit `K` would lose its low byte.
+    let producers = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uint h = 0xBC000000u;
+  uint hash = (h * 3u) >> 24u;
+  uint diff = 0u - 1u;
+  uint negated = -1u;
+  fragColor = vec4(float(hash), float((0x8000u * 0x10000u) >> 16u),
+                   float(diff >> 24u), float(negated >> 24u));
+}
+"#;
+    let outputs = run_fragment_uniforms(producers, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(
+        outputs[0][0].to_array()[0],
+        52.0,
+        "(0xBC000000u * 3u) >> 24u is 0x34"
+    );
+    assert_eq!(
+        outputs[0][1].to_array()[0],
+        32768.0,
+        "0x80000000u >> 16u is 0x8000"
+    );
+    assert_eq!(
+        outputs[0][2].to_array()[0],
+        255.0,
+        "(0u - 1u) >> 24u is 0xFF"
+    );
+    assert_eq!(outputs[0][3].to_array()[0], 255.0, "(-1u) >> 24u is 0xFF");
+
+    let masked_src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uint masked = (0xBC000000u % 0xFFFFFFFFu) >> 24u;
+  fragColor = vec4(float(masked), 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(masked_src, &[]), 188.0, "u % m keeps the tag");
+
+    // A dynamic array index load and the two `?:` forms, which each allocate fresh lanes.
+    let indexed = r#"#version 300 es
+precision highp float;
+uniform float u_sel;
+out vec4 fragColor;
+void main(){
+  uint a[2];
+  a[0] = 0xBC000000u;
+  a[1] = 0u;
+  uint idx = 0u;
+  uint picked = (u_sel > 0.5) ? a[0] : 0u;
+  fragColor = vec4(float(a[idx] >> 24u), float(picked >> 24u),
+                   float(((u_sel > 0.5) ? a[0] : 0u) >> 24u), float(a[1] >> 24u));
+}
+"#;
+    let outputs = run_fragment_uniforms(indexed, GlApi::WebGl2, &[0.75], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 188.0, "a[idx] >> 24u");
+    assert_eq!(outputs[0][1].to_array()[0], 188.0, "?: into a uint");
+    assert_eq!(outputs[0][2].to_array()[0], 188.0, "inline ?: >> 24u");
+    assert_eq!(outputs[0][3].to_array()[0], 0.0, "the other array element");
+
+    // Constructors, compound assignment and a `uvec` component all keep the type.
+    let compound = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  uint q = 0u;
+  q += 0xBC000000u;
+  q >>= 28u;
+  uvec2 v = uvec2(0xBC000000u, 0u);
+  fragColor = vec4(float(q), float(uint(0xBC000000) >> 24u),
+                   float(v.x >> 24u), float(uvec4(0xBC000000u).x >> 24u));
+}
+"#;
+    let outputs = run_fragment_uniforms(compound, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 11.0, "q >>= 28u is 0xB");
+    assert_eq!(outputs[0][1].to_array()[0], 188.0, "uint(...) >> 24u");
+    assert_eq!(outputs[0][2].to_array()[0], 188.0, "uvec2 component >> 24u");
+    assert_eq!(outputs[0][3].to_array()[0], 188.0, "uvec4 component >> 24u");
+}
+
+#[test]
+fn signed_controls_keep_the_arithmetic_shift() {
+    // Negative controls for the tag propagation: the same shapes on `int` stay arithmetic.
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  int p = -1140850688;
+  int a[2];
+  a[0] = -16;
+  a[1] = 0;
+  int idx = 0;
+  fragColor = vec4(float((p + 0) >> 24), float((p * 1) >> 24),
+                   float((-16 % 3) >> 1), float(a[idx] >> 2));
+}
+"#;
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(
+        outputs[0][0].to_array()[0],
+        -68.0,
+        "int + int >> 24 is arithmetic"
+    );
+    assert_eq!(
+        outputs[0][1].to_array()[0],
+        -68.0,
+        "int * int >> 24 is arithmetic"
+    );
+    assert_eq!(outputs[0][2].to_array()[0], -1.0, "(-16 % 3) >> 1 is -1");
+    assert_eq!(outputs[0][3].to_array()[0], -4.0, "int array element >> 2");
+}
+
+#[test]
+fn int_of_an_unsigned_value_wraps_to_signed() {
+    // `int(0xBC000000u)` is -1140850688 per GLSL ES 3.00 §5.4.1, not +3154116608.
+    let src = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  int w = int(0xBC000000u);
+  ivec2 pair = ivec2(uvec2(0x80000000u, 1u));
+  fragColor = vec4(w < 0 ? 1.0 : 0.0, float(w), float(pair.x < 0 ? 1.0 : 0.0), float(pair.y));
+}
+"#;
+    let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[], &NullSampler);
+    assert_eq!(outputs[0][0].to_array()[0], 1.0, "int(0xBC000000u) < 0");
+    assert_eq!(
+        outputs[0][1].to_array()[0],
+        -1140850688.0,
+        "the wrapped value"
+    );
+    assert_eq!(
+        outputs[0][2].to_array()[0],
+        1.0,
+        "ivec2(uvec2(0x80000000u)) < 0"
+    );
+    assert_eq!(
+        outputs[0][3].to_array()[0],
+        1.0,
+        "a small element is unchanged"
+    );
+}
+
+#[test]
+fn texture_offset_fetch_offset_and_proj_lod_lower() {
+    let offset_src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+void main(){ fragColor = textureOffset(u_tex, v_uv, ivec2(1, 0)); }
+"#;
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let inputs = [Lane16::splat_f32(0.5), Lane16::zero()];
+    let (_, alive) = run_fragment(offset_src, GlApi::WebGl2, &inputs, &samplers);
+    assert!(alive.all_true());
+    let us = samplers.us.borrow();
+    assert!((us[0][0] - 0.625).abs() < 1e-6, "{us:?}");
+    drop(us);
+
+    let fetch_src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+void main(){ fragColor = texelFetchOffset(u_tex, ivec2(1, 1), 0, ivec2(2, 0)); }
+"#;
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let (_, alive) = run_fragment(fetch_src, GlApi::WebGl2, &inputs, &samplers);
+    assert!(alive.all_true());
+    let fetches = samplers.fetches.borrow();
+    assert!((fetches[0][0] - 3.0).abs() < 1e-6, "{fetches:?}");
+    drop(fetches);
+
+    let proj_src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+void main(){ fragColor = textureProjLod(u_tex, vec3(1.0, 0.5, 2.0), 2.0); }
+"#;
+    let samplers = RecordingSampler::new((8.0, 8.0));
+    let (_, alive) = run_fragment(proj_src, GlApi::WebGl2, &inputs, &samplers);
+    assert!(alive.all_true());
+    let lods = samplers.lods.borrow();
+    assert!((lods[0][0] - 2.0).abs() < 1e-6, "{lods:?}");
+}
+
+#[test]
+fn loop_body_constant_reinitializes_each_iteration() {
+    // `x = 1.0` at the top of the body runs every iteration, so acc = 3*1 + 2 + 4*1 = 9.
+    // A dropped re-initialization would leave x = 2.0 after i == 3 and give 13.
+    let uniform_for = r#"#version 300 es
+precision highp float;
+uniform int u_n;
+out vec4 fragColor;
+void main(){
+  float acc = 0.0;
+  for (int i = 0; i < u_n; i++) {
+    float x = 1.0;
+    if (i == 3) { x = 2.0; }
+    acc += x;
+  }
+  fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(uniform_for, &[8.0]), 9.0);
+
+    let constant_for = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  float acc = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float x = 1.0;
+    if (i == 3) { x = 2.0; }
+    acc += x;
+  }
+  fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(constant_for, &[]), 9.0);
+
+    let uniform_while = r#"#version 300 es
+precision highp float;
+uniform int u_n;
+out vec4 fragColor;
+void main(){
+  float acc = 0.0;
+  int i = 0;
+  while (i < u_n) {
+    float x = 1.0;
+    if (i == 3) { x = 2.0; }
+    acc += x;
+    i++;
+  }
+  fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(uniform_while, &[8.0]), 9.0);
+
+    let constant_while = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main(){
+  float acc = 0.0;
+  int i = 0;
+  while (i < 8) {
+    float x = 1.0;
+    if (i == 3) { x = 2.0; }
+    acc += x;
+    i++;
+  }
+  fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(constant_while, &[]), 9.0);
+}
+
+#[test]
+fn loop_continue_flag_rearms_each_iteration() {
+    // The optimizer must keep the loop-top `Mov` that re-arms the `continue` gate; a
+    // dropped re-arm would mask every lane after the first `continue`.
+    let uniform_for = r#"#version 300 es
+precision highp float;
+uniform int u_n;
+out vec4 fragColor;
+void main(){
+  float acc = 0.0;
+  for (int i = 0; i < u_n; i++) {
+    if (i == 3) { continue; }
+    acc += 1.0;
+  }
+  fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(uniform_for, &[8.0]), 7.0);
+
+    let uniform_while = r#"#version 300 es
+precision highp float;
+uniform int u_n;
+out vec4 fragColor;
+void main(){
+  float acc = 0.0;
+  int i = 0;
+  while (i < u_n) {
+    if (i == 3) { i++; continue; }
+    acc += 1.0;
+    i++;
+  }
+  fragColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+"#;
+    assert_eq!(red_channel(uniform_while, &[8.0]), 7.0);
+}
+
+// -- Wave 34 sampler, depth and bit-intrinsic coverage ----------------------------------
+
+/// Register writes a `Mov`-style copy makes, for the contiguous-run assertions below.
+fn copies_into(op: &Op, reg: u16) -> bool {
+    match *op {
+        Op::Mov { dst, .. } | Op::VecMov { dst, .. } | Op::VecMaskedMov { dst, .. } => dst == reg,
+        _ => false,
+    }
+}
+
+const DEPTH_FS: &str = r#"#version 300 es
+precision highp float;
+in float v_logDepth;
+out vec4 fragColor;
+void main() {
+  float depth = log2(max(v_logDepth, 1e-6)) * 0.5;
+  gl_FragDepth = depth;
+  fragColor = vec4(vec3(depth), 1.0);
+}
+"#;
+
+#[test]
+fn gl_frag_depth_is_a_writable_float_output() {
+    let fs = ok(DEPTH_FS, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(fs.reflection.writes_frag_depth);
+    let depth = fs
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == frag_out::DEPTH))
+        .expect("gl_FragDepth stores to its own output slot");
+    let color = fs
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::ReturnVec4 { .. }))
+        .expect("the color output retires the lanes");
+    assert!(
+        depth < color,
+        "the depth store must precede the retiring color store"
+    );
+
+    // Negative control: a shader that never writes the builtin reports nothing.
+    let plain = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() { fragColor = vec4(1.0); }
+"#;
+    let fs = ok(plain, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(!fs.reflection.writes_frag_depth);
+    assert!(!fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == frag_out::DEPTH)));
+
+    // A read of the write-only output is not a value.
+    let read = r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() { fragColor = vec4(gl_FragDepth); }
+"#;
+    let message = err(read, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(message.contains("gl_FragDepth"), "{message}");
+}
+
+#[test]
+fn frag_depth_extension_is_the_same_output() {
+    let fs = ok(
+        r#"#extension GL_EXT_frag_depth : enable
+precision highp float;
+varying vec2 v_uv;
+void main() {
+  gl_FragDepthEXT = 1.0 / max(v_uv.y + 0.01, 0.01) * 0.5;
+  gl_FragColor = vec4(vec3(0.5), 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+    assert!(fs.reflection.writes_frag_depth);
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == frag_out::DEPTH)));
+}
+
+#[test]
+fn cube_lod_lookups_use_the_explicit_level() {
+    let fs = ok(
+        r#"#version 300 es
+precision highp float;
+uniform samplerCube u_env;
+uniform vec3 u_dir;
+out vec4 fragColor;
+void main() {
+  fragColor = textureLod(u_env, u_dir.yxz, 2.0) + textureCubeLodEXT(u_env, u_dir.zxy, 3.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    let lod: Vec<(u16, u16)> = fs
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::SampleCubeLod { dir, lod, .. } => Some((dir, lod)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lod.len(),
+        2,
+        "textureLod and textureCubeLodEXT both use the LOD op"
+    );
+    for &(dir, _) in &lod {
+        // A swizzled direction is not already consecutive, so the lowering copies it.
+        assert!(
+            copies_into_regs(&fs.ops, dir),
+            "the direction sits in 3 contiguous registers"
+        );
+    }
+    assert_ne!(lod[0].1, lod[1].1, "each call keeps its own mip level");
+}
+
+fn copies_into_regs(ops: &[Op], base: u16) -> bool {
+    (1..3).all(|k| ops.iter().any(|op| copies_into(op, base + k)))
+}
+
+#[test]
+fn sampler3d_and_2darray_lookups_lower() {
+    let fs = ok(
+        r#"#version 300 es
+precision highp float;
+uniform highp sampler3D u_lut;
+uniform highp sampler2DArray u_cascades;
+uniform float u_size;
+out vec4 fragColor;
+void main() {
+  vec3 uvw = clamp(vec3(u_size), 0.0, 1.0);
+  vec4 lut = texture(u_lut, uvw);
+  vec4 lod = textureLod(u_lut, uvw, 1.0);
+  vec4 arr = texture(u_cascades, vec3(uvw.xy, 2.0));
+  vec4 arrLod = textureLod(u_cascades, vec3(uvw.xy, 1.0), 0.5);
+  ivec3 dims = textureSize(u_lut, 0);
+  fragColor = lut + lod + arr + arrLod + vec4(vec3(dims), 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    let kinds: Vec<&str> = fs
+        .reflection
+        .uniforms
+        .iter()
+        .filter(|u| u.sampler_slot.is_some())
+        .map(|u| {
+            if u.ty == GlType::Sampler3D {
+                "3d"
+            } else {
+                "array"
+            }
+        })
+        .collect();
+    assert_eq!(kinds, ["3d", "array"]);
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::Sample3D { .. })));
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::Sample3DLod { .. })));
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Sample2DArray { .. })));
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Sample2DArrayLod { .. })));
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TextureSize3D { .. })));
+    assert!(
+        needs_quad_neighbours(&fs.ops),
+        "the implicit-LOD array and 3D lookups read lanes"
+    );
+
+    // Negative control: a 2D sampler still reports an `ivec2` size.
+    let flat = ok(
+        r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+out vec4 fragColor;
+void main() { ivec2 d = textureSize(u_tex, 0); fragColor = vec4(vec2(d), 0.0, 1.0); }
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(flat
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TextureSize2D { .. })));
+    assert!(!flat
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TextureSize3D { .. })));
+}
+
+#[test]
+fn sampler2dshadow_compares_depth() {
+    let fs = ok(
+        r#"#version 300 es
+precision highp float;
+uniform highp sampler2DShadow u_shadow;
+in vec3 v_pos;
+out vec4 fragColor;
+void main() {
+  float a = texture(u_shadow, vec3(0.5, 0.5, v_pos.z));
+  float b = textureProj(u_shadow, vec4(1.0, 1.0, v_pos.z, 2.0));
+  float c = textureOffset(u_shadow, vec3(0.5, 0.5, v_pos.z), ivec2(1, -1));
+  ivec2 size = textureSize(u_shadow, 0);
+  fragColor = vec4(a + b + c + float(size.x), 0.0, 0.0, 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert_eq!(fs.reflection.uniforms[0].ty, GlType::Sampler2DShadow);
+    assert_eq!(
+        fs.ops
+            .iter()
+            .filter(|op| matches!(op, Op::Sample2DShadow { .. }))
+            .count(),
+        3,
+        "texture, textureProj and textureOffset each compare once"
+    );
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TextureSize2D { .. })));
+    // The projective form divides by `w` before comparing.
+    assert!(fs.ops.iter().any(|op| matches!(op, Op::Div { .. })));
+
+    // Negative control: the shadow samplers have no depth op of their own yet.
+    let cube = err(
+        r#"#version 300 es
+precision highp float;
+uniform samplerCubeShadow u_shadow;
+out vec4 fragColor;
+void main() { fragColor = vec4(texture(u_shadow, vec4(0.0))); }
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(cube.contains("not supported"), "{cube}");
+}
+
+#[test]
+fn integer_samplers_fetch_texels() {
+    let fs = ok(
+        r#"#version 300 es
+precision highp float;
+uniform highp isampler2D u_ids;
+uniform highp usampler2D u_counts;
+in vec2 v_uv;
+out vec4 fragColor;
+void main() {
+  ivec2 size = textureSize(u_ids, 0);
+  ivec2 p = ivec2(v_uv * 64.0);
+  ivec4 id = texelFetch(u_ids, clamp(p, ivec2(0), size - 1), 0);
+  uvec4 count = texelFetch(u_counts, p, 0);
+  fragColor = vec4(float(id.r & 0xFF) / 255.0, float(count.g) / 4096.0, 0.0, 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert_eq!(fs.reflection.uniforms[0].ty, GlType::ISampler2D);
+    assert_eq!(fs.reflection.uniforms[1].ty, GlType::USampler2D);
+    assert_eq!(
+        fs.ops
+            .iter()
+            .filter(|op| matches!(op, Op::TexelFetch2D { .. }))
+            .count(),
+        2
+    );
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::TextureSize2D { .. })));
+    assert!(
+        !needs_quad_neighbours(&fs.ops),
+        "a texel fetch reads no neighbouring lanes"
+    );
+}
+
+#[test]
+fn bit_intrinsics_lower_to_bit_ops() {
+    let fs = ok(
+        r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() {
+  uint bits = uint(gl_FragCoord.x) * 2654435761u;
+  int ones = bitCount(bits);
+  int msb = findMSB(max(bits, 1u));
+  int smsb = findMSB(int(bits));
+  int lsb = findLSB(max(bits, 1u));
+  uint reversed = bitfieldReverse(bits);
+  uint field = bitfieldExtract(bits, 8, 8);
+  uint inserted = bitfieldInsert(bits, 0xABu, 4, 8);
+  int packed = packSnorm4x8(vec4(0.5, -0.5, 0.0, 1.0));
+  vec4 unpacked = unpackSnorm4x8(uint(packed));
+  fragColor = vec4(float(ones + msb + lsb + int(reversed & 255u) + int(field) + int(inserted & 255u)),
+                   unpacked.x, unpacked.y, 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    let count = |op: BitUnOp| {
+        fs.ops
+            .iter()
+            .filter(|o| matches!(o, Op::BitUn { op: found, .. } if *found == op))
+            .count()
+    };
+    assert_eq!(count(BitUnOp::BitCount), 1);
+    assert_eq!(count(BitUnOp::FindLsb), 1);
+    assert_eq!(
+        count(BitUnOp::FindMsbU),
+        1,
+        "a uint operand uses the logical form"
+    );
+    assert_eq!(
+        count(BitUnOp::FindMsb),
+        1,
+        "an int operand uses the signed form"
+    );
+    assert_eq!(count(BitUnOp::BitfieldReverse), 1);
+    let extract: Vec<bool> = fs
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::BitfieldExtract { signed, .. } => Some(signed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        extract,
+        [false],
+        "a uint operand extracts without sign extension"
+    );
+    assert!(fs
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::BitfieldInsert { .. })));
+    assert!(
+        fs.ops.iter().any(|op| matches!(op, Op::FloorMod { .. })),
+        "packSnorm4x8 wraps digits"
+    );
+
+    // Negative control: a signed operand sign-extends.
+    let signed = ok(
+        r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() { fragColor = vec4(float(bitfieldExtract(-1, 8, 8))); }
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    let signed_flags: Vec<bool> = signed
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::BitfieldExtract { signed, .. } => Some(signed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(signed_flags, [true]);
+
+    // Negative control: the intrinsics need integers.
+    let float_arg = err(
+        r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() { fragColor = vec4(float(bitCount(1.5))); }
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(float_arg.contains("integer"), "{float_arg}");
+}
+
+#[test]
+fn frexp_and_ldexp_lower_to_exponent_math() {
+    let fs = ok(
+        r#"#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() {
+  int e;
+  float m = frexp(8.0, e);
+  fragColor = vec4(m, ldexp(0.5, e), 0.0, 1.0);
+}
+"#,
+        ShaderStage::Fragment,
+        GlApi::WebGl2,
+    );
+    assert!(
+        fs.ops.iter().any(|op| matches!(op, Op::Log2 { .. })),
+        "frexp splits at log2"
+    );
+    assert_eq!(
+        fs.ops
+            .iter()
+            .filter(|op| matches!(op, Op::Exp2 { .. }))
+            .count(),
+        2,
+        "one exp2 scales the significand, one scales ldexp"
+    );
+}
+
+#[test]
+fn essl100_rejects_the_new_texture_types() {
+    let message = err(
+        "precision highp float;\nuniform sampler3D u_lut;\nvoid main(){gl_FragColor=vec4(1.0);}",
+        ShaderStage::Fragment,
+        GlApi::WebGl1,
+    );
+    assert!(message.contains("GLSL ES 3.00"), "{message}");
+}
+
+/// `fN` calls `f(N-1)` twice, so a naive inliner runs 2^31 bodies. The eager inline cap must
+/// abort in milliseconds instead (audit P0-1).
+#[test]
+fn diamond_call_graph_fails_fast() {
+    let mut src = String::from(
+        "#version 300 es\nprecision highp float;\nout vec4 fragColor;\n\
+             float f0(float x) { return x; }\n",
+    );
+    for n in 1..=30 {
+        src.push_str(&format!(
+            "float f{n}(float x) {{ return f{}(x) + f{}(x); }}\n",
+            n - 1,
+            n - 1
+        ));
+    }
+    src.push_str("void main() { fragColor = vec4(f30(1.0)); }\n");
+    let start = std::time::Instant::now();
+    let message = compile(&src, ShaderStage::Fragment, GlApi::WebGl2).expect_err("must abort");
+    let elapsed = start.elapsed();
+    println!("aborted after {elapsed:?}: {message}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "took {elapsed:?}: {message}"
+    );
+    assert!(message.contains("inline"), "{message}");
+}
+
+/// An array whose true lane count overflows the register file is rejected at its declaration
+/// instead of sliced out of bounds by `Val::part` (audit P0-2).
+#[test]
+fn oversized_local_array_is_rejected_without_panicking() {
+    let direct = r#"#version 300 es
+struct S { vec4 a[16]; };
+void main() { S s[1025]; gl_Position = s[1024].a[0]; }
+"#;
+    let message = err(direct, ShaderStage::Vertex, GlApi::WebGl2);
+    assert!(
+        message.contains("needs more than 65535 scalar registers"),
+        "{message}"
+    );
+
+    let dynamic = r#"#version 300 es
+uniform int i;
+struct S { vec4 a[16]; };
+void main() { S s[1025]; S t = s[i]; gl_Position = t.a[0]; }
+"#;
+    let message = err(dynamic, ShaderStage::Vertex, GlApi::WebGl2);
+    assert!(
+        message.contains("needs more than 65535 scalar registers"),
+        "{message}"
+    );
+
+    // Negative control: the largest array that still fits stays compilable.
+    let fits = r#"#version 300 es
+struct S { vec4 a[16]; };
+void main() { S s[1023]; gl_Position = s[1022].a[0]; }
+"#;
+    let shader = ok(fits, ShaderStage::Vertex, GlApi::WebGl2);
+    assert!(
+        shader.num_regs >= 1023 * 64,
+        "{} registers",
+        shader.num_regs
+    );
+}
+
+#[test]
+fn fast_path_matches_preprocessor_tokens_and_fallbacks() {
+    let fast_cases = [
+        "#version 300 es\nprecision highp float;\nvoid main(){gl_FragColor=vec4(1.0);}",
+        concat!(
+            "#version 100\n#extension GL_EXT_x : enable\n#line 7\n",
+            "#pragma optimize(on)\nprecision mediump float;\nvoid main(){}"
+        ),
+        "precision highp float;\nvoid main(){float x=1.0;}",
+        "/* a */\nvoid main(){}",
+        "\n  #extension GL_EXT_x : enable\nvoid main(){}",
+    ];
+    for src in fast_cases {
+        assert!(fast_source(src).is_some(), "{src}");
+        let slow = preprocess(src, 300).expect("preprocess");
+        let slow_toks = lex_sized(&slow, false).expect("slow lex");
+        let (text, strip) = prepare_source(src, 300).expect("prepare");
+        let fast_toks = lex_sized(&text, strip).expect("fast lex");
+        assert_eq!(fast_toks.toks, slow_toks.toks, "{src}");
+        assert_eq!(fast_toks.lines, slow_toks.lines, "{src}");
+    }
+    let slow_cases = [
+        "#define X 1\nvoid main(){}",
+        "#if 1\nvoid main(){}\n#endif",
+        "#unknown directive\nvoid main(){}",
+        "void main(){}\n#version 300 es",
+        "// #define X\nvoid main(){}",
+        "/* x */ #version 300 es\nvoid main(){}",
+    ];
+    for src in slow_cases {
+        assert!(fast_source(src).is_none(), "{src}");
+    }
+    // `0u` is rewritten only for ES 3.00, so that version takes the preprocessor path.
+    assert!(matches!(
+        prepare_source("uint x = 0u;\n", 300).expect("prepare").0,
+        Cow::Owned(_)
+    ));
+    assert!(matches!(
+        prepare_source("uint x = 0u;\n", 100).expect("prepare").0,
+        Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn switch_without_fallthrough_lowers_to_if_chain() {
+    let switch_src = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  int idx = int(vSel);
+  vec3 acc = vec3(vUv, 0.0);
+  switch (idx) {
+    case 0:
+      acc += vec3(0.1, 0.0, 0.0);
+      break;
+    case 1:
+    case 2:
+      acc *= 0.5;
+      break;
+    default:
+      acc += vec3(0.0, 0.1, 0.0);
+      break;
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+    let chain_src = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  int idx = int(vSel);
+  vec3 acc = vec3(vUv, 0.0);
+  if (idx == 0) {
+    acc += vec3(0.1, 0.0, 0.0);
+  } else if (idx == 1 || idx == 2) {
+    acc *= 0.5;
+  } else {
+    acc += vec3(0.0, 0.1, 0.0);
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+    let raw = ok(switch_src, ShaderStage::Fragment, GlApi::WebGl2);
+    let eq = raw
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Eq { .. }))
+        .count();
+    assert_eq!(eq, 3, "one comparison per distinct case value");
+    let masks = raw
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::MaskPush { .. }))
+        .count();
+    assert_eq!(masks, 2, "one mask per case group, with no flag lowering");
+    assert!(
+        !raw.ops
+            .iter()
+            .any(|op| matches!(op, Op::And { .. } | Op::Not { .. } | Op::Select { .. })),
+        "{:?}",
+        raw.ops
+    );
+    let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
+    assert!(compiled.ops.iter().any(|op| matches!(op, Op::IfCmp { .. })));
+    assert!(!compiled
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Select { .. } | Op::VecSelect { .. })));
+
+    let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 3.0][i % 4]);
+    let uv_x: [f32; 16] = core::array::from_fn(|i| i as f32 * 0.0625);
+    let uv_y: [f32; 16] = core::array::from_fn(|i| 1.0 - i as f32 * 0.0625);
+    let inputs = [
+        Lane16::from_array(sel),
+        Lane16::from_array(uv_x),
+        Lane16::from_array(uv_y),
+    ];
+    let run = |src: &str| {
+        let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+        let shader = optimize_and_verify(raw).expect("optimizer accepts the shader");
+        let mut vm = ShaderVm::new();
+        vm.init_draw(&shader, &[], &NullSampler);
+        let mut outputs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let alive = vm.exec_fragment(
+            &shader,
+            &[],
+            &NullSampler,
+            &fragment_builtins(),
+            &inputs,
+            Lane16::all_ones(),
+            &mut outputs,
+        );
+        assert!(alive.all_true());
+        outputs
+    };
+    let got = run(switch_src);
+    let want = run(chain_src);
+    for c in 0..4 {
+        assert_eq!(got[0][c].to_array(), want[0][c].to_array(), "channel {c}");
+    }
+    for lane in 0..16 {
+        let (x, y) = (uv_x[lane], uv_y[lane]);
+        let (r, g) = match lane % 4 {
+            0 => (x + 0.1, y),
+            1 | 2 => (x * 0.5, y * 0.5),
+            _ => (x, y + 0.1),
+        };
+        assert!(
+            (got[0][0].to_array()[lane] - r).abs() < 1e-6,
+            "lane {lane} red"
+        );
+        assert!(
+            (got[0][1].to_array()[lane] - g).abs() < 1e-6,
+            "lane {lane} green"
+        );
+    }
+}
+
+#[test]
+fn switch_fallthrough_and_conditional_break_keep_flag_lowering() {
+    let fallthrough = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      r += 1.0;
+    case 1:
+      r += 2.0;
+      break;
+    default:
+      r += 4.0;
+      break;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+    let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 5.0][i % 4]);
+    let (outputs, alive) = run_fragment(
+        fallthrough,
+        GlApi::WebGl2,
+        &[Lane16::from_array(sel)],
+        &NullSampler,
+    );
+    assert!(alive.all_true());
+    let got = outputs[0][0].to_array();
+    let want = sel.map(|s| match s as i32 {
+        0 => 3.0,
+        1 => 2.0,
+        _ => 4.0,
+    });
+    for lane in 0..16 {
+        assert!(
+            (got[lane] - want[lane]).abs() < 1e-6,
+            "lane {lane}: {} != {}",
+            got[lane],
+            want[lane]
+        );
+    }
+
+    let conditional_break = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+in float vFlag;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      if (vFlag > 0.5) break;
+      r = 5.0;
+      break;
+    case 1:
+      r = 7.0;
+      break;
+    default:
+      r = 9.0;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+    let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 0.0][i % 4]);
+    let flag: [f32; 16] = core::array::from_fn(|i| if i % 8 < 4 { 1.0 } else { 0.0 });
+    let (outputs, alive) = run_fragment(
+        conditional_break,
+        GlApi::WebGl2,
+        &[Lane16::from_array(sel), Lane16::from_array(flag)],
+        &NullSampler,
+    );
+    assert!(alive.all_true());
+    let got = outputs[0][0].to_array();
+    for lane in 0..16 {
+        let want = match (sel[lane] as i32, flag[lane] > 0.5) {
+            (0, true) => 0.0,
+            (0, false) => 5.0,
+            (1, _) => 7.0,
+            _ => 9.0,
+        };
+        assert!(
+            (got[lane] - want).abs() < 1e-6,
+            "lane {lane}: {} != {want}",
+            got[lane]
+        );
+    }
+}
+
+#[test]
+fn switch_default_order_and_last_body_without_break_lower_cleanly() {
+    let middle_default = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      r = 1.0;
+      break;
+    default:
+      r = 2.0;
+      break;
+    case 3:
+      r = 3.0;
+      break;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+    let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 3.0, 9.0][i % 4]);
+    let (outputs, alive) = run_fragment(
+        middle_default,
+        GlApi::WebGl2,
+        &[Lane16::from_array(sel)],
+        &NullSampler,
+    );
+    assert!(alive.all_true());
+    let got = outputs[0][0].to_array();
+    for lane in 0..16 {
+        let want = match sel[lane] as i32 {
+            0 => 1.0,
+            3 => 3.0,
+            _ => 2.0,
+        };
+        assert!(
+            (got[lane] - want).abs() < 1e-6,
+            "lane {lane}: {} != {want}",
+            got[lane]
+        );
+    }
+    let raw = ok(middle_default, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(
+        raw.ops
+            .iter()
+            .filter(|op| matches!(op, Op::Eq { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        raw.ops
+            .iter()
+            .filter(|op| matches!(op, Op::MaskPush { .. }))
+            .count(),
+        2
+    );
+    assert!(!raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::And { .. } | Op::Not { .. })));
+
+    let no_break_last = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      r = 4.0;
+      break;
+    default:
+      r = 8.0;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+    let sel: [f32; 16] = core::array::from_fn(|i| if i % 2 == 0 { 0.0 } else { 5.0 });
+    let (outputs, alive) = run_fragment(
+        no_break_last,
+        GlApi::WebGl2,
+        &[Lane16::from_array(sel)],
+        &NullSampler,
+    );
+    assert!(alive.all_true());
+    let got = outputs[0][0].to_array();
+    for lane in 0..16 {
+        let want = if sel[lane] == 0.0 { 4.0 } else { 8.0 };
+        assert!(
+            (got[lane] - want).abs() < 1e-6,
+            "lane {lane}: {} != {want}",
+            got[lane]
+        );
+    }
+    let raw = ok(no_break_last, ShaderStage::Fragment, GlApi::WebGl2);
+    assert_eq!(
+        raw.ops
+            .iter()
+            .filter(|op| matches!(op, Op::Eq { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        raw.ops
+            .iter()
+            .filter(|op| matches!(op, Op::MaskPush { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn switch_early_return_and_continue_in_clean_bodies_stay_gated() {
+    let src = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+float pick(int x) {
+  switch (x) {
+    case 0:
+      return 1.0;
+    case 1:
+      break;
+    default:
+      return 2.0;
+  }
+  return 3.0;
+}
+void main() {
+  int sel = int(vSel);
+  float acc = 0.0;
+  for (int i = 0; i < 4; i++) {
+    switch (sel) {
+      case 0:
+        continue;
+      case 1:
+        acc += 10.0;
+        break;
+      default:
+        acc += 1.0;
+        break;
+    }
+    acc += 100.0;
+  }
+  fragColor = vec4(pick(sel), acc, 0.0, 1.0);
+}"#;
+    let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 1.0][i % 4]);
+    let (outputs, alive) =
+        run_fragment(src, GlApi::WebGl2, &[Lane16::from_array(sel)], &NullSampler);
+    assert!(alive.all_true());
+    let picked = outputs[0][0].to_array();
+    let acc = outputs[0][1].to_array();
+    for lane in 0..16 {
+        let (want_pick, want_acc) = match sel[lane] as i32 {
+            0 => (1.0, 0.0),
+            1 => (3.0, 440.0),
+            _ => (2.0, 404.0),
+        };
+        assert!((picked[lane] - want_pick).abs() < 1e-6, "lane {lane} pick");
+        assert!(
+            (acc[lane] - want_acc).abs() < 1e-6,
+            "lane {lane} acc {}",
+            acc[lane]
+        );
+    }
+}
+
+#[test]
+fn constant_loop_unrolls_uniform_array_and_dynamic_index_matches() {
+    let unrolled_src = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+    let dynamic_src = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+uniform int uN;
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < uN; i++) {
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+    let unrolled_raw = ok(unrolled_src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(!unrolled_raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::LoadUniformIndexed { .. })));
+    let dynamic_raw = ok(dynamic_src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(dynamic_raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::LoadUniformIndexed { .. })));
+
+    let lights: [f32; 12] = core::array::from_fn(|i| 0.25 + i as f32 * 0.125);
+    let unrolled = run_fragment_uniforms(unrolled_src, GlApi::WebGl2, &lights, &NullSampler);
+    let mut four = lights.to_vec();
+    four.push(4.0);
+    let dynamic = run_fragment_uniforms(dynamic_src, GlApi::WebGl2, &four, &NullSampler);
+    for c in 0..4 {
+        assert_eq!(
+            dynamic[0][c].to_array(),
+            unrolled[0][c].to_array(),
+            "channel {c}"
+        );
+    }
+    let mut three = lights.to_vec();
+    three.push(3.0);
+    let dynamic = run_fragment_uniforms(dynamic_src, GlApi::WebGl2, &three, &NullSampler);
+    let mut want = [0.0f32; 3];
+    for i in 0..3 {
+        for c in 0..3 {
+            want[c] += lights[i * 3 + c];
+        }
+    }
+    for c in 0..3 {
+        assert!(
+            (dynamic[0][c].to_array()[0] - want[c]).abs() < 1e-6,
+            "channel {c}"
+        );
+    }
+
+    // Negative controls: `break` and a mutated loop variable both stay rolled.
+    let with_break = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    if (i == 2) break;
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+    let raw = ok(with_break, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::LoopPush { .. } | Op::LoopEnd { .. })));
+    let out = run_fragment_uniforms(with_break, GlApi::WebGl2, &lights, &NullSampler);
+    for c in 0..3 {
+        let want = lights[c] + lights[3 + c];
+        assert!(
+            (out[0][c].to_array()[0] - want).abs() < 1e-6,
+            "break channel {c}"
+        );
+    }
+
+    let mutated = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    i += 1;
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+    let raw = ok(mutated, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::LoopPush { .. } | Op::LoopEnd { .. })));
+    let out = run_fragment_uniforms(mutated, GlApi::WebGl2, &lights, &NullSampler);
+    for c in 0..3 {
+        let want = lights[3 + c] + lights[9 + c];
+        assert!(
+            (out[0][c].to_array()[0] - want).abs() < 1e-6,
+            "mutated channel {c}"
+        );
+    }
+}
+
+#[test]
+fn integer_bitwise_lowering_adds_no_conversions() {
+    let src = r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform int uA;
+uniform int uB;
+out vec4 fragColor;
+void main() {
+  int a = uA;
+  int b = uB;
+  int c = (a << 3) | (b >> 5);
+  fragColor = vec4(float(c & 255), 0.0, 0.0, 1.0);
+}"#;
+    let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+    assert!(!raw
+        .ops
+        .iter()
+        .any(|op| matches!(op, Op::Trunc { .. } | Op::BitCast { .. })));
+    let bits = raw
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::BitBin { .. }))
+        .count();
+    assert_eq!(bits, 4, "Shl, Shr, Or and And lower directly");
+    let out = run_fragment_uniforms(src, GlApi::WebGl2, &[1.0, 64.0], &NullSampler);
+    assert_eq!(out[0][0].to_array()[0], 10.0);
+}

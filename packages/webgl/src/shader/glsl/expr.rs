@@ -1,0 +1,1538 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::decl::sampler_gl_type;
+use super::*;
+
+// -- Expressions ---------------------------------------------------------------------------
+
+/// A call argument: a value, an assignment target for an `out`/`inout` parameter, or the
+/// texture unit bound to a `sampler2D` / `samplerCube` parameter.
+pub(crate) enum Arg {
+    Value(Val),
+    Place(Place),
+    Sampler(u8),
+}
+
+impl Arg {
+    pub(super) fn ty(&self) -> Ty {
+        match self {
+            Arg::Value(v) => v.ty.clone(),
+            Arg::Place(p) => p.ty(),
+            Arg::Sampler(_) => Ty::INT,
+        }
+    }
+}
+
+/// Builtins GLSL ES 1.00 lacks.
+fn is_es3_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "trunc"
+            | "round"
+            | "roundEven"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "isnan"
+            | "isinf"
+            | "floatBitsToInt"
+            | "intBitsToFloat"
+            | "floatBitsToUint"
+            | "uintBitsToFloat"
+            | "transpose"
+            | "determinant"
+            | "inverse"
+            | "outerProduct"
+            | "asinh"
+            | "acosh"
+            | "atanh"
+            | "modf"
+            | "packUnorm2x16"
+            | "unpackUnorm2x16"
+            | "packSnorm2x16"
+            | "unpackSnorm2x16"
+            | "packUnorm4x8"
+            | "unpackUnorm4x8"
+            | "packHalf2x16"
+            | "unpackHalf2x16"
+            | "packSnorm4x8"
+            | "unpackSnorm4x8"
+            | "bitCount"
+            | "findLSB"
+            | "findMSB"
+            | "bitfieldReverse"
+            | "bitfieldExtract"
+            | "bitfieldInsert"
+            | "ldexp"
+            | "frexp"
+    )
+}
+
+/// Texture builtins GLSL ES 1.00 lacks.
+fn is_es3_texture(name: &str) -> bool {
+    matches!(
+        name,
+        "texture"
+            | "textureLod"
+            | "texelFetch"
+            | "textureSize"
+            | "textureGrad"
+            | "textureProjLod"
+            | "textureOffset"
+            | "texelFetchOffset"
+            | "textureLodOffset"
+            | "textureGradOffset"
+            | "textureProjOffset"
+            | "textureProjGrad"
+    )
+}
+
+fn is_derivative(name: &str) -> bool {
+    matches!(name, "dFdx" | "dFdy" | "fwidth")
+}
+
+/// Builtins whose result is a `uint`, so a following `>>` is logical.
+fn is_uint_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "floatBitsToUint"
+            | "packUnorm2x16"
+            | "packSnorm2x16"
+            | "packUnorm4x8"
+            | "packSnorm4x8"
+            | "packHalf2x16"
+    )
+}
+
+fn is_texture_function(name: &str) -> bool {
+    matches!(
+        name,
+        "texture"
+            | "texture2D"
+            | "texture2DLod"
+            | "texture2DLodEXT"
+            | "texture2DProj"
+            | "texture2DProjLod"
+            | "textureProj"
+            | "textureProjLod"
+            | "textureCube"
+            | "textureCubeLod"
+            | "textureCubeLodEXT"
+            | "textureLod"
+            | "texelFetch"
+            | "textureSize"
+            | "textureGrad"
+            | "texture2DGradEXT"
+            | "textureCubeGradEXT"
+            | "textureOffset"
+            | "texelFetchOffset"
+            | "textureLodOffset"
+            | "textureGradOffset"
+            | "textureProjOffset"
+            | "textureProjGrad"
+            | "texture2DProjGradEXT"
+    )
+}
+
+enum AssignOp {
+    Plain,
+    Arith(Arith),
+    Bit(BitOp),
+}
+
+/// Assignment operators, including the increment and decrement forms.
+fn is_assignment_op(tok: &Tok) -> bool {
+    matches!(
+        tok,
+        Tok::Eq
+            | Tok::PlusEq
+            | Tok::MinusEq
+            | Tok::StarEq
+            | Tok::SlashEq
+            | Tok::PercentEq
+            | Tok::AmpEq
+            | Tok::PipeEq
+            | Tok::CaretEq
+            | Tok::ShlEq
+            | Tok::ShrEq
+            | Tok::PlusPlus
+            | Tok::MinusMinus
+    )
+}
+
+impl Compiler {
+    /// `a, b, c`: evaluates each and yields the last.
+    pub(crate) fn expr(&mut self) -> Result<Val, String> {
+        let mut v = self.assign()?;
+        while self.toks.eat(&Tok::Comma) {
+            v = self.assign()?;
+        }
+        Ok(v)
+    }
+
+    pub(crate) fn assign(&mut self) -> Result<Val, String> {
+        self.enter_depth()?;
+        let r = self.assign_inner();
+        self.leave_depth();
+        r
+    }
+
+    fn assign_inner(&mut self) -> Result<Val, String> {
+        let start = self.toks.pos;
+        if let Some(place) = self.place_path(true)? {
+            let op = match self.toks.peek() {
+                Tok::Eq => Some(AssignOp::Plain),
+                Tok::PlusEq => Some(AssignOp::Arith(Arith::Add)),
+                Tok::MinusEq => Some(AssignOp::Arith(Arith::Sub)),
+                Tok::StarEq => Some(AssignOp::Arith(Arith::Mul)),
+                Tok::SlashEq => Some(AssignOp::Arith(Arith::Div)),
+                Tok::PercentEq => Some(AssignOp::Arith(Arith::Rem)),
+                Tok::AmpEq => Some(AssignOp::Bit(BitOp::And)),
+                Tok::PipeEq => Some(AssignOp::Bit(BitOp::Or)),
+                Tok::CaretEq => Some(AssignOp::Bit(BitOp::Xor)),
+                Tok::ShlEq => Some(AssignOp::Bit(BitOp::Shl)),
+                Tok::ShrEq => Some(AssignOp::Bit(BitOp::Shr)),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                let rhs = self.assign()?;
+                match op {
+                    AssignOp::Plain => self.b.store(&place, &rhs)?,
+                    AssignOp::Arith(Arith::Rem) => {
+                        let current = self.b.load(&place)?;
+                        let v = self.remainder(&current, &rhs)?;
+                        self.b.store(&place, &v)?;
+                    }
+                    AssignOp::Arith(op) => self.b.compound_assign(&place, op, &rhs)?,
+                    AssignOp::Bit(op) => {
+                        let current = self.b.load(&place)?;
+                        let v = self.bitwise_typed(op, &current, &rhs)?;
+                        self.b.store(&place, &v)?;
+                    }
+                }
+                return self.b.load(&place);
+            }
+            let step = match self.toks.peek() {
+                Tok::PlusPlus => Some(true),
+                Tok::MinusMinus => Some(false),
+                _ => None,
+            };
+            if let Some(up) = step {
+                self.advance();
+                let current = self.b.load(&place)?;
+                let old = self.b.copy(&current);
+                self.step(&place, up)?;
+                return Ok(old);
+            }
+            self.toks.pos = start;
+        }
+        self.ternary()
+    }
+
+    /// True when the identifier at `pos` is followed by a `.field` / `.swizzle` / constant-index
+    /// path ending at an assignment or `++`/`--`, or by a `[` that `place_path` must parse in full.
+    fn place_maybe_written(&self) -> bool {
+        let mut i = self.toks.pos + 1;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Dot if matches!(self.toks.tok(i + 1), Tok::Ident(_)) => i += 2,
+                Tok::LBracket
+                    if matches!(self.toks.tok(i + 1), Tok::Int(n) if (0..=i64::from(MAX_ARRAY_LEN)).contains(n))
+                        && *self.toks.tok(i + 2) == Tok::RBracket =>
+                {
+                    i += 3;
+                }
+                Tok::Dot | Tok::LBracket => return true,
+                t => return is_assignment_op(t),
+            }
+        }
+    }
+
+    /// Parses `name(.field | .swizzle | [index])*` if `name` is a mutable variable.
+    /// With `target_only`, a path no assignment follows is rejected before building a place.
+    fn place_path(&mut self, target_only: bool) -> Result<Option<Place>, String> {
+        let start = self.toks.pos;
+        let Tok::Ident(name) = self.toks.peek() else {
+            return Ok(None);
+        };
+        if *self.toks.peek_at(1) == Tok::LParen {
+            return Ok(None);
+        }
+        if name == "gl_FragData" {
+            return self.frag_data_place();
+        }
+        if target_only && !self.place_maybe_written() {
+            return Ok(None);
+        }
+        let Some(binding) = self.b.lookup_ref(name) else {
+            return Ok(None);
+        };
+        if !binding.mutable {
+            return Ok(None);
+        }
+        let binding = binding.clone();
+        let mut place = self.b.place(binding, name)?;
+        self.advance();
+        let mut bad_swizzle: Option<String> = None;
+        loop {
+            if self.toks.eat(&Tok::Dot) {
+                if self.toks.is_ident("length") && *self.toks.peek_at(1) == Tok::LParen {
+                    self.toks.pos = start;
+                    return Ok(None);
+                }
+                let sel = match self.toks.peek() {
+                    Tok::Ident(s) => s.as_str(),
+                    _ => {
+                        let msg = err_expected_ident(self.toks.peek());
+                        self.advance();
+                        return Err(msg);
+                    }
+                };
+                if self.b.struct_def(&place.ty()).is_some() {
+                    let next = self.b.place_field(&place, sel);
+                    self.advance();
+                    place = next?;
+                } else {
+                    let next = self.b.place_swizzle(&place, sel);
+                    self.advance();
+                    match next {
+                        Ok(next) => place = next,
+                        // A repeated component is only an error on an assignment target, so
+                        // keep walking to see whether an assignment operator follows.
+                        Err(e) => {
+                            if bad_swizzle.is_none() {
+                                bad_swizzle = Some(e);
+                            }
+                        }
+                    }
+                }
+            } else if self.toks.eat(&Tok::LBracket) {
+                let index = self.expr()?;
+                self.toks.expect(&Tok::RBracket)?;
+                place = self.b.place_index(&place, &index)?;
+            } else {
+                if let Some(e) = bad_swizzle {
+                    if is_assignment_op(self.toks.peek()) {
+                        return Err(e);
+                    }
+                    self.toks.pos = start;
+                    return Ok(None);
+                }
+                return Ok(Some(place));
+            }
+        }
+    }
+
+    fn frag_data_place(&mut self) -> Result<Option<Place>, String> {
+        if self.stage != ShaderStage::Fragment {
+            return Err("gl_FragData is only available in fragment shaders".into());
+        }
+        self.advance();
+        self.toks.expect(&Tok::LBracket)?;
+        let index = self.expr()?;
+        self.toks.expect(&Tok::RBracket)?;
+        let i = self
+            .b
+            .const_int(&index)
+            .ok_or("gl_FragData needs a constant index")?;
+        let value = self
+            .frag_data
+            .iter()
+            .find(|(n, _)| *n == i as usize)
+            .map(|(_, v)| v)
+            .ok_or_else(|| err_frag_data_unwritten(i))?;
+        Ok(Some(self.b.place_of(value)))
+    }
+
+    fn step(&mut self, place: &Place, up: bool) -> Result<(), String> {
+        let one = self.b.constant(place.ty().kind(), 1.0);
+        self.b
+            .compound_assign(place, if up { Arith::Add } else { Arith::Sub }, &one)
+    }
+
+    fn ternary(&mut self) -> Result<Val, String> {
+        let cond = self.logical_or()?;
+        if !self.toks.eat(&Tok::Question) {
+            return Ok(cond);
+        }
+        if cond.ty.kind() != Kind::Bool || !cond.ty.is_scalar() {
+            return Err(err_ternary_condition(&cond.ty));
+        }
+        if self.ternary_needs_branch() {
+            return self.lazy_ternary(cond);
+        }
+        let t = self.expr()?;
+        self.toks.expect(&Tok::Colon)?;
+        let f = self.assign()?;
+        let v = self.b.select(&cond, &t, &f)?;
+        Ok(self.keep_unsigned(v, &[&t, &f]))
+    }
+
+    /// True when either arm of the ternary at the cursor calls a user function, samples a
+    /// texture, or assigns, so the ternary lowers to a masked branch instead of `Select`.
+    fn ternary_needs_branch(&self) -> bool {
+        let then_start = self.toks.pos;
+        let mut depth = 0i32;
+        let mut pending = 0u32;
+        let mut i = then_start;
+        let colon = loop {
+            match self.toks.tok(i) {
+                Tok::Eof | Tok::Semi => return false,
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Tok::Question if depth == 0 => pending += 1,
+                Tok::Colon if depth == 0 => {
+                    if pending == 0 {
+                        break i;
+                    }
+                    pending -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        };
+        let else_start = colon + 1;
+        depth = 0;
+        pending = 0;
+        i = else_start;
+        let else_end = loop {
+            match self.toks.tok(i) {
+                Tok::Eof | Tok::Semi | Tok::Comma => break i,
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    if depth == 0 {
+                        break i;
+                    }
+                    depth -= 1;
+                }
+                Tok::Question if depth == 0 => pending += 1,
+                Tok::Colon if depth == 0 => {
+                    if pending == 0 {
+                        break i;
+                    }
+                    pending -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        };
+        self.arm_has_work(then_start, colon) || self.arm_has_work(else_start, else_end)
+    }
+
+    /// True when tokens `from..to` contain an assignment, increment/decrement, user call,
+    /// texture lookup, or `out`-parameter builtin call.
+    fn arm_has_work(&self, from: usize, to: usize) -> bool {
+        (from..to).any(|i| match self.toks.tok(i) {
+            Tok::Eq
+            | Tok::PlusEq
+            | Tok::MinusEq
+            | Tok::StarEq
+            | Tok::SlashEq
+            | Tok::PercentEq
+            | Tok::AmpEq
+            | Tok::PipeEq
+            | Tok::CaretEq
+            | Tok::ShlEq
+            | Tok::ShrEq
+            | Tok::PlusPlus
+            | Tok::MinusMinus => true,
+            Tok::Ident(name) if *self.toks.tok(i + 1) == Tok::LParen => {
+                self.function_overloads(name).is_some()
+                    || is_texture_function(name)
+                    || matches!(name.as_bytes(), b"modf" | b"frexp")
+            }
+            _ => false,
+        })
+    }
+
+    /// Lowers a ternary as a masked `if`/`else` so each lane runs only its taken arm. Equal
+    /// arm types write one fresh destination; mixed types merge after the branch with `select`.
+    fn lazy_ternary(&mut self, cond: Val) -> Result<Val, String> {
+        let mut branch = self.b.begin_if(cond.lane(0));
+        let t = self.expr()?;
+        let dst = self.b.alloc(&t.ty);
+        let then_place = self.b.place_of(&dst);
+        self.b.store(&then_place, &t)?;
+        self.toks.expect(&Tok::Colon)?;
+        self.b.begin_else(&mut branch);
+        let f = self.assign()?;
+        let same_type = f.ty == dst.ty;
+        let else_val = if same_type {
+            let else_place = self.b.place_of(&dst);
+            self.b.store(&else_place, &f)?;
+            dst.clone()
+        } else {
+            let saved = self.b.alloc(&f.ty);
+            let else_place = self.b.place_of(&saved);
+            self.b.store(&else_place, &f)?;
+            saved
+        };
+        self.b.end_if(branch);
+        let v = if same_type {
+            else_val
+        } else {
+            self.b.select(&cond, &dst, &else_val)?
+        };
+        Ok(self.keep_unsigned(v, &[&t, &f]))
+    }
+
+    fn logical_or(&mut self) -> Result<Val, String> {
+        let mut lhs = self.logical_xor()?;
+        while self.toks.eat(&Tok::OrOr) {
+            let rhs = self.logical_xor()?;
+            lhs = self.b.or(&lhs, &rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    fn logical_xor(&mut self) -> Result<Val, String> {
+        let mut lhs = self.logical_and()?;
+        while self.toks.eat(&Tok::XorXor) {
+            let rhs = self.logical_and()?;
+            lhs = self.b.compare(Cmp::Ne, &lhs, &rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    fn logical_and(&mut self) -> Result<Val, String> {
+        let mut lhs = self.bit_or()?;
+        while self.toks.eat(&Tok::AndAnd) {
+            let rhs = self.bit_or()?;
+            lhs = self.b.and(&lhs, &rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    fn bit_or(&mut self) -> Result<Val, String> {
+        let mut lhs = self.bit_xor()?;
+        while self.toks.eat(&Tok::Pipe) {
+            self.require_es3("the '|' operator")?;
+            let rhs = self.bit_xor()?;
+            lhs = self.bitwise_typed(BitOp::Or, &lhs, &rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    fn bit_xor(&mut self) -> Result<Val, String> {
+        let mut lhs = self.bit_and()?;
+        while self.toks.eat(&Tok::Caret) {
+            self.require_es3("the '^' operator")?;
+            let rhs = self.bit_and()?;
+            lhs = self.bitwise_typed(BitOp::Xor, &lhs, &rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    fn bit_and(&mut self) -> Result<Val, String> {
+        let mut lhs = self.equality()?;
+        while self.toks.eat(&Tok::Amp) {
+            self.require_es3("the '&' operator")?;
+            let rhs = self.equality()?;
+            lhs = self.bitwise_typed(BitOp::And, &lhs, &rhs)?;
+        }
+        Ok(lhs)
+    }
+
+    /// `==` and `!=` compare whole values: vectors and matrices give one bool.
+    fn equality(&mut self) -> Result<Val, String> {
+        let mut lhs = self.relational()?;
+        loop {
+            let cmp = match self.toks.peek() {
+                Tok::EqEq => Cmp::Eq,
+                Tok::NotEq => Cmp::Ne,
+                _ => return Ok(lhs),
+            };
+            self.advance();
+            let rhs = self.relational()?;
+            if lhs.ty != rhs.ty && !(lhs.ty.is_scalar() && rhs.ty.is_scalar()) {
+                return Err(err_compare_types(&lhs.ty, &rhs.ty));
+            }
+            let lanes = self.b.compare(cmp, &lhs, &rhs)?;
+            lhs = self.reduce(&lanes, cmp == Cmp::Eq)?;
+        }
+    }
+
+    /// One bool from a componentwise comparison: all components (`all`) or any of them.
+    fn reduce(&mut self, lanes: &Val, all: bool) -> Result<Val, String> {
+        let Some((&first, rest)) = lanes.lanes().split_first() else {
+            return Ok(lanes.clone());
+        };
+        let mut acc = self.b.flag_val(first);
+        for &r in rest {
+            let c = self.b.flag_val(r);
+            acc = if all {
+                self.b.and(&acc, &c)?
+            } else {
+                self.b.or(&acc, &c)?
+            };
+        }
+        Ok(acc)
+    }
+
+    fn relational(&mut self) -> Result<Val, String> {
+        let mut lhs = self.shift()?;
+        loop {
+            let cmp = match self.toks.peek() {
+                Tok::Lt => Cmp::Lt,
+                Tok::Le => Cmp::Le,
+                Tok::Gt => Cmp::Gt,
+                Tok::Ge => Cmp::Ge,
+                _ => return Ok(lhs),
+            };
+            self.advance();
+            let rhs = self.shift()?;
+            if !lhs.ty.is_scalar() || !rhs.ty.is_scalar() {
+                return Err(err_relational_scalars());
+            }
+            lhs = self.b.compare(cmp, &lhs, &rhs)?;
+        }
+    }
+
+    fn shift(&mut self) -> Result<Val, String> {
+        let mut lhs = self.additive()?;
+        loop {
+            let op = match self.toks.peek() {
+                Tok::Shl => BitOp::Shl,
+                Tok::Shr => BitOp::Shr,
+                _ => return Ok(lhs),
+            };
+            self.advance();
+            self.require_es3("the '<<' and '>>' operators")?;
+            let rhs = self.additive()?;
+            lhs = self.bitwise_typed(op, &lhs, &rhs)?;
+        }
+    }
+
+    fn additive(&mut self) -> Result<Val, String> {
+        let mut lhs = self.multiplicative()?;
+        loop {
+            let op = match self.toks.peek() {
+                Tok::Plus => Arith::Add,
+                Tok::Minus => Arith::Sub,
+                _ => return Ok(lhs),
+            };
+            self.advance();
+            let rhs = self.multiplicative()?;
+            let v = self.b.arith(op, &lhs, &rhs)?;
+            lhs = self.keep_unsigned(v, &[&lhs, &rhs]);
+        }
+    }
+
+    fn multiplicative(&mut self) -> Result<Val, String> {
+        let mut lhs = self.unary()?;
+        loop {
+            let op = match self.toks.peek() {
+                Tok::Star => Arith::Mul,
+                Tok::Slash => Arith::Div,
+                Tok::Percent => {
+                    self.advance();
+                    let rhs = self.unary()?;
+                    lhs = self.remainder(&lhs, &rhs)?;
+                    continue;
+                }
+                _ => return Ok(lhs),
+            };
+            self.advance();
+            let rhs = self.unary()?;
+            let v = self.b.arith(op, &lhs, &rhs)?;
+            lhs = self.keep_unsigned(v, &[&lhs, &rhs]);
+        }
+    }
+
+    fn remainder(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
+        self.require_es3("the '%' operator")?;
+        if a.ty.kind() != Kind::Int || b.ty.kind() != Kind::Int {
+            return Err(err_remainder_ints());
+        }
+        let v = self.b.arith(Arith::Rem, a, b)?;
+        Ok(self.keep_unsigned(v, &[a, b]))
+    }
+
+    fn unary(&mut self) -> Result<Val, String> {
+        self.enter_depth()?;
+        let r = self.unary_inner();
+        self.leave_depth();
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Val, String> {
+        let kind = match self.toks.peek() {
+            Tok::Minus => 1,
+            Tok::Plus => 2,
+            Tok::Bang => 3,
+            Tok::Tilde => 4,
+            Tok::PlusPlus => 5,
+            Tok::MinusMinus => 6,
+            _ => 0,
+        };
+        match kind {
+            1 => {
+                self.advance();
+                let v = self.unary()?;
+                let n = self.b.neg(&v)?;
+                Ok(self.keep_unsigned(n, &[&v]))
+            }
+            2 => {
+                self.advance();
+                self.unary()
+            }
+            3 => {
+                self.advance();
+                let v = self.unary()?;
+                self.b.not(&v)
+            }
+            4 => {
+                self.advance();
+                self.require_es3("the '~' operator")?;
+                let v = self.unary()?;
+                let ones = self.b.constant(Kind::Int, -1.0);
+                self.bitwise_typed(BitOp::Xor, &v, &ones)
+            }
+            5 | 6 => {
+                self.advance();
+                let place = self.required_place(|| "'++' or '--'".to_string())?;
+                self.step(&place, kind == 5)?;
+                self.b.load(&place)
+            }
+            _ => self.postfix(),
+        }
+    }
+
+    fn required_place(&mut self, what: impl FnOnce() -> String) -> Result<Place, String> {
+        let path = self
+            .place_path(false)?
+            .ok_or_else(|| err_needs_writable(&what()))?;
+        Ok(path)
+    }
+
+    fn postfix(&mut self) -> Result<Val, String> {
+        let mut v = self.primary()?;
+        loop {
+            match self.toks.peek() {
+                Tok::Dot => {
+                    self.advance();
+                    if self.toks.is_ident("length") && *self.toks.peek_at(1) == Tok::LParen {
+                        self.toks.pos += 2;
+                        self.toks.expect(&Tok::RParen)?;
+                        let Ty::Array { len, .. } = v.ty else {
+                            return Err(err_length_needs_array());
+                        };
+                        return Ok(self.b.constant(Kind::Int, len as f32));
+                    }
+                    let sel = match self.toks.peek() {
+                        Tok::Ident(s) => s.as_str(),
+                        _ => {
+                            let msg = err_expected_ident(self.toks.peek());
+                            self.advance();
+                            return Err(msg);
+                        }
+                    };
+                    let next = if self.b.struct_def(&v.ty).is_some() {
+                        self.b.field_value(&v, sel)
+                    } else {
+                        self.b.swizzle(&v, sel)
+                    };
+                    self.advance();
+                    v = next?;
+                }
+                Tok::LBracket => {
+                    self.advance();
+                    let index = self.expr()?;
+                    self.toks.expect(&Tok::RBracket)?;
+                    let elem = self.b.index(&v, &index)?;
+                    v = self.keep_unsigned(elem, &[&v]);
+                }
+                Tok::PlusPlus | Tok::MinusMinus => {
+                    return Err("'++' and '--' need a variable".into())
+                }
+                _ => return Ok(v),
+            }
+        }
+    }
+
+    fn primary(&mut self) -> Result<Val, String> {
+        if let Tok::Ident(name) = self.toks.peek() {
+            if *self.toks.peek_at(1) == Tok::LParen {
+                if name.len() <= MAX_STACK_IDENT {
+                    let mut buf = [0u8; MAX_STACK_IDENT];
+                    let len = name.len();
+                    buf[..len].copy_from_slice(name.as_bytes());
+                    self.advance();
+                    self.toks.expect(&Tok::LParen)?;
+                    if let Ok(word) = std::str::from_utf8(&buf[..len]) {
+                        return self.call(word);
+                    }
+                }
+                let name = self.toks.expect_ident()?;
+                self.toks.expect(&Tok::LParen)?;
+                return self.call(&name);
+            }
+            if *self.toks.peek_at(1) == Tok::LBracket && self.try_type_named(name)?.is_some() {
+                let name = self.toks.expect_ident()?;
+                return self.array_constructor(&name);
+            }
+            if name == "true" {
+                self.advance();
+                return Ok(self.b.const_bool(true));
+            }
+            if name == "false" {
+                self.advance();
+                return Ok(self.b.const_bool(false));
+            }
+            if let Some(binding) = self.b.lookup_ref(name) {
+                let value = binding.value();
+                self.advance();
+                return Ok(value);
+            }
+            let msg = unknown_identifier(name);
+            self.advance();
+            return Err(msg);
+        }
+        if let Tok::Int(n) = self.toks.peek() {
+            let n = *n;
+            self.advance();
+            let v = self.b.constant(Kind::Int, n as f32);
+            // The lexer drops a `u` suffix; a hex/octal literal past `i32::MAX` is unsigned.
+            if n > i64::from(i32::MAX) {
+                self.mark_unsigned(&v);
+            }
+            return Ok(v);
+        }
+        if let Tok::Float(n) = self.toks.peek() {
+            let n = *n;
+            self.advance();
+            return Ok(self.b.const_f32(n));
+        }
+        if *self.toks.peek() == Tok::LParen {
+            self.advance();
+            let v = self.expr()?;
+            self.toks.expect(&Tok::RParen)?;
+            return Ok(v);
+        }
+        let msg = match self.toks.peek() {
+            Tok::Ident(name) => unknown_identifier(name),
+            other => err_unexpected_expr(other),
+        };
+        self.advance();
+        Err(msg)
+    }
+
+    #[inline(never)]
+    fn array_constructor(&mut self, name: &str) -> Result<Val, String> {
+        let base = self.type_named(name)?;
+        self.toks.expect(&Tok::LBracket)?;
+        let len = if self.toks.eat(&Tok::RBracket) {
+            None
+        } else {
+            let v = self.expr()?;
+            self.toks.expect(&Tok::RBracket)?;
+            Some(
+                u32::try_from(
+                    self.b
+                        .const_int(&v)
+                        .ok_or("array constructor size must be constant")?,
+                )
+                .map_err(|_| "negative array size")?,
+            )
+        };
+        self.toks.expect(&Tok::LParen)?;
+        let args = self.value_args()?;
+        let len = len.unwrap_or(args.len() as u32);
+        if len == 0 || len > MAX_ARRAY_LEN {
+            self.recycle_args(args);
+            return Err(err_array_size(len));
+        }
+        let ty = Ty::array(base, len);
+        let result = self.b.construct(&ty, &args);
+        self.recycle_args(args);
+        result
+    }
+
+    // -- Calls ---------------------------------------------------------------------------------
+
+    /// A `uint` / `uvec*` constructor result in registers of its own, tagged so a following `>>`
+    /// is logical. The copy keeps the tag off the constant or variable registers it came from,
+    /// and copy propagation folds it away again.
+    fn unsigned_result(&mut self, v: Val) -> Val {
+        let v = self.b.copy(&v);
+        self.mark_unsigned(&v);
+        v
+    }
+
+    /// An `int` / `ivec*` constructor result. GLSL wraps a `uint` modulo 2^32, so a bit pattern
+    /// at or above 2^31 becomes the negative `i32` it denotes instead of a large positive float.
+    fn signed_result(&mut self, v: Val, args: &[Val]) -> Result<Val, String> {
+        let v = if v.ty.kind() == Kind::Int && args.iter().any(|a| self.is_unsigned(a)) {
+            self.wrap_to_signed(&v)?
+        } else {
+            v
+        };
+        self.clear_unsigned(&v);
+        Ok(v)
+    }
+
+    /// `x >= 2^31 ? x - 2^32 : x` per component, into fresh registers.
+    fn wrap_to_signed(&mut self, v: &Val) -> Result<Val, String> {
+        let half = self.b.constant(Kind::Int, 2147483648.0);
+        let span = self.b.constant(Kind::Int, 4294967296.0);
+        let mut parts = Vec::with_capacity(v.ty.lanes());
+        for l in 0..v.ty.lanes() {
+            let x = self.b.scalar_at(v.lane(l));
+            let negative = self.b.compare(Cmp::Ge, &x, &half)?;
+            let wrapped = self.b.arith(Arith::Sub, &x, &span)?;
+            parts.push(self.b.select(&negative, &wrapped, &x)?);
+        }
+        self.b.join(&v.ty, &parts)
+    }
+
+    /// After `name(`: a constructor, user function or builtin call.
+    fn call(&mut self, name: &str) -> Result<Val, String> {
+        if let Some(ty) = self.try_type_named(name)? {
+            let args = self.value_args()?;
+            let v = match self.b.construct(&ty, &args) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.recycle_args(args);
+                    return Err(e);
+                }
+            };
+            let result = if Self::is_unsigned_name(name) {
+                Ok(self.unsigned_result(v))
+            } else if Self::is_signed_int_name(name) {
+                self.signed_result(v, &args)
+            } else {
+                Ok(v)
+            };
+            self.recycle_args(args);
+            return result;
+        }
+        let special = if self.function_overloads(name).is_some() {
+            Some(0usize)
+        } else if is_texture_function(name) {
+            Some(1)
+        } else if is_derivative(name) && self.stage != ShaderStage::Fragment {
+            return Err(err_derivative_stage(name));
+        } else if self.version != Version::Essl300 && (is_es3_builtin(name) || is_es3_texture(name))
+        {
+            return Err(err_builtin_needs_es3(name));
+        } else {
+            match name {
+                "modf" => Some(2),
+                "frexp" => Some(3),
+                "bitfieldExtract" => Some(4),
+                "bitfieldInsert" => Some(5),
+                _ => None,
+            }
+        };
+        if let Some(index) = special {
+            return SPECIAL_CALLS[index](self, name);
+        }
+        let args = self.value_args()?;
+        let first_unsigned = args.first().is_some_and(|a| self.is_unsigned(a));
+        let built = self.b.call_builtin(name, &args, first_unsigned);
+        self.recycle_args(args);
+        let v = built.unwrap_or_else(|| Err(err_unknown_function(name)))?;
+        // `floatBitsToUint` reinterprets in place, so only a private result keeps the tag.
+        if is_uint_builtin(name) {
+            self.mark_fresh_unsigned(&v);
+        } else if name == "floatBitsToInt" {
+            self.clear_unsigned(&v);
+        } else if name == "bitfieldReverse" && first_unsigned {
+            self.mark_fresh_unsigned(&v);
+        } else if first_unsigned
+            && matches!(name, "abs" | "sign" | "min" | "max" | "clamp")
+            && v.ty.kind() == Kind::Int
+        {
+            // These keep their argument's integer type, so a `uint` result stays unsigned.
+            self.mark_fresh_unsigned(&v);
+        }
+        Ok(v)
+    }
+
+    /// `modf(x, out i)`: returns the fractional part and stores the integral part in `i`.
+    #[inline(never)]
+    fn modf_call(&mut self) -> Result<Val, String> {
+        let x = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let place = self.required_place(|| "argument 2 of 'modf' (out)".to_string())?;
+        self.toks.expect(&Tok::RParen)?;
+        if !matches!(x.ty, Ty::Vec(Kind::Float, _)) {
+            return Err(err_modf_type(&x.ty));
+        }
+        let integral = self.b.unary(&x, |dst, src| Op::Trunc { dst, src });
+        let frac = self.b.arith(Arith::Sub, &x, &integral)?;
+        self.b.store(&place, &integral)?;
+        Ok(frac)
+    }
+
+    /// `frexp(x, out e)`: returns the significand in `[0.5, 1)` and stores the exponent in `e`.
+    #[inline(never)]
+    fn frexp_call(&mut self) -> Result<Val, String> {
+        let x = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let place = self.required_place(|| "argument 2 of 'frexp' (out)".to_string())?;
+        self.toks.expect(&Tok::RParen)?;
+        if !matches!(x.ty, Ty::Vec(Kind::Float, _)) {
+            return Err(err_frexp_type(&x.ty));
+        }
+        // e = floor(log2(|x|)) + 1, and 0 for a zero component where the log is -inf.
+        let abs = self.b.unary(&x, |dst, src| Op::Abs { dst, src });
+        let zero = self.b.const_f32(0.0);
+        let is_zero = self.b.compare(Cmp::Eq, &abs, &zero)?;
+        let lg = self.b.unary(&abs, |dst, src| Op::Log2 { dst, src });
+        let fl = self.b.unary(&lg, |dst, src| Op::Floor { dst, src });
+        let one = self.b.const_f32(1.0);
+        let e = self.b.arith(Arith::Add, &fl, &one)?;
+        let e = self.b.select(&is_zero, &zero, &e)?;
+        let neg = self.b.neg(&e)?;
+        let scale = self.b.unary(&neg, |dst, src| Op::Exp2 { dst, src });
+        let sig = self.b.arith(Arith::Mul, &x, &scale)?;
+        self.b.store(&place, &e.retyped(place.ty()))?;
+        Ok(sig)
+    }
+
+    /// `bitfieldExtract(val, offset, bits)`: sign-extends when `val` is a signed integer.
+    #[inline(never)]
+    fn bitfield_extract_call(&mut self) -> Result<Val, String> {
+        let val = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let offset = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let bits = self.assign()?;
+        self.toks.expect(&Tok::RParen)?;
+        let signed = !self.is_unsigned(&val);
+        let v = self.b.bitfield_extract(&val, &offset, &bits, signed)?;
+        if signed {
+            self.clear_unsigned(&v);
+        } else {
+            self.mark_unsigned(&v);
+        }
+        Ok(v)
+    }
+
+    /// `bitfieldInsert(base, insert, offset, bits)`: the result follows `base`'s signedness.
+    #[inline(never)]
+    fn bitfield_insert_call(&mut self) -> Result<Val, String> {
+        let base = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let insert = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let offset = self.assign()?;
+        self.toks.expect(&Tok::Comma)?;
+        let bits = self.assign()?;
+        self.toks.expect(&Tok::RParen)?;
+        let unsigned = self.is_unsigned(&base);
+        let v = self.b.bitfield_insert(&base, &insert, &offset, &bits)?;
+        if unsigned {
+            self.mark_unsigned(&v);
+        } else {
+            self.clear_unsigned(&v);
+        }
+        Ok(v)
+    }
+
+    #[inline(never)]
+    fn texture_call(&mut self, name: &str) -> Result<Val, String> {
+        if self.version != Version::Essl300 && is_es3_texture(name) {
+            return Err(err_builtin_needs_es3(name));
+        }
+        let mut sampler_buf = [0u8; MAX_STACK_IDENT];
+        let sampler_owned;
+        let sampler_name: &str = match self.toks.peek() {
+            Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
+                let len = s.len();
+                sampler_buf[..len].copy_from_slice(s.as_bytes());
+                self.advance();
+                match std::str::from_utf8(&sampler_buf[..len]) {
+                    Ok(word) => word,
+                    Err(_) => unreachable!(),
+                }
+            }
+            Tok::Ident(_) => {
+                sampler_owned = self.toks.expect_ident()?;
+                &sampler_owned
+            }
+            _ => {
+                if let Err(e) = self.toks.expect_ident() {
+                    return Err(e);
+                }
+                unreachable!()
+            }
+        };
+        let (slot, kind) = self.resolve_sampler(sampler_name)?;
+        let mut args = self.take_args();
+        while self.toks.eat(&Tok::Comma) {
+            args.push(self.assign()?);
+        }
+        self.toks.expect(&Tok::RParen)?;
+        let v = self.b.call_texture(name, slot, kind, &args)?;
+        self.recycle_args(args);
+        if kind.is_unsigned_int() {
+            self.mark_unsigned(&v);
+        }
+        Ok(v)
+    }
+
+    fn resolve_sampler(&mut self, name: &str) -> Result<(u8, SamplerKind), String> {
+        let (base, kind, _, len) = self
+            .find_sampler(name)
+            .ok_or_else(|| err_unknown_sampler(name))?;
+        let mut slot = base;
+        if self.toks.eat(&Tok::LBracket) {
+            let index = self.expr()?;
+            self.toks.expect(&Tok::RBracket)?;
+            let i = self
+                .b
+                .const_int(&index)
+                .ok_or("a sampler array index must be constant")?;
+            if i < 0 || i as u32 >= len {
+                return Err(err_sampler_index(i, name));
+            }
+            slot = base + i as u8;
+        }
+        Ok((slot, kind))
+    }
+
+    /// A cleared argument buffer from the pool, so a call allocates only at a new nesting depth.
+    fn take_args(&mut self) -> Vec<Val> {
+        self.arg_pool.pop().unwrap_or_else(|| Vec::with_capacity(4))
+    }
+
+    /// Returns a finished argument buffer to the pool, keeping at most `MAX_ARG_POOL`.
+    fn recycle_args(&mut self, mut args: Vec<Val>) {
+        args.clear();
+        if self.arg_pool.len() < MAX_ARG_POOL {
+            self.arg_pool.push(args);
+        }
+    }
+
+    /// Comma-separated arguments up to and including `)`.
+    #[inline(never)]
+    fn value_args(&mut self) -> Result<Vec<Val>, String> {
+        if self.toks.eat(&Tok::RParen) {
+            return Ok(Vec::new());
+        }
+        let mut args = self.take_args();
+        loop {
+            args.push(self.assign()?);
+            if !self.toks.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.toks.expect(&Tok::RParen)?;
+        Ok(args)
+    }
+
+    #[inline(never)]
+    fn user_call(&mut self, name: &str) -> Result<Val, String> {
+        let count = self.argument_count();
+        let (candidate_idx, candidate) = {
+            let overloads = self
+                .function_overloads(name)
+                .ok_or_else(|| err_unknown_function(name))?;
+            let idx = overloads
+                .iter()
+                .position(|f| f.params.len() == count)
+                .ok_or_else(|| err_no_overload_arity(name, count))?;
+            let candidate = overloads
+                .get(idx)
+                .ok_or_else(|| err_no_overload_arity(name, count))?
+                .clone();
+            (idx, candidate)
+        };
+        let mut args = Vec::with_capacity(count);
+        for (i, param) in candidate.params.iter().enumerate() {
+            if i > 0 {
+                self.toks.expect(&Tok::Comma)?;
+            }
+            if let Some(kind) = param.sampler {
+                let sampler = self.toks.expect_ident()?;
+                let (slot, found) = self.resolve_sampler(&sampler)?;
+                if found != kind {
+                    return Err(err_sampler_argument(i + 1, name, kind, found));
+                }
+                args.push(Arg::Sampler(slot));
+                continue;
+            }
+            args.push(match param.qual {
+                ParamQual::In => Arg::Value(self.assign()?),
+                _ => Arg::Place(
+                    self.required_place(|| format!("argument {} of '{name}' (out)", i + 1))?,
+                ),
+            });
+        }
+        self.toks.expect(&Tok::RParen)?;
+        let chosen_idx = {
+            let overloads = self
+                .function_overloads(name)
+                .ok_or_else(|| err_unknown_function(name))?;
+            pick_overload_index(overloads, &args)
+                .ok_or_else(|| err_no_overload_match(name, &args))?
+        };
+        let f = if chosen_idx == candidate_idx {
+            candidate
+        } else {
+            self.function_overloads(name)
+                .and_then(|overloads| overloads.get(chosen_idx))
+                .cloned()
+                .ok_or_else(|| err_no_overload_arity(name, count))?
+        };
+        let result = self.inline(&f, args)?;
+        // A void call used as a value is caught by its consumer's type check.
+        let v = result.unwrap_or_else(|| self.b.const_bool(false));
+        if f.ret_unsigned {
+            self.mark_fresh_unsigned(&v);
+        } else if f.ret.is_some_and(|ty| ty.kind() == Kind::Int) {
+            self.clear_unsigned(&v);
+        }
+        Ok(v)
+    }
+
+    /// The number of top-level arguments from the cursor (just after `(`) to its `)`.
+    fn argument_count(&self) -> usize {
+        let mut depth = 0;
+        let mut count = 0;
+        let mut i = self.toks.pos;
+        loop {
+            match self.toks.tok(i) {
+                Tok::RParen | Tok::Eof if depth == 0 => return count,
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket => depth -= 1,
+                Tok::Comma if depth == 0 => count += 1,
+                _ if count == 0 => count = 1,
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// Compiles `f`'s body in place of the call, with parameters bound to the arguments.
+    #[inline(never)]
+    pub(crate) fn inline(&mut self, f: &Function, args: Vec<Arg>) -> Result<Option<Val>, String> {
+        if self.frames.iter().any(|fr| fr.body == f.body) {
+            return Err(err_self_recursion(&f.name));
+        }
+        if self.frames.len() >= MAX_CALL_DEPTH {
+            return Err(err_call_depth());
+        }
+        self.b.begin_inline()?;
+        let saved_floor = self.b.enter_function();
+        let mut saved_samplers: Vec<(String, Option<SamplerBinding>)> = Vec::new();
+        for (param, arg) in f.params.iter().zip(args) {
+            if param.name.is_empty() {
+                continue;
+            }
+            self.check_lanes(&param.ty, || {
+                format!("parameter '{}' of '{}'", param.name, f.name)
+            })?;
+            if let Some(kind) = param.sampler {
+                if let Arg::Sampler(slot) = arg {
+                    let entry = (slot, kind, sampler_gl_type(kind), 1);
+                    let previous = self.set_sampler(param.name.clone(), entry);
+                    saved_samplers.push((param.name.clone(), previous));
+                }
+                continue;
+            }
+            match arg {
+                Arg::Value(v) => {
+                    let v = self
+                        .b
+                        .coerce(&v, &param.ty)
+                        .map_err(|e| format!("argument '{}' of '{}': {e}", param.name, f.name))?;
+                    let mutable = self.may_write(f.body + 1, f.end, &param.name);
+                    let owned = mutable || v.origin == Origin::Fresh;
+                    let binding = self.b.declare(param.name.clone(), v, mutable);
+                    if param.unsigned {
+                        if owned {
+                            self.mark_unsigned(&binding.val);
+                        }
+                    } else if param.ty.kind() == Kind::Int {
+                        self.clear_unsigned(&binding.val);
+                    }
+                }
+                Arg::Place(place) => {
+                    if place.ty() != param.ty {
+                        return Err(err_out_arg_type(
+                            &param.name,
+                            &f.name,
+                            &param.ty,
+                            &place.ty(),
+                        ));
+                    }
+                    let binding = place
+                        .as_binding()
+                        .ok_or("an out argument cannot be dynamically indexed")?;
+                    self.b.bind(param.name.clone(), binding);
+                }
+                Arg::Sampler(_) => {}
+            }
+        }
+
+        let early = self.return_shape(f);
+        let slot = match &f.ret {
+            Some(ty) if early => {
+                let zero = self.b.zero(ty);
+                Some(self.b.copy(&zero))
+            }
+            _ => None,
+        };
+        let running = early.then(|| self.b.new_flag(true));
+        self.frames.push(Frame {
+            name: f.name.clone(),
+            body: f.body,
+            ret_ty: f.ret.clone(),
+            result: None,
+            slot,
+            running,
+            loop_base: self.loops.len(),
+            break_base: self.break_stack.len(),
+        });
+        let (saved_pos, saved_cleared) = (self.toks.pos, self.cleared.len());
+        self.toks.pos = f.body;
+        let body = self.block();
+        self.toks.pos = saved_pos;
+        self.cleared.truncate(saved_cleared);
+        let frame = self.frames.pop().ok_or("missing call frame")?;
+        self.b.leave_function(saved_floor);
+        for (name, previous) in saved_samplers.into_iter().rev() {
+            match previous {
+                Some(entry) => {
+                    self.set_sampler(name, entry);
+                }
+                None => {
+                    self.remove_sampler(&name);
+                }
+            }
+        }
+        body?;
+        self.b.check()?;
+        match &f.ret {
+            None => Ok(None),
+            Some(ty) => frame
+                .result
+                .or(frame.slot)
+                .map(Some)
+                .ok_or_else(|| format!("'{}' must return a {ty}", f.name)),
+        }
+    }
+
+    /// True if the tokens in `from..to` may write the variable `name`.
+    pub(crate) fn may_write(&self, from: usize, to: usize, name: &str) -> bool {
+        let tok = |i: usize| self.toks.tok(i);
+        (from..to).any(|i| {
+            if !matches!(tok(i), Tok::Ident(s) if s == name) {
+                return false;
+            }
+            if i > 0 && matches!(tok(i - 1), Tok::PlusPlus | Tok::MinusMinus) {
+                return true;
+            }
+            let mut j = i + 1;
+            loop {
+                match tok(j) {
+                    Tok::Dot => j += 2,
+                    Tok::LBracket => {
+                        let mut depth = 0;
+                        while !matches!(tok(j), Tok::Eof) {
+                            match tok(j) {
+                                Tok::LBracket => depth += 1,
+                                Tok::RBracket => depth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if matches!(
+                tok(j),
+                Tok::Eq
+                    | Tok::PlusEq
+                    | Tok::MinusEq
+                    | Tok::StarEq
+                    | Tok::SlashEq
+                    | Tok::PercentEq
+                    | Tok::AmpEq
+                    | Tok::PipeEq
+                    | Tok::CaretEq
+                    | Tok::ShlEq
+                    | Tok::ShrEq
+                    | Tok::PlusPlus
+                    | Tok::MinusMinus
+            ) {
+                return true;
+            }
+            i > 0
+                && matches!(tok(i - 1), Tok::LParen | Tok::Comma)
+                && self.enclosing_call_has_out(i)
+        })
+    }
+
+    /// True if the token at `at` is an argument of a user function with an `out` parameter.
+    fn enclosing_call_has_out(&self, at: usize) -> bool {
+        let mut depth = 0;
+        for i in (0..at).rev() {
+            match self.toks.tok(i) {
+                Tok::RParen => depth += 1,
+                Tok::LParen if depth == 0 => {
+                    let Some(Tok::Ident(callee)) = i.checked_sub(1).map(|k| self.toks.tok(k))
+                    else {
+                        return false;
+                    };
+                    return self.function_overloads(callee).is_some_and(|fs| {
+                        fs.iter()
+                            .any(|f| f.params.iter().any(|p| p.qual != ParamQual::In))
+                    });
+                }
+                Tok::LParen => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the body returns from more than one place, so it needs an early-return slot.
+    /// A trailing `return` that closes the body counts as the only return when nothing else
+    /// returns; the count is only ever compared against that one.
+    fn return_shape(&self, f: &Function) -> bool {
+        let mut returns = 0usize;
+        let mut last = None;
+        for i in (f.body + 1..f.end).rev() {
+            if self.is_return_tok(i) {
+                returns += 1;
+                last.get_or_insert(i);
+            }
+        }
+        let Some(last) = last else { return false };
+        let starts_statement = matches!(
+            self.toks.tok(last - 1),
+            Tok::Semi | Tok::LBrace | Tok::RBrace
+        );
+        let mut depth = 0i32;
+        for i in f.body + 1..last {
+            depth += self.brace_delta(i);
+        }
+        let top_level = depth == 0;
+        let mut i = last;
+        let mut parens = 0i32;
+        while i < f.end {
+            match self.toks.tok(i) {
+                Tok::LParen => parens += 1,
+                Tok::RParen => parens -= 1,
+                Tok::Semi if parens == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        returns > usize::from(starts_statement && top_level && i + 1 == f.end)
+    }
+
+    /// Whether the token at `i` is the `return` keyword. Outlined so the scans in
+    /// `return_shape` stay scalar; inlined, LLVM vectorises them into nine live v128 values
+    /// that it then spills around every trap check.
+    #[inline(never)]
+    fn is_return_tok(&self, i: usize) -> bool {
+        matches!(self.toks.tok(i), Tok::Ident(s) if s == "return")
+    }
+
+    /// Net brace depth contributed by the token at `i`, for `return_shape`'s scalar scan.
+    #[inline(never)]
+    fn brace_delta(&self, i: usize) -> i32 {
+        match self.toks.tok(i) {
+            Tok::LBrace => 1,
+            Tok::RBrace => -1,
+            _ => 0,
+        }
+    }
+}
+
+/// Special call forms reached through one runtime-indexed table: `wasm-opt -O3` inlines every
+/// single-caller `#[inline(never)]` helper into `Compiler::call`, so table calls keep the user,
+/// texture and bitfield lowering out of it.
+type SpecialCallFn = fn(&mut Compiler, &str) -> Result<Val, String>;
+
+fn call_user_handler(c: &mut Compiler, name: &str) -> Result<Val, String> {
+    c.user_call(name)
+}
+
+fn call_texture_handler(c: &mut Compiler, name: &str) -> Result<Val, String> {
+    c.texture_call(name)
+}
+
+fn call_modf_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.modf_call()
+}
+
+fn call_frexp_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.frexp_call()
+}
+
+fn call_bitfield_extract_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.bitfield_extract_call()
+}
+
+fn call_bitfield_insert_handler(c: &mut Compiler, _: &str) -> Result<Val, String> {
+    c.bitfield_insert_call()
+}
+
+const SPECIAL_CALLS: [SpecialCallFn; 6] = [
+    call_user_handler,
+    call_texture_handler,
+    call_modf_handler,
+    call_frexp_handler,
+    call_bitfield_extract_handler,
+    call_bitfield_insert_handler,
+];
+
+fn pick_overload_index(overloads: &[Function], args: &[Arg]) -> Option<usize> {
+    let fits = |f: &Function, exact: bool| {
+        f.params.len() == args.len()
+            && f.params
+                .iter()
+                .zip(args)
+                .all(|(p, a)| match (p.sampler, a) {
+                    (Some(_), Arg::Sampler(_)) => true,
+                    (Some(_), _) | (None, Arg::Sampler(_)) => false,
+                    (None, Arg::Value(v)) if !exact => coercible(&v.ty, &p.ty),
+                    (None, Arg::Value(v)) => v.ty == p.ty,
+                    (None, Arg::Place(place)) => place.ty() == p.ty,
+                })
+    };
+    overloads
+        .iter()
+        .position(|f| fits(f, true))
+        .or_else(|| overloads.iter().position(|f| fits(f, false)))
+}
+
+/// Whether `Builder::coerce` would accept `from` as `to`, without building a value.
+fn coercible(from: &Ty, to: &Ty) -> bool {
+    if same_shape(from, to) && from.kind() == to.kind() {
+        return true;
+    }
+    let kind_ok =
+        from.kind() == to.kind() || (from.kind() == Kind::Int && to.kind() == Kind::Float);
+    kind_ok && (same_shape(from, to) || (from.is_scalar() && matches!(to, Ty::Vec(..))))
+}
+
+fn same_shape(a: &Ty, b: &Ty) -> bool {
+    match (a, b) {
+        (Ty::Vec(_, x), Ty::Vec(_, y)) => x == y,
+        (Ty::Mat { cols: c1, rows: r1 }, Ty::Mat { cols: c2, rows: r2 }) => c1 == c2 && r1 == r2,
+        (Ty::Array { elem: e1, len: l1 }, Ty::Array { elem: e2, len: l2 }) => {
+            l1 == l2 && same_shape(e1, e2)
+        }
+        (Ty::Struct { id: i1, .. }, Ty::Struct { id: i2, .. }) => i1 == i2,
+        _ => false,
+    }
+}

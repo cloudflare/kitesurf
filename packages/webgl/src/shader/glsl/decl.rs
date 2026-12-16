@@ -1,0 +1,1423 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+
+impl Compiler {
+    // -- Top-level collection ---------------------------------------------------------------
+
+    /// Records functions, structs, globals, uniforms and stage inputs/outputs.
+    pub(super) fn collect(&mut self) -> Result<(), String> {
+        while !self.toks.at_end() {
+            if self.toks.eat_ident("precision") {
+                self.skip_to_semi();
+                continue;
+            }
+            if self.toks.is_ident("struct") {
+                self.struct_declaration()?;
+                continue;
+            }
+            let start = self.toks.pos;
+            let quals = self.qualifiers()?;
+            if quals.invariant
+                && matches!(self.toks.peek(), Tok::Ident(_))
+                && *self.toks.peek_at(1) == Tok::Semi
+            {
+                self.advance();
+                self.advance();
+                continue;
+            }
+            if self.toks.is_ident("struct") {
+                self.struct_declaration()?;
+                continue;
+            }
+            if quals.uniform
+                && matches!(self.toks.peek(), Tok::Ident(_))
+                && *self.toks.peek_at(1) == Tok::LBrace
+            {
+                self.uniform_block(&quals)?;
+                continue;
+            }
+            let mut type_buf = [0u8; MAX_STACK_IDENT];
+            let type_owned;
+            let type_name: &str = match self.toks.peek() {
+                Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
+                    let len = s.len();
+                    type_buf[..len].copy_from_slice(s.as_bytes());
+                    self.advance();
+                    match std::str::from_utf8(&type_buf[..len]) {
+                        Ok(word) => word,
+                        Err(_) => unreachable!(),
+                    }
+                }
+                Tok::Ident(_) => {
+                    type_owned = self.toks.expect_ident()?;
+                    &type_owned
+                }
+                _ => return self.toks.expect_ident().map(|_| ()),
+            };
+            if let Some(kind) = sampler_kind(type_name) {
+                if !quals.uniform {
+                    return Err(format!("'{type_name}' can only be a uniform"));
+                }
+                if sampler_requires_es3(kind) {
+                    self.require_es3_sampler(type_name)?;
+                }
+                self.sampler_uniform_declaration(kind)?;
+                continue;
+            }
+            let ty = if type_name == "void" {
+                None
+            } else {
+                Some(self.type_named(type_name)?)
+            };
+            if matches!(self.toks.peek(), Tok::Ident(_)) && *self.toks.peek_at(1) == Tok::LParen {
+                self.function(ty, Self::is_unsigned_name(type_name))?;
+                continue;
+            }
+            let ty = ty.ok_or("variables cannot be void")?;
+            if quals.uniform {
+                self.uniform_declaration(type_name, &ty, &quals)?;
+            } else if quals.attribute || (quals.input && self.stage == ShaderStage::Vertex) {
+                self.require_es1_only_attribute()?;
+                self.attribute_declaration(type_name, &ty, &quals)?;
+            } else if (quals.varying && self.stage == ShaderStage::Vertex)
+                || (quals.output && self.stage == ShaderStage::Vertex)
+            {
+                self.varying_out_declaration(type_name, &ty, &quals)?;
+            } else if (quals.varying && self.stage == ShaderStage::Fragment)
+                || (quals.input && self.stage == ShaderStage::Fragment)
+            {
+                self.varying_in_declaration(type_name, &ty, &quals)?;
+            } else if quals.output && self.stage == ShaderStage::Fragment {
+                self.color_output_declaration(type_name, &ty, &quals)?;
+            } else {
+                self.toks.pos = start;
+                self.declaration()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_es1_only_attribute(&self) -> Result<(), String> {
+        if self.version == Version::Essl300
+            && self.stage == ShaderStage::Vertex
+            && self.toks.is_ident("attribute")
+        {
+            return Err("'attribute' needs GLSL ES 1.00; use 'in'".into());
+        }
+        Ok(())
+    }
+
+    fn function(&mut self, ret: Option<Ty>, ret_unsigned: bool) -> Result<(), String> {
+        let name = self.toks.expect_ident()?;
+        self.toks.expect(&Tok::LParen)?;
+        let mut params = Vec::new();
+        if self.toks.is_ident("void") && *self.toks.peek_at(1) == Tok::RParen {
+            self.advance();
+        }
+        while *self.toks.peek() != Tok::RParen && !self.toks.at_end() {
+            let mut qual = ParamQual::In;
+            loop {
+                match self.toks.peek() {
+                    Tok::Ident(q) if q == "out" => qual = ParamQual::Out,
+                    Tok::Ident(q) if q == "inout" => qual = ParamQual::InOut,
+                    Tok::Ident(q)
+                        if matches!(
+                            q.as_bytes(),
+                            b"in" | b"const" | b"highp" | b"mediump" | b"lowp"
+                        ) => {}
+                    _ => break,
+                }
+                self.advance();
+            }
+            let mut type_buf = [0u8; MAX_STACK_IDENT];
+            let type_owned;
+            let type_name: &str = match self.toks.peek() {
+                Tok::Ident(s) if s.len() <= MAX_STACK_IDENT => {
+                    let len = s.len();
+                    type_buf[..len].copy_from_slice(s.as_bytes());
+                    self.advance();
+                    match std::str::from_utf8(&type_buf[..len]) {
+                        Ok(word) => word,
+                        Err(_) => unreachable!(),
+                    }
+                }
+                Tok::Ident(_) => {
+                    type_owned = self.toks.expect_ident()?;
+                    &type_owned
+                }
+                _ => return self.toks.expect_ident().map(|_| ()),
+            };
+            let sampler = sampler_kind(type_name);
+            if let Some(kind) = sampler {
+                if sampler_requires_es3(kind) {
+                    self.require_es3_sampler(type_name)?;
+                }
+            }
+            if sampler.is_some() && qual != ParamQual::In {
+                return Err(format!(
+                    "a '{type_name}' parameter cannot be 'out' or 'inout'"
+                ));
+            }
+            if sampler.is_some() && *self.toks.peek() == Tok::LBracket {
+                return Err(format!("a '{type_name}' parameter cannot be an array"));
+            }
+            let ty = if sampler.is_some() {
+                Ty::INT
+            } else {
+                self.type_named(type_name)?
+            };
+            let ty = self.with_array(ty)?;
+            let name = match self.toks.peek() {
+                Tok::Ident(_) => self.toks.expect_ident()?,
+                _ => String::new(),
+            };
+            let ty = self.with_array(ty)?;
+            let unsigned = Self::is_unsigned_name(type_name);
+            params.push(Param {
+                name,
+                ty,
+                qual,
+                sampler,
+                unsigned,
+            });
+            if !self.toks.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.toks.expect(&Tok::RParen)?;
+        if self.toks.eat(&Tok::Semi) {
+            return Ok(()); // a prototype
+        }
+        let body = self.toks.pos;
+        let end = self.skip_balanced_toks(&Tok::LBrace, &Tok::RBrace)?;
+        let key = name.clone();
+        let f = Function {
+            name,
+            ret,
+            ret_unsigned,
+            params,
+            body,
+            end,
+        };
+        if let Some((_, overloads)) = self.functions.iter_mut().find(|(n, _)| *n == key) {
+            overloads.push(f);
+        } else {
+            self.functions.push((key, vec![f]));
+        }
+        Ok(())
+    }
+
+    fn uniform_block(&mut self, quals: &Qualifiers) -> Result<(), String> {
+        self.require_es3("a uniform block")?;
+        let block = self.toks.expect_ident()?;
+        self.toks.expect(&Tok::LBrace)?;
+        let mut fields = Vec::new();
+        while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
+            let _ = self.qualifiers()?;
+            let type_name = self.toks.expect_ident()?;
+            let ty = self.type_named(&type_name)?;
+            let ty = self.with_array(ty)?;
+            loop {
+                let field = self.toks.expect_ident()?;
+                let ty = self.with_array(ty.clone())?;
+                fields.push((field, ty));
+                if !self.toks.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.toks.expect(&Tok::Semi)?;
+        }
+        self.toks.expect(&Tok::RBrace)?;
+        let instance = match self.toks.peek() {
+            Tok::Ident(_) => Some(self.toks.expect_ident()?),
+            _ => None,
+        };
+        self.toks.expect(&Tok::Semi)?;
+        let _ = quals;
+        let block_ty = self.b.define_struct(&block, fields)?;
+        // The block starts on a vec4 boundary and every member follows std140 alignment.
+        let base = std140_round_up(u32::from(self.uniform_f32), STD140_STRIDE);
+        let layout = self.std140_layout(&block_ty)?;
+        let end = base
+            .checked_add(layout.size)
+            .ok_or("uniform block is too large")?;
+        self.uniform_f32 =
+            u16::try_from(end).map_err(|_| "uniform block is too large".to_string())?;
+        match instance {
+            Some(name) => {
+                let value = self.std140_value(&block, &block_ty, base, Some(&block))?;
+                self.b.declare(name, value, false);
+            }
+            None => {
+                // Block members are visible unqualified; bind each one to its own uniform range.
+                let fields = self
+                    .b
+                    .struct_def(&block_ty)
+                    .map(|def| def.fields.clone())
+                    .ok_or("unknown uniform block")?;
+                let mut offset = base;
+                for field in fields {
+                    let field_layout = self.std140_layout(&field.ty)?;
+                    offset = std140_round_up(offset, field_layout.align);
+                    let name = format!("{block}.{}", field.name);
+                    let value = self.std140_value(&name, &field.ty, offset, Some(&block))?;
+                    self.b.declare(field.name.clone(), value, false);
+                    offset = offset
+                        .checked_add(field_layout.size)
+                        .ok_or("uniform block is too large")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// std140 alignment and size of `ty`, in `f32` slots.
+    fn std140_layout(&self, ty: &Ty) -> Result<Std140, String> {
+        Ok(match ty {
+            Ty::Vec(_, n) => Std140 {
+                align: match n {
+                    1 => 1,
+                    2 => 2,
+                    _ => STD140_STRIDE,
+                },
+                size: u32::from(*n),
+            },
+            Ty::Mat { cols, .. } => Std140 {
+                align: STD140_STRIDE,
+                size: STD140_STRIDE * u32::from(*cols),
+            },
+            Ty::Array { elem, len } => {
+                let inner = self.std140_layout(elem)?;
+                let stride = std140_round_up(inner.size, STD140_STRIDE);
+                let size = stride
+                    .checked_mul(*len)
+                    .ok_or("uniform block is too large")?;
+                Std140 {
+                    align: STD140_STRIDE,
+                    size,
+                }
+            }
+            Ty::Struct { .. } => {
+                let def = self.b.struct_def(ty).ok_or("unknown struct")?;
+                let mut offset = 0u32;
+                let mut align = 1u32;
+                for field in &def.fields {
+                    let field_layout = self.std140_layout(&field.ty)?;
+                    offset = std140_round_up(offset, field_layout.align);
+                    offset = offset
+                        .checked_add(field_layout.size)
+                        .ok_or("uniform block is too large")?;
+                    align = align.max(field_layout.align);
+                }
+                Std140 {
+                    align: align.max(STD140_STRIDE),
+                    size: std140_round_up(offset, STD140_STRIDE),
+                }
+            }
+        })
+    }
+
+    /// Loads a std140 block value and records one uniform entry per flattened leaf.
+    fn std140_value(
+        &mut self,
+        name: &str,
+        ty: &Ty,
+        base: u32,
+        block: Option<&str>,
+    ) -> Result<Val, String> {
+        if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
+            let mut parts = Vec::with_capacity(fields.len());
+            let mut offset = base;
+            for field in fields {
+                let field_layout = self.std140_layout(&field.ty)?;
+                offset = std140_round_up(offset, field_layout.align);
+                let field_name = format!("{name}.{}", field.name);
+                parts.push(self.std140_value(&field_name, &field.ty, offset, block)?);
+                offset = offset
+                    .checked_add(field_layout.size)
+                    .ok_or("uniform block is too large")?;
+            }
+            return self.b.join(ty, &parts);
+        }
+        match ty {
+            Ty::Array { elem, len } => {
+                let element_layout = self.std140_layout(elem)?;
+                let stride = std140_round_up(element_layout.size, STD140_STRIDE);
+                let mut parts = Vec::with_capacity(*len as usize);
+                let mut offset = base;
+                if self.b.struct_def(elem).is_none() {
+                    let stride = u16::try_from(stride)
+                        .map_err(|_| "uniform block is too large".to_string())?;
+                    self.record_uniform(name, ty, base, block, stride)?;
+                }
+                for i in 0..*len {
+                    let element = format!("{name}[{i}]");
+                    let value = if self.b.struct_def(elem).is_some() {
+                        self.std140_value(&element, elem, offset, block)?
+                    } else {
+                        self.std140_scalar(&element, elem, offset)?
+                    };
+                    parts.push(value);
+                    offset = offset
+                        .checked_add(stride)
+                        .ok_or("uniform block is too large")?;
+                }
+                self.b.join(ty, &parts)
+            }
+            Ty::Mat { .. } => {
+                self.record_uniform(name, ty, base, block, 0)?;
+                self.std140_scalar(name, ty, base)
+            }
+            _ => {
+                self.record_uniform(name, ty, base, block, 0)?;
+                self.std140_scalar(name, ty, base)
+            }
+        }
+    }
+
+    /// Loads one scalar, vector or matrix at std140 offset `base`; matrix columns are strided.
+    fn std140_scalar(&mut self, _name: &str, ty: &Ty, base: u32) -> Result<Val, String> {
+        let Ty::Mat { cols, rows } = ty else {
+            let offset =
+                u16::try_from(base).map_err(|_| "uniform block is too large".to_string())?;
+            return Ok(self.b.uniform_value(ty, offset));
+        };
+        let mut parts = Vec::with_capacity(u32::from(*cols) as usize);
+        for column in 0..u32::from(*cols) {
+            let offset = base
+                .checked_add(column * STD140_STRIDE)
+                .ok_or("uniform block is too large")?;
+            let offset =
+                u16::try_from(offset).map_err(|_| "uniform block is too large".to_string())?;
+            parts.push(self.b.uniform_value(&Ty::vec(*rows), offset));
+        }
+        self.b.join(ty, &parts)
+    }
+
+    fn record_uniform(
+        &mut self,
+        name: &str,
+        ty: &Ty,
+        base: u32,
+        block: Option<&str>,
+        array_stride: u16,
+    ) -> Result<(), String> {
+        let offset = u16::try_from(base).map_err(|_| "uniform block is too large".to_string())?;
+        let (elem, array_len, is_array) = match ty {
+            Ty::Array { elem, len } => (elem.as_ref(), *len, true),
+            _ => (ty, 1, false),
+        };
+        self.uniforms.push(UniformDesc {
+            name: name.to_string(),
+            ty: gl_type_of(elem),
+            array_len,
+            is_array,
+            offset,
+            sampler_slot: None,
+            block_name: block.map(str::to_string),
+            array_stride,
+            is_std140: block.is_some(),
+        });
+        Ok(())
+    }
+
+    /// Reserves `ty`'s scalars in the flat uniform buffer, records reflection, and loads it.
+    fn flatten_uniform_value(
+        &mut self,
+        name: String,
+        ty: &Ty,
+        block: Option<&str>,
+    ) -> Result<Val, String> {
+        if let Some(fields) = self.b.struct_def(ty).map(|def| def.fields.clone()) {
+            let mut parts = Vec::with_capacity(fields.len());
+            for field in fields {
+                let field_name = format!("{name}.{}", field.name);
+                parts.push(self.flatten_uniform_value(field_name, &field.ty, block)?);
+            }
+            return self.b.join(ty, &parts);
+        }
+        if let Ty::Array { elem, len } = ty {
+            if self.b.struct_def(elem).is_some() {
+                let mut parts = Vec::with_capacity(*len as usize);
+                for i in 0..*len {
+                    let element = format!("{name}[{i}]");
+                    parts.push(self.flatten_uniform_value(element, elem, block)?);
+                }
+                return self.b.join(ty, &parts);
+            }
+        }
+        let (elem, len): (&Ty, u32) = match ty {
+            Ty::Array { elem, len } => (elem.as_ref(), *len),
+            _ => (ty, 1),
+        };
+        let is_array = matches!(ty, Ty::Array { .. });
+        let total = elem.lanes() * len as usize;
+        let offset = self.uniform_f32;
+        self.uniform_f32 = self
+            .uniform_f32
+            .checked_add(u16::try_from(total).map_err(|_| "uniform is too large".to_string())?)
+            .ok_or("too many uniform scalars")?;
+        self.uniforms.push(UniformDesc {
+            name,
+            ty: gl_type_of(elem),
+            array_len: len,
+            is_array,
+            offset,
+            sampler_slot: None,
+            block_name: block.map(str::to_string),
+            array_stride: 0,
+            is_std140: false,
+        });
+        Ok(self.b.uniform_value(ty, offset))
+    }
+
+    fn uniform_declaration(
+        &mut self,
+        type_name: &str,
+        ty: &Ty,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        loop {
+            let name = self.toks.expect_ident()?;
+            let array = self.array_suffix()?;
+            let is_array = matches!(array, ArraySuffix::Sized(_));
+            let (ty, len) = self.apply_array(ty, array, None)?;
+            self.check_lanes(&ty, || format!("uniform '{name}'"))?;
+            if let Some(kind) = sampler_kind(type_name) {
+                self.sampler_uniform(name, kind, len, is_array)?;
+            } else {
+                let _ = quals;
+                let value = self.flatten_uniform_value(name.clone(), &ty, None)?;
+                let binding = self.b.declare(name, value, false);
+                if Self::is_unsigned_name(type_name) {
+                    self.mark_unsigned(&binding.val);
+                }
+            }
+            if !self.toks.eat(&Tok::Comma) {
+                return self.toks.expect(&Tok::Semi);
+            }
+        }
+    }
+
+    fn sampler_uniform_declaration(&mut self, kind: SamplerKind) -> Result<(), String> {
+        loop {
+            let name = self.toks.expect_ident()?;
+            let (len, is_array) = match self.array_suffix()? {
+                ArraySuffix::None => (1, false),
+                ArraySuffix::Sized(n) => (n, true),
+                ArraySuffix::Unsized => return Err(format!("sampler array '{name}' needs a size")),
+            };
+            self.sampler_uniform(name, kind, len, is_array)?;
+            if !self.toks.eat(&Tok::Comma) {
+                return self.toks.expect(&Tok::Semi);
+            }
+        }
+    }
+
+    fn sampler_uniform(
+        &mut self,
+        name: String,
+        kind: SamplerKind,
+        len: u32,
+        is_array: bool,
+    ) -> Result<(), String> {
+        let slot = self.sampler_count;
+        let count =
+            u8::try_from(len).map_err(|_| format!("sampler array '{name}' is too large"))?;
+        self.sampler_count = self
+            .sampler_count
+            .checked_add(count)
+            .ok_or("too many samplers")?;
+        let gl = sampler_gl_type(kind);
+        let desc_name = name.clone();
+        self.set_sampler(name, (slot, kind, gl, len));
+        self.uniforms.push(UniformDesc {
+            name: desc_name,
+            ty: gl,
+            array_len: len,
+            is_array,
+            offset: slot as u16,
+            sampler_slot: Some(slot),
+            block_name: None,
+            array_stride: 0,
+            is_std140: false,
+        });
+        Ok(())
+    }
+
+    fn attribute_declaration(
+        &mut self,
+        type_name: &str,
+        ty: &Ty,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        let _ = type_name;
+        if self.stage != ShaderStage::Vertex {
+            return Err("attributes are only allowed in vertex shaders".into());
+        }
+        loop {
+            let name = self.toks.expect_ident()?;
+            if *self.toks.peek() == Tok::LBracket {
+                return Err("attribute arrays are not supported".into());
+            }
+            // A matrix attribute consumes one location per column, so later attributes do not
+            // reuse its slots.
+            let locations = attribute_locations(ty);
+            if self.attrib_index + locations > MAX_ATTRIB_SLOTS as u32 / 4 {
+                return Err(format!(
+                    "attribute '{name}' needs more than {} locations",
+                    MAX_ATTRIB_SLOTS / 4
+                ));
+            }
+            let slot = (self.attrib_index * 4) as u16;
+            self.attrib_index += locations;
+            self.attribs.push(AttribDesc {
+                name: name.clone(),
+                location: quals.location,
+                ty: gl_type_of(ty),
+                slot_start: slot,
+            });
+            let value = self.b.load_input(ty, slot);
+            self.b.declare(name, value, false);
+            if !self.toks.eat(&Tok::Comma) {
+                return self.toks.expect(&Tok::Semi);
+            }
+        }
+    }
+
+    fn varying_out_declaration(
+        &mut self,
+        type_name: &str,
+        ty: &Ty,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        let _ = type_name;
+        if self.version == Version::Essl100 && quals.output {
+            return Err("'out' needs GLSL ES 3.00; use 'varying'".into());
+        }
+        loop {
+            let name = self.toks.expect_ident()?;
+            let array = self.array_suffix()?;
+            let (ty, len) = self.apply_array(ty, array, None)?;
+            self.check_lanes(&ty, || format!("varying '{name}'"))?;
+            let slot = self.varying_slots;
+            let count =
+                u16::try_from(ty.lanes()).map_err(|_| "varying is too large".to_string())?;
+            self.varying_slots = self
+                .varying_slots
+                .checked_add(count)
+                .ok_or("too many varying slots")?;
+            let index = self.varyings.len();
+            self.varyings.push(VaryingDesc {
+                name: name.clone(),
+                location: quals.location,
+                ty: gl_type_of(elem_of(&ty)),
+                array_len: len,
+                flat: quals.flat,
+                slot_start: slot,
+            });
+            let value = self.b.alloc(&ty);
+            self.b.declare(name, value, true);
+            self.varying_out.push((index, slot, ty));
+            if !self.toks.eat(&Tok::Comma) {
+                return self.toks.expect(&Tok::Semi);
+            }
+        }
+    }
+
+    fn varying_in_declaration(
+        &mut self,
+        type_name: &str,
+        ty: &Ty,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        let _ = type_name;
+        if self.version == Version::Essl100 && quals.input && self.stage == ShaderStage::Fragment {
+            return Err("'in' needs GLSL ES 3.00; use 'varying'".into());
+        }
+        loop {
+            let name = self.toks.expect_ident()?;
+            let array = self.array_suffix()?;
+            let (ty, len) = self.apply_array(ty, array, None)?;
+            self.check_lanes(&ty, || format!("varying '{name}'"))?;
+            let slot = self.varying_slots;
+            let count =
+                u16::try_from(ty.lanes()).map_err(|_| "varying is too large".to_string())?;
+            self.varying_slots = self
+                .varying_slots
+                .checked_add(count)
+                .ok_or("too many varying slots")?;
+            self.varyings.push(VaryingDesc {
+                name: name.clone(),
+                location: quals.location,
+                ty: gl_type_of(elem_of(&ty)),
+                array_len: len,
+                flat: quals.flat,
+                slot_start: slot,
+            });
+            let value = self.b.load_input(&ty, slot);
+            self.b.declare(name, value, false);
+            if !self.toks.eat(&Tok::Comma) {
+                return self.toks.expect(&Tok::Semi);
+            }
+        }
+    }
+
+    fn color_output_declaration(
+        &mut self,
+        type_name: &str,
+        ty: &Ty,
+        quals: &Qualifiers,
+    ) -> Result<(), String> {
+        let _ = type_name;
+        if self.version == Version::Essl100 {
+            return Err("'out' needs GLSL ES 3.00; write gl_FragColor".into());
+        }
+        let name = self.toks.expect_ident()?;
+        if *ty != Ty::vec(4) {
+            return Err(format!("the fragment output must be a vec4, found {ty}"));
+        }
+        self.toks.expect(&Tok::Semi)?;
+        // MapLibre declares `out vec4 fragColor;` in its prelude and `out highp vec4
+        // fragColor;` again in the body: one variable, so reuse its binding and slot.
+        if let Some(&(_, slot)) = self.color_out.iter().find(|(other, _)| *other == name) {
+            if let Some(location) = quals.location {
+                if u32::from(slot) / 4 != location {
+                    return Err(format!(
+                        "fragment output '{name}' redeclared at location {location}"
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let location = match quals.location {
+            Some(location) => {
+                if self
+                    .color_out
+                    .iter()
+                    .any(|(_, slot)| u32::from(*slot) / 4 == location)
+                {
+                    return Err(format!("two fragment outputs share location {location}"));
+                }
+                location
+            }
+            None => (0..MAX_MRT_OUTPUTS as u32)
+                .find(|&l| {
+                    !self
+                        .color_out
+                        .iter()
+                        .any(|(_, slot)| u32::from(*slot) / 4 == l)
+                })
+                .ok_or("too many fragment outputs")?,
+        };
+        if location as usize >= MAX_MRT_OUTPUTS {
+            return Err(format!(
+                "fragment output location {location} is out of range"
+            ));
+        }
+        let value = self.b.alloc(&Ty::vec(4));
+        self.b.declare(name.clone(), value, true);
+        self.color_out.push((name, (location * 4) as u16));
+        Ok(())
+    }
+
+    // -- Builtins ---------------------------------------------------------------------------
+
+    pub(super) fn predeclare(&mut self) -> Result<(), String> {
+        let mut uses = self.scan_builtin_uses();
+        self.predeclare_builtin_constants(&uses)?;
+        match self.stage {
+            ShaderStage::Vertex => {
+                let pos = self.b.alloc(&Ty::vec(4));
+                let z = self.b.const_f32(0.0).lane(0);
+                let w = self.b.const_f32(1.0).lane(0);
+                for l in 0..4 {
+                    let src = if l == 3 { w } else { z };
+                    let dst = pos.lane(l);
+                    self.b.emit(Op::Mov { dst, src });
+                }
+                self.b.bind(
+                    "gl_Position".into(),
+                    Binding {
+                        val: pos,
+                        mutable: true,
+                        depth: 0,
+                    },
+                );
+                if uses.point_size {
+                    self.point_size = true;
+                    let size = self.b.alloc(&Ty::FLOAT);
+                    self.b.bind(
+                        "gl_PointSize".into(),
+                        Binding {
+                            val: size,
+                            mutable: true,
+                            depth: 0,
+                        },
+                    );
+                }
+                if uses.vertex_id {
+                    let v = self.b.load_builtin(builtin_id::VERTEX_ID);
+                    self.b
+                        .declare("gl_VertexID".into(), v.retyped(Ty::INT), false);
+                }
+                if uses.instance_id {
+                    let v = self.b.load_builtin(builtin_id::INSTANCE_ID);
+                    self.b
+                        .declare("gl_InstanceID".into(), v.retyped(Ty::INT), false);
+                }
+            }
+            ShaderStage::Fragment => {
+                if uses.frag_coord {
+                    self.frag_coord = true;
+                    let lanes = [
+                        self.b.load_builtin(builtin_id::FRAG_COORD_X),
+                        self.b.load_builtin(builtin_id::FRAG_COORD_Y),
+                        self.b.load_builtin(builtin_id::FRAG_COORD_Z),
+                        self.b.load_builtin(builtin_id::FRAG_COORD_W),
+                    ];
+                    let coord = self.b.join(&Ty::vec(4), &lanes)?;
+                    self.b.declare("gl_FragCoord".into(), coord, false);
+                }
+                if uses.front_facing {
+                    let v = self.b.load_builtin(builtin_id::FRONT_FACING);
+                    let v = self.b.convert(&v, Kind::Bool);
+                    self.b.declare("gl_FrontFacing".into(), v, false);
+                }
+                if uses.point_coord {
+                    let x = self.b.load_builtin(builtin_id::POINT_COORD_X);
+                    let y = self.b.load_builtin(builtin_id::POINT_COORD_Y);
+                    let coord = self.b.join(&Ty::vec(2), &[x, y])?;
+                    self.b.declare("gl_PointCoord".into(), coord, false);
+                }
+                // `gl_FragDepth` (ES 3.00) and `gl_FragDepthEXT` (`EXT_frag_depth`) are the same
+                // write-only float output, stored to `frag_out::DEPTH` when `main` exits.
+                let depth_names = [
+                    ("gl_FragDepth", uses.frag_depth),
+                    ("gl_FragDepthEXT", uses.frag_depth_ext),
+                ];
+                for (name, present) in depth_names {
+                    if !present || !self.may_write(0, uses.token_end, name) {
+                        continue;
+                    }
+                    let reg = match self.frag_depth {
+                        Some(reg) => reg,
+                        None => {
+                            let value = self.b.alloc(&Ty::FLOAT);
+                            self.frag_depth = Some(value.lane(0));
+                            value.lane(0)
+                        }
+                    };
+                    self.writes_frag_depth = true;
+                    let value = self.b.scalar_at(reg);
+                    self.b.bind(
+                        name.to_string(),
+                        Binding {
+                            val: value,
+                            mutable: true,
+                            depth: 0,
+                        },
+                    );
+                }
+                let mut frag_data = std::mem::take(&mut uses.frag_data);
+                frag_data.sort_unstable();
+                frag_data.dedup();
+                if frag_data.is_empty()
+                    && self.color_out.is_empty()
+                    && self.version == Version::Essl100
+                {
+                    let out = self.b.alloc(&Ty::vec(4));
+                    self.b.bind(
+                        "gl_FragColor".into(),
+                        Binding {
+                            val: out,
+                            mutable: true,
+                            depth: 0,
+                        },
+                    );
+                    self.color_out.push(("gl_FragColor".into(), 0));
+                } else {
+                    for index in frag_data {
+                        let regs = self.b.alloc(&Ty::vec(4));
+                        self.frag_data.push((index, regs));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declares the ES 3.00 implementation limits and `gl_DepthRange` when the source uses them.
+    fn predeclare_builtin_constants(&mut self, uses: &BuiltinUses) -> Result<(), String> {
+        let limits = [
+            (
+                "gl_MaxVertexAttribs",
+                (MAX_ATTRIB_SLOTS / 4) as f32,
+                uses.max_vertex_attribs,
+            ),
+            (
+                "gl_MaxTextureImageUnits",
+                MAX_SAMPLERS as f32,
+                uses.max_texture_image_units,
+            ),
+            (
+                "gl_MaxCombinedTextureImageUnits",
+                MAX_SAMPLERS as f32,
+                uses.max_combined_texture_image_units,
+            ),
+            (
+                "gl_MaxDrawBuffers",
+                MAX_MRT_OUTPUTS as f32,
+                uses.max_draw_buffers,
+            ),
+            (
+                "gl_MaxVertexUniformVectors",
+                256.0,
+                uses.max_vertex_uniform_vectors,
+            ),
+            (
+                "gl_MaxFragmentUniformVectors",
+                224.0,
+                uses.max_fragment_uniform_vectors,
+            ),
+            (
+                "gl_MaxVaryingVectors",
+                (MAX_VARYING_SLOTS / 4) as f32,
+                uses.max_varying_vectors,
+            ),
+        ];
+        for (name, value, used) in limits {
+            if used {
+                let v = self.b.constant(Kind::Int, value);
+                self.b.declare(name.to_string(), v, false);
+            }
+        }
+        if uses.depth_range {
+            let ty = match self.b.struct_named("gl_DepthRangeParameters") {
+                Some(ty) => ty,
+                None => self.b.define_struct(
+                    "gl_DepthRangeParameters",
+                    vec![
+                        ("near".to_string(), Ty::FLOAT),
+                        ("far".to_string(), Ty::FLOAT),
+                        ("diff".to_string(), Ty::FLOAT),
+                    ],
+                )?,
+            };
+            // glDepthRange defaults to (0, 1); `diff` is `far - near`.
+            let near = self.b.const_f32(0.0);
+            let far = self.b.const_f32(1.0);
+            let diff = self.b.const_f32(1.0);
+            let value = self.b.join(&ty, &[near, far, diff])?;
+            self.b.declare("gl_DepthRange".to_string(), value, false);
+        }
+        Ok(())
+    }
+
+    /// Collects builtin identifiers, `gl_FragData` indices and the token end in one pass.
+    fn scan_builtin_uses(&self) -> BuiltinUses {
+        let mut uses = BuiltinUses::default();
+        let mut i = 0;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Eof => {
+                    uses.token_end = i;
+                    return uses;
+                }
+                Tok::Ident(s) => match s.as_bytes() {
+                    b"gl_PointSize" => uses.point_size = true,
+                    b"gl_VertexID" => uses.vertex_id = true,
+                    b"gl_InstanceID" => uses.instance_id = true,
+                    b"gl_FragCoord" => uses.frag_coord = true,
+                    b"gl_FrontFacing" => uses.front_facing = true,
+                    b"gl_PointCoord" => uses.point_coord = true,
+                    b"gl_FragDepth" => uses.frag_depth = true,
+                    b"gl_FragDepthEXT" => uses.frag_depth_ext = true,
+                    b"gl_MaxVertexAttribs" => uses.max_vertex_attribs = true,
+                    b"gl_MaxTextureImageUnits" => uses.max_texture_image_units = true,
+                    b"gl_MaxCombinedTextureImageUnits" => {
+                        uses.max_combined_texture_image_units = true;
+                    }
+                    b"gl_MaxDrawBuffers" => uses.max_draw_buffers = true,
+                    b"gl_MaxVertexUniformVectors" => uses.max_vertex_uniform_vectors = true,
+                    b"gl_MaxFragmentUniformVectors" => uses.max_fragment_uniform_vectors = true,
+                    b"gl_MaxVaryingVectors" => uses.max_varying_vectors = true,
+                    b"gl_DepthRange" => uses.depth_range = true,
+                    b"gl_FragData" => {
+                        if let (Tok::LBracket, Tok::Int(n)) =
+                            (self.toks.tok(i + 1), self.toks.tok(i + 2))
+                        {
+                            uses.frag_data.push(*n as usize);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    pub(super) fn store_stage_outputs(&mut self) -> Result<(), String> {
+        match self.stage {
+            ShaderStage::Vertex => {
+                let pos = self
+                    .b
+                    .lookup_ref("gl_Position")
+                    .ok_or("missing gl_Position")?
+                    .value();
+                self.b.store_output(vert_out::POSITION, &pos);
+                if self.point_size {
+                    let size = self
+                        .b
+                        .lookup_ref("gl_PointSize")
+                        .ok_or("missing gl_PointSize")?
+                        .value();
+                    self.b.store_output(vert_out::POINT_SIZE, &size);
+                }
+                for (index, slot, _) in &self.varying_out {
+                    let name = self
+                        .varyings
+                        .get(*index)
+                        .map(|v| v.name.as_str())
+                        .ok_or("missing varying")?;
+                    let value = self
+                        .b
+                        .lookup_ref(name)
+                        .ok_or_else(|| format!("missing varying '{name}'"))?
+                        .value();
+                    self.b.store_output(vert_out::VARYING_BASE + *slot, &value);
+                }
+            }
+            ShaderStage::Fragment => {
+                if self.color_out.is_empty() && self.frag_data.is_empty() {
+                    return Err("the fragment shader needs an 'out vec4' color output".into());
+                }
+                // Depth comes first: `ReturnVec4` retires the lanes it writes.
+                if let Some(reg) = self.frag_depth {
+                    let depth = self.b.scalar_at(reg);
+                    self.b.store_output(frag_out::DEPTH, &depth);
+                }
+                // `ReturnVec4` writes output slot 0; any other layout stores each slot.
+                let single_zero = match self.color_out.as_slice() {
+                    [(name, 0)] => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(name) = single_zero.filter(|_| self.frag_data.is_empty()) {
+                    let value = self
+                        .b
+                        .lookup_ref(name)
+                        .ok_or_else(|| format!("missing output '{name}'"))?
+                        .value();
+                    self.b.return_vec4(&value)?;
+                } else {
+                    for (name, slot) in &self.color_out {
+                        let value = self
+                            .b
+                            .lookup_ref(name)
+                            .ok_or_else(|| format!("missing output '{name}'"))?
+                            .value();
+                        self.b.store_output(*slot, &value);
+                    }
+                }
+                for (index, regs) in &self.frag_data {
+                    self.b.store_output((*index * 4) as u16, regs);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -- Declarations and qualifiers --------------------------------------------------------
+
+    pub(crate) fn struct_declaration(&mut self) -> Result<(), String> {
+        self.advance();
+        let name = self.toks.expect_ident()?;
+        self.toks.expect(&Tok::LBrace)?;
+        let mut fields = Vec::new();
+        while *self.toks.peek() != Tok::RBrace && !self.toks.at_end() {
+            let _ = self.qualifiers()?;
+            let type_name = self.toks.expect_ident()?;
+            let ty = self.type_named(&type_name)?;
+            let ty = self.with_array(ty)?;
+            loop {
+                let field = self.toks.expect_ident()?;
+                let ty = self.with_array(ty.clone())?;
+                fields.push((field, ty));
+                if !self.toks.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.toks.expect(&Tok::Semi)?;
+        }
+        self.toks.expect(&Tok::RBrace)?;
+        let ty = self.b.define_struct(&name, fields)?;
+        // `struct S { ... } v;` declares a variable inline; a lone `;` ends the definition.
+        if self.toks.eat(&Tok::Semi) {
+            return Ok(());
+        }
+        loop {
+            let var = self.toks.expect_ident()?;
+            let suffix = self.array_suffix()?;
+            let init = if self.toks.eat(&Tok::Eq) {
+                Some(self.assign()?)
+            } else {
+                None
+            };
+            let (var_ty, _) = self.apply_array(&ty, suffix, init.as_ref())?;
+            self.check_lanes(&var_ty, || format!("'{var}'"))?;
+            let val = match init {
+                Some(v) => self
+                    .b
+                    .coerce(&v, &var_ty)
+                    .map_err(|e| format!("initializing '{var}': {e}"))?,
+                None => self.b.zero(&var_ty),
+            };
+            self.b.declare(var, val, true);
+            if !self.toks.eat(&Tok::Comma) {
+                return self.toks.expect(&Tok::Semi);
+            }
+        }
+    }
+
+    pub(crate) fn qualifiers(&mut self) -> Result<Qualifiers, String> {
+        let mut q = Qualifiers::default();
+        loop {
+            let action = match self.toks.peek() {
+                Tok::Ident(word) => match word.as_bytes() {
+                    b"const" => 1,
+                    b"uniform" => 2,
+                    b"out" => 3,
+                    b"in" => 4,
+                    b"varying" => 5,
+                    b"attribute" => 6,
+                    b"flat" => 7,
+                    b"invariant" => 8,
+                    b"highp" | b"mediump" | b"lowp" | b"smooth" | b"noperspective"
+                    | b"centroid" | b"precise" => 9,
+                    b"layout" => 10,
+                    _ => return Ok(q),
+                },
+                _ => return Ok(q),
+            };
+            match action {
+                1 => q.constant = true,
+                2 => q.uniform = true,
+                3 => q.output = true,
+                4 => q.input = true,
+                5 => {
+                    if self.version == Version::Essl300 {
+                        return Err(err_varying_es3());
+                    }
+                    q.varying = true;
+                }
+                6 => {
+                    if self.version == Version::Essl300 {
+                        return Err(err_attribute_es3());
+                    }
+                    q.attribute = true;
+                }
+                7 => q.flat = true,
+                8 => q.invariant = true,
+                10 => {
+                    self.advance();
+                    self.layout_qualifier(&mut q)?;
+                    continue;
+                }
+                _ => {}
+            }
+            self.advance();
+        }
+    }
+
+    fn layout_qualifier(&mut self, q: &mut Qualifiers) -> Result<(), String> {
+        self.toks.expect(&Tok::LParen)?;
+        loop {
+            if self.toks.eat_ident("std140") {
+                q.std140 = true;
+            } else if self.toks.eat_ident("location") {
+                self.toks.expect(&Tok::Eq)?;
+                let v = self.expr()?;
+                let location = self
+                    .b
+                    .const_int(&v)
+                    .ok_or("layout location must be a constant")?;
+                q.location = Some(u32::try_from(location).map_err(|_| "negative layout location")?);
+            } else if matches!(self.toks.peek(), Tok::Ident(_)) {
+                // Unknown layout qualifiers (`index`, `binding`, ...) are accepted and ignored.
+                self.advance();
+                if self.toks.eat(&Tok::Eq) {
+                    self.expr()?;
+                }
+            } else {
+                return self.toks.expect_ident().map(|_| ());
+            }
+            if !self.toks.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.toks.expect(&Tok::RParen)
+    }
+
+    pub(crate) fn is_qualifier(word: &[u8]) -> bool {
+        matches!(
+            word,
+            b"const"
+                | b"highp"
+                | b"mediump"
+                | b"lowp"
+                | b"uniform"
+                | b"in"
+                | b"out"
+                | b"varying"
+                | b"attribute"
+                | b"flat"
+                | b"smooth"
+                | b"noperspective"
+                | b"centroid"
+                | b"invariant"
+                | b"precise"
+                | b"layout"
+        )
+    }
+
+    pub(crate) fn type_named(&self, name: &str) -> Result<Ty, String> {
+        self.try_type_named(name)?
+            .ok_or_else(|| format!("unknown type '{name}'"))
+    }
+
+    pub(crate) fn try_type_named(&self, name: &str) -> Result<Option<Ty>, String> {
+        if let Some(ty) = self.b.struct_named(name) {
+            return Ok(Some(ty));
+        }
+        let es3 = |ty: Ty| {
+            if self.version == Version::Essl300 {
+                Ok(Some(ty))
+            } else {
+                Err(err_type_needs_es3(name))
+            }
+        };
+        Ok(Some(match name {
+            "float" => Ty::FLOAT,
+            "int" => Ty::INT,
+            "bool" => Ty::BOOL,
+            "uint" => return es3(Ty::INT),
+            "vec2" => Ty::vec(2),
+            "vec3" => Ty::vec(3),
+            "vec4" => Ty::vec(4),
+            "ivec2" => Ty::Vec(Kind::Int, 2),
+            "ivec3" => Ty::Vec(Kind::Int, 3),
+            "ivec4" => Ty::Vec(Kind::Int, 4),
+            "bvec2" => Ty::Vec(Kind::Bool, 2),
+            "bvec3" => Ty::Vec(Kind::Bool, 3),
+            "bvec4" => Ty::Vec(Kind::Bool, 4),
+            "uvec2" => return es3(Ty::Vec(Kind::Int, 2)),
+            "uvec3" => return es3(Ty::Vec(Kind::Int, 3)),
+            "uvec4" => return es3(Ty::Vec(Kind::Int, 4)),
+            "mat2" => Ty::mat(2, 2),
+            "mat3" => Ty::mat(3, 3),
+            "mat4" => Ty::mat(4, 4),
+            "mat2x2" => return es3(Ty::mat(2, 2)),
+            "mat3x3" => return es3(Ty::mat(3, 3)),
+            "mat4x4" => return es3(Ty::mat(4, 4)),
+            "mat2x3" => return es3(Ty::mat(2, 3)),
+            "mat2x4" => return es3(Ty::mat(2, 4)),
+            "mat3x2" => return es3(Ty::mat(3, 2)),
+            "mat3x4" => return es3(Ty::mat(3, 4)),
+            "mat4x2" => return es3(Ty::mat(4, 2)),
+            "mat4x3" => return es3(Ty::mat(4, 3)),
+            "sampler2D"
+            | "samplerCube"
+            | "sampler3D"
+            | "sampler2DArray"
+            | "sampler2DShadow"
+            | "samplerCubeShadow"
+            | "sampler2DArrayShadow"
+            | "isampler2D"
+            | "usampler2D"
+            | "isampler2DArray"
+            | "usampler2DArray"
+            | "isampler3D"
+            | "usampler3D"
+            | "isamplerCube"
+            | "usamplerCube" => {
+                return Err(format!("sampler '{name}' can only be a uniform"));
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    pub(crate) fn with_array(&mut self, base: Ty) -> Result<Ty, String> {
+        match self.array_suffix()? {
+            ArraySuffix::None => Ok(base),
+            ArraySuffix::Sized(n) => Ok(Ty::array(base, n)),
+            ArraySuffix::Unsized => Err("array size is required here".into()),
+        }
+    }
+
+    pub(crate) fn array_suffix(&mut self) -> Result<ArraySuffix, String> {
+        if !self.toks.eat(&Tok::LBracket) {
+            return Ok(ArraySuffix::None);
+        }
+        if self.toks.eat(&Tok::RBracket) {
+            return Ok(ArraySuffix::Unsized);
+        }
+        let v = self.expr()?;
+        self.toks.expect(&Tok::RBracket)?;
+        let n = self
+            .b
+            .const_int(&v)
+            .ok_or("array size must be a constant integer")?;
+        let n = u32::try_from(n).map_err(|_| format!("array size must be positive, found {n}"))?;
+        if n == 0 || n > MAX_ARRAY_LEN {
+            return Err(format!("array size must be 1..={MAX_ARRAY_LEN}, found {n}"));
+        }
+        Ok(ArraySuffix::Sized(n))
+    }
+
+    /// Applies an array suffix, taking an unsized length from `value` when present.
+    pub(crate) fn apply_array(
+        &mut self,
+        base: &Ty,
+        suffix: ArraySuffix,
+        value: Option<&Val>,
+    ) -> Result<(Ty, u32), String> {
+        match suffix {
+            ArraySuffix::None => Ok((base.clone(), 1)),
+            ArraySuffix::Sized(n) => Ok((Ty::array(base.clone(), n), n)),
+            ArraySuffix::Unsized => {
+                let v = value.ok_or("an unsized array needs an initializer")?;
+                match &v.ty {
+                    Ty::Array { len, .. } => Ok((v.ty.clone(), *len)),
+                    other => Err(format!(
+                        "an unsized array needs an array initializer, found {other}"
+                    )),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn skip_to_semi(&mut self) {
+        let mut depth = 0i32;
+        let mut i = self.toks.pos;
+        loop {
+            match self.toks.tok(i) {
+                Tok::Eof => {
+                    self.toks.pos = i;
+                    return;
+                }
+                Tok::LParen | Tok::LBrace | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBrace | Tok::RBracket => depth -= 1,
+                Tok::Semi if depth <= 0 => {
+                    self.toks.pos = i + 1;
+                    return;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    pub(crate) fn require_es3(&self, what: &str) -> Result<(), String> {
+        if self.version == Version::Essl300 {
+            Ok(())
+        } else {
+            Err(err_needs_es3(what))
+        }
+    }
+
+    fn require_es3_sampler(&self, type_name: &str) -> Result<(), String> {
+        if self.version == Version::Essl300 {
+            Ok(())
+        } else {
+            Err(err_sampler_needs_es3(type_name))
+        }
+    }
+}
+
+fn elem_of(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Array { elem, .. } => elem,
+        _ => ty,
+    }
+}
+
+/// A std140 base alignment and size, both in `f32` slots.
+struct Std140 {
+    align: u32,
+    size: u32,
+}
+
+/// Rounds `value` up to the next multiple of `align`.
+fn std140_round_up(value: u32, align: u32) -> u32 {
+    value.div_ceil(align) * align
+}
+
+fn sampler_kind(type_name: &str) -> Option<SamplerKind> {
+    match type_name {
+        "sampler2D" => Some(SamplerKind::Tex2D),
+        "samplerCube" => Some(SamplerKind::Cube),
+        "sampler3D" => Some(SamplerKind::Tex3D),
+        "sampler2DArray" => Some(SamplerKind::Tex2DArray),
+        "sampler2DShadow" => Some(SamplerKind::Shadow2D),
+        "samplerCubeShadow" => Some(SamplerKind::ShadowCube),
+        "sampler2DArrayShadow" => Some(SamplerKind::Shadow2DArray),
+        "isampler2D" => Some(SamplerKind::ITex2D),
+        "usampler2D" => Some(SamplerKind::UTex2D),
+        "isampler3D" => Some(SamplerKind::ITex3D),
+        "usampler3D" => Some(SamplerKind::UTex3D),
+        "isampler2DArray" => Some(SamplerKind::ITex2DArray),
+        "usampler2DArray" => Some(SamplerKind::UTex2DArray),
+        "isamplerCube" => Some(SamplerKind::ICube),
+        "usamplerCube" => Some(SamplerKind::UCube),
+        _ => None,
+    }
+}
+
+/// `sampler2D` and `samplerCube` are GLSL ES 1.00; every other texture type needs ES 3.00.
+fn sampler_requires_es3(kind: SamplerKind) -> bool {
+    !matches!(kind, SamplerKind::Tex2D | SamplerKind::Cube)
+}
+
+pub(super) fn sampler_gl_type(kind: SamplerKind) -> GlType {
+    match kind {
+        SamplerKind::Tex2D => GlType::Sampler2D,
+        SamplerKind::Cube => GlType::SamplerCube,
+        SamplerKind::Tex3D => GlType::Sampler3D,
+        SamplerKind::Tex2DArray => GlType::Sampler2DArray,
+        SamplerKind::Shadow2D => GlType::Sampler2DShadow,
+        SamplerKind::ShadowCube => GlType::SamplerCubeShadow,
+        SamplerKind::Shadow2DArray => GlType::Sampler2DArrayShadow,
+        SamplerKind::ITex2D => GlType::ISampler2D,
+        SamplerKind::UTex2D => GlType::USampler2D,
+        SamplerKind::ITex3D => GlType::ISampler3D,
+        SamplerKind::UTex3D => GlType::USampler3D,
+        SamplerKind::ITex2DArray => GlType::ISampler2DArray,
+        SamplerKind::UTex2DArray => GlType::USampler2DArray,
+        SamplerKind::ICube => GlType::ISamplerCube,
+        SamplerKind::UCube => GlType::USamplerCube,
+    }
+}
+
+pub(super) fn sampler_name(kind: SamplerKind) -> &'static str {
+    match kind {
+        SamplerKind::Tex2D => "sampler2D",
+        SamplerKind::Cube => "samplerCube",
+        SamplerKind::Tex3D => "sampler3D",
+        SamplerKind::Tex2DArray => "sampler2DArray",
+        SamplerKind::Shadow2D => "sampler2DShadow",
+        SamplerKind::ShadowCube => "samplerCubeShadow",
+        SamplerKind::Shadow2DArray => "sampler2DArrayShadow",
+        SamplerKind::ITex2D => "isampler2D",
+        SamplerKind::UTex2D => "usampler2D",
+        SamplerKind::ITex3D => "isampler3D",
+        SamplerKind::UTex3D => "usampler3D",
+        SamplerKind::ITex2DArray => "isampler2DArray",
+        SamplerKind::UTex2DArray => "usampler2DArray",
+        SamplerKind::ICube => "isamplerCube",
+        SamplerKind::UCube => "usamplerCube",
+    }
+}
