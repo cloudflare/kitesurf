@@ -1557,6 +1557,19 @@ fn cmp_mask_byte(code: u8, a: Lane16, b: Lane16) -> Lane16 {
     }
 }
 
+/// One-quad form of `cmp_mask_byte`, for per-quad mask updates that keep one vector live.
+#[inline(always)]
+fn cmp_mask_byte4(code: u8, a: Lane4, b: Lane4) -> Lane4 {
+    match code {
+        0 => a.lt(b),
+        1 => a.le(b),
+        2 => a.gt(b),
+        3 => a.ge(b),
+        4 => a.eq(b),
+        _ => a.ne(b),
+    }
+}
+
 /// `a0*b0 + a1*b1 + a2*b2` as three independent multiplies and two adds: `mul + add + add` is a
 /// 10-cycle critical path where the three-deep chain `a2.mul_add(b2, a1.mul_add(b1, a0.mul(b0)))`
 /// is 12 and serialised every dot in a `6 ArgDot3 + 1 ReduceDot3` loop. The original
@@ -2818,33 +2831,50 @@ fn sin_madd(a: v128, b: v128, c: v128) -> v128 {
     }
 }
 
+/// Fast-range `sin` polynomial for one quad, bit-identical to `math`'s wasm `sin_fast_v128`,
+/// with the splatted constants passed in so callers can share one materialization across quads.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sin_fast_v128_with(
+    x: v128,
+    inv_pi: v128,
+    zero: v128,
+    pi_1: v128,
+    pi_2: v128,
+    pi_3: v128,
+    c1: v128,
+    c3: v128,
+    c5: v128,
+    c7: v128,
+) -> v128 {
+    let k = f32x4_add(f32x4_nearest(f32x4_mul(x, inv_pi)), zero);
+    let mut r = f32x4_sub(x, f32x4_mul(k, pi_1));
+    r = f32x4_sub(r, f32x4_mul(k, pi_2));
+    r = f32x4_sub(r, f32x4_mul(k, pi_3));
+    let r2 = f32x4_mul(r, r);
+    let r4 = f32x4_mul(r2, r2);
+    let p = sin_madd(r4, sin_madd(c7, r2, c5), sin_madd(c3, r2, c1));
+    let y = f32x4_mul(r, p);
+    v128_xor(y, i32x4_shl(trunc_i32_bounded_v128(k), 31))
+}
+
 /// Fast-range `sin` polynomial for one quad, bit-identical to `math`'s wasm `sin_fast_v128`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn sin_fast_v128_local(x: v128) -> v128 {
-    const C1: f32 = 0.999_999_2;
-    const C3: f32 = -0.166_656_76;
-    const C5: f32 = 0.008_313_191;
-    const C7: f32 = -0.000_185_225_39;
-    const PI_1: f32 = 3.140_625;
-    const PI_2: f32 = 0.000_961_303_7;
-    const PI_3: f32 = 6.349_878_8e-6;
-    let k = f32x4_add(
-        f32x4_nearest(f32x4_mul(x, f32x4_splat(core::f32::consts::FRAC_1_PI))),
+    sin_fast_v128_with(
+        x,
+        f32x4_splat(core::f32::consts::FRAC_1_PI),
         f32x4_splat(0.0),
-    );
-    let mut r = f32x4_sub(x, f32x4_mul(k, f32x4_splat(PI_1)));
-    r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(PI_2)));
-    r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(PI_3)));
-    let r2 = f32x4_mul(r, r);
-    let r4 = f32x4_mul(r2, r2);
-    let p = sin_madd(
-        r4,
-        sin_madd(f32x4_splat(C7), r2, f32x4_splat(C5)),
-        sin_madd(f32x4_splat(C3), r2, f32x4_splat(C1)),
-    );
-    let y = f32x4_mul(r, p);
-    v128_xor(y, i32x4_shl(trunc_i32_bounded_v128(k), 31))
+        f32x4_splat(3.140_625),
+        f32x4_splat(0.000_961_303_7),
+        f32x4_splat(6.349_878_8e-6),
+        f32x4_splat(0.999_999_2),
+        f32x4_splat(-0.166_656_76),
+        f32x4_splat(0.008_313_191),
+        f32x4_splat(-0.000_185_225_39),
+    )
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -2853,39 +2883,87 @@ fn sin_quad_in_fast_range(x: v128) -> bool {
     Lane4(f32x4_le(f32x4_abs(x), f32x4_splat(65_536.0))).mask_all()
 }
 
-/// Slow `sin` for any lane outside the polynomial range, outlined so the fast path keeps one
-/// straight block that shares its polynomial constants across all four quads.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[cold]
-#[inline(never)]
-fn sin_lane16_exact(v: Lane16) -> Lane16 {
-    v.sin()
-}
-
-/// `sin` of a whole 16-lane register: checks all four quads once so the fast polynomial shares
-/// one materialization of its constants, falling back to `Lane16::sin` outside the fast range.
+/// Fast-range sine for one quad, with the exact fallback for out-of-range lanes.
 #[inline(always)]
-fn sin_lane16_fast(v: Lane16) -> Lane16 {
+fn sin_quad_fast(x: Lane4) -> Lane4 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
-        let fast = sin_quad_in_fast_range(q0)
-            & sin_quad_in_fast_range(q1)
-            & sin_quad_in_fast_range(q2)
-            & sin_quad_in_fast_range(q3);
-        if fast {
-            return Lane16([
-                Lane4(sin_fast_v128_local(q0)),
-                Lane4(sin_fast_v128_local(q1)),
-                Lane4(sin_fast_v128_local(q2)),
-                Lane4(sin_fast_v128_local(q3)),
-            ]);
+        if sin_quad_in_fast_range(x.0) {
+            Lane4(sin_fast_v128_local(x.0))
+        } else {
+            x.sin()
         }
-        return sin_lane16_exact(v);
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        v.sin()
+        x.sin()
+    }
+}
+
+/// Fast-range `sin` for one quad with the `k` sign folded into `r` before the even polynomial,
+/// freeing the reduction quotient before the polynomial constants are materialized.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sin_fast_v128_folded(x: v128) -> v128 {
+    let k = f32x4_add(
+        f32x4_nearest(f32x4_mul(x, f32x4_splat(core::f32::consts::FRAC_1_PI))),
+        f32x4_splat(0.0),
+    );
+    let mut r = f32x4_sub(x, f32x4_mul(k, f32x4_splat(3.140_625)));
+    r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(0.000_961_303_7)));
+    r = f32x4_sub(r, f32x4_mul(k, f32x4_splat(6.349_878_8e-6)));
+    let sign = i32x4_shl(trunc_i32_bounded_v128(k), 31);
+    let r = v128_xor(r, sign);
+    let r2 = f32x4_mul(r, r);
+    let r4 = f32x4_mul(r2, r2);
+    let p = sin_madd(
+        r4,
+        sin_madd(f32x4_splat(-0.000_185_225_39), r2, f32x4_splat(0.008_313_191)),
+        sin_madd(f32x4_splat(-0.166_656_76), r2, f32x4_splat(0.999_999_2)),
+    );
+    f32x4_mul(r, p)
+}
+
+/// `sin` of a whole 16-lane register that is already known inside the fast range.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sin_lane16_folded_only(v: Lane16) -> Lane16 {
+    let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
+    Lane16([
+        Lane4(sin_fast_v128_folded(q0)),
+        Lane4(sin_fast_v128_folded(q1)),
+        Lane4(sin_fast_v128_folded(q2)),
+        Lane4(sin_fast_v128_folded(q3)),
+    ])
+}
+
+/// `sin` of a whole 16-lane register with a cold exact fallback for out-of-range quads.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sin_lane16_in_fast_range(v: Lane16) -> bool {
+    sin_quad_in_fast_range(v.0[0].0)
+        & sin_quad_in_fast_range(v.0[1].0)
+        & sin_quad_in_fast_range(v.0[2].0)
+        & sin_quad_in_fast_range(v.0[3].0)
+}
+
+/// Exact-or-fast sine for one cold quad, so the caller keeps no vector live across the call.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+fn sin_quad_exact_or_fast(v: Lane4) -> Lane4 {
+    v.sin()
+}
+
+/// Out-of-range fixup for `exec_sin_mul_fract_active`: the staged input in `regs[a]` is replaced
+/// by its exact sine without keeping any vector live across the cold call.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+fn sin_lane16_exact_regs(regs: &mut [Lane16; FAST_REG_CAP], a: usize) {
+    for q in 0..4 {
+        let v = regs[a].0[q];
+        regs[a].0[q] = sin_quad_exact_or_fast(v);
     }
 }
 
@@ -2899,9 +2977,23 @@ fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let d = usize::from(op.d());
     let e = usize::from(op.e());
     let k = usize::from(op.imm() as u8);
-    let v = regs[b].mul_add(regs[c], regs[d]);
-    let s = sin_lane16_fast(v);
-    let m = s.mul(regs[k]);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let v = regs[b].mul_add(regs[c], regs[d]);
+        let fast = sin_lane16_in_fast_range(v);
+        regs[a] = v;
+        if fast {
+            regs[a] = sin_lane16_folded_only(regs[a]);
+        } else {
+            sin_lane16_exact_regs(regs, a);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let v = regs[b].mul_add(regs[c], regs[d]);
+        regs[a] = v.sin();
+    }
+    let m = regs[a].mul(regs[k]);
     regs[a] = m;
     regs[e] = m.fract();
 }
@@ -2971,13 +3063,12 @@ fn exec_sin_mul_fract_alias_fast(
     }
 }
 
-/// `MulAdd` followed by `Sin` of its result: one pass over live quads keeps the multiply-add
-/// value in a register instead of storing and reloading the destination.
+/// `MulAdd` followed by `Sin` of its result, one quad at a time so the multiply-add value stays
+/// in a register instead of storing and reloading the destination.
 #[inline(never)]
 fn exec_mul_add_unary_sin_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     active: &Lane16,
-    all_active: bool,
     op: FastOp,
 ) {
     let a = usize::from(op.a());
@@ -2985,18 +3076,11 @@ fn exec_mul_add_unary_sin_fast(
     let c = usize::from(op.c());
     let d = usize::from(op.d());
     let e = usize::from(op.e());
-    if all_active {
-        let v = regs[b].mul_add(regs[c], regs[d]);
-        let s = sin_lane16_fast(v);
-        regs[a] = v;
-        regs[e] = s;
-        return;
-    }
     for q in 0..4 {
         let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
         regs[a].0[q] = v;
         if active.0[q].mask_any() {
-            regs[e].0[q] = v.sin();
+            regs[e].0[q] = sin_quad_fast(v);
         }
     }
 }
@@ -3173,13 +3257,23 @@ fn exec_vec_bin_s_mul_sub_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
             regs.wr(dst2 + $i, v);
         }};
     }
-    unroll4!(count, |i| {
+    // Fusion only emits this op with `count <= 4`, so the four unrolled lanes cover every word.
+    if count > 0 {
+        let i = 0u16;
         step!(i);
-    }, {
-        for i in 0..count {
-            step!(u16::from(i));
-        }
-    });
+    }
+    if count > 1 {
+        let i = 1u16;
+        step!(i);
+    }
+    if count > 2 {
+        let i = 2u16;
+        step!(i);
+    }
+    if count > 3 {
+        let i = 3u16;
+        step!(i);
+    }
 }
 
 /// `VecBin`: the vector-vector lane loop, split from `VecBinS` so each match arm keeps only
@@ -3420,6 +3514,7 @@ fn exec_vec_un_fast(
 
 /// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul` and
 /// `MaskedAddMaskedMulAdd` share the squared components, dot product and updated pair in locals.
+/// Each quad runs start to finish so no more than one quad of intermediates is live at once.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn exec_sub_mul_masked_add_chain(
@@ -3432,62 +3527,83 @@ fn exec_sub_mul_masked_add_chain(
     all_alive: bool,
 ) -> u64 {
     let (ra7, rb7, rc7, rd7) = (op1.a(), op1.b(), op1.c(), op1.d());
-    let sq = regs[usize::from(rb7)];
-    let t = sq.mul(sq);
-    let ds = regs[usize::from(rb7.wrapping_add(1))];
-    let dot = ds.mul_add(ds, t);
-    let leaving = masks.active.and(cmp_mask_byte(op1.e(), dot, regs[usize::from(rc7)]));
-    let still = regs[usize::from(rd7)].andnot(leaving);
-    regs[usize::from(rd7)] = still;
-    let next = st(&masks.stack, sp).and(still);
-    let next_active = activate(next, masks.retired, all_alive);
-    let mut sp = sp;
-    push_depth(&mut sp);
-    st_set(&mut masks.stack, sp, next);
-    let any = next_active.mask_any();
-    let all_active = any && next_active.mask_all();
-    masks.active = next_active;
+    let (ra7_i, rb7_i, rc7_i, rd7_i) = (
+        usize::from(ra7),
+        usize::from(rb7),
+        usize::from(rc7),
+        usize::from(rd7),
+    );
     let ra7_next = usize::from(ra7.wrapping_add(1));
-    let ds2 = ds.mul(ds);
+    let ds_i = usize::from(rb7.wrapping_add(1));
+    let old_base = sp & (masks.stack.len() - 1);
+    let mut sp_new = sp;
+    push_depth(&mut sp_new);
+    let new_base = sp_new & (masks.stack.len() - 1);
+    let retired = if all_alive { Lane16::zero() } else { masks.retired };
+    let mut any = false;
+    let mut all_mask = true;
+    for q in 0..4 {
+        let sq = regs[rb7_i].0[q];
+        let t = sq.mul(sq);
+        let ds = regs[ds_i].0[q];
+        let dot = ds.mul_add(ds, t);
+        let cmp = cmp_mask_byte4(op1.e(), dot, regs[rc7_i].0[q]);
+        let leaving = masks.active.0[q].and(cmp);
+        let still = regs[rd7_i].0[q].andnot(leaving);
+        regs[rd7_i].0[q] = still;
+        let next = masks.stack[old_base].0[q].and(still);
+        let next_active = next.andnot(retired.0[q]);
+        masks.stack[new_base].0[q] = next;
+        masks.active.0[q] = next_active;
+        regs[ra7_i].0[q] = t;
+        any |= next_active.mask_any();
+        all_mask &= next_active.mask_all();
+    }
+    let all_active = any && all_mask;
     let mut target = u32::MAX;
     if !any {
-        regs[usize::from(ra7)] = t;
-        regs[ra7_next] = dot;
+        for q in 0..4 {
+            let ds = regs[ds_i].0[q];
+            let t = regs[ra7_i].0[q];
+            let dot = ds.mul_add(ds, t);
+            regs[ra7_next].0[q] = dot;
+        }
         target = u32::from(op1.imm());
     } else {
-        regs[ra7_next] = ds2;
-        let (ra8, re8) = (op2.a(), op2.e());
-        let t8 = t.sub(ds2);
-        regs[usize::from(ra8)] = t8;
-        let v8 = regs[usize::from(re8)].mul(regs[usize::from(op2.imm() as u8)]);
-        regs[usize::from(op2.d())] = v8;
-        let ma_dst = usize::from(op3.a());
-        let v = t8.add(regs[usize::from(op3.c())]);
-        let out = if all_active { v } else { Lane16::select(next_active, v, regs[ma_dst]) };
-        regs[ma_dst] = out;
-        let lo = usize::from(op3.imm() as u8);
-        let hi = usize::from((op3.imm() >> 8) as u8);
-        let l = regs[lo];
-        let h = regs[hi];
-        let v2 = v8.mul_add(l, h);
-        let mm_dst = usize::from(op3.d());
-        let out2 = if all_active {
-            v2
-        } else {
-            let old2 = if mm_dst == lo {
-                l
-            } else if mm_dst == hi {
-                h
-            } else if mm_dst == usize::from(op3.e()) {
-                v8
-            } else {
-                regs[mm_dst]
-            };
-            Lane16::select(next_active, v2, old2)
-        };
-        regs[mm_dst] = out2;
+        let (ra8_i, re8_i, rd8_i) = (
+            usize::from(op2.a()),
+            usize::from(op2.e()),
+            usize::from(op2.d()),
+        );
+        let bimm_i = usize::from(op2.imm() as u8);
+        let ma_dst_i = usize::from(op3.a());
+        let (lo_i, hi_i, c_i) = (
+            usize::from(op3.imm() as u8),
+            usize::from((op3.imm() >> 8) as u8),
+            usize::from(op3.c()),
+        );
+        let mm_dst_i = usize::from(op3.d());
+        for q in 0..4 {
+            let t = regs[ra7_i].0[q];
+            let ds = regs[ds_i].0[q];
+            let ds2 = ds.mul(ds);
+            regs[ra7_next].0[q] = ds2;
+            let t8 = t.sub(ds2);
+            regs[ra8_i].0[q] = t8;
+            let v8 = regs[re8_i].0[q].mul(regs[bimm_i].0[q]);
+            regs[rd8_i].0[q] = v8;
+            let active = masks.active.0[q];
+            let v = t8.add(regs[c_i].0[q]);
+            let out = Lane4::select(active, v, regs[ma_dst_i].0[q]);
+            regs[ma_dst_i].0[q] = out;
+            let l = regs[lo_i].0[q];
+            let h = regs[hi_i].0[q];
+            let v2 = v8.mul_add(l, h);
+            let old2 = regs[mm_dst_i].0[q];
+            regs[mm_dst_i].0[q] = Lane4::select(active, v2, old2);
+        }
     }
-    u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
+    u64::from(target) | ((sp_new as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
 
 /// `MaskedMov`/`MaskedSub`/`MaskedMul`/`MaskedMulAdd`/`MaskedClearIf` and `Step`, outlined so the
@@ -4873,7 +4989,7 @@ pub(super) fn run(
             }
             Tag::MulAddUnary => {
                 if (op.imm() >> 8) as u8 == 0 && op.imm() as u8 == op.a() {
-                    exec_mul_add_unary_sin_fast(&mut *regs.0, &masks.active, all_active, op);
+                    exec_mul_add_unary_sin_fast(&mut *regs.0, &masks.active, op);
                 } else {
                     let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
                     regs.wr(op.ra(), v);
