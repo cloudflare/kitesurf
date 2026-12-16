@@ -888,16 +888,15 @@ fn exec_unary_transcendental<R: RegFile>(
 }
 
 /// One quad of `SinCos`: the paired fast path in range and exact scalars outside it, written
-/// straight into the two destination quads. The input crosses as GPR halves so no vector is live
-/// across the entry stack check or the exact calls.
+/// straight into the two destination quads.
 #[inline(never)]
-fn sincos_quad<R: RegFile>(regs: &mut R, dst_sin: u16, dst_cos: u16, q: u8, lo: u64, hi: u64) {
-    let a = lane4_from_halves(lo, hi);
+fn sincos_quad<R: RegFile>(regs: &mut R, dst_sin: u16, dst_cos: u16, q: u8, a: Lane4) {
     if trig_fast_lane4(a) {
         let (s, c) = a.sin_cos();
         regs.set_q4(dst_sin, q, s);
         regs.set_q4(dst_cos, q, c);
     } else {
+        let (lo, hi) = lane4_halves(a);
         let s = sin_exact_lane4(lo, hi);
         regs.set_q4(dst_sin, q, s);
         let c = cos_exact_lane4(lo, hi);
@@ -911,8 +910,7 @@ fn exec_sincos<R: RegFile>(regs: &mut R, dst_sin: u16, dst_cos: u16, src: u16, a
     for_quads!(q, {
         if active.0[q].mask_any() {
             let v = regs.get_q4(src, q as u8);
-            let (lo, hi) = lane4_halves(v);
-            sincos_quad(regs, dst_sin, dst_cos, q as u8, lo, hi);
+            sincos_quad(regs, dst_sin, dst_cos, q as u8, v);
         }
     });
 }
@@ -6973,15 +6971,15 @@ mod tests {
 
     #[test]
     fn compact_for_program_keeps_the_wide_stream_for_cold_ops() {
-        // Negative control: `Mod` reaches `Tag::RareMath`, which re-reads the original op, and a
+        // Negative control: `Sign` reaches `Tag::RareMath`, which re-reads the original op, and a
         // register file past `FAST_REG_CAP` cannot use the fixed path either.
         let inputs = vec![lanes(|i| i as f32)];
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
-            Op::Mod { dst: 4, a: 0, b: 2 },
+            Op::Sign { dst: 4, src: 0 },
             Op::ReturnVec4 { src: 4 },
         ];
-        let mut cold = shader(ops, 8, vec![(2, 3.0)]);
+        let mut cold = shader(ops, 8, Vec::new());
         let before = run_fragment(&cold, &inputs, Lane16::all_ones());
         cold.compact_for_program();
         assert!(cold.fast_ops.is_none(), "a cold op keeps the wide stream");
@@ -6998,6 +6996,32 @@ mod tests {
         wide.compact_for_program();
         assert!(wide.fast_ops.is_none(), "past the register cap the stream stays wide");
         assert_eq!(wide.op_count(), 1);
+    }
+
+    #[test]
+    fn compact_for_program_compacts_mod() {
+        // `Mod` has a direct four-quad body in the packed interpreter, so it must lower like
+        // `FloorMod` and keep the bit-exact result.
+        let inputs = vec![lanes(|i| (i as f32) * 0.75 - 3.0)];
+        let ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Mod { dst: 4, a: 0, b: 2 },
+            Op::ReturnVec4 { src: 4 },
+        ];
+        let mut compacted = shader(ops, 8, vec![(2, 3.0)]);
+        let before = run_fragment(&compacted, &inputs, Lane16::all_ones());
+        compacted.compact_for_program();
+        let fast = compacted.fast_ops.as_deref().expect("Mod compacts");
+        assert!(fast.iter().any(|op| op.tag() == fast_op::Tag::Mod), "{fast:?}");
+        assert!(compacted.ops.is_empty(), "the wide stream is dropped");
+        assert_eq!(compacted.op_count(), 3);
+        let after = run_fragment(&compacted, &inputs, Lane16::all_ones());
+        for slot in 0..MAX_MRT_OUTPUTS {
+            for lane in 0..4usize {
+                assert_eq!(bits(before.0[slot][lane]), bits(after.0[slot][lane]));
+            }
+        }
+        assert_eq!(bits(before.1), bits(after.1));
     }
 
     #[test]

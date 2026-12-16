@@ -1942,8 +1942,7 @@ pub(super) fn compile(ops: &[Op], out: &mut Vec<FastOp>) -> bool {
 #[inline(always)]
 fn needs_wide(fast: &FastOp) -> bool {
     match fast.tag() {
-        // `Mod` stays on the wide stream: the compaction negative control pins it as a cold op.
-        Tag::Slow | Tag::Sample | Tag::RareMath | Tag::Mod => true,
+        Tag::Slow | Tag::Sample | Tag::RareMath => true,
         // `VecBin`/`VecUn` keep their opcode in `e`; every variant below the last has an inline
         // body in `run`, so only an unknown (future) opcode falls back to the wide stream.
         Tag::VecBin => u16::from(fast.e()) > VecBinOp::DivR as u16,
@@ -2392,13 +2391,14 @@ fn exec_sample_2d_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     ctx: &Ctx<'_>,
     active: &Lane16,
+    all_active: bool,
     dst: u8,
     u: u8,
     v: u8,
     sampler: u8,
 ) {
     let (dst_i, u_i, v_i) = (usize::from(dst), usize::from(u), usize::from(v));
-    if active.quad_mask() == 0xF {
+    if all_active || active.quad_mask() == 0xF {
         if let Some((u_ref, v_ref, out)) = sample_window(regs, dst_i, u_i, v_i) {
             ctx.samplers.sample_2d_16(sampler, u_ref, v_ref, active, out);
             return;
@@ -2491,7 +2491,8 @@ fn exec_load_reg_indexed(
 }
 
 /// Copies `count` contiguous inputs into `dst..`; one call per packed load keeps the dispatch
-/// loop small, and the bounds checks let a short input table splat zero like `Tag::LoadInput`.
+/// loop small. The whole-window slice checks the input table once; a short table falls back to
+/// the per-lane path so missing lanes splat zero like `Tag::LoadInput`.
 #[inline(never)]
 fn exec_vec_load(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -2501,21 +2502,20 @@ fn exec_vec_load(
     count: u8,
 ) {
     let mut regs = FastRegs(regs);
-    unroll4!(count, |k| {
-        let v = match inputs.get(slot + usize::from(k)) {
+    let count = usize::from(count);
+    if let Some(src) = inputs.get(slot..slot + count) {
+        for (k, v) in src.iter().enumerate() {
+            regs.wr(dst + k as u16, *v);
+        }
+        return;
+    }
+    for k in 0..count {
+        let v = match inputs.get(slot + k) {
             Some(v) => *v,
             None => Lane16::zero(),
         };
-        regs.wr(dst + k, v);
-    }, {
-        for k in 0..count {
-            let v = match inputs.get(slot + usize::from(k)) {
-                Some(v) => *v,
-                None => Lane16::zero(),
-            };
-            regs.wr(dst + u16::from(k), v);
-        }
-    });
+        regs.wr(dst + k as u16, v);
+    }
 }
 
 /// `LoadInput` followed by `StoreOutput` of that register: the loaded value goes straight to the
@@ -5178,9 +5178,10 @@ fn exec_vec_fmadd_floor_fract_interleaved(regs: &mut [Lane16; FAST_REG_CAP], op:
     }, {});
 }
 
-/// Cold vector ops behind `exec_cold_fast`: the same unrolled lane bodies `run` used to hold.
+/// `VecFmadd` direct path: the same unrolled lane body `run` used to hold, kept outlined so
+/// `run` stays compact and its `exec_cold_fast` call site keeps it from inlining.
 #[inline(never)]
-fn exec_vec_fmadd_cold(
+fn exec_vec_fmadd_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     active: &Lane16,
     op: FastOp,
@@ -5293,6 +5294,19 @@ fn exec_sub_mul_add_cold(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     regs.wr(op.rd(), v);
 }
 
+/// `MulAdd` followed by a second `MulAdd` reading the first result: two fused products kept in
+/// registers. Outlined so `run` stays compact; the `exec_cold_fast` call site keeps it outlined.
+#[inline(never)]
+fn exec_mul_add_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    let t = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
+    regs.wr(op.ra(), t);
+    let lo = u16::from(op.imm() as u8);
+    let hi = u16::from((op.imm() >> 8) as u8);
+    let v = regs.rd(lo).mul_add(regs.rd(hi), t);
+    regs.wr(op.re(), v);
+}
+
 /// Fused `MulAddUnaryMulFract`-style non-hot math pairs kept out of the dispatch loop.
 #[inline(never)]
 fn exec_cold_math_pair(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
@@ -5304,14 +5318,6 @@ fn exec_cold_math_pair(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
             let lo = u16::from(op.imm() as u8);
             let v = regs.rd(op.re()).max(regs.rd(lo));
             regs.wr(op.rd(), v);
-        }
-        Tag::MulAddMulAdd => {
-            let t = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
-            regs.wr(op.ra(), t);
-            let lo = u16::from(op.imm() as u8);
-            let hi = u16::from((op.imm() >> 8) as u8);
-            let v = regs.rd(lo).mul_add(regs.rd(hi), t);
-            regs.wr(op.re(), v);
         }
         Tag::SubMax | Tag::SubMin => {
             let t = regs.rd(op.rb()).sub(regs.rd(op.rc()));
@@ -5649,12 +5655,13 @@ fn exec_cold_fast(
             };
             regs.wr(op.ra(), v);
         }
-        Tag::VecFmadd => exec_vec_fmadd_cold(regs, active, op, all_active),
+        Tag::VecFmadd => exec_vec_fmadd_fast(regs, active, op, all_active),
         Tag::VecFmsubS => exec_vec_fmsub_s_cold(regs, active, op, all_active),
         Tag::VecSelect => exec_vec_select_cold(regs, active, op, all_active),
         Tag::VecClampS => exec_vec_clamp_s_cold(regs, active, op, all_active),
         Tag::SubMulAdd => exec_sub_mul_add_cold(regs, op),
-        Tag::MulMax | Tag::MulAddMulAdd | Tag::SubMax | Tag::SubMin | Tag::DivLt | Tag::MaxMin => {
+        Tag::MulAddMulAdd => exec_mul_add_mul_add_fast(regs, op),
+        Tag::MulMax | Tag::SubMax | Tag::SubMin | Tag::DivLt | Tag::MaxMin => {
             exec_cold_math_pair(regs, op);
         }
         Tag::ArgDot3VecFmsub => {
@@ -5701,7 +5708,7 @@ fn exec_cold_fast(
         }
         // Second call sites for the remaining outlined handlers `run` calls directly.
         Tag::Sample2D => {
-            exec_sample_2d_fast(regs, ctx, active, op.a(), op.b(), op.c(), op.d());
+            exec_sample_2d_fast(regs, ctx, active, all_active, op.a(), op.b(), op.c(), op.d());
         }
         Tag::VecStoreOutput => {
             exec_vec_store(&*regs, ctx, outs, active, all_active, op);
@@ -5851,17 +5858,10 @@ pub(super) fn run(
             | Tag::Rsqrt
             | Tag::Not
             | Tag::Select
-            | Tag::VecFmadd
             | Tag::VecFmsubS
             | Tag::VecSelect
             | Tag::VecClampS
-            | Tag::SubMulAdd
-            | Tag::MulMax
-            | Tag::MulAddMulAdd
-            | Tag::SubMax
-            | Tag::SubMin
-            | Tag::DivLt
-            | Tag::MaxMin => {
+            | Tag::SubMulAdd => {
                 exec_cold_fast(
                     &mut *regs.0,
                     ctx,
@@ -5873,6 +5873,12 @@ pub(super) fn run(
                     op,
                     pc,
                 );
+            }
+            Tag::MulMax | Tag::SubMax | Tag::SubMin | Tag::DivLt | Tag::MaxMin => {
+                exec_cold_math_pair(&mut *regs.0, op);
+            }
+            Tag::MulAddMulAdd => {
+                exec_mul_add_mul_add_fast(&mut *regs.0, op);
             }
             Tag::MaskElseAdd
             | Tag::MaskElseAddPop
@@ -5922,6 +5928,7 @@ pub(super) fn run(
                     &mut *regs.0,
                     ctx,
                     &masks.active,
+                    all_active,
                     op.a(),
                     op.b(),
                     op.c(),
@@ -5931,11 +5938,38 @@ pub(super) fn run(
             Tag::Sample2DShadow => {
                 exec_sample_2d_shadow_fast(&mut *regs.0, ctx, &masks.active, op);
             }
-            Tag::Sample2DLod | Tag::TexelFetch2D | Tag::SampleCubeLod | Tag::TextureSize2D => {
+            Tag::Sample2DLod | Tag::SampleCubeLod | Tag::TextureSize2D => {
                 exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
             }
-            Tag::RareMath | Tag::BitBin | Tag::Mod | Tag::FloorMod | Tag::Trunc => {
+            Tag::TexelFetch2D => {
+                exec_texel_fetch_fast(
+                    &mut *regs.0,
+                    ctx,
+                    &masks.active,
+                    all_active,
+                    op.ra(),
+                    op.rb(),
+                    op.rc(),
+                    op.d(),
+                    op.re(),
+                );
+            }
+            Tag::RareMath | Tag::BitBin => {
                 exec_math_fast(&mut *regs.0, ctx, slow_ops, op);
+            }
+            Tag::Trunc => {
+                let v = regs.rd(op.rb()).trunc();
+                regs.wr(op.ra(), v);
+            }
+            Tag::Mod => {
+                let av = regs.rd(op.rb());
+                let bv = regs.rd(op.rc());
+                regs.wr(op.ra(), av.sub(bv.mul(av.div(bv).trunc())));
+            }
+            Tag::FloorMod => {
+                let av = regs.rd(op.rb());
+                let bv = regs.rd(op.rc());
+                regs.wr(op.ra(), av.sub(bv.mul(av.div(bv).floor())));
             }
             Tag::LoadUniformIndexed => {
                 exec_load_uniform_indexed(
@@ -5948,8 +5982,11 @@ pub(super) fn run(
                     op.d(),
                 );
             }
-            Tag::UnaryMath | Tag::SinCos => {
+            Tag::UnaryMath => {
                 exec_transcendental_fast(&mut *regs.0, &masks.active, op, false);
+            }
+            Tag::SinCos => {
+                exec_sincos(&mut regs, op.ra(), op.rb(), op.rc(), &masks.active);
             }
             Tag::BinaryMath => {
                 exec_transcendental_fast(&mut *regs.0, &masks.active, op, true);
@@ -6163,6 +6200,9 @@ pub(super) fn run(
             }
             Tag::VecBinSMulMul => {
                 exec_vec_bin_s_mul_mul_fast(&mut *regs.0, op);
+            }
+            Tag::VecFmadd => {
+                exec_vec_fmadd_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecFmaddS => {
                 let s = regs.rd(op.rc());
