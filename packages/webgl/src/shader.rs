@@ -87,14 +87,18 @@ mod integration_tests {
                 gl_FragColor = c * u_tint;
             }
         "#;
-        let prog = compile_and_link(vs, fs, GlApi::WebGl1, &[("a_pos".into(), 0), ("a_uv".into(), 1)])
-            .expect("compile_and_link");
+        let prog = compile_and_link(
+            vs,
+            fs,
+            GlApi::WebGl1,
+            &[("a_pos".into(), 0), ("a_uv".into(), 1)],
+        )
+        .expect("compile_and_link");
 
         // Run vertex shader with identity matrix on 16 vertices.
         let mut vm = ShaderVm::new();
         let identity = [
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         vm.init_draw(&prog.vs, &identity, &NullSampler);
         let mut vs_in = vec![Lane16::zero(); 8];
@@ -103,18 +107,42 @@ mod integration_tests {
         vs_in[2] = Lane16::splat_f32(0.0);
         vs_in[4] = Lane16::splat_f32(0.25);
         vs_in[5] = Lane16::splat_f32(0.75);
-        let mut vs_out = vec![Lane16::zero(); vert_out::VARYING_BASE as usize + prog.total_varying_slots as usize];
-        let v_builtins = VertexBuiltins { vertex_id: Lane16::zero(), instance_id: Lane16::zero() };
-        vm.exec_vertex(&prog.vs, &identity, &NullSampler, &v_builtins, &vs_in, &mut vs_out);
+        let mut vs_out = vec![
+            Lane16::zero();
+            vert_out::VARYING_BASE as usize + prog.total_varying_slots as usize
+        ];
+        let v_builtins = VertexBuiltins {
+            vertex_id: Lane16::zero(),
+            instance_id: Lane16::zero(),
+        };
+        vm.exec_vertex(
+            &prog.vs,
+            &identity,
+            &NullSampler,
+            &v_builtins,
+            &vs_in,
+            &mut vs_out,
+        );
         assert!((vs_out[0].to_array()[0] - 0.5).abs() < 1e-5);
         assert!((vs_out[1].to_array()[0] + 0.25).abs() < 1e-5);
         assert!((vs_out[3].to_array()[0] - 1.0).abs() < 1e-5);
 
         // Run fragment shader with a 1x1 red texture and 0.5 tint.
         let mut tex = Texture::new(TextureTarget::Tex2D);
-        tex.upload_2d(0, 0, 1, 1, TexFormat::Rgba8, TexDataType::UnsignedByte, Some(&[255, 128, 0, 255]), UnpackParams::default())
-            .expect("upload");
-        let mut samplers = BoundSamplers { units: [None; ir::MAX_SAMPLERS] };
+        tex.upload_2d(
+            0,
+            0,
+            1,
+            1,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&[255, 128, 0, 255]),
+            UnpackParams::default(),
+        )
+        .expect("upload");
+        let mut samplers = BoundSamplers {
+            units: [None; ir::MAX_SAMPLERS],
+        };
         samplers.units[0] = Some((&tex, tex.sampler));
         let mut fs_uniforms = vec![0.0f32; prog.fs_uniform_f32s as usize];
         if let Some(u) = prog.uniforms.iter().find(|u| u.name == "u_tint") {
@@ -133,9 +161,21 @@ mod integration_tests {
             point_coord_y: Lane16::zero(),
         };
         let mut outs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
-        let alive = vm.exec_fragment(&prog.fs, &fs_uniforms, &samplers, &f_builtins, &fs_in, Lane16::all_ones(), &mut outs);
+        let alive = vm.exec_fragment(
+            &prog.fs,
+            &fs_uniforms,
+            &samplers,
+            &f_builtins,
+            &fs_in,
+            Lane16::all_ones(),
+            &mut outs,
+        );
         assert!(alive.all_true());
-        assert!((outs[0][0].to_array()[0] - 0.5).abs() < 1e-2, "r={}", outs[0][0].to_array()[0]);
+        assert!(
+            (outs[0][0].to_array()[0] - 0.5).abs() < 1e-2,
+            "r={}",
+            outs[0][0].to_array()[0]
+        );
         assert!((outs[0][1].to_array()[0] - 128.0 / 255.0).abs() < 1e-2);
         assert!((outs[0][3].to_array()[0] - 1.0).abs() < 1e-2);
     }

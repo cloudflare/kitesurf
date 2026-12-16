@@ -31,7 +31,10 @@ pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
         return Ok(None);
     };
     let first = first.trim();
-    let Some(rest) = first.strip_prefix('#').map(str::trim_start).and_then(|d| d.strip_prefix("version"))
+    let Some(rest) = first
+        .strip_prefix('#')
+        .map(str::trim_start)
+        .and_then(|d| d.strip_prefix("version"))
     else {
         return Ok(None);
     };
@@ -39,7 +42,9 @@ pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
     match (words.next(), words.next()) {
         (Some("100"), None) => Ok(Some(100)),
         (Some("300"), Some("es")) => Ok(Some(300)),
-        _ => Err(format!("line 1: unsupported #version{rest}; use '#version 300 es' or '#version 100'")),
+        _ => Err(format!(
+            "line 1: unsupported #version{rest}; use '#version 300 es' or '#version 100'"
+        )),
     }
 }
 
@@ -54,9 +59,18 @@ pub fn preprocess(src: &str, version: u32) -> Result<String, String> {
         spent_expansions: 0,
         version,
     };
-    for (name, value) in [("GL_ES", 1i64), ("GL_FRAGMENT_PRECISION_HIGH", 1), ("__VERSION__", version as i64)]
-    {
-        pp.macros.insert(name.into(), Macro { params: None, body: vec![value.to_string()] });
+    for (name, value) in [
+        ("GL_ES", 1i64),
+        ("GL_FRAGMENT_PRECISION_HIGH", 1),
+        ("__VERSION__", version as i64),
+    ] {
+        pp.macros.insert(
+            name.into(),
+            Macro {
+                params: None,
+                body: vec![value.to_string()],
+            },
+        );
     }
     pp.run(&text)
 }
@@ -98,7 +112,11 @@ impl Preprocessor {
     fn run(mut self, text: &str) -> Result<String, String> {
         let lines: Vec<&str> = text.split('\n').collect();
         // A trailing newline produces an empty final entry that must not add another line.
-        let count = if text.ends_with('\n') { lines.len() - 1 } else { lines.len() };
+        let count = if text.ends_with('\n') {
+            lines.len() - 1
+        } else {
+            lines.len()
+        };
         let mut conds: Vec<Cond> = Vec::new();
         let mut seen_code = false;
         let mut i = 0;
@@ -129,7 +147,10 @@ impl Preprocessor {
                 continue;
             };
             let directive = directive.trim_start();
-            let name_len = directive.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            let name_len = directive
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
             let (name, rest) = directive.split_at(name_len);
             match name {
                 "ifdef" | "ifndef" => {
@@ -138,28 +159,44 @@ impl Preprocessor {
                     }
                     let defined = self.macros.contains_key(rest.trim());
                     let holds = defined == (name == "ifdef");
-                    conds.push(Cond { active: active && holds, taken: holds, parent: active, seen_else: false });
+                    conds.push(Cond {
+                        active: active && holds,
+                        taken: holds,
+                        parent: active,
+                        seen_else: false,
+                    });
                 }
                 "if" => {
                     if conds.len() >= MAX_IF_DEPTH {
                         return Err(at(format!("#if nests deeper than {MAX_IF_DEPTH}")));
                     }
                     let holds = active && self.eval(rest).map_err(at)? != 0;
-                    conds.push(Cond { active: holds, taken: holds, parent: active, seen_else: false });
+                    conds.push(Cond {
+                        active: holds,
+                        taken: holds,
+                        parent: active,
+                        seen_else: false,
+                    });
                 }
                 "elif" => {
-                    let c = conds.last_mut().ok_or_else(|| at("#elif without #if".into()))?;
+                    let c = conds
+                        .last_mut()
+                        .ok_or_else(|| at("#elif without #if".into()))?;
                     if c.seen_else {
                         return Err(at("#elif after #else".into()));
                     }
                     let (parent, taken) = (c.parent, c.taken);
                     let holds = parent && !taken && self.eval(rest).map_err(at)? != 0;
-                    let c = conds.last_mut().ok_or_else(|| at("#elif without #if".into()))?;
+                    let c = conds
+                        .last_mut()
+                        .ok_or_else(|| at("#elif without #if".into()))?;
                     c.active = holds;
                     c.taken |= holds;
                 }
                 "else" => {
-                    let c = conds.last_mut().ok_or_else(|| at("#else without #if".into()))?;
+                    let c = conds
+                        .last_mut()
+                        .ok_or_else(|| at("#else without #if".into()))?;
                     if c.seen_else {
                         return Err(at("#else after #else".into()));
                     }
@@ -221,7 +258,9 @@ impl Preprocessor {
         }
         self.emitted_tokens = self.emitted_tokens.saturating_add(tokens);
         if self.emitted_tokens > MAX_PP_TOKENS {
-            return Err(format!("preprocessed source exceeds {MAX_PP_TOKENS} tokens"));
+            return Err(format!(
+                "preprocessed source exceeds {MAX_PP_TOKENS} tokens"
+            ));
         }
         Ok(text)
     }
@@ -237,15 +276,27 @@ impl Preprocessor {
         if !body.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
-        let digits = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")).unwrap_or(body);
+        let digits = body
+            .strip_prefix("0x")
+            .or_else(|| body.strip_prefix("0X"))
+            .unwrap_or(body);
         let hex = digits.len() != body.len();
-        let valid = digits.bytes().all(|b| if hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() });
+        let valid = digits.bytes().all(|b| {
+            if hex {
+                b.is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            }
+        });
         (valid && !digits.is_empty()).then_some(body)
     }
 
     fn define(&mut self, rest: &str) -> Result<(), String> {
         let rest = rest.trim_start();
-        let name_len = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        let name_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
         if name_len == 0 {
             return Err("#define needs a name".into());
         }
@@ -280,7 +331,9 @@ impl Preprocessor {
         emitted: &mut usize,
     ) -> Result<(), String> {
         if active.len() >= MAX_MACRO_DEPTH {
-            return Err(format!("macro expansion nests deeper than {MAX_MACRO_DEPTH}"));
+            return Err(format!(
+                "macro expansion nests deeper than {MAX_MACRO_DEPTH}"
+            ));
         }
         let mut i = 0;
         while i < toks.len() {
@@ -301,11 +354,16 @@ impl Preprocessor {
                         push_token(out, tok, emitted)?;
                         continue;
                     }
-                    let (args, next) = macro_args(toks, i).ok_or_else(|| format!("macro call {tok}(...) must fit on one line"))?;
+                    let (args, next) = macro_args(toks, i)
+                        .ok_or_else(|| format!("macro call {tok}(...) must fit on one line"))?;
                     i = next;
                     let empty_call = params.is_empty() && args.len() == 1 && args[0].is_empty();
                     if args.len() != params.len() && !empty_call {
-                        return Err(format!("macro {tok} takes {} argument(s), found {}", params.len(), args.len()));
+                        return Err(format!(
+                            "macro {tok} takes {} argument(s), found {}",
+                            params.len(),
+                            args.len()
+                        ));
                     }
                     // Arguments expand before substitution with this macro still visible, so a
                     // nested call to the same macro (`MAX(MAX(a, b), c)`) expands normally.
@@ -320,7 +378,9 @@ impl Preprocessor {
             };
             stats.expansions += 1;
             if stats.expansions > MAX_MACRO_EXPANSIONS {
-                return Err(format!("more than {MAX_MACRO_EXPANSIONS} macro expansions on one line"));
+                return Err(format!(
+                    "more than {MAX_MACRO_EXPANSIONS} macro expansions on one line"
+                ));
             }
             active.push(tok.clone());
             self.expand(&body, out, active, stats, emitted)?;
@@ -353,16 +413,29 @@ impl Preprocessor {
         let mut expanded = Vec::new();
         let mut stats = ExpandStats { expansions: 0 };
         let mut emitted = self.emitted_bytes;
-        self.expand(&resolved, &mut expanded, &mut Vec::new(), &mut stats, &mut emitted)?;
+        self.expand(
+            &resolved,
+            &mut expanded,
+            &mut Vec::new(),
+            &mut stats,
+            &mut emitted,
+        )?;
         self.emitted_bytes = emitted;
         self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
         if self.spent_expansions > MAX_MACRO_EXPANSIONS {
-            return Err(format!("more than {MAX_MACRO_EXPANSIONS} macro expansions in one source"));
+            return Err(format!(
+                "more than {MAX_MACRO_EXPANSIONS} macro expansions in one source"
+            ));
         }
         let text = expanded.join(" ");
         let mut tokens = Tokens::default();
-        lex_into(&text, 1, &mut tokens).map_err(|e| e.trim_start_matches("line 1: ").to_string())?;
-        let mut e = IfExpr { toks: &tokens.toks, pos: 0, depth: 0 };
+        lex_into(&text, 1, &mut tokens)
+            .map_err(|e| e.trim_start_matches("line 1: ").to_string())?;
+        let mut e = IfExpr {
+            toks: &tokens.toks,
+            pos: 0,
+            depth: 0,
+        };
         let v = e.binary(0)?;
         if e.pos != e.toks.len() {
             return Err("unexpected tokens in #if".into());
@@ -418,10 +491,14 @@ fn substitute(body: &[String], params: &[String], args: &[Vec<String>]) -> Vec<S
 fn push_token(out: &mut Vec<String>, tok: &str, emitted: &mut usize) -> Result<(), String> {
     *emitted = emitted.saturating_add(tok.len() + 1);
     if *emitted > MAX_PREPROCESSED_BYTES {
-        return Err(format!("preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"));
+        return Err(format!(
+            "preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"
+        ));
     }
     if out.len() >= MAX_PP_TOKENS {
-        return Err(format!("preprocessed source exceeds {MAX_PP_TOKENS} tokens"));
+        return Err(format!(
+            "preprocessed source exceeds {MAX_PP_TOKENS} tokens"
+        ));
     }
     out.push(tok.to_string());
     Ok(())
@@ -430,17 +507,26 @@ fn push_token(out: &mut Vec<String>, tok: &str, emitted: &mut usize) -> Result<(
 /// Appends `text`, failing before the global preprocessed byte cap is exceeded.
 fn append_checked(out: &mut String, text: &str) -> Result<(), String> {
     if out.len() + text.len() > MAX_PREPROCESSED_BYTES {
-        return Err(format!("preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"));
+        return Err(format!(
+            "preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"
+        ));
     }
     out.push_str(text);
     Ok(())
 }
 
 /// Appends one expanded token, charging the token count and the line's remaining byte budget.
-fn push_out(text: &mut String, tokens: &mut usize, piece: &str, budget: usize) -> Result<(), String> {
+fn push_out(
+    text: &mut String,
+    tokens: &mut usize,
+    piece: &str,
+    budget: usize,
+) -> Result<(), String> {
     let extra = piece.len() + usize::from(*tokens > 0);
     if text.len() + extra > budget {
-        return Err(format!("preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"));
+        return Err(format!(
+            "preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"
+        ));
     }
     if *tokens > 0 {
         text.push(' ');
@@ -516,8 +602,8 @@ fn pp_tokens(text: &str) -> Result<Vec<String>, String> {
         }
         let rest = &text[i..];
         let op = [
-            "<<=", ">>=", "##", "&&", "||", "^^", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=",
-            "%=", "&=", "|=", "^=", "++", "--",
+            "<<=", ">>=", "##", "&&", "||", "^^", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=",
+            "*=", "/=", "%=", "&=", "|=", "^=", "++", "--",
         ]
         .iter()
         .find(|op| rest.starts_with(*op));
@@ -622,7 +708,9 @@ impl IfExpr<'_> {
     fn binary(&mut self, min_prec: u8) -> Result<i64, String> {
         let mut lhs = self.unary()?;
         loop {
-            let Some(tok) = self.toks.get(self.pos) else { return Ok(lhs) };
+            let Some(tok) = self.toks.get(self.pos) else {
+                return Ok(lhs);
+            };
             let prec = match tok {
                 Tok::OrOr => 1,
                 Tok::AndAnd => 2,
@@ -659,7 +747,9 @@ impl IfExpr<'_> {
                 Tok::Plus => lhs.wrapping_add(rhs),
                 Tok::Minus => lhs.wrapping_sub(rhs),
                 Tok::Star => lhs.wrapping_mul(rhs),
-                Tok::Slash | Tok::Percent if rhs == 0 => return Err("division by zero in #if".into()),
+                Tok::Slash | Tok::Percent if rhs == 0 => {
+                    return Err("division by zero in #if".into())
+                }
                 Tok::Slash => lhs.wrapping_div(rhs),
                 _ => lhs.wrapping_rem(rhs),
             };
@@ -667,7 +757,11 @@ impl IfExpr<'_> {
     }
 
     fn unary(&mut self) -> Result<i64, String> {
-        let tok = self.toks.get(self.pos).cloned().ok_or("incomplete #if expression")?;
+        let tok = self
+            .toks
+            .get(self.pos)
+            .cloned()
+            .ok_or("incomplete #if expression")?;
         self.pos += 1;
         match tok {
             Tok::Int(v) => Ok(v),
@@ -715,10 +809,21 @@ mod tests {
         assert!(out.contains("pc_fragColor . a *= .5 ;"), "{out}");
 
         let toks = pp_tokens("a = 256.0 + .5 + 1e-3 + 256. * 256.;").expect("tokens");
-        assert_eq!(toks, ["a", "=", "256.0", "+", ".5", "+", "1e-3", "+", "256.", "*", "256.", ";"]);
+        assert_eq!(
+            toks,
+            ["a", "=", "256.0", "+", ".5", "+", "1e-3", "+", "256.", "*", "256.", ";"]
+        );
 
         let lexed = crate::shader::lex::lex("pc_fragColor . rgb").expect("lex");
-        assert_eq!(lexed.toks, [Tok::Ident("pc_fragColor".into()), Tok::Dot, Tok::Ident("rgb".into()), Tok::Eof]);
+        assert_eq!(
+            lexed.toks,
+            [
+                Tok::Ident("pc_fragColor".into()),
+                Tok::Dot,
+                Tok::Ident("rgb".into()),
+                Tok::Eof
+            ]
+        );
     }
 
     #[test]
@@ -734,7 +839,10 @@ mod tests {
         let src = "a;\n/* x\ny */\nb;\n// z\nc;\n";
         let out = preprocess(src, 100).expect("preprocess");
         assert_eq!(out.matches('\n').count(), src.matches('\n').count());
-        assert_eq!(declared_version("#version 300 es\nvoid main(){}"), Ok(Some(300)));
+        assert_eq!(
+            declared_version("#version 300 es\nvoid main(){}"),
+            Ok(Some(300))
+        );
         assert_eq!(declared_version("// hi\nvoid main(){}"), Ok(None));
     }
 
@@ -807,7 +915,10 @@ mod tests {
         let started = std::time::Instant::now();
         let e = preprocess(&src, 100).expect_err("the token budget must be global");
         assert!(e.contains("token") || e.contains("bytes"), "{e}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "must fail fast");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "must fail fast"
+        );
 
         // Per-line tokens stay under the budget, but the joined text passes the byte cap.
         let word = "y".repeat(32);
@@ -833,7 +944,10 @@ mod tests {
         let started = std::time::Instant::now();
         let e = preprocess(&src, 100).expect_err("the per-token byte cap must bound the Vec");
         assert!(e.contains("bytes"), "{e}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "must fail fast");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "must fail fast"
+        );
     }
 
     #[test]
@@ -862,8 +976,15 @@ mod tests {
         }
         let started = std::time::Instant::now();
         let e = preprocess(&src, 100).expect_err("the expansion budget must be global");
-        assert!(e.contains("expansion") || e.contains("bytes") || e.contains("token"), "{e}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+        assert!(
+            e.contains("expansion") || e.contains("bytes") || e.contains("token"),
+            "{e}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -873,7 +994,10 @@ mod tests {
         assert!(out.contains("uint ( 0xBC000000 )"), "{out}");
         let out = preprocess("uint z = 0u;\nint n = 0;\n", 300).expect("preprocess");
         assert!(out.contains("uint ( 0 )"), "{out}");
-        assert!(out.contains("int n = 0 ;"), "a plain literal is untouched: {out}");
+        assert!(
+            out.contains("int n = 0 ;"),
+            "a plain literal is untouched: {out}"
+        );
         // GLSL ES 1.00 has no `uint`, so the suffix keeps its old lenient treatment.
         let out = preprocess("float z = 0u;\n", 100).expect("preprocess");
         assert!(out.contains("0u"), "{out}");

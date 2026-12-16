@@ -64,7 +64,10 @@ fn fail_bound_range(err: &mut String, name: &str, location: u32, count: u32) -> 
 #[inline(never)]
 fn fail_bound_taken(err: &mut String, name: &str, location: u32) -> bool {
     err.clear();
-    let _ = write!(err, "bindAttribLocation('{name}') location {location} is already taken");
+    let _ = write!(
+        err,
+        "bindAttribLocation('{name}') location {location} is already taken"
+    );
     false
 }
 
@@ -84,7 +87,10 @@ fn fail_varying_type(err: &mut String, name: &str, v_ty: GlType, f_ty: GlType) -
 #[inline(never)]
 fn fail_varying_slots(err: &mut String) -> bool {
     err.clear();
-    let _ = write!(err, "varyings need more than {MAX_VARYING_SLOTS} scalar slots");
+    let _ = write!(
+        err,
+        "varyings need more than {MAX_VARYING_SLOTS} scalar slots"
+    );
     false
 }
 
@@ -157,7 +163,11 @@ pub struct LinkedProgram {
 }
 
 /// Links a vertex and fragment stage.
-pub fn link_raw(vs: RawShader, fs: RawShader, bound_attribs: &[(String, u32)]) -> Result<LinkedProgram, String> {
+pub fn link_raw(
+    vs: RawShader,
+    fs: RawShader,
+    bound_attribs: &[(String, u32)],
+) -> Result<LinkedProgram, String> {
     link_raw_capturing(vs, fs, bound_attribs, &[])
 }
 
@@ -194,7 +204,12 @@ pub fn link_raw_capturing(
         ok = false;
     }
     if ok {
-        ok = link_attributes(&mut program.vs, bound_attribs, &mut program.attributes, &mut error);
+        ok = link_attributes(
+            &mut program.vs,
+            bound_attribs,
+            &mut program.attributes,
+            &mut error,
+        );
     }
     if ok {
         ok = link_varyings(
@@ -247,7 +262,10 @@ fn link_attributes(
     for a in &vs.reflection.attributes {
         let Some(location) = a.location else { continue };
         let count = attribute_locations(a.ty);
-        if location.checked_add(count).is_none_or(|end| end > MAX_ATTRIB_LOCATIONS) {
+        if location
+            .checked_add(count)
+            .is_none_or(|end| end > MAX_ATTRIB_LOCATIONS)
+        {
             return fail_attribute_range(err, &a.name, location, count);
         }
         for l in location..location + count {
@@ -264,7 +282,10 @@ fn link_attributes(
             continue;
         }
         let count = attribute_locations(a.ty);
-        if location.checked_add(count).is_none_or(|end| end > MAX_ATTRIB_LOCATIONS) {
+        if location
+            .checked_add(count)
+            .is_none_or(|end| end > MAX_ATTRIB_LOCATIONS)
+        {
             return fail_bound_range(err, name, *location, count);
         }
         for l in *location..location + count {
@@ -305,7 +326,12 @@ fn link_attributes(
         for k in 0..a.ty.scalar_count() as u16 {
             remap.insert(a.slot_start + k, slot + k);
         }
-        out.push(LinkedAttrib { name: a.name.clone(), ty: a.ty, location, vs_slot: slot });
+        out.push(LinkedAttrib {
+            name: a.name.clone(),
+            ty: a.ty,
+            location,
+            vs_slot: slot,
+        });
     }
     // One pass over a slot map: per-attribute rewrites could alias a later attribute's range.
     for op in &mut vs.ops {
@@ -417,7 +443,10 @@ fn link_varyings(
         if let Op::StoreOutput { slot, src } = *op {
             if let Some(&mapped) = vs_remap.get(&slot) {
                 *op = match mapped {
-                    Some(new_slot) => Op::StoreOutput { slot: new_slot, src },
+                    Some(new_slot) => Op::StoreOutput {
+                        slot: new_slot,
+                        src,
+                    },
                     None => Op::Mov { dst: src, src },
                 };
             }
@@ -458,7 +487,11 @@ fn slot_range_mask(start: u16, count: u16) -> u64 {
         return 0;
     }
     let count = usize::from(count).min(MAX_VARYING_SLOTS - start);
-    let bits = if count == MAX_VARYING_SLOTS { u64::MAX } else { (1u64 << count) - 1 };
+    let bits = if count == MAX_VARYING_SLOTS {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    };
     bits << start
 }
 
@@ -523,7 +556,10 @@ fn prune_unread_varyings(
             continue;
         }
         for k in 0..v.scalar_count {
-            vs_remap.insert(vert_out::VARYING_BASE + v.vs_slot + k, vert_out::VARYING_BASE + next + k);
+            vs_remap.insert(
+                vert_out::VARYING_BASE + v.vs_slot + k,
+                vert_out::VARYING_BASE + next + k,
+            );
             fs_remap.insert(v.fs_slot + k, next + k);
         }
         if v.flat {
@@ -538,10 +574,12 @@ fn prune_unread_varyings(
     // `gl_Position` and `gl_PointSize` sit below `VARYING_BASE` and are never touched here.
     for op in &mut vs.ops {
         *op = match *op {
-            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => match vs_remap.get(&slot) {
-                Some(&slot) => Op::StoreOutput { slot, src },
-                None => Op::Mov { dst: src, src },
-            },
+            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => {
+                match vs_remap.get(&slot) {
+                    Some(&slot) => Op::StoreOutput { slot, src },
+                    None => Op::Mov { dst: src, src },
+                }
+            }
             Op::VecStoreOutput { src, slot, count } if slot >= vert_out::VARYING_BASE => {
                 match vs_remap.get(&slot) {
                     Some(&slot) => Op::VecStoreOutput { src, slot, count },
@@ -566,22 +604,26 @@ fn prune_unread_varyings(
         };
     }
 
-    vs.reflection.varyings.retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
-        Some(v) => {
-            desc.slot_start = v.vs_slot;
-            desc.flat = v.flat;
-            true
-        }
-        None => false,
-    });
-    fs.reflection.varyings.retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
-        Some(v) => {
-            desc.slot_start = v.fs_slot;
-            desc.flat = v.flat;
-            true
-        }
-        None => false,
-    });
+    vs.reflection
+        .varyings
+        .retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
+            Some(v) => {
+                desc.slot_start = v.vs_slot;
+                desc.flat = v.flat;
+                true
+            }
+            None => false,
+        });
+    fs.reflection
+        .varyings
+        .retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
+            Some(v) => {
+                desc.slot_start = v.fs_slot;
+                desc.flat = v.flat;
+                true
+            }
+            None => false,
+        });
 
     *varyings = kept;
     *total_varying_slots = next;
@@ -739,7 +781,10 @@ void main(){fragColor=vec4(v_nrm*float(v_id),1.0);}
             .collect();
         assert!(loads.contains(&0) && loads.contains(&2));
         assert!(loads.contains(&12) && loads.contains(&14));
-        assert!(!loads.contains(&4), "a_normal must not stay at its provisional slot: {loads:?}");
+        assert!(
+            !loads.contains(&4),
+            "a_normal must not stay at its provisional slot: {loads:?}"
+        );
 
         assert_eq!(program.varyings.len(), 2);
         assert_eq!(program.varyings[0].name, "v_id");
@@ -774,11 +819,19 @@ void main(){fragColor=vec4(v_nrm*float(v_id),1.0);}
             .collect();
         assert!(fs_loads.contains(&0) && fs_loads.contains(&1) && fs_loads.contains(&3));
 
-        let mvp = program.uniforms.iter().find(|u| u.name == "u_mvp").expect("u_mvp");
+        let mvp = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "u_mvp")
+            .expect("u_mvp");
         assert_eq!(mvp.ty, GlType::Mat4);
         assert!(mvp.vs_offset.is_some());
         assert!(mvp.fs_offset.is_some());
-        let model = program.uniforms.iter().find(|u| u.name == "u_model").expect("u_model");
+        let model = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "u_model")
+            .expect("u_model");
         assert!(model.vs_offset.is_some());
         assert!(model.fs_offset.is_none());
         assert_eq!(program.vs_uniform_f32s, 32);
@@ -828,7 +881,12 @@ void main(){fragColor=vec4(v_uv,0.0,1.0);}
         assert_eq!(program.varyings.len(), 1);
         assert_eq!(program.varyings[0].name, "v_uv");
         assert_eq!(program.total_varying_slots, 2);
-        assert!(program.fs.reflection.varyings.iter().all(|v| v.name != "vUnused"));
+        assert!(program
+            .fs
+            .reflection
+            .varyings
+            .iter()
+            .all(|v| v.name != "vUnused"));
 
         let read = r#"#version 300 es
 precision highp float;
@@ -840,7 +898,10 @@ void main(){fragColor=vec4(v_uv,vMissing.z,1.0);}
         let v = compile_stage(vs, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
         let f = compile_stage(read, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
         let err = link_raw(v, f, &[]).expect_err("a read input needs a vertex output");
-        assert!(err.contains("vMissing") && err.contains("no matching vertex output"), "{err}");
+        assert!(
+            err.contains("vMissing") && err.contains("no matching vertex output"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -968,20 +1029,32 @@ out vec4 fragColor;
 void main(){ fragColor = vec4(u.w[1] + u.m[1][0], 0.0, 0.0, 1.0); }
 "#;
         let program = link(vs, fs, &[]);
-        let w = program.uniforms.iter().find(|u| u.name == "U.w").expect("U.w");
+        let w = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "U.w")
+            .expect("U.w");
         assert_eq!(w.array_len, 4);
-        assert_eq!(w.array_stride, 4, "float elements sit on a 16-byte std140 stride");
+        assert_eq!(
+            w.array_stride, 4,
+            "float elements sit on a 16-byte std140 stride"
+        );
         assert!(w.is_std140);
         assert!(w.fs_offset.is_some() && w.vs_offset.is_none());
 
-        let m = program.uniforms.iter().find(|u| u.name == "U.m").expect("U.m");
+        let m = program
+            .uniforms
+            .iter()
+            .find(|u| u.name == "U.m")
+            .expect("U.m");
         assert_eq!(m.ty, GlType::Mat2);
         assert_eq!(m.array_stride, 0);
         assert!(m.is_std140);
     }
 
     #[test]
-    fn matrix_attributes_reserve_consecutive_locations() {        let vs = r#"#version 300 es
+    fn matrix_attributes_reserve_consecutive_locations() {
+        let vs = r#"#version 300 es
 precision highp float;
 in mat4 instanceMatrix;
 in vec3 a_pos;
@@ -1018,7 +1091,10 @@ void main(){ gl_Position = instanceMatrix * vec4(a_pos, 1.0); }
                 _ => None,
             })
             .collect();
-        assert!(loads.contains(&16) && loads.contains(&17) && loads.contains(&18), "{loads:?}");
+        assert!(
+            loads.contains(&16) && loads.contains(&17) && loads.contains(&18),
+            "{loads:?}"
+        );
     }
 
     #[test]
@@ -1049,21 +1125,36 @@ void main(){
 }
 "#;
         let program = link(vs, fs, &[]);
-        let samplers: Vec<Option<u8>> =
-            program.fs.ops.iter().map(|op| match *op {
+        let samplers: Vec<Option<u8>> = program
+            .fs
+            .ops
+            .iter()
+            .map(|op| match *op {
                 Op::Sample2D { sampler, .. }
                 | Op::Sample3D { sampler, .. }
                 | Op::Sample2DShadow { sampler, .. }
                 | Op::Sample2DArray { sampler, .. } => Some(sampler),
                 _ => None,
-            }).collect();
+            })
+            .collect();
         let samplers: Vec<u8> = samplers.into_iter().flatten().collect();
-        assert_eq!(samplers, [0, 1, 2, 3], "each lookup keeps its frontend-assigned unit");
+        assert_eq!(
+            samplers,
+            [0, 1, 2, 3],
+            "each lookup keeps its frontend-assigned unit"
+        );
 
-        let units: Vec<Option<u8>> =
-            program.uniforms.iter().filter(|u| u.ty.is_sampler()).map(|u| u.fs_sampler).collect();
+        let units: Vec<Option<u8>> = program
+            .uniforms
+            .iter()
+            .filter(|u| u.ty.is_sampler())
+            .map(|u| u.fs_sampler)
+            .collect();
         assert_eq!(units, [Some(0), Some(1), Some(2), Some(3)]);
-        assert!(program.fs.reflection.writes_frag_depth, "the depth flag survives linking");
+        assert!(
+            program.fs.reflection.writes_frag_depth,
+            "the depth flag survives linking"
+        );
         assert!(!program.vs.reflection.writes_frag_depth);
         assert!(program.fs.ops.iter().any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == crate::shader::ir::frag_out::DEPTH)));
     }
@@ -1095,8 +1186,7 @@ void main(){ fragColor = vec4(v_used, 1.0); }
 "#;
 
     fn optimized_vertex(program: &LinkedProgram) -> crate::shader::ir::CompiledShader {
-        opt::optimize_and_verify(program.vs.clone())
-            .expect("the linked vertex stage optimizes")
+        opt::optimize_and_verify(program.vs.clone()).expect("the linked vertex stage optimizes")
     }
 
     #[test]
@@ -1107,8 +1197,14 @@ void main(){ fragColor = vec4(v_used, 1.0); }
         assert_eq!(program.varyings[0].vs_slot, 0);
         assert_eq!(program.varyings[0].fs_slot, 0);
         assert_eq!(program.total_varying_slots, 3);
-        assert!(program.vs.ops.iter().all(|op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE + 3)));
-        assert!(program.fs.ops.iter().all(|op| !matches!(op, Op::LoadInput { slot, .. } if *slot >= 3)));
+        assert!(program.vs.ops.iter().all(
+            |op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE + 3)
+        ));
+        assert!(program
+            .fs
+            .ops
+            .iter()
+            .all(|op| !matches!(op, Op::LoadInput { slot, .. } if *slot >= 3)));
 
         // Capturing both dropped outputs links the same shaders without pruning: the baseline.
         let v = compile_stage(PRUNE_VS, ShaderStage::Vertex, GlApi::WebGl2).expect("vertex");
@@ -1122,7 +1218,10 @@ void main(){ fragColor = vec4(v_used, 1.0); }
         let (before, after) = (unstripped.op_count(), stripped.op_count());
         assert!(after * 2 < before, "vertex ops {after} vs {before}");
         assert!(
-            !stripped.ops.iter().any(|op| matches!(op, Op::Sin { .. } | Op::Cos { .. } | Op::Norm3 { .. })),
+            !stripped
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Sin { .. } | Op::Cos { .. } | Op::Norm3 { .. })),
             "the normal-matrix work behind the dropped varying is gone: {:?}",
             stripped.ops
         );
@@ -1135,7 +1234,10 @@ void main(){ fragColor = vec4(v_used, 1.0); }
         inputs[0] = Lane16::splat_f32(0.25);
         inputs[1] = Lane16::splat_f32(0.75);
         let mut out = vec![Lane16::zero(); vert_out::VARYING_BASE as usize + 3];
-        let builtins = VertexBuiltins { vertex_id: Lane16::zero(), instance_id: Lane16::zero() };
+        let builtins = VertexBuiltins {
+            vertex_id: Lane16::zero(),
+            instance_id: Lane16::zero(),
+        };
         vm.exec_vertex(&stripped, &[], &NullSampler, &builtins, &inputs, &mut out);
         vm.init_draw(&fragment, &[], &NullSampler);
         let mut color = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
@@ -1158,7 +1260,11 @@ void main(){ fragColor = vec4(v_used, 1.0); }
         );
         assert!(alive.all_true());
         let rgba = color[0].map(|lane| lane.to_array()[0]);
-        assert_eq!(rgba, [0.25, 0.75, 1.0, 1.0], "the surviving varying still reaches the color");
+        assert_eq!(
+            rgba,
+            [0.25, 0.75, 1.0, 1.0],
+            "the surviving varying still reaches the color"
+        );
     }
 
     #[test]
@@ -1167,10 +1273,18 @@ void main(){ fragColor = vec4(v_used, 1.0); }
         let f = compile_stage(PRUNE_FS, ShaderStage::Fragment, GlApi::WebGl2).expect("fragment");
         let program = link_raw_capturing(v, f, &[], &["v_unused".to_string()]).expect("link");
         let names: Vec<&str> = program.varyings.iter().map(|v| v.name.as_str()).collect();
-        assert_eq!(names, ["v_used", "v_unused"], "the capture survives, the rest is pruned");
+        assert_eq!(
+            names,
+            ["v_used", "v_unused"],
+            "the capture survives, the rest is pruned"
+        );
         assert_eq!(program.total_varying_slots, 6);
-        assert!(program.vs.ops.iter().any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == vert_out::VARYING_BASE + 3)));
-        assert!(program.vs.ops.iter().all(|op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE + 6)));
+        assert!(program.vs.ops.iter().any(
+            |op| matches!(op, Op::StoreOutput { slot, .. } if *slot == vert_out::VARYING_BASE + 3)
+        ));
+        assert!(program.vs.ops.iter().all(
+            |op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE + 6)
+        ));
     }
 
     #[test]
@@ -1198,9 +1312,19 @@ void main(){ fragColor = vec4(1.0); }
         assert_eq!(program.total_varying_slots, 0);
         assert!(program.varyings.is_empty());
         assert_eq!(program.flat_varying_mask, 0);
-        assert!(program.vs.ops.iter().any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == vert_out::POSITION)));
-        assert!(program.vs.ops.iter().all(|op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE)));
-        assert!(program.fs.ops.iter().all(|op| !matches!(op, Op::LoadInput { .. })));
+        assert!(program
+            .vs
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::StoreOutput { slot, .. } if *slot == vert_out::POSITION)));
+        assert!(program.vs.ops.iter().all(
+            |op| !matches!(op, Op::StoreOutput { slot, .. } if *slot >= vert_out::VARYING_BASE)
+        ));
+        assert!(program
+            .fs
+            .ops
+            .iter()
+            .all(|op| !matches!(op, Op::LoadInput { .. })));
         let ops = optimized_vertex(&program).op_count();
         assert!(ops <= 8, "a depth-only vertex shader keeps {ops} ops");
     }

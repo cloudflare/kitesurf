@@ -58,7 +58,10 @@ impl SamplerKind {
 
     /// True for the depth-comparison samplers, whose lookups return one `float`.
     pub fn is_shadow(self) -> bool {
-        matches!(self, Self::Shadow2D | Self::ShadowCube | Self::Shadow2DArray)
+        matches!(
+            self,
+            Self::Shadow2D | Self::ShadowCube | Self::Shadow2DArray
+        )
     }
 
     /// True for the `isampler*` / `usampler*` kinds, whose lookups return `ivec4` / `uvec4`.
@@ -78,7 +81,10 @@ impl SamplerKind {
 
     /// True for the `usampler*` kinds, whose results are `uint` and shift logically.
     pub fn is_unsigned_int(self) -> bool {
-        matches!(self, Self::UTex2D | Self::UTex3D | Self::UTex2DArray | Self::UCube)
+        matches!(
+            self,
+            Self::UTex2D | Self::UTex3D | Self::UTex2DArray | Self::UCube
+        )
     }
 
     /// The GLSL type a `texture` / `texelFetch` lookup returns.
@@ -205,7 +211,11 @@ fn emit_select_lanes(
 ) {
     for l in 0..n as usize {
         let l16 = l as u16;
-        let cond = if cond_n == 1 { cond_base } else { cond_base + l16 };
+        let cond = if cond_n == 1 {
+            cond_base
+        } else {
+            cond_base + l16
+        };
         let t = if t_n == 1 { t_base } else { t_base + l16 };
         let f = if f_n == 1 { f_base } else { f_base + l16 };
         emit_select(b, dst + l16, cond, t, f);
@@ -223,7 +233,11 @@ fn coerce_vec_n(v: &Val, n: u8) -> u8 {
 
 #[inline(always)]
 fn vec_lane(v: &Val, lanes: u8, i: usize) -> u16 {
-    if lanes == 1 { v.lane(0) } else { v.lane(i) }
+    if lanes == 1 {
+        v.lane(0)
+    } else {
+        v.lane(i)
+    }
 }
 
 #[cold]
@@ -275,7 +289,12 @@ fn emit_un(b: &mut Builder, op: LowUn, dst: u16, src: u16) {
 
 #[inline(never)]
 fn emit_muladd(b: &mut Builder, dst: u16, a: u16, c: u16, acc: u16) {
-    b.emit(Op::MulAdd { dst, a, b: c, c: acc });
+    b.emit(Op::MulAdd {
+        dst,
+        a,
+        b: c,
+        c: acc,
+    });
 }
 
 #[inline(never)]
@@ -312,7 +331,12 @@ fn join2_result(b: &mut Builder, r0: u16, r1: u16) -> Result<Val, String> {
 
 #[inline(never)]
 fn join4_result(b: &mut Builder, r0: u16, r1: u16, r2: u16, r3: u16) -> Result<Val, String> {
-    let parts = [fresh_scalar(b, r0), fresh_scalar(b, r1), fresh_scalar(b, r2), fresh_scalar(b, r3)];
+    let parts = [
+        fresh_scalar(b, r0),
+        fresh_scalar(b, r1),
+        fresh_scalar(b, r2),
+        fresh_scalar(b, r3),
+    ];
     b.join(&Ty::vec(4), &parts)
 }
 
@@ -391,7 +415,11 @@ fn mat3_result(b: &mut Builder, base: u16) -> Result<Val, String> {
 
 #[inline(always)]
 fn vec4_row_lane(m: &Val, idx: u8, l: usize) -> u16 {
-    if l == 0 { m.lane(4 + idx as usize) } else { m.lane(idx as usize) }
+    if l == 0 {
+        m.lane(4 + idx as usize)
+    } else {
+        m.lane(idx as usize)
+    }
 }
 
 #[inline(always)]
@@ -404,7 +432,13 @@ fn inverse4_finish(b: &mut Builder, sm: u16, det: u16) -> Result<Val, String> {
     let mut out = b.alloc(&Ty::mat(4, 4));
     for i in 0..4u16 {
         for l in 0..4u16 {
-            emit_bin(b, LowBin::Div, out.lane((i * 4 + l) as usize), sm + i * 4 + l, det);
+            emit_bin(
+                b,
+                LowBin::Div,
+                out.lane((i * 4 + l) as usize),
+                sm + i * 4 + l,
+                det,
+            );
         }
     }
     out.origin = Origin::Fixed;
@@ -509,16 +543,32 @@ impl Builder {
 
     /// Converts integer arguments to float for numeric builtins that do not keep them.
     #[inline(never)]
-    fn lower_builtin_converted(&mut self, name: &str, args: &[Val], unsigned: bool) -> Result<Val, String> {
+    fn lower_builtin_converted(
+        &mut self,
+        name: &str,
+        args: &[Val],
+        unsigned: bool,
+    ) -> Result<Val, String> {
         let owned: Vec<Val> = args
             .iter()
-            .map(|v| if v.ty.kind() != Kind::Int { v.clone() } else { self.convert(v, Kind::Float) })
+            .map(|v| {
+                if v.ty.kind() != Kind::Int {
+                    v.clone()
+                } else {
+                    self.convert(v, Kind::Float)
+                }
+            })
             .collect();
         self.lower_builtin_dispatch(name, &owned, unsigned)
     }
 
     #[inline(never)]
-    fn lower_builtin_dispatch(&mut self, name: &str, a: &[Val], unsigned: bool) -> Result<Val, String> {
+    fn lower_builtin_dispatch(
+        &mut self,
+        name: &str,
+        a: &[Val],
+        unsigned: bool,
+    ) -> Result<Val, String> {
         match name {
             "radians" => Ok(half_eval(self, &a[0], RADIANS_STEPS)),
             "degrees" => Ok(half_eval(self, &a[0], DEGREES_STEPS)),
@@ -533,8 +583,18 @@ impl Builder {
             "asinh" => Ok(half_eval(self, &a[0], ASINH_STEPS)),
             "acosh" => Ok(half_eval(self, &a[0], ACOSH_STEPS)),
             "atanh" => Ok(half_eval(self, &a[0], ATANH_STEPS)),
-            "packUnorm2x16" => self.pack_2x16(&a[0], 65535.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()),
-            "packSnorm2x16" => self.pack_2x16(&a[0], 32767.0f32.to_bits(), (-1.0f32).to_bits(), 1.0f32.to_bits()),
+            "packUnorm2x16" => self.pack_2x16(
+                &a[0],
+                65535.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+            ),
+            "packSnorm2x16" => self.pack_2x16(
+                &a[0],
+                32767.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                1.0f32.to_bits(),
+            ),
             "packHalf2x16" => self.pack_half2x16(&a[0]),
             "packUnorm4x8" => self.pack_4x8(&a[0]),
             "packSnorm4x8" => self.pack_4x8_snorm(&a[0]),
@@ -546,12 +606,20 @@ impl Builder {
             "bitCount" => self.bit_un(name, &a[0], BitUnOp::BitCount),
             "findLSB" => self.bit_un(name, &a[0], BitUnOp::FindLsb),
             "findMSB" => {
-                let op = if unsigned { BitUnOp::FindMsbU } else { BitUnOp::FindMsb };
+                let op = if unsigned {
+                    BitUnOp::FindMsbU
+                } else {
+                    BitUnOp::FindMsb
+                };
                 self.bit_un(name, &a[0], op)
             }
             "bitfieldReverse" => self.bit_un(name, &a[0], BitUnOp::BitfieldReverse),
             "ldexp" => Ok(eval_program2(self, &a[0], &a[1], LDEXP_STEPS)),
-            "atan" if a.len() == 2 => builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Atan2 { dst, y: a, x: b }),
+            "atan" if a.len() == 2 => builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Atan2 {
+                dst,
+                y: a,
+                x: b,
+            }),
             "atan" => Ok(half_eval(self, &a[0], ATAN_STEPS)),
             "pow" => builtin_zip(self, &a[0], &a[1], |dst, a, b| Op::Pow { dst, a, b }),
             "exp" => builtin_unary(self, &a[0], |dst, src| Op::Exp { dst, src }),
@@ -625,11 +693,19 @@ impl Builder {
     /// `BitCast` per component into fresh registers, so the result type is the cast's type.
     #[inline(never)]
     fn bit_cast(&mut self, v: &Val, kind: BitCast) -> Result<Val, String> {
-        let out_kind = if kind == BitCast::ToFloat { Kind::Float } else { Kind::Int };
+        let out_kind = if kind == BitCast::ToFloat {
+            Kind::Float
+        } else {
+            Kind::Int
+        };
         let ty = Ty::Vec(out_kind, v.ty.lanes() as u8);
         let dst = self.alloc(&ty);
         for l in 0..v.ty.lanes() {
-            self.emit(Op::BitCast { dst: dst.lane(l), src: v.lane(l), kind });
+            self.emit(Op::BitCast {
+                dst: dst.lane(l),
+                src: v.lane(l),
+                kind,
+            });
         }
         Ok(dst)
     }
@@ -704,23 +780,88 @@ impl Builder {
         let mut p1 = 0u16;
         for iter in 0..2 {
             let digit = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::FloorMod, digit, rest_val, rest_base, n, None, base, 1, n);
+            emit_bin_src(
+                self,
+                LowBin::FloorMod,
+                digit,
+                rest_val,
+                rest_base,
+                n,
+                None,
+                base,
+                1,
+                n,
+            );
             let mut digit_base = digit;
             if signed {
                 let half = const_lane(self, 32768.0);
                 let negative = alloc_lanes(self, n);
-                emit_bin_src(self, LowBin::Sub, negative, None, digit_base, n, None, base, 1, n);
+                emit_bin_src(
+                    self,
+                    LowBin::Sub,
+                    negative,
+                    None,
+                    digit_base,
+                    n,
+                    None,
+                    base,
+                    1,
+                    n,
+                );
                 let is_negative = alloc_lanes(self, n);
-                emit_bin_src(self, LowBin::Ge, is_negative, None, digit_base, n, None, half, 1, n);
+                emit_bin_src(
+                    self,
+                    LowBin::Ge,
+                    is_negative,
+                    None,
+                    digit_base,
+                    n,
+                    None,
+                    half,
+                    1,
+                    n,
+                );
                 let selected = alloc_lanes(self, n);
-                emit_select_lanes(self, selected, is_negative, n, negative, n, digit_base, n, n);
+                emit_select_lanes(
+                    self,
+                    selected,
+                    is_negative,
+                    n,
+                    negative,
+                    n,
+                    digit_base,
+                    n,
+                    n,
+                );
                 digit_base = selected;
             }
             let divisor = const_lane_bits(self, scale);
             let part = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::Div, part, None, digit_base, n, None, divisor, 1, n);
+            emit_bin_src(
+                self,
+                LowBin::Div,
+                part,
+                None,
+                digit_base,
+                n,
+                None,
+                divisor,
+                1,
+                n,
+            );
             let next = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::Div, next, rest_val, rest_base, n, None, base, 1, n);
+            emit_bin_src(
+                self,
+                LowBin::Div,
+                next,
+                rest_val,
+                rest_base,
+                n,
+                None,
+                base,
+                1,
+                n,
+            );
             let rest = alloc_lanes(self, n);
             emit_un_lanes(self, LowUn::Floor, rest, next, n);
             rest_base = rest;
@@ -752,12 +893,34 @@ impl Builder {
         let (mut p0, mut p1, mut p2, mut p3) = (0u16, 0u16, 0u16, 0u16);
         for iter in 0..4 {
             let digit = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::FloorMod, digit, rest_val, rest_base, n, None, base, 1, n);
+            emit_bin_src(
+                self,
+                LowBin::FloorMod,
+                digit,
+                rest_val,
+                rest_base,
+                n,
+                None,
+                base,
+                1,
+                n,
+            );
             let divisor = const_lane(self, 255.0);
             let part = alloc_lanes(self, n);
             emit_bin_src(self, LowBin::Div, part, None, digit, n, None, divisor, 1, n);
             let next = alloc_lanes(self, n);
-            emit_bin_src(self, LowBin::Div, next, rest_val, rest_base, n, None, base, 1, n);
+            emit_bin_src(
+                self,
+                LowBin::Div,
+                next,
+                rest_val,
+                rest_base,
+                n,
+                None,
+                base,
+                1,
+                n,
+            );
             let rest = alloc_lanes(self, n);
             emit_un_lanes(self, LowUn::Floor, rest, next, n);
             rest_base = rest;
@@ -829,7 +992,13 @@ impl Builder {
     }
 
     /// `bitfieldExtract(val, offset, bits)`: `bits` bits of each component from `offset`.
-    pub fn bitfield_extract(&mut self, val: &Val, offset: &Val, bits: &Val, signed: bool) -> Result<Val, String> {
+    pub fn bitfield_extract(
+        &mut self,
+        val: &Val,
+        offset: &Val,
+        bits: &Val,
+        signed: bool,
+    ) -> Result<Val, String> {
         if val.ty.kind() != Kind::Int {
             return Err(err_bitfield_extract_int(&val.ty));
         }
@@ -851,7 +1020,13 @@ impl Builder {
     }
 
     /// `bitfieldInsert(base, insert, offset, bits)`: `bits` bits of `insert` replace `base`'s.
-    pub fn bitfield_insert(&mut self, base: &Val, insert: &Val, offset: &Val, bits: &Val) -> Result<Val, String> {
+    pub fn bitfield_insert(
+        &mut self,
+        base: &Val,
+        insert: &Val,
+        offset: &Val,
+        bits: &Val,
+    ) -> Result<Val, String> {
         if base.ty.kind() != Kind::Int || insert.ty.kind() != Kind::Int {
             return Err(err_bitfield_insert_ints(&base.ty, &insert.ty));
         }
@@ -906,7 +1081,13 @@ impl Builder {
 
     /// Lowers a texture builtin whose sampler binding is `sampler`.
     #[inline(never)]
-    pub fn call_texture(&mut self, name: &str, sampler: u8, kind: SamplerKind, args: &[Val]) -> Result<Val, String> {
+    pub fn call_texture(
+        &mut self,
+        name: &str,
+        sampler: u8,
+        kind: SamplerKind,
+        args: &[Val],
+    ) -> Result<Val, String> {
         self.call_texture_impl(name, sampler, kind, args)
     }
 
@@ -1046,7 +1227,12 @@ impl Builder {
         }
     }
 
-    fn call_texture_2d_array(&mut self, name: &str, sampler: u8, args: &[Val]) -> Result<Val, String> {
+    fn call_texture_2d_array(
+        &mut self,
+        name: &str,
+        sampler: u8,
+        args: &[Val],
+    ) -> Result<Val, String> {
         match name {
             "texture" | "texture2DArray" => {
                 expect_args!(name, args, 1);
@@ -1107,7 +1293,13 @@ impl Builder {
     }
 
     /// Depth-comparison lookups, which return one `float` instead of four registers.
-    fn call_shadow(&mut self, name: &str, sampler: u8, kind: SamplerKind, args: &[Val]) -> Result<Val, String> {
+    fn call_shadow(
+        &mut self,
+        name: &str,
+        sampler: u8,
+        kind: SamplerKind,
+        args: &[Val],
+    ) -> Result<Val, String> {
         if kind != SamplerKind::Shadow2D {
             return Err(err_shadow_sampler(name));
         }
@@ -1214,7 +1406,12 @@ impl Builder {
         let uv = self.coerce(uv, &Ty::vec(2))?;
         let (u, v) = (uv.lane(0), uv.lane(1));
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2D { dst: dst.lane(0), sampler, u, v });
+        self.emit(Op::Sample2D {
+            dst: dst.lane(0),
+            sampler,
+            u,
+            v,
+        });
         Ok(dst)
     }
 
@@ -1224,7 +1421,13 @@ impl Builder {
         let lod = self.coerce(lod, &Ty::FLOAT)?;
         let (u, v) = (uv.lane(0), uv.lane(1));
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2DLod { dst: dst.lane(0), sampler, u, v, lod: lod.lane(0) });
+        self.emit(Op::Sample2DLod {
+            dst: dst.lane(0),
+            sampler,
+            u,
+            v,
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1232,7 +1435,13 @@ impl Builder {
     pub fn sample_cube(&mut self, sampler: u8, dir: &Val) -> Result<Val, String> {
         let dir = self.coerce(dir, &Ty::vec(3))?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::SampleCube { dst: dst.lane(0), sampler, x: dir.lane(0), y: dir.lane(1), z: dir.lane(2) });
+        self.emit(Op::SampleCube {
+            dst: dst.lane(0),
+            sampler,
+            x: dir.lane(0),
+            y: dir.lane(1),
+            z: dir.lane(2),
+        });
         Ok(dst)
     }
 
@@ -1242,7 +1451,12 @@ impl Builder {
         let dir = self.contiguous(&dir);
         let lod = self.coerce(lod, &Ty::FLOAT)?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::SampleCubeLod { dst: dst.lane(0), sampler, dir: dir.lane(0), lod: lod.lane(0) });
+        self.emit(Op::SampleCubeLod {
+            dst: dst.lane(0),
+            sampler,
+            dir: dir.lane(0),
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1275,12 +1489,22 @@ impl Builder {
     }
 
     /// Samples layer `layer` of the 2D array `sampler` at `(u, v)` and mip `lod`.
-    pub fn sample_2d_array_lod(&mut self, sampler: u8, uvl: &Val, lod: &Val) -> Result<Val, String> {
+    pub fn sample_2d_array_lod(
+        &mut self,
+        sampler: u8,
+        uvl: &Val,
+        lod: &Val,
+    ) -> Result<Val, String> {
         let uvl = self.coerce(uvl, &Ty::vec(3))?;
         let uvl = self.contiguous(&uvl);
         let lod = self.coerce(lod, &Ty::FLOAT)?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample2DArrayLod { dst: dst.lane(0), sampler, uvl: uvl.lane(0), lod: lod.lane(0) });
+        self.emit(Op::Sample2DArrayLod {
+            dst: dst.lane(0),
+            sampler,
+            uvl: uvl.lane(0),
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1304,7 +1528,12 @@ impl Builder {
         let uvw = self.contiguous(&uvw);
         let lod = self.coerce(lod, &Ty::FLOAT)?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::Sample3DLod { dst: dst.lane(0), sampler, uvw: uvw.lane(0), lod: lod.lane(0) });
+        self.emit(Op::Sample3DLod {
+            dst: dst.lane(0),
+            sampler,
+            uvw: uvw.lane(0),
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1320,7 +1549,13 @@ impl Builder {
     }
 
     /// `textureGrad(sampler2D, uv, dPdx, dPdy)`: the OpenGL ES 3.0 §8.14.1 LOD from gradients.
-    pub fn sample_2d_grad(&mut self, sampler: u8, uv: &Val, ddx: &Val, ddy: &Val) -> Result<Val, String> {
+    pub fn sample_2d_grad(
+        &mut self,
+        sampler: u8,
+        uv: &Val,
+        ddx: &Val,
+        ddy: &Val,
+    ) -> Result<Val, String> {
         let uv = self.coerce(uv, &Ty::vec(2))?;
         let ddx = self.coerce(ddx, &Ty::vec(2))?;
         let ddy = self.coerce(ddy, &Ty::vec(2))?;
@@ -1348,7 +1583,15 @@ impl Builder {
 
     /// `0.5 * log2(max(rho_sq, 1e-30))` from texture-scaled screen-space gradients.
     #[inline(never)]
-    fn grad_lod(&mut self, w: u16, h: u16, du_dx: u16, dv_dx: u16, du_dy: u16, dv_dy: u16) -> Result<Val, String> {
+    fn grad_lod(
+        &mut self,
+        w: u16,
+        h: u16,
+        du_dx: u16,
+        dv_dx: u16,
+        du_dy: u16,
+        dv_dy: u16,
+    ) -> Result<Val, String> {
         Ok(grad_lod_steps(self, w, h, du_dx, dv_dx, du_dy, dv_dy))
     }
 
@@ -1357,7 +1600,13 @@ impl Builder {
         let xy = self.coerce(xy, &Ty::Vec(Kind::Int, 2))?;
         let lod = self.coerce(lod, &Ty::INT)?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::TexelFetch2D { dst: dst.lane(0), sampler, x: xy.lane(0), y: xy.lane(1), lod: lod.lane(0) });
+        self.emit(Op::TexelFetch2D {
+            dst: dst.lane(0),
+            sampler,
+            x: xy.lane(0),
+            y: xy.lane(1),
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1366,7 +1615,11 @@ impl Builder {
         let lod = self.coerce(lod, &Ty::INT)?;
         let ty = Ty::Vec(Kind::Int, 2);
         let dst = self.alloc(&ty);
-        self.emit(Op::TextureSize2D { dst: dst.lane(0), sampler, lod: lod.lane(0) });
+        self.emit(Op::TextureSize2D {
+            dst: dst.lane(0),
+            sampler,
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1375,17 +1628,31 @@ impl Builder {
         let lod = self.coerce(lod, &Ty::INT)?;
         let ty = Ty::Vec(Kind::Int, 3);
         let dst = self.alloc(&ty);
-        self.emit(Op::TextureSize3D { dst: dst.lane(0), sampler, lod: lod.lane(0) });
+        self.emit(Op::TextureSize3D {
+            dst: dst.lane(0),
+            sampler,
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
     /// Unfiltered texel fetch from layer `layer` of the 2D array `sampler`.
-    pub fn texel_fetch_2d_array(&mut self, sampler: u8, xyl: &Val, lod: &Val) -> Result<Val, String> {
+    pub fn texel_fetch_2d_array(
+        &mut self,
+        sampler: u8,
+        xyl: &Val,
+        lod: &Val,
+    ) -> Result<Val, String> {
         let xyl = self.coerce(xyl, &Ty::Vec(Kind::Int, 3))?;
         let xyl = self.contiguous(&xyl);
         let lod = self.coerce(lod, &Ty::INT)?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::TexelFetch2DArray { dst: dst.lane(0), sampler, xyl: xyl.lane(0), lod: lod.lane(0) });
+        self.emit(Op::TexelFetch2DArray {
+            dst: dst.lane(0),
+            sampler,
+            xyl: xyl.lane(0),
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1395,7 +1662,12 @@ impl Builder {
         let xyz = self.contiguous(&xyz);
         let lod = self.coerce(lod, &Ty::INT)?;
         let dst = self.alloc(&Ty::vec(4));
-        self.emit(Op::TexelFetch3D { dst: dst.lane(0), sampler, xyz: xyz.lane(0), lod: lod.lane(0) });
+        self.emit(Op::TexelFetch3D {
+            dst: dst.lane(0),
+            sampler,
+            xyz: xyz.lane(0),
+            lod: lod.lane(0),
+        });
         Ok(dst)
     }
 
@@ -1410,7 +1682,10 @@ impl Builder {
         if v.ty == Ty::vec(3) {
             let src = self.contiguous(v).lane(0);
             let dst = self.alloc(&Ty::vec(3));
-            self.emit(Op::Norm3 { dst: dst.lane(0), src });
+            self.emit(Op::Norm3 {
+                dst: dst.lane(0),
+                src,
+            });
             return Ok(dst);
         }
         let d = self.dot(v, v)?;
@@ -1427,7 +1702,11 @@ impl Builder {
         let ab = self.contiguous(a).lane(0);
         let bb = self.contiguous(b).lane(0);
         let dst = self.alloc(&Ty::vec(3));
-        self.emit(Op::Cross3 { dst: dst.lane(0), a: ab, b: bb });
+        self.emit(Op::Cross3 {
+            dst: dst.lane(0),
+            a: ab,
+            b: bb,
+        });
         Ok(dst)
     }
 
@@ -1437,7 +1716,11 @@ impl Builder {
         if i.ty == Ty::vec(3) && n.ty == Ty::vec(3) {
             if let (Some(ib), Some(nb)) = (i.base(), n.base()) {
                 let dst = self.alloc(&Ty::vec(3));
-                self.emit(Op::Reflect3 { dst: dst.lane(0), i: ib, n: nb });
+                self.emit(Op::Reflect3 {
+                    dst: dst.lane(0),
+                    i: ib,
+                    n: nb,
+                });
                 return Ok(dst);
             }
         }
@@ -1450,7 +1733,9 @@ impl Builder {
 
     fn refract(&mut self, i: &Val, n: &Val, eta: &Val) -> Result<Val, String> {
         let (i_n, n_n, eta_n) = match (&i.ty, &n.ty, &eta.ty) {
-            (Ty::Vec(Kind::Float, a), Ty::Vec(Kind::Float, b), Ty::Vec(Kind::Float, c)) => (*a, *b, *c),
+            (Ty::Vec(Kind::Float, a), Ty::Vec(Kind::Float, b), Ty::Vec(Kind::Float, c)) => {
+                (*a, *b, *c)
+            }
             _ => return refract_generic(self, i, n, eta),
         };
         let nlanes = unified_lanes(n_n, i_n);
@@ -1486,7 +1771,18 @@ impl Builder {
         let s = alloc_lanes(self, 1);
         emit_bin(self, LowBin::Sub, s, one, d2);
         let eta2 = alloc_lanes(self, eta_n);
-        emit_bin_src(self, LowBin::Mul, eta2, Some(eta), 0, eta_n, Some(eta), 0, eta_n, eta_n);
+        emit_bin_src(
+            self,
+            LowBin::Mul,
+            eta2,
+            Some(eta),
+            0,
+            eta_n,
+            Some(eta),
+            0,
+            eta_n,
+            eta_n,
+        );
         let e = alloc_lanes(self, eta_n);
         emit_bin_src(self, LowBin::Mul, e, None, eta2, eta_n, None, s, 1, eta_n);
         let k = alloc_lanes(self, eta_n);
@@ -1494,21 +1790,65 @@ impl Builder {
         let sk = alloc_lanes(self, eta_n);
         emit_un_lanes(self, LowUn::Sqrt, sk, k, eta_n);
         let ed = alloc_lanes(self, eta_n);
-        emit_bin_src(self, LowBin::Mul, ed, Some(eta), 0, eta_n, None, d, 1, eta_n);
+        emit_bin_src(
+            self,
+            LowBin::Mul,
+            ed,
+            Some(eta),
+            0,
+            eta_n,
+            None,
+            d,
+            1,
+            eta_n,
+        );
         let f = alloc_lanes(self, eta_n);
-        emit_bin_src(self, LowBin::Add, f, None, ed, eta_n, None, sk, eta_n, eta_n);
+        emit_bin_src(
+            self,
+            LowBin::Add,
+            f,
+            None,
+            ed,
+            eta_n,
+            None,
+            sk,
+            eta_n,
+            eta_n,
+        );
         let ei_n = unified_lanes(eta_n, i_n);
         if ei_n == 0 {
             return err_mismatch_float_lanes(eta_n, i_n);
         }
         let ei = alloc_lanes(self, ei_n);
-        emit_bin_src(self, LowBin::Mul, ei, Some(eta), 0, eta_n, Some(i), 0, i_n, ei_n);
+        emit_bin_src(
+            self,
+            LowBin::Mul,
+            ei,
+            Some(eta),
+            0,
+            eta_n,
+            Some(i),
+            0,
+            i_n,
+            ei_n,
+        );
         let fnv_n = unified_lanes(eta_n, n_n);
         if fnv_n == 0 {
             return err_mismatch_float_lanes(eta_n, n_n);
         }
         let fnv = alloc_lanes(self, fnv_n);
-        emit_bin_src(self, LowBin::Mul, fnv, None, f, eta_n, Some(n), 0, n_n, fnv_n);
+        emit_bin_src(
+            self,
+            LowBin::Mul,
+            fnv,
+            None,
+            f,
+            eta_n,
+            Some(n),
+            0,
+            n_n,
+            fnv_n,
+        );
         let r_n = unified_lanes(ei_n, fnv_n);
         if r_n == 0 {
             return err_mismatch_float_lanes(ei_n, fnv_n);
@@ -1566,7 +1906,8 @@ impl Builder {
                 let b = contiguous3(self, c2.0, c2.1, c2.2);
                 let x = alloc_lanes(self, 3);
                 emit_bin(self, LowBin::Cross3, x, a, b);
-                let contiguous = c0.0.checked_add(1) == Some(c0.1) && c0.0.checked_add(2) == Some(c0.2);
+                let contiguous =
+                    c0.0.checked_add(1) == Some(c0.1) && c0.0.checked_add(2) == Some(c0.2);
                 let dst = if contiguous {
                     let dst = alloc_lanes(self, 1);
                     emit_bin(self, LowBin::Dot3, dst, c0.0, x);
@@ -1651,7 +1992,8 @@ impl Builder {
                 let b = contiguous3(self, c1.0, c1.1, c1.2);
                 let r2 = alloc_lanes(self, 3);
                 emit_bin(self, LowBin::Cross3, r2, a, b);
-                let contiguous = c0.0.checked_add(1) == Some(c0.1) && c0.0.checked_add(2) == Some(c0.2);
+                let contiguous =
+                    c0.0.checked_add(1) == Some(c0.1) && c0.0.checked_add(2) == Some(c0.2);
                 let det = if contiguous {
                     let dst = alloc_lanes(self, 1);
                     emit_bin(self, LowBin::Dot3, dst, c0.0, r0);
@@ -1705,21 +2047,45 @@ impl Builder {
             let base = comb + (r as u16) * 20;
             let (va, fa, vb, fb, vc, fc) = (row[0], row[1], row[2], row[3], row[4], row[5]);
             for l in 0..4usize {
-                emit_bin(self, LowBin::Mul, base + l as u16, vec4_row_lane(m, va, l), coef_fac_reg(coef, fa, l));
+                emit_bin(
+                    self,
+                    LowBin::Mul,
+                    base + l as u16,
+                    vec4_row_lane(m, va, l),
+                    coef_fac_reg(coef, fa, l),
+                );
             }
             for l in 0..4usize {
-                emit_bin(self, LowBin::Mul, base + 4 + l as u16, vec4_row_lane(m, vb, l), coef_fac_reg(coef, fb, l));
+                emit_bin(
+                    self,
+                    LowBin::Mul,
+                    base + 4 + l as u16,
+                    vec4_row_lane(m, vb, l),
+                    coef_fac_reg(coef, fb, l),
+                );
             }
             for l in 0..4usize {
                 let l = l as u16;
                 emit_bin(self, LowBin::Sub, base + 8 + l, base + l, base + 4 + l);
             }
             for l in 0..4usize {
-                emit_bin(self, LowBin::Mul, base + 12 + l as u16, vec4_row_lane(m, vc, l), coef_fac_reg(coef, fc, l));
+                emit_bin(
+                    self,
+                    LowBin::Mul,
+                    base + 12 + l as u16,
+                    vec4_row_lane(m, vc, l),
+                    coef_fac_reg(coef, fc, l),
+                );
             }
             for l in 0..4usize {
                 let l = l as u16;
-                emit_bin(self, LowBin::Add, base + 16 + l, base + 8 + l, base + 12 + l);
+                emit_bin(
+                    self,
+                    LowBin::Add,
+                    base + 16 + l,
+                    base + 8 + l,
+                    base + 12 + l,
+                );
             }
         }
         let sm = alloc_lanes(self, 16);
@@ -1727,7 +2093,11 @@ impl Builder {
             let right = comb + i * 20 + 16;
             for l in 0..4u16 {
                 let sign = if (i & 1) == 0 {
-                    if (l & 1) == 0 { one } else { neg }
+                    if (l & 1) == 0 {
+                        one
+                    } else {
+                        neg
+                    }
                 } else if (l & 1) == 0 {
                     neg
                 } else {
@@ -1987,10 +2357,7 @@ const ATANH_STEPS: &[HalfStep] = &[
     HalfStep::Binary(HalfBin::Mul, 6, 5),
 ];
 
-const ATAN_STEPS: &[HalfStep] = &[
-    HalfStep::Const(1.0),
-    HalfStep::Binary(HalfBin::Atan2, 0, 1),
-];
+const ATAN_STEPS: &[HalfStep] = &[HalfStep::Const(1.0), HalfStep::Binary(HalfBin::Atan2, 0, 1)];
 
 const LDEXP_STEPS: &[HalfStep] = &[
     HalfStep::Unary(HalfUn::Exp2, 1),
@@ -2019,10 +2386,7 @@ const ISINF_STEPS: &[HalfStep] = &[
     HalfStep::Binary(HalfBin::Eq, 1, 2),
 ];
 
-const DISTANCE_STEPS: &[HalfStep] = &[
-    HalfStep::Binary(HalfBin::Sub, 0, 1),
-    HalfStep::Length(2),
-];
+const DISTANCE_STEPS: &[HalfStep] = &[HalfStep::Binary(HalfBin::Sub, 0, 1), HalfStep::Length(2)];
 
 const FACEFORWARD_STEPS: &[HalfStep] = &[
     HalfStep::Dot(2, 1),
@@ -2106,19 +2470,29 @@ fn half_push_unary(b: &mut Builder, slots: &mut Vec<Val>, op: HalfUn, src: u8) {
 
 #[inline(never)]
 fn half_push_arith(b: &mut Builder, slots: &mut Vec<Val>, arith: Arith, a: u8, c: u8) {
-    let v = b.arith(arith, &slots[a as usize], &slots[c as usize]).unwrap();
+    let v = b
+        .arith(arith, &slots[a as usize], &slots[c as usize])
+        .unwrap();
     slots.push(v);
 }
 
 #[inline(never)]
-fn half_push_zip_fn(b: &mut Builder, slots: &mut Vec<Val>, op: fn(u16, u16, u16) -> Op, a: u8, c: u8) {
+fn half_push_zip_fn(
+    b: &mut Builder,
+    slots: &mut Vec<Val>,
+    op: fn(u16, u16, u16) -> Op,
+    a: u8,
+    c: u8,
+) {
     let v = b.zip(&slots[a as usize], &slots[c as usize], op).unwrap();
     slots.push(v);
 }
 
 #[inline(never)]
 fn half_push_cmp(b: &mut Builder, slots: &mut Vec<Val>, cmp: Cmp, a: u8, c: u8) {
-    let v = b.compare(cmp, &slots[a as usize], &slots[c as usize]).unwrap();
+    let v = b
+        .compare(cmp, &slots[a as usize], &slots[c as usize])
+        .unwrap();
     slots.push(v);
 }
 
@@ -2142,7 +2516,13 @@ fn half_push_swizzle(b: &mut Builder, slots: &mut Vec<Val>, v: &Val, sel: &str) 
 
 #[inline(never)]
 fn half_push_select(b: &mut Builder, slots: &mut Vec<Val>, cond: u8, t: u8, f: u8) {
-    let v = b.select(&slots[cond as usize], &slots[t as usize], &slots[f as usize]).unwrap();
+    let v = b
+        .select(
+            &slots[cond as usize],
+            &slots[t as usize],
+            &slots[f as usize],
+        )
+        .unwrap();
     slots.push(v);
 }
 
@@ -2213,8 +2593,12 @@ fn eval_half_steps(b: &mut Builder, slots: &mut Vec<Val>, steps: &[HalfStep]) {
                 HalfBin::Add => half_push_arith(b, slots, Arith::Add, a, c),
                 HalfBin::Max => half_push_zip_fn(b, slots, half_zip_op(HalfZip::Max), a, c),
                 HalfBin::Min => half_push_zip_fn(b, slots, half_zip_op(HalfZip::Min), a, c),
-                HalfBin::FloorMod => half_push_zip_fn(b, slots, half_zip_op(HalfZip::FloorMod), a, c),
-                HalfBin::Atan2 => half_push_zip_fn(b, slots, |dst, y, x| Op::Atan2 { dst, y, x }, a, c),
+                HalfBin::FloorMod => {
+                    half_push_zip_fn(b, slots, half_zip_op(HalfZip::FloorMod), a, c)
+                }
+                HalfBin::Atan2 => {
+                    half_push_zip_fn(b, slots, |dst, y, x| Op::Atan2 { dst, y, x }, a, c)
+                }
                 HalfBin::Lt => half_push_cmp(b, slots, Cmp::Lt, a, c),
                 HalfBin::Ge => half_push_cmp(b, slots, Cmp::Ge, a, c),
                 HalfBin::Eq => half_push_cmp(b, slots, Cmp::Eq, a, c),
@@ -2269,7 +2653,15 @@ fn unpack_4x8_snorm_steps(b: &mut Builder, u: &Val) -> Val {
 }
 
 #[inline(never)]
-fn grad_lod_steps(b: &mut Builder, w: u16, h: u16, du_dx: u16, dv_dx: u16, du_dy: u16, dv_dy: u16) -> Val {
+fn grad_lod_steps(
+    b: &mut Builder,
+    w: u16,
+    h: u16,
+    du_dx: u16,
+    dv_dx: u16,
+    du_dy: u16,
+    dv_dy: u16,
+) -> Val {
     let mut slots: Vec<Val> = Vec::with_capacity(GRAD_LOD_STEPS.len() + 6);
     slots.push(b.scalar_at(w));
     slots.push(b.scalar_at(h));
@@ -2285,7 +2677,15 @@ fn grad_lod_steps(b: &mut Builder, w: u16, h: u16, du_dx: u16, dv_dx: u16, du_dy
 fn keeps_int_builtin(name: &str) -> bool {
     matches!(
         name,
-        "abs" | "sign" | "min" | "max" | "clamp" | "bitCount" | "findLSB" | "findMSB" | "bitfieldReverse"
+        "abs"
+            | "sign"
+            | "min"
+            | "max"
+            | "clamp"
+            | "bitCount"
+            | "findLSB"
+            | "findMSB"
+            | "bitfieldReverse"
     )
 }
 
@@ -2295,7 +2695,12 @@ fn builtin_unary(b: &mut Builder, v: &Val, op: fn(u16, u16) -> Op) -> Result<Val
 }
 
 #[inline(never)]
-fn builtin_zip(b: &mut Builder, a: &Val, c: &Val, op: fn(u16, u16, u16) -> Op) -> Result<Val, String> {
+fn builtin_zip(
+    b: &mut Builder,
+    a: &Val,
+    c: &Val,
+    op: fn(u16, u16, u16) -> Op,
+) -> Result<Val, String> {
     b.zip(a, c, op)
 }
 
@@ -2385,7 +2790,14 @@ fn fused_smoothstep_scalar(b: &mut Builder, e0: &Val, e1: &Val, x: &Val) -> Opti
     let inv = b.const_f32(1.0 / den).lane(0);
     let e0 = e0.lane(0);
     let dst = b.alloc(&Ty::FLOAT);
-    b.emit(Op::Smoothstep { dst: dst.lane(0), x: x.lane(0), e0, e1: inv, count: 1, flags: 0b1111 });
+    b.emit(Op::Smoothstep {
+        dst: dst.lane(0),
+        x: x.lane(0),
+        e0,
+        e1: inv,
+        count: 1,
+        flags: 0b1111,
+    });
     Some(dst)
 }
 
@@ -2432,7 +2844,10 @@ const INV4_COMBINE: [[u8; 6]; 4] = [
 #[cold]
 #[inline(never)]
 fn err_builtin_arity(name: &str, arity: &std::ops::RangeInclusive<usize>, found: usize) -> String {
-    format!("{name}() takes {} argument(s), found {found}", fmt_arity(arity))
+    format!(
+        "{name}() takes {} argument(s), found {found}",
+        fmt_arity(arity)
+    )
 }
 
 #[cold]
@@ -2552,19 +2967,19 @@ fn err_inverse_ty(ty: &Ty) -> String {
 /// Accepted argument counts per builtin.
 fn builtin_arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     Some(match name {
-        "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "sinh" | "cosh" | "tanh"
-        | "asinh" | "acosh" | "atanh" | "sqrt" | "inversesqrt" | "exp" | "exp2" | "log" | "log2"
-        | "abs" | "sign" | "floor" | "trunc" | "round" | "roundEven" | "ceil" | "fract" | "isnan"
-        | "isinf" | "floatBitsToInt" | "intBitsToFloat" | "floatBitsToUint" | "uintBitsToFloat"
-        | "length" | "normalize" | "any" | "all" | "not" | "transpose" | "determinant" | "inverse"
-        | "dFdx" | "dFdy" | "fwidth" | "packUnorm2x16" | "unpackUnorm2x16" | "packSnorm2x16"
-        | "unpackSnorm2x16" | "packUnorm4x8" | "unpackUnorm4x8" | "packHalf2x16"
-        | "unpackHalf2x16" | "packSnorm4x8" | "unpackSnorm4x8" | "bitCount" | "findLSB"
-        | "findMSB" | "bitfieldReverse" => 1..=1,
+        "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "sinh" | "cosh"
+        | "tanh" | "asinh" | "acosh" | "atanh" | "sqrt" | "inversesqrt" | "exp" | "exp2"
+        | "log" | "log2" | "abs" | "sign" | "floor" | "trunc" | "round" | "roundEven" | "ceil"
+        | "fract" | "isnan" | "isinf" | "floatBitsToInt" | "intBitsToFloat" | "floatBitsToUint"
+        | "uintBitsToFloat" | "length" | "normalize" | "any" | "all" | "not" | "transpose"
+        | "determinant" | "inverse" | "dFdx" | "dFdy" | "fwidth" | "packUnorm2x16"
+        | "unpackUnorm2x16" | "packSnorm2x16" | "unpackSnorm2x16" | "packUnorm4x8"
+        | "unpackUnorm4x8" | "packHalf2x16" | "unpackHalf2x16" | "packSnorm4x8"
+        | "unpackSnorm4x8" | "bitCount" | "findLSB" | "findMSB" | "bitfieldReverse" => 1..=1,
         "atan" => 1..=2,
         "pow" | "mod" | "min" | "max" | "step" | "dot" | "distance" | "cross" | "reflect"
-        | "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" | "equal" | "notEqual"
-        | "matrixCompMult" | "outerProduct" | "ldexp" => 2..=2,
+        | "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" | "equal"
+        | "notEqual" | "matrixCompMult" | "outerProduct" | "ldexp" => 2..=2,
         "clamp" | "mix" | "smoothstep" | "refract" | "faceforward" | "bitfieldExtract" => 3..=3,
         "bitfieldInsert" => 4..=4,
         _ => return None,
@@ -2572,7 +2987,11 @@ fn builtin_arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
 }
 
 fn fmt_arity(r: &std::ops::RangeInclusive<usize>) -> String {
-    if r.start() == r.end() { r.start().to_string() } else { format!("{} or {}", r.start(), r.end()) }
+    if r.start() == r.end() {
+        r.start().to_string()
+    } else {
+        format!("{} or {}", r.start(), r.end())
+    }
 }
 
 #[cfg(test)]
@@ -2648,7 +3067,11 @@ void main(){
         let outputs = run_fragment(vectors);
         assert_eq!(lane(&outputs, 0), 1065353216.0, "uvec4.x of 1.0");
         assert_eq!(lane(&outputs, 1), 3212836864.0, "uvec4.y of -1.0");
-        assert_eq!(lane(&outputs, 2), 2147483648.0, "floatBitsToUint(-0.0) is 0x80000000u");
+        assert_eq!(
+            lane(&outputs, 2),
+            2147483648.0,
+            "floatBitsToUint(-0.0) is 0x80000000u"
+        );
         assert_eq!(lane(&outputs, 3), -1082130432.0, "ivec2.y of -1.0");
 
         let decode = r#"#version 300 es
@@ -2663,7 +3086,11 @@ void main(){
         let outputs = run_fragment(decode);
         assert_eq!(lane(&outputs, 0), 1.0);
         assert_eq!(lane(&outputs, 1), -1.0);
-        assert_eq!(lane(&outputs, 2).to_bits(), (-0.0f32).to_bits(), "0x80000000u decodes to -0.0");
+        assert_eq!(
+            lane(&outputs, 2).to_bits(),
+            (-0.0f32).to_bits(),
+            "0x80000000u decodes to -0.0"
+        );
         assert_eq!(lane(&outputs, 3), -1.0, "intBitsToFloat(-1082130432)");
 
         // A non-finite integer lane decodes to +0.0 instead of a saturated bit pattern.
@@ -2677,7 +3104,11 @@ void main(){
 "#;
         let outputs = run_fragment(specials);
         assert_eq!(lane(&outputs, 0), 0.0, "a non-finite integer lane is 0");
-        assert_eq!(lane(&outputs, 1), 2139095040.0, "floatBitsToInt(+inf) is 0x7F800000");
+        assert_eq!(
+            lane(&outputs, 1),
+            2139095040.0,
+            "floatBitsToInt(+inf) is 0x7F800000"
+        );
         assert_eq!(lane(&outputs, 2), 0.0);
         assert_eq!(lane(&outputs, 3), 0.0, "floatBitsToUint(0.0) is 0u");
     }
@@ -2696,8 +3127,16 @@ void main(){
 }
 "#,
         );
-        assert_eq!(lane(&outputs, 0), 31743.0, "packHalf2x16(vec2(65504.0, 0.0)) is 0x00007BFF");
-        assert_eq!(lane(&outputs, 1), 31743.0, "the low half is 0x7BFF, not 0x7C00");
+        assert_eq!(
+            lane(&outputs, 0),
+            31743.0,
+            "packHalf2x16(vec2(65504.0, 0.0)) is 0x00007BFF"
+        );
+        assert_eq!(
+            lane(&outputs, 1),
+            31743.0,
+            "the low half is 0x7BFF, not 0x7C00"
+        );
         assert_eq!(lane(&outputs, 2), 65504.0, "0x7BFF decodes back to 65504");
         assert_eq!(lane(&outputs, 3), 0.0);
     }
@@ -2812,8 +3251,15 @@ void main(){
 }
 "#,
         );
-        assert!(lane(&outputs, 0).is_infinite(), "0x7C00 decodes to infinity");
-        assert_eq!(lane(&outputs, 1), 2f32.powi(-24), "0x0001 is the smallest subnormal");
+        assert!(
+            lane(&outputs, 0).is_infinite(),
+            "0x7C00 decodes to infinity"
+        );
+        assert_eq!(
+            lane(&outputs, 1),
+            2f32.powi(-24),
+            "0x0001 is the smallest subnormal"
+        );
         assert_eq!(lane(&outputs, 2), 0.0, "0x8000 decodes to negative zero");
     }
 
@@ -2853,7 +3299,10 @@ void main() {
         )
         .expect("compiles");
         let shader = optimize_and_verify(raw).expect("optimizes");
-        assert!(shader.ops.iter().any(|op| matches!(op, Op::Sample2DLod { .. })));
+        assert!(shader
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Sample2DLod { .. })));
         assert!(shader.ops.iter().any(|op| matches!(op, Op::Log2 { .. })));
     }
 }

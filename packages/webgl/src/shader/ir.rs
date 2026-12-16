@@ -273,7 +273,10 @@ pub enum TrivialFragment {
     /// Copies a `vec4` interpolated varying starting at `varying_slot`.
     VaryingColor { varying_slot: u16 },
     /// Samples `sampler_slot` with `vec2` varying at `uv_varying_slot`.
-    Sampled2D { sampler_slot: u8, uv_varying_slot: u16 },
+    Sampled2D {
+        sampler_slot: u8,
+        uv_varying_slot: u16,
+    },
 }
 
 /// Reflection info emitted alongside a compiled shader.
@@ -311,7 +314,8 @@ pub fn needs_quad_neighbours(ops: &[Op]) -> bool {
 /// True when `ops` reads neighbouring lanes through `dFdx`/`dFdy`/`fwidth`, which a
 /// quad-centre sample cannot reproduce at any lane spacing.
 pub fn uses_explicit_derivatives(ops: &[Op]) -> bool {
-    ops.iter().any(|op| matches!(op, Op::DfDx { .. } | Op::DfDy { .. } | Op::Fwidth { .. }))
+    ops.iter()
+        .any(|op| matches!(op, Op::DfDx { .. } | Op::DfDy { .. } | Op::Fwidth { .. }))
 }
 
 /// True when `ops` derives a texture LOD from neighbouring lanes: the implicit-LOD lookups.
@@ -426,186 +430,670 @@ pub enum BitUnOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     /// Load stage builtin (`builtin_id::*`).
-    LoadBuiltin { dst: u16, id: u8 },
+    LoadBuiltin {
+        dst: u16,
+        id: u8,
+    },
     /// Load stage input slot (vertex attribute scalar or interpolated fragment varying scalar).
-    LoadInput { dst: u16, slot: u16 },
+    LoadInput {
+        dst: u16,
+        slot: u16,
+    },
     /// Store stage output slot (vertex `gl_Position`/varying or fragment MRT output).
-    StoreOutput { slot: u16, src: u16 },
+    StoreOutput {
+        slot: u16,
+        src: u16,
+    },
     /// Load `count` (2..=4) contiguous input slots into `dst..dst + count`; same as the scalar
     /// `LoadInput` run it replaces, packed so one dispatch covers a vec2/vec3/vec4.
-    VecLoadInput { dst: u16, slot: u16, count: u8 },
+    VecLoadInput {
+        dst: u16,
+        slot: u16,
+        count: u8,
+    },
     /// Store `src..src + count` into `slot..slot + count`, preserving `StoreOutput` lane masking.
-    VecStoreOutput { src: u16, slot: u16, count: u8 },
+    VecStoreOutput {
+        src: u16,
+        slot: u16,
+        count: u8,
+    },
     /// Dynamic uniform array load: `dst = uniforms[base + clamp(floor(idx), 0, len-1) * stride]`.
-    LoadUniformIndexed { dst: u16, base: u16, idx: u16, stride: u8, len: u16 },
+    LoadUniformIndexed {
+        dst: u16,
+        base: u16,
+        idx: u16,
+        stride: u8,
+        len: u16,
+    },
     /// Dynamic local array load from consecutive registers `base..base + len * stride`.
-    LoadRegIndexed { dst: u16, base: u16, idx: u16, stride: u8, len: u16 },
+    LoadRegIndexed {
+        dst: u16,
+        base: u16,
+        idx: u16,
+        stride: u8,
+        len: u16,
+    },
     /// Dynamic local array store (masked by active lanes).
-    StoreRegIndexed { base: u16, idx: u16, stride: u8, len: u16, src: u16 },
+    StoreRegIndexed {
+        base: u16,
+        idx: u16,
+        stride: u8,
+        len: u16,
+        src: u16,
+    },
     /// Splats the bit pattern at `const_pool[idx]`, rematerializing a constant the allocator
     /// could not keep pinned across the body.
-    LoadConst { dst: u16, idx: u16 },
+    LoadConst {
+        dst: u16,
+        idx: u16,
+    },
 
     // Core scalar ALU
-    Mov { dst: u16, src: u16 },
-    Add { dst: u16, a: u16, b: u16 },
-    Sub { dst: u16, a: u16, b: u16 },
-    Mul { dst: u16, a: u16, b: u16 },
-    MulAdd { dst: u16, a: u16, b: u16, c: u16 },
-    Div { dst: u16, a: u16, b: u16 },
+    Mov {
+        dst: u16,
+        src: u16,
+    },
+    Add {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Sub {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Mul {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    MulAdd {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    Div {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
     /// Truncating integer/float remainder (`%`).
-    Mod { dst: u16, a: u16, b: u16 },
+    Mod {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
     /// GLSL `mod(a, b) = a - b * floor(a / b)`.
-    FloorMod { dst: u16, a: u16, b: u16 },
-    Neg { dst: u16, src: u16 },
-    BitBin { op: BitOp, dst: u16, a: u16, b: u16 },
+    FloorMod {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Neg {
+        dst: u16,
+        src: u16,
+    },
+    BitBin {
+        op: BitOp,
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
     /// Reinterprets the bits of `src` between `float` and integer lanes.
-    BitCast { dst: u16, src: u16, kind: BitCast },
+    BitCast {
+        dst: u16,
+        src: u16,
+        kind: BitCast,
+    },
 
     // Compound vector ops (1 dispatch for 2..=4 contiguous registers)
-    Dot3 { dst: u16, a: u16, b: u16 },
+    Dot3 {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
     /// Directional-search reduction over `count` contiguous candidate vec3s at `base`:
     /// `(dst.xyz, score)` seeds the running best, then each candidate is dotted against `dir`.
     /// `score == u16::MAX` self-seeds from `base` (the seed vec3 sits at `base..base + 3`) and
     /// runs `1..count` over the remaining candidates.
-    ArgDot3 { dst: u16, dir: u16, base: u16, score: u16, count: u8, cmp: CmpOp },
+    ArgDot3 {
+        dst: u16,
+        dir: u16,
+        base: u16,
+        score: u16,
+        count: u8,
+        cmp: CmpOp,
+    },
     /// `dst = min`/`max` over `dot(dir, base + 3 * i)` for `i in 0..count` (`is_min` picks min).
-    ReduceDot3 { dst: u16, dir: u16, base: u16, count: u8, is_min: bool },
-    Cross3 { dst: u16, a: u16, b: u16 },
-    Norm3 { dst: u16, src: u16 },
+    ReduceDot3 {
+        dst: u16,
+        dir: u16,
+        base: u16,
+        count: u8,
+        is_min: bool,
+    },
+    Cross3 {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Norm3 {
+        dst: u16,
+        src: u16,
+    },
     /// GLSL `smoothstep(e0, e1, x)` over `count` contiguous output lanes. `flags` bit 0/1/2
     /// marks a broadcast `e0`/`e1`/`x` that reads one register for every lane. Kept as one op so
     /// the whole `t = clamp((x - e0) / (e1 - e0), 0, 1); t * t * (3 - 2t)` chain stays in
     /// registers instead of round-tripping nine ops through the register file.
-    Smoothstep { dst: u16, x: u16, e0: u16, e1: u16, count: u8, flags: u8 },
+    Smoothstep {
+        dst: u16,
+        x: u16,
+        e0: u16,
+        e1: u16,
+        count: u8,
+        flags: u8,
+    },
     /// GLSL `reflect(i, n)` for two contiguous vec3s: `i - 2 * dot(n, i) * n`.
-    Reflect3 { dst: u16, i: u16, n: u16 },
-    VecMov { count: u8, dst: u16, src: u16 },
-    VecMaskedMov { count: u8, dst: u16, src: u16 },
-    VecBin { op: VecBinOp, count: u8, dst: u16, a: u16, b: u16 },
-    VecBinS { op: VecBinOp, count: u8, dst: u16, a: u16, s: u16 },
-    VecUn { op: VecUnOp, count: u8, dst: u16, src: u16 },
-    VecFmaddS { count: u8, dst: u16, a: u16, s: u16, c: u16 },
-    VecMaskedFmaddS { count: u8, dst: u16, a: u16, s: u16, c: u16 },
-    VecFmadd { count: u8, dst: u16, a: u16, b: u16, c: u16 },
-    VecFmsubS { count: u8, dst: u16, a: u16, s: u16, c: u16 },
-    VecSelect { count: u8, dst: u16, cond: u16, t: u16, f: u16 },
+    Reflect3 {
+        dst: u16,
+        i: u16,
+        n: u16,
+    },
+    VecMov {
+        count: u8,
+        dst: u16,
+        src: u16,
+    },
+    VecMaskedMov {
+        count: u8,
+        dst: u16,
+        src: u16,
+    },
+    VecBin {
+        op: VecBinOp,
+        count: u8,
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    VecBinS {
+        op: VecBinOp,
+        count: u8,
+        dst: u16,
+        a: u16,
+        s: u16,
+    },
+    VecUn {
+        op: VecUnOp,
+        count: u8,
+        dst: u16,
+        src: u16,
+    },
+    VecFmaddS {
+        count: u8,
+        dst: u16,
+        a: u16,
+        s: u16,
+        c: u16,
+    },
+    VecMaskedFmaddS {
+        count: u8,
+        dst: u16,
+        a: u16,
+        s: u16,
+        c: u16,
+    },
+    VecFmadd {
+        count: u8,
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    VecFmsubS {
+        count: u8,
+        dst: u16,
+        a: u16,
+        s: u16,
+        c: u16,
+    },
+    VecSelect {
+        count: u8,
+        dst: u16,
+        cond: u16,
+        t: u16,
+        f: u16,
+    },
 
     // Comparisons & boolean lane masks
-    Lt { dst: u16, a: u16, b: u16 },
-    Le { dst: u16, a: u16, b: u16 },
-    Gt { dst: u16, a: u16, b: u16 },
-    Ge { dst: u16, a: u16, b: u16 },
-    Eq { dst: u16, a: u16, b: u16 },
-    Ne { dst: u16, a: u16, b: u16 },
+    Lt {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Le {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Gt {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Ge {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Eq {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Ne {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
     /// GLSL `step(edge, x)`: `x >= edge ? 1.0 : 0.0` (NaN edge yields `0.0`, as `Ge` does).
-    Step { dst: u16, edge: u16, x: u16 },
-    And { dst: u16, a: u16, b: u16 },
-    Or { dst: u16, a: u16, b: u16 },
-    Not { dst: u16, src: u16 },
-    Select { dst: u16, cond: u16, t: u16, f: u16 },
+    Step {
+        dst: u16,
+        edge: u16,
+        x: u16,
+    },
+    And {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Or {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Not {
+        dst: u16,
+        src: u16,
+    },
+    Select {
+        dst: u16,
+        cond: u16,
+        t: u16,
+        f: u16,
+    },
 
     // Unary & binary math
-    Sin { dst: u16, src: u16 },
-    Cos { dst: u16, src: u16 },
-    SinCos { dst_sin: u16, dst_cos: u16, src: u16 },
-    Tan { dst: u16, src: u16 },
-    Asin { dst: u16, src: u16 },
-    Acos { dst: u16, src: u16 },
-    Atan { dst: u16, src: u16 },
-    Sinh { dst: u16, src: u16 },
-    Cosh { dst: u16, src: u16 },
-    Tanh { dst: u16, src: u16 },
-    Sqrt { dst: u16, src: u16 },
-    Rsqrt { dst: u16, src: u16 },
-    Abs { dst: u16, src: u16 },
-    Floor { dst: u16, src: u16 },
-    Fract { dst: u16, src: u16 },
-    Exp { dst: u16, src: u16 },
-    Exp2 { dst: u16, src: u16 },
-    Log { dst: u16, src: u16 },
-    Log2 { dst: u16, src: u16 },
-    Sign { dst: u16, src: u16 },
-    Trunc { dst: u16, src: u16 },
-    Ceil { dst: u16, src: u16 },
-    Round { dst: u16, src: u16 },
-    Min { dst: u16, a: u16, b: u16 },
-    Max { dst: u16, a: u16, b: u16 },
-    Clamp { dst: u16, x: u16, lo: u16, hi: u16 },
-    Pow { dst: u16, a: u16, b: u16 },
-    Atan2 { dst: u16, y: u16, x: u16 },
+    Sin {
+        dst: u16,
+        src: u16,
+    },
+    Cos {
+        dst: u16,
+        src: u16,
+    },
+    SinCos {
+        dst_sin: u16,
+        dst_cos: u16,
+        src: u16,
+    },
+    Tan {
+        dst: u16,
+        src: u16,
+    },
+    Asin {
+        dst: u16,
+        src: u16,
+    },
+    Acos {
+        dst: u16,
+        src: u16,
+    },
+    Atan {
+        dst: u16,
+        src: u16,
+    },
+    Sinh {
+        dst: u16,
+        src: u16,
+    },
+    Cosh {
+        dst: u16,
+        src: u16,
+    },
+    Tanh {
+        dst: u16,
+        src: u16,
+    },
+    Sqrt {
+        dst: u16,
+        src: u16,
+    },
+    Rsqrt {
+        dst: u16,
+        src: u16,
+    },
+    Abs {
+        dst: u16,
+        src: u16,
+    },
+    Floor {
+        dst: u16,
+        src: u16,
+    },
+    Fract {
+        dst: u16,
+        src: u16,
+    },
+    Exp {
+        dst: u16,
+        src: u16,
+    },
+    Exp2 {
+        dst: u16,
+        src: u16,
+    },
+    Log {
+        dst: u16,
+        src: u16,
+    },
+    Log2 {
+        dst: u16,
+        src: u16,
+    },
+    Sign {
+        dst: u16,
+        src: u16,
+    },
+    Trunc {
+        dst: u16,
+        src: u16,
+    },
+    Ceil {
+        dst: u16,
+        src: u16,
+    },
+    Round {
+        dst: u16,
+        src: u16,
+    },
+    Min {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Max {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Clamp {
+        dst: u16,
+        x: u16,
+        lo: u16,
+        hi: u16,
+    },
+    Pow {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    Atan2 {
+        dst: u16,
+        y: u16,
+        x: u16,
+    },
 
     // Screen-space 2x2 quad derivatives (exact in 4x(2x2) layout)
-    DfDx { dst: u16, src: u16 },
-    DfDy { dst: u16, src: u16 },
-    Fwidth { dst: u16, src: u16 },
+    DfDx {
+        dst: u16,
+        src: u16,
+    },
+    DfDy {
+        dst: u16,
+        src: u16,
+    },
+    Fwidth {
+        dst: u16,
+        src: u16,
+    },
 
     // Texture sampling (writes 4 contiguous RGBA registers `dst..dst+4`)
-    Sample2D { dst: u16, sampler: u8, u: u16, v: u16 },
-    Sample2DLod { dst: u16, sampler: u8, u: u16, v: u16, lod: u16 },
-    SampleCube { dst: u16, sampler: u8, x: u16, y: u16, z: u16 },
-    TexelFetch2D { dst: u16, sampler: u8, x: u16, y: u16, lod: u16 },
+    Sample2D {
+        dst: u16,
+        sampler: u8,
+        u: u16,
+        v: u16,
+    },
+    Sample2DLod {
+        dst: u16,
+        sampler: u8,
+        u: u16,
+        v: u16,
+        lod: u16,
+    },
+    SampleCube {
+        dst: u16,
+        sampler: u8,
+        x: u16,
+        y: u16,
+        z: u16,
+    },
+    TexelFetch2D {
+        dst: u16,
+        sampler: u8,
+        x: u16,
+        y: u16,
+        lod: u16,
+    },
     /// Writes `(width, height)` at mip `lod` into `dst..dst+2`.
-    TextureSize2D { dst: u16, sampler: u8, lod: u16 },
+    TextureSize2D {
+        dst: u16,
+        sampler: u8,
+        lod: u16,
+    },
     /// Cube lookup at an explicit LOD; `dir` is the 3 contiguous registers `x, y, z`.
-    SampleCubeLod { dst: u16, sampler: u8, dir: u16, lod: u16 },
+    SampleCubeLod {
+        dst: u16,
+        sampler: u8,
+        dir: u16,
+        lod: u16,
+    },
     /// Depth comparison against the 2D shadow map; writes the single scalar `dst`.
-    Sample2DShadow { dst: u16, sampler: u8, u: u16, v: u16, ref_z: u16 },
-    Sample2DArray { dst: u16, sampler: u8, u: u16, v: u16, layer: u16 },
+    Sample2DShadow {
+        dst: u16,
+        sampler: u8,
+        u: u16,
+        v: u16,
+        ref_z: u16,
+    },
+    Sample2DArray {
+        dst: u16,
+        sampler: u8,
+        u: u16,
+        v: u16,
+        layer: u16,
+    },
     /// 2D array lookup at an explicit LOD; `uvl` is the 3 contiguous registers `u, v, layer`.
-    Sample2DArrayLod { dst: u16, sampler: u8, uvl: u16, lod: u16 },
-    Sample3D { dst: u16, sampler: u8, u: u16, v: u16, w: u16 },
+    Sample2DArrayLod {
+        dst: u16,
+        sampler: u8,
+        uvl: u16,
+        lod: u16,
+    },
+    Sample3D {
+        dst: u16,
+        sampler: u8,
+        u: u16,
+        v: u16,
+        w: u16,
+    },
     /// 3D lookup at an explicit LOD; `uvw` is the 3 contiguous registers `u, v, w`.
-    Sample3DLod { dst: u16, sampler: u8, uvw: u16, lod: u16 },
+    Sample3DLod {
+        dst: u16,
+        sampler: u8,
+        uvw: u16,
+        lod: u16,
+    },
     /// 2D array texel fetch; `xyl` is the 3 contiguous registers `x, y, layer`.
-    TexelFetch2DArray { dst: u16, sampler: u8, xyl: u16, lod: u16 },
+    TexelFetch2DArray {
+        dst: u16,
+        sampler: u8,
+        xyl: u16,
+        lod: u16,
+    },
     /// 3D texel fetch; `xyz` is the 3 contiguous registers `x, y, z`.
-    TexelFetch3D { dst: u16, sampler: u8, xyz: u16, lod: u16 },
+    TexelFetch3D {
+        dst: u16,
+        sampler: u8,
+        xyz: u16,
+        lod: u16,
+    },
     /// Writes `(width, height, depth)` at mip `lod` into `dst..dst+3`.
-    TextureSize3D { dst: u16, sampler: u8, lod: u16 },
+    TextureSize3D {
+        dst: u16,
+        sampler: u8,
+        lod: u16,
+    },
 
     // Integer bit intrinsics
     /// One whole-register bit intrinsic over the 32 bits of `src`.
-    BitUn { dst: u16, op: BitUnOp, src: u16 },
+    BitUn {
+        dst: u16,
+        op: BitUnOp,
+        src: u16,
+    },
     /// `bitfieldExtract`: `bits` bits of `val` from `offset`, sign-extended when `signed`.
-    BitfieldExtract { dst: u16, val: u16, offset: u16, bits: u16, signed: bool },
+    BitfieldExtract {
+        dst: u16,
+        val: u16,
+        offset: u16,
+        bits: u16,
+        signed: bool,
+    },
     /// `bitfieldInsert`: `bits` bits of `insert` replace those of `base` at `offset`.
-    BitfieldInsert { dst: u16, base: u16, insert: u16, offset: u16, bits: u16 },
+    BitfieldInsert {
+        dst: u16,
+        base: u16,
+        insert: u16,
+        offset: u16,
+        bits: u16,
+    },
 
     // Fused componentwise helpers
     /// `dst[k] = a[k] + (b[k] - a[k]) * t` over `count` contiguous registers.
-    VecMixS { dst: u16, a: u16, b: u16, t: u16, count: u8 },
+    VecMixS {
+        dst: u16,
+        a: u16,
+        b: u16,
+        t: u16,
+        count: u8,
+    },
     /// `dst[k] = min(max(src[k], lo), hi)` over `count` contiguous registers.
-    VecClampS { dst: u16, src: u16, lo: u16, hi: u16, count: u8 },
+    VecClampS {
+        dst: u16,
+        src: u16,
+        lo: u16,
+        hi: u16,
+        count: u8,
+    },
     /// Marks the next `len` ops as statically uniform; a no-op on the slow path.
-    UniformSpan { len: u16 },
+    UniformSpan {
+        len: u16,
+    },
 
     // Structured control flow (16-wide lane masks)
-    Jump { target: u32 },
-    LoopPush { cond: u16, exit: u32 },
-    LoopLt { a: u16, b: u16, exit: u32 },
-    LoopLtAnd { a: u16, b: u16, flag: u16, exit: u32 },
-    LoopEnd { target: u32 },
-    MaskPush { cond: u16, skip: u32 },
-    IfCmp { op: CmpOp, a: u16, b: u16, skip: u32 },
-    MaskElse { skip: u32 },
+    Jump {
+        target: u32,
+    },
+    LoopPush {
+        cond: u16,
+        exit: u32,
+    },
+    LoopLt {
+        a: u16,
+        b: u16,
+        exit: u32,
+    },
+    LoopLtAnd {
+        a: u16,
+        b: u16,
+        flag: u16,
+        exit: u32,
+    },
+    LoopEnd {
+        target: u32,
+    },
+    MaskPush {
+        cond: u16,
+        skip: u32,
+    },
+    IfCmp {
+        op: CmpOp,
+        a: u16,
+        b: u16,
+        skip: u32,
+    },
+    MaskElse {
+        skip: u32,
+    },
     MaskPop,
-    ExitIf { cond: u16, flag: u16, skip: u32 },
-    ExitIfCmp { op: CmpOp, a: u16, b: u16, flag: u16, skip: u32 },
-    EndIfExit { flag: u16, skip: u32 },
+    ExitIf {
+        cond: u16,
+        flag: u16,
+        skip: u32,
+    },
+    ExitIfCmp {
+        op: CmpOp,
+        a: u16,
+        b: u16,
+        flag: u16,
+        skip: u32,
+    },
+    EndIfExit {
+        flag: u16,
+        skip: u32,
+    },
 
     // Masked stores & fragment termination
-    MaskedMov { dst: u16, src: u16 },
+    MaskedMov {
+        dst: u16,
+        src: u16,
+    },
     /// Clears the active lanes of `dst` where `cond` holds: `dst &= !(active & cond)`.
-    MaskedClearIf { dst: u16, cond: u16 },
-    MaskedAdd { dst: u16, a: u16, b: u16 },
-    MaskedSub { dst: u16, a: u16, b: u16 },
-    MaskedMul { dst: u16, a: u16, b: u16 },
-    MaskedMulAdd { dst: u16, a: u16, b: u16, c: u16 },
+    MaskedClearIf {
+        dst: u16,
+        cond: u16,
+    },
+    MaskedAdd {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    MaskedSub {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    MaskedMul {
+        dst: u16,
+        a: u16,
+        b: u16,
+    },
+    MaskedMulAdd {
+        dst: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
     /// Retires active lanes as discarded (writes no color, depth, or stencil).
     Discard,
     /// Writes primary color output `src..src+4` for active lanes and retires them.
-    ReturnVec4 { src: u16 },
+    ReturnVec4 {
+        src: u16,
+    },
 }
 
 /// Every op fits its 10-byte payload plus the discriminant in the 12-byte op budget.
@@ -635,7 +1123,9 @@ pub struct CompiledShader {
 impl CompiledShader {
     /// Op count of the stream the VM actually runs: the packed lowering when present.
     pub fn op_count(&self) -> usize {
-        self.fast_ops.as_ref().map_or(self.ops.len(), |fast| fast.len())
+        self.fast_ops
+            .as_ref()
+            .map_or(self.ops.len(), |fast| fast.len())
     }
 
     /// True when the body reads neighbouring lanes through `dFdx`/`dFdy`/`fwidth`. A compacted
@@ -668,7 +1158,10 @@ impl CompiledShader {
 
     /// Allocated bytes of the compiled op streams and initializers, at their real capacities.
     pub fn compiled_op_bytes(&self) -> usize {
-        let fast = self.fast_ops.as_ref().map_or(0, |ops| ops.len() * size_of::<FastOp>());
+        let fast = self
+            .fast_ops
+            .as_ref()
+            .map_or(0, |ops| ops.len() * size_of::<FastOp>());
         fast + self.ops.capacity() * size_of::<Op>()
             + self.setup_ops.capacity() * size_of::<Op>()
             + self.const_inits.capacity() * size_of::<(u16, f32)>()
@@ -974,19 +1467,39 @@ pub struct NullSampler;
 
 impl TextureSampler for NullSampler {
     fn sample_2d(&self, _sampler: u8, _u: Lane4, _v: Lane4) -> [Lane4; 4] {
-        [Lane4::zero(), Lane4::zero(), Lane4::zero(), Lane4::splat_f32(1.0)]
+        [
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::splat_f32(1.0),
+        ]
     }
 
     fn sample_2d_lod(&self, _sampler: u8, _u: Lane4, _v: Lane4, _lod: Lane4) -> [Lane4; 4] {
-        [Lane4::zero(), Lane4::zero(), Lane4::zero(), Lane4::splat_f32(1.0)]
+        [
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::splat_f32(1.0),
+        ]
     }
 
     fn sample_cube(&self, _sampler: u8, _x: Lane4, _y: Lane4, _z: Lane4) -> [Lane4; 4] {
-        [Lane4::zero(), Lane4::zero(), Lane4::zero(), Lane4::splat_f32(1.0)]
+        [
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::splat_f32(1.0),
+        ]
     }
 
     fn texel_fetch_2d(&self, _sampler: u8, _x: Lane4, _y: Lane4, _lod: Lane4) -> [Lane4; 4] {
-        [Lane4::zero(), Lane4::zero(), Lane4::zero(), Lane4::splat_f32(1.0)]
+        [
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::zero(),
+            Lane4::splat_f32(1.0),
+        ]
     }
 
     fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {

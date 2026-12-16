@@ -14,7 +14,10 @@ const IDENT_INLINE_MAX: usize = 15;
 /// A GLSL identifier, stored inline when short and on the heap otherwise.
 #[derive(Clone)]
 pub enum Ident {
-    Inline { len: u8, bytes: [u8; IDENT_INLINE_MAX] },
+    Inline {
+        len: u8,
+        bytes: [u8; IDENT_INLINE_MAX],
+    },
     Heap(Box<str>),
 }
 
@@ -25,7 +28,10 @@ impl Ident {
         if bytes.len() <= IDENT_INLINE_MAX {
             let mut buf = [0u8; IDENT_INLINE_MAX];
             buf[..bytes.len()].copy_from_slice(bytes);
-            Ident::Inline { len: bytes.len() as u8, bytes: buf }
+            Ident::Inline {
+                len: bytes.len() as u8,
+                bytes: buf,
+            }
         } else {
             Ident::Heap(s.into())
         }
@@ -320,7 +326,11 @@ fn lex_impl(
             b'<' => match next {
                 b'<' => {
                     let third = bytes.get(i + 2).copied().unwrap_or(0);
-                    if third == b'=' { (Tok::ShlEq, 3) } else { (Tok::Shl, 2) }
+                    if third == b'=' {
+                        (Tok::ShlEq, 3)
+                    } else {
+                        (Tok::Shl, 2)
+                    }
                 }
                 b'=' => (Tok::Le, 2),
                 _ => (Tok::Lt, 1),
@@ -328,13 +338,29 @@ fn lex_impl(
             b'>' => match next {
                 b'>' => {
                     let third = bytes.get(i + 2).copied().unwrap_or(0);
-                    if third == b'=' { (Tok::ShrEq, 3) } else { (Tok::Shr, 2) }
+                    if third == b'=' {
+                        (Tok::ShrEq, 3)
+                    } else {
+                        (Tok::Shr, 2)
+                    }
                 }
                 b'=' => (Tok::Ge, 2),
                 _ => (Tok::Gt, 1),
             },
-            b'=' => if next == b'=' { (Tok::EqEq, 2) } else { (Tok::Eq, 1) },
-            b'!' => if next == b'=' { (Tok::NotEq, 2) } else { (Tok::Bang, 1) },
+            b'=' => {
+                if next == b'=' {
+                    (Tok::EqEq, 2)
+                } else {
+                    (Tok::Eq, 1)
+                }
+            }
+            b'!' => {
+                if next == b'=' {
+                    (Tok::NotEq, 2)
+                } else {
+                    (Tok::Bang, 1)
+                }
+            }
             b'&' => match next {
                 b'&' => (Tok::AndAnd, 2),
                 b'=' => (Tok::AmpEq, 2),
@@ -360,9 +386,27 @@ fn lex_impl(
                 b'-' => (Tok::MinusMinus, 2),
                 _ => (Tok::Minus, 1),
             },
-            b'*' => if next == b'=' { (Tok::StarEq, 2) } else { (Tok::Star, 1) },
-            b'/' => if next == b'=' { (Tok::SlashEq, 2) } else { (Tok::Slash, 1) },
-            b'%' => if next == b'=' { (Tok::PercentEq, 2) } else { (Tok::Percent, 1) },
+            b'*' => {
+                if next == b'=' {
+                    (Tok::StarEq, 2)
+                } else {
+                    (Tok::Star, 1)
+                }
+            }
+            b'/' => {
+                if next == b'=' {
+                    (Tok::SlashEq, 2)
+                } else {
+                    (Tok::Slash, 1)
+                }
+            }
+            b'%' => {
+                if next == b'=' {
+                    (Tok::PercentEq, 2)
+                } else {
+                    (Tok::Percent, 1)
+                }
+            }
             b'(' => (Tok::LParen, 1),
             b')' => (Tok::RParen, 1),
             b'{' => (Tok::LBrace, 1),
@@ -397,7 +441,10 @@ fn lex_number(s: &str) -> Result<(Tok, usize), String> {
                 break;
             }
             if !overflow {
-                match value.checked_mul(16).and_then(|v| v.checked_add(i64::from(digit))) {
+                match value
+                    .checked_mul(16)
+                    .and_then(|v| v.checked_add(i64::from(digit)))
+                {
                     Some(v) => value = v,
                     None => overflow = true,
                 }
@@ -457,7 +504,10 @@ fn lex_number(s: &str) -> Result<(Tok, usize), String> {
         return Ok((Tok::Float(value), i + usize::from(is_f_suffix)));
     }
     let is_u_suffix = matches!(bytes.get(i), Some(b'u' | b'U'));
-    Ok((lex_int(text).ok_or_else(invalid)?, i + usize::from(is_u_suffix)))
+    Ok((
+        lex_int(text).ok_or_else(invalid)?,
+        i + usize::from(is_u_suffix),
+    ))
 }
 
 /// Parses decimal integers whose fractional part is zero and integer part fits in 2^24,
@@ -525,7 +575,11 @@ pub struct Cursor {
 
 impl Cursor {
     pub fn new(tokens: Tokens) -> Self {
-        Self { toks: tokens.toks, lines: tokens.lines, pos: 0 }
+        Self {
+            toks: tokens.toks,
+            lines: tokens.lines,
+            pos: 0,
+        }
     }
 
     pub fn peek(&self) -> &Tok {
@@ -564,7 +618,11 @@ impl Cursor {
         if self.eat(expected) {
             Ok(())
         } else {
-            Err(format!("expected {}, found {}", describe(expected), describe(self.peek())))
+            Err(format!(
+                "expected {}, found {}",
+                describe(expected),
+                describe(self.peek())
+            ))
         }
     }
 
@@ -576,7 +634,10 @@ impl Cursor {
                 Ok(name)
             }
             Some(other) => Err(format!("expected an identifier, found {}", describe(other))),
-            None => Err(format!("expected an identifier, found {}", describe(&Tok::Eof))),
+            None => Err(format!(
+                "expected an identifier, found {}",
+                describe(&Tok::Eof)
+            )),
         }
     }
 
@@ -720,16 +781,43 @@ mod tests {
 
     #[test]
     fn simple_float_matches_std_parse() {
-        for text in ["0", "1", "123", "0.0", "1.0", "1.", ".0", "0001.000", "16777216.0"] {
+        for text in [
+            "0",
+            "1",
+            "123",
+            "0.0",
+            "1.0",
+            "1.",
+            ".0",
+            "0001.000",
+            "16777216.0",
+        ] {
             let expected: f32 = text.parse().expect("std parse");
-            assert_eq!(simple_float(text).map(f32::to_bits), Some(expected.to_bits()), "{text}");
+            assert_eq!(
+                simple_float(text).map(f32::to_bits),
+                Some(expected.to_bits()),
+                "{text}"
+            );
         }
         for text in [".5", "1.5", "16777217.0", "1.2.3", "", "."] {
             assert_eq!(simple_float(text), None, "{text}");
         }
-        for src in ["0.0", "1.0", "1.5", ".5", "1e2", "1.0f", "16777216.0", "16777217.0"] {
+        for src in [
+            "0.0",
+            "1.0",
+            "1.5",
+            ".5",
+            "1e2",
+            "1.0f",
+            "16777216.0",
+            "16777217.0",
+        ] {
             let toks = lex(src).expect("lex");
-            let expected: f32 = src.strip_suffix(['f', 'F']).unwrap_or(src).parse().expect("parse");
+            let expected: f32 = src
+                .strip_suffix(['f', 'F'])
+                .unwrap_or(src)
+                .parse()
+                .expect("parse");
             assert_eq!(toks.toks[0], Tok::Float(expected), "{src}");
         }
     }
@@ -781,7 +869,11 @@ mod tests {
     #[test]
     fn skip_balanced_returns_matching_index() {
         let mut c = Cursor::new(lex("(a(b)c)d").expect("lex"));
-        assert_eq!(c.skip_balanced(&Tok::LParen, &Tok::RParen).expect("balanced"), 6);
+        assert_eq!(
+            c.skip_balanced(&Tok::LParen, &Tok::RParen)
+                .expect("balanced"),
+            6
+        );
         assert_eq!(*c.peek(), Tok::Ident("d".into()));
         let mut c = Cursor::new(lex("(a").expect("lex"));
         assert!(c.skip_balanced(&Tok::LParen, &Tok::RParen).is_err());

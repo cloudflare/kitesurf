@@ -90,7 +90,10 @@ pub struct ClipVerts {
 
 impl ClipVerts {
     pub fn new() -> Self {
-        Self { stride: 0, data: Vec::new() }
+        Self {
+            stride: 0,
+            data: Vec::new(),
+        }
     }
 
     /// Starts a draw that stores `vary_stride` varying floats per vertex.
@@ -126,7 +129,9 @@ impl ClipVerts {
 
     /// Retained heap bytes, so a one-off draw cannot pin an oversized buffer.
     pub fn capacity_bytes(&self) -> usize {
-        self.data.capacity().saturating_mul(core::mem::size_of::<f32>())
+        self.data
+            .capacity()
+            .saturating_mul(core::mem::size_of::<f32>())
     }
 }
 
@@ -157,7 +162,12 @@ pub struct DrawState {
 impl Default for DrawState {
     fn default() -> Self {
         Self {
-            viewport: Rect { x: 0, y: 0, w: 0, h: 0 },
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
             scissor: None,
             cull_mode: CullMode::None,
             front_face: FrontFace::Ccw,

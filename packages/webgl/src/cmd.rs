@@ -890,7 +890,9 @@ impl CmdWriter {
         filter: u32,
     ) {
         self.push_op(CmdOp::BlitFramebuffer);
-        for value in [src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1] {
+        for value in [
+            src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1,
+        ] {
             self.push_i32(value);
         }
         self.push_u32(mask);
@@ -1426,11 +1428,7 @@ fn run_commands_private(ctx: &mut GlContext, bytes: &[u8]) -> Result<usize, Stri
 
 /// Decodes and applies one whole buffer; the caller owns the reusable array scratch.
 #[inline(never)]
-fn run_commands(
-    ctx: &mut GlContext,
-    bytes: &[u8],
-    scratch: &mut Scratch,
-) -> Result<usize, String> {
+fn run_commands(ctx: &mut GlContext, bytes: &[u8], scratch: &mut Scratch) -> Result<usize, String> {
     let mut reader = CmdReader::new(bytes);
     let mut executed = 0usize;
     while reader.remaining() > 0 {
@@ -1488,12 +1486,7 @@ fn decode_command(
             if mask & !0x0F != 0 {
                 return Err(DecodeError::ColorMask(mask));
             }
-            ctx.color_mask(
-                mask & 1 != 0,
-                mask & 2 != 0,
-                mask & 4 != 0,
-                mask & 8 != 0,
-            );
+            ctx.color_mask(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
         }
         CmdOp::DepthMask => {
             let flag = decode_bool(reader.u8()?, FlagKind::DepthMask)?;
@@ -1765,7 +1758,9 @@ fn decode_texture_cmd(
             let format = reader.u32()?;
             let ty = reader.u32()?;
             let data = reader.blob()?;
-            ctx.tex_sub_image_3d(target, level, x, y, z, width, height, depth, format, ty, data);
+            ctx.tex_sub_image_3d(
+                target, level, x, y, z, width, height, depth, format, ty, data,
+            );
         }
         CmdOp::TexStorage3D => {
             let target = reader.u32()?;
@@ -2079,15 +2074,27 @@ mod tests {
     fn link_scene(ctx: &mut GlContext) -> u32 {
         let vs = ctx.create_shader(constants::VERTEX_SHADER);
         ctx.shader_source(vs, VS);
-        assert!(ctx.compile_shader(vs), "vertex log: {}", ctx.get_shader_info_log(vs));
+        assert!(
+            ctx.compile_shader(vs),
+            "vertex log: {}",
+            ctx.get_shader_info_log(vs)
+        );
         let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
         ctx.shader_source(fs, FS);
-        assert!(ctx.compile_shader(fs), "fragment log: {}", ctx.get_shader_info_log(fs));
+        assert!(
+            ctx.compile_shader(fs),
+            "fragment log: {}",
+            ctx.get_shader_info_log(fs)
+        );
         let program = ctx.create_program();
         ctx.attach_shader(program, vs);
         ctx.attach_shader(program, fs);
         ctx.bind_attrib_location(program, 0, "a_pos");
-        assert!(ctx.link_program(program), "link log: {}", ctx.get_program_info_log(program));
+        assert!(
+            ctx.link_program(program),
+            "link log: {}",
+            ctx.get_program_info_log(program)
+        );
         program
     }
 
@@ -2178,24 +2185,43 @@ mod tests {
         push(&mut ends, &mut writer, |w| w.disable(constants::BLEND));
         push(&mut ends, &mut writer, |w| w.viewport(0, 0, 8, 8));
         push(&mut ends, &mut writer, |w| w.scissor(0, 0, 8, 8));
-        push(&mut ends, &mut writer, |w| w.color_mask(true, false, true, false));
+        push(&mut ends, &mut writer, |w| {
+            w.color_mask(true, false, true, false)
+        });
         push(&mut ends, &mut writer, |w| w.depth_mask(false));
         push(&mut ends, &mut writer, |w| w.depth_func(constants::LESS));
         push(&mut ends, &mut writer, |w| w.depth_range(0.0, 1.0));
-        push(&mut ends, &mut writer, |w| w.clear_color(0.0, 0.0, 0.0, 1.0));
+        push(&mut ends, &mut writer, |w| {
+            w.clear_color(0.0, 0.0, 0.0, 1.0)
+        });
         push(&mut ends, &mut writer, |w| w.clear_depth(1.0));
         push(&mut ends, &mut writer, |w| w.clear_stencil(0));
-        push(&mut ends, &mut writer, |w| w.clear_bits(constants::COLOR_BUFFER_BIT));
-        push(&mut ends, &mut writer, |w| w.blend_func(constants::ONE, constants::ZERO));
         push(&mut ends, &mut writer, |w| {
-            w.blend_func_separate(constants::ONE, constants::ZERO, constants::ONE, constants::ZERO)
+            w.clear_bits(constants::COLOR_BUFFER_BIT)
         });
-        push(&mut ends, &mut writer, |w| w.blend_equation(constants::FUNC_ADD));
+        push(&mut ends, &mut writer, |w| {
+            w.blend_func(constants::ONE, constants::ZERO)
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.blend_func_separate(
+                constants::ONE,
+                constants::ZERO,
+                constants::ONE,
+                constants::ZERO,
+            )
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.blend_equation(constants::FUNC_ADD)
+        });
         push(&mut ends, &mut writer, |w| {
             w.blend_equation_separate(constants::FUNC_ADD, constants::FUNC_ADD)
         });
-        push(&mut ends, &mut writer, |w| w.blend_color(0.0, 0.0, 0.0, 1.0));
-        push(&mut ends, &mut writer, |w| w.stencil_func(constants::ALWAYS, 0, 0xFF));
+        push(&mut ends, &mut writer, |w| {
+            w.blend_color(0.0, 0.0, 0.0, 1.0)
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.stencil_func(constants::ALWAYS, 0, 0xFF)
+        });
         push(&mut ends, &mut writer, |w| {
             w.stencil_func_separate(constants::FRONT, constants::ALWAYS, 0, 0xFF)
         });
@@ -2211,14 +2237,22 @@ mod tests {
             )
         });
         push(&mut ends, &mut writer, |w| w.stencil_mask(0xFF));
-        push(&mut ends, &mut writer, |w| w.stencil_mask_separate(constants::FRONT, 0xFF));
+        push(&mut ends, &mut writer, |w| {
+            w.stencil_mask_separate(constants::FRONT, 0xFF)
+        });
         push(&mut ends, &mut writer, |w| w.cull_face(constants::BACK));
         push(&mut ends, &mut writer, |w| w.front_face(constants::CCW));
         push(&mut ends, &mut writer, |w| w.polygon_offset(0.0, 0.0));
         push(&mut ends, &mut writer, |w| w.line_width(1.0));
-        push(&mut ends, &mut writer, |w| w.bind_buffer(constants::ARRAY_BUFFER, 1));
-        push(&mut ends, &mut writer, |w| w.buffer_data(constants::ARRAY_BUFFER, &[1, 2, 3]));
-        push(&mut ends, &mut writer, |w| w.buffer_data_zeroed(constants::ARRAY_BUFFER, 16));
+        push(&mut ends, &mut writer, |w| {
+            w.bind_buffer(constants::ARRAY_BUFFER, 1)
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.buffer_data(constants::ARRAY_BUFFER, &[1, 2, 3])
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.buffer_data_zeroed(constants::ARRAY_BUFFER, 16)
+        });
         push(&mut ends, &mut writer, |w| {
             w.buffer_sub_data(constants::ARRAY_BUFFER, 0, &[1])
         });
@@ -2238,26 +2272,44 @@ mod tests {
             w.vertex_attrib_i_pointer(0, 3, constants::INT, 12, 0)
         });
         push(&mut ends, &mut writer, |w| w.vertex_attrib_divisor(0, 1));
-        push(&mut ends, &mut writer, |w| w.vertex_attrib_4f(0, 0.0, 0.0, 0.0, 1.0));
+        push(&mut ends, &mut writer, |w| {
+            w.vertex_attrib_4f(0, 0.0, 0.0, 0.0, 1.0)
+        });
         push(&mut ends, &mut writer, |w| w.use_program(1));
         push(&mut ends, &mut writer, |w| w.uniform_block_binding(1, 0, 0));
         push(&mut ends, &mut writer, |w| w.uniform1fv(0, &[1.0]));
         push(&mut ends, &mut writer, |w| w.uniform2fv(0, &[1.0, 0.0]));
-        push(&mut ends, &mut writer, |w| w.uniform3fv(0, &[1.0, 0.0, 0.0]));
-        push(&mut ends, &mut writer, |w| w.uniform4fv(0, &[1.0, 0.0, 0.0, 1.0]));
+        push(&mut ends, &mut writer, |w| {
+            w.uniform3fv(0, &[1.0, 0.0, 0.0])
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.uniform4fv(0, &[1.0, 0.0, 0.0, 1.0])
+        });
         push(&mut ends, &mut writer, |w| w.uniform1iv(0, &[0]));
         push(&mut ends, &mut writer, |w| w.uniform2iv(0, &[0, 1]));
         push(&mut ends, &mut writer, |w| w.uniform3iv(0, &[0, 1, 2]));
         push(&mut ends, &mut writer, |w| w.uniform4iv(0, &[0, 1, 2, 3]));
-        push(&mut ends, &mut writer, |w| w.uniform_matrix2fv(0, false, &[1.0; 4]));
-        push(&mut ends, &mut writer, |w| w.uniform_matrix3fv(0, false, &[1.0; 9]));
-        push(&mut ends, &mut writer, |w| w.uniform_matrix4fv(0, false, &[1.0; 16]));
-        push(&mut ends, &mut writer, |w| w.active_texture(constants::TEXTURE0));
-        push(&mut ends, &mut writer, |w| w.bind_texture(constants::TEXTURE_2D, 1));
+        push(&mut ends, &mut writer, |w| {
+            w.uniform_matrix2fv(0, false, &[1.0; 4])
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.uniform_matrix3fv(0, false, &[1.0; 9])
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.uniform_matrix4fv(0, false, &[1.0; 16])
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.active_texture(constants::TEXTURE0)
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.bind_texture(constants::TEXTURE_2D, 1)
+        });
         push(&mut ends, &mut writer, |w| {
             w.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MIN_FILTER, 0x2600)
         });
-        push(&mut ends, &mut writer, |w| w.pixel_storei(constants::UNPACK_ALIGNMENT, 4));
+        push(&mut ends, &mut writer, |w| {
+            w.pixel_storei(constants::UNPACK_ALIGNMENT, 4)
+        });
         push(&mut ends, &mut writer, |w| {
             w.tex_image_2d(
                 constants::TEXTURE_2D,
@@ -2298,12 +2350,16 @@ mod tests {
         push(&mut ends, &mut writer, |w| {
             w.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 1, 1)
         });
-        push(&mut ends, &mut writer, |w| w.generate_mipmap(constants::TEXTURE_2D));
+        push(&mut ends, &mut writer, |w| {
+            w.generate_mipmap(constants::TEXTURE_2D)
+        });
         push(&mut ends, &mut writer, |w| w.bind_sampler(0, 1));
         push(&mut ends, &mut writer, |w| {
             w.sampler_parameteri(1, constants::TEXTURE_MIN_FILTER, 0x2600)
         });
-        push(&mut ends, &mut writer, |w| w.bind_framebuffer(constants::FRAMEBUFFER, 1));
+        push(&mut ends, &mut writer, |w| {
+            w.bind_framebuffer(constants::FRAMEBUFFER, 1)
+        });
         push(&mut ends, &mut writer, |w| {
             w.framebuffer_texture_2d(
                 constants::FRAMEBUFFER,
@@ -2321,9 +2377,15 @@ mod tests {
                 1,
             )
         });
-        push(&mut ends, &mut writer, |w| w.draw_buffers(&[constants::COLOR_ATTACHMENT0]));
-        push(&mut ends, &mut writer, |w| w.read_buffer(constants::COLOR_ATTACHMENT0));
-        push(&mut ends, &mut writer, |w| w.bind_renderbuffer(constants::RENDERBUFFER, 1));
+        push(&mut ends, &mut writer, |w| {
+            w.draw_buffers(&[constants::COLOR_ATTACHMENT0])
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.read_buffer(constants::COLOR_ATTACHMENT0)
+        });
+        push(&mut ends, &mut writer, |w| {
+            w.bind_renderbuffer(constants::RENDERBUFFER, 1)
+        });
         push(&mut ends, &mut writer, |w| {
             w.renderbuffer_storage(constants::RENDERBUFFER, constants::RGBA8, 8, 8)
         });
@@ -2385,10 +2447,17 @@ mod tests {
         }
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen, (1u8..=78).collect::<Vec<u8>>(), "every opcode is encoded once");
+        assert_eq!(
+            seen,
+            (1u8..=78).collect::<Vec<u8>>(),
+            "every opcode is encoded once"
+        );
 
         let mut ctx = context();
-        assert_eq!(execute_commands(&mut ctx, &bytes).expect("full stream"), ends.len());
+        assert_eq!(
+            execute_commands(&mut ctx, &bytes).expect("full stream"),
+            ends.len()
+        );
         assert!(execute_commands(&mut ctx, &[]).is_ok());
 
         let mut start = 0;
@@ -2427,7 +2496,10 @@ mod tests {
             panic!("trailing unknown opcode decoded successfully");
         };
         assert!(message.contains("unknown opcode"), "{message}");
-        assert!(message.contains(&format!("byte offset {offset}")), "{message}");
+        assert!(
+            message.contains(&format!("byte offset {offset}")),
+            "{message}"
+        );
     }
 
     #[test]
@@ -2472,18 +2544,12 @@ mod tests {
             0,
         );
         writer.bind_renderbuffer(constants::RENDERBUFFER, rb);
-        writer.renderbuffer_storage_multisample(
-            constants::RENDERBUFFER,
-            2,
-            constants::RGBA8,
-            2,
-            2,
+        writer.renderbuffer_storage_multisample(constants::RENDERBUFFER, 2, constants::RGBA8, 2, 2);
+        writer.invalidate_framebuffer(constants::FRAMEBUFFER, &[constants::COLOR_ATTACHMENT0]);
+        assert_eq!(
+            execute_commands(&mut ctx, writer.as_bytes()).expect("execute"),
+            8
         );
-        writer.invalidate_framebuffer(
-            constants::FRAMEBUFFER,
-            &[constants::COLOR_ATTACHMENT0],
-        );
-        assert_eq!(execute_commands(&mut ctx, writer.as_bytes()).expect("execute"), 8);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
         // A truncated `TexImage3D` is reported, never panics.
@@ -2565,14 +2631,20 @@ mod tests {
         let mut writer = CmdWriter::new();
         writer.uniform4fv(0, &floats);
         writer.uniform4iv(0, &ints);
-        assert_eq!(execute_commands(&mut ctx, writer.as_bytes()).expect("array batch"), 2);
+        assert_eq!(
+            execute_commands(&mut ctx, writer.as_bytes()).expect("array batch"),
+            2
+        );
         assert_eq!(scratch_arrays(), (floats, ints));
 
         // A shorter batch on the same thread must not decode onto the previous values.
         let mut writer = CmdWriter::new();
         writer.uniform1fv(0, &[0.25, -1.0, 3.5]);
         writer.uniform1iv(0, &[4, -5]);
-        assert_eq!(execute_commands(&mut ctx, writer.as_bytes()).expect("short batch"), 2);
+        assert_eq!(
+            execute_commands(&mut ctx, writer.as_bytes()).expect("short batch"),
+            2
+        );
         assert_eq!(scratch_arrays(), (vec![0.25, -1.0, 3.5], vec![4, -5]));
     }
 
@@ -2582,8 +2654,14 @@ mod tests {
         let big: Vec<f32> = vec![1.0; SCRATCH_KEEP_ELEMS + 8];
         let mut writer = CmdWriter::new();
         writer.uniform1fv(0, &big);
-        assert_eq!(execute_commands(&mut ctx, writer.as_bytes()).expect("big batch"), 1);
+        assert_eq!(
+            execute_commands(&mut ctx, writer.as_bytes()).expect("big batch"),
+            1
+        );
         let capacity = SCRATCH.with(|scratch| scratch.borrow().floats.capacity());
-        assert!(capacity <= SCRATCH_KEEP_ELEMS, "scratch kept {capacity} floats");
+        assert!(
+            capacity <= SCRATCH_KEEP_ELEMS,
+            "scratch kept {capacity} floats"
+        );
     }
 }

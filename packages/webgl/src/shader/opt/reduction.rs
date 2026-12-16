@@ -8,9 +8,7 @@
 
 use std::collections::HashMap;
 
-use super::{
-    collect_jump_targets, constant_reg_values, pack_constant_tuple, remap_targets,
-};
+use super::{collect_jump_targets, constant_reg_values, pack_constant_tuple, remap_targets};
 use crate::shader::ir::{CmpOp, CompiledShader, Op};
 
 /// Vector width of the reduction value (`vec3`).
@@ -90,19 +88,32 @@ fn reads_reg(ops: &[Op], r: u16) -> bool {
 /// Parses a full reduction chain starting at `start` with direction `dir` and first candidate
 /// `base`, returning the replacement when every soundness guard holds.
 fn match_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Match> {
-    let Op::Dot3 { dst: dot0, a, b } = *ops.get(start)? else { return None };
+    let Op::Dot3 { dst: dot0, a, b } = *ops.get(start)? else {
+        return None;
+    };
     if !dot_matches(a, b, dir, base) {
         return None;
     }
     let (cmp, score, cond0) = cmp_with_dot(*ops.get(start + 1)?, dot0)?;
-    let Op::Select { dst: running, cond: c0, t: t0, f: f0 } = *ops.get(start + 2)? else {
+    let Op::Select {
+        dst: running,
+        cond: c0,
+        t: t0,
+        f: f0,
+    } = *ops.get(start + 2)?
+    else {
         return None;
     };
     if c0 != cond0 || t0 != dot0 || f0 != score {
         return None;
     }
-    let Op::VecSelect { count: vc, dst, cond: cond_s, t: vt, f: initial } =
-        *ops.get(start + 3)?
+    let Op::VecSelect {
+        count: vc,
+        dst,
+        cond: cond_s,
+        t: vt,
+        f: initial,
+    } = *ops.get(start + 3)?
     else {
         return None;
     };
@@ -123,35 +134,59 @@ fn match_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Match> {
     let mut idx = start + 4;
     let mut k = 1u16;
     while let Some(&op) = ops.get(idx) {
-        let Op::Dot3 { dst: dot, a, b } = op else { break };
-        let Some(cand) = base.checked_add(WIDTH.checked_mul(k)?) else { break };
+        let Op::Dot3 { dst: dot, a, b } = op else {
+            break;
+        };
+        let Some(cand) = base.checked_add(WIDTH.checked_mul(k)?) else {
+            break;
+        };
         if !dot_matches(a, b, dir, cand) {
             break;
         }
-        let Some(cmp_op) = ops.get(idx + 1).copied() else { break };
-        let Some((cmp_k, other, cond)) = cmp_with_dot(cmp_op, dot) else { break };
+        let Some(cmp_op) = ops.get(idx + 1).copied() else {
+            break;
+        };
+        let Some((cmp_k, other, cond)) = cmp_with_dot(cmp_op, dot) else {
+            break;
+        };
         if cmp_k != cmp || other != running {
             break;
         }
         let mut at = idx + 2;
         let select_at = match ops.get(at).copied() {
-            Some(Op::Select { dst: r, cond: c, t, f })
-                if r == running && c == cond && t == dot && f == running =>
-            {
+            Some(Op::Select {
+                dst: r,
+                cond: c,
+                t,
+                f,
+            }) if r == running && c == cond && t == dot && f == running => {
                 let found = at;
                 at += 1;
                 Some(found)
             }
             _ => None,
         };
-        let Some(Op::VecSelect { count: n, dst: d, cond: c, t, f }) = ops.get(at).copied()
+        let Some(Op::VecSelect {
+            count: n,
+            dst: d,
+            cond: c,
+            t,
+            f,
+        }) = ops.get(at).copied()
         else {
             break;
         };
         if n != WIDTH as u8 || d != dst || c != cond || t != cand || f != dst {
             break;
         }
-        steps.push(Step { dot, cond, cand, dot_at: idx, select_at, vec_at: at });
+        steps.push(Step {
+            dot,
+            cond,
+            cand,
+            dot_at: idx,
+            select_at,
+            vec_at: at,
+        });
         idx = at + 1;
         if select_at.is_none() {
             break;
@@ -186,7 +221,11 @@ fn match_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Match> {
         if u32::from(initial).abs_diff(u32::from(dst)) < w || !outside(score, dst, w) {
             return None;
         }
-        Some(Op::VecMov { count: WIDTH as u8, dst, src: initial })
+        Some(Op::VecMov {
+            count: WIDTH as u8,
+            dst,
+            src: initial,
+        })
     };
     // Step temporaries may reuse consumed registers, but never the live accumulators.
     for step in &steps {
@@ -234,7 +273,14 @@ fn match_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Match> {
     Some(Match {
         len: idx - start,
         vecmov,
-        fused: Op::ArgDot3 { dst, dir, base, score, count: count as u8, cmp },
+        fused: Op::ArgDot3 {
+            dst,
+            dir,
+            base,
+            score,
+            count: count as u8,
+            cmp,
+        },
     })
 }
 
@@ -252,7 +298,11 @@ pub fn fuse(ops: &mut Vec<Op>, _num_regs: usize) {
         remap[i] = out.len() as u32;
         if !targets[i] {
             if let Some(found) = match_at(ops, i).or_else(|| {
-                match_reduce(ops, i).map(|r| Match { len: r.len, vecmov: None, fused: r.fused })
+                match_reduce(ops, i).map(|r| Match {
+                    len: r.len,
+                    vecmov: None,
+                    fused: r.fused,
+                })
             }) {
                 if !targets[i + 1..i + found.len].iter().any(|&target| target) {
                     for slot in &mut remap[i + 1..i + found.len] {
@@ -277,7 +327,9 @@ pub fn fuse(ops: &mut Vec<Op>, _num_regs: usize) {
 
 /// Tries both commutative operand orders of the first `Dot3`.
 fn match_at(ops: &[Op], start: usize) -> Option<Match> {
-    let Op::Dot3 { a, b, .. } = *ops.get(start)? else { return None };
+    let Op::Dot3 { a, b, .. } = *ops.get(start)? else {
+        return None;
+    };
     if let Some(found) = match_chain(ops, start, a, b) {
         return Some(found);
     }
@@ -295,7 +347,9 @@ fn constant_run(
     written_in_ops: &[bool],
     i: usize,
 ) -> Option<(usize, u16, [u32; 4])> {
-    let Op::Mov { dst, src } = *ops.get(i)? else { return None };
+    let Op::Mov { dst, src } = *ops.get(i)? else {
+        return None;
+    };
     if written_in_ops.get(src as usize).copied().unwrap_or(true) {
         return None;
     }
@@ -306,7 +360,9 @@ fn constant_run(
         if targets.get(i + len).copied().unwrap_or(true) {
             break;
         }
-        let Some(Op::Mov { dst: d, src: s }) = ops.get(i + len).copied() else { break };
+        let Some(Op::Mov { dst: d, src: s }) = ops.get(i + len).copied() else {
+            break;
+        };
         if d != dst.checked_add(len as u16)? {
             break;
         }
@@ -354,7 +410,11 @@ pub fn pack_const_movs(shader: &mut CompiledShader) {
                     for slot in &mut remap[i + 1..i + len] {
                         *slot = out.len() as u32;
                     }
-                    out.push(Op::VecMov { count: len as u8, dst, src });
+                    out.push(Op::VecMov {
+                        count: len as u8,
+                        dst,
+                        src,
+                    });
                     i += len;
                     continue;
                 }
@@ -377,7 +437,9 @@ pub fn pack_const_movs(shader: &mut CompiledShader) {
 
 /// Leaf mask of a register already known to be a reduction value.
 fn leaf_mask(defs: &[(u16, u64)], r: u16) -> Option<u64> {
-    defs.iter().find(|(reg, _)| *reg == r).map(|(_, mask)| *mask)
+    defs.iter()
+        .find(|(reg, _)| *reg == r)
+        .map(|(_, mask)| *mask)
 }
 
 /// A straight-line `Max`/`Min` reduction of `count` candidate dot products.
@@ -405,7 +467,8 @@ fn reduce_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Reduce>
                 if !dot_matches(a, b, dir, cand) {
                     break;
                 }
-                if outside(dst, dir, w) && outside(dst, base, u32::from(WIDTH) * u32::from(leaves + 1))
+                if outside(dst, dir, w)
+                    && outside(dst, base, u32::from(WIDTH) * u32::from(leaves + 1))
                 {
                     defs.push((dst, 1u64 << leaves));
                     leaves += 1;
@@ -462,13 +525,21 @@ fn reduce_chain(ops: &[Op], start: usize, dir: u16, base: u16) -> Option<Reduce>
     }
     Some(Reduce {
         len: end + 1 - start,
-        fused: Op::ReduceDot3 { dst, dir, base, count: count as u8, is_min },
+        fused: Op::ReduceDot3 {
+            dst,
+            dir,
+            base,
+            count: count as u8,
+            is_min,
+        },
     })
 }
 
 /// Tries both commutative operand orders of the first `Dot3` for a `Max`/`Min` reduction.
 fn match_reduce(ops: &[Op], start: usize) -> Option<Reduce> {
-    let Op::Dot3 { a, b, .. } = *ops.get(start)? else { return None };
+    let Op::Dot3 { a, b, .. } = *ops.get(start)? else {
+        return None;
+    };
     if let Some(found) = reduce_chain(ops, start, a, b) {
         return Some(found);
     }
@@ -479,14 +550,13 @@ fn match_reduce(ops: &[Op], start: usize) -> Option<Reduce> {
 }
 
 /// A `MaskPush`/`MaskedMov`/`MaskPop` window that clears `dst` where `cond` holds.
-fn match_clear(
-    ops: &[Op],
-    counts: &[u32],
-    known: &HashMap<u16, u32>,
-    i: usize,
-) -> Option<Op> {
-    let Op::MaskPush { cond, skip } = *ops.get(i)? else { return None };
-    let Op::MaskedMov { dst, src } = *ops.get(i + 1)? else { return None };
+fn match_clear(ops: &[Op], counts: &[u32], known: &HashMap<u16, u32>, i: usize) -> Option<Op> {
+    let Op::MaskPush { cond, skip } = *ops.get(i)? else {
+        return None;
+    };
+    let Op::MaskedMov { dst, src } = *ops.get(i + 1)? else {
+        return None;
+    };
     if !matches!(ops.get(i + 2), Some(Op::MaskPop)) {
         return None;
     }
@@ -548,7 +618,13 @@ pub fn fuse_masked_clears(shader: &mut CompiledShader) {
 
 /// Compile-time `dot(dir, seed)` in the VM's exact association order.
 fn dot_bits(dir: [u32; 3], seed: [u32; 3]) -> u32 {
-    let f = |v: [u32; 3]| [f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])];
+    let f = |v: [u32; 3]| {
+        [
+            f32::from_bits(v[0]),
+            f32::from_bits(v[1]),
+            f32::from_bits(v[2]),
+        ]
+    };
     let (d, s) = (f(dir), f(seed));
     (d[0] * s[0] + d[1] * s[1] + d[2] * s[2]).to_bits()
 }
@@ -565,7 +641,9 @@ fn unit_axis(bits: &[u32]) -> Option<u16> {
 
 /// Reads the constant bits of `base..base + len`, all of which must be immutable draw constants.
 fn constant_range(known: &HashMap<u16, u32>, base: u16, len: u16) -> Option<Vec<u32>> {
-    (0..len).map(|k| known.get(&base.checked_add(k)?).copied()).collect()
+    (0..len)
+        .map(|k| known.get(&base.checked_add(k)?).copied())
+        .collect()
 }
 
 /// Fresh packed constant blocks, keyed by their `(count + 1) * 3` bit patterns, so every
@@ -607,11 +685,29 @@ fn match_seed(
     packed: &mut PackedBlocks,
     i: usize,
 ) -> Option<Op> {
-    let Op::VecMov { count: 3, dst, src: init } = *ops.get(i)? else { return None };
-    let Op::ArgDot3 { dst: d2, dir, base, score, count, cmp } = *ops.get(i + 1)? else {
+    let Op::VecMov {
+        count: 3,
+        dst,
+        src: init,
+    } = *ops.get(i)?
+    else {
         return None;
     };
-    if d2 != dst || score == u16::MAX || count == u8::MAX || targets.get(i + 1).copied().unwrap_or(true)
+    let Op::ArgDot3 {
+        dst: d2,
+        dir,
+        base,
+        score,
+        count,
+        cmp,
+    } = *ops.get(i + 1)?
+    else {
+        return None;
+    };
+    if d2 != dst
+        || score == u16::MAX
+        || count == u8::MAX
+        || targets.get(i + 1).copied().unwrap_or(true)
     {
         return None;
     }
@@ -629,10 +725,15 @@ fn match_seed(
     }
     let seed = constant_range(known, init, WIDTH)?;
     let cands = constant_range(known, base, WIDTH * u16::from(count))?;
-    let mut exact = match (constant_range(known, dir, WIDTH), known.get(&score).copied()) {
+    let mut exact = match (
+        constant_range(known, dir, WIDTH),
+        known.get(&score).copied(),
+    ) {
         (Some(dir_bits), Some(score_bits)) => {
-            dot_bits([dir_bits[0], dir_bits[1], dir_bits[2]], [seed[0], seed[1], seed[2]])
-                == score_bits
+            dot_bits(
+                [dir_bits[0], dir_bits[1], dir_bits[2]],
+                [seed[0], seed[1], seed[2]],
+            ) == score_bits
         }
         _ => false,
     };
@@ -645,7 +746,8 @@ fn match_seed(
     }
     if !exact {
         // The seed score must be exactly the `Dot3` that immediately precedes the copy.
-        if let Some(Op::Dot3 { dst: s, a, b }) = i.checked_sub(1).and_then(|j| ops.get(j)).copied() {
+        if let Some(Op::Dot3 { dst: s, a, b }) = i.checked_sub(1).and_then(|j| ops.get(j)).copied()
+        {
             exact = !targets[i]
                 && s == score
                 && dot_matches(a, b, dir, init)
@@ -658,7 +760,14 @@ fn match_seed(
     }
     let key: Vec<u32> = seed.iter().chain(cands.iter()).copied().collect();
     let packed_base = pack_seed_block(&key, fresh, created, packed)?;
-    Some(Op::ArgDot3 { dst, dir, base: packed_base, score: u16::MAX, count: count + 1, cmp })
+    Some(Op::ArgDot3 {
+        dst,
+        dir,
+        base: packed_base,
+        score: u16::MAX,
+        count: count + 1,
+        cmp,
+    })
 }
 
 /// Drops `dst` from `stable` unless the write copies the same constant bits it already declares.
@@ -733,9 +842,15 @@ pub fn self_seed_arg_dot3(shader: &mut CompiledShader) {
     while i < shader.ops.len() {
         remap[i] = out.len() as u32;
         if !targets[i] {
-            if let Some(fused) =
-                match_seed(&shader.ops, &targets, &known, &mut fresh, &mut created, &mut packed, i)
-            {
+            if let Some(fused) = match_seed(
+                &shader.ops,
+                &targets,
+                &known,
+                &mut fresh,
+                &mut created,
+                &mut packed,
+                i,
+            ) {
                 for slot in &mut remap[i + 1..i + 2] {
                     *slot = out.len() as u32;
                 }

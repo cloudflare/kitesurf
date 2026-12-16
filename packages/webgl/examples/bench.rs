@@ -41,14 +41,26 @@ fn context(width: u32, height: u32, api: GlApi, depth: bool, stencil: bool) -> G
 fn link(ctx: &mut GlContext, vs_src: &str, fs_src: &str) -> u32 {
     let vs = ctx.create_shader(gl::VERTEX_SHADER);
     ctx.shader_source(vs, vs_src);
-    assert!(ctx.compile_shader(vs), "vertex shader: {}", ctx.get_shader_info_log(vs));
+    assert!(
+        ctx.compile_shader(vs),
+        "vertex shader: {}",
+        ctx.get_shader_info_log(vs)
+    );
     let fs = ctx.create_shader(gl::FRAGMENT_SHADER);
     ctx.shader_source(fs, fs_src);
-    assert!(ctx.compile_shader(fs), "fragment shader: {}", ctx.get_shader_info_log(fs));
+    assert!(
+        ctx.compile_shader(fs),
+        "fragment shader: {}",
+        ctx.get_shader_info_log(fs)
+    );
     let program = ctx.create_program();
     ctx.attach_shader(program, vs);
     ctx.attach_shader(program, fs);
-    assert!(ctx.link_program(program), "link: {}", ctx.get_program_info_log(program));
+    assert!(
+        ctx.link_program(program),
+        "link: {}",
+        ctx.get_program_info_log(program)
+    );
     program
 }
 
@@ -65,7 +77,10 @@ fn attrib(ctx: &GlContext, program: u32, name: &str) -> u32 {
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn upload(ctx: &mut GlContext, target: u32, values: &[f32]) -> u32 {
@@ -237,14 +252,19 @@ fn bench_torus(width: u32, height: u32) -> Row {
     ctx.bind_buffer(gl::ELEMENT_ARRAY_BUFFER, ebo);
     ctx.buffer_data(
         gl::ELEMENT_ARRAY_BUFFER,
-        &indices.iter().flat_map(|index| index.to_le_bytes()).collect::<Vec<u8>>(),
+        &indices
+            .iter()
+            .flat_map(|index| index.to_le_bytes())
+            .collect::<Vec<u8>>(),
     );
 
     let model = rotation_x(28f32.to_radians());
     let view = translation(0.0, 0.0, -4.2);
     let projection = perspective(45f32.to_radians(), width as f32 / height as f32, 0.5, 20.0);
     let mvp = mat4_mul(&projection, &mat4_mul(&view, &model));
-    let normal_mat = [model[0], model[1], model[2], model[4], model[5], model[6], model[8], model[9], model[10]];
+    let normal_mat = [
+        model[0], model[1], model[2], model[4], model[5], model[6], model[8], model[9], model[10],
+    ];
     ctx.uniform_matrix4fv(uniform(&ctx, program, "u_mvp"), false, &mvp);
     ctx.uniform_matrix3fv(uniform(&ctx, program, "u_normal_mat"), false, &normal_mat);
     ctx.uniform3f(uniform(&ctx, program, "u_base"), 0.35, 0.45, 0.85);
@@ -263,10 +283,15 @@ fn bench_torus(width: u32, height: u32) -> Row {
     ctx.cull_face(gl::BACK);
     ctx.clear_color(0.04, 0.05, 0.08, 1.0);
     let count = indices.len() as i32;
-    measure("3D lit torus (Blinn-Phong x3)", indices.len() / 3, &mut ctx, |ctx| {
-        ctx.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-        ctx.draw_elements(gl::TRIANGLES, count, gl::UNSIGNED_SHORT, 0);
-    })
+    measure(
+        "3D lit torus (Blinn-Phong x3)",
+        indices.len() / 3,
+        &mut ctx,
+        |ctx| {
+            ctx.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+            ctx.draw_elements(gl::TRIANGLES, count, gl::UNSIGNED_SHORT, 0);
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -303,9 +328,7 @@ fn tile_triangles() -> Vec<f32> {
         for column in 0..COLUMNS {
             let x0 = -0.7 + 1.4 * column as f32 / COLUMNS as f32;
             let x1 = -0.7 + 1.4 * (column + 1) as f32 / COLUMNS as f32;
-            vertices.extend_from_slice(&[
-                x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1,
-            ]);
+            vertices.extend_from_slice(&[x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1]);
         }
     }
     vertices
@@ -318,7 +341,9 @@ fn bench_tile(width: u32, height: u32) -> Row {
     let mask = upload(
         &mut ctx,
         gl::ARRAY_BUFFER,
-        &[-0.75, -0.75, 0.75, -0.75, -0.75, 0.75, -0.75, 0.75, 0.75, -0.75, 0.75, 0.75],
+        &[
+            -0.75, -0.75, 0.75, -0.75, -0.75, 0.75, -0.75, 0.75, 0.75, -0.75, 0.75, 0.75,
+        ],
     );
     let triangles = tile_triangles();
     let tile = upload(&mut ctx, gl::ARRAY_BUFFER, &triangles);
@@ -336,24 +361,29 @@ fn bench_tile(width: u32, height: u32) -> Row {
     ctx.enable(gl::STENCIL_TEST);
     ctx.stencil_op(gl::KEEP, gl::KEEP, gl::REPLACE);
     let vertex_count = (triangles.len() / 2) as i32;
-    measure("MapLibre tile (stencil clip + fill)", 1000, &mut ctx, |ctx| {
-        ctx.clear(gl::COLOR_BUFFER_BIT | gl::STENCIL_BUFFER_BIT);
-        // Pass 1: stencil-only mask.
-        ctx.use_program(mask_program);
-        ctx.color_mask(false, false, false, false);
-        ctx.stencil_func(gl::ALWAYS, 1, 0xFF);
-        ctx.bind_buffer(gl::ARRAY_BUFFER, mask);
-        ctx.vertex_attrib_pointer(position, 2, gl::FLOAT, false, 8, 0);
-        ctx.draw_arrays(gl::TRIANGLES, 0, 6);
-        // Pass 2: the 1,000 clipped fill triangles.
-        ctx.color_mask(true, true, true, true);
-        ctx.use_program(fill_program);
-        ctx.stencil_func(gl::EQUAL, 1, 0xFF);
-        ctx.stencil_op(gl::KEEP, gl::KEEP, gl::KEEP);
-        ctx.bind_buffer(gl::ARRAY_BUFFER, tile);
-        ctx.vertex_attrib_pointer(position, 2, gl::FLOAT, false, 8, 0);
-        ctx.draw_arrays(gl::TRIANGLES, 0, vertex_count);
-    })
+    measure(
+        "MapLibre tile (stencil clip + fill)",
+        1000,
+        &mut ctx,
+        |ctx| {
+            ctx.clear(gl::COLOR_BUFFER_BIT | gl::STENCIL_BUFFER_BIT);
+            // Pass 1: stencil-only mask.
+            ctx.use_program(mask_program);
+            ctx.color_mask(false, false, false, false);
+            ctx.stencil_func(gl::ALWAYS, 1, 0xFF);
+            ctx.bind_buffer(gl::ARRAY_BUFFER, mask);
+            ctx.vertex_attrib_pointer(position, 2, gl::FLOAT, false, 8, 0);
+            ctx.draw_arrays(gl::TRIANGLES, 0, 6);
+            // Pass 2: the 1,000 clipped fill triangles.
+            ctx.color_mask(true, true, true, true);
+            ctx.use_program(fill_program);
+            ctx.stencil_func(gl::EQUAL, 1, 0xFF);
+            ctx.stencil_op(gl::KEEP, gl::KEEP, gl::KEEP);
+            ctx.bind_buffer(gl::ARRAY_BUFFER, tile);
+            ctx.vertex_attrib_pointer(position, 2, gl::FLOAT, false, 8, 0);
+            ctx.draw_arrays(gl::TRIANGLES, 0, vertex_count);
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -409,8 +439,8 @@ fn bench_instanced(width: u32, height: u32) -> Row {
         &mut ctx,
         gl::ARRAY_BUFFER,
         &[
-            -HALF, -HALF, 0.0, 1.0, HALF, -HALF, 0.0, 1.0, HALF, HALF, 0.0, 1.0, -HALF, -HALF,
-            0.0, 1.0, HALF, HALF, 0.0, 1.0, -HALF, HALF, 0.0, 1.0,
+            -HALF, -HALF, 0.0, 1.0, HALF, -HALF, 0.0, 1.0, HALF, HALF, 0.0, 1.0, -HALF, -HALF, 0.0,
+            1.0, HALF, HALF, 0.0, 1.0, -HALF, HALF, 0.0, 1.0,
         ],
     );
     ctx.vertex_attrib_pointer(0, 4, gl::FLOAT, false, 16, 0);
@@ -454,7 +484,11 @@ fn bench_instanced(width: u32, height: u32) -> Row {
         gl::UNSIGNED_BYTE,
         Some(&checkerboard(32)),
     );
-    ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR as i32);
+    ctx.tex_parameteri(
+        gl::TEXTURE_2D,
+        gl::TEXTURE_MIN_FILTER,
+        gl::LINEAR_MIPMAP_LINEAR as i32,
+    );
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
     ctx.generate_mipmap(gl::TEXTURE_2D);
     ctx.uniform1i(uniform(&ctx, program, "u_tex"), 0);

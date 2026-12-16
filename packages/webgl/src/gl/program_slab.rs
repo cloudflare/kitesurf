@@ -87,7 +87,10 @@ impl StringSlab {
 
     /// Name of block `index`, or `None` when the program has no such block.
     pub fn block_name(&self, index: u32) -> Option<&str> {
-        self.blocks.iter().find(|(_, i)| *i == index).map(|(span, _)| self.name(*span))
+        self.blocks
+            .iter()
+            .find(|(_, i)| *i == index)
+            .map(|(span, _)| self.name(*span))
     }
 
     /// Retained heap bytes: the payload plus the two span tables, with no capacity slack.

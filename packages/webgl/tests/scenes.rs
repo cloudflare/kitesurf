@@ -30,14 +30,26 @@ fn context(width: u32, height: u32, api: GlApi, depth: bool, stencil: bool) -> G
 fn link(ctx: &mut GlContext, vs_src: &str, fs_src: &str) -> u32 {
     let vs = ctx.create_shader(gl::VERTEX_SHADER);
     ctx.shader_source(vs, vs_src);
-    assert!(ctx.compile_shader(vs), "vertex shader: {}", ctx.get_shader_info_log(vs));
+    assert!(
+        ctx.compile_shader(vs),
+        "vertex shader: {}",
+        ctx.get_shader_info_log(vs)
+    );
     let fs = ctx.create_shader(gl::FRAGMENT_SHADER);
     ctx.shader_source(fs, fs_src);
-    assert!(ctx.compile_shader(fs), "fragment shader: {}", ctx.get_shader_info_log(fs));
+    assert!(
+        ctx.compile_shader(fs),
+        "fragment shader: {}",
+        ctx.get_shader_info_log(fs)
+    );
     let program = ctx.create_program();
     ctx.attach_shader(program, vs);
     ctx.attach_shader(program, fs);
-    assert!(ctx.link_program(program), "link: {}", ctx.get_program_info_log(program));
+    assert!(
+        ctx.link_program(program),
+        "link: {}",
+        ctx.get_program_info_log(program)
+    );
     program
 }
 
@@ -54,11 +66,17 @@ fn attrib(ctx: &GlContext, program: u32, name: &str) -> u32 {
 }
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn u16_bytes(values: &[u16]) -> Vec<u8> {
-    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
 }
 
 fn upload_array_buffer(ctx: &mut GlContext, values: &[f32]) -> u32 {
@@ -95,12 +113,21 @@ impl Frame {
             let src = (height - 1 - row) * stride;
             out.copy_from_slice(&raw[src..src + stride]);
         }
-        Self { width, height, pixels }
+        Self {
+            width,
+            height,
+            pixels,
+        }
     }
 
     fn get(&self, x: usize, y: usize) -> [u8; 4] {
         let base = (y * self.width + x) * 4;
-        [self.pixels[base], self.pixels[base + 1], self.pixels[base + 2], self.pixels[base + 3]]
+        [
+            self.pixels[base],
+            self.pixels[base + 1],
+            self.pixels[base + 2],
+            self.pixels[base + 3],
+        ]
     }
 
     fn lum(&self, x: usize, y: usize) -> f32 {
@@ -263,9 +290,7 @@ const TILE_QUAD: [f32; 12] = [
     -0.5, -0.5, 0.5, -0.5, -0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5,
 ];
 
-const FULLSCREEN_UV: [f32; 12] = [
-    0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0,
-];
+const FULLSCREEN_UV: [f32; 12] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
 
 // ---------------------------------------------------------------------------------------------
 // Scene 1: Blinn-Phong lit torus (WebGL 1, ESSL 1.00)
@@ -428,7 +453,11 @@ fn scene_blinn_phong_lit_torus_3d() {
 
     let lit = render_torus(&mut ctx, program, indices.len() as i32, 0.8);
     let background = rgba8(TORUS_BACKGROUND);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "torus render reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "torus render reported a GL error"
+    );
 
     // Lit pixels cover the tube; the hole in the middle stays at the clear color.
     let center = (WIDTH as usize / 2, HEIGHT as usize / 2);
@@ -439,11 +468,17 @@ fn scene_blinn_phong_lit_torus_3d() {
         let x = center.0 as f32 + 50.0 * angle.cos();
         let y = center.1 as f32 + 50.0 * angle.sin();
         let pixel = lit.get(x as usize, y as usize);
-        assert!(differs(pixel, background, 12), "ring pixel at angle {step} is background");
+        assert!(
+            differs(pixel, background, 12),
+            "ring pixel at angle {step} is background"
+        );
     }
     for y in center.1 - 6..center.1 + 6 {
         for x in center.0 - 6..center.0 + 6 {
-            assert!(close(lit.get(x, y), background, 2), "hole pixel ({x},{y}) is covered");
+            assert!(
+                close(lit.get(x, y), background, 2),
+                "hole pixel ({x},{y}) is covered"
+            );
         }
     }
 
@@ -455,13 +490,24 @@ fn scene_blinn_phong_lit_torus_3d() {
         peak > diffuse_peak + 0.15,
         "specular peak {peak} is not above diffuse peak {diffuse_peak}"
     );
-    assert_eq!(diffuse.count_above(0.9), 0, "diffuse-only render already saturates");
+    assert_eq!(
+        diffuse.count_above(0.9),
+        0,
+        "diffuse-only render already saturates"
+    );
     assert!(lit.count_above(0.9) > 40, "specular highlight is too small");
     let dx = peak_x as f32 - center.0 as f32;
     let dy = peak_y as f32 - center.1 as f32;
     let radius = dx.hypot(dy);
-    assert!((25.0..90.0).contains(&radius), "peak at radius {radius} is off the torus ring");
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "specular pass reported a GL error");
+    assert!(
+        (25.0..90.0).contains(&radius),
+        "peak at radius {radius} is off the torus ring"
+    );
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "specular pass reported a GL error"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,7 +571,10 @@ fn scene_maplibre_stencil_and_trivial_fill() {
     let reflected = compile_and_link(STENCIL_VS, FILL_FS, GlApi::WebGl1, &[])
         .expect("compile_and_link the fill shader");
     assert!(
-        matches!(reflected.fs.reflection.trivial, Some(TrivialFragment::UniformColor { .. })),
+        matches!(
+            reflected.fs.reflection.trivial,
+            Some(TrivialFragment::UniformColor { .. })
+        ),
         "fill shader was not classified as a uniform-color trivial fragment: {:?}",
         reflected.fs.reflection.trivial
     );
@@ -563,16 +612,38 @@ fn scene_maplibre_stencil_and_trivial_fill() {
     ctx.vertex_attrib_pointer(position, 2, gl::FLOAT, false, 8, 0);
     ctx.uniform4f(uniform(&ctx, fill_program, "u_color"), 1.0, 0.0, 0.0, 1.0);
     ctx.draw_arrays(gl::TRIANGLES, 0, 6);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "stencil fill reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "stencil fill reported a GL error"
+    );
 
     let filled = Frame::from_default(&ctx);
     let red = [255, 0, 0, 255];
-    assert!(close(filled.get(128, 128), red, 1), "tile center is not filled");
-    assert!(close(filled.get(70, 128), red, 1), "tile interior near the left edge");
-    assert!(close(filled.get(186, 128), red, 1), "tile interior near the right edge");
-    assert!(close(filled.get(30, 128), rgba8(background), 1), "fill leaked left of the tile");
-    assert!(close(filled.get(226, 128), rgba8(background), 1), "fill leaked right of the tile");
-    assert!(close(filled.get(128, 30), rgba8(background), 1), "fill leaked above the tile");
+    assert!(
+        close(filled.get(128, 128), red, 1),
+        "tile center is not filled"
+    );
+    assert!(
+        close(filled.get(70, 128), red, 1),
+        "tile interior near the left edge"
+    );
+    assert!(
+        close(filled.get(186, 128), red, 1),
+        "tile interior near the right edge"
+    );
+    assert!(
+        close(filled.get(30, 128), rgba8(background), 1),
+        "fill leaked left of the tile"
+    );
+    assert!(
+        close(filled.get(226, 128), rgba8(background), 1),
+        "fill leaked right of the tile"
+    );
+    assert!(
+        close(filled.get(128, 30), rgba8(background), 1),
+        "fill leaked above the tile"
+    );
 
     // Pass 3: alpha-blended 4x4 sprite over the tile, still stencil-clipped.
     let texture = ctx.create_texture();
@@ -592,21 +663,41 @@ fn scene_maplibre_stencil_and_trivial_fill() {
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "sprite texture setup reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "sprite texture setup reported a GL error"
+    );
 
     ctx.use_program(sprite_program);
     ctx.uniform1i(uniform(&ctx, sprite_program, "u_tex"), 0);
     ctx.enable(gl::BLEND);
     ctx.blend_func(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
     ctx.draw_arrays(gl::TRIANGLES, 0, 6);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "sprite pass reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "sprite pass reported a GL error"
+    );
 
     let blended = Frame::from_default(&ctx);
     let expected = [127, 0, 128, 191];
-    assert!(close(blended.get(128, 128), expected, 2), "center sprite blend");
-    assert!(close(blended.get(100, 160), expected, 2), "lower-left sprite blend");
-    assert!(close(blended.get(30, 128), rgba8(background), 1), "sprite leaked outside the tile");
-    assert!(close(blended.get(128, 226), rgba8(background), 1), "sprite leaked below the tile");
+    assert!(
+        close(blended.get(128, 128), expected, 2),
+        "center sprite blend"
+    );
+    assert!(
+        close(blended.get(100, 160), expected, 2),
+        "lower-left sprite blend"
+    );
+    assert!(
+        close(blended.get(30, 128), rgba8(background), 1),
+        "sprite leaked outside the tile"
+    );
+    assert!(
+        close(blended.get(128, 226), rgba8(background), 1),
+        "sprite leaked below the tile"
+    );
     assert!(
         differs(blended.get(128, 128), filled.get(128, 128), 20),
         "sprite did not change the tile"
@@ -693,7 +784,12 @@ fn scene_webgl2_instanced_ubo_derivatives_fbo_blit() {
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
     let depth_buffer = ctx.create_renderbuffer();
     ctx.bind_renderbuffer(gl::RENDERBUFFER, depth_buffer);
-    ctx.renderbuffer_storage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT16, SIZE as i32, SIZE as i32);
+    ctx.renderbuffer_storage(
+        gl::RENDERBUFFER,
+        gl::DEPTH_COMPONENT16,
+        SIZE as i32,
+        SIZE as i32,
+    );
     let framebuffer = ctx.create_framebuffer();
     ctx.bind_framebuffer(gl::FRAMEBUFFER, framebuffer);
     ctx.framebuffer_texture_2d(
@@ -751,7 +847,11 @@ fn scene_webgl2_instanced_ubo_derivatives_fbo_blit() {
     ctx.clear_color(0.0, 0.0, 0.0, 1.0);
     ctx.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
     ctx.draw_arrays_instanced(gl::TRIANGLES, 0, 3, 4);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "instanced draw reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "instanced draw reported a GL error"
+    );
 
     // Faceted normal from cross(dFdx, dFdy) of a plane z = x/2: n.z = 1/sqrt(1.25).
     let shade = 0.25 + 0.75 * (1.0 / 1.25f32.sqrt());
@@ -766,10 +866,16 @@ fn scene_webgl2_instanced_ubo_derivatives_fbo_blit() {
     let offscreen = Frame::read(&mut ctx, SIDE, SIDE);
     for ((x, y), expected) in quadrants {
         let pixel = offscreen.get(x, y);
-        assert!(close(pixel, expected, 6), "quadrant ({x},{y}) = {pixel:?}, want {expected:?}");
+        assert!(
+            close(pixel, expected, 6),
+            "quadrant ({x},{y}) = {pixel:?}, want {expected:?}"
+        );
     }
     // Outside the instanced triangles the target keeps its clear color.
-    assert!(close(offscreen.get(2, 2), [0, 0, 0, 255], 1), "offscreen clear color");
+    assert!(
+        close(offscreen.get(2, 2), [0, 0, 0, 255], 1),
+        "offscreen clear color"
+    );
 
     // Blit the FBO into the default framebuffer and require an exact copy.
     ctx.bind_framebuffer(gl::READ_FRAMEBUFFER, framebuffer);
@@ -812,7 +918,11 @@ fn scene_webgl2_instanced_ubo_derivatives_fbo_blit() {
     ctx.uniform1i(uniform(&ctx, sample_program, "u_src"), 0);
     ctx.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
     ctx.draw_arrays(gl::TRIANGLES, 0, 6);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "texture sample pass reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "texture sample pass reported a GL error"
+    );
 
     let sampled = Frame::from_default(&ctx);
     for ((x, y), _) in quadrants {
@@ -912,8 +1022,16 @@ fn scene_cubemap_and_mipmapped_floor() {
             Some(&texels),
         );
     }
-    ctx.tex_parameteri(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
-    ctx.tex_parameteri(gl::TEXTURE_CUBE_MAP, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+    ctx.tex_parameteri(
+        gl::TEXTURE_CUBE_MAP,
+        gl::TEXTURE_MIN_FILTER,
+        gl::LINEAR as i32,
+    );
+    ctx.tex_parameteri(
+        gl::TEXTURE_CUBE_MAP,
+        gl::TEXTURE_MAG_FILTER,
+        gl::LINEAR as i32,
+    );
 
     let sky_program = link(&mut ctx, SKY_VS, SKY_FS);
     ctx.use_program(sky_program);
@@ -929,22 +1047,48 @@ fn scene_cubemap_and_mipmapped_floor() {
     let dir_z = uniform(&ctx, sky_program, "u_dir_z");
     ctx.uniform1f(dir_z, 1.0);
     ctx.draw_arrays(gl::TRIANGLES, 0, 6);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "cube-map pass reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "cube-map pass reported a GL error"
+    );
     let front = Frame::from_default(&ctx);
     let faces = cube_face_colors();
-    assert!(close(front.get(128, 128), faces[4], 1), "center should sample +Z blue");
-    assert!(close(front.get(230, 128), faces[0], 1), "right should sample +X red");
-    assert!(close(front.get(26, 128), faces[1], 1), "left should sample -X cyan");
-    assert!(close(front.get(128, 20), faces[2], 1), "top should sample +Y green");
-    assert!(close(front.get(128, 236), faces[3], 1), "bottom should sample -Y magenta");
+    assert!(
+        close(front.get(128, 128), faces[4], 1),
+        "center should sample +Z blue"
+    );
+    assert!(
+        close(front.get(230, 128), faces[0], 1),
+        "right should sample +X red"
+    );
+    assert!(
+        close(front.get(26, 128), faces[1], 1),
+        "left should sample -X cyan"
+    );
+    assert!(
+        close(front.get(128, 20), faces[2], 1),
+        "top should sample +Y green"
+    );
+    assert!(
+        close(front.get(128, 236), faces[3], 1),
+        "bottom should sample -Y magenta"
+    );
 
     // Flip the view direction to reach the -Z face, which is otherwise behind the camera.
     ctx.clear(gl::COLOR_BUFFER_BIT);
     ctx.uniform1f(dir_z, -1.0);
     ctx.draw_arrays(gl::TRIANGLES, 0, 6);
     let back = Frame::from_default(&ctx);
-    assert!(close(back.get(128, 128), faces[5], 1), "center should sample -Z yellow");
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "back-facing cube pass reported a GL error");
+    assert!(
+        close(back.get(128, 128), faces[5], 1),
+        "center should sample -Z yellow"
+    );
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "back-facing cube pass reported a GL error"
+    );
 
     // Mipmapped checkerboard floor: sharp near the viewer, averaged far away.
     let floor = ctx.create_texture();
@@ -963,7 +1107,11 @@ fn scene_cubemap_and_mipmapped_floor() {
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::REPEAT as i32);
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::REPEAT as i32);
     ctx.generate_mipmap(gl::TEXTURE_2D);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "mipmap generation reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "mipmap generation reported a GL error"
+    );
 
     let floor_program = link(&mut ctx, FLOOR_VS, FLOOR_FS);
     ctx.use_program(floor_program);
@@ -984,7 +1132,11 @@ fn scene_cubemap_and_mipmapped_floor() {
     let view = translation(0.0, -1.2, 0.0);
     let projection = perspective(60f32.to_radians(), 1.0, 0.5, 200.0);
     let view_proj = mat4_mul(&projection, &view);
-    ctx.uniform_matrix4fv(uniform(&ctx, floor_program, "u_view_proj"), false, &view_proj);
+    ctx.uniform_matrix4fv(
+        uniform(&ctx, floor_program, "u_view_proj"),
+        false,
+        &view_proj,
+    );
     ctx.uniform1i(uniform(&ctx, floor_program, "u_floor"), 0);
 
     let draw_floor = |ctx: &mut GlContext| -> Frame {
@@ -993,19 +1145,37 @@ fn scene_cubemap_and_mipmapped_floor() {
         Frame::from_default(ctx)
     };
 
-    ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR_MIPMAP_LINEAR as i32);
+    ctx.tex_parameteri(
+        gl::TEXTURE_2D,
+        gl::TEXTURE_MIN_FILTER,
+        gl::LINEAR_MIPMAP_LINEAR as i32,
+    );
     let mipmapped = draw_floor(&mut ctx);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "mipmapped floor reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "mipmapped floor reported a GL error"
+    );
 
     ctx.tex_parameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
     let aliased = draw_floor(&mut ctx);
-    assert_eq!(ctx.get_error(), gl::NO_ERROR, "unmipmapped floor reported a GL error");
+    assert_eq!(
+        ctx.get_error(),
+        gl::NO_ERROR,
+        "unmipmapped floor reported a GL error"
+    );
 
     // Rows just below the far edge are minified into mip 1+, so they average to mid grey.
     let (far_min, far_max) = mipmapped.band(100, 156, 136, 150);
     let (alias_min, alias_max) = aliased.band(100, 156, 136, 150);
-    assert!(far_max - far_min < 0.2, "distant mipmapped rows still alias: {far_min}..{far_max}");
-    assert!((far_min - 0.5).abs() < 0.12, "distant rows are not mid grey: {far_min}..{far_max}");
+    assert!(
+        far_max - far_min < 0.2,
+        "distant mipmapped rows still alias: {far_min}..{far_max}"
+    );
+    assert!(
+        (far_min - 0.5).abs() < 0.12,
+        "distant rows are not mid grey: {far_min}..{far_max}"
+    );
     assert!(
         alias_max - alias_min > 0.5,
         "unmipmapped distant rows should alias, got {alias_min}..{alias_max}"
@@ -1013,7 +1183,16 @@ fn scene_cubemap_and_mipmapped_floor() {
 
     // Rows near the bottom magnify the texture, so the checkerboard stays sharp.
     let (near_min, near_max) = mipmapped.band(100, 156, 200, 250);
-    assert!(near_max - near_min > 0.5, "near rows lost the checkerboard: {near_min}..{near_max}");
-    assert!(near_min < 0.2, "near rows are missing the dark checks: {near_min}..{near_max}");
-    assert!(near_max > 0.8, "near rows are missing the light checks: {near_min}..{near_max}");
+    assert!(
+        near_max - near_min > 0.5,
+        "near rows lost the checkerboard: {near_min}..{near_max}"
+    );
+    assert!(
+        near_min < 0.2,
+        "near rows are missing the dark checks: {near_min}..{near_max}"
+    );
+    assert!(
+        near_max > 0.8,
+        "near rows are missing the light checks: {near_min}..{near_max}"
+    );
 }
