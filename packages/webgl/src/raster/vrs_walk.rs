@@ -1,0 +1,740 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+
+impl<'a> Raster<'a> {
+    /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
+    /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vrs_eval_superquad_covered<const LEQUAL: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        sx: i32,
+        sy: i32,
+        lane_count: usize,
+    ) -> bool {
+        let bias = tri.depth_bias;
+        let q = self.batch.vrs_quads;
+        let mut any_ok = false;
+        let ea0 = self.consts.ea[0];
+        let ea2 = self.consts.ea[2];
+        let inv_area = self.consts.inv_area;
+        let zc = self.consts.zc;
+        let xs_l = quad_xs(sx, &self.zless);
+        let xs_r = quad_xs(sx + 2, &self.zless);
+        let ys_t = quad_ys(sy, &self.zless);
+        let ys_b = quad_ys(sy + 2, &self.zless);
+        let eb0 = self.consts.eb[0];
+        let ec0 = self.consts.ec[0];
+        let row0_t = eb0.mul(ys_t).add(ec0);
+        let row0_b = eb0.mul(ys_b).add(ec0);
+        let eb2 = self.consts.eb[2];
+        let ec2 = self.consts.ec[2];
+        let row2_t = eb2.mul(ys_t).add(ec2);
+        let row2_b = eb2.mul(ys_b).add(ec2);
+        for lane in 0..lane_count {
+            let odd_x = lane & 1 != 0;
+            let bot_y = lane & 2 != 0;
+            let qx = sx + ((lane as i32 & 1) << 1);
+            let qy = sy + ((lane as i32 >> 1) << 1);
+            let xs = if odd_x { xs_r } else { xs_l };
+            let ey0 = if bot_y { row0_b } else { row0_t };
+            let ey2 = if bot_y { row2_b } else { row2_t };
+            let e0 = xs.mul(ea0).add(ey0);
+            let e2 = xs.mul(ea2).add(ey2);
+            let w2 = e0.mul(inv_area);
+            let w1 = e2.mul(inv_area);
+            let w1s = w1.to_f32s();
+            let c1c = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
+            let w2s = w2.to_f32s();
+            let c2c = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
+            let z = interp_depth_lane(&zc, w1, w2, bias);
+            let at = (q + lane) & (VRS_QUADS - 1);
+            self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
+            self.batch.vrs_depth[at] = z;
+            let zl = sanitize_depth_lane(z);
+            let cur = self.load_depth_quad_interior(qx, qy);
+            let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+            let ok_bits = pass.bitmask();
+            self.batch.vrs_mask[at] = 0x0F | ((ok_bits as u16 & 0xFF) << 8);
+            if ok_bits != 0 {
+                self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+                any_ok = true;
+            }
+            self.batch.vrs_c1[lane] = c1c;
+            self.batch.vrs_c2[lane] = c2c;
+        }
+        any_ok
+    }
+
+    /// Evaluates the four 2x2 sub-quads of one 4x4 super-quad into its VRS batch slots.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vrs_eval_superquad<const LEQUAL: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        sx: i32,
+        sy: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        flags: u32,
+        lane_count: usize,
+    ) -> bool {
+        // Bit 0 covered, bit 1 needs_z, bit 2 has_pixel_test, bit 3 simd_z, bit 5 front,
+        // bit 6 interior (every sub-quad lies inside the clipped box).
+        let covered = flags & 1 != 0;
+        let needs_z = flags & 2 != 0;
+        let has_pixel_test = flags & 4 != 0;
+        let simd_z = flags & 8 != 0;
+        let front = flags & 32 != 0;
+        let interior = flags & 64 != 0;
+        let bias = tri.depth_bias;
+        let q = self.batch.vrs_quads;
+        let scalar_test = has_pixel_test && !simd_z;
+        let mut any_ok = false;
+        let ea0 = self.consts.ea[0];
+        let ea2 = self.consts.ea[2];
+        let eb0 = self.consts.eb[0];
+        let eb2 = self.consts.eb[2];
+        let ec0 = self.consts.ec[0];
+        let ec2 = self.consts.ec[2];
+        let inv_area = self.consts.inv_area;
+        for lane in 0..lane_count {
+            let qx = sx + ((lane as i32 & 1) << 1);
+            let qy = sy + ((lane as i32 >> 1) << 1);
+            #[cfg(test)]
+            {
+                self.vrs_sub_quads += 1;
+            }
+            let xs = quad_xs(qx, &self.zless);
+            let ys = quad_ys(qy, &self.zless);
+            let e0 = xs.mul(ea0).add(eb0.mul(ys).add(ec0));
+            let e2 = xs.mul(ea2).add(eb2.mul(ys).add(ec2));
+            let mut cov_bits = if covered {
+                0xF
+            } else {
+                let e1 = xs
+                    .mul(self.consts.ea[1])
+                    .add(self.consts.eb[1].mul(ys).add(self.consts.ec[1]));
+                e0.ge(self.consts.eth[0])
+                    .and(e1.ge(self.consts.eth[1]))
+                    .and(e2.ge(self.consts.eth[2]))
+                    .bitmask()
+            };
+            if cov_bits != 0 && !interior {
+                if qx < x0 {
+                    cov_bits &= !0b0101;
+                }
+                if qx + 1 >= x1 {
+                    cov_bits &= !0b1010;
+                }
+                if qy < y0 {
+                    cov_bits &= !0b0011;
+                }
+                if qy + 1 >= y1 {
+                    cov_bits &= !0b1100;
+                }
+            }
+            // Helper lanes (`cov_bits == 0`) keep the quad centre so the coarse derivative stencil
+            // stays affine; partially covered quads sample a covered pixel to avoid extrapolating
+            // curved normals outside thin triangles.
+            let w2 = e0.mul(inv_area);
+            let w1 = e2.mul(inv_area);
+            let w1s = w1.to_f32s();
+            let w2s = w2.to_f32s();
+            let (c1c, c2c) = if cov_bits == 0xF || cov_bits == 0 {
+                (
+                    (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
+                    (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
+                )
+            } else {
+                match (cov_bits.trailing_zeros() as usize) & 3 {
+                    0 => (w1s[0], w2s[0]),
+                    1 => (w1s[1], w2s[1]),
+                    2 => (w1s[2], w2s[2]),
+                    _ => (w1s[3], w2s[3]),
+                }
+            };
+            let z = if needs_z {
+                interp_depth_lane(&self.consts.zc, w1, w2, bias)
+            } else {
+                Lane4::zero()
+            };
+            let at = (q + lane) & (VRS_QUADS - 1);
+            self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
+            self.batch.vrs_depth[at] = z;
+            let ok_bits = if !scalar_test && cov_bits != 0 && has_pixel_test {
+                let zl = sanitize_depth_lane(z);
+                let cur = self.load_depth_quad(qx, qy);
+                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                cov_bits & pass.bitmask()
+            } else {
+                cov_bits
+            };
+            self.batch.vrs_mask[at] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
+            if ok_bits != 0 {
+                self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+            }
+            if !scalar_test && ok_bits != 0 {
+                any_ok = true;
+            }
+            self.batch.vrs_c1[lane] = c1c;
+            self.batch.vrs_c2[lane] = c2c;
+        }
+        if scalar_test {
+            any_ok |= self.vrs_sub_scalar_tests(q, lane_count, front);
+        }
+        any_ok
+    }
+
+    /// Scalar early-Z pass over a coarse-VRS group when SIMD depth cannot run.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn vrs_sub_scalar_tests(
+        &mut self,
+        q: usize,
+        lane_count: usize,
+        front: bool,
+    ) -> bool {
+        let mut any_ok = false;
+        for lane in 0..lane_count {
+            let at = (q + lane) & (VRS_QUADS - 1);
+            let pair = self.batch.vrs_mask[at];
+            let cov = u32::from(pair & 0xFF);
+            let ok = if cov != 0 {
+                let [qx, qy] = unpack_vrs_origin(self.batch.vrs_pos[at]);
+                let zs = self.batch.vrs_depth[at].to_f32s();
+                self.vrs_sub_scalar_test(qx, qy, cov, zs[0], zs[1], zs[2], zs[3], front)
+            } else {
+                0
+            };
+            self.batch.vrs_mask[at] = (pair & 0xFF) | ((ok as u16 & 0xFF) << 8);
+            if ok != 0 {
+                any_ok = true;
+            }
+        }
+        any_ok
+    }
+
+    /// True when any queued VRS quad starts at one of a 4x4 super-quad's four sub-quad origins.
+    #[inline(always)]
+    pub(super) fn vrs_has_superquad(&self, sx: i32, sy: i32) -> bool {
+        let queued = self.batch.vrs_quads.min(VRS_QUADS);
+        let (sx1, sy1) = (sx + 2, sy + 2);
+        self.batch.vrs_pos[..queued].iter().any(|&p| {
+            let [x, y] = unpack_vrs_origin(p);
+            (x == sx || x == sx1) && (y == sy || y == sy1)
+        })
+    }
+
+    /// Coarse VRS coverage: walks 4x4 super-quads, runs full-resolution edges and early-Z on
+    /// the four 2x2 sub-quads, and pushes all four centres into one `Lane4` group so an
+    /// implicit texture LOD sees 2-pixel lane spacing. Empty super-quads are skipped whole.
+    #[inline(never)]
+    pub(super) fn tile_tri_vrs_coarse(&mut self, tri: &PreparedTri, tile: Rect) {
+        self.begin_tri();
+        let x0 = tri.min[0].max(tile.x);
+        let x1 = tri.max[0].min(tile.x + tile.w);
+        let y0 = tri.min[1].max(tile.y);
+        let y1 = tri.max[1].min(tile.y + tile.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let front = tri.front_facing;
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let needs_z =
+            self.ctx.needs_depth || self.ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
+        let has_pixel_test = self.ctx.has_pixel_test;
+        let simd_z = self.cache.is_some()
+            && self.ctx.has_depth
+            && self.ctx.state.depth.test_enabled
+            && !self.ctx.state.stencil.enabled
+            && matches!(
+                self.ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            );
+        let lequal = self.lequal;
+        // A box whose four corner samples all pass every fill rule needs no per-sub-quad
+        // edge compare: coverage is the bounds mask alone.
+        let edges = tri.edges();
+        self.consts.ea = [
+            Lane4::splat_f32(edges[0].a),
+            Lane4::splat_f32(edges[1].a),
+            Lane4::splat_f32(edges[2].a),
+        ];
+        self.consts.eb = [
+            Lane4::splat_f32(edges[0].b),
+            Lane4::splat_f32(edges[1].b),
+            Lane4::splat_f32(edges[2].b),
+        ];
+        self.consts.ec = [
+            Lane4::splat_f32(edges[0].c),
+            Lane4::splat_f32(edges[1].c),
+            Lane4::splat_f32(edges[2].c),
+        ];
+        self.consts.eth = edge_thresholds(&edges);
+        self.consts.zc = tri_lane(tri.z);
+        self.consts.inv_area = Lane4::splat_f32(tri.inv_area);
+        let covered = box_interior(tri, x0, y0, x1, y1);
+        let flags = u32::from(covered)
+            | (u32::from(needs_z) << 1)
+            | (u32::from(has_pixel_test) << 2)
+            | (u32::from(simd_z) << 3)
+            | (u32::from(front) << 5);
+        // A covered, untested, affine draw needs no sub-quad edge or weight math: the
+        // varying value is a plane in the super-quad centre coordinates.
+        let direct_affine = covered && !needs_z && !has_pixel_test && tri.inv_inv_w > 0.0;
+        #[cfg(test)]
+        let direct_affine = direct_affine && !self.force_vrs_generic;
+        if direct_affine {
+            if self.batch.vrs_quads > 0 || self.batch.multi_tri {
+                self.flush();
+            }
+            if stride != 0 {
+                let scale = tri.inv_area * tri.inv_inv_w;
+                let Batch {
+                    affine_base,
+                    affine_dx,
+                    affine_dy,
+                    ..
+                } = &mut *self.batch;
+                for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
+                    let [a, d1, d2] = v else { continue };
+                    let s1 = *d1 * scale;
+                    let s2 = *d2 * scale;
+                    affine_dx[i] = s1 * edges[2].a + s2 * edges[0].a;
+                    affine_dy[i] = s1 * edges[2].b + s2 * edges[0].b;
+                    affine_base[i] = *a + s1 * edges[2].c + s2 * edges[0].c;
+                }
+            }
+        }
+        // Runtime-derived 4 keeps the sub-quad loop rolled instead of unrolling.
+        let lane_count = 4usize.min(self.ctx.vary_stride.wrapping_add(4));
+        let skip_blocks = self.hiz_skip_mask_any(tri);
+        let mut sy = y0 & !3;
+        while sy < y1 {
+            if direct_affine && stride != 0 {
+                let y_top = sy as f32 + 1.0;
+                let y_bot = sy as f32 + 3.0;
+                let Batch {
+                    affine_row,
+                    affine_base,
+                    affine_dy,
+                    ..
+                } = &mut *self.batch;
+                for i in 0..stride {
+                    let top = affine_base[i] + affine_dy[i] * y_top;
+                    let bot = affine_base[i] + affine_dy[i] * y_bot;
+                    affine_row[i] = Lane4::from_f32s(top, top, bot, bot);
+                }
+            }
+            let mut sx = x0 & !3;
+            while sx < x1 {
+                // An 8x8 block holds four super-quads, and a 4-pixel-aligned super-quad lies
+                // inside one block, so a rejected block skips the whole group.
+                if skip_blocks != 0 {
+                    let lx = sx - tile.x;
+                    let ly = sy - tile.y;
+                    if lx >= 0
+                        && ly >= 0
+                        && (lx & 3) == 0
+                        && (ly & 3) == 0
+                        && skip_blocks & (1 << hiz_block(sx, sy, tile)) != 0
+                    {
+                        #[cfg(test)]
+                        if let Some(cache) = self.cache.as_mut() {
+                            cache.hiz_skips += 1;
+                        }
+                        sx += 4;
+                        continue;
+                    }
+                }
+                // The four sub-quads must share one `Lane4`, so flush before starting a group
+                // when order or front-facing changed rather than between its lanes.
+                let pending = self.batch.vrs_quads;
+                if pending > 0
+                    && (pending + 4 > VRS_QUADS
+                        || front != self.batch.front
+                        || (self.batch.multi_tri && self.vrs_has_superquad(sx, sy)))
+                {
+                    self.flush();
+                }
+                let interior = sx >= x0 && sx + 4 <= x1 && sy >= y0 && sy + 4 <= y1;
+                if direct_affine && interior {
+                    let mut q = self.batch.vrs_quads;
+                    if q + 4 > VRS_QUADS {
+                        self.flush();
+                        q = 0;
+                    }
+                    if q == 0 {
+                        self.batch.front = front;
+                    }
+                    let slot = (q >> 2) & QUAD_MASK;
+                    let xs_centers = Lane4::from_f32s(
+                        (sx + 1) as f32,
+                        (sx + 3) as f32,
+                        (sx + 1) as f32,
+                        (sx + 3) as f32,
+                    );
+                    {
+                        let Batch {
+                            fs_in,
+                            vrs_pos,
+                            vrs_mask,
+                            affine_row,
+                            affine_dx,
+                            cov,
+                            early_ok,
+                            ..
+                        } = &mut *self.batch;
+                        for lane in 0..4 {
+                            let qx = sx + ((lane as i32 & 1) << 1);
+                            let qy = sy + ((lane as i32 >> 1) << 1);
+                            let at = (q + lane) & (VRS_QUADS - 1);
+                            vrs_pos[at] = pack_vrs_origin(qx, qy);
+                            vrs_mask[at] = 0x0F0F;
+                        }
+                        let bits = 0xFu32 << q;
+                        *cov |= bits;
+                        *early_ok |= bits;
+                        if stride != 0 {
+                            for i in 0..stride {
+                                let dx = Lane4::splat_f32(affine_dx[i]);
+                                let row_base = affine_row[i];
+                                let Some(out) = fs_in.get_mut(i) else {
+                                    continue;
+                                };
+                                out.0[slot] = row_base.add(dx.mul(xs_centers));
+                            }
+                        }
+                    }
+                    self.batch.vrs_quads = q + 4;
+                    self.batch.vrs_rows |=
+                        quad_row_mask(sy, tile.y, 0xF) | quad_row_mask(sy + 2, tile.y, 0xF);
+                    #[cfg(test)]
+                    {
+                        self.vrs_quads_pushed += 4;
+                        self.vrs_sub_quads += lane_count;
+                        self.direct_affine_quads += 4;
+                    }
+                    if self.batch.vrs_quads == VRS_QUADS {
+                        self.flush();
+                    }
+                    sx += 4;
+                    continue;
+                }
+                let flags = flags | (u32::from(interior) << 6);
+                let code = usize::from(lequal);
+                let any_ok = if covered && interior && needs_z && has_pixel_test && simd_z {
+                    VRS_EVAL_COVERED[code](self, tri, sx, sy, lane_count)
+                } else {
+                    VRS_EVAL[code](self, tri, sx, sy, x0, y0, x1, y1, flags, lane_count)
+                };
+                if !any_ok {
+                    sx += 4;
+                    continue;
+                }
+                let bc1 = Lane4::from_f32s(
+                    self.batch.vrs_c1[0],
+                    self.batch.vrs_c1[1],
+                    self.batch.vrs_c1[2],
+                    self.batch.vrs_c1[3],
+                );
+                let bc2 = Lane4::from_f32s(
+                    self.batch.vrs_c2[0],
+                    self.batch.vrs_c2[1],
+                    self.batch.vrs_c2[2],
+                    self.batch.vrs_c2[3],
+                );
+                self.push_vrs_group(tri, bc1, bc2, src);
+                sx += 4;
+            }
+            sy += 4;
+        }
+    }
+
+    /// Scalar early-Z fallback for one coarse-VRS sub-quad when SIMD depth cannot run.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vrs_sub_scalar_test(
+        &mut self,
+        qx: i32,
+        qy: i32,
+        cov_bits: u32,
+        z0: f32,
+        z1: f32,
+        z2: f32,
+        z3: f32,
+        front: bool,
+    ) -> u32 {
+        let mut ok_bits = 0u32;
+        if cov_bits & 1 != 0 && self.test_px_cache(qx, qy, sanitize_depth(z0), front) {
+            ok_bits |= 1;
+        }
+        if cov_bits & 2 != 0 && self.test_px_cache(qx + 1, qy, sanitize_depth(z1), front) {
+            ok_bits |= 2;
+        }
+        if cov_bits & 4 != 0 && self.test_px_cache(qx, qy + 1, sanitize_depth(z2), front) {
+            ok_bits |= 4;
+        }
+        if cov_bits & 8 != 0 && self.test_px_cache(qx + 1, qy + 1, sanitize_depth(z3), front) {
+            ok_bits |= 8;
+        }
+        ok_bits
+    }
+
+    /// Flushes staged 2x2 VRS quads into their shared `Lane4` slot with one vector
+    /// interpolation per varying and one reciprocal divide. Partial slots preserve lanes
+    /// written by an earlier triangle.
+    #[inline(never)]
+    pub(super) fn finish_vrs_stage(&mut self, tri: &PreparedTri, src: &[f32]) {
+        let len = self.batch.vrs_stage_len;
+        if len == 0 {
+            return;
+        }
+        let start = self.batch.vrs_stage_start;
+        let slot = (start >> 2) & QUAD_MASK;
+        let lo = start & 3;
+        let hi = lo + len;
+        let c1 = self.batch.vrs_stage_c1;
+        let c2 = self.batch.vrs_stage_c2;
+        let bc1 = Lane4::from_f32s(c1[0], c1[1], c1[2], c1[3]);
+        let bc2 = Lane4::from_f32s(c2[0], c2[1], c2[2], c2[3]);
+        let inv_inv_w_const = tri.inv_inv_w;
+        let fast = if inv_inv_w_const > 0.0 {
+            let inf = Lane4::splat_f32(f32::INFINITY);
+            if bc1.add(bc2).abs().lt(inf).mask_all() {
+                let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
+                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (pw1, pw2) = match fast {
+            Some(pair) => pair,
+            None => {
+                let iw = tri.inv_w;
+                let raw_inv_w = Lane4::splat_f32(iw[0])
+                    .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
+                    .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
+                // Non-positive reciprocals clamp, while NaN keeps its lane as the scalar check
+                // did.
+                let inv_w = Lane4::select(
+                    raw_inv_w.le(Lane4::zero()),
+                    Lane4::splat_f32(f32::MIN_POSITIVE),
+                    raw_inv_w,
+                );
+                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+            }
+        };
+        let zt = tri.z;
+        let depth = Lane4::splat_f32(zt[0])
+            .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
+            .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
+            .add(Lane4::splat_f32(tri.depth_bias));
+        self.batch.vrs_stage_len = 0;
+        if lo == 0 && len == 4 {
+            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+                let [a, d1, d2] = v else { continue };
+                out.0[slot] = Lane4::splat_f32(*a)
+                    .add(Lane4::splat_f32(*d1).mul(pw1))
+                    .add(Lane4::splat_f32(*d2).mul(pw2));
+            }
+            self.batch.depth[slot] = depth;
+            return;
+        }
+        let keep = Lane4::mask_from_bools([
+            lo == 0 && hi > 0,
+            lo <= 1 && hi > 1,
+            lo <= 2 && hi > 2,
+            lo <= 3 && hi > 3,
+        ]);
+        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+            let [a, d1, d2] = v else { continue };
+            let val = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
+            out.0[slot] = Lane4::select(keep, val, out.0[slot]);
+        }
+        self.batch.depth[slot] = Lane4::select(keep, depth, self.batch.depth[slot]);
+    }
+
+    /// Flushes any staged 2x2 VRS quads for `tri` from the draw's varying arena.
+    #[inline(always)]
+    pub(super) fn finish_staged_vrs(&mut self, tri: &PreparedTri) {
+        if self.batch.vrs_stage_len == 0 {
+            return;
+        }
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        if let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) {
+            self.finish_vrs_stage(tri, src);
+        }
+    }
+
+    /// Queues one 2x2 quad as a single centre sample in lane `q` of the 16-lane VRS batch.
+    /// Coverage and depth stay full resolution: the four pixels and their own depths are
+    /// recorded so the flush writes each one after the shader broadcasts the centre colour.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_vrs_quad(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        cov_bits: u32,
+        ok_bits: u32,
+        w1: Lane4,
+        w2: Lane4,
+        z: Lane4,
+        src: &[f32],
+    ) {
+        let q = self.batch.vrs_quads;
+        debug_assert_eq!(
+            self.batch.quads, 0,
+            "a VRS batch must not hold per-quad slots"
+        );
+        if q == 0 {
+            self.batch.front = tri.front_facing;
+        }
+        if q >= VRS_QUADS {
+            return;
+        }
+        let lane = q & 3;
+        debug_assert!(
+            self.batch.vrs_stage_len == 0
+                || (self.batch.vrs_stage_start & 3) + self.batch.vrs_stage_len == lane,
+            "staged VRS lanes must stay aligned"
+        );
+        if self.batch.vrs_stage_len == 0 {
+            self.batch.vrs_stage_start = q;
+        }
+        // Full-visibility quads shade at the centre; partial quads pick a visible pixel so thin
+        // curved triangles do not extrapolate normals outside the triangle into specular spikes.
+        let w1s = w1.to_f32s();
+        let w2s = w2.to_f32s();
+        let (c1, c2) = if ok_bits == 0xF {
+            (
+                (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
+                (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
+            )
+        } else {
+            match (ok_bits.trailing_zeros() as usize) & 3 {
+                0 => (w1s[0], w2s[0]),
+                1 => (w1s[1], w2s[1]),
+                2 => (w1s[2], w2s[2]),
+                _ => (w1s[3], w2s[3]),
+            }
+        };
+        self.batch.vrs_stage_c1[lane] = c1;
+        self.batch.vrs_stage_c2[lane] = c2;
+        self.batch.vrs_stage_len += 1;
+        // `gl_FragCoord` is excluded by the VRS gate, so no per-quad builtin needs packing.
+        self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
+        self.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
+        self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+        if self.flush_write_depth {
+            self.batch.vrs_depth[q] = z;
+        }
+        self.batch.cov |= 1 << q;
+        let next = q + 1;
+        self.batch.vrs_quads = next;
+        #[cfg(test)]
+        {
+            self.vrs_quads_pushed += 1;
+        }
+        if lane == 3 {
+            self.finish_vrs_stage(tri, src);
+        }
+        if next == VRS_QUADS {
+            self.flush();
+        }
+    }
+
+    /// Queues one whole 4x4 super-quad as a single `Lane4` group, interpolating all four
+    /// centres with one vector expression per varying instead of four scalar lane writes.
+    #[inline(never)]
+    pub(super) fn push_vrs_group(
+        &mut self,
+        tri: &PreparedTri,
+        bc1: Lane4,
+        bc2: Lane4,
+        src: &[f32],
+    ) {
+        let q = self.batch.vrs_quads;
+        debug_assert_eq!(
+            self.batch.quads, 0,
+            "a VRS batch must not hold per-quad slots"
+        );
+        if q + 4 > VRS_QUADS {
+            return;
+        }
+        if q == 0 {
+            self.batch.front = tri.front_facing;
+        }
+        let slot = (q >> 2) & QUAD_MASK;
+        let inv_inv_w_const = tri.inv_inv_w;
+        let fast = if inv_inv_w_const > 0.0 {
+            let inf = Lane4::splat_f32(f32::INFINITY);
+            if bc1.add(bc2).abs().lt(inf).mask_all() {
+                let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
+                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (pw1, pw2) = match fast {
+            Some(pair) => pair,
+            None => {
+                let iw = tri.inv_w;
+                let raw_inv_w = Lane4::splat_f32(iw[0])
+                    .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
+                    .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
+                // A non-positive reciprocal is clamped, while NaN keeps its own lane, as the
+                // scalar `if inv_w <= 0.0` did.
+                let inv_w = Lane4::select(
+                    raw_inv_w.le(Lane4::zero()),
+                    Lane4::splat_f32(f32::MIN_POSITIVE),
+                    raw_inv_w,
+                );
+                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
+            }
+        };
+        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
+            let [a, d1, d2] = v else { continue };
+            out.0[slot] = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
+        }
+        let zt = tri.z;
+        self.batch.depth[slot] = Lane4::splat_f32(zt[0])
+            .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
+            .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
+            .add(Lane4::splat_f32(tri.depth_bias));
+        self.batch.cov |= 0xF << (slot * 4);
+        self.batch.early_ok |= 0xF << (slot * 4);
+        self.batch.vrs_quads = q + 4;
+        #[cfg(test)]
+        {
+            self.vrs_quads_pushed += 4;
+        }
+        if self.batch.vrs_quads == VRS_QUADS {
+            self.flush();
+        }
+    }
+}

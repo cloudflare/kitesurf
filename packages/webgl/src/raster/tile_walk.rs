@@ -1,0 +1,1169 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+use super::*;
+
+/// The arena stores one interleaved `(v0, (v1-v0)*iw1, (v2-v0)*iw2)` triple per varying
+/// slot, so a quad reads three adjacent floats and needs two weights, not three.
+#[inline(always)]
+pub(super) fn vary_triple(vary: &[f32], base: usize, slot: usize) -> (f32, f32, f32) {
+    let at = base + 3 * slot;
+    (
+        vary.get(at).copied().unwrap_or(0.0),
+        vary.get(at + 1).copied().unwrap_or(0.0),
+        vary.get(at + 2).copied().unwrap_or(0.0),
+    )
+}
+
+/// Perspective-correct varying from the interleaved triple at `slot`, with the per-quad
+/// weights `pw1 = w1/inv_w` and `pw2 = w2/inv_w` already scaled by the stored `iw`.
+/// Both products are fused (`d2*pw2 + d1*pw1 + v0`), so a varying costs two `vfmadd`s.
+#[inline(always)]
+pub(super) fn interp_varying(
+    vary: &[f32],
+    base: usize,
+    slot: usize,
+    pw1: Lane4,
+    pw2: Lane4,
+) -> Lane4 {
+    let (v0, d1, d2) = vary_triple(vary, base, slot);
+    let base = Lane4::splat_f32(d1).mul_add(pw1, Lane4::splat_f32(v0));
+    Lane4::splat_f32(d2).mul_add(pw2, base)
+}
+
+/// Per-triangle lane constants `[splat(v0), splat(v1 - v0), splat(v2 - v0)]` for one
+/// linearly interpolated attribute, so a quad only needs two mul/add pairs.
+pub(super) type Triple = [Lane4; 3];
+
+/// Splats the two-weight form of a per-vertex triple once per triangle, not per quad.
+#[inline(always)]
+pub(super) fn tri_lane(v: [f32; 3]) -> Triple {
+    [
+        Lane4::splat_f32(v[0]),
+        Lane4::splat_f32(v[1] - v[0]),
+        Lane4::splat_f32(v[2] - v[0]),
+    ]
+}
+
+/// Perspective-correct reciprocal `1/w`, clamped away from zero.
+#[inline(always)]
+pub(super) fn inv_w_of(c: &Triple, w1: Lane4, w2: Lane4) -> Lane4 {
+    let mut inv_w = c[0].add(w1.mul(c[1])).add(w2.mul(c[2]));
+    if inv_w.le(Lane4::zero()).mask_any() {
+        inv_w = inv_w.max(Lane4::splat_f32(f32::MIN_POSITIVE));
+    }
+    inv_w
+}
+
+/// Window `z` from pre-splatted per-triangle lane constants.
+#[inline(always)]
+pub(super) fn interp_depth_lane(zc: &Triple, w1: Lane4, w2: Lane4, bias: f32) -> Lane4 {
+    let z = zc[0].add(w1.mul(zc[1])).add(w2.mul(zc[2]));
+    if bias != 0.0 {
+        z.add(Lane4::splat_f32(bias))
+    } else {
+        z
+    }
+}
+
+impl Default for ZlessTri {
+    fn default() -> Self {
+        Self {
+            ea: [Lane4::zero(); 3],
+            eb: [Lane4::zero(); 3],
+            ec: [Lane4::zero(); 3],
+            ey: [Lane4::zero(); 3],
+            zc: [Lane4::zero(); 3],
+            iwc: [Lane4::zero(); 3],
+            const_inv_inv_w: None,
+            inv_area: Lane4::zero(),
+            eth: [Lane4::zero(); 3],
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+            x_bias: Lane4::from_f32s(0.5, 1.5, 0.5, 1.5),
+            y_bias: Lane4::from_f32s(0.5, 0.5, 1.5, 1.5),
+            inv_w: Lane4::zero(),
+            bias: 0.0,
+            zero_i: 0,
+            zero: Lane4::zero(),
+            one: Lane4::splat_f32(1.0),
+            min_pos: Lane4::splat_f32(f32::MIN_POSITIVE),
+            two: Lane4::splat_f32(2.0),
+            sink: 0,
+        }
+    }
+}
+
+/// Refreshes the per-row edge term `b*y + c` in place, keeping the row constants out
+/// of the caller's vector live ranges.
+#[inline(never)]
+pub(super) fn compute_zless_ey(zless: &mut ZlessTri, qy: i32) {
+    let ys = Lane4::from_f32s(
+        qy as f32 + 0.5,
+        qy as f32 + 0.5,
+        qy as f32 + 1.5,
+        qy as f32 + 1.5,
+    );
+    zless.ey = [
+        zless.eb[0].mul(ys).add(zless.ec[0]),
+        zless.eb[1].mul(ys).add(zless.ec[1]),
+        zless.eb[2].mul(ys).add(zless.ec[2]),
+    ];
+}
+
+/// Sample x coordinates of the 2x2 quad whose top-left pixel is `qx`, from lane offsets.
+/// The zero addend is loaded from `zless` so the coordinate conversion cannot be hoisted
+/// across a flush or queue call and spilled; adding `0` leaves the coordinate bit-exact.
+#[inline(always)]
+pub(super) fn quad_xs(qx: i32, zless: &ZlessTri) -> Lane4 {
+    Lane4::splat_f32(qx.wrapping_add(zless.zero_i) as f32).add(zless.x_bias)
+}
+
+/// Sample y coordinates of the 2x2 quad whose top-left pixel is `qy`, from lane offsets.
+#[inline(always)]
+pub(super) fn quad_ys(qy: i32, zless: &ZlessTri) -> Lane4 {
+    Lane4::splat_f32(qy.wrapping_add(zless.zero_i) as f32).add(zless.y_bias)
+}
+
+/// `1 / gl_FragCoord.w` when all three vertices share one positive reciprocal `w`.
+#[inline(always)]
+pub(super) fn tri_const_inv_inv_w(iw: [f32; 3]) -> Option<Lane4> {
+    let bits = iw.map(f32::to_bits);
+    if iw[0] > 0.0 && bits[0] == bits[1] && bits[1] == bits[2] {
+        Some(Lane4::splat_f32(1.0 / iw[0]))
+    } else {
+        None
+    }
+}
+
+/// Splats the per-triangle constants once per tile-triangle. Outlined so the splats are
+/// built after the caller's pending-batch flush instead of spilling across it.
+#[inline(never)]
+pub(super) fn zless_tri(
+    zless: &mut ZlessTri,
+    tri: &PreparedTri,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) {
+    let edges = tri.edges();
+    let iw = tri.inv_w;
+    let const_inv_inv_w = tri_const_inv_inv_w(iw);
+    // The lane-offset and identity fields are set once by `Default` and never change.
+    zless.ea = [
+        Lane4::splat_f32(edges[0].a),
+        Lane4::splat_f32(edges[1].a),
+        Lane4::splat_f32(edges[2].a),
+    ];
+    zless.eb = [
+        Lane4::splat_f32(edges[0].b),
+        Lane4::splat_f32(edges[1].b),
+        Lane4::splat_f32(edges[2].b),
+    ];
+    zless.ec = [
+        Lane4::splat_f32(edges[0].c),
+        Lane4::splat_f32(edges[1].c),
+        Lane4::splat_f32(edges[2].c),
+    ];
+    zless.ey = [Lane4::zero(); 3];
+    zless.zc = tri_lane(tri.z);
+    zless.iwc = tri_lane(iw);
+    zless.const_inv_inv_w = const_inv_inv_w;
+    zless.inv_area = Lane4::splat_f32(tri.inv_area);
+    zless.eth = edge_thresholds(&edges);
+    zless.x0 = x0;
+    zless.y0 = y0;
+    zless.x1 = x1;
+    zless.y1 = y1;
+    zless.inv_w = Lane4::splat_f32(iw[0]);
+    zless.bias = tri.depth_bias;
+    zless.sink = 0;
+}
+
+/// Clipped tile-local AABB of one triangle, returned scalar so the dispatch keeps no
+/// vector bounds live across its calls.
+#[inline(never)]
+pub(super) fn tri_bounds(tri: &PreparedTri, tile: Rect) -> (i32, i32, i32, i32) {
+    (
+        tri.min[0].max(tile.x),
+        tri.min[1].max(tile.y),
+        tri.max[0].min(tile.x + tile.w),
+        tri.max[1].min(tile.y + tile.h),
+    )
+}
+
+/// Per-lane coverage of one quad from the clipped box alone, used when the triangle is
+/// proved to cover every sample inside that box.
+#[inline(always)]
+pub(super) fn quad_cov_bounds(qx: i32, qy: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+    let mut cov = 0xFu32;
+    if qx < x0 {
+        cov &= !0b0101;
+    }
+    if qx + 1 >= x1 {
+        cov &= !0b1010;
+    }
+    if qy < y0 {
+        cov &= !0b0011;
+    }
+    if qy + 1 >= y1 {
+        cov &= !0b1100;
+    }
+    cov
+}
+
+impl<'a> Raster<'a> {
+    /// Early-Z read-only depth walk (`EQUAL`/`GREATER`/`GEQUAL` with `depthMask(false)`):
+    /// the SIMD compare runs before queueing, so occluded quads skip shading and the
+    /// flush writes color only.
+    #[inline(never)]
+    pub(super) fn tile_tri_read_only_zless<const CMP: u8>(
+        &mut self,
+        tri: &PreparedTri,
+        tile: Rect,
+    ) {
+        self.begin_tri();
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if self.pending_len() > 0 && tri.front_facing != self.batch.front {
+            self.flush();
+        }
+        zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
+        if covered {
+            self.read_only_span::<true, CMP>(tri, x0, y0, x1, y1);
+        } else {
+            self.read_only_span::<false, CMP>(tri, x0, y0, x1, y1);
+        }
+        self.finish_staged_vrs(tri);
+    }
+
+    /// One clipped box of the read-only early-Z walk, row by row.
+    #[inline(never)]
+    pub(super) fn read_only_span<const COVERED: bool, const CMP: u8>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let ea = self.zless.ea;
+        let eth = self.zless.eth;
+        let inv_area = self.zless.inv_area;
+        let zc = self.zless.zc;
+        let bias = self.zless.bias;
+        let zero = self.zless.zero;
+        let one = self.zless.one;
+        let edges = tri.edges();
+        let finite_depth = tri.z.iter().all(|z| z.is_finite())
+            && bias.is_finite()
+            && tri.inv_area.is_finite()
+            && edges
+                .iter()
+                .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite());
+        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let mut qy = y0 & !1;
+        while qy < y1 {
+            let ys = quad_ys(qy, &self.zless);
+            let ey = [
+                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+            ];
+            let row_interior = qy >= y0 && qy + 1 < y1;
+            let mut qx = x_start;
+            while qx < x1 {
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                let (cov_bits, e0, e2) = if COVERED {
+                    let mut cov = 0xF;
+                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                        if qx < bx0 {
+                            cov &= !0b0101;
+                        }
+                        if qx + 1 >= bx1 {
+                            cov &= !0b1010;
+                        }
+                        if qy < by0 {
+                            cov &= !0b0011;
+                        }
+                        if qy + 1 >= by1 {
+                            cov &= !0b1100;
+                        }
+                    }
+                    if cov == 0 {
+                        qx += 2;
+                        continue;
+                    }
+                    let xs = quad_xs(qx, &self.zless);
+                    let e0 = xs.mul(ea[0]).add(ey[0]);
+                    let e2 = xs.mul(ea[2]).add(ey[2]);
+                    (cov, e0, e2)
+                } else {
+                    let xs = quad_xs(qx, &self.zless);
+                    let e0 = xs.mul(ea[0]).add(ey[0]);
+                    let e1 = xs.mul(ea[1]).add(ey[1]);
+                    let e2 = xs.mul(ea[2]).add(ey[2]);
+                    let mut cov = e0
+                        .ge(eth[0])
+                        .and(e1.ge(eth[1]))
+                        .and(e2.ge(eth[2]))
+                        .bitmask();
+                    if cov == 0 {
+                        qx += 2;
+                        continue;
+                    }
+                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                        if qx < bx0 {
+                            cov &= !0b0101;
+                        }
+                        if qx + 1 >= bx1 {
+                            cov &= !0b1010;
+                        }
+                        if qy < by0 {
+                            cov &= !0b0011;
+                        }
+                        if qy + 1 >= by1 {
+                            cov &= !0b1100;
+                        }
+                    }
+                    if cov == 0 {
+                        qx += 2;
+                        continue;
+                    }
+                    (cov, e0, e2)
+                };
+                let w2 = e0.mul(inv_area);
+                let w1 = e2.mul(inv_area);
+                let z = interp_depth_lane(&zc, w1, w2, bias);
+                let cur = if interior {
+                    self.load_depth_quad_cache_interior(qx, qy)
+                } else {
+                    self.load_depth_quad_cache_boundary(qx, qy)
+                };
+                let zl = if finite_depth {
+                    z.max(zero).min(one)
+                } else {
+                    sanitize_depth_lane(z)
+                };
+                let pass = if CMP == READ_ONLY_EQUAL {
+                    zl.eq(cur)
+                } else if CMP == READ_ONLY_GREATER {
+                    zl.gt(cur)
+                } else {
+                    zl.ge(cur)
+                };
+                let ok_bits = cov_bits & pass.bitmask();
+                if ok_bits != 0 {
+                    #[cfg(test)]
+                    {
+                        self.read_only_zless_quads += 1;
+                    }
+                    if self.vrs {
+                        self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+                    } else {
+                        self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+                    }
+                }
+                qx += 2;
+            }
+            qy += 2;
+        }
+    }
+
+    /// Depth-only fast rasterizer: SIMD early-Z test, direct depth tile writes, and Hi-Z
+    /// block coverage tracking with no `fs_in` interpolation or fragment shading.
+    #[inline(never)]
+    pub(super) fn tile_tri_depth_only<const LEQUAL: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        tile: Rect,
+    ) {
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
+        if covered {
+            self.depth_only_span::<LEQUAL, true>(tri, x0, y0, x1, y1);
+        } else {
+            self.depth_only_span::<LEQUAL, false>(tri, x0, y0, x1, y1);
+        }
+        self.tighten_hiz(tri);
+    }
+
+    /// One clipped box of the depth-only walk, with the same 8x8 Hi-Z block skips as
+    /// the early-Z opaque walk.
+    #[inline(never)]
+    pub(super) fn depth_only_span<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let tile = *self.tile;
+        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let bx0 = ((x0 - tile.x) >> 3) as u32;
+        let bx1 = ((x1 - 1 - tile.x) >> 3) as u32;
+        let x_blocks = ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0;
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let mut qy = y0 & !1;
+        while qy < y1 {
+            let ly = qy - tile.y;
+            if skip_blocks != 0 && (ly as u32) < TILE_SIZE as u32 && (ly & 7) == 0 {
+                let by = (ly >> 3) as u32;
+                let row = x_blocks << (by << 2);
+                if skip_blocks & row == row {
+                    #[cfg(test)]
+                    if let Some(cache) = self.cache.as_mut() {
+                        let rows = ((y1.min(qy + 8) - qy + 1) / 2) as usize;
+                        let cols = ((x1 - x_start + 1) / 2) as usize;
+                        cache.hiz_skips += rows * cols;
+                    }
+                    qy += 8;
+                    continue;
+                }
+            }
+            let ys = quad_ys(qy, &self.zless);
+            self.zless.ey = [
+                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+            ];
+            let row_interior = qy >= y0 && qy + 1 < y1;
+            let mut qx = x_start;
+            while qx < x1 {
+                let lx = qx - tile.x;
+                if skip_blocks != 0
+                    && (lx & 7) != 7
+                    && (ly & 7) != 7
+                    && skip_blocks & (1 << hiz_block_local(lx, ly)) != 0
+                {
+                    #[cfg(test)]
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.hiz_skips += 1;
+                    }
+                    qx += 2;
+                    continue;
+                }
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                self.depth_only_quad::<LEQUAL, COVERED>(qx, qy, interior);
+                qx += 2;
+            }
+            qy += 2;
+        }
+    }
+
+    /// One depth-only quad: coverage, depth compare, and a direct write of the passing lanes.
+    #[inline(never)]
+    pub(super) fn depth_only_quad<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        qx: i32,
+        qy: i32,
+        interior: bool,
+    ) {
+        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let (cov_bits, e0, e2) = if COVERED {
+            let mut cov = 0xF;
+            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+            if cov == 0 {
+                return;
+            }
+            let xs = quad_xs(qx, &self.zless);
+            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+            (cov, e0, e2)
+        } else {
+            let xs = quad_xs(qx, &self.zless);
+            let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+            let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
+            let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+            let mut cov = e0
+                .ge(self.zless.eth[0])
+                .and(e1.ge(self.zless.eth[1]))
+                .and(e2.ge(self.zless.eth[2]))
+                .bitmask();
+            if cov == 0 {
+                return;
+            }
+            if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+            if cov == 0 {
+                return;
+            }
+            (cov, e0, e2)
+        };
+        let inv_area = self.zless.inv_area;
+        let w2 = e0.mul(inv_area);
+        let w1 = e2.mul(inv_area);
+        let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
+        let zl = sanitize_depth_lane(z);
+        let cur = self.load_depth_quad(qx, qy);
+        let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+        let ok_bits = cov_bits & pass.bitmask();
+        if ok_bits == 0 {
+            return;
+        }
+        let tile = *self.tile;
+        let base = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
+        let at1 = (base + 1) & TILE_MASK;
+        let at2 = (base + TILE_STRIDE) & TILE_MASK;
+        let at3 = (at2 + 1) & TILE_MASK;
+        let zs = zl.to_f32s();
+        {
+            let Some(cache) = self.cache.as_mut() else {
+                return;
+            };
+            if ok_bits == 0xF {
+                cache.depth[base] = zs[0];
+                cache.depth[at1] = zs[1];
+                cache.depth[at2] = zs[2];
+                cache.depth[at3] = zs[3];
+                cache.dirty_depth |= row_mask(base) | row_mask(at2);
+            } else {
+                if ok_bits & 1 != 0 {
+                    cache.depth[base] = zs[0];
+                    cache.dirty_depth |= row_mask(base);
+                }
+                if ok_bits & 2 != 0 {
+                    cache.depth[at1] = zs[1];
+                    cache.dirty_depth |= row_mask(at1);
+                }
+                if ok_bits & 4 != 0 {
+                    cache.depth[at2] = zs[2];
+                    cache.dirty_depth |= row_mask(at2);
+                }
+                if ok_bits & 8 != 0 {
+                    cache.depth[at3] = zs[3];
+                    cache.dirty_depth |= row_mask(at3);
+                }
+            }
+        }
+        if self.hiz_track {
+            self.note_hiz_written(qx, qy, ok_bits);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn tile_tri_generic(&mut self, tri: &PreparedTri, tile: Rect) {
+        self.begin_tri();
+        let x0 = tri.min[0].max(tile.x);
+        let x1 = tri.max[0].min(tile.x + tile.w);
+        let y0 = tri.min[1].max(tile.y);
+        let y1 = tri.max[1].min(tile.y + tile.h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let edges = tri.edges();
+        self.zless.ea = [
+            Lane4::splat_f32(edges[0].a),
+            Lane4::splat_f32(edges[1].a),
+            Lane4::splat_f32(edges[2].a),
+        ];
+        self.zless.eb = [
+            Lane4::splat_f32(edges[0].b),
+            Lane4::splat_f32(edges[1].b),
+            Lane4::splat_f32(edges[2].b),
+        ];
+        self.zless.ec = [
+            Lane4::splat_f32(edges[0].c),
+            Lane4::splat_f32(edges[1].c),
+            Lane4::splat_f32(edges[2].c),
+        ];
+        self.zless.eth = edge_thresholds(&edges);
+        if self.needs_z {
+            self.zless.zc = tri_lane(tri.z);
+        }
+        let const_inv_inv_w = tri_const_inv_inv_w(tri.inv_w);
+        self.zless.const_inv_inv_w = const_inv_inv_w;
+        if const_inv_inv_w.is_some() {
+            self.zless.inv_w = Lane4::splat_f32(tri.inv_w[0]);
+        } else {
+            self.zless.iwc = tri_lane(tri.inv_w);
+        }
+        if !self.quad_skip_weights {
+            self.zless.inv_area = Lane4::splat_f32(tri.inv_area);
+        }
+        self.zless.x0 = x0;
+        self.zless.y0 = y0;
+        self.zless.x1 = x1;
+        self.zless.y1 = y1;
+        // Sample points are half-integers, so building them from the scalar origin is
+        // exact and keeps no vector live across the per-quad call or loop stack checks.
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
+            return;
+        };
+        let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
+        let mut qy = y0 & !1;
+        while qy < y1 {
+            // Hoist `b*y + c` once per scanline; `a*x + ey` stays bit-exact per quad.
+            compute_zless_ey(&mut self.zless, qy);
+            let row_interior = qy >= y0 && qy + 1 < y1;
+            let mut qx = x_start;
+            while qx < x1 {
+                let xs = Lane4::from_f32s(
+                    qx as f32 + 0.5,
+                    qx as f32 + 1.5,
+                    qx as f32 + 0.5,
+                    qx as f32 + 1.5,
+                );
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                self.quad(tri, qx, qy, xs, src, interior);
+                qx += 2;
+            }
+            qy += 2;
+        }
+        self.finish_staged_vrs(tri);
+    }
+
+    #[inline(never)]
+    pub(super) fn quad(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        xs: Lane4,
+        src: &[f32],
+        interior: bool,
+    ) {
+        let ctx = self.ctx;
+        let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
+        let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
+        let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
+        let c0 = e0.ge(self.zless.eth[0]);
+        let c1 = e1.ge(self.zless.eth[1]);
+        let c2 = e2.ge(self.zless.eth[2]);
+        let cov = c0.and(c1).and(c2);
+        let mut cov_bits = cov.bitmask();
+        if cov_bits == 0 {
+            return;
+        }
+        if !interior {
+            // Only quads straddling the triangle bounds need the per-edge lane mask.
+            let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                if qx < bx0 {
+                    cov_bits &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov_bits &= !0b1010;
+                }
+                if qy < by0 {
+                    cov_bits &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov_bits &= !0b1100;
+                }
+            }
+            if cov_bits == 0 {
+                return;
+            }
+        }
+        let path_a = self.quad_path_a;
+        let generic = self.quad_generic;
+        let needs_z = self.needs_z;
+        let skip_weights = self.quad_skip_weights;
+        let (w1, w2, z) = if skip_weights {
+            (Lane4::zero(), Lane4::zero(), Lane4::zero())
+        } else {
+            let inv_area = self.zless.inv_area;
+            // `e[i]` is the edge opposite vertex `i + 2`, so rotate to per-vertex weights.
+            let w1 = e2.mul(inv_area);
+            let w2 = e0.mul(inv_area);
+            let z = if needs_z {
+                interp_depth_lane(&self.zless.zc, w1, w2, tri.depth_bias)
+            } else {
+                Lane4::zero()
+            };
+            (w1, w2, z)
+        };
+        // Flush before testing so a queued triangle's deferred writes land first.
+        let pending_planes = ctx.uses_discard
+            || (ctx.needs_depth && ctx.state.depth.write_mask)
+            || (ctx.state.stencil.enabled && ctx.has_stencil && stencil_ops_write(ctx.state));
+        if generic
+            && (self.pending_full()
+                || (self.pending_len() > 0
+                    && (tri.front_facing != self.batch.front
+                        || (pending_planes
+                            && self.batch.multi_tri
+                            && self.pending_has_quad(qx, qy)))))
+        {
+            self.finish_staged_vrs(tri);
+            self.flush();
+        }
+        let mut ok_bits = 0u32;
+        if !ctx.uses_discard {
+            if ctx.has_pixel_test {
+                let front = tri.front_facing;
+                let stencil_on = ctx.state.stencil.enabled && ctx.has_stencil;
+                let depth_on = ctx.needs_depth;
+                let face = *stencil_face(ctx.state, front);
+                let tile = *self.tile;
+                let base = ((qy - tile.y) * TILE_SIZE + (qx - tile.x)) as usize & TILE_MASK;
+                let at = [
+                    base,
+                    (base + 1) & TILE_MASK,
+                    (base + TILE_STRIDE) & TILE_MASK,
+                    (base + TILE_STRIDE + 1) & TILE_MASK,
+                ];
+                let zs = if depth_on {
+                    sanitize_depth_lane(z).to_f32s()
+                } else {
+                    [0.0; 4]
+                };
+                if let Some(cache) = self.cache.as_mut() {
+                    let fail_writes =
+                        stencil_on && face.fail != StencilOp::Keep && face.write_mask != 0;
+                    let zfail_writes =
+                        stencil_on && face.zfail != StencilOp::Keep && face.write_mask != 0;
+                    for i in 0..4 {
+                        if cov_bits & (1 << i) == 0 {
+                            continue;
+                        }
+                        let idx = at[i];
+                        let mut pass = true;
+                        if stencil_on {
+                            let cur = cache.stencil[idx];
+                            if !stencil_test(&face, cur) {
+                                if fail_writes {
+                                    cache.stencil[idx] = stencil_write(
+                                        cur,
+                                        face.fail.apply(cur, face.ref_val),
+                                        face.write_mask,
+                                    );
+                                    cache.mark_stencil(idx);
+                                }
+                                pass = false;
+                            }
+                        }
+                        if pass
+                            && depth_on
+                            && !ctx.state.depth.func.test_f32(zs[i], cache.depth[idx])
+                        {
+                            if zfail_writes {
+                                let cur = cache.stencil[idx];
+                                cache.stencil[idx] = stencil_write(
+                                    cur,
+                                    face.zfail.apply(cur, face.ref_val),
+                                    face.write_mask,
+                                );
+                                cache.mark_stencil(idx);
+                            }
+                            pass = false;
+                        }
+                        if pass {
+                            ok_bits |= 1 << i;
+                        }
+                    }
+                } else {
+                    let px = [qx, qx + 1, qx, qx + 1];
+                    let py = [qy, qy, qy + 1, qy + 1];
+                    let width = self.target.width as usize;
+                    for i in 0..4 {
+                        if cov_bits & (1 << i) == 0 {
+                            continue;
+                        }
+                        let depth = sanitize_depth(zs[i]);
+                        let idx = py[i] as usize * width + px[i] as usize;
+                        if test_pixel(ctx.state, self.target, idx, depth, front) {
+                            ok_bits |= 1 << i;
+                        }
+                    }
+                }
+                if ok_bits == 0 {
+                    return;
+                }
+            } else {
+                // With no depth or stencil test every covered lane trivially passes.
+                ok_bits = cov_bits;
+            }
+        }
+        if path_a {
+            let zs = z.to_f32s();
+            let px = [qx, qx + 1, qx, qx + 1];
+            let py = [qy, qy, qy + 1, qy + 1];
+            for i in 0..4 {
+                if ok_bits & (1 << i) == 0 {
+                    continue;
+                }
+                let depth = sanitize_depth(zs[i]);
+                self.commit_px_color(px[i], py[i], depth, tri.front_facing, 0.0, 0.0, 0.0, 0.0, 0);
+            }
+            return;
+        }
+        if let Some(trivial) = ctx.fast_color {
+            if self.native_kernel.is_none() {
+                let zs = z.to_f32s();
+                let px = [qx, qx + 1, qx, qx + 1];
+                let py = [qy, qy, qy + 1, qy + 1];
+                let iwc = tri_lane(tri.inv_w);
+                self.fast_quad(tri, trivial, px, py, w1, w2, &iwc, &zs, ok_bits);
+                return;
+            }
+        }
+        if self.vrs {
+            self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        } else {
+            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        }
+    }
+
+    /// Queues one generic (VM-shaded) quad into the current fine 16-lane fragment batch.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_fine_quad(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        cov_bits: u32,
+        ok_bits: u32,
+        w1: Lane4,
+        w2: Lane4,
+        z: Lane4,
+        src: &[f32],
+    ) {
+        let const_inv_inv_w = self.zless.const_inv_inv_w;
+        let q = self.batch.quads;
+        debug_assert_eq!(
+            self.batch.vrs_quads, 0,
+            "a per-quad batch must not hold VRS slots"
+        );
+        if q == 0 {
+            self.batch.front = tri.front_facing;
+        }
+        // `quads` is always below `QUADS_PER_BATCH` here, so the mask keeps the index in range.
+        let ql = q & QUAD_MASK;
+        if !self.queue_quad_slot(
+            tri,
+            qx,
+            qy,
+            cov_bits,
+            ok_bits,
+            w1,
+            w2,
+            z,
+            ql,
+            const_inv_inv_w,
+            src,
+        ) {
+            return;
+        }
+        if self.hiz_track && ok_bits != 0 {
+            self.note_hiz_written(qx, qy, ok_bits);
+        }
+        let next = q + 1;
+        self.batch.quads = next;
+        if next == QUADS_PER_BATCH {
+            self.flush();
+        }
+    }
+
+    /// Records the pixels of the quad at `(qx, qy)` that `ok_bits` says this triangle wrote.
+    #[inline(never)]
+    pub(super) fn note_hiz_written(&mut self, qx: i32, qy: i32, ok_bits: u32) {
+        let lx = qx - self.tile.x;
+        let ly = qy - self.tile.y;
+        let (cx, cy) = (lx & 7, ly & 7);
+        // A quad on a block boundary writes into two blocks, so leave both bounds alone.
+        if (lx | ly) < 0 || cx >= 7 || cy >= 7 {
+            return;
+        }
+        let bit = (cy * 8 + cx) as u32;
+        let q4 = ((ok_bits & 0b0011) | ((ok_bits & 0b1100) << 6)) as u64;
+        let quad = q4 << bit;
+        let b = ((((ly >> 3) << 2) | (lx >> 3)) as usize) & 15;
+        self.hiz.written[b] |= quad;
+        self.hiz.tri_blocks |= 1 << b;
+    }
+
+    /// Records every pixel of an axis-aligned rectangle the triangle fully covered.
+    #[inline(always)]
+    pub(super) fn note_hiz_rect(
+        written: &mut [u64; 16],
+        tri_blocks: &mut u16,
+        tile: Rect,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let lx0 = (x0 - tile.x).clamp(0, TILE_SIZE);
+        let lx1 = (x1 - tile.x).clamp(0, TILE_SIZE);
+        let ly0 = (y0 - tile.y).clamp(0, TILE_SIZE);
+        let ly1 = (y1 - tile.y).clamp(0, TILE_SIZE);
+        if lx0 >= lx1 || ly0 >= ly1 {
+            return;
+        }
+        for by in (ly0 >> 3)..=((ly1 - 1) >> 3) {
+            let r0 = ly0.max(by << 3) - (by << 3);
+            let r1 = ly1.min((by << 3) + 8) - (by << 3);
+            for bx in (lx0 >> 3)..=((lx1 - 1) >> 3) {
+                let c0 = lx0.max(bx << 3) - (bx << 3);
+                let c1 = lx1.min((bx << 3) + 8) - (bx << 3);
+                if c0 >= c1 || r0 >= r1 {
+                    continue;
+                }
+                let width = c1 - c0;
+                let row_bits = if width == 8 {
+                    0xFFu64
+                } else {
+                    ((1u64 << width) - 1) << c0
+                };
+                let mut mask = 0u64;
+                for r in r0..r1 {
+                    mask |= row_bits << (r * 8);
+                }
+                let b = ((by << 2) | bx) as usize & 15;
+                written[b] |= mask;
+                *tri_blocks |= 1u16 << b;
+            }
+        }
+    }
+
+    /// Quads queued in the current batch, whichever packing is active.
+    #[inline(always)]
+    pub(super) fn pending_len(&self) -> usize {
+        if self.vrs {
+            self.batch.vrs_quads
+        } else {
+            self.batch.quads
+        }
+    }
+
+    /// True when the current batch cannot take another quad.
+    #[inline(always)]
+    pub(super) fn pending_full(&self) -> bool {
+        if self.vrs {
+            self.batch.vrs_quads == VRS_QUADS
+        } else {
+            self.batch.quads == QUADS_PER_BATCH
+        }
+    }
+
+    /// True when a queued quad already starts at `(qx, qy)`, so a same-quad write must flush.
+    #[inline(always)]
+    pub(super) fn pending_has_quad(&self, qx: i32, qy: i32) -> bool {
+        if self.vrs {
+            self.batch.vrs_has_quad(qx, qy)
+        } else {
+            self.batch.has_quad(qx, qy)
+        }
+    }
+
+    /// Writes one quad into batch slot `ql`; the caller owns the batch count and flush.
+    /// `const_inv_inv_w` is `1 / gl_FragCoord.w` when all three vertices share one
+    /// reciprocal `w`, so the per-quad sum and divide are skipped exactly.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_quad_slot(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        cov_bits: u32,
+        ok_bits: u32,
+        w1: Lane4,
+        w2: Lane4,
+        z: Lane4,
+        ql: usize,
+        const_inv_inv_w: Option<Lane4>,
+        src: &[f32],
+    ) -> bool {
+        let ctx = self.ctx;
+        let stride = ctx.vary_stride;
+        let need_inv_w = self.need_inv_w;
+        let (inv_w, inv_inv_w) = if !need_inv_w {
+            (self.zless.zero, self.zless.zero)
+        } else {
+            match const_inv_inv_w {
+                Some(inv_inv_w) => (self.zless.inv_w, inv_inv_w),
+                None => {
+                    let iwc = &self.zless.iwc;
+                    let mut inv_w = iwc[0].add(w1.mul(iwc[1])).add(w2.mul(iwc[2]));
+                    if inv_w.le(self.zless.zero).mask_any() {
+                        inv_w = inv_w.max(self.zless.min_pos);
+                    }
+                    // One reciprocal replaces `stride` divides; `mul` beats `div` on x86 and ARM64.
+                    (inv_w, self.zless.one.div(inv_w))
+                }
+            }
+        };
+        // The arena stores `(v0, (v1-v0)*iw1, (v2-v0)*iw2)`, so `v0` is the only base term.
+        let (pw1, pw2) = if need_inv_w && const_inv_inv_w.is_some() && tri.inv_w[0] == 1.0 {
+            (w1, w2)
+        } else {
+            (w1.mul(inv_inv_w), w2.mul(inv_inv_w))
+        };
+        if self.batch.fs_in.len() < stride {
+            return false;
+        }
+        let Some(src) = src.get(..stride * 3) else {
+            return false;
+        };
+        let lane0 = ql * 4;
+        self.batch.qx[ql] = qx;
+        self.batch.qy[ql] = qy;
+        self.batch.depth[ql] = z;
+        let builtin_mask = ctx.builtin_mask;
+        if builtin_mask & FRAG_COORD_W_MASK != 0 {
+            self.batch.inv_w[ql] = inv_w;
+        }
+        if builtin_mask & FRAG_COORD_XY_MASK != 0 {
+            let h = ctx.height;
+            self.batch.frag_x[ql] = Lane4::from_f32s(
+                qx as f32 + 0.5,
+                qx as f32 + 1.5,
+                qx as f32 + 0.5,
+                qx as f32 + 1.5,
+            );
+            self.batch.frag_y[ql] = Lane4::from_f32s(
+                h - (qy as f32 + 0.5),
+                h - (qy as f32 + 0.5),
+                h - ((qy + 1) as f32 + 0.5),
+                h - ((qy + 1) as f32 + 0.5),
+            );
+        }
+        for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
+            let [a, d1, d2] = v else { continue };
+            out.0[ql] = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
+        }
+        self.batch.cov |= cov_bits << lane0;
+        self.batch.early_ok |= ok_bits << lane0;
+        self.batch.quad_keys[ql] = quad_key(qx, qy);
+        if ok_bits != 0 {
+            self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+        }
+        true
+    }
+
+    /// Fills one batch slot from varying records the caller already split, so the
+    /// full-tile strip loop pays no per-quad slice checks. Reads the per-triangle inverse-w
+    /// constants from `self.zless` so the caller keeps no vector across the strip loop.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_quad_slot_pre(
+        &mut self,
+        qx: i32,
+        qy: i32,
+        cov_bits: u32,
+        ok_bits: u32,
+        w1: Lane4,
+        w2: Lane4,
+        z: Lane4,
+        ql: usize,
+        src: &[f32],
+    ) {
+        let ctx = self.ctx;
+        let stride = ctx.vary_stride;
+        let need_inv_w = self.need_inv_w;
+        let (inv_w, inv_inv_w) = if !need_inv_w {
+            (self.zless.zero, self.zless.zero)
+        } else {
+            match self.zless.const_inv_inv_w {
+                Some(inv_inv_w) => (self.zless.inv_w, inv_inv_w),
+                None => {
+                    let mut inv_w = self.zless.iwc[0]
+                        .add(w1.mul(self.zless.iwc[1]))
+                        .add(w2.mul(self.zless.iwc[2]));
+                    if inv_w.le(self.zless.zero).mask_any() {
+                        inv_w = inv_w.max(self.zless.min_pos);
+                    }
+                    (inv_w, self.zless.one.div(inv_w))
+                }
+            }
+        };
+        let pw1 = w1.mul(inv_inv_w);
+        let pw2 = w2.mul(inv_inv_w);
+        let lane0 = ql * 4;
+        self.batch.qx[ql] = qx;
+        self.batch.qy[ql] = qy;
+        self.batch.depth[ql] = z;
+        if ctx.builtin_mask & FRAG_COORD_W_MASK != 0 {
+            self.batch.inv_w[ql] = inv_w;
+        }
+        let Some(src) = src.get(..stride * 3) else {
+            return;
+        };
+        for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
+            let [a, d1, d2] = v else { continue };
+            out.0[ql] = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
+        }
+        if ctx.builtin_mask & FRAG_COORD_XY_MASK != 0 {
+            self.fill_frag_coords(qx, qy, ql);
+        }
+        self.batch.cov |= cov_bits << lane0;
+        self.batch.early_ok |= ok_bits << lane0;
+        self.batch.quad_keys[ql] = quad_key(qx, qy);
+        self.batch.rows |= quad_row_mask(qy, self.tile.y, ok_bits);
+    }
+
+    /// Fills the `gl_FragCoord.xy` batch slots for one quad. Outlined so the strip keeps
+    /// no coordinate constants live across its varying loops.
+    #[inline(never)]
+    pub(super) fn fill_frag_coords(&mut self, qx: i32, qy: i32, ql: usize) {
+        let mask = self.ctx.builtin_mask;
+        if mask & (1 << builtin_id::FRAG_COORD_X) != 0 {
+            let xs = quad_xs(qx, &self.zless);
+            self.batch.frag_x[ql] = xs;
+        }
+        if mask & (1 << builtin_id::FRAG_COORD_Y) != 0 {
+            let h = self.ctx.height;
+            let ys = quad_ys(qy, &self.zless);
+            self.batch.frag_y[ql] = Lane4::splat_f32(h).sub(ys);
+        }
+    }
+}
