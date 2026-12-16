@@ -74,7 +74,6 @@ export function getCoreWasmMemoryInitialBytes(): number {
 }
 
 export {
-  coreWasmMemory,
   startupCdpDebug,
   startupLagWatchdog,
   startupResourceDrainQuietTurns,
