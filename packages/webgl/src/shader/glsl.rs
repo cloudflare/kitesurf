@@ -285,6 +285,16 @@ pub(crate) struct CaseLabel {
     pub value: Option<Val>,
 }
 
+/// One group of a `switch` whose bodies cannot fall through, for lowering as an `if`/`else`
+/// chain: the labels sharing the body, its token range, and a trailing `break` to skip.
+pub(crate) struct SwitchGroup {
+    pub labels: std::ops::Range<usize>,
+    pub body_start: usize,
+    pub body_end: usize,
+    pub break_at: Option<usize>,
+    pub is_default: bool,
+}
+
 /// Storage and interpolation qualifiers on a declaration.
 #[derive(Default, Clone)]
 pub(crate) struct Qualifiers {
@@ -3955,7 +3965,8 @@ impl Compiler {
         Ok(())
     }
 
-    /// `switch (expr) { case C: ... default: ... }` lowered to per-lane flag masks.
+    /// `switch (expr) { case C: ... default: ... }` lowered to per-lane flag masks, or to an
+    /// `if`/`else` chain when every group ends in a `break` (no fallthrough).
     fn switch_stmt(&mut self) -> Result<(), String> {
         self.require_es3("a switch statement")?;
         self.advance();
@@ -3971,28 +3982,32 @@ impl Compiler {
         }
         let close = self.skip_balanced_toks(&Tok::LBrace, &Tok::RBrace)?;
         self.toks.pos = open + 1;
-        let (labels, any_case) = self.scan_cases(open, close, &scrutinee)?;
+        let labels = self.scan_cases(open, close)?;
         self.toks.pos = open;
         self.toks.expect(&Tok::LBrace)?;
         self.b.push_scope();
-        let broken = self.b.new_flag(true);
-        let entered = self.b.new_flag(false);
-        self.break_stack.push(BreakScope::Switch);
-        self.switch_frames.push(SwitchFrame { broken });
-        let result = self.switch_groups(&labels, any_case.as_ref(), &scrutinee, entered, broken, open, close);
-        self.switch_frames.pop();
-        self.break_stack.pop();
-        self.cleared.retain(|&f| f != broken);
+        let result = if let Some(groups) = self.clean_switch_groups(&labels, close) {
+            self.clean_switch(&labels, &scrutinee, groups, close)
+        } else {
+            let broken = self.b.new_flag(true);
+            let entered = self.b.new_flag(false);
+            self.break_stack.push(BreakScope::Switch);
+            self.switch_frames.push(SwitchFrame { broken });
+            let r = self.switch_groups(&labels, &scrutinee, entered, broken, open, close);
+            self.switch_frames.pop();
+            self.break_stack.pop();
+            self.cleared.retain(|&f| f != broken);
+            r
+        };
         self.b.pop_scope();
         result?;
         self.toks.pos = close + 1;
         Ok(())
     }
 
-    /// Records every `case` / `default` label and the OR of all case equalities.
-    fn scan_cases(&mut self, open: usize, close: usize, scrutinee: &Val) -> Result<(Vec<CaseLabel>, Option<Val>), String> {
+    /// Records every `case` / `default` label.
+    fn scan_cases(&mut self, open: usize, close: usize) -> Result<Vec<CaseLabel>, String> {
         let mut labels = Vec::new();
-        let mut any_case: Option<Val> = None;
         let mut depth = 0i32;
         let mut i = open + 1;
         while i < close {
@@ -4013,28 +4028,156 @@ impl Compiler {
                 let value = if is_default { None } else { Some(self.expr()?) };
                 self.toks.expect(&Tok::Colon)?;
                 let body_start = self.toks.pos;
-                if let Some(v) = &value {
-                    let hit = self.b.compare(Cmp::Eq, scrutinee, v)?;
-                    any_case = Some(match any_case {
-                        Some(previous) => self.b.or(&previous, &hit)?,
-                        None => hit,
-                    });
-                }
                 labels.push(CaseLabel { label_pos: i, body_start, value });
                 i = body_start;
             } else {
                 i += 1;
             }
         }
-        Ok((labels, any_case))
+        Ok(labels)
+    }
+
+    /// Groups the labels of a `switch` that cannot fall through: each body must end with a
+    /// standalone trailing `break`, or (for the last body only) have no `break` at all.
+    fn clean_switch_groups(&self, labels: &[CaseLabel], close: usize) -> Option<Vec<SwitchGroup>> {
+        if labels.is_empty() {
+            return None;
+        }
+        let tok = |i: usize| self.toks.tok(i);
+        let mut groups = Vec::new();
+        let mut saw_default = false;
+        let mut idx = 0;
+        while idx < labels.len() {
+            let start = idx;
+            // Consecutive labels with nothing between them share one body.
+            while idx + 1 < labels.len() && labels[idx].body_start == labels[idx + 1].label_pos {
+                idx += 1;
+            }
+            let body_start = labels[idx].body_start;
+            let body_end = labels.get(idx + 1).map_or(close, |next| next.label_pos);
+            let defaults = labels[start..=idx].iter().filter(|l| l.value.is_none()).count();
+            if defaults > 1 || (defaults == 1 && idx > start) || (defaults == 1 && saw_default) {
+                return None;
+            }
+            let is_default = defaults == 1;
+            saw_default |= is_default;
+            let mut breaks = 0usize;
+            let mut last_break = None;
+            for i in body_start..body_end {
+                if matches!(tok(i), Tok::Ident(s) if s == "break") {
+                    breaks += 1;
+                    last_break = Some(i);
+                }
+            }
+            let trailing = last_break.filter(|&b| {
+                Some(b + 1) == body_end.checked_sub(1)
+                    && *tok(b + 1) == Tok::Semi
+                    && (b == body_start
+                        || matches!(tok(b - 1), Tok::Semi | Tok::LBrace | Tok::RBrace))
+            });
+            let break_at = if let Some(b) = trailing {
+                if breaks != 1 {
+                    return None;
+                }
+                Some(b)
+            } else if body_end == close && breaks == 0 {
+                None
+            } else {
+                return None;
+            };
+            groups.push(SwitchGroup {
+                labels: start..idx + 1,
+                body_start,
+                body_end,
+                break_at,
+                is_default,
+            });
+            idx += 1;
+        }
+        Some(groups)
+    }
+
+    /// Lowers a fallthrough-free `switch` as `if / else if / else`, with `default` last.
+    fn clean_switch(
+        &mut self,
+        labels: &[CaseLabel],
+        scrutinee: &Val,
+        groups: Vec<SwitchGroup>,
+        close: usize,
+    ) -> Result<(), String> {
+        let mut default = None;
+        let mut cases = Vec::new();
+        for group in groups {
+            if group.is_default {
+                default = Some(group);
+            } else {
+                cases.push(group);
+            }
+        }
+        if cases.is_empty() {
+            return match default {
+                Some(group) => self.switch_group_body(&group),
+                None => Ok(()),
+            };
+        }
+        let mut branches = Vec::with_capacity(cases.len());
+        for (i, group) in cases.iter().enumerate() {
+            if i > 0 {
+                if let Some(parent) = branches.last_mut() {
+                    self.b.begin_else(parent);
+                }
+            }
+            let cond = self.switch_group_cond(labels, scrutinee, group)?;
+            branches.push(self.b.begin_if(cond.lane(0)));
+            self.switch_group_body(group)?;
+        }
+        if let Some(group) = &default {
+            if let Some(parent) = branches.last_mut() {
+                self.b.begin_else(parent);
+            }
+            self.switch_group_body(group)?;
+        }
+        for branch in branches.into_iter().rev() {
+            self.b.end_if(branch);
+        }
+        self.toks.pos = close + 1;
+        Ok(())
+    }
+
+    /// The OR of a case group's `scrutinee == value` tests.
+    fn switch_group_cond(
+        &mut self,
+        labels: &[CaseLabel],
+        scrutinee: &Val,
+        group: &SwitchGroup,
+    ) -> Result<Val, String> {
+        let mut cond: Option<Val> = None;
+        for label in labels.get(group.labels.clone()).unwrap_or(&[]) {
+            let Some(value) = &label.value else { continue };
+            let hit = self.b.compare(Cmp::Eq, scrutinee, value)?;
+            cond = Some(match cond {
+                Some(previous) => self.b.or(&previous, &hit)?,
+                None => hit,
+            });
+        }
+        cond.ok_or_else(|| "switch case group has no case".to_string())
+    }
+
+    /// Compiles one case group's statements, skipping its trailing `break`.
+    fn switch_group_body(&mut self, group: &SwitchGroup) -> Result<(), String> {
+        let limit = group.break_at.unwrap_or(group.body_end);
+        self.toks.pos = group.body_start;
+        let r = self.compile_statements(limit);
+        if r.is_ok() {
+            self.toks.pos = group.body_end;
+        }
+        r
     }
 
     /// Emits one gated mask per case group, with fallthrough and `break` handled by flags.
-    #[allow(clippy::too_many_arguments)]
     fn switch_groups(
         &mut self,
         labels: &[CaseLabel],
-        any_case: Option<&Val>,
         scrutinee: &Val,
         entered: u16,
         broken: u16,
@@ -4050,12 +4193,28 @@ impl Compiler {
             self.b.end_if(gate);
             return r;
         }
+        let hits: Vec<Option<Val>> = labels
+            .iter()
+            .map(|label| match &label.value {
+                Some(value) => self.b.compare(Cmp::Eq, scrutinee, value).map(Some),
+                None => Ok(None),
+            })
+            .collect::<Result<_, _>>()?;
+        let mut any_case: Option<Val> = None;
+        if labels.iter().any(|label| label.value.is_none()) {
+            for hit in hits.iter().flatten() {
+                any_case = Some(match any_case {
+                    Some(previous) => self.b.or(&previous, hit)?,
+                    None => hit.clone(),
+                });
+            }
+        }
         let switch_mark = self.cleared.len();
         for (i, label) in labels.iter().enumerate() {
             let limit = labels.get(i + 1).map_or(close, |next| next.label_pos);
-            let case_hit = match &label.value {
-                Some(v) => self.b.compare(Cmp::Eq, scrutinee, v)?,
-                None => match any_case {
+            let case_hit = match &hits[i] {
+                Some(hit) => hit.clone(),
+                None => match &any_case {
                     Some(any) => self.b.not(any)?,
                     None => self.b.const_bool(true),
                 },
@@ -6319,6 +6478,421 @@ void main() { S s[1023]; gl_Position = s[1022].a[0]; }
             prepare_source("uint x = 0u;\n", 100).expect("prepare").0,
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn switch_without_fallthrough_lowers_to_if_chain() {
+        let switch_src = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  int idx = int(vSel);
+  vec3 acc = vec3(vUv, 0.0);
+  switch (idx) {
+    case 0:
+      acc += vec3(0.1, 0.0, 0.0);
+      break;
+    case 1:
+    case 2:
+      acc *= 0.5;
+      break;
+    default:
+      acc += vec3(0.0, 0.1, 0.0);
+      break;
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+        let chain_src = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  int idx = int(vSel);
+  vec3 acc = vec3(vUv, 0.0);
+  if (idx == 0) {
+    acc += vec3(0.1, 0.0, 0.0);
+  } else if (idx == 1 || idx == 2) {
+    acc *= 0.5;
+  } else {
+    acc += vec3(0.0, 0.1, 0.0);
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+        let raw = ok(switch_src, ShaderStage::Fragment, GlApi::WebGl2);
+        let eq = raw.ops.iter().filter(|op| matches!(op, Op::Eq { .. })).count();
+        assert_eq!(eq, 3, "one comparison per distinct case value");
+        let masks = raw.ops.iter().filter(|op| matches!(op, Op::MaskPush { .. })).count();
+        assert_eq!(masks, 2, "one mask per case group, with no flag lowering");
+        assert!(
+            !raw.ops.iter().any(|op| matches!(op, Op::And { .. } | Op::Not { .. } | Op::Select { .. })),
+            "{:?}",
+            raw.ops
+        );
+        let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
+        assert!(compiled.ops.iter().any(|op| matches!(op, Op::IfCmp { .. })));
+        assert!(!compiled.ops.iter().any(|op| matches!(op, Op::Select { .. } | Op::VecSelect { .. })));
+
+        let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 3.0][i % 4]);
+        let uv_x: [f32; 16] = core::array::from_fn(|i| i as f32 * 0.0625);
+        let uv_y: [f32; 16] = core::array::from_fn(|i| 1.0 - i as f32 * 0.0625);
+        let inputs = [Lane16::from_array(sel), Lane16::from_array(uv_x), Lane16::from_array(uv_y)];
+        let run = |src: &str| {
+            let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+            let shader = optimize_and_verify(raw).expect("optimizer accepts the shader");
+            let mut vm = ShaderVm::new();
+            vm.init_draw(&shader, &[], &NullSampler);
+            let mut outputs = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let alive = vm.exec_fragment(
+                &shader,
+                &[],
+                &NullSampler,
+                &fragment_builtins(),
+                &inputs,
+                Lane16::all_ones(),
+                &mut outputs,
+            );
+            assert!(alive.all_true());
+            outputs
+        };
+        let got = run(switch_src);
+        let want = run(chain_src);
+        for c in 0..4 {
+            assert_eq!(got[0][c].to_array(), want[0][c].to_array(), "channel {c}");
+        }
+        for lane in 0..16 {
+            let (x, y) = (uv_x[lane], uv_y[lane]);
+            let (r, g) = match lane % 4 {
+                0 => (x + 0.1, y),
+                1 | 2 => (x * 0.5, y * 0.5),
+                _ => (x, y + 0.1),
+            };
+            assert!((got[0][0].to_array()[lane] - r).abs() < 1e-6, "lane {lane} red");
+            assert!((got[0][1].to_array()[lane] - g).abs() < 1e-6, "lane {lane} green");
+        }
+    }
+
+    #[test]
+    fn switch_fallthrough_and_conditional_break_keep_flag_lowering() {
+        let fallthrough = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      r += 1.0;
+    case 1:
+      r += 2.0;
+      break;
+    default:
+      r += 4.0;
+      break;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+        let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 5.0][i % 4]);
+        let (outputs, alive) =
+            run_fragment(fallthrough, GlApi::WebGl2, &[Lane16::from_array(sel)], &NullSampler);
+        assert!(alive.all_true());
+        let got = outputs[0][0].to_array();
+        let want = sel.map(|s| match s as i32 {
+            0 => 3.0,
+            1 => 2.0,
+            _ => 4.0,
+        });
+        for lane in 0..16 {
+            assert!((got[lane] - want[lane]).abs() < 1e-6, "lane {lane}: {} != {}", got[lane], want[lane]);
+        }
+
+        let conditional_break = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+in float vFlag;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      if (vFlag > 0.5) break;
+      r = 5.0;
+      break;
+    case 1:
+      r = 7.0;
+      break;
+    default:
+      r = 9.0;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+        let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 0.0][i % 4]);
+        let flag: [f32; 16] = core::array::from_fn(|i| if i % 8 < 4 { 1.0 } else { 0.0 });
+        let (outputs, alive) = run_fragment(
+            conditional_break,
+            GlApi::WebGl2,
+            &[Lane16::from_array(sel), Lane16::from_array(flag)],
+            &NullSampler,
+        );
+        assert!(alive.all_true());
+        let got = outputs[0][0].to_array();
+        for lane in 0..16 {
+            let want = match (sel[lane] as i32, flag[lane] > 0.5) {
+                (0, true) => 0.0,
+                (0, false) => 5.0,
+                (1, _) => 7.0,
+                _ => 9.0,
+            };
+            assert!((got[lane] - want).abs() < 1e-6, "lane {lane}: {} != {want}", got[lane]);
+        }
+    }
+
+    #[test]
+    fn switch_default_order_and_last_body_without_break_lower_cleanly() {
+        let middle_default = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      r = 1.0;
+      break;
+    default:
+      r = 2.0;
+      break;
+    case 3:
+      r = 3.0;
+      break;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+        let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 3.0, 9.0][i % 4]);
+        let (outputs, alive) =
+            run_fragment(middle_default, GlApi::WebGl2, &[Lane16::from_array(sel)], &NullSampler);
+        assert!(alive.all_true());
+        let got = outputs[0][0].to_array();
+        for lane in 0..16 {
+            let want = match sel[lane] as i32 {
+                0 => 1.0,
+                3 => 3.0,
+                _ => 2.0,
+            };
+            assert!((got[lane] - want).abs() < 1e-6, "lane {lane}: {} != {want}", got[lane]);
+        }
+        let raw = ok(middle_default, ShaderStage::Fragment, GlApi::WebGl2);
+        assert_eq!(raw.ops.iter().filter(|op| matches!(op, Op::Eq { .. })).count(), 2);
+        assert_eq!(raw.ops.iter().filter(|op| matches!(op, Op::MaskPush { .. })).count(), 2);
+        assert!(!raw.ops.iter().any(|op| matches!(op, Op::And { .. } | Op::Not { .. })));
+
+        let no_break_last = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+void main() {
+  int sel = int(vSel);
+  float r = 0.0;
+  switch (sel) {
+    case 0:
+      r = 4.0;
+      break;
+    default:
+      r = 8.0;
+  }
+  fragColor = vec4(r, 0.0, 0.0, 1.0);
+}"#;
+        let sel: [f32; 16] = core::array::from_fn(|i| if i % 2 == 0 { 0.0 } else { 5.0 });
+        let (outputs, alive) =
+            run_fragment(no_break_last, GlApi::WebGl2, &[Lane16::from_array(sel)], &NullSampler);
+        assert!(alive.all_true());
+        let got = outputs[0][0].to_array();
+        for lane in 0..16 {
+            let want = if sel[lane] == 0.0 { 4.0 } else { 8.0 };
+            assert!((got[lane] - want).abs() < 1e-6, "lane {lane}: {} != {want}", got[lane]);
+        }
+        let raw = ok(no_break_last, ShaderStage::Fragment, GlApi::WebGl2);
+        assert_eq!(raw.ops.iter().filter(|op| matches!(op, Op::Eq { .. })).count(), 1);
+        assert_eq!(raw.ops.iter().filter(|op| matches!(op, Op::MaskPush { .. })).count(), 1);
+    }
+
+    #[test]
+    fn switch_early_return_and_continue_in_clean_bodies_stay_gated() {
+        let src = r#"#version 300 es
+precision highp float;
+precision highp int;
+in float vSel;
+out vec4 fragColor;
+float pick(int x) {
+  switch (x) {
+    case 0:
+      return 1.0;
+    case 1:
+      break;
+    default:
+      return 2.0;
+  }
+  return 3.0;
+}
+void main() {
+  int sel = int(vSel);
+  float acc = 0.0;
+  for (int i = 0; i < 4; i++) {
+    switch (sel) {
+      case 0:
+        continue;
+      case 1:
+        acc += 10.0;
+        break;
+      default:
+        acc += 1.0;
+        break;
+    }
+    acc += 100.0;
+  }
+  fragColor = vec4(pick(sel), acc, 0.0, 1.0);
+}"#;
+        let sel: [f32; 16] = core::array::from_fn(|i| [0.0, 1.0, 2.0, 1.0][i % 4]);
+        let (outputs, alive) =
+            run_fragment(src, GlApi::WebGl2, &[Lane16::from_array(sel)], &NullSampler);
+        assert!(alive.all_true());
+        let picked = outputs[0][0].to_array();
+        let acc = outputs[0][1].to_array();
+        for lane in 0..16 {
+            let (want_pick, want_acc) = match sel[lane] as i32 {
+                0 => (1.0, 0.0),
+                1 => (3.0, 440.0),
+                _ => (2.0, 404.0),
+            };
+            assert!((picked[lane] - want_pick).abs() < 1e-6, "lane {lane} pick");
+            assert!((acc[lane] - want_acc).abs() < 1e-6, "lane {lane} acc {}", acc[lane]);
+        }
+    }
+
+    #[test]
+    fn constant_loop_unrolls_uniform_array_and_dynamic_index_matches() {
+        let unrolled_src = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+        let dynamic_src = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+uniform int uN;
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < uN; i++) {
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+        let unrolled_raw = ok(unrolled_src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(!unrolled_raw.ops.iter().any(|op| matches!(op, Op::LoadUniformIndexed { .. })));
+        let dynamic_raw = ok(dynamic_src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(dynamic_raw.ops.iter().any(|op| matches!(op, Op::LoadUniformIndexed { .. })));
+
+        let lights: [f32; 12] = core::array::from_fn(|i| 0.25 + i as f32 * 0.125);
+        let unrolled = run_fragment_uniforms(unrolled_src, GlApi::WebGl2, &lights, &NullSampler);
+        let mut four = lights.to_vec();
+        four.push(4.0);
+        let dynamic = run_fragment_uniforms(dynamic_src, GlApi::WebGl2, &four, &NullSampler);
+        for c in 0..4 {
+            assert_eq!(dynamic[0][c].to_array(), unrolled[0][c].to_array(), "channel {c}");
+        }
+        let mut three = lights.to_vec();
+        three.push(3.0);
+        let dynamic = run_fragment_uniforms(dynamic_src, GlApi::WebGl2, &three, &NullSampler);
+        let mut want = [0.0f32; 3];
+        for i in 0..3 {
+            for c in 0..3 {
+                want[c] += lights[i * 3 + c];
+            }
+        }
+        for c in 0..3 {
+            assert!((dynamic[0][c].to_array()[0] - want[c]).abs() < 1e-6, "channel {c}");
+        }
+
+        // Negative controls: `break` and a mutated loop variable both stay rolled.
+        let with_break = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    if (i == 2) break;
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+        let raw = ok(with_break, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::LoopPush { .. } | Op::LoopEnd { .. })));
+        let out = run_fragment_uniforms(with_break, GlApi::WebGl2, &lights, &NullSampler);
+        for c in 0..3 {
+            let want = lights[c] + lights[3 + c];
+            assert!((out[0][c].to_array()[0] - want).abs() < 1e-6, "break channel {c}");
+        }
+
+        let mutated = r#"#version 300 es
+precision highp float;
+uniform vec3 uLights[4];
+out vec4 fragColor;
+void main() {
+  vec3 acc = vec3(0.0);
+  for (int i = 0; i < 4; i++) {
+    i += 1;
+    acc += uLights[i];
+  }
+  fragColor = vec4(acc, 1.0);
+}"#;
+        let raw = ok(mutated, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::LoopPush { .. } | Op::LoopEnd { .. })));
+        let out = run_fragment_uniforms(mutated, GlApi::WebGl2, &lights, &NullSampler);
+        for c in 0..3 {
+            let want = lights[3 + c] + lights[9 + c];
+            assert!((out[0][c].to_array()[0] - want).abs() < 1e-6, "mutated channel {c}");
+        }
+    }
+
+    #[test]
+    fn integer_bitwise_lowering_adds_no_conversions() {
+        let src = r#"#version 300 es
+precision highp float;
+precision highp int;
+uniform int uA;
+uniform int uB;
+out vec4 fragColor;
+void main() {
+  int a = uA;
+  int b = uB;
+  int c = (a << 3) | (b >> 5);
+  fragColor = vec4(float(c & 255), 0.0, 0.0, 1.0);
+}"#;
+        let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(!raw.ops.iter().any(|op| matches!(op, Op::Trunc { .. } | Op::BitCast { .. })));
+        let bits = raw.ops.iter().filter(|op| matches!(op, Op::BitBin { .. })).count();
+        assert_eq!(bits, 4, "Shl, Shr, Or and And lower directly");
+        let out = run_fragment_uniforms(src, GlApi::WebGl2, &[1.0, 64.0], &NullSampler);
+        assert_eq!(out[0][0].to_array()[0], 10.0);
     }
 }
 
