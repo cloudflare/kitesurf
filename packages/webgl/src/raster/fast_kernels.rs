@@ -1076,6 +1076,8 @@ const EXT_VSUBS: u8 = 7;
 const EXT_VSUBR: u8 = 8;
 const EXT_COS: u8 = 9;
 const EXT_ABS: u8 = 10;
+const EXT_MUL_SIN: u8 = 11;
+const EXT_MUL_COS: u8 = 12;
 
 /// Fused micro-op kinds that reuse a base opcode with bit 7 set. Each keeps the operands
 /// needed to reproduce the unfused pair or triple bit for bit.
@@ -1085,6 +1087,7 @@ const K_VMUL_MUL: u8 = 0x80 | K_VMUL;
 const K_VMUL_SUBR: u8 = 0x80 | K_VMULS;
 const K_SUB_DIV_CLAMP: u8 = 0x80 | K_CLAMP;
 const K_LEN2: u8 = 0x80 | K_SQRT;
+const K_MULADD_SIN: u8 = 0x80 | K_MULADD;
 
 /// One native SIMD micro-op. `kind` holds the opcode in its low five bits and `width - 1` in
 /// bits 5-6; `dst` names a temporary run base. `a`, `b` and `c` are operand bytes, except
@@ -1716,6 +1719,63 @@ fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
 /// True when `vals[..lanes]` is the contiguous temporary run starting at `base`.
 fn temp_run(vals: &[RVal; 4], lanes: u8, base: u16) -> bool {
     (0..lanes as usize).all(|k| vals[k] == RVal::Temp(base + k as u16))
+}
+
+/// Fuses a scalar `sin`/`cos` into the `mul` or `mul_add` that feeds it when the intermediate
+/// dies, so the trigonometric op reads the product straight from registers.
+fn fuse_sin_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
+    let mut i = 0;
+    while i + 1 < raw.len() {
+        let first = raw[i];
+        let second = raw[i + 1];
+        let scalar = first.width == 1 && first.lanes == 1;
+        let feeds = second.kind == K_EXT
+            && second.width == 1
+            && second.lanes == 1
+            && second.a[0] == RVal::Temp(first.dst)
+            && (first.dst == second.dst
+                || !reg_live_after(raw, out_vals, i + 2, first.dst));
+        let trig = matches!(second.imm, EXT_SIN | EXT_COS);
+        if !(scalar && feeds && trig) {
+            i += 1;
+            continue;
+        }
+        let fused = if first.kind == K_MUL {
+            RawOp {
+                kind: K_EXT,
+                width: 1,
+                dst: second.dst,
+                lanes: 1,
+                a: first.a,
+                b: first.b,
+                c: [RVal::Unused; 4],
+                d: [RVal::Unused; 4],
+                du: RVal::Unused,
+                dv: RVal::Unused,
+                imm: if second.imm == EXT_SIN { EXT_MUL_SIN } else { EXT_MUL_COS },
+            }
+        } else if first.kind == K_MULADD && second.imm == EXT_SIN {
+            RawOp {
+                kind: K_MULADD_SIN,
+                width: 1,
+                dst: second.dst,
+                lanes: 1,
+                a: first.a,
+                b: first.b,
+                c: first.c,
+                d: [RVal::Unused; 4],
+                du: RVal::Unused,
+                dv: RVal::Unused,
+                imm: 0,
+            }
+        } else {
+            i += 1;
+            continue;
+        };
+        raw[i] = fused;
+        raw.remove(i + 1);
+        i += 1;
+    }
 }
 
 /// Fuses `(a * s) -/+ c`, `(a * s1) * s2`, `sqrt(y*y + x*x)` and `clamp((a - b) / c, 0, 1)`
@@ -2792,6 +2852,7 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     fuse_uv_offsets(&mut raw, &out_vals);
     fuse_lit_ops(&mut raw, &out_vals);
     fuse_chain_ops(&mut raw, &out_vals, &consts);
+    fuse_sin_ops(&mut raw, &out_vals);
     let mut tape = MicroTape {
         ops: [MicroOp::NONE; MAX_TAPE_OPS],
         len: 0,
@@ -3144,7 +3205,7 @@ fn tape_load(
     true
 }
 
-/// Evaluates a scalar or vector lane op one quad at a time so no lane register is copied.
+/// Evaluates a scalar or vector lane op across the four quads of every lane in the run.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn tape_vbin(
@@ -3162,19 +3223,47 @@ fn tape_vbin(
     }
     let kind = op.kind & 0x1f;
     for k in 0..width {
-        let a = quads_of(lane_src(op.a, k, regs, mask, inputs, uniforms, consts));
-        let b = quads_of(lane_src(op.b, k, regs, mask, inputs, uniforms, consts));
-        let out = &mut regs[(dst + k) & mask];
-        for q in 0..4 {
-            out.0[q] = match kind {
-                K_VADD | K_ADD => a[q].add(b[q]),
-                K_VSUB | K_SUB => a[q].sub(b[q]),
-                K_VMUL | K_MUL => a[q].mul(b[q]),
-                K_DIV => a[q].div(b[q]),
-                K_MAX => a[q].max(b[q]),
-                K_MIN => a[q].min(b[q]),
-                _ => return false,
-            };
+        let (a0, a1, a2, a3) = lane_quads(op.a, k, regs, mask, inputs, uniforms, consts);
+        let (b0, b1, b2, b3) = lane_quads(op.b, k, regs, mask, inputs, uniforms, consts);
+        let out = &mut regs[dst + k];
+        match kind {
+            K_VADD | K_ADD => {
+                out.0[0] = a0.add(b0);
+                out.0[1] = a1.add(b1);
+                out.0[2] = a2.add(b2);
+                out.0[3] = a3.add(b3);
+            }
+            K_VSUB | K_SUB => {
+                out.0[0] = a0.sub(b0);
+                out.0[1] = a1.sub(b1);
+                out.0[2] = a2.sub(b2);
+                out.0[3] = a3.sub(b3);
+            }
+            K_VMUL | K_MUL => {
+                out.0[0] = a0.mul(b0);
+                out.0[1] = a1.mul(b1);
+                out.0[2] = a2.mul(b2);
+                out.0[3] = a3.mul(b3);
+            }
+            K_DIV => {
+                out.0[0] = a0.div(b0);
+                out.0[1] = a1.div(b1);
+                out.0[2] = a2.div(b2);
+                out.0[3] = a3.div(b3);
+            }
+            K_MAX => {
+                out.0[0] = a0.max(b0);
+                out.0[1] = a1.max(b1);
+                out.0[2] = a2.max(b2);
+                out.0[3] = a3.max(b3);
+            }
+            K_MIN => {
+                out.0[0] = a0.min(b0);
+                out.0[1] = a1.min(b1);
+                out.0[2] = a2.min(b2);
+                out.0[3] = a3.min(b3);
+            }
+            _ => return false,
         }
     }
     true
@@ -4135,18 +4224,6 @@ fn norm3_pair(a: [Lane4; 3], b: [Lane4; 3]) -> ([Lane4; 3], [Lane4; 3]) {
     )
 }
 
-/// Combines one quad of two `norm3` operands before normalizing it.
-#[inline(always)]
-fn norm3_bin_quad(a: Run3, b: Run3, q: usize, sign: Lane4) -> [Lane4; 3] {
-    let av = a.quad(q);
-    let bv = b.quad(q);
-    [
-        av[0].add(bv[0].xor(sign)),
-        av[1].add(bv[1].xor(sign)),
-        av[2].add(bv[2].xor(sign)),
-    ]
-}
-
 /// Writes two normalized quads into consecutive quad slots of `out`.
 #[inline(always)]
 fn norm3_store_pair(out: &mut [Lane16; 3], q: usize, a: [Lane4; 3], b: [Lane4; 3]) {
@@ -4241,12 +4318,90 @@ fn tape_norm3_bin(
     };
     let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
-    let (n0, n1) =
-        norm3_pair(norm3_bin_quad(a, b, 0, sign), norm3_bin_quad(a, b, 1, sign));
-    norm3_store_pair(out, 0, n0, n1);
-    let (n2, n3) =
-        norm3_pair(norm3_bin_quad(a, b, 2, sign), norm3_bin_quad(a, b, 3, sign));
-    norm3_store_pair(out, 2, n2, n3);
+    match (a, b) {
+        (Run3::Lanes(a), Run3::Lanes(b)) => {
+            let (n0, n1) = norm3_pair(
+                [
+                    a[0].0[0].add(b[0].0[0].xor(sign)),
+                    a[1].0[0].add(b[1].0[0].xor(sign)),
+                    a[2].0[0].add(b[2].0[0].xor(sign)),
+                ],
+                [
+                    a[0].0[1].add(b[0].0[1].xor(sign)),
+                    a[1].0[1].add(b[1].0[1].xor(sign)),
+                    a[2].0[1].add(b[2].0[1].xor(sign)),
+                ],
+            );
+            norm3_store_pair(out, 0, n0, n1);
+            let (n2, n3) = norm3_pair(
+                [
+                    a[0].0[2].add(b[0].0[2].xor(sign)),
+                    a[1].0[2].add(b[1].0[2].xor(sign)),
+                    a[2].0[2].add(b[2].0[2].xor(sign)),
+                ],
+                [
+                    a[0].0[3].add(b[0].0[3].xor(sign)),
+                    a[1].0[3].add(b[1].0[3].xor(sign)),
+                    a[2].0[3].add(b[2].0[3].xor(sign)),
+                ],
+            );
+            norm3_store_pair(out, 2, n2, n3);
+        }
+        (Run3::Lanes(a), Run3::Scalars(b)) => {
+            let b0 = Lane4::splat_f32(b[0]).xor(sign);
+            let b1 = Lane4::splat_f32(b[1]).xor(sign);
+            let b2 = Lane4::splat_f32(b[2]).xor(sign);
+            let (n0, n1) = norm3_pair(
+                [a[0].0[0].add(b0), a[1].0[0].add(b1), a[2].0[0].add(b2)],
+                [a[0].0[1].add(b0), a[1].0[1].add(b1), a[2].0[1].add(b2)],
+            );
+            norm3_store_pair(out, 0, n0, n1);
+            let (n2, n3) = norm3_pair(
+                [a[0].0[2].add(b0), a[1].0[2].add(b1), a[2].0[2].add(b2)],
+                [a[0].0[3].add(b0), a[1].0[3].add(b1), a[2].0[3].add(b2)],
+            );
+            norm3_store_pair(out, 2, n2, n3);
+        }
+        (Run3::Scalars(a), Run3::Lanes(b)) => {
+            let a0 = Lane4::splat_f32(a[0]);
+            let a1 = Lane4::splat_f32(a[1]);
+            let a2 = Lane4::splat_f32(a[2]);
+            let (n0, n1) = norm3_pair(
+                [
+                    a0.add(b[0].0[0].xor(sign)),
+                    a1.add(b[1].0[0].xor(sign)),
+                    a2.add(b[2].0[0].xor(sign)),
+                ],
+                [
+                    a0.add(b[0].0[1].xor(sign)),
+                    a1.add(b[1].0[1].xor(sign)),
+                    a2.add(b[2].0[1].xor(sign)),
+                ],
+            );
+            norm3_store_pair(out, 0, n0, n1);
+            let (n2, n3) = norm3_pair(
+                [
+                    a0.add(b[0].0[2].xor(sign)),
+                    a1.add(b[1].0[2].xor(sign)),
+                    a2.add(b[2].0[2].xor(sign)),
+                ],
+                [
+                    a0.add(b[0].0[3].xor(sign)),
+                    a1.add(b[1].0[3].xor(sign)),
+                    a2.add(b[2].0[3].xor(sign)),
+                ],
+            );
+            norm3_store_pair(out, 2, n2, n3);
+        }
+        (Run3::Scalars(a), Run3::Scalars(b)) => {
+            let (nx, ny, nz) = norm3_quad(
+                Lane4::splat_f32(a[0]).add(Lane4::splat_f32(b[0]).xor(sign)),
+                Lane4::splat_f32(a[1]).add(Lane4::splat_f32(b[1]).xor(sign)),
+                Lane4::splat_f32(a[2]).add(Lane4::splat_f32(b[2]).xor(sign)),
+            );
+            norm3_store_all(out, [nx, ny, nz]);
+        }
+    }
     true
 }
 
@@ -4405,56 +4560,84 @@ fn tape_cold_op(
     true
 }
 
-/// Computes `sin` for one quad with the same constants and rounding as `sin_fast_v128`.
+/// Applies one fast-range `sin` pair with shared constants, matching `sin_fast_v128` exactly.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn sin_fast_quad(x: Lane4) -> Lane4 {
-    let inv_pi = Lane4::splat_f32(core::f32::consts::FRAC_1_PI);
-    let zero = Lane4::splat_f32(0.0);
-    let k = x.mul(inv_pi).round().add(zero);
-    let mut r = x.sub(k.mul(Lane4::splat_f32(3.140_625)));
-    r = r.sub(k.mul(Lane4::splat_f32(0.000_961_303_7)));
-    r = r.sub(k.mul(Lane4::splat_f32(6.349_878_8e-6)));
-    let r2 = r.mul(r);
-    let r4 = r2.mul(r2);
-    let c1 = Lane4::splat_f32(0.999_999_2);
-    let c3 = Lane4::splat_f32(-0.166_656_76);
-    let c5 = Lane4::splat_f32(0.008_313_191);
-    let c7 = Lane4::splat_f32(-0.000_185_225_39);
-    let p = r4.mul_add(c7.mul_add(r2, c5), c3.mul_add(r2, c1));
-    let y = r.mul(p);
-    let sign =
-        core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k.0), 31);
-    Lane4(core::arch::wasm32::v128_xor(y.0, sign))
+fn sin_fast_pair(
+    x0: Lane4,
+    x1: Lane4,
+    inv_pi: Lane4,
+    zero: Lane4,
+    pi1: Lane4,
+    pi2: Lane4,
+    pi3: Lane4,
+    c1: Lane4,
+    c3: Lane4,
+    c5: Lane4,
+    c7: Lane4,
+) -> (Lane4, Lane4) {
+    let k0 = x0.mul(inv_pi).round().add(zero);
+    let k1 = x1.mul(inv_pi).round().add(zero);
+    let r0 = x0.sub(k0.mul(pi1)).sub(k0.mul(pi2)).sub(k0.mul(pi3));
+    let r1 = x1.sub(k1.mul(pi1)).sub(k1.mul(pi2)).sub(k1.mul(pi3));
+    let s0 = core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k0.0), 31);
+    let s1 = core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k1.0), 31);
+    let r20 = r0.mul(r0);
+    let r21 = r1.mul(r1);
+    let r40 = r20.mul(r20);
+    let r41 = r21.mul(r21);
+    let p0 = r40.mul_add(c7.mul_add(r20, c5), c3.mul_add(r20, c1));
+    let p1 = r41.mul_add(c7.mul_add(r21, c5), c3.mul_add(r21, c1));
+    let y0 = r0.mul(p0);
+    let y1 = r1.mul(p1);
+    (
+        Lane4(core::arch::wasm32::v128_xor(y0.0, s0)),
+        Lane4(core::arch::wasm32::v128_xor(y1.0, s1)),
+    )
 }
 
-/// Writes `sin` for all 16 lanes; on wasm SIMD the common in-range case writes each quad
-/// directly, and the exact per-lane fallback stays outlined.
+/// Writes `sin` for all 16 lanes; on wasm SIMD the in-range case shares one constant setup
+/// across two-quad pairs, and the exact per-lane fallback stays outlined.
 #[inline(always)]
-fn sin_lane16_into(v: Lane16, out: &mut Lane16) {
+fn sin_quads_into(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let q = v.0;
         let lim = Lane4::splat_f32(65_536.0);
-        let fast = q[0]
+        let fast = x0
             .abs()
             .le(lim)
-            .and(q[1].abs().le(lim))
-            .and(q[2].abs().le(lim))
-            .and(q[3].abs().le(lim));
+            .and(x1.abs().le(lim))
+            .and(x2.abs().le(lim))
+            .and(x3.abs().le(lim));
         if fast.mask_all() {
-            out.0[0] = sin_fast_quad(q[0]);
-            out.0[1] = sin_fast_quad(q[1]);
-            out.0[2] = sin_fast_quad(q[2]);
-            out.0[3] = sin_fast_quad(q[3]);
+            let inv_pi = Lane4::splat_f32(core::f32::consts::FRAC_1_PI);
+            let zero = Lane4::splat_f32(0.0);
+            let pi1 = Lane4::splat_f32(3.140_625);
+            let pi2 = Lane4::splat_f32(0.000_961_303_7);
+            let pi3 = Lane4::splat_f32(6.349_878_8e-6);
+            let c1 = Lane4::splat_f32(0.999_999_2);
+            let c3 = Lane4::splat_f32(-0.166_656_76);
+            let c5 = Lane4::splat_f32(0.008_313_191);
+            let c7 = Lane4::splat_f32(-0.000_185_225_39);
+            let (y0, y1) =
+                sin_fast_pair(x0, x1, inv_pi, zero, pi1, pi2, pi3, c1, c3, c5, c7);
+            out.0[0] = y0;
+            out.0[1] = y1;
+            let (y2, y3) =
+                sin_fast_pair(x2, x3, inv_pi, zero, pi1, pi2, pi3, c1, c3, c5, c7);
+            out.0[2] = y2;
+            out.0[3] = y3;
             return;
         }
-        sin_lane16_slow(v, out);
+        sin_lane16_slow(x0, x1, x2, x3, out);
         return;
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        *out = v.sin();
+        out.0[0] = x0.sin();
+        out.0[1] = x1.sin();
+        out.0[2] = x2.sin();
+        out.0[3] = x3.sin();
     }
 }
 
@@ -4462,7 +4645,7 @@ fn sin_lane16_into(v: Lane16, out: &mut Lane16) {
 #[inline(always)]
 fn sin_lane16(v: Lane16) -> Lane16 {
     let mut out = Lane16::zero();
-    sin_lane16_into(v, &mut out);
+    sin_quads_into(v.0[0], v.0[1], v.0[2], v.0[3], &mut out);
     out
 }
 
@@ -4470,59 +4653,93 @@ fn sin_lane16(v: Lane16) -> Lane16 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[cold]
 #[inline(never)]
-fn sin_lane16_slow(v: Lane16, out: &mut Lane16) {
-    *out = v.sin();
+fn sin_lane16_slow(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16) {
+    out.0[0] = x0.sin();
+    out.0[1] = x1.sin();
+    out.0[2] = x2.sin();
+    out.0[3] = x3.sin();
 }
 
-/// Computes `cos` for one quad with the same constants and rounding as `cos_fast_v128`.
+/// Applies one fast-range `cos` pair with shared constants, matching `cos_fast_v128` exactly.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn cos_fast_quad(x: Lane4) -> Lane4 {
-    let inv_pi = Lane4::splat_f32(core::f32::consts::FRAC_1_PI);
-    let k = x.mul(inv_pi).round();
-    let mut r = x.sub(k.mul(Lane4::splat_f32(3.140_625)));
-    r = r.sub(k.mul(Lane4::splat_f32(0.000_961_303_7)));
-    r = r.sub(k.mul(Lane4::splat_f32(6.349_878_8e-6)));
-    let s = r.mul(r);
-    let s2 = s.mul(s);
-    let p01 = Lane4::splat_f32(-0.499_999_9).mul_add(s, Lane4::splat_f32(1.0));
-    let p23 = Lane4::splat_f32(-0.001_386_861_1).mul_add(s, Lane4::splat_f32(0.041_665_67));
-    let p = s2.mul_add(
-        Lane4::splat_f32(0.000_023_476_086).mul_add(s2, p23),
-        p01,
-    );
-    let sign =
-        core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k.0), 31);
-    Lane4(core::arch::wasm32::v128_xor(p.0, sign))
+fn cos_fast_pair(
+    x0: Lane4,
+    x1: Lane4,
+    inv_pi: Lane4,
+    pi1: Lane4,
+    pi2: Lane4,
+    pi3: Lane4,
+    c2: Lane4,
+    c4: Lane4,
+    c6: Lane4,
+    c8: Lane4,
+    one: Lane4,
+) -> (Lane4, Lane4) {
+    let k0 = x0.mul(inv_pi).round();
+    let k1 = x1.mul(inv_pi).round();
+    let r0 = x0.sub(k0.mul(pi1)).sub(k0.mul(pi2)).sub(k0.mul(pi3));
+    let r1 = x1.sub(k1.mul(pi1)).sub(k1.mul(pi2)).sub(k1.mul(pi3));
+    let s0 = core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k0.0), 31);
+    let s1 = core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k1.0), 31);
+    let r20 = r0.mul(r0);
+    let r21 = r1.mul(r1);
+    let r40 = r20.mul(r20);
+    let r41 = r21.mul(r21);
+    let p010 = c2.mul_add(r20, one);
+    let p011 = c2.mul_add(r21, one);
+    let p230 = c6.mul_add(r20, c4);
+    let p231 = c6.mul_add(r21, c4);
+    let p0 = r40.mul_add(c8.mul_add(r40, p230), p010);
+    let p1 = r41.mul_add(c8.mul_add(r41, p231), p011);
+    (
+        Lane4(core::arch::wasm32::v128_xor(p0.0, s0)),
+        Lane4(core::arch::wasm32::v128_xor(p1.0, s1)),
+    )
 }
 
-/// Writes `cos` for all 16 lanes; on wasm SIMD the common in-range case shares one constant
-/// setup across the four quads, and the exact per-lane fallback stays outlined.
+/// Writes `cos` for all 16 lanes; on wasm SIMD the in-range case shares one constant setup
+/// across two-quad pairs, and the exact per-lane fallback stays outlined.
 #[inline(always)]
-fn cos_lane16_into(v: Lane16, out: &mut Lane16) {
+fn cos_quads_into(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let q = v.0;
         let lim = Lane4::splat_f32(65_536.0);
-        let fast = q[0]
+        let fast = x0
             .abs()
             .le(lim)
-            .and(q[1].abs().le(lim))
-            .and(q[2].abs().le(lim))
-            .and(q[3].abs().le(lim));
+            .and(x1.abs().le(lim))
+            .and(x2.abs().le(lim))
+            .and(x3.abs().le(lim));
         if fast.mask_all() {
-            out.0[0] = cos_fast_quad(q[0]);
-            out.0[1] = cos_fast_quad(q[1]);
-            out.0[2] = cos_fast_quad(q[2]);
-            out.0[3] = cos_fast_quad(q[3]);
+            let inv_pi = Lane4::splat_f32(core::f32::consts::FRAC_1_PI);
+            let pi1 = Lane4::splat_f32(3.140_625);
+            let pi2 = Lane4::splat_f32(0.000_961_303_7);
+            let pi3 = Lane4::splat_f32(6.349_878_8e-6);
+            let c2 = Lane4::splat_f32(-0.499_999_9);
+            let c4 = Lane4::splat_f32(0.041_665_67);
+            let c6 = Lane4::splat_f32(-0.001_386_861_1);
+            let c8 = Lane4::splat_f32(0.000_023_476_086);
+            let one = Lane4::splat_f32(1.0);
+            let (y0, y1) =
+                cos_fast_pair(x0, x1, inv_pi, pi1, pi2, pi3, c2, c4, c6, c8, one);
+            out.0[0] = y0;
+            out.0[1] = y1;
+            let (y2, y3) =
+                cos_fast_pair(x2, x3, inv_pi, pi1, pi2, pi3, c2, c4, c6, c8, one);
+            out.0[2] = y2;
+            out.0[3] = y3;
             return;
         }
-        cos_lane16_slow(v, out);
+        cos_lane16_slow(x0, x1, x2, x3, out);
         return;
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        *out = v.cos();
+        out.0[0] = x0.cos();
+        out.0[1] = x1.cos();
+        out.0[2] = x2.cos();
+        out.0[3] = x3.cos();
     }
 }
 
@@ -4530,7 +4747,7 @@ fn cos_lane16_into(v: Lane16, out: &mut Lane16) {
 #[inline(always)]
 fn cos_lane16(v: Lane16) -> Lane16 {
     let mut out = Lane16::zero();
-    cos_lane16_into(v, &mut out);
+    cos_quads_into(v.0[0], v.0[1], v.0[2], v.0[3], &mut out);
     out
 }
 
@@ -4538,8 +4755,28 @@ fn cos_lane16(v: Lane16) -> Lane16 {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[cold]
 #[inline(never)]
-fn cos_lane16_slow(v: Lane16, out: &mut Lane16) {
-    *out = v.cos();
+fn cos_lane16_slow(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16) {
+    out.0[0] = x0.cos();
+    out.0[1] = x1.cos();
+    out.0[2] = x2.cos();
+    out.0[3] = x3.cos();
+}
+
+/// Resolves one quad source into four quads without a by-value `Lane16` return.
+#[inline(always)]
+fn lane_quads(
+    src: u8,
+    off: usize,
+    regs: &[Lane16],
+    mask: usize,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> (Lane4, Lane4, Lane4, Lane4) {
+    match lane_src(src, off, regs, mask, inputs, uniforms, consts) {
+        LaneSrc::Lane(v) => (v.0[0], v.0[1], v.0[2], v.0[3]),
+        LaneSrc::Splat(s) => (s, s, s, s),
+    }
 }
 
 #[inline(never)]
@@ -4553,8 +4790,72 @@ fn tape_sin(
 ) {
     let mask = regs.len() - 1;
     let dst = op.dst as usize & mask;
-    let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
-    sin_lane16_into(v, &mut regs[dst]);
+    let (x0, x1, x2, x3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+    sin_quads_into(x0, x1, x2, x3, &mut regs[dst]);
+}
+
+/// Evaluates `sin(a * b)` for one scalar lane into `regs[dst]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sin_mul(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    let (a0, a1, a2, a3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+    let (b0, b1, b2, b3) = lane_quads(op.b, 0, regs, mask, inputs, uniforms, consts);
+    let x0 = a0.mul(b0);
+    let x1 = a1.mul(b1);
+    let x2 = a2.mul(b2);
+    let x3 = a3.mul(b3);
+    sin_quads_into(x0, x1, x2, x3, &mut regs[dst]);
+}
+
+/// Evaluates `sin(a * b + c)` for one scalar lane into `regs[dst]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sin_madd(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    let (a0, a1, a2, a3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+    let (b0, b1, b2, b3) = lane_quads(op.b, 0, regs, mask, inputs, uniforms, consts);
+    let (c0, c1, c2, c3) = lane_quads(op.c, 0, regs, mask, inputs, uniforms, consts);
+    let x0 = a0.mul_add(b0, c0);
+    let x1 = a1.mul_add(b1, c1);
+    let x2 = a2.mul_add(b2, c2);
+    let x3 = a3.mul_add(b3, c3);
+    sin_quads_into(x0, x1, x2, x3, &mut regs[dst]);
+}
+
+/// Evaluates `cos(a * b)` for one scalar lane into `regs[dst]`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_cos_mul(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    let (a0, a1, a2, a3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+    let (b0, b1, b2, b3) = lane_quads(op.b, 0, regs, mask, inputs, uniforms, consts);
+    let x0 = a0.mul(b0);
+    let x1 = a1.mul(b1);
+    let x2 = a2.mul(b2);
+    let x3 = a3.mul(b3);
+    cos_quads_into(x0, x1, x2, x3, &mut regs[dst]);
 }
 
 #[inline(never)]
@@ -4568,10 +4869,11 @@ fn tape_cos_abs(
 ) {
     let mask = regs.len() - 1;
     let dst = op.dst as usize & mask;
-    let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
     if op.c == EXT_COS {
-        cos_lane16_into(v, &mut regs[dst]);
+        let (x0, x1, x2, x3) = lane_quads(op.a, 0, regs, mask, inputs, uniforms, consts);
+        cos_quads_into(x0, x1, x2, x3, &mut regs[dst]);
     } else {
+        let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
         regs[dst] = v.abs();
     }
 }
@@ -4798,8 +5100,15 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     return false;
                 }
             }
-            K_VFMADDS | K_MULADD => {
+            K_VFMADDS => {
                 if !tape_vfmadds(regs, op, inputs, uniforms, consts) {
+                    return false;
+                }
+            }
+            K_MULADD => {
+                if op.kind & 0x80 != 0 {
+                    tape_sin_madd(regs, op, inputs, uniforms, consts);
+                } else if !tape_vfmadds(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
@@ -4830,6 +5139,8 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         }
                         EXT_SIN => tape_sin(regs, op, inputs, uniforms, consts),
                         EXT_COS | EXT_ABS => tape_cos_abs(regs, op, inputs, uniforms, consts),
+                        EXT_MUL_SIN => tape_sin_mul(regs, op, inputs, uniforms, consts),
+                        EXT_MUL_COS => tape_cos_mul(regs, op, inputs, uniforms, consts),
                         EXT_VADDS | EXT_VSUBS | EXT_VSUBR => {
                             if !tape_vbin_s(regs, op, inputs, uniforms, consts) {
                                 return false;
@@ -4859,11 +5170,26 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         }
     }
     let Some(out) = outs.first_mut() else { return false };
+    tape_out(tape, &tape_regs[..N], inputs, uniforms, consts, out);
+    true
+}
+
+/// Resolves the four tape output lanes into `out`; shared by every `eval_tape_ops` copy.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_out(
+    tape: &MicroTape,
+    regs: &[Lane16],
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    out: &mut [Lane16; 4],
+) {
     let out_src = u32::from_le_bytes(tape.out);
-    let regs = &tape_regs[..N];
+    let mask = regs.len() - 1;
     for (ch, slot) in out.iter_mut().enumerate() {
         let src = (out_src >> (ch * 8)) as u8;
-        match lane_src(src, 0, &*regs, N - 1, inputs, uniforms, consts) {
+        match lane_src(src, 0, regs, mask, inputs, uniforms, consts) {
             LaneSrc::Lane(v) => *slot = *v,
             LaneSrc::Splat(s) => {
                 for q in 0..4 {
@@ -4872,7 +5198,6 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             }
         }
     }
-    true
 }
 
 /// Evaluates a tape with a by-value active mask, keeping callers off an address-taken copy.
@@ -6882,7 +7207,10 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         for code in [EXT_FRAG_X, EXT_FRAG_Y, EXT_FWIDTH, EXT_SIN] {
             assert!(
-                ops.iter().any(|op| op.kind & 0x80 != 0 && op.c == code),
+                ops.iter().any(|op| {
+                    (op.kind & 0x80 != 0 && op.c == code)
+                        || (code == EXT_SIN && op.kind == K_MULADD_SIN)
+                }),
                 "missing extension op {code}"
             );
         }
@@ -7033,7 +7361,10 @@ void main() {
         let ops = &tape.ops[..tape.len as usize];
         for code in [EXT_COS, EXT_ABS] {
             assert!(
-                ops.iter().any(|op| op.kind & 0x80 != 0 && op.c == code),
+                ops.iter().any(|op| {
+                    (op.kind & 0x80 != 0 && op.c == code)
+                        || (code == EXT_COS && op.kind == K_EXT && op.c == EXT_MUL_COS)
+                }),
                 "missing extension op {code}"
             );
         }
