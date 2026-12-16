@@ -2435,18 +2435,8 @@ const CMP_GT: u8 = CmpOp::Gt as u8;
 const CMP_GE: u8 = CmpOp::Ge as u8;
 const CMP_EQ: u8 = CmpOp::Eq as u8;
 
-fn cmp_lane16(code: u8, a: Lane16, b: Lane16) -> Lane16 {
-    match code {
-        CMP_LT => a.lt(b),
-        CMP_LE => a.le(b),
-        CMP_GT => a.gt(b),
-        CMP_GE => a.ge(b),
-        CMP_EQ => a.eq(b),
-        _ => a.ne(b),
-    }
-}
-
 /// Converts a 16-lane mask into a 16-bit lane bitmask.
+#[cfg(test)]
 #[inline(always)]
 fn lane16_bits(v: Lane16) -> u16 {
     let mut bits = 0u16;
@@ -2469,33 +2459,6 @@ fn missing_lane(src: u8, off: usize) -> Lane16 {
 #[inline(never)]
 fn missing_quad(src: u8, off: usize, q: usize) -> Lane4 {
     Lane4::splat_f32(f32::from_bits((src as u32) ^ (off as u32) ^ (q as u32)))
-}
-
-/// Resolves one operand lane. The input miss is unreachable after `eval_tape`'s slot check,
-/// so it reuses a temp lane instead of materializing a spilled zero constant.
-#[inline(always)]
-fn lane_at<const N: usize>(
-    src: u8,
-    off: usize,
-    regs: &[Lane16; N],
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> Lane16 {
-    if src < 64 {
-        return regs[((src as usize) + off) & (N - 1)];
-    }
-    match src >> 6 {
-        SRC_INPUT => inputs
-            .get((src as usize & 63) + off)
-            .copied()
-            .unwrap_or_else(|| missing_lane(src, off)),
-        SRC_UNIFORM => uniforms
-            .get((src as usize & 63) + off)
-            .map(|&v| Lane16::splat_f32(v))
-            .unwrap_or_else(|| missing_lane(src, off)),
-        _ => Lane16::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
-    }
 }
 
 /// Resolves one operand lane from a temporary file of runtime length `mask + 1`.
@@ -2549,6 +2512,60 @@ fn lane_at_q_slice(
             .get((src as usize & 63) + off)
             .map_or_else(|| missing_quad(src, off, q), |&v| Lane4::splat_f32(v)),
         _ => Lane4::splat_f32(consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)]),
+    }
+}
+
+/// A resolved single-lane operand: a borrowed lane register or one splatted scalar quad.
+#[derive(Clone, Copy)]
+enum LaneSrc<'a> {
+    Lane(&'a Lane16),
+    Splat(Lane4),
+}
+
+/// Resolves one operand lane without copying a whole `Lane16` through the shadow stack.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn lane_src<'a>(
+    src: u8,
+    off: usize,
+    regs: &'a [Lane16],
+    mask: usize,
+    inputs: &'a [Lane16],
+    uniforms: &'a [f32],
+    consts: &'a [f32; MAX_TAPE_CONSTS],
+) -> LaneSrc<'a> {
+    if src < 64 {
+        return LaneSrc::Lane(&regs[((src as usize) + off) & mask]);
+    }
+    match src >> 6 {
+        SRC_INPUT => inputs
+            .get((src as usize & 63) + off)
+            .map_or_else(
+                || {
+                    LaneSrc::Splat(Lane4::splat_f32(f32::from_bits(
+                        u32::from(src) ^ (off as u32),
+                    )))
+                },
+                LaneSrc::Lane,
+            ),
+        SRC_UNIFORM => LaneSrc::Splat(Lane4::splat_f32(
+            uniforms
+                .get((src as usize & 63) + off)
+                .copied()
+                .unwrap_or_else(|| f32::from_bits(u32::from(src) ^ (off as u32))),
+        )),
+        _ => LaneSrc::Splat(Lane4::splat_f32(
+            consts[((src as usize) + off) & (MAX_TAPE_CONSTS - 1)],
+        )),
+    }
+}
+
+/// Materializes the four quads of a resolved lane source so a quad loop branches once.
+#[inline(always)]
+fn quads_of(src: LaneSrc) -> [Lane4; 4] {
+    match src {
+        LaneSrc::Lane(v) => v.0,
+        LaneSrc::Splat(s) => [s, s, s, s],
     }
 }
 
@@ -3394,6 +3411,13 @@ fn tape_sample2d_madd_uv(
     );
 }
 
+/// Masks one comparison quad by the active lanes and returns its 4-bit lane mask.
+#[inline(always)]
+fn discard_bits(cond: Lane4, active: Lane4, all: bool) -> u16 {
+    let masked = if all { cond } else { cond.and(active) };
+    masked.bitmask() as u16
+}
+
 #[inline(never)]
 fn tape_discard_if(
     regs: &[Lane16],
@@ -3405,9 +3429,13 @@ fn tape_discard_if(
     discard_mask: &mut u16,
 ) {
     let mask = regs.len() - 1;
-    let cond = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    *discard_mask |=
-        if active.mask_all() { lane16_bits(cond) } else { lane16_bits(cond.and(*active)) };
+    let cond = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+    let all = active.mask_all();
+    let mut bits = 0u16;
+    for q in 0..4 {
+        bits |= discard_bits(cond[q], active.0[q], all) << (q * 4);
+    }
+    *discard_mask |= bits;
 }
 
 #[inline(never)]
@@ -3421,11 +3449,22 @@ fn tape_discard_cmp(
     discard_mask: &mut u16,
 ) {
     let mask = regs.len() - 1;
-    let a = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let b = lane_at_slice(op.b, 0, regs, mask, inputs, uniforms, consts);
-    let cond = cmp_lane16(op.c, a, b);
-    *discard_mask |=
-        if active.mask_all() { lane16_bits(cond) } else { lane16_bits(cond.and(*active)) };
+    let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+    let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+    let cond = match op.c {
+        CMP_LT => [a[0].lt(b[0]), a[1].lt(b[1]), a[2].lt(b[2]), a[3].lt(b[3])],
+        CMP_LE => [a[0].le(b[0]), a[1].le(b[1]), a[2].le(b[2]), a[3].le(b[3])],
+        CMP_GT => [a[0].gt(b[0]), a[1].gt(b[1]), a[2].gt(b[2]), a[3].gt(b[3])],
+        CMP_GE => [a[0].ge(b[0]), a[1].ge(b[1]), a[2].ge(b[2]), a[3].ge(b[3])],
+        CMP_EQ => [a[0].eq(b[0]), a[1].eq(b[1]), a[2].eq(b[2]), a[3].eq(b[3])],
+        _ => [a[0].ne(b[0]), a[1].ne(b[1]), a[2].ne(b[2]), a[3].ne(b[3])],
+    };
+    let all = active.mask_all();
+    let mut bits = 0u16;
+    for q in 0..4 {
+        bits |= discard_bits(cond[q], active.0[q], all) << (q * 4);
+    }
+    *discard_mask |= bits;
 }
 
 #[inline(never)]
@@ -3437,10 +3476,13 @@ fn tape_select(
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
     let mask = regs.len() - 1;
-    let cond = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let t = lane_at_slice(op.b, 0, regs, mask, inputs, uniforms, consts);
-    let f = lane_at_slice(op.c, 0, regs, mask, inputs, uniforms, consts);
-    regs[op.dst as usize & mask] = Lane16::select(cond, t, f);
+    let dst = op.dst as usize & mask;
+    let cond = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+    let t = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+    let f = quads_of(lane_src(op.c, 0, regs, mask, inputs, uniforms, consts));
+    for q in 0..4 {
+        regs[dst].0[q] = Lane4::select(cond[q], t[q], f[q]);
+    }
 }
 
 /// Computes one quad of `pow`, outlined so only one quad's polynomial is live.
@@ -3484,9 +3526,19 @@ fn tape_sqrt(
     consts: &[f32; MAX_TAPE_CONSTS],
 ) {
     let mask = regs.len() - 1;
-    let a = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let value = if op.kind & 0x1f == K_SQRT { a.sqrt() } else { a.rsqrt() };
-    regs[op.dst as usize & mask] = value;
+    let dst = op.dst as usize & mask;
+    let quads = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+    let mut out = [Lane4::zero(); 4];
+    if op.kind & 0x1f == K_SQRT {
+        for q in 0..4 {
+            out[q] = quads[q].sqrt();
+        }
+    } else {
+        for q in 0..4 {
+            out[q] = quads[q].rsqrt();
+        }
+    }
+    regs[dst] = Lane16(out);
 }
 
 #[inline(never)]
@@ -3496,20 +3548,29 @@ fn tape_dot3(
     inputs: &[Lane16],
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
-) {
+) -> bool {
     let mask = regs.len() - 1;
     let dst = op.dst as usize & mask;
-    let a0 = lane_at_slice(op.a, 0, regs, mask, inputs, uniforms, consts);
-    let b0 = lane_at_slice(op.b, 0, regs, mask, inputs, uniforms, consts);
-    regs[dst] = a0.mul(b0);
-    let a1 = lane_at_slice(op.a, 1, regs, mask, inputs, uniforms, consts);
-    let b1 = lane_at_slice(op.b, 1, regs, mask, inputs, uniforms, consts);
-    let term = a1.mul(b1);
-    regs[dst] = regs[dst].add(term);
-    let a2 = lane_at_slice(op.a, 2, regs, mask, inputs, uniforms, consts);
-    let b2 = lane_at_slice(op.b, 2, regs, mask, inputs, uniforms, consts);
-    let term = a2.mul(b2);
-    regs[dst] = regs[dst].add(term);
+    if dst + 1 > regs.len() {
+        return false;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (out_slice, tail) = rest.split_at_mut(1);
+    let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else { return false };
+    let Some(a) = resolve_run3(op.a, head, tail, dst, 1, inputs, uniforms, consts) else {
+        return false;
+    };
+    let Some(b) = resolve_run3(op.b, head, tail, dst, 1, inputs, uniforms, consts) else {
+        return false;
+    };
+    let mut quads = [Lane4::zero(); 4];
+    for q in 0..4 {
+        let av = a.quad(q);
+        let bv = b.quad(q);
+        quads[q] = av[0].mul(bv[0]).add(av[1].mul(bv[1])).add(av[2].mul(bv[2]));
+    }
+    out[0] = Lane16(quads);
+    true
 }
 
 /// Normalizes one quad, matching the `Lane16` operation order bit for bit.
@@ -3550,6 +3611,30 @@ fn norm3_store_pair(out: &mut [Lane16; 3], q: usize, a: [Lane4; 3], b: [Lane4; 3
     out[2].0[q + 1] = b[2];
 }
 
+/// Normalizes four combined quads and stores them into the four quad slots of `out`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn norm3_store_quads(
+    out: &mut [Lane16; 3],
+    ax: Lane4,
+    ay: Lane4,
+    az: Lane4,
+    bx: Lane4,
+    by: Lane4,
+    bz: Lane4,
+    cx: Lane4,
+    cy: Lane4,
+    cz: Lane4,
+    dx: Lane4,
+    dy: Lane4,
+    dz: Lane4,
+) {
+    let (n0, n1) = norm3_pair([ax, ay, az], [bx, by, bz]);
+    norm3_store_pair(out, 0, n0, n1);
+    let (n2, n3) = norm3_pair([cx, cy, cz], [dx, dy, dz]);
+    norm3_store_pair(out, 2, n2, n3);
+}
+
 /// Broadcasts one normalized quad into all four quad slots of `out`.
 #[inline(always)]
 fn norm3_store_all(out: &mut [Lane16; 3], n: [Lane4; 3]) {
@@ -3581,16 +3666,21 @@ fn tape_norm3(
     };
     match src {
         Run3::Lanes(s) => {
-            let (n0, n1) = norm3_pair(
-                [s[0].0[0], s[1].0[0], s[2].0[0]],
-                [s[0].0[1], s[1].0[1], s[2].0[1]],
+            norm3_store_quads(
+                out,
+                s[0].0[0],
+                s[1].0[0],
+                s[2].0[0],
+                s[0].0[1],
+                s[1].0[1],
+                s[2].0[1],
+                s[0].0[2],
+                s[1].0[2],
+                s[2].0[2],
+                s[0].0[3],
+                s[1].0[3],
+                s[2].0[3],
             );
-            norm3_store_pair(out, 0, n0, n1);
-            let (n2, n3) = norm3_pair(
-                [s[0].0[2], s[1].0[2], s[2].0[2]],
-                [s[0].0[3], s[1].0[3], s[2].0[3]],
-            );
-            norm3_store_pair(out, 2, n2, n3);
         }
         Run3::Scalars(s) => {
             let (nx, ny, nz) = norm3_quad(
@@ -3602,18 +3692,6 @@ fn tape_norm3(
         }
     }
     true
-}
-
-/// Combines one quad of two `norm3` operands before normalizing it.
-#[inline(always)]
-fn norm3_bin_quad(a: Run3, b: Run3, q: usize, sign: Lane4) -> [Lane4; 3] {
-    let av = a.quad(q);
-    let bv = b.quad(q);
-    [
-        av[0].add(bv[0].xor(sign)),
-        av[1].add(bv[1].xor(sign)),
-        av[2].add(bv[2].xor(sign)),
-    ]
 }
 
 #[inline(never)]
@@ -3640,12 +3718,90 @@ fn tape_norm3_bin(
     };
     let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
-    let (n0, n1) =
-        norm3_pair(norm3_bin_quad(a, b, 0, sign), norm3_bin_quad(a, b, 1, sign));
-    norm3_store_pair(out, 0, n0, n1);
-    let (n2, n3) =
-        norm3_pair(norm3_bin_quad(a, b, 2, sign), norm3_bin_quad(a, b, 3, sign));
-    norm3_store_pair(out, 2, n2, n3);
+    match (a, b) {
+        (Run3::Lanes(la), Run3::Lanes(lb)) => {
+            let q = |q: usize| {
+                [
+                    la[0].0[q].add(lb[0].0[q].xor(sign)),
+                    la[1].0[q].add(lb[1].0[q].xor(sign)),
+                    la[2].0[q].add(lb[2].0[q].xor(sign)),
+                ]
+            };
+            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
+            norm3_store_quads(
+                out,
+                q0[0],
+                q0[1],
+                q0[2],
+                q1[0],
+                q1[1],
+                q1[2],
+                q2[0],
+                q2[1],
+                q2[2],
+                q3[0],
+                q3[1],
+                q3[2],
+            );
+        }
+        (Run3::Lanes(la), Run3::Scalars(sb)) => {
+            let bx = Lane4::splat_f32(sb[0]).xor(sign);
+            let by = Lane4::splat_f32(sb[1]).xor(sign);
+            let bz = Lane4::splat_f32(sb[2]).xor(sign);
+            let q = |q: usize| [la[0].0[q].add(bx), la[1].0[q].add(by), la[2].0[q].add(bz)];
+            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
+            norm3_store_quads(
+                out,
+                q0[0],
+                q0[1],
+                q0[2],
+                q1[0],
+                q1[1],
+                q1[2],
+                q2[0],
+                q2[1],
+                q2[2],
+                q3[0],
+                q3[1],
+                q3[2],
+            );
+        }
+        (Run3::Scalars(sa), Run3::Lanes(lb)) => {
+            let ax = Lane4::splat_f32(sa[0]);
+            let ay = Lane4::splat_f32(sa[1]);
+            let az = Lane4::splat_f32(sa[2]);
+            let q = |q: usize| {
+                [
+                    ax.add(lb[0].0[q].xor(sign)),
+                    ay.add(lb[1].0[q].xor(sign)),
+                    az.add(lb[2].0[q].xor(sign)),
+                ]
+            };
+            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
+            norm3_store_quads(
+                out,
+                q0[0],
+                q0[1],
+                q0[2],
+                q1[0],
+                q1[1],
+                q1[2],
+                q2[0],
+                q2[1],
+                q2[2],
+                q3[0],
+                q3[1],
+                q3[2],
+            );
+        }
+        (Run3::Scalars(sa), Run3::Scalars(sb)) => {
+            let x = Lane4::splat_f32(sa[0]).add(Lane4::splat_f32(sb[0]).xor(sign));
+            let y = Lane4::splat_f32(sa[1]).add(Lane4::splat_f32(sb[1]).xor(sign));
+            let z = Lane4::splat_f32(sa[2]).add(Lane4::splat_f32(sb[2]).xor(sign));
+            let n = norm3_quad(x, y, z);
+            norm3_store_all(out, [n.0, n.1, n.2]);
+        }
+    }
     true
 }
 
@@ -3699,57 +3855,113 @@ fn tape_cold_op(
     let width = usize::from((op.kind >> 5) & 3) + 1;
     let mask = regs.len() - 1;
     let dst = op.dst as usize & mask;
-    let at = |src: u8, off: usize, regs: &[Lane16]| {
-        lane_at_slice(src, off, regs, mask, inputs, uniforms, consts)
-    };
     match kind {
         K_MOV => {
-            let v = at(op.a, 0, regs);
-            regs[dst] = v;
+            let v = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            regs[dst] = Lane16(v);
         }
         K_NEG => {
-            let v = at(op.a, 0, regs).neg();
-            regs[dst] = v;
+            let v = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            for q in 0..4 {
+                out[q] = v[q].neg();
+            }
+            regs[dst] = Lane16(out);
         }
         K_DIV => {
-            let a = at(op.a, 0, regs);
-            let b = at(op.b, 0, regs);
-            regs[dst] = a.div(b);
+            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            for q in 0..4 {
+                out[q] = a[q].div(b[q]);
+            }
+            regs[dst] = Lane16(out);
         }
         K_MAX => {
-            let a = at(op.a, 0, regs);
-            let b = at(op.b, 0, regs);
-            regs[dst] = a.max(b);
+            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            for q in 0..4 {
+                out[q] = a[q].max(b[q]);
+            }
+            regs[dst] = Lane16(out);
         }
         K_MIN => {
-            let a = at(op.a, 0, regs);
-            let b = at(op.b, 0, regs);
-            regs[dst] = a.min(b);
+            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            for q in 0..4 {
+                out[q] = a[q].min(b[q]);
+            }
+            regs[dst] = Lane16(out);
         }
         K_CMP => {
-            let a = at(op.a, 0, regs);
-            let b = at(op.b, 0, regs);
-            regs[dst] = cmp_lane16(op.c, a, b);
+            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            match op.c {
+                CMP_LT => {
+                    for q in 0..4 {
+                        out[q] = a[q].lt(b[q]);
+                    }
+                }
+                CMP_LE => {
+                    for q in 0..4 {
+                        out[q] = a[q].le(b[q]);
+                    }
+                }
+                CMP_GT => {
+                    for q in 0..4 {
+                        out[q] = a[q].gt(b[q]);
+                    }
+                }
+                CMP_GE => {
+                    for q in 0..4 {
+                        out[q] = a[q].ge(b[q]);
+                    }
+                }
+                CMP_EQ => {
+                    for q in 0..4 {
+                        out[q] = a[q].eq(b[q]);
+                    }
+                }
+                _ => {
+                    for q in 0..4 {
+                        out[q] = a[q].ne(b[q]);
+                    }
+                }
+            }
+            regs[dst] = Lane16(out);
         }
         K_AND => {
-            let a = at(op.a, 0, regs);
-            let b = at(op.b, 0, regs);
-            regs[dst] = a.and(b);
+            let a = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let b = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            for q in 0..4 {
+                out[q] = a[q].and(b[q]);
+            }
+            regs[dst] = Lane16(out);
         }
         K_CLAMP => {
-            let x = at(op.a, 0, regs);
-            let lo = at(op.b, 0, regs);
-            let mut value = x.max(lo);
-            let hi = at(op.c, 0, regs);
-            value = value.min(hi);
-            regs[dst] = value;
+            let x = quads_of(lane_src(op.a, 0, regs, mask, inputs, uniforms, consts));
+            let lo = quads_of(lane_src(op.b, 0, regs, mask, inputs, uniforms, consts));
+            let hi = quads_of(lane_src(op.c, 0, regs, mask, inputs, uniforms, consts));
+            let mut out = [Lane4::zero(); 4];
+            for q in 0..4 {
+                out[q] = x[q].max(lo[q]).min(hi[q]);
+            }
+            regs[dst] = Lane16(out);
         }
         K_VFMADD => {
             for k in 0..width {
-                let x = at(op.a, k, regs);
-                let y = at(op.b, k, regs);
-                let z = at(op.c, k, regs);
-                regs[(dst + k) & mask] = x.mul_add(y, z);
+                let x = quads_of(lane_src(op.a, k, regs, mask, inputs, uniforms, consts));
+                let y = quads_of(lane_src(op.b, k, regs, mask, inputs, uniforms, consts));
+                let z = quads_of(lane_src(op.c, k, regs, mask, inputs, uniforms, consts));
+                let mut out = [Lane4::zero(); 4];
+                for q in 0..4 {
+                    out[q] = x[q].mul_add(y[q], z[q]);
+                }
+                regs[(dst + k) & mask] = Lane16(out);
             }
         }
         _ => return false,
@@ -3773,9 +3985,6 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
 ) -> bool {
     let consts = &tape.consts;
     let mut regs = [Lane16::zero(); N];
-    let at = |src: u8, off: usize, regs: &[Lane16; N]| {
-        lane_at(src, off, regs, inputs, uniforms, consts)
-    };
     let mut uv_deltas = UvDeltas::none();
     if FUSED && tape.uv_delta_count != 0 {
         uv_deltas.resolve_into(tape, uniforms);
@@ -3877,7 +4086,11 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             K_SELECT => tape_select(&mut regs, op, inputs, uniforms, consts),
             K_POW => tape_pow(&mut regs, op, inputs, uniforms, consts),
             K_SQRT | K_RSQRT => tape_sqrt(&mut regs, op, inputs, uniforms, consts),
-            K_DOT3 => tape_dot3(&mut regs, op, inputs, uniforms, consts),
+            K_DOT3 => {
+                if !tape_dot3(&mut regs, op, inputs, uniforms, consts) {
+                    return false;
+                }
+            }
             K_DOT3_MAX => {
                 if !tape_dot3_max(&mut regs, op, inputs, uniforms, consts) {
                     return false;
@@ -3902,7 +4115,14 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     }
     let Some(out) = outs.first_mut() else { return false };
     for (ch, slot) in out.iter_mut().enumerate() {
-        *slot = at(tape.out[ch], 0, &regs);
+        match lane_src(tape.out[ch], 0, &regs, N - 1, inputs, uniforms, consts) {
+            LaneSrc::Lane(v) => *slot = *v,
+            LaneSrc::Splat(s) => {
+                for q in 0..4 {
+                    slot.0[q] = s;
+                }
+            }
+        }
     }
     true
 }
