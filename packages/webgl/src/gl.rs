@@ -126,7 +126,8 @@ const MAX_DRAW_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Unbound FBO targets above this total byte count are evicted to their attachments.
-const MAX_INACTIVE_FBO_TARGET_BYTES: usize = 8 * 1024 * 1024;
+/// 32 MiB keeps post-processing chains (scene plus bloom mip targets) from thrashing.
+const MAX_INACTIVE_FBO_TARGET_BYTES: usize = 32 * 1024 * 1024;
 
 /// Indices of the last dense dedup input whose remap stays cached in the draw scratch.
 const MAX_DEDUP_CACHE_INDICES: usize = 65_536;
@@ -546,6 +547,22 @@ fn setup_state_stable(shader: &CompiledShader) -> bool {
         op.for_each_write(&mut check);
     }
     stable
+}
+
+/// Plane selected for one shared hydration pass during FBO refresh.
+enum HydratePlane<'a> {
+    Color {
+        attachment: Attachment,
+        plane: &'a mut ColorPlane,
+    },
+    Depth {
+        attachment: Option<Attachment>,
+        plane: &'a mut [f32],
+    },
+    Stencil {
+        attachment: Option<Attachment>,
+        plane: &'a mut [u8],
+    },
 }
 
 /// One uniform-block field copy from a bound buffer into a stage uniform buffer.
@@ -1090,6 +1107,8 @@ struct FramebufferObject {
     target_evicted: bool,
     /// True when a shared texture or renderbuffer was written by another FBO since hydration.
     attachments_stale: bool,
+    /// Monotonic stamp of the last bind or rebuild, so eviction drops the oldest target first.
+    last_use: u32,
 }
 
 impl FramebufferObject {
@@ -1106,6 +1125,7 @@ impl FramebufferObject {
             dirty_listed: false,
             target_evicted: false,
             attachments_stale: false,
+            last_use: 0,
         }
     }
 }
@@ -1149,6 +1169,50 @@ fn zero_color_plane(plane: &mut ColorPlane) {
     match plane {
         ColorPlane::Rgba8(buf) => buf.bytes.fill(0),
         ColorPlane::Rgba32F(buf) => buf.fill(0.0),
+    }
+}
+
+/// Copies a dirty writer's color plane directly, returning false when formats differ.
+#[inline(never)]
+fn copy_color_plane_into(dst: &mut ColorPlane, src: &ColorPlane, reuse: bool) -> bool {
+    match (dst, src) {
+        (ColorPlane::Rgba8(d), ColorPlane::Rgba8(s)) => {
+            let count = d.bytes.len().min(s.bytes.len());
+            d.bytes[..count].copy_from_slice(&s.bytes[..count]);
+            if reuse && count < d.bytes.len() {
+                d.bytes[count..].fill(0);
+            }
+            true
+        }
+        (ColorPlane::Rgba32F(d), ColorPlane::Rgba32F(s)) => {
+            let count = d.len().min(s.len());
+            d[..count].copy_from_slice(&s[..count]);
+            if reuse && count < d.len() {
+                d[count..].fill(0.0);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Copies a dirty writer's depth plane directly into the hydrating target plane.
+#[inline(never)]
+fn copy_depth_plane_into(dst: &mut [f32], src: &[f32], reuse: bool) {
+    let count = dst.len().min(src.len());
+    dst[..count].copy_from_slice(&src[..count]);
+    if reuse && count < dst.len() {
+        dst[count..].fill(1.0);
+    }
+}
+
+/// Copies a dirty writer's stencil plane directly into the hydrating target plane.
+#[inline(never)]
+fn copy_stencil_plane_into(dst: &mut [u8], src: &[u8], reuse: bool) {
+    let count = dst.len().min(src.len());
+    dst[..count].copy_from_slice(&src[..count]);
+    if reuse && count < dst.len() {
+        dst[count..].fill(0);
     }
 }
 
@@ -2040,6 +2104,11 @@ pub struct GlContext {
     /// Test-only fresh FBO target builds, proving attachment switches reuse targets.
     #[cfg(test)]
     fbo_target_builds: u64,
+    /// Test-only evicted FBO target count, proving inactive caps retain active chains.
+    #[cfg(test)]
+    fbo_target_evictions: u64,
+    /// Monotonic stamp assigned to an FBO target on bind or rebuild.
+    fbo_use_clock: u32,
 }
 
 /// One heap-allocated value built in place in a `Vec` buffer. Growing a one-element `Vec`
@@ -2218,6 +2287,9 @@ impl GlContext {
             fbo_sync_depth_uploads: 0,
             #[cfg(test)]
             fbo_target_builds: 0,
+            #[cfg(test)]
+            fbo_target_evictions: 0,
+            fbo_use_clock: 0,
         })
     }
 
@@ -6117,6 +6189,7 @@ impl GlContext {
                 return;
             }
         }
+        self.touch_fbo(id);
         if (prev_draw != 0 && prev_draw != self.bound_draw_fbo)
             || (prev_read != 0 && prev_read != self.bound_read_fbo)
         {
@@ -6520,6 +6593,320 @@ impl GlContext {
         }
     }
 
+    /// Stamps `id` as the most recently used FBO target for eviction ordering.
+    fn touch_fbo(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        if self.fbo_use_clock == u32::MAX {
+            for fbo in self.framebuffers.values_mut() {
+                fbo.last_use = 0;
+            }
+            self.fbo_use_clock = 0;
+        }
+        self.fbo_use_clock = self.fbo_use_clock.saturating_add(1);
+        let clock = self.fbo_use_clock;
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.last_use = clock;
+        }
+    }
+
+    /// Another live FBO whose dirty color plane holds newer bytes for `attachment`.
+    #[inline(never)]
+    fn dirty_color_writer(&self, reader_id: u32, attachment: Attachment) -> Option<(u32, usize)> {
+        for (&fbo_id, fbo) in self.framebuffers.iter() {
+            if fbo_id == reader_id || fbo.target_evicted {
+                continue;
+            }
+            for (index, shared) in fbo.colors.iter().enumerate() {
+                if fbo.fbo_dirty_mask & (1u8 << index) != 0
+                    && shared.is_some_and(|a| Self::same_attachment_image(a, attachment))
+                    && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                {
+                    return Some((fbo_id, index));
+                }
+            }
+        }
+        None
+    }
+
+    /// Another live FBO whose dirty depth plane holds newer bytes for `attachment`.
+    #[inline(never)]
+    fn dirty_depth_writer(&self, reader_id: u32, attachment: Option<Attachment>) -> Option<u32> {
+        let attachment = attachment?;
+        for (&fbo_id, fbo) in self.framebuffers.iter() {
+            if fbo_id != reader_id
+                && !fbo.target_evicted
+                && fbo.fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT != 0
+                && fbo
+                    .depth
+                    .is_some_and(|a| Self::same_attachment_image(a, attachment))
+                && fbo.target.depth.is_some()
+            {
+                return Some(fbo_id);
+            }
+        }
+        None
+    }
+
+    /// Another live FBO whose dirty stencil plane holds newer bytes for `attachment`.
+    #[inline(never)]
+    fn dirty_stencil_writer(&self, reader_id: u32, attachment: Option<Attachment>) -> Option<u32> {
+        let attachment = attachment?;
+        for (&fbo_id, fbo) in self.framebuffers.iter() {
+            if fbo_id != reader_id
+                && !fbo.target_evicted
+                && fbo.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT != 0
+                && fbo
+                    .stencil
+                    .is_some_and(|a| Self::same_attachment_image(a, attachment))
+                && fbo.target.stencil.is_some()
+            {
+                return Some(fbo_id);
+            }
+        }
+        None
+    }
+
+    /// Hydrates one color, depth or stencil plane from a dirty writer or its attachment.
+    #[inline(never)]
+    fn hydrate_plane(&mut self, reader_id: u32, plane: HydratePlane<'_>, reuse: bool) {
+        match plane {
+            HydratePlane::Color { attachment, plane } => {
+                self.hydrate_color_plane(reader_id, attachment, plane, reuse);
+            }
+            HydratePlane::Depth { attachment, plane } => {
+                self.hydrate_depth_plane(reader_id, attachment, plane, reuse);
+            }
+            HydratePlane::Stencil { attachment, plane } => {
+                self.hydrate_stencil_plane(reader_id, attachment, plane, reuse);
+            }
+        }
+    }
+
+    /// Hydrates one color plane from a dirty writer target or its attachment.
+    fn hydrate_color_plane(
+        &mut self,
+        reader_id: u32,
+        attachment: Attachment,
+        plane: &mut ColorPlane,
+        reuse: bool,
+    ) {
+        let writer = self.dirty_color_writer(reader_id, attachment);
+        if writer.is_none() && self.attachment_is_zero(attachment) {
+            if reuse {
+                zero_color_plane(plane);
+            }
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.fbo_hydrate_copies += 1;
+        }
+        let mut hydrated = false;
+        if let Some((writer_id, writer_index)) = writer {
+            let src = self
+                .framebuffers
+                .get(&writer_id)
+                .and_then(|fbo| fbo.target.colors.get(writer_index))
+                .and_then(Option::as_ref);
+            if let Some(src) = src {
+                hydrated = copy_color_plane_into(plane, src, reuse);
+            }
+        }
+        if !hydrated {
+            match attachment {
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                } => {
+                    if let Some(tex) = self.textures.get(&tex_id) {
+                        let level = level.max(0) as usize;
+                        let layered = layer > 0
+                            || matches!(
+                                tex.target,
+                                TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                            );
+                        hydrated = match plane {
+                            ColorPlane::Rgba8(buf) => {
+                                if layered {
+                                    tex.copy_layer_rgba8_flipped(level, layer, buf)
+                                } else {
+                                    tex.copy_level_rgba8_flipped(face, level, buf)
+                                }
+                            }
+                            ColorPlane::Rgba32F(buf) => {
+                                if layered {
+                                    tex.copy_layer_rgba32f_flipped(level, layer, buf)
+                                } else {
+                                    tex.copy_level_rgba32f_flipped(face, level, buf)
+                                }
+                            }
+                        };
+                    }
+                }
+                Attachment::Renderbuffer { id: rb_id } => {
+                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                        match plane {
+                            ColorPlane::Rgba8(buf) => {
+                                let count = buf.bytes.len().min(rb.data.len());
+                                buf.bytes[..count].copy_from_slice(&rb.data[..count]);
+                                if reuse && count < buf.bytes.len() {
+                                    buf.bytes[count..].fill(0);
+                                }
+                            }
+                            ColorPlane::Rgba32F(buf) => {
+                                let count = buf.len().min(rb.data.len() / 4);
+                                for (slot, bytes) in
+                                    buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
+                                {
+                                    *slot = f32::from_le_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ]);
+                                }
+                                if reuse && count < buf.len() {
+                                    buf[count..].fill(0.0);
+                                }
+                            }
+                        }
+                        hydrated = true;
+                    }
+                }
+            }
+        }
+        if reuse && !hydrated {
+            zero_color_plane(plane);
+        }
+    }
+
+    /// Hydrates one depth plane from a dirty writer target or its attachment.
+    fn hydrate_depth_plane(
+        &mut self,
+        reader_id: u32,
+        depth: Option<Attachment>,
+        depth_buf: &mut [f32],
+        reuse: bool,
+    ) {
+        let writer = self.dirty_depth_writer(reader_id, depth);
+        if writer.is_none() && depth.is_some_and(|a| self.attachment_is_zero(a)) {
+            // A zeroed depth image reads as 0.0, while a fresh target allocates 1.0.
+            depth_buf.fill(0.0);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.fbo_hydrate_copies += 1;
+        }
+        let mut hydrated = false;
+        if let Some(writer_id) = writer {
+            let src = self
+                .framebuffers
+                .get(&writer_id)
+                .and_then(|fbo| fbo.target.depth.as_deref());
+            if let Some(src) = src {
+                copy_depth_plane_into(depth_buf, src, reuse);
+                hydrated = true;
+            }
+        }
+        if !hydrated {
+            let mut copied = false;
+            match depth {
+                Some(Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                }) => {
+                    if let Some(tex) = self.textures.get(&tex_id) {
+                        let level = level.max(0) as usize;
+                        let layered = layer > 0
+                            || matches!(
+                                tex.target,
+                                TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                            );
+                        copied = if layered {
+                            tex.copy_layer_depth_f32_flipped(level, layer, depth_buf)
+                        } else {
+                            tex.copy_level_depth_f32_flipped(face, level, depth_buf)
+                        };
+                    }
+                }
+                Some(Attachment::Renderbuffer { id: rb_id }) => {
+                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                        let count = depth_buf.len().min(rb.data.len() / 4);
+                        for (slot, bytes) in depth_buf
+                            .iter_mut()
+                            .take(count)
+                            .zip(rb.data.chunks_exact(4))
+                        {
+                            *slot = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        }
+                        if reuse && count < depth_buf.len() {
+                            depth_buf[count..].fill(1.0);
+                        }
+                        copied = true;
+                    }
+                }
+                None => {}
+            }
+            if reuse && !copied {
+                depth_buf.fill(1.0);
+            }
+        }
+    }
+
+    /// Hydrates one stencil plane from a dirty writer target or its attachment.
+    fn hydrate_stencil_plane(
+        &mut self,
+        reader_id: u32,
+        stencil: Option<Attachment>,
+        stencil_buf: &mut [u8],
+        reuse: bool,
+    ) {
+        let writer = self.dirty_stencil_writer(reader_id, stencil);
+        if writer.is_none() && stencil.is_some_and(|a| self.attachment_is_zero(a)) {
+            if reuse {
+                stencil_buf.fill(0);
+            }
+            return;
+        }
+        if let Some(writer_id) = writer {
+            #[cfg(test)]
+            {
+                self.fbo_hydrate_copies += 1;
+            }
+            let src = self
+                .framebuffers
+                .get(&writer_id)
+                .and_then(|fbo| fbo.target.stencil.as_deref());
+            if let Some(src) = src {
+                copy_stencil_plane_into(stencil_buf, src, reuse);
+            } else if reuse {
+                stencil_buf.fill(0);
+            }
+            return;
+        }
+        if let Some(Attachment::Renderbuffer { id: rb_id }) = stencil {
+            #[cfg(test)]
+            {
+                self.fbo_hydrate_copies += 1;
+            }
+            if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                let count = stencil_buf.len().min(rb.data.len());
+                stencil_buf[..count].copy_from_slice(&rb.data[..count]);
+                if reuse && count < stencil_buf.len() {
+                    stencil_buf[count..].fill(0);
+                }
+            } else if reuse {
+                stencil_buf.fill(0);
+            }
+        } else if reuse {
+            stencil_buf.fill(0);
+        }
+    }
+
     /// Rebuilds an FBO target with the exact plane count/format, hydrating existing contents.
     fn refresh_framebuffer(&mut self, id: u32) {
         self.refresh_framebuffer_skip(id, 0);
@@ -6624,171 +7011,44 @@ impl GlContext {
             if old_dirty & bit != 0 || skip_hydrate & bit != 0 {
                 continue;
             }
-            let zeroed = self.attachment_is_zero(*attachment);
             let Some(Some(plane)) = target.colors.get_mut(index) else {
                 continue;
             };
-            if zeroed {
-                if reuse {
-                    zero_color_plane(plane);
-                }
-                continue;
-            }
-            #[cfg(test)]
-            {
-                self.fbo_hydrate_copies += 1;
-            }
-            let mut hydrated = false;
-            match *attachment {
-                Attachment::Texture {
-                    id: tex_id,
-                    level,
-                    face,
-                    layer,
-                } => {
-                    if let Some(tex) = self.textures.get(&tex_id) {
-                        let level = level.max(0) as usize;
-                        let layered = layer > 0
-                            || matches!(
-                                tex.target,
-                                TextureTarget::Tex2DArray | TextureTarget::Tex3D
-                            );
-                        hydrated = match plane {
-                            ColorPlane::Rgba8(buf) => {
-                                if layered {
-                                    tex.copy_layer_rgba8_flipped(level, layer, buf)
-                                } else {
-                                    tex.copy_level_rgba8_flipped(face, level, buf)
-                                }
-                            }
-                            ColorPlane::Rgba32F(buf) => {
-                                if layered {
-                                    tex.copy_layer_rgba32f_flipped(level, layer, buf)
-                                } else {
-                                    tex.copy_level_rgba32f_flipped(face, level, buf)
-                                }
-                            }
-                        };
-                    }
-                }
-                Attachment::Renderbuffer { id: rb_id } => {
-                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
-                        match plane {
-                            ColorPlane::Rgba8(buf) => {
-                                let count = buf.bytes.len().min(rb.data.len());
-                                buf.bytes[..count].copy_from_slice(&rb.data[..count]);
-                                if reuse && count < buf.bytes.len() {
-                                    buf.bytes[count..].fill(0);
-                                }
-                            }
-                            ColorPlane::Rgba32F(buf) => {
-                                let count = buf.len().min(rb.data.len() / 4);
-                                for (slot, bytes) in
-                                    buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
-                                {
-                                    *slot = f32::from_le_bytes([
-                                        bytes[0], bytes[1], bytes[2], bytes[3],
-                                    ]);
-                                }
-                                if reuse && count < buf.len() {
-                                    buf[count..].fill(0.0);
-                                }
-                            }
-                        }
-                        hydrated = true;
-                    }
-                }
-            }
-            if reuse && !hydrated {
-                zero_color_plane(plane);
-            }
+            self.hydrate_plane(
+                id,
+                HydratePlane::Color {
+                    attachment: *attachment,
+                    plane,
+                },
+                reuse,
+            );
         }
         if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
             // The dirty target plane holds newer bytes than the renderbuffer.
         } else if let Some(depth_buf) = target.depth.as_mut() {
-            let skipped = skip_hydrate & FBO_DEPTH_DIRTY_BIT != 0;
-            let zeroed = depth.is_some_and(|attachment| self.attachment_is_zero(attachment));
-            if !skipped && zeroed {
-                // A zeroed depth image reads as 0.0, while a fresh target allocates 1.0.
-                depth_buf.fill(0.0);
-            } else if !skipped {
-                #[cfg(test)]
-                {
-                    self.fbo_hydrate_copies += 1;
-                }
-                let mut hydrated = false;
-                match depth {
-                    Some(Attachment::Texture {
-                        id: tex_id,
-                        level,
-                        face,
-                        layer,
-                    }) => {
-                        if let Some(tex) = self.textures.get(&tex_id) {
-                            let level = level.max(0) as usize;
-                            let layered = layer > 0
-                                || matches!(
-                                    tex.target,
-                                    TextureTarget::Tex2DArray | TextureTarget::Tex3D
-                                );
-                            hydrated = if layered {
-                                tex.copy_layer_depth_f32_flipped(level, layer, depth_buf)
-                            } else {
-                                tex.copy_level_depth_f32_flipped(face, level, depth_buf)
-                            };
-                        }
-                    }
-                    Some(Attachment::Renderbuffer { id: rb_id }) => {
-                        if let Some(rb) = self.renderbuffers.get(&rb_id) {
-                            let count = depth_buf.len().min(rb.data.len() / 4);
-                            for (slot, bytes) in depth_buf
-                                .iter_mut()
-                                .take(count)
-                                .zip(rb.data.chunks_exact(4))
-                            {
-                                *slot =
-                                    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                            }
-                            if reuse && count < depth_buf.len() {
-                                depth_buf[count..].fill(1.0);
-                            }
-                            hydrated = true;
-                        }
-                    }
-                    None => {}
-                }
-                if reuse && !hydrated {
-                    depth_buf.fill(1.0);
-                }
+            if skip_hydrate & FBO_DEPTH_DIRTY_BIT == 0 {
+                self.hydrate_plane(
+                    id,
+                    HydratePlane::Depth {
+                        attachment: depth,
+                        plane: depth_buf,
+                    },
+                    reuse,
+                );
             }
         }
         if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
             // The dirty target plane holds newer bytes than the renderbuffer.
         } else if let Some(stencil_buf) = target.stencil.as_mut() {
-            let skipped = skip_hydrate & FBO_STENCIL_DIRTY_BIT != 0;
-            let zeroed = stencil.is_some_and(|attachment| self.attachment_is_zero(attachment));
-            if !skipped {
-                if zeroed {
-                    if reuse {
-                        stencil_buf.fill(0);
-                    }
-                } else if let Some(Attachment::Renderbuffer { id: rb_id }) = stencil {
-                    #[cfg(test)]
-                    {
-                        self.fbo_hydrate_copies += 1;
-                    }
-                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
-                        let count = stencil_buf.len().min(rb.data.len());
-                        stencil_buf[..count].copy_from_slice(&rb.data[..count]);
-                        if reuse && count < stencil_buf.len() {
-                            stencil_buf[count..].fill(0);
-                        }
-                    } else if reuse {
-                        stencil_buf.fill(0);
-                    }
-                } else if reuse {
-                    stencil_buf.fill(0);
-                }
+            if skip_hydrate & FBO_STENCIL_DIRTY_BIT == 0 {
+                self.hydrate_plane(
+                    id,
+                    HydratePlane::Stencil {
+                        attachment: stencil,
+                        plane: stencil_buf,
+                    },
+                    reuse,
+                );
             }
         }
         // Hydrated planes hold texture/renderbuffer bytes, not the allocation's clear value.
@@ -6814,6 +7074,7 @@ impl GlContext {
             fbo.attachments_stale = false;
         }
         self.forget_dirty_fbo(id);
+        self.touch_fbo(id);
         if old_dirty != 0 {
             self.mark_fbo_dirty_mask(id, old_dirty);
         }
@@ -6883,30 +7144,34 @@ impl GlContext {
                 fbo.target_evicted = true;
                 fbo.attachments_stale = false;
             }
+            #[cfg(test)]
+            {
+                self.fbo_target_evictions += 1;
+            }
             self.adjust_memory(old, 0);
         }
     }
 
-    /// Evicts the largest inactive FBO targets until unbound targets fit the retained cap.
+    /// Evicts the least-recently-used inactive FBO targets until unbound targets fit the cap.
     fn evict_excess_inactive_fbo_targets(&mut self) {
-        let mut inactive: Vec<(u32, usize)> = self
+        let mut inactive: Vec<(u32, usize, u32)> = self
             .framebuffers
             .iter()
             .filter_map(|(id, fbo)| {
                 let bytes = fbo.target.byte_size();
                 if *id != self.bound_draw_fbo && *id != self.bound_read_fbo && bytes > 0 {
-                    Some((*id, bytes))
+                    Some((*id, bytes, fbo.last_use))
                 } else {
                     None
                 }
             })
             .collect();
-        let mut total: usize = inactive.iter().map(|(_, bytes)| *bytes).sum();
+        let mut total: usize = inactive.iter().map(|(_, bytes, _)| *bytes).sum();
         if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
             return;
         }
-        inactive.sort_by_key(|&(_, bytes)| core::cmp::Reverse(bytes));
-        for (id, _) in inactive {
+        inactive.sort_by_key(|&(id, _, last_use)| (last_use, id));
+        for (id, _, _) in inactive {
             if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
                 break;
             }
@@ -6929,6 +7194,10 @@ impl GlContext {
                 fbo.target = empty_target();
                 fbo.target_evicted = true;
                 fbo.attachments_stale = false;
+            }
+            #[cfg(test)]
+            {
+                self.fbo_target_evictions += 1;
             }
             self.adjust_memory(old, 0);
             total = total.saturating_sub(old);
@@ -7608,6 +7877,7 @@ impl GlContext {
     }
 
     /// Records `id` as having dirty planes, listing it while a dirty texture attachment exists.
+    #[inline(never)]
     fn mark_fbo_dirty_mask(&mut self, id: u32, mask: u8) {
         if id == 0 || mask == 0 {
             return;
@@ -7622,6 +7892,12 @@ impl GlContext {
         }
         if add {
             self.dirty_fbos.push(id);
+        }
+        if self.framebuffers.len() > 1 {
+            type InvalidatePlanes = fn(&mut GlContext, u32, u8);
+            let invalidate: InvalidatePlanes =
+                core::hint::black_box(GlContext::invalidate_other_fbos_for_planes);
+            invalidate(self, id, mask);
         }
     }
 
@@ -8151,6 +8427,33 @@ impl GlContext {
     /// Rebuilds every FBO attached to `tex_id` from the texture's current levels.
     fn refresh_framebuffers_using_texture(&mut self, tex_id: u32) {
         self.refresh_framebuffers_using_texture_image(tex_id, usize::MAX, usize::MAX, usize::MAX);
+    }
+
+    /// Marks other FBOs sharing the newly dirty attachments of `writer_id` as stale.
+    #[inline(never)]
+    fn invalidate_other_fbos_for_planes(&mut self, writer_id: u32, mask: u8) {
+        let Some(fbo) = self.framebuffers.get(&writer_id) else {
+            return;
+        };
+        let colors = fbo.colors;
+        let depth = fbo.depth;
+        let stencil = fbo.stencil;
+        let mut attachments: [Option<Attachment>; MAX_MRT_OUTPUTS + 2] =
+            [None; MAX_MRT_OUTPUTS + 2];
+        for (index, slot) in attachments.iter_mut().take(MAX_MRT_OUTPUTS).enumerate() {
+            if mask & (1u8 << index) != 0 {
+                *slot = colors[index];
+            }
+        }
+        if mask & FBO_DEPTH_DIRTY_BIT != 0 {
+            attachments[MAX_MRT_OUTPUTS] = depth;
+        }
+        if mask & FBO_STENCIL_DIRTY_BIT != 0 {
+            attachments[MAX_MRT_OUTPUTS + 1] = stencil;
+        }
+        for attachment in attachments.into_iter().flatten() {
+            self.invalidate_other_fbo_targets(writer_id, attachment);
+        }
     }
 
     /// Marks every other FBO that shares the written attachment image as stale.
@@ -16969,11 +17272,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.vs_plan.as_ref().map(|cache| cache.key), Some(next));
 
-        // Negative control: a `sin` stage has no kernel, so no plan is ever cached for it.
+        // Negative control: an `exp` stage has no kernel, so no plan is ever cached for it.
         let bent = link(
             &mut ctx,
             "precision highp float;\nattribute vec2 a_pos;\n\
-             void main(){gl_Position=vec4(a_pos.x,sin(a_pos.y),0.0,1.0);}",
+             void main(){gl_Position=vec4(a_pos.x,exp(a_pos.y),0.0,1.0);}",
             "precision mediump float;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}",
         );
         assert!(ctx.programs.get(&bent).expect("program").vs_fast.is_none());
@@ -20434,18 +20737,23 @@ void main(){
     }
 
     /// Inactive FBO shadows stay capped and are evicted to make room for an allocation: binding
-    /// keeps at most 8 MiB, and a request that cannot fit drops the rest after syncing.
+    /// keeps at most 32 MiB, and a request that cannot fit drops the rest after syncing.
     #[test]
     fn inactive_fbo_targets_are_evicted_before_an_allocation_fails() {
         const MIB: usize = 1024 * 1024;
-        // Four 512x512 RGBA16F render targets: 2 MiB of texture plus a 4 MiB RGBA32F
-        // shadow each. Binding away keeps at most 8 MiB of inactive shadows.
-        let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 27 * MIB);
+        // Nine 512x512 RGBA16F render targets: 2 MiB of texture plus a 4 MiB RGBA32F
+        // shadow each. Binding away keeps at most 32 MiB of inactive shadows.
+        let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 60 * MIB);
         let colors = [
             [1.0f32, 0.0, 0.0],
             [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
             [1.0, 1.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
         ];
         let mut fbos = Vec::new();
         for color in colors {
@@ -20485,17 +20793,18 @@ void main(){
             .values()
             .filter(|fbo| fbo.target_evicted)
             .count();
-        assert_eq!(evicted, 2, "the 8 MiB inactive cap must drop two shadows");
-        assert_eq!(retained, 2 * 4 * MIB, "two 4 MiB shadows stay retained");
-        // A single-level 2048x1536 RGBA8 texture needs 12 MiB; with the retained shadows it
-        // cannot fit the 27 MiB budget until eviction frees them.
-        const PROBE_BYTES: usize = 2048 * 1536 * 4;
+        assert_eq!(evicted, 1, "the 32 MiB inactive cap must drop one shadow");
+        assert_eq!(retained, 8 * 4 * MIB, "eight 4 MiB shadows stay retained");
+        assert_eq!(ctx.fbo_target_evictions, 1);
+        // A single-level 2048x2048 RGBA8 texture needs 16 MiB; with the retained shadows it
+        // cannot fit the 60 MiB budget until eviction frees them.
+        const PROBE_BYTES: usize = 2048 * 2048 * 4;
         let used = ctx.memory_used_bytes();
         assert!(used + PROBE_BYTES > ctx.max_memory_bytes, "used {used}");
 
         let probe = ctx.create_texture();
         ctx.bind_texture(constants::TEXTURE_2D, probe);
-        ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 2048, 1536);
+        ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 2048, 2048);
         assert_eq!(
             ctx.get_error(),
             constants::NO_ERROR,
@@ -20508,7 +20817,8 @@ void main(){
             .values()
             .filter(|fbo| fbo.target_evicted)
             .count();
-        assert_eq!(evicted, 4, "every inactive target must be dropped");
+        assert_eq!(evicted, 9, "every inactive target must be dropped");
+        assert_eq!(ctx.fbo_target_evictions, 9);
         assert!(ctx
             .framebuffers
             .values()
@@ -26816,14 +27126,18 @@ void main(){
         void main(){gl_Position=vec4(a_pos,0.0,1.0);}";
 
     fn fbo_test_texture(ctx: &mut GlContext, fmt: u32, ty: u32) -> u32 {
+        sized_fbo_texture(ctx, fmt, ty, 8, 8)
+    }
+
+    fn sized_fbo_texture(ctx: &mut GlContext, fmt: u32, ty: u32, width: u32, height: u32) -> u32 {
         let tex = ctx.create_texture();
         ctx.bind_texture(constants::TEXTURE_2D, tex);
         ctx.tex_image_2d(
             constants::TEXTURE_2D,
             0,
             fmt,
-            8,
-            8,
+            width as i32,
+            height as i32,
             constants::RGBA,
             ty,
             None,
@@ -26959,7 +27273,7 @@ void main(){
     }
 
     #[test]
-    fn deferred_shared_depth_frame_skips_hydration_and_depth_writeback() {
+    fn deferred_shared_depth_frame_copies_depth_once_without_writeback() {
         let mut ctx = context(GlApi::WebGl2);
         let albedo = fbo_test_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE);
         let normal = fbo_test_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT);
@@ -27011,15 +27325,16 @@ void main(){
         ctx.uniform1i(ct0, 0);
         covering_triangle(&mut ctx);
         ctx.viewport(0, 0, 8, 8);
-        let frame = |ctx: &mut GlContext| {
+        let frame = |ctx: &mut GlContext, depth_clear: f32| {
             ctx.bind_framebuffer(constants::FRAMEBUFFER, g_fbo);
             ctx.enable(constants::DEPTH_TEST);
             ctx.depth_func(constants::LESS);
             ctx.depth_mask(true);
             ctx.color_mask(true, true, true, true);
             ctx.clear_color(0.0, 0.0, 0.0, 0.0);
-            ctx.clear_depth(1.0);
+            ctx.clear_depth(depth_clear);
             ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
+            ctx.depth_mask(false);
             ctx.use_program(g_prog);
             ctx.draw_arrays(constants::TRIANGLES, 0, 3);
 
@@ -27048,10 +27363,33 @@ void main(){
             ctx.fbo_sync_depth_uploads,
             ctx.fbo_target_builds,
         );
-        for _ in 0..2 {
-            frame(&mut ctx);
-        }
-        assert_eq!(ctx.fbo_hydrate_copies, before.0);
+        frame(&mut ctx, 0.25);
+        assert!(close(
+            ctx.framebuffers
+                .get(&lit_fbo)
+                .expect("lit")
+                .target
+                .depth
+                .as_ref()
+                .expect("depth")[0],
+            0.25
+        ));
+        frame(&mut ctx, 0.75);
+        assert!(close(
+            ctx.framebuffers
+                .get(&lit_fbo)
+                .expect("lit")
+                .target
+                .depth
+                .as_ref()
+                .expect("depth")[0],
+            0.75
+        ));
+        assert_eq!(
+            ctx.fbo_hydrate_copies,
+            before.0 + 2,
+            "each frame copies the shared depth plane once, directly from the g-buffer"
+        );
         assert_eq!(ctx.fbo_sync_color_uploads, before.1 + 6);
         assert_eq!(ctx.fbo_sync_depth_uploads, before.2);
         assert_eq!(ctx.fbo_target_builds, before.3);
@@ -27065,6 +27403,7 @@ void main(){
             0,
             "the g-buffer depth pass still marks depth dirty"
         );
+        assert!(ctx.renderbuffers.get(&depth).expect("depth rb").zeroed);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -27388,5 +27727,286 @@ void main(){
         draw_sample(&mut ctx, textures[3]);
         assert_eq!(ctx.fbo_sync_color_uploads, uploads + 1);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    /// Deferred spotlights at 640x480: both targets stay retained under the 32 MiB cap,
+    /// shared depth copies once per frame from the g-buffer target, and depthRb stays clean.
+    #[test]
+    fn deferred_spotlights_sized_frame_copies_depth_once_without_eviction() {
+        const W: u32 = 640;
+        const H: u32 = 480;
+        const MIB: usize = 1024 * 1024;
+        let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 64 * MIB);
+        let albedo = sized_fbo_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE, W, H);
+        let normal = sized_fbo_texture(&mut ctx, constants::RGBA16F, constants::HALF_FLOAT, W, H);
+        let lit = sized_fbo_texture(&mut ctx, constants::RGBA8, constants::UNSIGNED_BYTE, W, H);
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(
+            constants::RENDERBUFFER,
+            constants::DEPTH_COMPONENT24,
+            W as i32,
+            H as i32,
+        );
+        let g_fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, g_fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            albedo,
+            0,
+        );
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT1,
+            constants::TEXTURE_2D,
+            normal,
+            0,
+        );
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        ctx.draw_buffers(&[constants::COLOR_ATTACHMENT0, constants::COLOR_ATTACHMENT1]);
+        let lit_fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, lit_fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            lit,
+            0,
+        );
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        let g_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nlayout(location=0) out vec4 c0;\n\
+             layout(location=1) out vec4 c1;\nvoid main(){c0=vec4(1.0,0.0,0.0,1.0);\
+             c1=vec4(0.0,1.0,0.0,1.0);}",
+        );
+        let light_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nuniform sampler2D t0;\n\
+             uniform sampler2D t1;\nout vec4 c;\n\
+             void main(){c=texture(t0,vec2(0.5))+texture(t1,vec2(0.5));}",
+        );
+        let t0 = ctx.get_uniform_location(light_prog, "t0");
+        let t1 = ctx.get_uniform_location(light_prog, "t1");
+        ctx.use_program(light_prog);
+        ctx.uniform1i(t0, 0);
+        ctx.uniform1i(t1, 1);
+        let copy_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nuniform sampler2D t0;\n\
+             out vec4 c;\nvoid main(){c=texture(t0,vec2(0.5));}",
+        );
+        let ct0 = ctx.get_uniform_location(copy_prog, "t0");
+        ctx.use_program(copy_prog);
+        ctx.uniform1i(ct0, 0);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, W as i32, H as i32);
+        let frame = |ctx: &mut GlContext, depth_clear: f32| {
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, g_fbo);
+            ctx.enable(constants::DEPTH_TEST);
+            ctx.depth_func(constants::LESS);
+            ctx.depth_mask(true);
+            ctx.color_mask(true, true, true, true);
+            ctx.clear_color(0.0, 0.0, 0.0, 0.0);
+            ctx.clear_depth(depth_clear);
+            ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
+            ctx.depth_mask(false);
+            ctx.use_program(g_prog);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, lit_fbo);
+            ctx.depth_mask(false);
+            ctx.depth_func(constants::GREATER);
+            ctx.clear_color(0.03, 0.04, 0.07, 1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            ctx.active_texture(constants::TEXTURE0);
+            ctx.bind_texture(constants::TEXTURE_2D, albedo);
+            ctx.active_texture(constants::TEXTURE1);
+            ctx.bind_texture(constants::TEXTURE_2D, normal);
+            ctx.use_program(light_prog);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+            ctx.disable(constants::DEPTH_TEST);
+            ctx.active_texture(constants::TEXTURE0);
+            ctx.bind_texture(constants::TEXTURE_2D, lit);
+            ctx.use_program(copy_prog);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        };
+        let before = (
+            ctx.fbo_hydrate_copies,
+            ctx.fbo_sync_color_uploads,
+            ctx.fbo_sync_depth_uploads,
+            ctx.fbo_target_builds,
+            ctx.fbo_target_evictions,
+        );
+        frame(&mut ctx, 0.5);
+        assert!(close(
+            ctx.framebuffers
+                .get(&lit_fbo)
+                .expect("lit")
+                .target
+                .depth
+                .as_ref()
+                .expect("depth")[0],
+            0.5
+        ));
+        frame(&mut ctx, 0.25);
+        assert!(close(
+            ctx.framebuffers
+                .get(&lit_fbo)
+                .expect("lit")
+                .target
+                .depth
+                .as_ref()
+                .expect("depth")[0],
+            0.25
+        ));
+        assert_eq!(
+            ctx.fbo_hydrate_copies,
+            before.0 + 2,
+            "one direct depth copy per frame"
+        );
+        assert_eq!(ctx.fbo_sync_color_uploads, before.1 + 6);
+        assert_eq!(ctx.fbo_sync_depth_uploads, before.2);
+        assert_eq!(ctx.fbo_target_builds, before.3);
+        assert_eq!(ctx.fbo_target_evictions, before.4);
+        let g_bytes = ctx.framebuffers.get(&g_fbo).expect("g").target.byte_size();
+        let lit_bytes = ctx
+            .framebuffers
+            .get(&lit_fbo)
+            .expect("lit")
+            .target
+            .byte_size();
+        assert_eq!(g_bytes, (W * H) as usize * (4 + 16 + 4));
+        assert_eq!(lit_bytes, (W * H) as usize * (4 + 4));
+        assert!(ctx.framebuffers.get(&g_fbo).expect("g").target.byte_size() > 0);
+        assert!(!ctx.framebuffers.get(&g_fbo).expect("g").target_evicted);
+        assert!(!ctx.framebuffers.get(&lit_fbo).expect("lit").target_evicted);
+        assert!(ctx.renderbuffers.get(&depth).expect("depth rb").zeroed);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    /// Unreal bloom's 800x600 scene plus mip targets (~22 MB) stay retained without eviction,
+    /// hydration copies, or redundant uploads across repeated frames.
+    #[test]
+    fn bloom_chain_at_scene_sizes_retains_targets_without_hydration() {
+        const MIB: usize = 1024 * 1024;
+        let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 64 * MIB);
+        let sizes = [
+            (800u32, 600u32),
+            (400, 300),
+            (400, 300),
+            (400, 300),
+            (200, 150),
+            (200, 150),
+            (800, 600),
+        ];
+        let mut textures = Vec::new();
+        let mut fbos = Vec::new();
+        for &(width, height) in &sizes {
+            let tex = sized_fbo_texture(
+                &mut ctx,
+                constants::RGBA16F,
+                constants::HALF_FLOAT,
+                width,
+                height,
+            );
+            let fbo = ctx.create_framebuffer();
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+            ctx.framebuffer_texture_2d(
+                constants::FRAMEBUFFER,
+                constants::COLOR_ATTACHMENT0,
+                constants::TEXTURE_2D,
+                tex,
+                0,
+            );
+            textures.push(tex);
+            fbos.push(fbo);
+        }
+        let solid = solid_program(&mut ctx, 0.2, 0.4, 0.8, 1.0);
+        let sample_prog = link(
+            &mut ctx,
+            FBO_TEST_VS,
+            "#version 300 es\nprecision highp float;\nuniform sampler2D t0;\n\
+             out vec4 c;\nvoid main(){c=texture(t0,vec2(0.5));}",
+        );
+        let st0 = ctx.get_uniform_location(sample_prog, "t0");
+        ctx.use_program(sample_prog);
+        ctx.uniform1i(st0, 0);
+        covering_triangle(&mut ctx);
+        let draw_sample = |ctx: &mut GlContext, tex: u32| {
+            ctx.active_texture(constants::TEXTURE0);
+            ctx.bind_texture(constants::TEXTURE_2D, tex);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        };
+        let bloom_frame = |ctx: &mut GlContext| {
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, fbos[0]);
+            ctx.viewport(0, 0, 800, 600);
+            ctx.clear_color(0.02, 0.03, 0.06, 1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            ctx.use_program(solid);
+            ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+            for (index, &(width, height)) in sizes.iter().enumerate().skip(1) {
+                ctx.bind_framebuffer(constants::FRAMEBUFFER, fbos[index]);
+                ctx.viewport(0, 0, width as i32, height as i32);
+                ctx.clear_color(0.0, 0.0, 0.0, 0.0);
+                ctx.clear(constants::COLOR_BUFFER_BIT);
+                ctx.use_program(sample_prog);
+                draw_sample(ctx, textures[index - 1]);
+                if index == 6 {
+                    draw_sample(ctx, textures[0]);
+                }
+            }
+            ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+            ctx.viewport(0, 0, 8, 8);
+            ctx.use_program(sample_prog);
+            draw_sample(ctx, textures[6]);
+        };
+        let retained: usize = ctx
+            .framebuffers
+            .values()
+            .map(|fbo| fbo.target.byte_size())
+            .sum();
+        assert_eq!(retained, 22_080_000);
+        for _ in 0..2 {
+            let before = (
+                ctx.fbo_hydrate_copies,
+                ctx.fbo_sync_color_uploads,
+                ctx.fbo_sync_depth_uploads,
+                ctx.fbo_target_builds,
+                ctx.fbo_target_evictions,
+            );
+            bloom_frame(&mut ctx);
+            assert_eq!(ctx.fbo_hydrate_copies, before.0);
+            assert_eq!(ctx.fbo_sync_color_uploads, before.1 + 7);
+            assert_eq!(ctx.fbo_sync_depth_uploads, before.2);
+            assert_eq!(ctx.fbo_target_builds, before.3);
+            assert_eq!(ctx.fbo_target_evictions, before.4);
+            assert!(ctx.framebuffers.values().all(|fbo| !fbo.target_evicted));
+            assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        }
+        assert_eq!(
+            ctx.framebuffers
+                .values()
+                .map(|fbo| fbo.target.byte_size())
+                .sum::<usize>(),
+            22_080_000
+        );
     }
 }
