@@ -28,8 +28,9 @@ use crate::texture::{CoarseLodSampler, Fast2DUnit};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    i32x4_extract_lane, i32x4_min, i32x4_shl, i32x4_splat, i8x16_shuffle, u32x4_le, u32x4_max,
-    v128, v128_or,
+    i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4_extract_lane, i32x4_min,
+    i32x4_shl, i32x4_splat, i8x16_shuffle, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
+    u16x8_min, u16x8_shr, u32x4_le, u32x4_max, u64x2, u8x16_narrow_i16x8, v128, v128_or,
 };
 
 #[cfg(all(
@@ -37,7 +38,7 @@ use core::arch::wasm32::{
     target_feature = "simd128",
     not(target_feature = "relaxed-simd")
 ))]
-use core::arch::wasm32::{i16x8_narrow_i32x4, u8x16_narrow_i16x8};
+use core::arch::wasm32::i16x8_narrow_i32x4;
 
 mod fast_kernels;
 
@@ -1173,6 +1174,9 @@ struct Batch {
     fs_in: Vec<Lane16>,
     /// Fragment outputs: `MAX_MRT_OUTPUTS` color vec4s plus the depth vec4 at index 4.
     outs: [[Lane16; 4]; MAX_OUTS],
+    /// Reused tape temporary file: every lane is written before it is read, so a batch
+    /// pays no per-batch zero fill and no thread-local access.
+    tape_regs: [Lane16; 32],
     /// Builtins for the current draw, filled only when its shader loads any.
     builtins: Box<FragmentBuiltins>,
     /// All-zero builtins reused by shaders that load no builtin, so no stack copy.
@@ -1232,6 +1236,7 @@ impl Default for Batch {
             vrs_stage_len: 0,
             fs_in: Vec::new(),
             outs: [[Lane16::zero(); 4]; MAX_OUTS],
+            tape_regs: [Lane16::zero(); 32],
             builtins: Box::new(zero_builtins()),
             zero_builtins: Box::new(zero_builtins()),
             line_a: [0.0; MAX_VERTEX_FLOATS],
@@ -1392,6 +1397,139 @@ fn src_lanes_in_unit(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> bool {
     })
 }
 
+/// Fixed-point blend families the `u16x8` helper reproduces.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlendFixedKind {
+    SrcAlpha { alpha_one: bool },
+    Premult,
+    SrcAlphaOne { alpha: SrcAlphaOneAlpha },
+}
+
+/// Maps a fast blend kind to its fixed-point family, or `None` for the other formulas.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn blend_fixed_kind(kind: BlendFastKind) -> Option<BlendFixedKind> {
+    match kind {
+        BlendFastKind::SrcAlpha { alpha_one } => Some(BlendFixedKind::SrcAlpha { alpha_one }),
+        BlendFastKind::Premult => Some(BlendFixedKind::Premult),
+        BlendFastKind::SrcAlphaOne { alpha } => Some(BlendFixedKind::SrcAlphaOne { alpha }),
+        _ => None,
+    }
+}
+
+/// Exact `round(x / 255)` for `0..=65025` in fixed point, matching the SIMD pair helper.
+#[cfg(test)]
+#[inline(always)]
+fn fp_div255_scalar(x: u32) -> u32 {
+    let r = x + 128;
+    (r + (r >> 8)) >> 8
+}
+
+/// Scalar mirror of the `u16x8` fixed-point blend; used by the parity test on every target.
+#[cfg(test)]
+fn blend_fixed_pixel(kind: BlendFixedKind, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    let a = u32::from(src[3]);
+    let inv = 255 - a;
+    let mut out = [0u8; 4];
+    match kind {
+        BlendFixedKind::SrcAlpha { alpha_one } => {
+            for (c, slot) in out.iter_mut().enumerate() {
+                let x = u32::from(src[c]) * a + u32::from(dst[c]) * inv;
+                *slot = fp_div255_scalar(x) as u8;
+            }
+            if alpha_one {
+                out[3] = fp_div255_scalar(255 * a + u32::from(dst[3]) * inv) as u8;
+            }
+        }
+        BlendFixedKind::Premult => {
+            for (c, slot) in out.iter_mut().enumerate() {
+                let v = u32::from(src[c])
+                    + fp_div255_scalar(u32::from(dst[c]) * inv);
+                *slot = v.min(255) as u8;
+            }
+        }
+        BlendFixedKind::SrcAlphaOne { alpha } => {
+            for c in 0..3 {
+                let v = fp_div255_scalar(u32::from(src[c]) * a) + u32::from(dst[c]);
+                out[c] = v.min(255) as u8;
+            }
+            let sa = match alpha {
+                SrcAlphaOneAlpha::SrcAlpha => a,
+                SrcAlphaOneAlpha::One => 255,
+                SrcAlphaOneAlpha::Keep => 0,
+            };
+            let v = fp_div255_scalar(sa * a) + u32::from(dst[3]);
+            out[3] = v.min(255) as u8;
+        }
+    }
+    out
+}
+
+/// `u16x8` fixed-point `round(x / 255)` for `0..=65025` per lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fp_div255_v128(x: v128) -> v128 {
+    let r = i16x8_add(x, i16x8_splat(128));
+    let hi = u16x8_shr(r, 8);
+    u16x8_shr(i16x8_add(r, hi), 8)
+}
+
+/// Replaces the alpha lanes (3 and 7) of a two-pixel `u16x8` source with a constant.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fixed_alpha_lanes(src: v128, alpha: u16) -> v128 {
+    let fill = i16x8_splat(alpha as i16);
+    i16x8_shuffle::<0, 1, 2, 8, 4, 5, 6, 8>(src, fill)
+}
+
+/// Blends two RGBA8 pixels at once in one `u16x8` vector for the fixed-point families.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_fixed_pair_u16(kind: BlendFixedKind, src: v128, dst: v128) -> v128 {
+    let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
+    let inv = i16x8_sub(i16x8_splat(255), a);
+    match kind {
+        BlendFixedKind::SrcAlpha { alpha_one } => {
+            let s = if alpha_one { fixed_alpha_lanes(src, 255) } else { src };
+            let sum = i16x8_add(i16x8_mul(s, a), i16x8_mul(dst, inv));
+            fp_div255_v128(sum)
+        }
+        BlendFixedKind::Premult => {
+            let d = fp_div255_v128(i16x8_mul(dst, inv));
+            u16x8_min(i16x8_add(src, d), i16x8_splat(255))
+        }
+        BlendFixedKind::SrcAlphaOne { alpha } => {
+            let s = match alpha {
+                SrcAlphaOneAlpha::SrcAlpha => src,
+                SrcAlphaOneAlpha::One => fixed_alpha_lanes(src, 255),
+                SrcAlphaOneAlpha::Keep => fixed_alpha_lanes(src, 0),
+            };
+            let term = fp_div255_v128(i16x8_mul(s, a));
+            u16x8_min(i16x8_add(term, dst), i16x8_splat(255))
+        }
+    }
+}
+
+/// Loads two RGBA8 pixels as eight `u16` lanes, two pixels per vector.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fixed_dst_pair(p0: [u8; 4], p1: [u8; 4]) -> v128 {
+    let word = (u32::from_le_bytes(p0) as u64) | ((u32::from_le_bytes(p1) as u64) << 32);
+    u16x8_extend_low_u8x16(u64x2(word, 0))
+}
+
+/// Narrows two blended RGBA8 pixels from their `u16x8` result.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn narrow_fixed_pair(v: v128) -> ([u8; 4], [u8; 4]) {
+    let bytes = u8x16_narrow_i16x8(v, v);
+    (
+        (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<1>(bytes) as u32).to_le_bytes(),
+    )
+}
+
 /// Packs four finite channel quads (each lane in `0..=2`) into RGBA8 pixels.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -1439,10 +1577,63 @@ fn minmax_cached_quad(
     core::array::from_fn(|i| blend_minmax_px(dst[i], s[i], max))
 }
 
+/// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_cached_fixed_quad(
+    kind: BlendFastKind,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [[u8; 4]; 4],
+) -> Option<[[u8; 4]; 4]> {
+    let fixed = blend_fixed_kind(kind)?;
+    let packed = v128_or(
+        v128_or(pack_u8_lanes(sr), i32x4_shl(pack_u8_lanes(sg), 8)),
+        v128_or(i32x4_shl(pack_u8_lanes(sb), 16), i32x4_shl(pack_u8_lanes(sa), 24)),
+    );
+    let out01 = blend_fixed_pair_u16(
+        fixed,
+        u16x8_extend_low_u8x16(packed),
+        fixed_dst_pair(dst[0], dst[1]),
+    );
+    let out23 = blend_fixed_pair_u16(
+        fixed,
+        u16x8_extend_high_u8x16(packed),
+        fixed_dst_pair(dst[2], dst[3]),
+    );
+    let (p0, p1) = narrow_fixed_pair(out01);
+    let (p2, p3) = narrow_fixed_pair(out23);
+    Some([p0, p1, p2, p3])
+}
+
+/// Float fast blend for a cached quad, outlined on wasm so the fixed-point path stays small.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn blend_cached_float_fast_quad(
+    kind: BlendFastKind,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [[u8; 4]; 4],
+) -> [[u8; 4]; 4] {
+    let [dr, dg, db, da] = Lane4::transpose4([
+        Lane4::from_u8x4(dst[0]),
+        Lane4::from_u8x4(dst[1]),
+        Lane4::from_u8x4(dst[2]),
+        Lane4::from_u8x4(dst[3]),
+    ]);
+    let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
+    pack_rgba8_quad_finite(or_, og, ob, oa)
+}
+
 /// Exact cached blend for a quad whose source channels all lie in `0..=1`.
 #[inline(always)]
 fn blend_cached_fast_quad(
     kind: BlendFastKind,
+    fixed: bool,
     sr: Lane4,
     sg: Lane4,
     sb: Lane4,
@@ -1459,14 +1650,27 @@ fn blend_cached_fast_quad(
     if matches!(kind, BlendFastKind::Min | BlendFastKind::Max) {
         return Some(minmax_cached_quad(kind, sr, sg, sb, sa, dst));
     }
-    let [dr, dg, db, da] = Lane4::transpose4([
-        Lane4::from_u8x4(dst[0]),
-        Lane4::from_u8x4(dst[1]),
-        Lane4::from_u8x4(dst[2]),
-        Lane4::from_u8x4(dst[3]),
-    ]);
-    let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
-    Some(pack_rgba8_quad_finite(or_, og, ob, oa))
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if fixed {
+            if let Some(px) = blend_cached_fixed_quad(kind, sr, sg, sb, sa, dst) {
+                return Some(px);
+            }
+        }
+        return Some(blend_cached_float_fast_quad(kind, sr, sg, sb, sa, dst));
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let _ = fixed;
+        let [dr, dg, db, da] = Lane4::transpose4([
+            Lane4::from_u8x4(dst[0]),
+            Lane4::from_u8x4(dst[1]),
+            Lane4::from_u8x4(dst[2]),
+            Lane4::from_u8x4(dst[3]),
+        ]);
+        let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
+        Some(pack_rgba8_quad_finite(or_, og, ob, oa))
+    }
 }
 
 /// Float fallback for cached blend quads whose source is outside the in-range fast set.
@@ -1490,10 +1694,70 @@ fn blend_cached_float_quad(
     pack_rgba8_quad(or_, og, ob, oa)
 }
 
-/// Fast-blend commit of one VRS quad centre, outlined so the flush loop keeps no vectors.
+/// Fixed-point VRS quad commit: the quad's uniform source blends four destination
+/// pixels as two `u16x8` pairs.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn blend_fast_vrs_quad(
+fn blend_fast_vrs_quad_fixed(
+    cache: &mut TileCache,
+    fixed: BlendFixedKind,
+    at0: usize,
+    at1: usize,
+    at2: usize,
+    at3: usize,
+    alpha_or: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    qm: u32,
+) {
+    let packed = pack_u8_lanes(Lane4::from_f32s(r, g, b, a));
+    let src_bytes =
+        i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0>(packed, packed);
+    let src = u16x8_extend_low_u8x16(src_bytes);
+    let out01 = blend_fixed_pair_u16(
+        fixed,
+        src,
+        fixed_dst_pair(cache.color[at0], cache.color[at1]),
+    );
+    let out23 = blend_fixed_pair_u16(
+        fixed,
+        src,
+        fixed_dst_pair(cache.color[at2], cache.color[at3]),
+    );
+    let (p0, p1) = narrow_fixed_pair(out01);
+    let (p2, p3) = narrow_fixed_pair(out23);
+    let p0 = (u32::from_le_bytes(p0) | alpha_or).to_le_bytes();
+    let p1 = (u32::from_le_bytes(p1) | alpha_or).to_le_bytes();
+    let p2 = (u32::from_le_bytes(p2) | alpha_or).to_le_bytes();
+    let p3 = (u32::from_le_bytes(p3) | alpha_or).to_le_bytes();
+    if qm == 0xF {
+        cache.color[at0] = p0;
+        cache.color[at1] = p1;
+        cache.color[at2] = p2;
+        cache.color[at3] = p3;
+        return;
+    }
+    if qm & 1 != 0 {
+        cache.color[at0] = p0;
+    }
+    if qm & 2 != 0 {
+        cache.color[at1] = p1;
+    }
+    if qm & 4 != 0 {
+        cache.color[at2] = p2;
+    }
+    if qm & 8 != 0 {
+        cache.color[at3] = p3;
+    }
+}
+
+/// Float fallback for one VRS quad centre, outlined so the dispatcher stays small.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blend_fast_vrs_quad_float(
     cache: &mut TileCache,
     kind: BlendFastKind,
     at0: usize,
@@ -1507,10 +1771,6 @@ fn blend_fast_vrs_quad(
     a: f32,
     qm: u32,
 ) {
-    let at0 = at0 & TILE_MASK;
-    let at1 = at1 & TILE_MASK;
-    let at2 = at2 & TILE_MASK;
-    let at3 = at3 & TILE_MASK;
     let (src, mul, factor, mode) = blend_fast_vrs_coeffs(kind, r, g, b, a);
     let blend = |dst: [u8; 4]| -> [u8; 4] {
         let d = div_255(Lane4::from_u8x4(dst));
@@ -1544,6 +1804,41 @@ fn blend_fast_vrs_quad(
     if qm & 8 != 0 {
         cache.color[at3] = blend(cache.color[at3]);
     }
+}
+
+/// Fast-blend commit of one VRS quad centre, outlined so the flush loop keeps no vectors.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blend_fast_vrs_quad(
+    cache: &mut TileCache,
+    kind: BlendFastKind,
+    at0: usize,
+    at1: usize,
+    at2: usize,
+    at3: usize,
+    alpha_or: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+    qm: u32,
+) {
+    let at0 = at0 & TILE_MASK;
+    let at1 = at1 & TILE_MASK;
+    let at2 = at2 & TILE_MASK;
+    let at3 = at3 & TILE_MASK;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some(fixed) = blend_fixed_kind(kind) {
+        if [r, g, b, a].iter().all(|&v| v >= 0.0 && v <= 1.0) {
+            blend_fast_vrs_quad_fixed(
+                cache, fixed, at0, at1, at2, at3, alpha_or, r, g, b, a, qm,
+            );
+            return;
+        }
+    }
+    blend_fast_vrs_quad_float(
+        cache, kind, at0, at1, at2, at3, alpha_or, r, g, b, a, qm,
+    );
 }
 
 /// Reusable scratch for cold polygon clipping and triangle fanning.
@@ -1717,6 +2012,7 @@ impl Rasterizer {
                 vrs_stage_len: 0,
                 fs_in: Vec::new(),
                 outs: [[Lane16::zero(); 4]; MAX_OUTS],
+                tape_regs: [Lane16::zero(); 32],
                 builtins: Box::new(FragmentBuiltins {
                     frag_coord_x: Lane16::zero(),
                     frag_coord_y: Lane16::zero(),
@@ -5225,6 +5521,18 @@ impl<'a> Raster<'a> {
         // coverage loop; unlike opaque draws they must still load the destination color.
         let blend_untested = self.blend_fast != BlendFastKind::None
             && !self.ctx.state.depth.test_enabled;
+        // Opaque depth-tested MRT draws without a cache still share the SIMD early-Z walk,
+        // testing against the target depth plane and letting `flush_mrt` batch the writes.
+        let mrt_opaque_zless = self.ctx.color_outputs > 1
+            && self.ctx.writes_color
+            && !self.ctx.uses_discard
+            && !self.ctx.frag_depth
+            && !self.ctx.state.stencil.enabled
+            && !self.ctx.state.blend.enabled
+            && self.ctx.state.color_mask == [true; 4]
+            && self.ctx.has_depth
+            && self.ctx.state.depth.test_enabled
+            && matches!(self.ctx.state.depth.func, CompareFunc::Less | CompareFunc::Lequal);
         let sampled_opaque = if self.cache.is_some() && self.ctx.opaque_direct_color {
             self.ctx.fast_color.and_then(|fast| match fast {
                 TrivialFragment::Sampled2D { sampler_slot, uv_varying_slot } => {
@@ -5363,6 +5671,9 @@ impl<'a> Raster<'a> {
         {
             // Fast-blend draws with an early-Z-capable depth func share the opaque
             // early-Z walk; `flush` re-tests depth and blends in draw order.
+            self.tile_bin_opaque_zless(bin, tris, tile);
+            self.flush();
+        } else if mrt_opaque_zless {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
         } else if let Some((sampler_slot, uv_varying_slot)) = sampled_opaque {
@@ -7075,62 +7386,67 @@ impl<'a> Raster<'a> {
         // A box whose four corner samples all pass every fill rule needs no per-quad
         // edge compare; the tight loop below then writes coverage from the bounds mask.
         let interior = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
-        if self.opaque_const {
-            if let Some(px) = self.const_color_px(tri) {
-                if tri.inv_area.is_finite() {
-                    let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
-                    if self.pending_len() > 0 {
-                        self.flush();
-                    }
-                    let const_z = if tri.z[0] == tri.z[1]
-                        && tri.z[1] == tri.z[2]
-                        && tri.z[0].is_finite()
-                    {
-                        let zr = tri.z[0] + tri.depth_bias;
-                        zr.is_finite().then_some(zr.clamp(0.0, 1.0))
-                    } else {
-                        None
-                    };
-                    if interior && const_z.is_some() && skip_blocks == 0 {
-                        let z = const_z.unwrap_or(0.0);
-                        self.tile_const_z_interior::<LEQUAL>(
-                            tri,
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            px,
-                            z.to_bits(),
-                        );
-                        return;
-                    }
-                    let const_zraw = if tri.z[0] == tri.z[1]
-                        && tri.z[1] == tri.z[2]
-                        && tri.z[0].is_finite()
-                    {
-                        Some(tri.z[0] + tri.depth_bias)
-                    } else {
-                        None
-                    };
-                    if const_span_safe(tri) {
-                        match const_zraw {
-                            Some(_) => self.tile_const_color_span::<LEQUAL, true>(
-                                tri, x0, y0, x1, y1, px, skip_blocks,
-                            ),
-                            None => self.tile_const_color_span::<LEQUAL, false>(
-                                tri, x0, y0, x1, y1, px, skip_blocks,
-                            ),
-                        }
-                        return;
-                    }
-                }
-            }
+        if self.opaque_const
+            && self.tile_tri_opaque_const::<LEQUAL>(tri, x0, y0, x1, y1, interior)
+        {
+            return;
         }
         if interior {
             self.tile_tri_opaque_zless_inside::<LEQUAL>(tri, x0, y0, x1, y1);
             return;
         }
         self.zless_span::<LEQUAL, false>(tri, x0, y0, x1, y1);
+    }
+
+    /// Constant-color opaque triangle: interior fill, span fill, or the regular early-Z walk.
+    /// Outlined so the common non-constant draw keeps a small hot function.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn tile_tri_opaque_const<const LEQUAL: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        interior: bool,
+    ) -> bool {
+        let Some(px) = self.const_color_px(tri) else { return false };
+        if !tri.inv_area.is_finite() {
+            return false;
+        }
+        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        if self.pending_len() > 0 {
+            self.flush();
+        }
+        let const_z = if tri.z[0] == tri.z[1] && tri.z[1] == tri.z[2] && tri.z[0].is_finite() {
+            let zr = tri.z[0] + tri.depth_bias;
+            zr.is_finite().then_some(zr.clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        if interior && const_z.is_some() && skip_blocks == 0 {
+            let z = const_z.unwrap_or(0.0);
+            self.tile_const_z_interior::<LEQUAL>(tri, x0, y0, x1, y1, px, z.to_bits());
+            return true;
+        }
+        let const_zraw = if tri.z[0] == tri.z[1] && tri.z[1] == tri.z[2] && tri.z[0].is_finite() {
+            Some(tri.z[0] + tri.depth_bias)
+        } else {
+            None
+        };
+        if const_span_safe(tri) {
+            match const_zraw {
+                Some(_) => self.tile_const_color_span::<LEQUAL, true>(
+                    tri, x0, y0, x1, y1, px, skip_blocks,
+                ),
+                None => self.tile_const_color_span::<LEQUAL, false>(
+                    tri, x0, y0, x1, y1, px, skip_blocks,
+                ),
+            }
+            return true;
+        }
+        false
     }
 
     /// Packs a triangle's constant opaque color, or `None` when the kernel or varyings vary.
@@ -7562,13 +7878,58 @@ impl<'a> Raster<'a> {
         self.zless_span::<LEQUAL, true>(tri, x0, y0, x1, y1);
     }
 
+    /// Dispatches the early-Z quad walk to its VRS or fine-quad loop, so each loop stays
+    /// compact and free of the other packing's queue call.
+    #[inline(always)]
+    fn zless_span<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        if self.vrs {
+            self.zless_span_vrs::<LEQUAL, COVERED>(tri, x0, y0, x1, y1);
+        } else {
+            self.zless_span_fine::<LEQUAL, COVERED>(tri, x0, y0, x1, y1);
+        }
+    }
+
+    /// VRS-packed early-Z quad walk: each covered quad stages a 2x2 centre sample.
+    #[inline(never)]
+    fn zless_span_vrs<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        self.zless_span_impl::<LEQUAL, COVERED, true>(tri, x0, y0, x1, y1);
+    }
+
+    /// Fine per-quad early-Z walk: each covered quad fills one batch slot through
+    /// `queue_generic_quad`, keeping the interpolation loop out of this function.
+    #[inline(never)]
+    fn zless_span_fine<const LEQUAL: bool, const COVERED: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        self.zless_span_impl::<LEQUAL, COVERED, false>(tri, x0, y0, x1, y1);
+    }
+
     /// The early-Z quad walk over one clipped tile box. `COVERED` skips the fill-rule compare
     /// when the caller proved every sample inside, leaving coverage to the bounds mask. The
     /// per-triangle constants stay in `ZlessTri` and the quad sample point is rebuilt from the
     /// scalar `qx`, so no vector stays live across a flush call or a loop stack check.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_span<const LEQUAL: bool, const COVERED: bool>(
+    fn zless_span_impl<const LEQUAL: bool, const COVERED: bool, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -7651,13 +8012,13 @@ impl<'a> Raster<'a> {
                         && skip_blocks & (1 << hiz_block_local(lxb, ly)) != 0;
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
-                        self.zless_quad_pair::<LEQUAL, COVERED>(tri, qx, qy, interior, src);
+                        self.zless_quad_pair::<LEQUAL, COVERED, VRS>(tri, qx, qy, interior, src);
                         qx += 4;
                         continue;
                     }
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                self.zless_quad::<LEQUAL, COVERED>(tri, qx, qy, interior, src);
+                self.zless_quad::<LEQUAL, COVERED, VRS>(tri, qx, qy, interior, src);
                 qx += 2;
             }
             qy += 2;
@@ -7735,9 +8096,9 @@ impl<'a> Raster<'a> {
     /// One quad of the early-Z walk: coverage from the fill rules (or the caller's proof),
     /// the clipped-box mask, the pending-quad flush, then `w`, `z`, the early-Z compare and
     /// the queue. The sample point is rebuilt after the flush so no vector spans the call.
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_quad<const LEQUAL: bool, const COVERED: bool>(
+    fn zless_quad<const LEQUAL: bool, const COVERED: bool, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -7745,6 +8106,8 @@ impl<'a> Raster<'a> {
         interior: bool,
         src: &[f32],
     ) {
+        // Only a covered span can mark an interior quad, so a non-covered caller folds this out.
+        let interior = COVERED && interior;
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         if COVERED {
             let mut cov_bits = 0xF;
@@ -7775,7 +8138,7 @@ impl<'a> Raster<'a> {
             let w2 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
             let w1 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
             let cur = self.load_depth_quad(qx, qy);
-            self.zless_queue_quad::<LEQUAL>(tri, qx, qy, w1, w2, cov_bits, cur, src);
+            self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src);
             return;
         }
         let xs = quad_xs(qx, &self.zless);
@@ -7815,13 +8178,13 @@ impl<'a> Raster<'a> {
         let w2 = e0.mul(inv_area);
         let w1 = e2.mul(inv_area);
         let cur = self.load_depth_quad(qx, qy);
-        self.zless_queue_quad::<LEQUAL>(tri, qx, qy, w1, w2, cov_bits, cur, src);
+        self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src);
     }
 
     /// Queues one covered quad whose depth quad `cur` is already loaded.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_queue_quad<const LEQUAL: bool>(
+    fn zless_queue_quad<const LEQUAL: bool, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -7839,29 +8202,17 @@ impl<'a> Raster<'a> {
         if ok_bits == 0 {
             return;
         }
-        if self.vrs {
+        if VRS {
             self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
-            return;
+        } else {
+            self.queue_generic_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
         }
-        let const_inv_inv_w = self.zless.const_inv_inv_w;
-        self.push_generic_quad(
-            tri,
-            qx,
-            qy,
-            cov_bits,
-            ok_bits,
-            w1,
-            w2,
-            z,
-            const_inv_inv_w,
-            src,
-        );
     }
 
     /// Two horizontally adjacent early-Z quads sharing one pair of contiguous row loads.
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_quad_pair<const LEQUAL: bool, const COVERED: bool>(
+    fn zless_quad_pair<const LEQUAL: bool, const COVERED: bool, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -7869,6 +8220,8 @@ impl<'a> Raster<'a> {
         interior: bool,
         src: &[f32],
     ) {
+        // Only a covered span can mark an interior quad, so a non-covered caller folds this out.
+        let interior = COVERED && interior;
         let qxb = qx + 2;
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         if COVERED {
@@ -7888,76 +8241,18 @@ impl<'a> Raster<'a> {
                     let inv_area = self.zless.inv_area;
                     let w2a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
                     let w1a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-                    self.zless_queue_quad::<LEQUAL>(tri, qx, qy, w1a, w2a, 0xF, cur_a, src);
+                    self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1a, w2a, 0xF, cur_a, src);
                 }
                 {
                     let xs_b = quad_xs(qxb, &self.zless);
                     let inv_area = self.zless.inv_area;
                     let w2b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
                     let w1b = xs_b.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-                    self.zless_queue_quad::<LEQUAL>(tri, qxb, qy, w1b, w2b, 0xF, cur_b, src);
+                    self.zless_queue_quad::<LEQUAL, VRS>(tri, qxb, qy, w1b, w2b, 0xF, cur_b, src);
                 }
                 return;
             }
-            let mut cov_a = 0xF;
-            let mut cov_b = 0xF;
-            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                if qx < bx0 {
-                    cov_a &= !0b0101;
-                }
-                if qx + 1 >= bx1 {
-                    cov_a &= !0b1010;
-                }
-                if qy < by0 {
-                    cov_a &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov_a &= !0b1100;
-                }
-            }
-            if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                if qxb < bx0 {
-                    cov_b &= !0b0101;
-                }
-                if qxb + 1 >= bx1 {
-                    cov_b &= !0b1010;
-                }
-                if qy < by0 {
-                    cov_b &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov_b &= !0b1100;
-                }
-            }
-            if cov_a == 0 && cov_b == 0 {
-                return;
-            }
-            // Coverage needs no edge values, so the same-pixel flush runs before any vector.
-            if self.batch.multi_tri
-                && ((cov_a != 0 && self.pending_has_quad(qx, qy))
-                    || (cov_b != 0 && self.pending_has_quad(qxb, qy)))
-            {
-                self.finish_staged_vrs(tri);
-                self.flush();
-            }
-            let (cur_a, cur_b) = match self.load_depth_pair(qx, qy) {
-                Some(pair) => pair,
-                None => (self.load_depth_quad(qx, qy), self.load_depth_quad(qxb, qy)),
-            };
-            if cov_a != 0 {
-                let xs_a = quad_xs(qx, &self.zless);
-                let inv_area = self.zless.inv_area;
-                let w2a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-                let w1a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-                self.zless_queue_quad::<LEQUAL>(tri, qx, qy, w1a, w2a, cov_a, cur_a, src);
-            }
-            if cov_b != 0 {
-                let xs_b = quad_xs(qxb, &self.zless);
-                let inv_area = self.zless.inv_area;
-                let w2b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-                let w1b = xs_b.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-                self.zless_queue_quad::<LEQUAL>(tri, qxb, qy, w1b, w2b, cov_b, cur_b, src);
-            }
+            self.zless_pair_covered_bounds::<LEQUAL, VRS>(tri, qx, qy, src);
             return;
         }
         let xs_a = quad_xs(qx, &self.zless);
@@ -8023,12 +8318,86 @@ impl<'a> Raster<'a> {
         if cov_a != 0 {
             let w2a = e0a.mul(inv_area);
             let w1a = e2a.mul(inv_area);
-            self.zless_queue_quad::<LEQUAL>(tri, qx, qy, w1a, w2a, cov_a, cur_a, src);
+            self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1a, w2a, cov_a, cur_a, src);
         }
         if cov_b != 0 {
             let w2b = e0b.mul(inv_area);
             let w1b = e2b.mul(inv_area);
-            self.zless_queue_quad::<LEQUAL>(tri, qxb, qy, w1b, w2b, cov_b, cur_b, src);
+            self.zless_queue_quad::<LEQUAL, VRS>(tri, qxb, qy, w1b, w2b, cov_b, cur_b, src);
+        }
+    }
+
+    /// Covered pair on a triangle bounds edge: coverage is the bounds mask alone, and the
+    /// boundary path stays out of the interior pair loop's hot code.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn zless_pair_covered_bounds<const LEQUAL: bool, const VRS: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        src: &[f32],
+    ) {
+        let qxb = qx + 2;
+        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let mut cov_a = 0xF;
+        let mut cov_b = 0xF;
+        if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+            if qx < bx0 {
+                cov_a &= !0b0101;
+            }
+            if qx + 1 >= bx1 {
+                cov_a &= !0b1010;
+            }
+            if qy < by0 {
+                cov_a &= !0b0011;
+            }
+            if qy + 1 >= by1 {
+                cov_a &= !0b1100;
+            }
+        }
+        if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+            if qxb < bx0 {
+                cov_b &= !0b0101;
+            }
+            if qxb + 1 >= bx1 {
+                cov_b &= !0b1010;
+            }
+            if qy < by0 {
+                cov_b &= !0b0011;
+            }
+            if qy + 1 >= by1 {
+                cov_b &= !0b1100;
+            }
+        }
+        if cov_a == 0 && cov_b == 0 {
+            return;
+        }
+        // Coverage needs no edge values, so the same-pixel flush runs before any vector.
+        if self.batch.multi_tri
+            && ((cov_a != 0 && self.pending_has_quad(qx, qy))
+                || (cov_b != 0 && self.pending_has_quad(qxb, qy)))
+        {
+            self.finish_staged_vrs(tri);
+            self.flush();
+        }
+        let (cur_a, cur_b) = match self.load_depth_pair(qx, qy) {
+            Some(pair) => pair,
+            None => (self.load_depth_quad(qx, qy), self.load_depth_quad(qxb, qy)),
+        };
+        if cov_a != 0 {
+            let xs_a = quad_xs(qx, &self.zless);
+            let inv_area = self.zless.inv_area;
+            let w2a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
+            let w1a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
+            self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1a, w2a, cov_a, cur_a, src);
+        }
+        if cov_b != 0 {
+            let xs_b = quad_xs(qxb, &self.zless);
+            let inv_area = self.zless.inv_area;
+            let w2b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
+            let w1b = xs_b.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
+            self.zless_queue_quad::<LEQUAL, VRS>(tri, qxb, qy, w1b, w2b, cov_b, cur_b, src);
         }
     }
 
@@ -8717,7 +9086,25 @@ impl<'a> Raster<'a> {
     /// replace eight scalar loads, then two shuffles split them back into `[TL, TR, BL, BR]`.
     #[inline(always)]
     fn load_depth_pair(&self, qx: i32, qy: i32) -> Option<(Lane4, Lane4)> {
-        let cache = self.cache.as_ref()?;
+        let Some(cache) = self.cache.as_ref() else {
+            let buf = self.target.depth.as_ref()?;
+            let width = self.target.width as usize;
+            let height = self.target.height as usize;
+            if qx < 0 || qy < 0 {
+                return None;
+            }
+            let (qxu, qyu) = (qx as usize, qy as usize);
+            if qxu + 3 >= width || qyu + 1 >= height {
+                return None;
+            }
+            let idx = qyu * width + qxu;
+            let top = buf.get(idx..idx + 4)?;
+            let bot = buf.get(idx + width..idx + width + 4)?;
+            return Some((
+                Lane4::from_f32s(top[0], top[1], bot[0], bot[1]),
+                Lane4::from_f32s(top[2], top[3], bot[2], bot[3]),
+            ));
+        };
         let tile = *self.tile;
         let col = qx - tile.x;
         let row = qy - tile.y;
@@ -8757,7 +9144,22 @@ impl<'a> Raster<'a> {
     #[inline(always)]
     fn load_depth_quad(&self, qx: i32, qy: i32) -> Lane4 {
         let Some(cache) = self.cache.as_ref() else {
-            return self.zless.one;
+            let Some(buf) = self.target.depth.as_ref() else {
+                return self.zless.one;
+            };
+            let width = self.target.width as usize;
+            let height = self.target.height as usize;
+            let load = |x: i32, y: i32| -> f32 {
+                if x < 0 || y < 0 {
+                    return 1.0;
+                }
+                let (xu, yu) = (x as usize, y as usize);
+                if xu >= width || yu >= height {
+                    return 1.0;
+                }
+                buf.get(yu * width + xu).copied().unwrap_or(1.0)
+            };
+            return Lane4::from_f32s(load(qx, qy), load(qx + 1, qy), load(qx, qy + 1), load(qx + 1, qy + 1));
         };
         let tile = *self.tile;
         let col = qx - tile.x;
@@ -9129,7 +9531,7 @@ impl<'a> Raster<'a> {
         if let Some(kernel) = self.native_kernel {
             let ctx = self.ctx;
             let active = mask16(cov);
-            let Batch { fs_in, outs, .. } = &mut *self.batch;
+            let Batch { fs_in, outs, tape_regs, .. } = &mut *self.batch;
             if kernel.uses_discard() {
                 let mut discard_mask = 0u16;
                 if kernel.eval_color_discard(
@@ -9139,6 +9541,7 @@ impl<'a> Raster<'a> {
                     active,
                     &mut outs[..],
                     &mut discard_mask,
+                    tape_regs,
                 ) {
                     return mask16(cov & !u32::from(discard_mask));
                 }
@@ -9148,6 +9551,7 @@ impl<'a> Raster<'a> {
                 ctx.samplers,
                 active,
                 &mut outs[..],
+                tape_regs,
             ) {
                 return active;
             }
@@ -9169,13 +9573,14 @@ impl<'a> Raster<'a> {
                     Some(coarse) => coarse,
                     None => ctx.samplers,
                 };
-                let Batch { fs_in, outs, .. } = &mut *self.batch;
+                let Batch { fs_in, outs, tape_regs, .. } = &mut *self.batch;
                 if kernel.eval_color(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
                     samplers,
                     active,
                     &mut outs[..],
+                    tape_regs,
                 ) {
                     return active;
                 }
@@ -9514,7 +9919,15 @@ impl<'a> Raster<'a> {
             let sg = batch.outs[0][1].0[ql];
             let sb = batch.outs[0][2].0[ql];
             let sa = batch.outs[0][3].0[ql];
-            let [p0, p1, p2, p3] = match blend_cached_fast_quad(kind, sr, sg, sb, sa, dst) {
+            let [p0, p1, p2, p3] = match blend_cached_fast_quad(
+                kind,
+                self.ctx.vrs_2x2,
+                sr,
+                sg,
+                sb,
+                sa,
+                dst,
+            ) {
                 Some(px) => px,
                 None => blend_cached_float_quad(kind, sr, sg, sb, sa, dst),
             };
@@ -9822,6 +10235,9 @@ impl<'a> Raster<'a> {
     /// passes use it on every draw, so it stays out of the cold section.
     #[inline(never)]
     fn flush_mrt(&mut self, alive_bits: u32, early: u32, front: bool) {
+        if self.flush_mrt_opaque(alive_bits, early) {
+            return;
+        }
         let ctx = self.ctx;
         for q in 0..self.batch.quads {
             let ql = q & QUAD_MASK;
@@ -9847,6 +10263,130 @@ impl<'a> Raster<'a> {
                 self.commit_px_mrt(px, py, z, front, lane, ctx.color_outputs);
             }
         }
+    }
+
+    /// Batched opaque MRT flush for full-mask, non-blended `Rgba32F` attachments: writes
+    /// depth and every output straight into its plane with no per-pixel attachment dispatch.
+    #[inline(never)]
+    fn flush_mrt_opaque(&mut self, alive_bits: u32, early: u32) -> bool {
+        let ctx = self.ctx;
+        let count = ctx.color_outputs;
+        if ctx.uses_discard
+            || ctx.state.stencil.enabled
+            || ctx.state.blend.enabled
+            || ctx.state.color_mask != [true; 4]
+            || ctx.force_opaque_alpha
+            || count == 0
+            || count > MAX_MRT_OUTPUTS
+        {
+            return false;
+        }
+        for i in 0..count {
+            let Some(att) = ctx.state.draw_buffers[i] else { return false };
+            if !matches!(self.target.colors.get(att), Some(Some(ColorPlane::Rgba32F(_)))) {
+                return false;
+            }
+        }
+        let width = self.target.width as usize;
+        let height = self.target.height as usize;
+        let write_depth =
+            ctx.state.depth.test_enabled && ctx.state.depth.write_mask && ctx.has_depth;
+        let batch = &*self.batch;
+        let RenderTarget { colors, depth, .. } = &mut *self.target;
+        if write_depth {
+            if let Some(depth_buf) = depth.as_mut() {
+                for q in 0..batch.quads {
+                    let ql = q & QUAD_MASK;
+                    let lane0 = ql * 4;
+                    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+                    if m == 0 {
+                        continue;
+                    }
+                    let px0 = batch.qx[ql];
+                    let py0 = batch.qy[ql];
+                    let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
+                    while m != 0 {
+                        let li = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let px = px0 + (li as i32 & 1);
+                        let py = py0 + (li as i32 >> 1);
+                        if px < 0 || py < 0 {
+                            continue;
+                        }
+                        let idx = py as usize * width + px as usize;
+                        if let Some(slot) = depth_buf.get_mut(idx) {
+                            *slot = zs[li];
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..count {
+            let Some(att) = ctx.state.draw_buffers[i] else { continue };
+            let Some(Some(ColorPlane::Rgba32F(floats))) = colors.get_mut(att) else { continue };
+            for q in 0..batch.quads {
+                let ql = q & QUAD_MASK;
+                let lane0 = ql * 4;
+                let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+                if m == 0 {
+                    continue;
+                }
+                let px0 = batch.qx[ql];
+                let py0 = batch.qy[ql];
+                let rs = batch.outs[i][0].0[ql].to_f32s();
+                let gs = batch.outs[i][1].0[ql].to_f32s();
+                let bs = batch.outs[i][2].0[ql].to_f32s();
+                let as_ = batch.outs[i][3].0[ql].to_f32s();
+                if m == 0xF
+                    && px0 >= 0
+                    && py0 >= 0
+                    && px0 + 1 < width as i32
+                    && py0 + 1 < height as i32
+                {
+                    let top = (py0 as usize * width + px0 as usize) * 4;
+                    let bot = ((py0 as usize + 1) * width + px0 as usize) * 4;
+                    if let Some(dst) = floats.get_mut(top..top + 8) {
+                        dst[0] = rs[0];
+                        dst[1] = gs[0];
+                        dst[2] = bs[0];
+                        dst[3] = as_[0];
+                        dst[4] = rs[1];
+                        dst[5] = gs[1];
+                        dst[6] = bs[1];
+                        dst[7] = as_[1];
+                    }
+                    if let Some(dst) = floats.get_mut(bot..bot + 8) {
+                        dst[0] = rs[2];
+                        dst[1] = gs[2];
+                        dst[2] = bs[2];
+                        dst[3] = as_[2];
+                        dst[4] = rs[3];
+                        dst[5] = gs[3];
+                        dst[6] = bs[3];
+                        dst[7] = as_[3];
+                    }
+                    continue;
+                }
+                while m != 0 {
+                    let li = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let px = px0 + (li as i32 & 1);
+                    let py = py0 + (li as i32 >> 1);
+                    if px < 0 || py < 0 {
+                        continue;
+                    }
+                    let idx = py as usize * width + px as usize;
+                    let base = idx * 4;
+                    if let Some(dst) = floats.get_mut(base..base + 4) {
+                        dst[0] = rs[li];
+                        dst[1] = gs[li];
+                        dst[2] = bs[li];
+                        dst[3] = as_[li];
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Single-output late-Z path for `gl_FragDepth`: the shader's depth drives the test.
@@ -10898,7 +11438,7 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
                     let (sr, sg, sb) = (scale(r), scale(g), scale(b));
                     let sa = Lane4::from_f32s(alpha, alpha * 0.75, alpha * 0.5, alpha * 0.25);
                     for dst in dst_sets {
-                        let fast = blend_cached_fast_quad(kind, sr, sg, sb, sa, dst);
+                        let fast = blend_cached_fast_quad(kind, false, sr, sg, sb, sa, dst);
                         let reference = blend_cached_float_quad(kind, sr, sg, sb, sa, dst);
                         let Some(fast) = fast else {
                             assert_eq!(kind, BlendFastKind::SrcAlphaAlphaReverse);
@@ -10928,14 +11468,99 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         let one = Lane4::splat_f32(0.5);
         let bad = Lane4::from_f32s(1.5, 0.2, 0.3, 0.5);
         assert!(
-            blend_cached_fast_quad(BlendFastKind::SrcAlpha { alpha_one: false }, bad, one, one, one, dst)
-                .is_none()
+            blend_cached_fast_quad(
+                BlendFastKind::SrcAlpha { alpha_one: false },
+                false,
+                bad,
+                one,
+                one,
+                one,
+                dst,
+            )
+            .is_none()
         );
         let bad_alpha = Lane4::from_f32s(1.3, 0.5, 0.5, 0.5);
         assert!(
-            blend_cached_fast_quad(BlendFastKind::SrcAlpha { alpha_one: false }, one, one, one, bad_alpha, dst)
-                .is_none()
+            blend_cached_fast_quad(
+                BlendFastKind::SrcAlpha { alpha_one: false },
+                false,
+                one,
+                one,
+                one,
+                bad_alpha,
+                dst,
+            )
+            .is_none()
         );
+    }
+
+    /// Fixed-point `u16x8` blending must stay within one LSB of the float formula across
+    /// the fixed-point families and representative source, alpha and destination bytes.
+    #[test]
+    fn fixed_point_blend_stays_within_one_lsb_of_float_reference() {
+        for x in 0..=65025u32 {
+            let want = (f64::from(x) / 255.0).round() as u32;
+            assert_eq!(fp_div255_scalar(x), want, "x={x}");
+        }
+        let kinds = [
+            (BlendFixedKind::SrcAlpha { alpha_one: false }, BlendFastKind::SrcAlpha { alpha_one: false }),
+            (BlendFixedKind::SrcAlpha { alpha_one: true }, BlendFastKind::SrcAlpha { alpha_one: true }),
+            (BlendFixedKind::Premult, BlendFastKind::Premult),
+            (
+                BlendFixedKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::SrcAlpha },
+                BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::SrcAlpha },
+            ),
+            (
+                BlendFixedKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::One },
+                BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::One },
+            ),
+            (
+                BlendFixedKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::Keep },
+                BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::Keep },
+            ),
+        ];
+        let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
+        let colors = [[0.8f32, 0.1, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 1.0], [0.3, 0.6, 0.9]];
+        let dst_sets = [
+            [[0u8, 0, 0, 0], [1, 2, 3, 4], [127, 128, 129, 130], [255, 254, 253, 252]],
+            [[13, 38, 64, 255], [143, 46, 41, 194], [84, 125, 46, 161], [80, 188, 141, 156]],
+        ];
+        for (fixed_kind, fast_kind) in kinds {
+            assert_eq!(blend_fixed_kind(fast_kind), Some(fixed_kind));
+            for alpha in alphas {
+                for [r, g, b] in colors {
+                    let scale = |v: f32| Lane4::from_f32s(v, v * 0.75, v * 0.5, v * 0.25);
+                    let (sr, sg, sb) = (scale(r), scale(g), scale(b));
+                    let sa = Lane4::from_f32s(alpha, alpha * 0.75, alpha * 0.5, alpha * 0.25);
+                    let rs = sr.to_f32s();
+                    let gs = sg.to_f32s();
+                    let bs = sb.to_f32s();
+                    let as_ = sa.to_f32s();
+                    for dst in dst_sets {
+                        let reference = blend_cached_float_quad(fast_kind, sr, sg, sb, sa, dst);
+                        for i in 0..4 {
+                            let src = [
+                                pack_u8(rs[i]),
+                                pack_u8(gs[i]),
+                                pack_u8(bs[i]),
+                                pack_u8(as_[i]),
+                            ];
+                            let got = blend_fixed_pixel(fixed_kind, src, dst[i]);
+                            for c in 0..4 {
+                                let diff = got[c].abs_diff(reference[i][c]);
+                                assert!(
+                                    diff <= 1,
+                                    "{fixed_kind:?} alpha={alpha} color={:?} dst={:?} lane {i} ch {c}: {got:?} vs {:?}",
+                                    (r, g, b),
+                                    dst[i],
+                                    reference[i]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// VRS partial masks must touch only their covered lanes and honor forced alpha.
@@ -11915,6 +12540,78 @@ void main() {
         assert_eq!(effective_color_outputs(4, &st, &four), 1);
         draw(PrimitiveMode::Triangles, &verts, &prog4, &st, &mut four);
         assert_eq!(pixel(&four, 6, 6), [255, 0, 0, 255]);
+    }
+
+    /// Opaque depth-tested MRT draws on float planes use the target-depth early-Z walk and
+    /// the batched float flush: near pixels reject far ones, and partial quads write exactly
+    /// the covered lanes.
+    #[test]
+    fn mrt_float_opaque_zless_and_batched_flush_match_depth() {
+        const VS2: &str = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+        let make_fs = |a: [f32; 4], b: [f32; 4], c: [f32; 4]| {
+            format!(
+                "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\nout vec4 c;\n\
+                 void main() {{ a = vec4({:?}, {:?}, {:?}, {:?}); \
+                 b = vec4({:?}, {:?}, {:?}, {:?}); c = vec4({:?}, {:?}, {:?}, {:?}); }}",
+                a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3]
+            )
+        };
+        let near_prog = program2(
+            VS2,
+            &make_fs([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.25, 0.5, 0.75, 1.0]),
+        );
+        let far_prog = program2(
+            VS2,
+            &make_fs([0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]),
+        );
+        let part_prog = program2(
+            VS2,
+            &make_fs([0.5, 0.5, 0.5, 1.0], [0.25, 0.25, 0.25, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        );
+        let mut t = target(16, 16);
+        t.colors[0] = Some(ColorPlane::new_rgba32f(16, 16));
+        t.colors[1] = Some(ColorPlane::new_rgba32f(16, 16));
+        t.colors[2] = Some(ColorPlane::new_rgba32f(16, 16));
+        let mut st = state(16, 16);
+        st.depth = depth_state();
+        st.draw_buffers = [Some(0), Some(1), Some(2), None];
+        let mut near = fullscreen(-0.5);
+        for v in &mut near {
+            v.clip[2] = -0.5;
+        }
+        let far = fullscreen(0.0);
+        draw(PrimitiveMode::Triangles, &near, &near_prog, &st, &mut t);
+        let floats = |t: &RenderTarget, plane: usize| -> Vec<f32> {
+            match t.colors[plane].as_ref().expect("plane") {
+                ColorPlane::Rgba32F(v) => v.clone(),
+                _ => panic!("expected Rgba32F"),
+            }
+        };
+        let check_px = |t: &RenderTarget, x: usize, y: usize, want: [[f32; 4]; 3]| {
+            let base = (y * 16 + x) * 4;
+            for (plane, expect) in want.iter().enumerate() {
+                let v = floats(t, plane);
+                assert_eq!(&v[base..base + 4], expect, "plane {plane} pixel ({x},{y})");
+            }
+        };
+        let near_px = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.25, 0.5, 0.75, 1.0]];
+        check_px(&t, 8, 8, near_px);
+        assert!((t.depth.as_ref().expect("depth")[8 * 16 + 8] - 0.25).abs() < 1e-6);
+        // The far draw is fully occluded by the near draw's stored depth.
+        draw(PrimitiveMode::Triangles, &far, &far_prog, &st, &mut t);
+        check_px(&t, 8, 8, near_px);
+        assert!((t.depth.as_ref().expect("depth")[8 * 16 + 8] - 0.25).abs() < 1e-6);
+        // A clipped triangle writes its partial edge quads without touching the far side.
+        let part = [
+            vertex(-1.0, -1.0, -0.75, 1.0),
+            vertex(0.0, -1.0, -0.75, 1.0),
+            vertex(-1.0, 0.0, -0.75, 1.0),
+        ];
+        draw(PrimitiveMode::Triangles, &part, &part_prog, &st, &mut t);
+        let part_px = [[0.5, 0.5, 0.5, 1.0], [0.25, 0.25, 0.25, 1.0], [0.0, 0.0, 0.0, 1.0]];
+        check_px(&t, 2, 12, part_px);
+        check_px(&t, 12, 2, near_px);
     }
 
     /// MRT color outputs and `gl_FragDepth` share one batch without aliasing each other.

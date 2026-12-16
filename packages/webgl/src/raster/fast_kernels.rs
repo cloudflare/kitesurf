@@ -70,6 +70,7 @@ impl NativeFragKernel {
         samplers: &dyn TextureSampler,
         active: Lane16,
         outs: &mut [[Lane16; 4]],
+        tape_regs: &mut [Lane16; 32],
     ) -> bool {
         match self {
             Self::DepthOnly => true,
@@ -116,7 +117,7 @@ impl NativeFragKernel {
                 if tape.has_discard() {
                     return false;
                 }
-                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None)
+                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None, tape_regs)
             }
         }
     }
@@ -138,6 +139,7 @@ impl NativeFragKernel {
         active: Lane16,
         outs: &mut [[Lane16; 4]],
         discard_mask: &mut u16,
+        tape_regs: &mut [Lane16; 32],
     ) -> bool {
         *discard_mask = 0;
         match self {
@@ -149,8 +151,9 @@ impl NativeFragKernel {
                 active,
                 outs,
                 Some(discard_mask),
+                tape_regs,
             ),
-            _ => self.eval_color(inputs, uniforms, samplers, active, outs),
+            _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
     }
 }
@@ -3887,9 +3890,11 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     active: &Lane16,
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
+    tape_regs: &mut [Lane16; 32],
 ) -> bool {
     let consts = &tape.consts;
-    let mut regs = [Lane16::zero(); N];
+    // Every temporary lane is written before it is read, so the shared file needs no zeroing.
+    let regs = &mut tape_regs[..N];
     let mut uv_deltas = UvDeltas::none();
     if FUSED && tape.uv_delta_count != 0 {
         uv_deltas.resolve_into(tape, uniforms);
@@ -3911,7 +3916,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
                     uv_i += 1;
                     tape_sample2d_madd_uv(
-                        &mut regs,
+                        regs,
                         op,
                         packed,
                         inputs,
@@ -3924,7 +3929,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     );
                 } else {
                     tape_sample2d_madd(
-                        &mut regs,
+                        regs,
                         op,
                         inputs,
                         uniforms,
@@ -3938,7 +3943,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
                 uv_i += 1;
                 tape_sample2d_muls_uv(
-                    &mut regs,
+                    regs,
                     op,
                     packed,
                     inputs,
@@ -3950,77 +3955,79 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     unit,
                 );
             } else {
-                tape_sample2d_muls(&mut regs, op, inputs, uniforms, consts, samplers, active, unit);
+                tape_sample2d_muls(regs, op, inputs, uniforms, consts, samplers, active, unit);
             }
             continue;
         }
         match kind {
             K_SAMPLE2D => {
-                tape_sample2d(&mut regs, op, inputs, uniforms, consts, samplers, active);
+                tape_sample2d(regs, op, inputs, uniforms, consts, samplers, active);
             }
             K_DISCARD_IF => {
                 if let Some(m) = discard_mask.as_deref_mut() {
-                    tape_discard_if(&regs, op, inputs, uniforms, consts, active, m);
+                    tape_discard_if(&*regs, op, inputs, uniforms, consts, active, m);
                 }
             }
             K_DISCARD_CMP => {
                 if let Some(m) = discard_mask.as_deref_mut() {
-                    tape_discard_cmp(&regs, op, inputs, uniforms, consts, active, m);
+                    tape_discard_cmp(&*regs, op, inputs, uniforms, consts, active, m);
                 }
             }
             K_LOAD => {
-                if !tape_load(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_load(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_SUB | K_ADD | K_MUL | K_VADD | K_VSUB | K_VMUL => {
-                if !tape_vbin(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_vbin(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_VMULS => {
-                if !tape_vmuls(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_vmuls(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_VFMADDS | K_MULADD => {
-                if !tape_vfmadds(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_vfmadds(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
-            K_SELECT => tape_select(&mut regs, op, inputs, uniforms, consts),
-            K_POW => tape_pow(&mut regs, op, inputs, uniforms, consts),
-            K_SQRT | K_RSQRT => tape_sqrt(&mut regs, op, inputs, uniforms, consts),
+            K_SELECT => tape_select(regs, op, inputs, uniforms, consts),
+            K_POW => tape_pow(regs, op, inputs, uniforms, consts),
+            K_SQRT | K_RSQRT => tape_sqrt(regs, op, inputs, uniforms, consts),
             K_DOT3 => {
-                if !tape_dot3(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_dot3(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_DOT3_MAX => {
-                if !tape_dot3_max(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_NORM3 => {
-                if !tape_norm3(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_norm3(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_NORM3_BIN => {
-                if !tape_norm3_bin(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_norm3_bin(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             _ => {
-                if !tape_cold_op(&mut regs, op, inputs, uniforms, consts) {
+                if !tape_cold_op(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
         }
     }
     let Some(out) = outs.first_mut() else { return false };
+    let out_src = u32::from_le_bytes(tape.out);
     for (ch, slot) in out.iter_mut().enumerate() {
-        match lane_src(tape.out[ch], 0, &regs, N - 1, inputs, uniforms, consts) {
+        let src = (out_src >> (ch * 8)) as u8;
+        match lane_src(src, 0, &*regs, N - 1, inputs, uniforms, consts) {
             LaneSrc::Lane(v) => *slot = *v,
             LaneSrc::Splat(s) => {
                 for q in 0..4 {
@@ -4043,12 +4050,14 @@ fn eval_tape_owned(
     active: Lane16,
     outs: &mut [[Lane16; 4]],
     discard_mask: Option<&mut u16>,
+    tape_regs: &mut [Lane16; 32],
 ) -> bool {
-    eval_tape(tape, inputs, uniforms, samplers, &active, outs, discard_mask)
+    eval_tape(tape, inputs, uniforms, samplers, &active, outs, discard_mask, tape_regs)
 }
 
 /// Evaluates a tape for one 16-lane batch into `outs[0]`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn eval_tape(
     tape: &MicroTape,
     inputs: &[Lane16],
@@ -4057,6 +4066,7 @@ fn eval_tape(
     active: &Lane16,
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
+    tape_regs: &mut [Lane16; 32],
 ) -> bool {
     if usize::from(tape.inputs) > inputs.len()
         || usize::from(tape.uniforms) > uniforms.len()
@@ -4068,16 +4078,24 @@ fn eval_tape(
     if need <= 16 {
         let mask = discard_mask.as_deref_mut();
         if tape.has_fused() {
-            eval_tape_ops::<16, true>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+            eval_tape_ops::<16, true>(
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+            )
         } else {
-            eval_tape_ops::<16, false>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+            eval_tape_ops::<16, false>(
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+            )
         }
     } else {
         let mask = discard_mask.as_deref_mut();
         if tape.has_fused() {
-            eval_tape_ops::<32, true>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+            eval_tape_ops::<32, true>(
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+            )
         } else {
-            eval_tape_ops::<32, false>(tape, ops, inputs, uniforms, samplers, active, outs, mask)
+            eval_tape_ops::<32, false>(
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+            )
         }
     }
 }
@@ -4201,7 +4219,14 @@ void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             Lane16::splat_f32(0.75),
         ];
         let mut outs = [[Lane16::zero(); 4]; 1];
-        let ran = kernel.eval_color(&inputs, &[], &NullSampler, Lane16::all_ones(), &mut outs);
+        let ran = kernel.eval_color(
+            &inputs,
+            &[],
+            &NullSampler,
+            Lane16::all_ones(),
+            &mut outs,
+            &mut [Lane16::zero(); 32],
+        );
         assert!(ran, "a three-slot vec3 kernel must run instead of falling back to the VM");
         assert_eq!(outs[0][0].to_array()[0], 0.25);
         assert_eq!(outs[0][1].to_array()[0], 0.5);
@@ -4223,7 +4248,14 @@ void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             Lane16::splat_f32(0.4),
         ];
         let mut outs = [[Lane16::zero(); 4]; 1];
-        assert!(kernel.eval_color(&inputs, &[], &NullSampler, Lane16::all_ones(), &mut outs));
+        assert!(kernel.eval_color(
+            &inputs,
+            &[],
+            &NullSampler,
+            Lane16::all_ones(),
+            &mut outs,
+            &mut [Lane16::zero(); 32],
+        ));
         assert_eq!(outs[0][3].to_array()[0], 0.4, "the alpha form reads the fourth slot");
     }
 
@@ -4710,14 +4742,28 @@ void main() {
                 let mut fast_out = [[Lane16::zero(); 4]; 1];
                 let mut slow_out = [[Lane16::zero(); 4]; 1];
                 let before = fast.resolves.get();
-                assert!(kernel.eval_color(&inputs, &uniforms, &fast, active, &mut fast_out));
+                assert!(kernel.eval_color(
+                    &inputs,
+                    &uniforms,
+                    &fast,
+                    active,
+                    &mut fast_out,
+                    &mut [Lane16::zero(); 32],
+                ));
                 assert_eq!(
                     fast.resolves.get() - before,
                     1,
                     "{wrap:?} resolves one unit per tap run, not one per tap"
                 );
                 let slow_before = plain.resolves.get();
-                assert!(kernel.eval_color(&inputs, &uniforms, &plain, active, &mut slow_out));
+                assert!(kernel.eval_color(
+                    &inputs,
+                    &uniforms,
+                    &plain,
+                    active,
+                    &mut slow_out,
+                    &mut [Lane16::zero(); 32],
+                ));
                 assert_eq!(
                     plain.resolves.get() - slow_before,
                     1,
@@ -4787,7 +4833,14 @@ void main() {
                 &mut vm_out,
             );
             let mut native_out = [[Lane16::zero(); 4]; 1];
-            assert!(kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut native_out));
+            assert!(kernel.eval_color(
+                &inputs,
+                &uniforms,
+                &sampler,
+                active,
+                &mut native_out,
+                &mut [Lane16::zero(); 32],
+            ));
             for ch in 0..4 {
                 assert_eq!(
                     bits(native_out[0][ch]),
@@ -4903,7 +4956,14 @@ void main() {
                 &mut vm_out,
             );
             let mut native_out = [[Lane16::zero(); 4]; 1];
-            assert!(kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut native_out));
+            assert!(kernel.eval_color(
+                &inputs,
+                &uniforms,
+                &sampler,
+                active,
+                &mut native_out,
+                &mut [Lane16::zero(); 32],
+            ));
             for ch in 0..4 {
                 assert_eq!(bits(native_out[0][ch]), bits(vm_out[0][ch]), "channel {ch}");
             }
@@ -5066,7 +5126,14 @@ void main() {
         let active = Lane16::all_ones();
         let mut plain = [[Lane16::zero(); 4]; 1];
         let mut with_mask = [[Lane16::zero(); 4]; 1];
-        assert!(kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut plain));
+        assert!(kernel.eval_color(
+            &inputs,
+            &uniforms,
+            &sampler,
+            active,
+            &mut plain,
+            &mut [Lane16::zero(); 32],
+        ));
         let mut discard_mask = 0xFFFF;
         assert!(kernel.eval_color_discard(
             &inputs,
@@ -5074,7 +5141,8 @@ void main() {
             &sampler,
             active,
             &mut with_mask,
-            &mut discard_mask
+            &mut discard_mask,
+            &mut [Lane16::zero(); 32],
         ));
         assert_eq!(discard_mask, 0);
         for ch in 0..4 {
@@ -5181,11 +5249,19 @@ void main() {
                 &sampler,
                 active,
                 &mut native_out,
-                &mut discard_mask
+                &mut discard_mask,
+                &mut [Lane16::zero(); 32],
             ));
             let mut ignored = [[Lane16::zero(); 4]; 1];
             assert!(
-                !kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut ignored),
+                !kernel.eval_color(
+                    &inputs,
+                    &uniforms,
+                    &sampler,
+                    active,
+                    &mut ignored,
+                    &mut [Lane16::zero(); 32],
+                ),
                 "eval_color must not drop discards"
             );
             let active_bits = lane16_bits(active);
@@ -5250,10 +5326,18 @@ void main() {
             &uniforms,
             &sampler,
             Lane16::all_ones(),
-            &mut whole
+            &mut whole,
+            &mut [Lane16::zero(); 32],
         ));
         let mut part = [[Lane16::zero(); 4]; 1];
-        assert!(kernel.eval_color(&inputs, &uniforms, &sampler, partial, &mut part));
+        assert!(kernel.eval_color(
+            &inputs,
+            &uniforms,
+            &sampler,
+            partial,
+            &mut part,
+            &mut [Lane16::zero(); 32],
+        ));
         for ch in 0..4 {
             assert_eq!(bits(whole[0][ch]), bits(part[0][ch]), "channel {ch}");
         }
@@ -5460,7 +5544,14 @@ void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
         let kernel = recognize(&prog, true).expect("recognized");
         let short = vec![Lane16::zero(); 2];
         let mut outs = [[Lane16::zero(); 4]; 1];
-        assert!(!kernel.eval_color(&short, &[], &NullSampler, Lane16::all_ones(), &mut outs));
+        assert!(!kernel.eval_color(
+            &short,
+            &[],
+            &NullSampler,
+            Lane16::all_ones(),
+            &mut outs,
+            &mut [Lane16::zero(); 32],
+        ));
     }
 
     #[test]
@@ -5853,7 +5944,14 @@ void main() {
             let start = std::time::Instant::now();
             for _ in 0..BATCHES {
                 let ran =
-                    kernel.eval_color(&inputs, &uniforms, &sampler, active, &mut native_out);
+                    kernel.eval_color(
+                        &inputs,
+                        &uniforms,
+                        &sampler,
+                        active,
+                        &mut native_out,
+                        &mut [Lane16::zero(); 32],
+                    );
                 core::hint::black_box(ran);
             }
             let native_time = start.elapsed();
