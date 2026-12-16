@@ -1359,6 +1359,7 @@ fn fuse_sub_mul_masked_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<Fast
         || rc8 != ra7n
         || rd8 != ra7
         || rd7 == ra7
+        || rd7 == rb7.wrapping_add(1)
         || ra7 == rb7.wrapping_add(1)
         || ra7 == rc7
         || re8 == ra7
@@ -1557,12 +1558,36 @@ fn fuse_scalar_sin_chain(a: FastOp, b: FastOp) -> Option<FastOp> {
     if b.tag() != Tag::MulAddUnaryMulFract || (b.imm() >> 8) != 0x80 {
         return None;
     }
+    let (a2, e2) = (b.a(), b.e());
+    if a2 == e2 {
+        return None;
+    }
     match a.tag() {
-        Tag::Mul => Some(FastOp::new(Tag::ScalarSinChain, a.a(), a.b(), a.c(), 0, 1, 0)),
-        Tag::Add => Some(FastOp::new(Tag::ScalarSinChain, a.a(), a.b(), a.c(), 0, 2, 0)),
+        Tag::Mul | Tag::Add => {
+            let kind = if a.tag() == Tag::Mul { 1 } else { 2 };
+            let write_reg = a.a();
+            if a.b() == a.c()
+                || a.b() == write_reg
+                || a.c() == write_reg
+                || write_reg == a2
+                || write_reg == e2
+            {
+                return None;
+            }
+            Some(FastOp::new(Tag::ScalarSinChain, a.a(), a.b(), a.c(), 0, kind, 0))
+        }
         Tag::AddMul if a.imm() & 0x8000 != 0 => {
             let (a1, d1) = (a.a(), a.d());
-            if d1 == a1 || b.a() != a1 {
+            if d1 == a1 || b.a() != a1 || d1 == a2 || d1 == e2 {
+                return None;
+            }
+            let bimm = a.imm() as u8;
+            if a.b() == a.c()
+                || a.b() == d1
+                || a.c() == d1
+                || bimm == d1
+                || bimm == a1
+            {
                 return None;
             }
             let (bb, bc, bd, bk) = (b.b(), b.c(), b.d(), b.imm() as u8);
@@ -3386,7 +3411,7 @@ fn sin_quad_fast_mask(x: v128, limit: v128) -> Lane4 {
 
 /// Slow `sin` for one quad outside the polynomial range, outlined with a register-width signature
 /// so the hot caller needs no shadow-stack slot for a by-value `Lane16` argument.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(improper_ctypes_definitions)]
 #[cold]
 #[inline(never)]
@@ -3394,37 +3419,97 @@ extern "C" fn sin_quad_exact(q: v128) -> v128 {
     Lane4::sin(Lane4(q)).0
 }
 
+/// Fast-range test over all four quads, shared by the whole-register sine paths.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sin_lane16_in_fast_range(v: Lane16) -> bool {
+    let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
+    let limit = f32x4_splat(65_536.0);
+    sin_quad_fast_mask(q0, limit)
+        .and(sin_quad_fast_mask(q1, limit))
+        .and(sin_quad_fast_mask(q2, limit).and(sin_quad_fast_mask(q3, limit)))
+        .mask_all()
+}
+
+/// In-range sine polynomial for all four quads, sharing one materialization of its constants.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn sin_lane16_poly_fast(v: Lane16) -> Lane16 {
+    let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
+    Lane16([
+        Lane4(sin_fast_v128_local(q0)),
+        Lane4(sin_fast_v128_local(q1)),
+        Lane4(sin_fast_v128_local(q2)),
+        Lane4(sin_fast_v128_local(q3)),
+    ])
+}
+
+/// Portable fast-range test: every lane is in range off wasm SIMD.
+#[inline(always)]
+fn sin_lane16_fast_range(v: Lane16) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        sin_lane16_in_fast_range(v)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let _ = v;
+        true
+    }
+}
+
+/// Portable in-range sine polynomial for the hot callers.
+#[inline(always)]
+fn sin_lane16_poly(v: Lane16) -> Lane16 {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        sin_lane16_poly_fast(v)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.sin()
+    }
+}
+
 /// `sin` of a whole 16-lane register: checks all four quads once so the fast polynomial shares
 /// one materialization of its constants, falling back to `Lane4::sin` per quad outside the range.
+#[cfg(test)]
 #[inline(always)]
 fn sin_lane16_fast(v: Lane16) -> Lane16 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
-        let limit = f32x4_splat(65_536.0);
-        let fast = sin_quad_fast_mask(q0, limit)
-            .and(sin_quad_fast_mask(q1, limit))
-            .and(sin_quad_fast_mask(q2, limit).and(sin_quad_fast_mask(q3, limit)))
-            .mask_all();
-        if fast {
-            return Lane16([
-                Lane4(sin_fast_v128_local(q0)),
-                Lane4(sin_fast_v128_local(q1)),
-                Lane4(sin_fast_v128_local(q2)),
-                Lane4(sin_fast_v128_local(q3)),
-            ]);
+        if sin_lane16_in_fast_range(v) {
+            return sin_lane16_poly_fast(v);
         }
         return Lane16([
-            Lane4(sin_quad_exact(q0)),
-            Lane4(sin_quad_exact(q1)),
-            Lane4(sin_quad_exact(q2)),
-            Lane4(sin_quad_exact(q3)),
+            Lane4(sin_quad_exact(v.0[0].0)),
+            Lane4(sin_quad_exact(v.0[1].0)),
+            Lane4(sin_quad_exact(v.0[2].0)),
+            Lane4(sin_quad_exact(v.0[3].0)),
         ]);
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         v.sin()
     }
+}
+
+/// Exact-sine fallback for one all-active hash step, recomputing from the unchanged registers
+/// so the hot path keeps no vector live across a call.
+#[cold]
+#[inline(never)]
+fn exec_sin_mul_fract_exact_slow(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let a = usize::from(op.a());
+    let b = usize::from(op.b());
+    let c = usize::from(op.c());
+    let d = usize::from(op.d());
+    let e = usize::from(op.e());
+    let k = usize::from(op.imm() as u8);
+    let v = regs[b].mul_add(regs[c], regs[d]);
+    let s = v.sin();
+    let m = s.mul(regs[k]);
+    regs[a] = m;
+    regs[e] = m.fract();
 }
 
 /// One all-active `MulAddUnaryMulFract` hash step: the sine runs over the whole 16-lane register
@@ -3438,50 +3523,83 @@ fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let e = usize::from(op.e());
     let k = usize::from(op.imm() as u8);
     let v = regs[b].mul_add(regs[c], regs[d]);
-    let s = sin_lane16_fast(v);
+    if !sin_lane16_fast_range(v) {
+        exec_sin_mul_fract_exact_slow(regs, op);
+        return;
+    }
+    let s = sin_lane16_poly(v);
     let m = s.mul(regs[k]);
     regs[a] = m;
     regs[e] = m.fract();
+}
+
+/// Exact-sine fallback for `exec_scalar_sin_chain_fast`, recomputing the scalar op and
+/// multiply-add from the unchanged registers so the hot path keeps no vector live across a call.
+#[cold]
+#[inline(never)]
+fn exec_scalar_sin_chain_exact_slow(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    op1: FastOp,
+    op2: FastOp,
+) {
+    let kind = op1.e();
+    let b = regs[usize::from(op1.b())];
+    let c = regs[usize::from(op1.c())];
+    let out = match kind {
+        1 => b.mul(c),
+        2 => b.add(c),
+        _ => {
+            let t = b.add(c);
+            t.mul(regs[usize::from(op1.imm() as u8)])
+        }
+    };
+    let write_reg = if kind == 3 { op1.d() } else { op1.a() };
+    regs[usize::from(write_reg)] = out;
+    let (a2, e2) = (op2.a(), op2.e());
+    let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
+    let v = regs[usize::from(ob)].mul_add(
+        regs[usize::from(oc)],
+        regs[usize::from(od)],
+    );
+    let s = v.sin();
+    let m = s.mul(regs[usize::from(k)]);
+    let fr = m.fract();
+    regs[usize::from(a2)] = m;
+    regs[usize::from(e2)] = fr;
 }
 
 /// Fast all-active form of a fused scalar op and safe-range sine step: the scalar result feeds
 /// the sine's multiply-add directly and only the final register writes are stored.
 #[inline(never)]
 fn exec_scalar_sin_chain_fast(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op2: FastOp) {
-    let mut regs = FastRegs(regs);
     let kind = op1.e();
-    let a1 = op1.a();
-    let b = regs.rd(u16::from(op1.b()));
-    let c = if op1.c() == op1.b() { b } else { regs.rd(u16::from(op1.c())) };
+    let b = regs[usize::from(op1.b())];
+    let c = regs[usize::from(op1.c())];
     let out = match kind {
         1 => b.mul(c),
         2 => b.add(c),
         _ => {
             let t = b.add(c);
-            let bimm = op1.imm() as u8;
-            let r = if bimm == a1 { t } else { regs.rd(u16::from(bimm)) };
-            t.mul(r)
+            t.mul(regs[usize::from(op1.imm() as u8)])
         }
     };
-    let write_reg = if kind == 3 { op1.d() } else { a1 };
+    let write_reg = if kind == 3 { op1.d() } else { op1.a() };
+    regs[usize::from(write_reg)] = out;
     let (a2, e2) = (op2.a(), op2.e());
-    if write_reg != a2 && write_reg != e2 {
-        regs.wr(u16::from(write_reg), out);
-    }
-    let fwd = write_reg;
     let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
-    let b = if ob == fwd { out } else { regs.rd(u16::from(ob)) };
-    let c = if oc == fwd { out } else { regs.rd(u16::from(oc)) };
-    let d = if od == fwd { out } else { regs.rd(u16::from(od)) };
-    let v = b.mul_add(c, d);
-    let s = sin_lane16_fast(v);
-    let kval = regs.rd(u16::from(k));
-    let m = s.mul(kval);
-    let fr = m.fract();
-    if a2 != e2 {
-        regs.wr(u16::from(a2), m);
+    let v = regs[usize::from(ob)].mul_add(
+        regs[usize::from(oc)],
+        regs[usize::from(od)],
+    );
+    if !sin_lane16_fast_range(v) {
+        exec_scalar_sin_chain_exact_slow(regs, op1, op2);
+        return;
     }
-    regs.wr(u16::from(e2), fr);
+    let s = sin_lane16_poly(v);
+    let m = s.mul(regs[usize::from(k)]);
+    let fr = m.fract();
+    regs[usize::from(a2)] = m;
+    regs[usize::from(e2)] = fr;
 }
 
 /// Partial-active fallback for a fused scalar op and sine step: runs the scalar op exactly as the
@@ -3605,6 +3723,21 @@ fn exec_mul_add_unary_sin_masked(
     }
 }
 
+/// Exact-sine fallback for `exec_mul_add_unary_sin_fast`'s all-active path.
+#[cold]
+#[inline(never)]
+fn exec_mul_add_unary_sin_exact_slow(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let a = usize::from(op.a());
+    let b = usize::from(op.b());
+    let c = usize::from(op.c());
+    let d = usize::from(op.d());
+    let e = usize::from(op.e());
+    let v = regs[b].mul_add(regs[c], regs[d]);
+    let s = v.sin();
+    regs[a] = v;
+    regs[e] = s;
+}
+
 /// `MulAdd` followed by `Sin` of its result: one pass over live quads keeps the multiply-add
 /// value in a register instead of storing and reloading the destination.
 #[inline(never)]
@@ -3624,7 +3757,11 @@ fn exec_mul_add_unary_sin_fast(
     let d = usize::from(op.d());
     let e = usize::from(op.e());
     let v = regs[b].mul_add(regs[c], regs[d]);
-    let s = sin_lane16_fast(v);
+    if !sin_lane16_fast_range(v) {
+        exec_mul_add_unary_sin_exact_slow(regs, op);
+        return;
+    }
+    let s = sin_lane16_poly(v);
     regs[a] = v;
     regs[e] = s;
 }
@@ -4354,13 +4491,17 @@ fn exec_sub_mul_masked_add_chain(
     let all_active = any && next_active.mask_all();
     masks.active = next_active;
     let ra7_next = usize::from(ra7.wrapping_add(1));
-    let ds2 = ds.mul(ds);
+    let ds_slot = usize::from(rb7.wrapping_add(1));
     let mut target = u32::MAX;
     if !any {
+        let ds = regs[ds_slot];
+        let dot = ds.mul_add(ds, t);
         regs[usize::from(ra7)] = t;
         regs[ra7_next] = dot;
         target = u32::from(op1.imm());
     } else {
+        let ds = regs[ds_slot];
+        let ds2 = ds.mul(ds);
         regs[ra7_next] = ds2;
         let (ra8, re8) = (op2.a(), op2.e());
         let t8 = t.sub(ds2);
@@ -5050,7 +5191,14 @@ fn exec_rare_fast(
     sp: usize,
     all_alive: bool,
     all_active: bool,
+    fast_ops: &[FastOp],
+    pc: usize,
 ) -> u64 {
+    if op.tag() == Tag::SubMulMaskedAddChain {
+        let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+        let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+        return exec_sub_mul_masked_add_chain(regs, masks, op, op2, op3, sp, all_alive);
+    }
     let mut regs = FastRegs(regs);
     let mut sp = sp;
     let mut all_active = all_active;
@@ -5283,12 +5431,40 @@ fn exec_cold_fast(
             let code = ((op.imm() >> 8) as u8) & 0x7F;
             if code == 0 {
                 if (op.imm() >> 8) as u8 & 0x80 != 0 {
-                    exec_sin_mul_fract_masked_fast(regs, active, op);
+                    if all_active {
+                        if op.imm() & 1 != 0 {
+                            exec_sin_mul_fract_exact_slow(regs, op);
+                        } else {
+                            exec_sin_mul_fract_active(regs, op);
+                        }
+                    } else {
+                        exec_sin_mul_fract_masked_fast(regs, active, op);
+                    }
                 } else {
                     exec_sin_mul_fract_alias_fast(regs, active, op);
                 }
             } else {
                 exec_mul_add_unary_mul_fract_other_fast(regs, active, op, code);
+            }
+        }
+        Tag::MulAddUnary => {
+            if (op.imm() >> 8) as u8 == 0 && op.imm() as u8 == op.a() {
+                if all_active && op.imm() & 1 != 0 {
+                    exec_mul_add_unary_sin_exact_slow(regs, op);
+                } else {
+                    exec_mul_add_unary_sin_fast(regs, active, all_active, op);
+                }
+            } else {
+                let mut regs = FastRegs(regs);
+                let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
+                regs.wr(op.ra(), v);
+                exec_unary_transcendental(
+                    &mut regs,
+                    (op.imm() >> 8) as u8,
+                    u16::from(op.e()),
+                    u16::from(op.imm() as u8),
+                    active,
+                );
             }
         }
         Tag::VecFmaddFloorFract => exec_vec_fmadd_floor_fract_fast(regs, op),
@@ -5343,11 +5519,56 @@ fn exec_cold_fast(
         Tag::ScalarSinChain => {
             let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
             if all_active {
-                exec_scalar_sin_chain_fast(regs, op, op2);
+                if op.imm() & 1 != 0 {
+                    exec_scalar_sin_chain_exact_slow(regs, op, op2);
+                } else {
+                    exec_scalar_sin_chain_fast(regs, op, op2);
+                }
             } else {
                 exec_scalar_sin_chain_masked(regs, active, op, op2);
             }
         }
+        // Second call sites for the remaining outlined handlers `run` calls directly.
+        Tag::Sample2D => {
+            exec_sample_2d_fast(regs, ctx, active, op.a(), op.b(), op.c(), op.d());
+        }
+        Tag::VecStoreOutput => {
+            exec_vec_store(&*regs, ctx, outs, active, all_active, op);
+        }
+        Tag::LoadBuiltin => match ctx.builtins.get(op.imm() as usize) {
+            Some(v) => regs[usize::from(op.a())] = *v,
+            None => exec_zero_fast(regs, op.a()),
+        },
+        Tag::LoadInput => match ctx.inputs.get(op.imm() as usize) {
+            Some(v) => regs[usize::from(op.a())] = *v,
+            None => exec_zero_fast(regs, op.a()),
+        },
+        Tag::MulFract => exec_mul_fract_fast(regs, op),
+        Tag::VecBin => exec_vec_bin_fast(regs, active, slow_ops, pc, op, all_active),
+        Tag::VecBinS => exec_vec_bin_s_fast(regs, active, slow_ops, pc, op, all_active),
+        Tag::VecBinSMulSub => exec_vec_bin_s_mul_sub_fast(regs, op),
+        Tag::VecBinSMulMul => exec_vec_bin_s_mul_mul_fast(regs, op),
+        Tag::VecUn => exec_vec_un_fast(regs, active, slow_ops, pc, op, all_active),
+        Tag::MaskedMov
+        | Tag::MaskedMov2
+        | Tag::MaskedSub
+        | Tag::MaskedMul
+        | Tag::MaskedMulAdd
+        | Tag::MaskedClearIf
+        | Tag::Step => exec_masked_fast(regs, active, all_active, op),
+        Tag::Deriv => {
+            if op.imm() == 0 {
+                exec_deriv_fast(regs, op, ctx.deriv_scale);
+            } else {
+                let src = regs[usize::from(op.b())];
+                let d = scale_deriv(src.fwidth(), ctx.deriv_scale);
+                regs[usize::from(op.a())] = d;
+                let other = regs[usize::from(op.e())];
+                regs[usize::from(op.d())] = d.max(other);
+            }
+        }
+        Tag::Cross3 | Tag::Reflect3 | Tag::Smoothstep => exec_vec3_fast(regs, op),
+        Tag::Norm3 => exec_norm3_fast(regs, op),
         _ => {}
     }
 }
@@ -5492,8 +5713,16 @@ pub(super) fn run(
             | Tag::MaskedAddMaskPopMaskedAddLoopEnd
             | Tag::MaskPushMov
             | Tag::MaskPushMov2 => {
-                let packed =
-                    exec_rare_fast(&mut *regs.0, &mut *masks, op, sp, all_alive, all_active);
+                let packed = exec_rare_fast(
+                    &mut *regs.0,
+                    &mut *masks,
+                    op,
+                    sp,
+                    all_alive,
+                    all_active,
+                    fast_ops,
+                    pc,
+                );
                 let target = packed as u32;
                 sp = ((packed >> 32) & 0xFF) as usize;
                 all_active = (packed >> 40) & 1 != 0;
@@ -8207,6 +8436,109 @@ void main() {
                             "slot {slot} lane {lane}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// The hash sine chain stays bit-exact to the wide stream when its input falls outside the
+    /// polynomial range, exercising the outlined exact-sine fallbacks.
+    #[test]
+    fn hash_sin_chain_slow_range_matches_the_wide_stream() {
+        use crate::shader::ir::GlApi;
+        use crate::shader::compile_and_link;
+        const VS: &str = r#"attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+  vUv = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+        const FS: &str = r#"precision highp float;
+varying vec2 vUv;
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash(i);
+  float b = hash(i + vec2(1.0, 0.0));
+  float c = hash(i + vec2(0.0, 1.0));
+  float d = hash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+void main() {
+  vec2 p = vUv * 4.0;
+  float sum = 0.0;
+  float norm = 0.0;
+  float amp = 0.5;
+  for (int i = 0; i < 4; i++) {
+    sum += amp * valueNoise(p);
+    norm += amp;
+    p = p * 2.0 + vec2(1.7, 9.2);
+    amp *= 0.5;
+  }
+  float n = sum / norm;
+  vec3 col = mix(vec3(0.05, 0.15, 0.35), vec3(0.95, 0.85, 0.55), n);
+  gl_FragColor = vec4(col, 1.0);
+}"#;
+        let prog = compile_and_link(VS, FS, GlApi::WebGl1, &[("aPos".into(), 0)])
+            .expect("compile_and_link");
+        let wide = prog.fs.clone();
+        let mut fast = prog.fs;
+        fast.compact_for_program();
+        let packed = fast.fast_ops.as_deref().expect("shader lowers to packed ops");
+        assert!(packed.iter().any(|o| o.tag() == Tag::ScalarSinChain));
+        let builtins = FragmentBuiltins {
+            frag_coord_x: Lane16::zero(),
+            frag_coord_y: Lane16::zero(),
+            frag_coord_z: Lane16::zero(),
+            frag_coord_w: Lane16::zero(),
+            front_facing: Lane16::zero(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let inputs: Vec<Lane16> = (0..usize::from(prog.total_varying_slots))
+            .map(|slot| {
+                Lane16::from_array(core::array::from_fn(|i| {
+                    ((i * 5 + slot * 3) % 19) as f32 + 1000.0
+                }))
+            })
+            .collect();
+        for active in parity_masks() {
+            let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut vm_fast = ShaderVm::new();
+            let mut vm_wide = ShaderVm::new();
+            vm_fast.init_draw(&fast, &[], &NullSampler);
+            vm_wide.init_draw(&wide, &[], &NullSampler);
+            let mf = vm_fast.exec_fragment(
+                &fast,
+                &[],
+                &NullSampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_fast,
+            );
+            let mw = vm_wide.exec_fragment(
+                &wide,
+                &[],
+                &NullSampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_wide,
+            );
+            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            for slot in 0..MAX_MRT_OUTPUTS {
+                for lane in 0..4 {
+                    assert_eq!(
+                        out_fast[slot][lane].to_array().map(f32::to_bits),
+                        out_wide[slot][lane].to_array().map(f32::to_bits),
+                        "slot {slot} lane {lane}"
+                    );
                 }
             }
         }
