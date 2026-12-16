@@ -98,11 +98,17 @@ export const WEBGL_CMD_OP = {
 /** Flush threshold: a batch never grows past this, so one frame's commands stay bounded. */
 export const WEBGL_CMD_MAX_BATCH_BYTES = 4 * 1024 * 1024;
 
-/** A fresh command buffer starts at this capacity and shrinks back to it after a large flush. */
+/** A fresh command buffer starts at this capacity and shrinks back to it when idle. */
 export const WEBGL_CMD_INITIAL_BYTES = 4096;
 
-/** A flushed buffer larger than this shrinks back to `WEBGL_CMD_INITIAL_BYTES`. */
+/** A flush encoding fewer bytes than this counts as a small (idle) flush. */
 export const WEBGL_CMD_SHRINK_THRESHOLD = 256 * 1024;
+
+/** The largest backing buffer kept alive across consecutive large uploads. */
+export const WEBGL_CMD_RETAIN_LIMIT = 8 * 1024 * 1024;
+
+/** Consecutive small flushes after which a retained large buffer shrinks back. */
+export const WEBGL_CMD_IDLE_SHRINK_FLUSHES = 8;
 
 /** Upper bound on a fixed-size command, so the flush check reserves its whole header. */
 const FIXED_COMMAND_MAX_BYTES = 64;
@@ -195,6 +201,7 @@ export class WebGlCmdBuf {
   #bytes: Uint8Array;
   #view: DataView;
   #len = 0;
+  #idleFlushes = 0;
   #sink: (bytes: Uint8Array) => void;
   #floats = new Float32Array(64);
   #ints = new Int32Array(64);
@@ -211,7 +218,7 @@ export class WebGlCmdBuf {
     return this.#len;
   }
 
-  /** Allocated byte capacity; shrinks after a large flush. */
+  /** Allocated byte capacity; shrinks after the buffer goes idle. */
   get capacity(): number {
     return this.#bytes.byteLength;
   }
@@ -224,19 +231,36 @@ export class WebGlCmdBuf {
   /** Hands every encoded command to the sink and empties the buffer. */
   flush(): void {
     if (this.#len === 0) return;
-    const chunk = this.#bytes.subarray(0, this.#len);
+    const flushed = this.#len;
+    const chunk = this.#bytes.subarray(0, flushed);
     this.#len = 0;
     this.#sink(chunk);
-    if (this.#bytes.byteLength > WEBGL_CMD_SHRINK_THRESHOLD) {
-      this.#bytes = new Uint8Array(WEBGL_CMD_INITIAL_BYTES);
-      this.#view = new DataView(this.#bytes.buffer);
+    if (this.#bytes.byteLength > WEBGL_CMD_RETAIN_LIMIT) {
+      this.#shrink();
+      return;
     }
+    if (this.#bytes.byteLength <= WEBGL_CMD_SHRINK_THRESHOLD) {
+      this.#idleFlushes = 0;
+      return;
+    }
+    if (flushed >= WEBGL_CMD_SHRINK_THRESHOLD) {
+      this.#idleFlushes = 0;
+      return;
+    }
+    this.#idleFlushes += 1;
+    if (this.#idleFlushes >= WEBGL_CMD_IDLE_SHRINK_FLUSHES) this.#shrink();
+  }
+
+  #shrink(): void {
+    this.#bytes = new Uint8Array(WEBGL_CMD_INITIAL_BYTES);
+    this.#view = new DataView(this.#bytes.buffer);
+    this.#idleFlushes = 0;
   }
 
   #grow(needed: number): void {
-    let capacity = this.#bytes.length;
-    while (capacity < needed) capacity *= 2;
-    const next = new Uint8Array(capacity);
+    let nextPow2 = this.#bytes.length;
+    while (nextPow2 < needed) nextPow2 *= 2;
+    const next = new Uint8Array(Math.max(nextPow2, needed));
     next.set(this.#bytes.subarray(0, this.#len));
     this.#bytes = next;
     this.#view = new DataView(next.buffer);

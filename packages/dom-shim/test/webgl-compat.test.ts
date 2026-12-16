@@ -239,8 +239,10 @@ import { canvas2dCache } from "../src/registries.js";
 import { installWindow, type ShimWindow } from "../src/window.js";
 import {
   WEBGL_BOA_COPY_KIND,
+  WEBGL_CMD_IDLE_SHRINK_FLUSHES,
   WEBGL_CMD_INITIAL_BYTES,
   WEBGL_CMD_OP,
+  WEBGL_CMD_RETAIN_LIMIT,
   WEBGL_CMD_SHRINK_THRESHOLD,
   WebGlCmdBuf,
 } from "../src/webgl-cmd.js";
@@ -1494,19 +1496,66 @@ it("keeps a 4.5 MiB texImage2D header and payload in one batch", () => {
   expect(second[second.length - 1]).toBe(22);
 });
 
-it("shrinks the command buffer after a large upload flushes", () => {
-  const batches: Uint8Array[] = [];
-  const cmd = new WebGlCmdBuf((bytes) => batches.push(bytes.slice()));
+it("reuses the backing buffer across repeated large uploads", () => {
+  const buffers: Uint8Array["buffer"][] = [];
+  const lengths: number[] = [];
+  const cmd = new WebGlCmdBuf((bytes) => {
+    buffers.push(bytes.buffer);
+    lengths.push(bytes.length);
+  });
+  const payload = new Uint8Array(1280 * 720 * 4);
+
+  for (let frame = 0; frame < 4; frame++) {
+    cmd.texSubImage2D(3553, 0, 0, 0, 1280, 720, 6408, 5121, payload);
+    cmd.flush();
+  }
+
+  expect(buffers).toHaveLength(4);
+  expect(buffers.every((buffer) => buffer === buffers[0])).toBe(true);
+  expect(lengths).toEqual(new Array(4).fill(37 + payload.length));
+  expect(cmd.capacity).toBeGreaterThan(WEBGL_CMD_SHRINK_THRESHOLD);
+  expect(cmd.capacity).toBeLessThanOrEqual(WEBGL_CMD_RETAIN_LIMIT);
+});
+
+it("shrinks a retained command buffer after consecutive small flushes", () => {
+  const cmd = new WebGlCmdBuf(() => {});
   const payload = new Uint8Array(4.5 * 1024 * 1024);
+  const smallFlush = () => {
+    cmd.enable(1);
+    cmd.flush();
+  };
 
   cmd.texImage2D(3553, 0, 6408, 3, 2, 6408, 5121, payload);
-  expect(cmd.capacity).toBeGreaterThan(WEBGL_CMD_SHRINK_THRESHOLD);
+  cmd.flush();
+  const retained = cmd.capacity;
+  expect(retained).toBeGreaterThan(WEBGL_CMD_SHRINK_THRESHOLD);
+  expect(retained).toBeLessThanOrEqual(WEBGL_CMD_RETAIN_LIMIT);
+
+  for (let i = 0; i < WEBGL_CMD_IDLE_SHRINK_FLUSHES - 1; i++) smallFlush();
+  expect(cmd.capacity).toBe(retained);
+
+  // Negative control: a large upload resets the idle count instead of shrinking.
+  cmd.texImage2D(3553, 0, 6408, 3, 2, 6408, 5121, payload);
+  cmd.flush();
+  expect(cmd.capacity).toBe(retained);
+
+  for (let i = 0; i < WEBGL_CMD_IDLE_SHRINK_FLUSHES - 1; i++) smallFlush();
+  expect(cmd.capacity).toBe(retained);
+  smallFlush();
+  expect(cmd.capacity).toBe(WEBGL_CMD_INITIAL_BYTES);
+});
+
+it("shrinks an oversized upload buffer immediately on flush", () => {
+  const lengths: number[] = [];
+  const cmd = new WebGlCmdBuf((bytes) => lengths.push(bytes.length));
+  const payload = new Uint8Array(9 * 1024 * 1024);
+
+  cmd.texSubImage2D(3553, 0, 0, 0, 16, 16, 6408, 5121, payload);
+  expect(cmd.capacity).toBeGreaterThan(WEBGL_CMD_RETAIN_LIMIT);
   cmd.flush();
 
-  expect(batches).toHaveLength(1);
-  expect(batches[0].length).toBe(34 + payload.length);
+  expect(lengths).toEqual([37 + payload.length]);
   expect(cmd.capacity).toBe(WEBGL_CMD_INITIAL_BYTES);
-  expect(cmd.capacity).toBeLessThanOrEqual(WEBGL_CMD_SHRINK_THRESHOLD);
 });
 
 it("uploads a Boa texture directly without proxy traps and flushes queued commands first", () => {
