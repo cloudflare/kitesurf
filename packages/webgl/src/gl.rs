@@ -80,6 +80,9 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Unbound FBO targets above this total byte count are evicted to their attachments.
 const MAX_INACTIVE_FBO_TARGET_BYTES: usize = 8 * 1024 * 1024;
 
+/// Indices of the last dense dedup input whose remap stays cached in the draw scratch.
+const MAX_DEDUP_CACHE_INDICES: usize = 65_536;
+
 /// Slack above an upload size before a buffer's old capacity is released.
 const BUFFER_SHRINK_SLACK_BYTES: usize = 64 * 1024;
 
@@ -899,6 +902,18 @@ enum ReadBuffer {
     Attachment(usize),
 }
 
+/// Dirty bit for one color plane; color plane `index` uses bit `index`.
+const FBO_DEPTH_DIRTY_BIT: u8 = 1 << MAX_MRT_OUTPUTS;
+const FBO_STENCIL_DIRTY_BIT: u8 = 1 << (MAX_MRT_OUTPUTS + 1);
+
+/// `cap_bits` flags for the caps the draw-state refresh reads.
+const CAP_DEPTH_TEST: u16 = 1 << 0;
+const CAP_STENCIL_TEST: u16 = 1 << 1;
+const CAP_BLEND: u16 = 1 << 2;
+const CAP_CULL_FACE: u16 = 1 << 3;
+const CAP_SCISSOR_TEST: u16 = 1 << 4;
+const CAP_POLYGON_OFFSET_FILL: u16 = 1 << 5;
+
 #[derive(Clone, Debug)]
 struct FramebufferObject {
     colors: [Option<Attachment>; MAX_MRT_OUTPUTS],
@@ -909,10 +924,10 @@ struct FramebufferObject {
     read_buffer: ReadBuffer,
     /// True once the caller set `drawBuffers`, so a refresh keeps the mapping.
     draw_buffers_explicit: bool,
-    /// Color planes written since the last upload to the attached textures/renderbuffers.
-    fbo_color_dirty: bool,
-    /// Depth/stencil planes written since the last upload to their attachments.
-    fbo_depth_dirty: bool,
+    /// Color planes (bits 0..4), depth, and stencil written since their last upload.
+    fbo_dirty_mask: u8,
+    /// True while `id` sits in `GlContext::dirty_fbos` for a dirty texture attachment.
+    dirty_listed: bool,
     /// True when `target` was dropped to free memory and must be rebuilt from its attachments.
     target_evicted: bool,
 }
@@ -927,8 +942,8 @@ impl FramebufferObject {
             draw_buffers: core::array::from_fn(|_| None),
             read_buffer: ReadBuffer::Default,
             draw_buffers_explicit: false,
-            fbo_color_dirty: false,
-            fbo_depth_dirty: false,
+            fbo_dirty_mask: 0,
+            dirty_listed: false,
             target_evicted: false,
         }
     }
@@ -1491,15 +1506,6 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// Continues an FNV-1a hash over `bytes`.
-fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &byte in bytes {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
-
 /// Finalizes a 64-bit value with the splitmix64 avalanche, keeping the second hash distinct.
 fn splitmix64(mut value: u64) -> u64 {
     value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1521,7 +1527,7 @@ impl ClipKey {
     }
 
     fn write_u64(&mut self, value: u64) {
-        self.lo = fnv1a(self.lo, &value.to_le_bytes());
+        self.lo = (self.lo ^ value).wrapping_mul(FNV_PRIME);
         self.hi = splitmix64(self.hi ^ value);
     }
 
@@ -1576,6 +1582,8 @@ pub struct GlContext {
     samplers: HashMap<u32, SamplerState>,
     renderbuffers: HashMap<u32, RenderbufferObject>,
     framebuffers: HashMap<u32, FramebufferObject>,
+    /// FBOs with a nonzero `fbo_dirty_mask`, so a draw syncs only sampled attachments.
+    dirty_fbos: Vec<u32>,
     vaos: HashMap<u32, VertexArray>,
     shaders: HashMap<u32, ShaderObject>,
     /// Boxed so a hash bucket stores a pointer instead of the whole program object.
@@ -1653,6 +1661,10 @@ pub struct GlContext {
     dedup_gen: u32,
     /// Per-index unique slot, so every deduped draw reads it sequentially during expansion.
     dedup_remapped: Vec<u32>,
+    /// Last dense dedup input, so repeated draws of one mesh reuse `remap` and `used_verts`.
+    dedup_cached_indices: Vec<u32>,
+    /// True while `remap` and `used_verts` still hold the mapping for `dedup_cached_indices`.
+    dedup_cache_valid: bool,
     /// Active attribute `(location, input slot)` pairs, expanded per matrix column.
     active_locs: Vec<(u32, u32)>,
     index_scratch: Vec<u32>,
@@ -1757,6 +1769,7 @@ impl GlContext {
             samplers: HashMap::new(),
             renderbuffers: HashMap::new(),
             framebuffers: HashMap::new(),
+            dirty_fbos: Vec::new(),
             vaos,
             shaders: HashMap::new(),
             programs: HashMap::new(),
@@ -1819,6 +1832,8 @@ impl GlContext {
             dedup_stamp: Vec::new(),
             dedup_gen: 0,
             dedup_remapped: Vec::new(),
+            dedup_cached_indices: Vec::new(),
+            dedup_cache_valid: false,
             active_locs: Vec::new(),
             index_scratch: Vec::new(),
             attrib_inputs: vec![Lane16::zero(); MAX_ATTRIB_SLOTS].into_boxed_slice(),
@@ -4906,9 +4921,7 @@ impl GlContext {
             return;
         }
         // Flush pending draws into level 0 before deriving the mip chain from it.
-        for fbo_id in self.framebuffers_using_texture(id) {
-            self.sync_framebuffer(fbo_id);
-        }
+        self.sync_texture_attachments(id);
         let Some(tex) = self.textures.get(&id) else {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -5378,6 +5391,7 @@ impl GlContext {
 
     pub fn delete_framebuffer(&mut self, id: u32) {
         self.sync_framebuffer(id);
+        self.forget_dirty_fbo(id);
         let removed = self.framebuffers.remove(&id).map_or(0, |f| framebuffer_bytes(&f));
         self.adjust_memory(removed, 0);
         if self.bound_read_fbo == id {
@@ -5397,27 +5411,11 @@ impl GlContext {
         let prev_read = self.bound_read_fbo;
         match target_gl {
             constants::FRAMEBUFFER => {
-                if self.bound_read_fbo != id {
-                    self.sync_framebuffer(self.bound_read_fbo);
-                }
-                if self.bound_draw_fbo != id {
-                    self.sync_framebuffer(self.bound_draw_fbo);
-                }
                 self.bound_read_fbo = id;
                 self.bound_draw_fbo = id;
             }
-            constants::READ_FRAMEBUFFER => {
-                if self.bound_read_fbo != id {
-                    self.sync_framebuffer(self.bound_read_fbo);
-                }
-                self.bound_read_fbo = id;
-            }
-            constants::DRAW_FRAMEBUFFER => {
-                if self.bound_draw_fbo != id {
-                    self.sync_framebuffer(self.bound_draw_fbo);
-                }
-                self.bound_draw_fbo = id;
-            }
+            constants::READ_FRAMEBUFFER => self.bound_read_fbo = id,
+            constants::DRAW_FRAMEBUFFER => self.bound_draw_fbo = id,
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return;
@@ -5896,10 +5894,11 @@ impl GlContext {
                     *slot = if colors[index].is_some() { Some(index) } else { None };
                 }
             }
-            fbo.fbo_color_dirty = false;
-            fbo.fbo_depth_dirty = false;
+            fbo.fbo_dirty_mask = 0;
+            fbo.dirty_listed = false;
             fbo.target_evicted = false;
         }
+        self.forget_dirty_fbo(id);
         self.adjust_memory(old, new_bytes);
     }
 
@@ -5985,15 +5984,20 @@ impl GlContext {
 
     /// Frees an inactive FBO's target after a detached attachment made it incomplete.
     fn drop_framebuffer_target(&mut self, id: u32) {
+        self.forget_dirty_fbo(id);
         let old = self.framebuffers.get(&id).map_or(0, |fbo| fbo.target.byte_size());
-        if old == 0 {
-            return;
-        }
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.fbo_dirty_mask = 0;
+            fbo.dirty_listed = false;
+            if old == 0 {
+                return;
+            }
             fbo.target = empty_target();
             fbo.target_evicted = false;
         }
-        self.adjust_memory(old, 0);
+        if old != 0 {
+            self.adjust_memory(old, 0);
+        }
     }
 
     /// Rebuilds an FBO target, or drops it when an inactive FBO became incomplete.
@@ -6516,154 +6520,143 @@ impl GlContext {
         if id == 0 {
             return;
         }
-        let Some(fbo) = self.framebuffers.get(&id) else { return };
-        if !fbo.fbo_color_dirty && !fbo.fbo_depth_dirty {
+        let Some(mask) = self.framebuffers.get(&id).map(|fbo| fbo.fbo_dirty_mask) else {
+            return;
+        };
+        if mask != 0 {
+            self.sync_fbo_mask(id, mask);
+        }
+    }
+
+    /// Records `id` as having dirty planes, listing it while a dirty texture attachment exists.
+    fn mark_fbo_dirty_mask(&mut self, id: u32, mask: u8) {
+        if id == 0 || mask == 0 {
+            return;
+        }
+        let mut add = false;
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.fbo_dirty_mask |= mask;
+            if !fbo.dirty_listed && Self::dirty_texture_mask(fbo, mask) != 0 {
+                fbo.dirty_listed = true;
+                add = true;
+            }
+        }
+        if add {
+            self.dirty_fbos.push(id);
+        }
+    }
+
+    /// Drops `id` from the dirty list once no dirty texture attachment remains.
+    fn forget_dirty_fbo(&mut self, id: u32) {
+        if let Some(position) = self.dirty_fbos.iter().position(|&fbo_id| fbo_id == id) {
+            self.dirty_fbos.swap_remove(position);
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.dirty_listed = false;
+        }
+    }
+
+    /// Dirty bits of `fbo` that name a texture attachment, which a sampler can observe.
+    fn dirty_texture_mask(fbo: &FramebufferObject, mask: u8) -> u8 {
+        let mut out = 0u8;
+        for (index, attachment) in fbo.colors.iter().enumerate() {
+            if mask & (1u8 << index) != 0
+                && matches!(attachment, Some(Attachment::Texture { .. }))
+            {
+                out |= 1u8 << index;
+            }
+        }
+        if mask & FBO_DEPTH_DIRTY_BIT != 0
+            && matches!(fbo.depth, Some(Attachment::Texture { .. }))
+        {
+            out |= FBO_DEPTH_DIRTY_BIT;
+        }
+        if mask & FBO_STENCIL_DIRTY_BIT != 0
+            && matches!(fbo.stencil, Some(Attachment::Texture { .. }))
+        {
+            out |= FBO_STENCIL_DIRTY_BIT;
+        }
+        out
+    }
+
+    /// Marks the planes a draw wrote as dirty, limited to the FBO's attached planes.
+    fn mark_fbo_draw_dirty(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        let mut mask = 0u8;
+        if let Some(fbo) = self.framebuffers.get(&id) {
+            for slot in fbo.draw_buffers.iter().flatten() {
+                let index = *slot;
+                if index < MAX_MRT_OUTPUTS
+                    && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                {
+                    mask |= 1u8 << index;
+                }
+            }
+            if fbo.target.depth.is_some() {
+                mask |= FBO_DEPTH_DIRTY_BIT;
+            }
+            if fbo.target.stencil.is_some() {
+                mask |= FBO_STENCIL_DIRTY_BIT;
+            }
+        }
+        self.mark_fbo_dirty_mask(id, mask);
+    }
+
+    /// Uploads the selected dirty bits of one FBO into their attached textures/renderbuffers.
+    fn sync_fbo_mask(&mut self, id: u32, mask: u8) {
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            self.forget_dirty_fbo(id);
+            return;
+        };
+        let sync_mask = fbo.fbo_dirty_mask & mask;
+        if sync_mask == 0 {
             return;
         }
         let colors = fbo.colors;
         let depth = fbo.depth;
         let stencil = fbo.stencil;
         let (width, height) = (fbo.target.width, fbo.target.height);
-        let color_dirty = fbo.fbo_color_dirty;
-        let depth_dirty = fbo.fbo_depth_dirty;
-        if depth_dirty {
+        if sync_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT) != 0 {
             if let Some(fbo) = self.framebuffers.get_mut(&id) {
                 fbo.target.materialize_depth();
                 fbo.target.materialize_stencil();
             }
         }
         let Some(fbo) = self.framebuffers.get(&id) else { return };
-        if color_dirty {
-            for (index, attachment) in colors.iter().enumerate() {
-                let Some(attachment) = attachment else { continue };
-                let Some(Some(plane)) = fbo.target.colors.get(index) else { continue };
-                // Skip a stale-size writeback so resizing an attachment never shrinks it back.
-                let current_dims = self.attachment_dims(attachment);
-                let dims_match = current_dims == Some((width, height));
-                match (*attachment, plane) {
-                    (Attachment::Texture { id: tex_id, level, face, layer }, ColorPlane::Rgba8(buf)) => {
-                        if !dims_match {
-                            continue;
-                        }
-                        let layered = self.textures.get(&tex_id).is_some_and(|t| {
-                            matches!(t.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D)
-                        });
-                        let old_bytes = self.textures.get(&tex_id).map_or(0, Texture::byte_size);
-                        if let Some(texture) = self.textures.get_mut(&tex_id) {
-                            let level = level.max(0) as usize;
-                            if layered {
-                                texture.upload_layer_rgba8_flipped(level, layer, width, height, buf);
-                            } else {
-                                texture.upload_2d_flipped(face, level, width, height, buf);
-                            }
-                        }
-                        let new_bytes = self.textures.get(&tex_id).map_or(0, Texture::byte_size);
-                        replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
-                    }
-                    (Attachment::Texture { id: tex_id, level, face, layer }, ColorPlane::Rgba32F(buf)) => {
-                        if !dims_match {
-                            continue;
-                        }
-                        let layered = self.textures.get(&tex_id).is_some_and(|t| {
-                            matches!(t.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D)
-                        });
-                        let old_bytes = self.textures.get(&tex_id).map_or(0, Texture::byte_size);
-                        let level = level.max(0) as usize;
-                        let is_f16 = self
-                            .textures
-                            .get(&tex_id)
-                            .and_then(|t| t.level_format(face, level))
-                            == Some(TexFormat::Rgba16F);
-                        if let Some(texture) = self.textures.get_mut(&tex_id) {
-                            if layered {
-                                if is_f16 {
-                                    texture.upload_layer_rgba16f_flipped(
-                                        level, layer, width, height, buf,
-                                    );
-                                } else {
-                                    texture.upload_layer_rgba32f_flipped(
-                                        level, layer, width, height, buf,
-                                    );
-                                }
-                            } else if is_f16 {
-                                texture.upload_rgba16f_flipped(face, level, width, height, buf);
-                            } else {
-                                texture.upload_rgba32f_flipped(face, level, width, height, buf);
-                            }
-                        }
-                        let new_bytes = self.textures.get(&tex_id).map_or(0, Texture::byte_size);
-                        replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
-                    }
-                    (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba8(buf)) => {
-                        if let Some(rb) = self.renderbuffers.get_mut(&rb_id) {
-                            let count = buf.len().min(rb.data.len());
-                            rb.data[..count].copy_from_slice(&buf[..count]);
-                        }
-                    }
-                    (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba32F(buf)) => {
-                        if let Some(rb) = self.renderbuffers.get_mut(&rb_id) {
-                            let count = buf.len().min(rb.data.len() / 4);
-                            for (bytes, value) in
-                                rb.data.chunks_exact_mut(4).take(count).zip(buf.iter())
-                            {
-                                bytes.copy_from_slice(&value.to_le_bytes());
-                            }
-                        }
-                    }
-                }
+        for index in 0..MAX_MRT_OUTPUTS {
+            if sync_mask & (1u8 << index) == 0 {
+                continue;
+            }
+            let Some(attachment) = colors[index] else { continue };
+            let Some(plane) = fbo.target.colors.get(index).and_then(Option::as_ref) else {
+                continue;
+            };
+            Self::sync_color_plane_to_attachment(
+                attachment,
+                plane,
+                width,
+                height,
+                &mut self.textures,
+                &mut self.renderbuffers,
+                &mut self.memory_bytes,
+            );
+        }
+        if sync_mask & FBO_DEPTH_DIRTY_BIT != 0 {
+            if let Some(depth_buf) = fbo.target.depth.as_ref() {
+                Self::sync_depth_plane_to_attachment(
+                    depth,
+                    depth_buf,
+                    width,
+                    height,
+                    &mut self.textures,
+                    &mut self.renderbuffers,
+                    &mut self.memory_bytes,
+                );
             }
         }
-        if depth_dirty {
-            if let Some(depth_buf) = fbo.target.depth.as_ref() {
-                match depth {
-                    Some(Attachment::Texture { id: tex_id, level, face, layer }) => {
-                        let dims_match =
-                            self.attachment_dims(&Attachment::Texture {
-                                id: tex_id,
-                                level,
-                                face,
-                                layer,
-                            }) == Some((width, height));
-                        // Stale-size depth writeback would shrink the texture; skip it.
-                        if dims_match {
-                            let layered = self.textures.get(&tex_id).is_some_and(|t| {
-                                matches!(
-                                    t.target,
-                                    TextureTarget::Tex2DArray | TextureTarget::Tex3D
-                                )
-                            });
-                            let old_bytes =
-                                self.textures.get(&tex_id).map_or(0, Texture::byte_size);
-                            if let Some(texture) = self.textures.get_mut(&tex_id) {
-                                let level = level.max(0) as usize;
-                                if layered {
-                                    texture.upload_layer_depth_f32_flipped(
-                                        level, layer, width, height, depth_buf,
-                                    );
-                                } else {
-                                    texture.upload_depth_f32_flipped(
-                                        face, level, width, height, depth_buf,
-                                    );
-                                }
-                            }
-                            let new_bytes =
-                                self.textures.get(&tex_id).map_or(0, Texture::byte_size);
-                            replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
-                        }
-                    }
-                    Some(Attachment::Renderbuffer { id: rb_id }) => {
-                        if let Some(rb) = self.renderbuffers.get_mut(&rb_id) {
-                            let count = depth_buf.len().min(rb.data.len() / 4);
-                            for (bytes, value) in
-                                rb.data.chunks_exact_mut(4).take(count).zip(depth_buf.iter())
-                            {
-                                bytes.copy_from_slice(&value.to_le_bytes());
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
+        if sync_mask & FBO_STENCIL_DIRTY_BIT != 0 {
             if let (Some(stencil_buf), Some(Attachment::Renderbuffer { id: rb_id })) =
                 (fbo.target.stencil.as_ref(), stencil)
             {
@@ -6676,23 +6669,174 @@ impl GlContext {
                 }
             }
         }
+        let mut clean = false;
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
-            fbo.fbo_color_dirty = false;
-            fbo.fbo_depth_dirty = false;
+            fbo.fbo_dirty_mask &= !sync_mask;
+            clean = Self::dirty_texture_mask(fbo, fbo.fbo_dirty_mask) == 0;
+            fbo.dirty_listed = !clean;
+        }
+        if clean {
+            self.forget_dirty_fbo(id);
         }
     }
 
-    /// Marks the bound FBO's written planes as needing an upload to their attachments.
-    fn mark_fbo_dirty(&mut self, id: u32, color: bool, depth: bool) {
-        if id == 0 {
+    /// Uploads one color plane into its attached texture or renderbuffer.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_color_plane_to_attachment(
+        attachment: Attachment,
+        plane: &ColorPlane,
+        width: u32,
+        height: u32,
+        textures: &mut HashMap<u32, Texture>,
+        renderbuffers: &mut HashMap<u32, RenderbufferObject>,
+        memory_bytes: &mut usize,
+    ) {
+        match (attachment, plane) {
+            (Attachment::Texture { id: tex_id, level, face, layer }, ColorPlane::Rgba8(buf)) => {
+                let Some(texture) = textures.get_mut(&tex_id) else { return };
+                let level = level.max(0) as usize;
+                // Skip a stale-size writeback so resizing an attachment never shrinks it back.
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(texture.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
+                let old_bytes = texture.byte_size();
+                if layered {
+                    texture.upload_layer_rgba8_flipped(level, layer, width, height, buf);
+                } else {
+                    texture.upload_2d_flipped(face, level, width, height, buf);
+                }
+                let new_bytes = texture.byte_size();
+                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+            }
+            (Attachment::Texture { id: tex_id, level, face, layer }, ColorPlane::Rgba32F(buf)) => {
+                let Some(texture) = textures.get_mut(&tex_id) else { return };
+                let level = level.max(0) as usize;
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(texture.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
+                let is_f16 = texture.level_format(face, level) == Some(TexFormat::Rgba16F);
+                let old_bytes = texture.byte_size();
+                if layered {
+                    if is_f16 {
+                        texture.upload_layer_rgba16f_flipped(level, layer, width, height, buf);
+                    } else {
+                        texture.upload_layer_rgba32f_flipped(level, layer, width, height, buf);
+                    }
+                } else if is_f16 {
+                    texture.upload_rgba16f_flipped(face, level, width, height, buf);
+                } else {
+                    texture.upload_rgba32f_flipped(face, level, width, height, buf);
+                }
+                let new_bytes = texture.byte_size();
+                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+            }
+            (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba8(buf)) => {
+                if let Some(rb) = renderbuffers.get_mut(&rb_id) {
+                    let count = buf.len().min(rb.data.len());
+                    rb.data[..count].copy_from_slice(&buf[..count]);
+                }
+            }
+            (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba32F(buf)) => {
+                if let Some(rb) = renderbuffers.get_mut(&rb_id) {
+                    let count = buf.len().min(rb.data.len() / 4);
+                    for (bytes, value) in rb.data.chunks_exact_mut(4).take(count).zip(buf.iter()) {
+                        bytes.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Uploads one depth plane into its attached texture or renderbuffer.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_depth_plane_to_attachment(
+        depth: Option<Attachment>,
+        depth_buf: &[f32],
+        width: u32,
+        height: u32,
+        textures: &mut HashMap<u32, Texture>,
+        renderbuffers: &mut HashMap<u32, RenderbufferObject>,
+        memory_bytes: &mut usize,
+    ) {
+        match depth {
+            Some(Attachment::Texture { id: tex_id, level, face, layer }) => {
+                let Some(texture) = textures.get_mut(&tex_id) else { return };
+                let level = level.max(0) as usize;
+                // Stale-size depth writeback would shrink the texture; skip it.
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(texture.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
+                let old_bytes = texture.byte_size();
+                if layered {
+                    texture.upload_layer_depth_f32_flipped(level, layer, width, height, depth_buf);
+                } else {
+                    texture.upload_depth_f32_flipped(face, level, width, height, depth_buf);
+                }
+                let new_bytes = texture.byte_size();
+                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+            }
+            Some(Attachment::Renderbuffer { id: rb_id }) => {
+                if let Some(rb) = renderbuffers.get_mut(&rb_id) {
+                    let count = depth_buf.len().min(rb.data.len() / 4);
+                    for (bytes, value) in
+                        rb.data.chunks_exact_mut(4).take(count).zip(depth_buf.iter())
+                    {
+                        bytes.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Dirty bits of one FBO whose attachment references `tex_id`.
+    fn dirty_attachment_mask_for_texture(fbo: &FramebufferObject, tex_id: u32) -> u8 {
+        let mut mask = 0u8;
+        for (index, attachment) in fbo.colors.iter().enumerate() {
+            let dirty = fbo.fbo_dirty_mask & (1u8 << index) != 0;
+            if dirty && matches!(attachment, Some(Attachment::Texture { id, .. }) if *id == tex_id)
+            {
+                mask |= 1u8 << index;
+            }
+        }
+        if fbo.fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT != 0
+            && matches!(fbo.depth, Some(Attachment::Texture { id, .. }) if id == tex_id)
+        {
+            mask |= FBO_DEPTH_DIRTY_BIT;
+        }
+        if fbo.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT != 0
+            && matches!(fbo.stencil, Some(Attachment::Texture { id, .. }) if id == tex_id)
+        {
+            mask |= FBO_STENCIL_DIRTY_BIT;
+        }
+        mask
+    }
+
+    /// Syncs every dirty attachment of `tex_id`, leaving other planes of those FBOs dirty.
+    fn sync_texture_attachments(&mut self, tex_id: u32) {
+        if self.dirty_fbos.is_empty() {
             return;
         }
-        if let Some(fbo) = self.framebuffers.get_mut(&id) {
-            if color {
-                fbo.fbo_color_dirty = true;
-            }
-            if depth {
-                fbo.fbo_depth_dirty = true;
+        let mut index = 0;
+        while index < self.dirty_fbos.len() {
+            let fbo_id = self.dirty_fbos[index];
+            let mask = self.framebuffers.get(&fbo_id).map_or(0, |fbo| {
+                Self::dirty_attachment_mask_for_texture(fbo, tex_id)
+            });
+            if mask != 0 {
+                let before_len = self.dirty_fbos.len();
+                self.sync_fbo_mask(fbo_id, mask);
+                if self.dirty_fbos.len() == before_len {
+                    index += 1;
+                }
+            } else {
+                index += 1;
             }
         }
     }
@@ -6845,8 +6989,6 @@ impl GlContext {
                 .and_then(|f| f.draw_buffers.iter().flatten().next().copied())
                 .unwrap_or(0)
         };
-        self.sync_framebuffer(src_id);
-        self.sync_framebuffer(dst_id);
         // A deferred clear leaves the backing plane stale until a reader asks for it.
         if src_id == 0 || dst_id == 0 {
             self.default_target.materialize_all();
@@ -6959,24 +7101,41 @@ impl GlContext {
             );
             self.default_target.force_opaque_alpha_rect(rect);
         }
-        self.mark_fbo_dirty(dst_id, wants_color, wants_depth || wants_stencil);
+        if dst_id != 0 {
+            let mut mask = 0u8;
+            if let Some(fbo) = self.framebuffers.get(&dst_id) {
+                if wants_color
+                    && dst_attachment < MAX_MRT_OUTPUTS
+                    && fbo.target.colors.get(dst_attachment).is_some_and(Option::is_some)
+                {
+                    mask |= 1u8 << dst_attachment;
+                }
+                if wants_depth && fbo.target.depth.is_some() {
+                    mask |= FBO_DEPTH_DIRTY_BIT;
+                }
+                if wants_stencil && fbo.target.stencil.is_some() {
+                    mask |= FBO_STENCIL_DIRTY_BIT;
+                }
+            }
+            self.mark_fbo_dirty_mask(dst_id, mask);
+        }
     }
 
     fn cap_bit(cap: u32) -> Option<u16> {
         let bit = match cap {
-            constants::DEPTH_TEST => 0,
-            constants::STENCIL_TEST => 1,
-            constants::BLEND => 2,
-            constants::CULL_FACE => 3,
-            constants::SCISSOR_TEST => 4,
-            constants::POLYGON_OFFSET_FILL => 5,
-            constants::DITHER => 6,
-            constants::SAMPLE_ALPHA_TO_COVERAGE => 7,
-            constants::SAMPLE_COVERAGE => 8,
-            constants::RASTERIZER_DISCARD => 9,
+            constants::DEPTH_TEST => CAP_DEPTH_TEST,
+            constants::STENCIL_TEST => CAP_STENCIL_TEST,
+            constants::BLEND => CAP_BLEND,
+            constants::CULL_FACE => CAP_CULL_FACE,
+            constants::SCISSOR_TEST => CAP_SCISSOR_TEST,
+            constants::POLYGON_OFFSET_FILL => CAP_POLYGON_OFFSET_FILL,
+            constants::DITHER => 1 << 6,
+            constants::SAMPLE_ALPHA_TO_COVERAGE => 1 << 7,
+            constants::SAMPLE_COVERAGE => 1 << 8,
+            constants::RASTERIZER_DISCARD => 1 << 9,
             _ => return None,
         };
-        Some(1u16 << bit)
+        Some(bit)
     }
 
     pub fn enable(&mut self, cap: u32) {
@@ -7108,27 +7267,33 @@ impl GlContext {
             let depth_mask = self.depth_mask;
             let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
             let stencil_mask = self.stencil_state.front.write_mask;
+            let mut dirty_mask = 0u8;
             if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
                 let draw_buffers = fbo.draw_buffers;
                 if mask & constants::COLOR_BUFFER_BIT != 0 {
                     for index in draw_buffers.into_iter().flatten() {
                         if fbo.target.colors.get(index).is_some_and(Option::is_some) {
                             fbo.target.clear_color_attachment(index, color, color_mask, scissor);
+                            if index < MAX_MRT_OUTPUTS {
+                                dirty_mask |= 1u8 << index;
+                            }
                         }
                     }
                 }
                 if mask & constants::DEPTH_BUFFER_BIT != 0 {
                     fbo.target.clear_depth(depth, depth_mask, scissor);
+                    if fbo.target.depth.is_some() {
+                        dirty_mask |= FBO_DEPTH_DIRTY_BIT;
+                    }
                 }
                 if mask & constants::STENCIL_BUFFER_BIT != 0 {
                     fbo.target.clear_stencil(stencil_value, stencil_mask, scissor);
+                    if fbo.target.stencil.is_some() {
+                        dirty_mask |= FBO_STENCIL_DIRTY_BIT;
+                    }
                 }
             }
-            self.mark_fbo_dirty(
-                draw_fbo,
-                mask & constants::COLOR_BUFFER_BIT != 0,
-                mask & (constants::DEPTH_BUFFER_BIT | constants::STENCIL_BUFFER_BIT) != 0,
-            );
+            self.mark_fbo_dirty_mask(draw_fbo, dirty_mask);
         }
     }
 
@@ -7174,9 +7339,20 @@ impl GlContext {
                 if draw_fbo == 0 {
                     self.default_target.clear_color_attachment(index, rgba, mask, scissor);
                     self.dirty = true;
-                } else if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                    fbo.target.clear_color_attachment(index, rgba, mask, scissor);
-                    self.mark_fbo_dirty(draw_fbo, true, false);
+                } else {
+                    let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
+                        fbo.target.clear_color_attachment(index, rgba, mask, scissor);
+                        if index < MAX_MRT_OUTPUTS
+                            && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                        {
+                            1u8 << index
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    self.mark_fbo_dirty_mask(draw_fbo, dirty);
                 }
             }
             constants::DEPTH => {
@@ -7193,9 +7369,14 @@ impl GlContext {
                 if draw_fbo == 0 {
                     self.default_target.clear_depth(depth, mask, scissor);
                     self.dirty = true;
-                } else if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                    fbo.target.clear_depth(depth, mask, scissor);
-                    self.mark_fbo_dirty(draw_fbo, false, true);
+                } else {
+                    let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
+                        fbo.target.clear_depth(depth, mask, scissor);
+                        if fbo.target.depth.is_some() { FBO_DEPTH_DIRTY_BIT } else { 0 }
+                    } else {
+                        0
+                    };
+                    self.mark_fbo_dirty_mask(draw_fbo, dirty);
                 }
             }
             _ => self.set_error(constants::INVALID_ENUM),
@@ -7235,10 +7416,19 @@ impl GlContext {
             self.default_target.clear_depth(depth, depth_mask, scissor);
             self.default_target.clear_stencil(stencil, stencil_mask, scissor);
             self.dirty = true;
-        } else if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-            fbo.target.clear_depth(depth, depth_mask, scissor);
-            fbo.target.clear_stencil(stencil, stencil_mask, scissor);
-            self.mark_fbo_dirty(draw_fbo, false, true);
+        } else {
+            let mut dirty = 0u8;
+            if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
+                fbo.target.clear_depth(depth, depth_mask, scissor);
+                fbo.target.clear_stencil(stencil, stencil_mask, scissor);
+                if fbo.target.depth.is_some() {
+                    dirty |= FBO_DEPTH_DIRTY_BIT;
+                }
+                if fbo.target.stencil.is_some() {
+                    dirty |= FBO_STENCIL_DIRTY_BIT;
+                }
+            }
+            self.mark_fbo_dirty_mask(draw_fbo, dirty);
         }
     }
 
@@ -7511,12 +7701,13 @@ impl GlContext {
     /// Refreshes the context's draw-state scratch so a draw never keeps `DrawState` on stack.
     #[inline(never)]
     fn refresh_draw_state(&mut self) {
+        let caps = self.cap_bits;
         let fbo_buffers = if self.bound_draw_fbo == 0 {
             None
         } else {
             self.framebuffers.get(&self.bound_draw_fbo).map(|f| f.draw_buffers)
         };
-        let cull_mode = if !self.is_enabled(constants::CULL_FACE) {
+        let cull_mode = if caps & CAP_CULL_FACE == 0 {
             CullMode::None
         } else {
             match self.cull_mode {
@@ -7530,7 +7721,7 @@ impl GlContext {
         } else {
             self.viewport
         };
-        let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
+        let scissor = if caps & CAP_SCISSOR_TEST != 0 {
             Some(self.scissor_rect())
         } else {
             None
@@ -7541,7 +7732,7 @@ impl GlContext {
             FrontFace::Ccw
         };
         let depth = DepthState {
-            test_enabled: self.is_enabled(constants::DEPTH_TEST),
+            test_enabled: caps & CAP_DEPTH_TEST != 0,
             write_mask: self.depth_mask,
             func: crate::target::CompareFunc::from_gl(self.depth_func)
                 .unwrap_or(crate::target::CompareFunc::Less),
@@ -7549,12 +7740,12 @@ impl GlContext {
             range_far: self.depth_range[1],
         };
         let stencil = StencilState {
-            enabled: self.is_enabled(constants::STENCIL_TEST),
+            enabled: caps & CAP_STENCIL_TEST != 0,
             ..self.stencil_state
         };
-        let blend = BlendState { enabled: self.is_enabled(constants::BLEND), ..self.blend_state };
+        let blend = BlendState { enabled: caps & CAP_BLEND != 0, ..self.blend_state };
         let color_mask = self.color_mask;
-        let polygon_offset_enabled = self.is_enabled(constants::POLYGON_OFFSET_FILL);
+        let polygon_offset_enabled = caps & CAP_POLYGON_OFFSET_FILL != 0;
         let polygon_offset_factor = self.polygon_offset_factor;
         let polygon_offset_units = self.polygon_offset_units;
         let line_width = self.line_width;
@@ -7601,11 +7792,11 @@ impl GlContext {
                 continue;
             }
             let Some(attrib) = vao.attribs.get(loc).copied() else { continue };
-            if attrib.enabled && !buffers.contains_key(&attrib.buffer) {
-                return None;
-            }
-            let data: &'a [u8] =
-                buffers.get(&attrib.buffer).map_or(&[][..], |b| b.data.as_slice());
+            let data: &'a [u8] = match buffers.get(&attrib.buffer) {
+                Some(buffer) => buffer.data.as_slice(),
+                None if attrib.enabled => return None,
+                None => &[][..],
+            };
             let size = attrib.size.clamp(1, 4) as usize;
             let comp_size = type_size(attrib.ty).unwrap_or(4);
             let stride = if attrib.stride > 0 {
@@ -8165,6 +8356,10 @@ impl GlContext {
         }
         let span = ((max_idx.wrapping_sub(min_idx)) as usize).saturating_add(1);
         if span < indices.len() && span <= 65_536 {
+            if self.dedup_cache_valid && self.dedup_cached_indices.as_slice() == indices {
+                return Some(Dedup::Dense(min_idx));
+            }
+            self.dedup_cache_valid = false;
             if self.remap.len() < span {
                 self.remap.resize(span, u32::MAX);
             }
@@ -8189,8 +8384,17 @@ impl GlContext {
                     used.push(index);
                 }
             }
+            if indices.len() <= MAX_DEDUP_CACHE_INDICES {
+                self.dedup_cached_indices.clear();
+                self.dedup_cached_indices.extend_from_slice(indices);
+                self.dedup_cache_valid = true;
+            } else {
+                self.dedup_cached_indices.clear();
+            }
             return Some(Dedup::Dense(min_idx));
         }
+        self.dedup_cache_valid = false;
+        self.dedup_cached_indices.clear();
         self.dedup_sparse(indices)
     }
 
@@ -8713,7 +8917,12 @@ impl GlContext {
             key.write_u64(attrib.offset as u64);
             key.write_u32(attrib.divisor);
             key.write_u32(attrib.buffer);
-            key.write_u64(self.buffers.get(&attrib.buffer).map_or(0, |b| b.version));
+            let buffer_version = if attrib.enabled {
+                self.buffers.get(&attrib.buffer).map_or(0, |b| b.version)
+            } else {
+                0
+            };
+            key.write_u64(buffer_version);
             key.write_u64(attrib.integer as u64);
             key.write_f32s(&attrib.generic);
         }
@@ -8821,10 +9030,16 @@ impl GlContext {
         Some(set)
     }
 
-    /// Syncs an FBO whose attached textures are sampled by the draw's bound stages.
-    #[inline(never)]
-    fn sync_fbo_sampler_dependencies(&mut self, draw_fbo: u32, pid: u32) {
-        let mut needs_sync = false;
+    /// Dirty bits of `fbo_id` whose attached textures the program's samplers read.
+    fn dirty_sampler_mask_for_fbo(&self, fbo_id: u32, pid: u32) -> u8 {
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else { return 0 };
+        if fbo.fbo_dirty_mask == 0 {
+            return 0;
+        }
+        let Some(program) = self.programs.get(&pid) else { return 0 };
+        if program.vs_sampler_slots.is_empty() && program.fs_sampler_slots.is_empty() {
+            return 0;
+        }
         let sources = SamplerSources {
             textures: &self.textures,
             samplers: &self.samplers,
@@ -8835,31 +9050,49 @@ impl GlContext {
             nearest_mips: self.quality.bilinear_mipmaps,
             webgl2: self.api == GlApi::WebGl2,
         };
-        if let Some(program) = self.programs.get(&pid) {
-            for (slots, targets, units) in [
-                (&program.vs_sampler_slots, &program.vs_sampler_targets, &program.vs_sampler_units),
-                (&program.fs_sampler_slots, &program.fs_sampler_targets, &program.fs_sampler_units),
-            ] {
-                for (index, &slot) in slots.iter().enumerate() {
-                    let Some(&unit_value) = units.get(slot as usize) else { continue };
-                    let unit = unit_value as usize;
-                    if unit >= MAX_SAMPLERS {
-                        continue;
-                    }
-                    let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
-                    let texture_id = sources.binding(target, unit);
-                    if texture_id != 0 && self.fbo_uses_texture(draw_fbo, texture_id) {
-                        needs_sync = true;
-                        break;
-                    }
+        let mut mask = 0u8;
+        for (slots, targets, units) in [
+            (&program.vs_sampler_slots, &program.vs_sampler_targets, &program.vs_sampler_units),
+            (&program.fs_sampler_slots, &program.fs_sampler_targets, &program.fs_sampler_units),
+        ] {
+            for (index, &slot) in slots.iter().enumerate() {
+                let Some(&unit_value) = units.get(slot as usize) else { continue };
+                let unit = unit_value as usize;
+                if unit >= MAX_SAMPLERS {
+                    continue;
                 }
-                if needs_sync {
-                    break;
+                let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
+                let texture_id = sources.binding(target, unit);
+                if texture_id != 0 {
+                    mask |= Self::dirty_attachment_mask_for_texture(fbo, texture_id);
+                    if mask == fbo.fbo_dirty_mask {
+                        return mask;
+                    }
                 }
             }
         }
-        if needs_sync {
-            self.sync_framebuffer(draw_fbo);
+        mask
+    }
+
+    /// Syncs the dirty attachments of every FBO whose textures this draw's stages sample.
+    #[inline(never)]
+    fn sync_fbo_sampler_dependencies(&mut self, pid: u32) {
+        if self.dirty_fbos.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        while index < self.dirty_fbos.len() {
+            let fbo_id = self.dirty_fbos[index];
+            let mask = self.dirty_sampler_mask_for_fbo(fbo_id, pid);
+            if mask != 0 {
+                let before_len = self.dirty_fbos.len();
+                self.sync_fbo_mask(fbo_id, mask);
+                if self.dirty_fbos.len() == before_len {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
         }
     }
 
@@ -8880,10 +9113,21 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         };
-        if !self.programs.get(&pid).is_some_and(|p| p.linked && p.compiled.is_some()) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
+        let (has_fs_branch, needs_ubo_sync) = {
+            let Some(program) = self.programs.get(&pid) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if !program.linked || program.compiled.is_none() {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            (
+                !program.fs_branch_slots.is_empty(),
+                program.slab.block_count() != 0
+                    && program.ubo_sync_generation != self.ubo_generation,
+            )
+        };
         let batched = instance_count > 1
             && matches!(
                 primitive,
@@ -8899,44 +9143,19 @@ impl GlContext {
         }
         // Trailing vertices that complete no primitive stay out of the shared batch.
         let indices: &[u32] = if batched { indices.get(..valid_len).unwrap_or(indices) } else { indices };
-        // Built before the program borrow so the unique-vertex scratch can stay on `self`.
         let dedup = if sequential { None } else { self.build_dedup(indices) };
-        self.sync_uniform_blocks(pid);
+        if needs_ubo_sync {
+            self.sync_uniform_blocks(pid);
+        }
         // Constant uniform gates are specialized once per distinct value set, so the draw below
         // runs the folded fragment stage without recompiling.
-        let fs_variant = self.select_fs_variant(pid);
+        let fs_variant = if has_fs_branch { self.select_fs_variant(pid) } else { None };
         let draw_fbo = self.bound_draw_fbo;
-        if draw_fbo != 0 {
-            self.sync_fbo_sampler_dependencies(draw_fbo, pid);
+        if !self.dirty_fbos.is_empty() {
+            self.sync_fbo_sampler_dependencies(pid);
         }
         self.refresh_draw_state();
         let Some(program) = self.programs.get(&pid) else { return };
-        // Each stage reads its own slots, so a vertex and a fragment sampler on slot 0 stay
-        // separate bindings instead of overwriting one shared slot.
-        let sources = SamplerSources {
-            textures: &self.textures,
-            samplers: &self.samplers,
-            bound_2d: &self.bound_textures,
-            bound_array: &self.bound_textures_array,
-            bound_3d: &self.bound_textures_3d,
-            bound_sampler: &self.bound_samplers,
-            nearest_mips: self.quality.bilinear_mipmaps,
-            webgl2: self.api == GlApi::WebGl2,
-        };
-        let fs_samplers = Self::build_sampler_set(
-            &sources,
-            &program.fs_sampler_slots,
-            &program.fs_sampler_targets,
-            &program.fs_sampler_units,
-        );
-        let vs_samplers = Self::build_sampler_set(
-            &sources,
-            &program.vs_sampler_slots,
-            &program.vs_sampler_targets,
-            &program.vs_sampler_units,
-        );
-        let fs_sampler_set: &BoundSamplers<'_> = fs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
-        let vs_sampler_set: &BoundSamplers<'_> = vs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
         let Some(compiled) = program.compiled.as_deref() else { return };
         let varying_slots = compiled.total_varying_slots as usize;
         // A static draw's vertex output is reused verbatim when nothing it reads changed.
@@ -8972,6 +9191,32 @@ impl GlContext {
         if cache_hit {
             self.clip_cache_hits += 1;
         }
+        // Each stage reads its own slots, so a vertex and a fragment sampler on slot 0 stay
+        // separate bindings instead of overwriting one shared slot.
+        let sources = SamplerSources {
+            textures: &self.textures,
+            samplers: &self.samplers,
+            bound_2d: &self.bound_textures,
+            bound_array: &self.bound_textures_array,
+            bound_3d: &self.bound_textures_3d,
+            bound_sampler: &self.bound_samplers,
+            nearest_mips: self.quality.bilinear_mipmaps,
+            webgl2: self.api == GlApi::WebGl2,
+        };
+        let fs_samplers = Self::build_sampler_set(
+            &sources,
+            &program.fs_sampler_slots,
+            &program.fs_sampler_targets,
+            &program.fs_sampler_units,
+        );
+        let vs_samplers = Self::build_sampler_set(
+            &sources,
+            &program.vs_sampler_slots,
+            &program.vs_sampler_targets,
+            &program.vs_sampler_units,
+        );
+        let fs_sampler_set: &BoundSamplers<'_> = fs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
+        let vs_sampler_set: &BoundSamplers<'_> = vs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
         let total_slots = vert_out::VARYING_BASE as usize + varying_slots;
         let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
         self.active_locs.clear();
@@ -9248,7 +9493,7 @@ impl GlContext {
             program.clip_cache_gen = uniform_gen;
         }
         self.trim_draw_scratch(draw_oom);
-        self.mark_fbo_dirty(draw_fbo, true, true);
+        self.mark_fbo_draw_dirty(draw_fbo);
     }
 
     /// Drops triangles that cannot produce a fragment, so no clip, varying or bin work is
@@ -9317,6 +9562,12 @@ impl GlContext {
 
     /// Releases oversized scratch after a one-off draw so it cannot pin memory between frames.
     fn trim_draw_scratch(&mut self, draw_oom: bool) {
+        if self.remap.capacity().saturating_mul(size_of::<u32>()) > MAX_RETAINED_SCRATCH_BYTES
+            || self.used_verts.capacity().saturating_mul(size_of::<u32>())
+                > MAX_RETAINED_SCRATCH_BYTES
+        {
+            self.dedup_cache_valid = false;
+        }
         trim_clip_verts(&mut self.clip_verts);
         trim_clip_verts(&mut self.unique_verts);
         trim_scratch(&mut self.remap);
@@ -9326,6 +9577,7 @@ impl GlContext {
         trim_scratch(&mut self.dedup_vals);
         trim_scratch(&mut self.dedup_stamp);
         trim_scratch(&mut self.dedup_remapped);
+        trim_scratch(&mut self.dedup_cached_indices);
         if draw_oom {
             self.replace_rasterizer();
         }
@@ -12467,6 +12719,7 @@ void main() { fragColor = vec4(v_uv, v_color.x, v_world.w) + v_world * 0.0; }
             ctx.draw_arrays(constants::TRIANGLES, 0, 3);
             assert_eq!(ctx.get_error(), constants::NO_ERROR);
             ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+            ctx.sync_framebuffer(fbo);
             pixels.fill(0.0);
             assert!(ctx
                 .textures
@@ -15607,6 +15860,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::DEPTH_BUFFER_BIT);
         // Negative control: before the draw the attached texture holds the clear value.
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
         let mut depth_pixels = vec![0.0f32; 8 * 8];
         assert!(ctx
             .textures
@@ -15620,6 +15874,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
         depth_pixels.fill(0.0);
         assert!(ctx
             .textures
@@ -15691,6 +15946,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear_color(2.0, 1.5, 0.5, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
 
         let mut floats = vec![0.0f32; 8 * 8 * 4];
         assert!(ctx
@@ -15887,8 +16143,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
-        // Unbinding flushes the Rgba32F plane into the Rgba16F attachment.
+        // Unbinding leaves the Rgba32F plane pending until a sync or sample uploads it.
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
         let texture = ctx.textures.get(&tex).expect("texture");
         assert_eq!(texture.level_format(0, 0), Some(TexFormat::Rgba16F));
         assert_eq!(texture.level_bytes(0, 0), 2 * 2 * 8);
@@ -15912,6 +16169,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         assert_eq!(ctx.textures.get(&tex).expect("texture").level_bytes(0, 0), 32);
 
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
         let texture = ctx.textures.get(&tex).expect("texture");
         let state = SamplerState {
             min_filter: FilterMode::Nearest,
@@ -15992,6 +16250,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
 
         let center = (4 * 8 + 4) * 4;
         let (_, _, bytes) = ctx
@@ -16115,6 +16374,7 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
 
         let center = (4 * 8 + 4) * 4;
         let want = [
@@ -17368,8 +17628,9 @@ void main(){
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.disable(constants::SCISSOR_TEST);
-        // Binding away syncs the shadow back into the texture.
+        // Binding away leaves the shadow dirty until a sync or sample uploads it.
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
 
         let mut bytes = vec![0u8; 4 * 4 * 4];
         assert!(ctx
@@ -19146,8 +19407,9 @@ void main(){
         );
         ctx.clear_color(1.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
-        // Unbinding flushes the shadow plane into the attached array layer.
+        // Unbinding leaves the shadow plane pending until a sync or sample uploads it.
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.sync_framebuffer(fbo);
 
         let mut layer = vec![0u8; 2 * 2 * 4];
         assert!(ctx.textures.get(&tex).unwrap().copy_layer_rgba8_flipped(0, 1, &mut layer));
@@ -21760,6 +22022,298 @@ void main(){
         assert_eq!(draw_fog(&mut ctx, prog, 0.0), off);
         assert_eq!(ctx.programs.get(&prog).expect("program").fs_spec_cache.len(), 1);
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
+    }
+
+    /// Draw buffers outside `drawBuffers` stay unuploaded; only mapped planes sync.
+    #[test]
+    fn mrt_draw_buffers_subset_leaves_untouched_attachment_unuploaded() {
+        let mut ctx = context(GlApi::WebGl2);
+        let mut textures = [0u32; 3];
+        for texture in &mut textures {
+            let id = ctx.create_texture();
+            *texture = id;
+            ctx.bind_texture(constants::TEXTURE_2D, id);
+            ctx.tex_image_2d(
+                constants::TEXTURE_2D,
+                0,
+                constants::RGBA8,
+                2,
+                2,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                None,
+            );
+        }
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        for (index, &texture) in textures.iter().enumerate() {
+            ctx.framebuffer_texture_2d(
+                constants::FRAMEBUFFER,
+                constants::COLOR_ATTACHMENT0 + index as u32,
+                constants::TEXTURE_2D,
+                texture,
+                0,
+            );
+        }
+        ctx.draw_buffers(&[
+            constants::COLOR_ATTACHMENT1,
+            constants::NONE,
+            constants::COLOR_ATTACHMENT2,
+        ]);
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        assert!(ctx.dirty_fbos.contains(&fbo), "binding away must stay lazy");
+        ctx.sync_framebuffer(fbo);
+        assert!(ctx.dirty_fbos.is_empty());
+        let first_pixel = |ctx: &GlContext, id: u32| -> [u8; 4] {
+            let (_, _, bytes) = ctx
+                .textures
+                .get(&id)
+                .and_then(|texture| texture.copy_rgba8(0, 0))
+                .expect("texture readback");
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        };
+        assert_eq!(
+            first_pixel(&ctx, textures[0]),
+            [0, 0, 0, 0],
+            "attachment outside drawBuffers must stay untouched"
+        );
+        assert_eq!(first_pixel(&ctx, textures[1]), [255, 0, 0, 255]);
+        assert_eq!(first_pixel(&ctx, textures[2]), [255, 0, 0, 255]);
+    }
+
+    /// A blit reads the FBO target directly; sampling the attachment uploads it lazily.
+    #[test]
+    fn blit_reads_target_without_upload_and_sampling_syncs_attachment() {
+        let mut ctx = context(GlApi::WebGl2);
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            4,
+            4,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            tex,
+            0,
+        );
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo);
+        ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, 0);
+        ctx.blit_framebuffer(
+            0,
+            0,
+            4,
+            4,
+            0,
+            0,
+            4,
+            4,
+            constants::COLOR_BUFFER_BIT,
+            constants::NEAREST,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![255, 0, 0, 255]);
+        let (_, _, bytes) = ctx
+            .textures
+            .get(&tex)
+            .and_then(|texture| texture.copy_rgba8(0, 0))
+            .expect("texture readback");
+        assert_eq!(
+            &bytes[0..4],
+            &[0, 0, 0, 0],
+            "blit must read the target instead of uploading the texture"
+        );
+
+        let prog = link(
+            &mut ctx,
+            "precision highp float;\nattribute vec2 a_pos;\nvarying vec2 v_uv;\n\
+             void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
+            "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_tex;\n\
+             void main(){gl_FragColor=texture2D(u_tex,v_uv);}",
+        );
+        ctx.use_program(prog);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 4, 4);
+        let location = ctx.get_uniform_location(prog, "u_tex");
+        ctx.active_texture(constants::TEXTURE0);
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.uniform1i(location, 0);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_eq!(ctx.read_pixels(2, 2, 1, 1), vec![255, 0, 0, 255]);
+        assert!(ctx.dirty_fbos.is_empty(), "sampling must sync the attachment");
+    }
+
+    /// Reattaching or overwriting an attachment flushes pending pixels before the refresh.
+    #[test]
+    fn fbo_reattach_and_texture_overwrite_keep_latest_pixels() {
+        let mut ctx = context(GlApi::WebGl2);
+        let tex = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            tex,
+            0,
+        );
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        // Reattaching while dirty syncs first, so the refresh keeps the red clear.
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            tex,
+            0,
+        );
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        let (_, _, bytes) = ctx
+            .textures
+            .get(&tex)
+            .and_then(|texture| texture.copy_rgba8(0, 0))
+            .expect("texture readback");
+        assert_eq!(&bytes[0..4], &[255, 0, 0, 255]);
+
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.clear_color(0.0, 1.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+        ctx.bind_texture(constants::TEXTURE_2D, tex);
+        let blue = [0u8, 0, 255, 255].repeat(4);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&blue),
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![0, 0, 255, 255]);
+    }
+
+    /// Repeat indexed draws reuse the dense dedup mapping; changed indices rebuild it.
+    #[test]
+    fn dedup_cache_reuses_repeat_indexed_draws_and_invalidates_on_index_change() {
+        // Budget below the clip-cache floor, so every draw reaches the dedup builder.
+        let mut ctx = make_context(8, 8, GlApi::WebGl2, true, true, 1_000_000);
+        let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+        ctx.use_program(prog);
+        let vao = ctx.create_vertex_array();
+        ctx.bind_vertex_array(vao);
+        let vbo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+        let verts = [
+            [-1.0f32, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ];
+        upload_clip_verts(&mut ctx, &verts);
+        ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+        ctx.enable_vertex_attrib_array(0);
+        let ibo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ibo);
+        let indices: Vec<u32> = (0..36).map(|i| (i % 4) as u32).collect();
+        upload_short_indices(&mut ctx, &indices);
+        ctx.viewport(0, 0, 8, 8);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let first_gen = ctx.dedup_gen;
+        assert!(ctx.dedup_cache_valid, "dense dedup input must be cached");
+        assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![255, 0, 0, 255]);
+        ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+        assert_eq!(ctx.dedup_gen, first_gen, "repeat indices must reuse the cached remap");
+        let changed: Vec<u32> = (0..36).map(|i| ((i + 1) % 4) as u32).collect();
+        let bytes: Vec<u8> =
+            changed.iter().flat_map(|index| (*index as u16).to_le_bytes()).collect();
+        ctx.buffer_sub_data(constants::ELEMENT_ARRAY_BUFFER, 0, &bytes);
+        ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_ne!(ctx.dedup_gen, first_gen, "changed indices must rebuild the remap");
+    }
+
+    /// Repeated textured draws resolve the current texture binding on each draw.
+    #[test]
+    fn repeated_textured_draws_use_current_bound_textures() {
+        let mut ctx = context(GlApi::WebGl2);
+        let prog = link(
+            &mut ctx,
+            "precision highp float;\nattribute vec2 a_pos;\nvarying vec2 v_uv;\n\
+             void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
+            "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_tex;\n\
+             void main(){gl_FragColor=texture2D(u_tex,v_uv);}",
+        );
+        ctx.use_program(prog);
+        covering_triangle(&mut ctx);
+        ctx.viewport(0, 0, 8, 8);
+        let location = ctx.get_uniform_location(prog, "u_tex");
+        ctx.active_texture(constants::TEXTURE0);
+        ctx.uniform1i(location, 0);
+        let red = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, red);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&[255u8, 0, 0, 255].repeat(4)),
+        );
+        let blue = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, blue);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&[0u8, 0, 255, 255].repeat(4)),
+        );
+        ctx.bind_texture(constants::TEXTURE_2D, red);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
+        ctx.bind_texture(constants::TEXTURE_2D, blue);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_eq!(center_pixel(&mut ctx), [0, 0, 255, 255]);
     }
 
 }
