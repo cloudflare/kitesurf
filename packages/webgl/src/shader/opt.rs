@@ -4738,6 +4738,47 @@ fn eliminate_dead_stores(ops: Vec<Op>, num_regs: usize, scratch: &mut Scratch) -
     retain_ops(ops, leader.as_slice())
 }
 
+/// Drops unmasked pure ops in a straight-line stream whose written registers are never read
+/// afterwards. Branch-free shaders have no cross-block live-out, so one backward sweep over the
+/// stream proves each write dead; a conservative global liveness keeps any writer of a register
+/// that is live anywhere, which leaves dead writes into reused registers behind.
+#[inline(never)]
+fn eliminate_dead_writes(ops: Vec<Op>, num_regs: usize) -> Vec<Op> {
+    if ops.is_empty() || ops.iter().any(|op| op.is_control() && !matches!(op, Op::ReturnVec4 { .. })) {
+        return ops;
+    }
+    let mut live = vec![false; num_regs];
+    let mut keep = vec![true; ops.len()];
+    let mut writes = Vec::new();
+    for i in (0..ops.len()).rev() {
+        let op = ops[i];
+        let root = op.is_root() || op.is_writing_root();
+        writes.clear();
+        op.collect_writes(&mut writes);
+        let all_lanes = op.writes_all_lanes();
+        if !root
+            && all_lanes
+            && !writes.is_empty()
+            && !matches!(op, Op::UniformSpan { .. })
+            && writes.iter().all(|&r| !live.get(r as usize).copied().unwrap_or(true))
+        {
+            keep[i] = false;
+            continue;
+        }
+        if all_lanes {
+            op.mark_writes_into(&mut live, false);
+        } else {
+            // A masked write keeps inactive lanes, so the old destination stays live.
+            op.mark_writes_into(&mut live, true);
+        }
+        op.mark_reads_into(&mut live, true);
+    }
+    if keep.iter().all(|&k| k) {
+        return ops;
+    }
+    retain_ops(ops, &keep)
+}
+
 /// Drops a vertex `StoreOutput` that a later store to the same slot in the same straight-line
 /// block overwrites unconditionally. Fragment stores are lane-masked, so an inactive lane would
 /// keep the earlier value; only the vertex stage can retire one. Control ops end a block, so a
@@ -6612,8 +6653,8 @@ impl SmallRegs {
 
 /// Moves compatible scalar ops next to each other inside `lo..hi` so `vectorize_runs` can pack
 /// them. Each candidate is only moved past ops with no dependency, and only when the resulting
-/// run actually coalesces.
-fn cluster_block(ops: &mut [Op], lo: usize, hi: usize, window: usize) {
+/// run actually coalesces into a form `accept` admits.
+fn cluster_block(ops: &mut [Op], lo: usize, hi: usize, window: usize, accept: fn(&Op) -> bool) {
     let mut i = lo;
     while i < hi {
         let (Some(key), Some(base)) = (vector_key(&ops[i]), vector_dst(&ops[i])) else {
@@ -6634,9 +6675,9 @@ fn cluster_block(ops: &mut [Op], lo: usize, hi: usize, window: usize) {
                 }
                 ops[end..=j].rotate_right(1);
                 let width = end + 1 - i;
-                if try_vectorize(&ops[i..end + 1]).is_some()
+                if try_vectorize(&ops[i..end + 1]).is_some_and(|op| accept(&op))
                     || vectorize_shared_mul_add(&ops[i..end + 1], width as u8, width as u16)
-                        .is_some()
+                        .is_some_and(|[first, second]| accept(&first) && accept(&second))
                 {
                     next = Some(end + 1);
                     break;
@@ -6661,27 +6702,32 @@ fn cluster_for_vectorization(ops: &[Op]) -> Vec<Op> {
 }
 
 #[inline(never)]
-fn cluster_for_vectorization_owned(mut ops: Vec<Op>) -> Vec<Op> {
+fn cluster_for_vectorization_owned(ops: Vec<Op>) -> Vec<Op> {
+    cluster_for_vectorization_filtered_owned(ops, |_| true)
+}
+
+#[inline(never)]
+fn cluster_for_vectorization_filtered_owned(mut ops: Vec<Op>, accept: fn(&Op) -> bool) -> Vec<Op> {
     const WINDOW: usize = 24;
     let has_jumps = ops.iter().any(|op| op.jump_target().is_some());
     let targets = if has_jumps { collect_jump_targets(&ops) } else { Vec::new() };
     let mut start = 0usize;
     for i in 0..ops.len() {
         if has_jumps && targets[i] && i > start {
-            cluster_block(&mut ops, start, i, WINDOW);
+            cluster_block(&mut ops, start, i, WINDOW, accept);
             start = i;
         }
         if is_reorder_barrier(&ops[i]) {
             let end = i + 1;
             if end > start {
-                cluster_block(&mut ops, start, end, WINDOW);
+                cluster_block(&mut ops, start, end, WINDOW, accept);
             }
             start = end;
         }
     }
     if start < ops.len() {
         let end = ops.len();
-        cluster_block(&mut ops, start, end, WINDOW);
+        cluster_block(&mut ops, start, end, WINDOW, accept);
     }
     ops
 }
@@ -6694,7 +6740,12 @@ fn vectorize_runs(ops: &[Op]) -> Vec<Op> {
 }
 
 #[inline(never)]
-fn vectorize_runs_owned(mut ops: Vec<Op>) -> Vec<Op> {
+fn vectorize_runs_owned(ops: Vec<Op>) -> Vec<Op> {
+    vectorize_runs_filtered_owned(ops, |_| true)
+}
+
+#[inline(never)]
+fn vectorize_runs_filtered_owned(mut ops: Vec<Op>, accept: fn(&Op) -> bool) -> Vec<Op> {
     let len = ops.len();
     let has_jumps = ops.iter().any(|op| op.jump_target().is_some());
     let targets = if has_jumps { collect_jump_targets(&ops) } else { Vec::new() };
@@ -6709,12 +6760,13 @@ fn vectorize_runs_owned(mut ops: Vec<Op>) -> Vec<Op> {
         for width in [4usize, 3, 2] {
             let end = j + width;
             if end <= len && (!has_jumps || !targets[j + 1..end].contains(&true)) {
-                if let Some(fused) = try_vectorize(&ops[j..end]) {
+                if let Some(fused) = try_vectorize(&ops[j..end]).filter(|op| accept(op)) {
                     matched = Some((end, fused, None));
                     break;
                 }
                 if let Some([first, second]) =
                     vectorize_shared_mul_add(&ops[j..end], width as u8, width as u16)
+                        .filter(|[first, second]| accept(first) && accept(second))
                 {
                     matched = Some((end, first, Some(second)));
                     break;
@@ -6747,6 +6799,32 @@ fn vectorize_runs_owned(mut ops: Vec<Op>) -> Vec<Op> {
         remap_targets(&mut ops, &remap);
     }
     ops
+}
+
+/// Vector forms the packed VM, tape, and vertex fast plan all evaluate: setup ops may be inlined
+/// into a micro tape, whose encoder rejects other vector shapes and would drop the tape.
+fn setup_vector_ok(op: &Op) -> bool {
+    match *op {
+        Op::VecMov { .. } | Op::VecFmadd { .. } | Op::VecFmaddS { .. } => true,
+        Op::VecBin { op, .. } => matches!(op, VecBinOp::Add | VecBinOp::Sub | VecBinOp::Mul),
+        Op::VecBinS { op, .. } => {
+            matches!(op, VecBinOp::Add | VecBinOp::Sub | VecBinOp::SubR | VecBinOp::Mul)
+        }
+        _ => false,
+    }
+}
+
+/// Packs runs of uniform-only scalar setup ops into the vector forms the tape encodes, so a
+/// draw-level uniform expression like `u_color * u_opacity` runs as one vector multiply per batch
+/// instead of one op per lane.
+#[inline(never)]
+fn vectorize_setup_ops(shader: &mut CompiledShader) {
+    if shader.setup_ops.len() < 2 {
+        return;
+    }
+    let ops = std::mem::take(&mut shader.setup_ops);
+    let clustered = cluster_for_vectorization_filtered_owned(ops, setup_vector_ok);
+    shader.setup_ops = vectorize_runs_filtered_owned(clustered, setup_vector_ok);
 }
 
 /// True when lane `k` of the chain multiplies the same two contiguous vec3 ranges as `Dot3`
@@ -7621,8 +7699,23 @@ pub fn classify_trivial(shader: &mut CompiledShader) {
     let mut samples = 0usize;
     for op in shader.setup_ops.iter().chain(shader.ops.iter()) {
         match *op {
+            Op::UniformSpan { .. } => {}
             Op::LoadInput { dst, slot } => {
                 if !store_scalar(&mut src, dst, ScalarSrc::Input(slot)) {
+                    return;
+                }
+            }
+            Op::VecLoadInput { dst, slot, count } => {
+                for c in 0..count as u16 {
+                    let value = ScalarSrc::Input(slot.wrapping_add(c));
+                    if !store_scalar(&mut src, dst.wrapping_add(c), value) {
+                        return;
+                    }
+                }
+            }
+            Op::LoadConst { dst, idx } => {
+                let Some(&bits) = shader.const_pool.get(idx as usize) else { return };
+                if !store_scalar(&mut src, dst, ScalarSrc::Const(bits)) {
                     return;
                 }
             }
@@ -7657,6 +7750,17 @@ pub fn classify_trivial(shader: &mut CompiledShader) {
                     return;
                 }
                 *slot = Some(from);
+            }
+            Op::VecStoreOutput { slot, src: from, count } => {
+                for c in 0..count as u16 {
+                    let Some(slot) = stores.get_mut(slot.wrapping_add(c) as usize) else {
+                        return;
+                    };
+                    if slot.is_some() {
+                        return;
+                    }
+                    *slot = Some(from.wrapping_add(c));
+                }
             }
             Op::ReturnVec4 { src: base } => {
                 for (c, slot) in stores.iter_mut().enumerate() {
@@ -7799,6 +7903,8 @@ struct ConstFold {
     neg_of: Vec<RelSlot>,
     /// Registers holding an `Abs` result in the current block.
     abs_set: Vec<u32>,
+    /// Registers holding an integral result of a rounding op in the current block.
+    integral_set: Vec<u32>,
     /// Registers holding the `Sqrt` of another register in the current block.
     sqrt_of: Vec<RelSlot>,
     /// Registers holding `Min`/`Max` of two registers in the current block.
@@ -7843,6 +7949,8 @@ impl ConstFold {
         reset_rel_slots(&mut self.neg_of, table_len);
         self.abs_set.clear();
         self.abs_set.resize(table_len, 0);
+        self.integral_set.clear();
+        self.integral_set.resize(table_len, 0);
         reset_rel_slots(&mut self.sqrt_of, table_len);
         reset_rel_slots(&mut self.min_of, table_len);
         reset_rel_slots(&mut self.max_of, table_len);
@@ -7858,6 +7966,7 @@ impl ConstFold {
             self.ver.resize(len, 0);
             extend_rel_slots(&mut self.neg_of, len);
             self.abs_set.resize(len, 0);
+            self.integral_set.resize(len, 0);
             extend_rel_slots(&mut self.sqrt_of, len);
             extend_rel_slots(&mut self.min_of, len);
             extend_rel_slots(&mut self.max_of, len);
@@ -7872,6 +7981,7 @@ impl ConstFold {
         if self.epoch == u32::MAX {
             self.neg_of.fill(RelSlot::EMPTY);
             self.abs_set.fill(0);
+            self.integral_set.fill(0);
             self.sqrt_of.fill(RelSlot::EMPTY);
             self.min_of.fill(RelSlot::EMPTY);
             self.max_of.fill(RelSlot::EMPTY);
@@ -7966,6 +8076,15 @@ impl ConstFold {
     fn unary(&mut self, dst: u16, src: u16, f: impl Fn(f32) -> f32) -> Option<Op> {
         let x = self.finite(src)?;
         self.fold(dst, f(x))
+    }
+
+    /// Folds a rounding op whose source already holds an integral result; rounding is the
+    /// identity on integral floats, including `-0.0`, infinities, and NaNs.
+    fn rounding(&mut self, dst: u16, src: u16, f: impl Fn(f32) -> f32) -> Option<Op> {
+        if self.integral_set.get(src as usize).copied() == Some(self.epoch) {
+            return Some(Op::Mov { dst, src });
+        }
+        self.unary(dst, src, f)
     }
 
     fn binary(&mut self, dst: u16, a: u16, b: u16, f: impl Fn(f32, f32) -> f32) -> Option<Op> {
@@ -8184,10 +8303,10 @@ impl ConstFold {
                 }
                 self.unary(dst, src, f32::abs)
             }
-            Op::Floor { dst, src } => self.unary(dst, src, f32::floor),
+            Op::Floor { dst, src } => self.rounding(dst, src, f32::floor),
             Op::Fract { dst, src } => self.unary(dst, src, |x: f32| x - x.floor()),
-            Op::Ceil { dst, src } => self.unary(dst, src, f32::ceil),
-            Op::Trunc { dst, src } => self.unary(dst, src, f32::trunc),
+            Op::Ceil { dst, src } => self.rounding(dst, src, f32::ceil),
+            Op::Trunc { dst, src } => self.rounding(dst, src, f32::trunc),
             Op::Sign { dst, src } => self.unary(dst, src, |x: f32| {
                 if x > 0.0 {
                     1.0
@@ -8235,6 +8354,7 @@ impl ConstFold {
         self.min_of[i].epoch = 0;
         self.max_of[i].epoch = 0;
         self.abs_set[i] = 0;
+        self.integral_set[i] = 0;
         self.ver[i] += 1;
         let value = match mov {
             Some((dst, src)) if dst == r => self.known.get(src),
@@ -8274,6 +8394,19 @@ impl ConstFold {
             Op::Abs { dst, .. } => {
                 self.ensure(dst);
                 self.abs_set[dst as usize] = self.epoch;
+            }
+            Op::Floor { dst, .. }
+            | Op::Ceil { dst, .. }
+            | Op::Trunc { dst, .. }
+            | Op::Round { dst, .. } => {
+                self.ensure(dst);
+                self.integral_set[dst as usize] = self.epoch;
+            }
+            Op::Mov { dst, src }
+                if self.integral_set.get(src as usize).copied() == Some(self.epoch) =>
+            {
+                self.ensure(dst);
+                self.integral_set[dst as usize] = self.epoch;
             }
             Op::Sqrt { dst, src } if dst != src => {
                 let ver_a = self.version(src);
@@ -10726,6 +10859,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
 
     // 6. Draw-level setup deduplication, dead constant pruning, allocation, then one final proof.
     optimize_setup_ops(&mut shader, &mut scratch);
+    vectorize_setup_ops(&mut shader);
     canonicalize_constant_tuples(&mut shader, &mut scratch);
     eliminate_dead_setup_ops(&mut shader, &mut scratch);
     fold_constants(&mut shader, &mut scratch);
@@ -10766,6 +10900,9 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     let clustered = cluster_for_vectorization_owned(std::mem::take(&mut shader.ops));
     shader.ops = vectorize_runs_owned(clustered);
     fuse_vec_fmsub(&mut shader);
+    // Dead writes into reused registers block copy-chain coalescing below; a straight-line
+    // backward sweep removes them first.
+    shader.ops = eliminate_dead_writes(std::mem::take(&mut shader.ops), shader.num_regs);
     // Copies that survived propagation because their sources were not contiguous become the
     // producers' destinations here, which also hands `fuse_dot3` contiguous operand ranges.
     for _ in 0..4 {
@@ -10803,6 +10940,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     }
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
     shader.ops = eliminate_dead_stores(std::mem::take(&mut shader.ops), shader.num_regs, &mut scratch);
+    shader.ops = eliminate_dead_writes(std::mem::take(&mut shader.ops), shader.num_regs);
     emit_uniform_spans(&mut shader, &mut scratch);
     verify(&shader)?;
     let loaded = loaded_builtin_mask(&shader.setup_ops) | loaded_builtin_mask(&shader.ops);
@@ -17404,6 +17542,295 @@ void main(){
         }
     }
 
+    fn compiled_stage(src: &str, stage: ShaderStage) -> CompiledShader {
+        let raw = crate::shader::glsl::compile_stage(src, stage, GlApi::WebGl2).expect("compiles");
+        optimize_and_verify(raw).expect("optimizes")
+    }
+
+    #[test]
+    fn real_site_shaders_leave_no_redundant_ops() {
+        const MAPLIBRE_FS: &str = r#"#version 300 es
+precision highp float;
+layout(std140) uniform ProjectionUBO {
+  mat4 u_projection_matrix;
+  vec4 u_projection_params;
+};
+layout(std140) uniform FrameUBO {
+  vec4 u_framebuffer_size;
+  vec4 u_frame_tint;
+};
+uniform vec4 u_color;
+uniform float u_opacity;
+out vec4 fragColor;
+void main() {
+  fragColor = u_color * u_opacity;
+}
+"#;
+        let raw = crate::shader::glsl::compile_stage(MAPLIBRE_FS, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("maplibre fill compiles");
+        let offset = |name: &str| {
+            raw.reflection
+                .uniforms
+                .iter()
+                .find(|u| u.name == name)
+                .unwrap_or_else(|| panic!("{name} uniform"))
+                .offset as usize
+        };
+        let (color, opacity) = (offset("u_color"), offset("u_opacity"));
+        let mut uniforms = vec![0.0f32; raw.reflection.uniform_f32_count as usize];
+        uniforms[color..color + 4].copy_from_slice(&[0.2, 0.4, 0.6, 1.0]);
+        for value in [0.0f32, 0.5, 0.85, 1.0, -0.5, f32::NAN] {
+            uniforms[opacity] = value;
+            let optimized = differential(raw.clone(), &uniforms, &[], Lane16::all_ones(), None);
+            assert!(
+                matches!(
+                    optimized.setup_ops.as_slice(),
+                    [Op::VecBinS { op: VecBinOp::Mul, count: 4, .. }]
+                ),
+                "uniform multiply should pack into one vector setup op: {:?}",
+                optimized.setup_ops
+            );
+            assert!(
+                matches!(optimized.ops.as_slice(), [Op::ReturnVec4 { .. }]),
+                "the body should only return the setup color: {:?}",
+                optimized.ops
+            );
+            // `TrivialFragment` has no uniform-expression variant: `UniformColor` reads raw
+            // `fs_uniforms` slots, so classifying this as a uniform color would ignore `u_opacity`.
+            assert_eq!(optimized.reflection.trivial, None);
+        }
+
+        const BLOOM_BLUR_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+out vec4 fragColor;
+void main() {
+  vec3 sum = texture(uTex, vUv).rgb * 0.1346;
+  sum += (texture(uTex, vUv + uDir * 1.0).rgb + texture(uTex, vUv - uDir * 1.0).rgb) * 0.1273;
+  sum += (texture(uTex, vUv + uDir * 2.0).rgb + texture(uTex, vUv - uDir * 2.0).rgb) * 0.1078;
+  sum += (texture(uTex, vUv + uDir * 3.0).rgb + texture(uTex, vUv - uDir * 3.0).rgb) * 0.0816;
+  sum += (texture(uTex, vUv + uDir * 4.0).rgb + texture(uTex, vUv - uDir * 4.0).rgb) * 0.0553;
+  sum += (texture(uTex, vUv + uDir * 5.0).rgb + texture(uTex, vUv - uDir * 5.0).rgb) * 0.0336;
+  sum += (texture(uTex, vUv + uDir * 6.0).rgb + texture(uTex, vUv - uDir * 6.0).rgb) * 0.0182;
+  sum += (texture(uTex, vUv + uDir * 7.0).rgb + texture(uTex, vUv - uDir * 7.0).rgb) * 0.0088;
+  fragColor = vec4(sum, 1.0);
+}
+"#;
+        let bloom = compiled_stage(BLOOM_BLUR_FS, ShaderStage::Fragment);
+        assert!(
+            bloom.ops.iter().all(|op| !matches!(
+                op,
+                Op::Mov { .. } | Op::VecMov { .. } | Op::MaskedMov { .. } | Op::VecMaskedMov { .. }
+            )),
+            "no copies should survive in the blur body: {:?}",
+            bloom.ops
+        );
+        assert!(
+            bloom.setup_ops.iter().all(|op| !matches!(op, Op::Mul { .. })),
+            "the tap-direction multiplies should pack into vector setup ops: {:?}",
+            bloom.setup_ops
+        );
+
+        const SKIN_DEPTH_VS: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aBoneIds;
+layout(location = 3) in vec4 aWeights;
+uniform sampler2D uBoneTexture;
+uniform mat4 uLightViewProj;
+uniform mat4 uModel;
+out vec2 vUv;
+mat4 getBoneMatrix(float index) {
+  ivec2 size = textureSize(uBoneTexture, 0);
+  int j = int(floor(index + 0.5)) * 4;
+  int x = int(mod(float(j), float(size.x)));
+  int y = j / size.x;
+  vec4 v0 = texelFetch(uBoneTexture, ivec2(x, y), 0);
+  vec4 v1 = texelFetch(uBoneTexture, ivec2(x + 1, y), 0);
+  vec4 v2 = texelFetch(uBoneTexture, ivec2(x + 2, y), 0);
+  vec4 v3 = texelFetch(uBoneTexture, ivec2(x + 3, y), 0);
+  return mat4(v0, v1, v2, v3);
+}
+void main() {
+  mat4 b0 = getBoneMatrix(aBoneIds.x);
+  mat4 b1 = getBoneMatrix(aBoneIds.y);
+  mat4 b2 = getBoneMatrix(aBoneIds.z);
+  mat4 b3 = getBoneMatrix(aBoneIds.w);
+  vec4 p = b0 * vec4(aPos, 1.0) * aWeights.x
+         + b1 * vec4(aPos, 1.0) * aWeights.y
+         + b2 * vec4(aPos, 1.0) * aWeights.z
+         + b3 * vec4(aPos, 1.0) * aWeights.w;
+  vUv = aPos.xy * 0.5 + 0.5;
+  gl_Position = uLightViewProj * uModel * p;
+}
+"#;
+        let depth = compiled_stage(SKIN_DEPTH_VS, ShaderStage::Vertex);
+        assert_eq!(
+            depth.ops.iter().filter(|op| matches!(op, Op::Trunc { .. })).count(),
+            8,
+            "each bone keeps only the mod/div truncations: {:?}",
+            depth.ops
+        );
+        assert!(
+            depth.setup_ops.iter().all(|op| matches!(
+                op,
+                Op::VecBinS { .. } | Op::VecFmaddS { .. } | Op::VecFmadd { .. }
+            )),
+            "the hoisted matrix product should vectorize: {:?}",
+            depth.setup_ops
+        );
+
+        const SKIN_CHAR_VS: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec4 aBoneIds;
+layout(location = 3) in vec4 aWeights;
+uniform sampler2D uBoneTexture;
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+uniform mat4 uLightViewProj;
+out vec3 vNormal;
+out vec3 vWorld;
+out vec4 vShadowCoord;
+mat4 getBoneMatrix(float index) {
+  ivec2 size = textureSize(uBoneTexture, 0);
+  int j = int(floor(index + 0.5)) * 4;
+  int x = int(mod(float(j), float(size.x)));
+  int y = j / size.x;
+  vec4 v0 = texelFetch(uBoneTexture, ivec2(x, y), 0);
+  vec4 v1 = texelFetch(uBoneTexture, ivec2(x + 1, y), 0);
+  vec4 v2 = texelFetch(uBoneTexture, ivec2(x + 2, y), 0);
+  vec4 v3 = texelFetch(uBoneTexture, ivec2(x + 3, y), 0);
+  return mat4(v0, v1, v2, v3);
+}
+void main() {
+  mat4 b0 = getBoneMatrix(aBoneIds.x);
+  mat4 b1 = getBoneMatrix(aBoneIds.y);
+  mat4 b2 = getBoneMatrix(aBoneIds.z);
+  mat4 b3 = getBoneMatrix(aBoneIds.w);
+  vec4 p = b0 * vec4(aPos, 1.0) * aWeights.x
+         + b1 * vec4(aPos, 1.0) * aWeights.y
+         + b2 * vec4(aPos, 1.0) * aWeights.z
+         + b3 * vec4(aPos, 1.0) * aWeights.w;
+  vec4 n = b0 * vec4(aNormal, 0.0) * aWeights.x
+         + b1 * vec4(aNormal, 0.0) * aWeights.y
+         + b2 * vec4(aNormal, 0.0) * aWeights.z
+         + b3 * vec4(aNormal, 0.0) * aWeights.w;
+  vec4 world = uModel * p;
+  vNormal = (uModel * vec4(n.xyz, 0.0)).xyz;
+  vWorld = world.xyz;
+  vShadowCoord = uLightViewProj * world;
+  gl_Position = uViewProj * world;
+}
+"#;
+        let character = compiled_stage(SKIN_CHAR_VS, ShaderStage::Vertex);
+        assert_eq!(
+            character.ops.iter().filter(|op| matches!(op, Op::Trunc { .. })).count(),
+            8,
+            "each bone keeps only the mod/div truncations: {:?}",
+            character.ops
+        );
+
+        const OCEAN_SKY_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vColor;
+out vec4 fragColor;
+void main() {
+  fragColor = vec4(vColor, 1.0);
+}
+"#;
+        let sky = compiled_stage(OCEAN_SKY_FS, ShaderStage::Fragment);
+        assert_eq!(sky.reflection.trivial, None, "vec3 varying plus constant alpha");
+
+        const OCEAN_WATER_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vNormal;
+in vec3 vView;
+uniform vec3 uSunDir;
+out vec4 fragColor;
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 V = vView;
+  float ndv = max(dot(N, V), 0.0);
+  float f = 1.0 - ndv;
+  float fresnel = 0.02 + 0.98 * f * f * f * f * f;
+  vec3 R = reflect(-V, N);
+  float sunDot = max(dot(R, uSunDir), 0.0);
+  vec3 skyRefl = mix(
+    vec3(0.06, 0.14, 0.30),
+    vec3(0.52, 0.70, 0.95),
+    clamp(R.y * 0.5 + 0.5, 0.0, 1.0)
+  );
+  skyRefl += vec3(1.0, 0.85, 0.65) * sunDot * sunDot * sunDot * sunDot;
+  vec3 col = mix(vec3(0.01, 0.05, 0.09), skyRefl * 1.4, fresnel);
+  vec3 H = normalize(uSunDir + V);
+  float sp = max(dot(N, H), 0.0);
+  sp = sp * sp;
+  sp = sp * sp;
+  sp = sp * sp;
+  sp = sp * sp;
+  col += vec3(1.0, 0.9, 0.75) * sp * 2.0;
+  fragColor = vec4(col, 1.0);
+}
+"#;
+        let raw = crate::shader::glsl::compile_stage(OCEAN_WATER_FS, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("ocean water compiles");
+        let sun = raw.reflection.uniforms.iter().find(|u| u.name == "uSunDir").expect("uSunDir").offset as usize;
+        let mut uniforms = vec![0.0f32; raw.reflection.uniform_f32_count as usize];
+        uniforms[sun..sun + 3].copy_from_slice(&[0.4, 0.8, 0.2]);
+        let inputs: Vec<Lane16> =
+            (0..6).map(|s| lanes(|i| i as f32 * 0.01 + s as f32 * 0.1)).collect();
+        // `fuse_mix_clamp` lowers `mix` to `a + (b - a) * t` (and FMA fusion rounds once), so
+        // compare with the same ULP tolerance the other fused shaders use.
+        let water = differential(raw, &uniforms, &inputs, Lane16::all_ones(), Some(1e-5));
+        assert!(
+            water.ops.iter().all(|op| !matches!(
+                op,
+                Op::Mov { .. } | Op::VecMov { .. } | Op::MaskedMov { .. } | Op::VecMaskedMov { .. }
+            )),
+            "no copies should survive in the water body: {:?}",
+            water.ops
+        );
+
+        const OCEAN_WATER_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform vec3 uEye;
+uniform float uTime;
+out vec3 vNormal;
+out vec3 vView;
+float waveHeight(vec2 p) {
+  float h = 0.22 * sin(p.x * 0.8 + uTime * 0.7);
+  h += 0.14 * sin(p.y * 1.1 - uTime * 0.5 + p.x * 0.3);
+  h += 0.08 * sin((p.x + p.y) * 1.9 + uTime * 1.1);
+  h += 0.04 * cos(p.x * 2.7 - p.y * 2.1 + uTime * 0.9);
+  return h;
+}
+void main() {
+  vec2 xz = vec2(aPos.x * 12.0, aPos.y * 14.0 - 8.0);
+  float h = waveHeight(xz);
+  float e = 0.05;
+  float hx = waveHeight(xz + vec2(e, 0.0));
+  float hz = waveHeight(xz + vec2(0.0, e));
+  vNormal = normalize(vec3(-(hx - h) / e, 1.0, -(hz - h) / e));
+  vec3 world = vec3(xz.x, h, xz.y);
+  vView = normalize(uEye - world);
+  gl_Position = uViewProj * vec4(world, 1.0);
+}
+"#;
+        let water_vs = compiled_stage(OCEAN_WATER_VS, ShaderStage::Vertex);
+        assert!(water_vs.num_regs < 64, "{} registers", water_vs.num_regs);
+    }
+
     #[test]
     fn specializing_no_uniform_matches_the_plain_optimizer() {
         let raw = fog_fragment();
@@ -17424,5 +17851,314 @@ void main(){
                 }
             }
         }
+    }
+
+    const UBO_PRELUDE: &str = r#"#version 300 es
+precision highp float;
+layout(std140) uniform ProjectionUBO {
+  mat4 u_projection_matrix;
+  mat4 u_projection_fallback_matrix;
+  vec4 u_projection_tile_mercator_coords;
+  vec4 u_projection_clipping_plane;
+  vec4 u_projection_tile_origin;
+  vec2 u_projection_tile_origin_position;
+  float u_projection_transition;
+  int u_projection_clip_antimeridian;
+};
+layout(std140) uniform FrameUBO {
+  vec2 u_units_to_pixels;
+  vec2 u_world_size;
+  float u_camera_to_center_distance;
+  float u_symbol_fade_change;
+  float u_aspect_ratio;
+  float u_device_pixel_ratio;
+  vec2 u_viewport_size;
+  vec2 u_pixel_extrude_scale;
+  float u_pitch;
+};
+"#;
+
+    #[test]
+    fn uniform_only_fragment_shaders_with_unused_ubos_classify() {
+        let source = format!(
+            "{UBO_PRELUDE}uniform vec4 u_color;\nuniform float u_opacity;\nout vec4 fragColor;\nvoid main() {{ fragColor = u_color; }}\n"
+        );
+        let raw = crate::shader::glsl::compile_stage(&source, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("uniform copy compiles");
+        let slot = raw
+            .reflection
+            .uniforms
+            .iter()
+            .find(|u| u.name == "u_color")
+            .expect("u_color")
+            .offset;
+        assert!(slot >= 64, "u_color should sit past the six-bit field, got {slot}");
+        let optimized = differential(raw.clone(), &[], &[], Lane16::all_ones(), None);
+        assert_eq!(
+            optimized.reflection.trivial,
+            Some(TrivialFragment::UniformColor { uniform_offset: slot })
+        );
+
+        // A literal identity multiply folds away, leaving the uniform copy to classify.
+        let identity = source.replace("fragColor = u_color;", "fragColor = u_color * 1.0;");
+        let raw = crate::shader::glsl::compile_stage(&identity, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("identity multiply compiles");
+        let optimized = optimize_and_verify(raw).expect("identity optimizes");
+        assert_eq!(
+            optimized.reflection.trivial,
+            Some(TrivialFragment::UniformColor { uniform_offset: slot })
+        );
+
+        // A uniform expression is not a raw uniform copy: `UniformColor` would ignore opacity.
+        let multiply = source.replace("fragColor = u_color;", "fragColor = u_color * u_opacity;");
+        let raw = crate::shader::glsl::compile_stage(&multiply, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("uniform multiply compiles");
+        let optimized = optimize_and_verify(raw).expect("uniform multiply optimizes");
+        assert_eq!(optimized.reflection.trivial, None);
+
+        // Varying and sampler inputs stay on their own patterns, never a uniform color.
+        let varying = format!(
+            "{UBO_PRELUDE}uniform vec4 u_color;\nin vec4 v_tint;\nout vec4 fragColor;\nvoid main() {{ fragColor = u_color * v_tint; }}\n"
+        );
+        let raw = crate::shader::glsl::compile_stage(&varying, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("varying multiply compiles");
+        let optimized = optimize_and_verify(raw).expect("varying multiply optimizes");
+        assert_eq!(optimized.reflection.trivial, None);
+
+        let sampled = format!(
+            "{UBO_PRELUDE}uniform vec4 u_color;\nuniform sampler2D u_tex;\nin vec2 v_uv;\nout vec4 fragColor;\nvoid main() {{ fragColor = texture(u_tex, v_uv) * u_color; }}\n"
+        );
+        let raw = crate::shader::glsl::compile_stage(&sampled, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("tinted sample compiles");
+        let optimized = optimize_and_verify(raw).expect("tinted sample optimizes");
+        assert_eq!(optimized.reflection.trivial, None);
+    }
+
+    #[test]
+    fn maplibre_fill_packs_its_uniform_multiply_and_stays_a_micro_tape() {
+        const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+uniform mat4 u_matrix;
+void main() { gl_Position = u_matrix * vec4(aPos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"#version 300 es
+precision highp float;
+layout(std140) uniform ProjectionUBO {
+  mat4 u_projection_matrix;
+  vec4 u_projection_params;
+};
+layout(std140) uniform FrameUBO {
+  vec4 u_framebuffer_size;
+  vec4 u_frame_tint;
+};
+uniform vec4 u_color;
+uniform float u_opacity;
+out vec4 fragColor;
+void main() { fragColor = u_color * u_opacity; }
+"#;
+        let prog = crate::shader::compile_and_link(VS, FS, GlApi::WebGl2, &[]).expect("links");
+        assert!(matches!(
+            prog.fs.setup_ops.as_slice(),
+            [Op::VecBinS { op: VecBinOp::Mul, count: 4, .. }]
+        ));
+        assert!(matches!(prog.fs.ops.as_slice(), [Op::ReturnVec4 { .. }]));
+        assert!(
+            matches!(
+                crate::raster::recognize_fast_kernel(&prog, true, true),
+                Some(crate::raster::NativeFragKernel::Micro(_))
+            ),
+            "vectorized setup ops must keep the fill on the micro-tape path"
+        );
+    }
+
+    #[test]
+    fn setup_vectorization_skips_forms_the_tape_cannot_encode() {
+        const FS: &str = r#"#version 300 es
+precision highp float;
+uniform vec4 u_a;
+uniform vec4 u_b;
+out vec4 fragColor;
+void main() { fragColor = min(u_a, u_b); }
+"#;
+        let raw = crate::shader::glsl::compile_stage(FS, ShaderStage::Fragment, GlApi::WebGl2)
+            .expect("min compiles");
+        let optimized = optimize_and_verify(raw).expect("min optimizes");
+        assert_eq!(optimized.setup_ops.len(), 4, "{:?}", optimized.setup_ops);
+        assert!(
+            optimized.setup_ops.iter().all(|op| matches!(op, Op::Min { .. })),
+            "a vector min has no tape encoding and must stay scalar: {:?}",
+            optimized.setup_ops
+        );
+    }
+
+    #[test]
+    fn rounding_an_integral_result_folds_bit_exactly() {
+        let mut body = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Floor { dst: 1, src: 0 },
+            Op::Trunc { dst: 2, src: 1 },
+            Op::Ceil { dst: 3, src: 2 },
+            Op::Mov { dst: 4, src: 3 },
+            Op::Mov { dst: 5, src: 3 },
+            Op::Mov { dst: 6, src: 3 },
+            Op::Mov { dst: 7, src: 3 },
+        ];
+        body.extend(stores(4));
+        let patterns: [u32; 16] = [
+            0x7fc0_0000,
+            0x7f80_0001,
+            0xffc0_0001,
+            0x8000_0000,
+            0,
+            0x3f00_0000,
+            0xbf00_0000,
+            0x7f80_0000,
+            0xff80_0000,
+            0x3fc0_0000,
+            0xbfc0_0000,
+            0x4b00_0000,
+            0xcb00_0000,
+            0x0000_0001,
+            0x3e80_0000,
+            0xbe80_0000,
+        ];
+        let input = Lane16::from_array(core::array::from_fn(|i| f32::from_bits(patterns[i])));
+        let optimized = differential(frag(body, 8, Vec::new(), Vec::new()), &[], &[input], Lane16::all_ones(), None);
+        assert!(
+            optimized.ops.iter().all(|op| !matches!(op, Op::Trunc { .. } | Op::Ceil { .. })),
+            "rounding an integral result should fold: {:?}",
+            optimized.ops
+        );
+
+        // Negative control: truncating a raw input is not integral and must remain.
+        let mut body = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Trunc { dst: 1, src: 0 },
+            Op::Mov { dst: 2, src: 1 },
+            Op::Mov { dst: 3, src: 1 },
+            Op::Mov { dst: 4, src: 1 },
+            Op::Mov { dst: 5, src: 1 },
+        ];
+        body.extend(stores(2));
+        let optimized = differential(frag(body, 6, Vec::new(), Vec::new()), &[], &[input], Lane16::all_ones(), None);
+        assert!(
+            optimized.ops.iter().any(|op| matches!(op, Op::Trunc { .. })),
+            "truncating a non-integral input must stay: {:?}",
+            optimized.ops
+        );
+    }
+
+    #[test]
+    fn dead_write_sweep_drops_unread_writes_and_keeps_the_rest() {
+        let ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Add { dst: 1, a: 0, b: 6 },
+            Op::StoreOutput { slot: 0, src: 1 },
+            Op::Mul { dst: 2, a: 1, b: 6 },
+            Op::StoreOutput { slot: 1, src: 2 },
+            Op::Mov { dst: 1, src: 2 },
+        ];
+        let out = super::eliminate_dead_writes(ops, 8);
+        assert_eq!(out.len(), 5, "the trailing dead copy should go: {out:?}");
+        assert!(out.iter().all(|op| !matches!(op, Op::Mov { dst: 1, .. })));
+
+        // A transitive dead chain drops every op whose result nothing reads.
+        let chain = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Mul { dst: 1, a: 0, b: 2 },
+            Op::Add { dst: 3, a: 1, b: 2 },
+            Op::StoreOutput { slot: 0, src: 0 },
+        ];
+        assert_eq!(super::eliminate_dead_writes(chain, 8).len(), 2);
+
+        // Control flow keeps the conservative global sweep.
+        let branched = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::MaskPush { cond: 0, skip: 2 },
+            Op::Mov { dst: 1, src: 0 },
+            Op::MaskPop,
+        ];
+        assert_eq!(super::eliminate_dead_writes(branched.clone(), 8), branched);
+
+        // Masked writes preserve inactive lanes, and roots (stores, discard) stay.
+        let masked = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Mov { dst: 1, src: 0 },
+            Op::MaskedMov { dst: 2, src: 1 },
+        ];
+        assert_eq!(super::eliminate_dead_writes(masked.clone(), 8), masked);
+        let stored = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::StoreOutput { slot: 0, src: 1 },
+        ];
+        assert_eq!(
+            super::eliminate_dead_writes(stored, 8),
+            vec![Op::StoreOutput { slot: 0, src: 1 }]
+        );
+        let discarding = vec![Op::LoadInput { dst: 0, slot: 0 }, Op::Discard];
+        assert_eq!(super::eliminate_dead_writes(discarding, 8), vec![Op::Discard]);
+    }
+
+    #[test]
+    fn dead_write_sweep_matches_the_raw_shader() {
+        let mut body = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Add { dst: 1, a: 0, b: 5 },
+            Op::Mov { dst: 2, src: 1 },
+            Op::Mov { dst: 3, src: 1 },
+            Op::Mov { dst: 4, src: 1 },
+            Op::Mov { dst: 5, src: 1 },
+            Op::Mov { dst: 6, src: 1 },
+            Op::Mov { dst: 2, src: 0 },
+        ];
+        body.extend(stores(3));
+        let optimized = differential(frag(body, 8, vec![(5, 0.5)], Vec::new()), &[], &varyings(), Lane16::all_ones(), None);
+        assert!(
+            optimized.ops.len() <= 7 && !optimized.ops.iter().any(|op| matches!(op, Op::Mov { .. })),
+            "the dead write into the reused register should go: {:?}",
+            optimized.ops
+        );
+    }
+
+    #[test]
+    fn classify_trivial_reads_load_const_and_packed_transfers() {
+        let mut shader = compiled_shader(
+            vec![
+                Op::UniformSpan { len: 4 },
+                Op::LoadConst { dst: 0, idx: 0 },
+                Op::LoadConst { dst: 1, idx: 1 },
+                Op::LoadConst { dst: 2, idx: 2 },
+                Op::LoadConst { dst: 3, idx: 3 },
+                Op::ReturnVec4 { src: 0 },
+            ],
+            4,
+            Vec::new(),
+        );
+        shader.const_pool = vec![0.25f32.to_bits(), 0.5f32.to_bits(), 0.75f32.to_bits(), 1.0f32.to_bits()];
+        super::classify_trivial(&mut shader);
+        assert_eq!(
+            shader.reflection.trivial,
+            Some(TrivialFragment::ConstantColor([
+                0.25f32.to_bits(),
+                0.5f32.to_bits(),
+                0.75f32.to_bits(),
+                1.0f32.to_bits(),
+            ]))
+        );
+
+        let mut shader = compiled_shader(
+            vec![
+                Op::VecLoadInput { dst: 0, slot: 8, count: 4 },
+                Op::VecStoreOutput { src: 0, slot: 0, count: 4 },
+            ],
+            4,
+            Vec::new(),
+        );
+        super::classify_trivial(&mut shader);
+        assert_eq!(
+            shader.reflection.trivial,
+            Some(TrivialFragment::VaryingColor { varying_slot: 8 })
+        );
     }
 }
