@@ -92,65 +92,229 @@ impl<'a> Raster<'a> {
         let x_start = x0 & !1;
         let mut qy = y0 & !1;
         let mut rows = ((y1 - qy + 1) / 2) as u32;
-        while rows != 0 {
-            let ys = quad_ys(qy, &self.zless);
-            let ey = [
-                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
-                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
-                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
-            ];
-            let mut qx = x_start;
-            loop {
-                let xs = quad_xs(qx, &self.zless);
-                let e0 = xs.mul(ea[0]).add(ey[0]);
-                let e1 = xs.mul(ea[1]).add(ey[1]);
-                let e2 = xs.mul(ea[2]).add(ey[2]);
-                let c0 = e0.ge(eth[0]);
-                let c1 = e1.ge(eth[1]);
-                let c2 = e2.ge(eth[2]);
-                let cov = c0.and(c1).and(c2);
-                let mut cov_bits = cov.bitmask();
-                if cov_bits != 0 {
-                    if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
-                        if qx < x0 {
-                            cov_bits &= !0b0101;
-                        }
-                        if qx + 1 >= x1 {
-                            cov_bits &= !0b1010;
-                        }
-                        if qy < y0 {
-                            cov_bits &= !0b0011;
-                        }
-                        if qy + 1 >= y1 {
-                            cov_bits &= !0b1100;
+        if vrs {
+            // VRS staging stays call-free inside the x-loop; finished groups and the full
+            // batch flush once per chunk so TurboFan keeps the edge vectors in registers.
+            let mut c_buf = [0u64; VRS_QUADS];
+            let flush_write_depth = self.flush_write_depth;
+            debug_assert_eq!(
+                self.batch.quads, 0,
+                "a VRS batch must not hold per-quad slots"
+            );
+            while rows != 0 {
+                let ys = quad_ys(qy, &self.zless);
+                let ey = [
+                    self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                    self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                    self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+                ];
+                let qy_hi = u64::from(qy as u32) << 32;
+                let mut qx = x_start;
+                while qx < x1 {
+                    let chunk_start = self.batch.vrs_quads;
+                    let mut q = chunk_start;
+                    let mut acc = 0u32;
+                    {
+                        let batch = &mut *self.batch;
+                        loop {
+                            let xs = quad_xs(qx, &self.zless);
+                            let e0 = xs.mul(ea[0]).add(ey[0]);
+                            let e1 = xs.mul(ea[1]).add(ey[1]);
+                            let e2 = xs.mul(ea[2]).add(ey[2]);
+                            let c0 = e0.ge(eth[0]);
+                            let c1 = e1.ge(eth[1]);
+                            let c2 = e2.ge(eth[2]);
+                            let cov = c0.and(c1).and(c2);
+                            let mut cov_bits = cov.bitmask();
+                            if cov_bits != 0 {
+                                if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
+                                    if qx < x0 {
+                                        cov_bits &= !0b0101;
+                                    }
+                                    if qx + 1 >= x1 {
+                                        cov_bits &= !0b1010;
+                                    }
+                                    if qy < y0 {
+                                        cov_bits &= !0b0011;
+                                    }
+                                    if qy + 1 >= y1 {
+                                        cov_bits &= !0b1100;
+                                    }
+                                }
+                                if cov_bits != 0 {
+                                    let w1 = e2.mul(inv_area);
+                                    let w2 = e0.mul(inv_area);
+                                    let z = if needs_z {
+                                        interp_depth_lane(&zc, w1, w2, bias)
+                                    } else {
+                                        zero
+                                    };
+                                    let w1s = w1.to_f32s();
+                                    let w2s = w2.to_f32s();
+                                    let (c1v, c2v) = if cov_bits == 0xF {
+                                        (
+                                            (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
+                                            (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
+                                        )
+                                    } else {
+                                        match (cov_bits.trailing_zeros() as usize) & 3 {
+                                            0 => (w1s[0], w2s[0]),
+                                            1 => (w1s[1], w2s[1]),
+                                            2 => (w1s[2], w2s[2]),
+                                            _ => (w1s[3], w2s[3]),
+                                        }
+                                    };
+                                    let slot = q & (VRS_QUADS - 1);
+                                    c_buf[slot] =
+                                        u64::from(c1v.to_bits()) | (u64::from(c2v.to_bits()) << 32);
+                                    batch.vrs_pos[slot] = u64::from(qx as u32) | qy_hi;
+                                    batch.vrs_mask[slot] =
+                                        cov_bits as u16 | ((cov_bits as u16) << 8);
+                                    acc |= (1 << slot) | (cov_bits << 16);
+                                    if flush_write_depth {
+                                        batch.vrs_depth[slot] = z;
+                                    }
+                                    q += 1;
+                                    #[cfg(test)]
+                                    {
+                                        self.vrs_quads_pushed += 1;
+                                    }
+                                    if q == VRS_QUADS {
+                                        break;
+                                    }
+                                }
+                            }
+                            qx += 2;
+                            if qx >= x1 {
+                                break;
+                            }
                         }
                     }
+                    let tile_y = self.tile.y;
+                    let r0 = (qy - tile_y) as u32;
+                    let r1 = r0.wrapping_add(1);
+                    let row_b0 = u32::from(r0 < TILE_SIZE as u32) << (r0 & 31);
+                    let row_b1 = u32::from(r1 < TILE_SIZE as u32) << (r1 & 31);
+                    let touch = acc >> 16;
+                    let m0 = 0u32.wrapping_sub(u32::from(touch & 0b0011 != 0));
+                    let m1 = 0u32.wrapping_sub(u32::from(touch & 0b1100 != 0));
+                    let chunk_rows = (row_b0 & m0) | (row_b1 & m1);
+                    self.finish_vrs_chunk(
+                        tri,
+                        src,
+                        chunk_start,
+                        q,
+                        &c_buf,
+                        acc & 0xFFFF,
+                        chunk_rows,
+                    );
+                    if q == VRS_QUADS {
+                        qx += 2;
+                    }
+                }
+                qy += 2;
+                rows -= 1;
+            }
+        } else {
+            while rows != 0 {
+                let ys = quad_ys(qy, &self.zless);
+                let ey = [
+                    self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
+                    self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
+                    self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
+                ];
+                let mut qx = x_start;
+                loop {
+                    let xs = quad_xs(qx, &self.zless);
+                    let e0 = xs.mul(ea[0]).add(ey[0]);
+                    let e1 = xs.mul(ea[1]).add(ey[1]);
+                    let e2 = xs.mul(ea[2]).add(ey[2]);
+                    let c0 = e0.ge(eth[0]);
+                    let c1 = e1.ge(eth[1]);
+                    let c2 = e2.ge(eth[2]);
+                    let cov = c0.and(c1).and(c2);
+                    let mut cov_bits = cov.bitmask();
                     if cov_bits != 0 {
-                        // No depth test, so a same-quad flush is unnecessary: the flush
-                        // commits queued quads in order, which keeps painter's order.
-                        let w1 = e2.mul(inv_area);
-                        let w2 = e0.mul(inv_area);
-                        let z = if needs_z {
-                            interp_depth_lane(&zc, w1, w2, bias)
-                        } else {
-                            zero
-                        };
-                        if vrs {
-                            self.push_vrs_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
-                        } else {
+                        if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
+                            if qx < x0 {
+                                cov_bits &= !0b0101;
+                            }
+                            if qx + 1 >= x1 {
+                                cov_bits &= !0b1010;
+                            }
+                            if qy < y0 {
+                                cov_bits &= !0b0011;
+                            }
+                            if qy + 1 >= y1 {
+                                cov_bits &= !0b1100;
+                            }
+                        }
+                        if cov_bits != 0 {
+                            // No depth test, so a same-quad flush is unnecessary: the flush
+                            // commits queued quads in order, which keeps painter's order.
+                            let w1 = e2.mul(inv_area);
+                            let w2 = e0.mul(inv_area);
+                            let z = if needs_z {
+                                interp_depth_lane(&zc, w1, w2, bias)
+                            } else {
+                                zero
+                            };
                             self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
                         }
                     }
+                    qx += 2;
+                    if qx >= x1 {
+                        break;
+                    }
                 }
-                qx += 2;
-                if qx >= x1 {
-                    break;
-                }
+                qy += 2;
+                rows -= 1;
             }
-            qy += 2;
-            rows -= 1;
         }
         self.finish_staged_vrs(tri);
+    }
+
+    /// Finishes the staged VRS lanes in `[start, end)` and flushes a full 16-quad batch.
+    /// Keeps the per-group `finish_vrs_stage` and `flush` calls out of the quad loop.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_vrs_chunk(
+        &mut self,
+        tri: &PreparedTri,
+        src: &[f32],
+        start: usize,
+        end: usize,
+        c_buf: &[u64; VRS_QUADS],
+        chunk_cov: u32,
+        chunk_rows: u32,
+    ) {
+        self.batch.vrs_quads = end;
+        if start == 0 && end > 0 {
+            self.batch.front = tri.front_facing;
+        }
+        self.batch.cov |= chunk_cov;
+        self.batch.vrs_rows |= chunk_rows;
+        let mut s = start;
+        while s < end {
+            let lo = s & 3;
+            let len = (4 - lo).min(end - s);
+            let mut j = 0;
+            while j < len {
+                let idx = (s + j) & (VRS_QUADS - 1);
+                let lane = idx & 3;
+                let bits = c_buf[idx];
+                self.batch.vrs_stage_c1[lane] = f32::from_bits(bits as u32);
+                self.batch.vrs_stage_c2[lane] = f32::from_bits((bits >> 32) as u32);
+                j += 1;
+            }
+            self.batch.vrs_stage_start = s;
+            self.batch.vrs_stage_len = len;
+            self.finish_vrs_stage(tri, src);
+            s += len;
+        }
+        if end == VRS_QUADS {
+            self.flush();
+        }
     }
 
     /// Covered affine fast path for `tile_tri_opaque_untested`: the caller proved every
@@ -358,8 +522,8 @@ impl<'a> Raster<'a> {
                         let col0 = ((qx - x_start) >> 1) as usize;
                         let mut xs_arr = [zero; QUADS_PER_BATCH];
                         if need_xy_builtin {
-                            for ql in 0..QUADS_PER_BATCH {
-                                xs_arr[ql] = quad_xs(qx + (ql as i32) * 2, &self.zless);
+                            for (ql, xs) in xs_arr.iter_mut().enumerate() {
+                                *xs = quad_xs(qx + (ql as i32) * 2, &self.zless);
                             }
                         }
                         let inv_w_lane = self.zless.inv_w;
@@ -621,5 +785,103 @@ impl<'a> Raster<'a> {
             self.zless.zero
         };
         self.queue_quad_slot_pre(qx, qy, 0xF, 0xF, w1, w2, z, ql, src);
+    }
+}
+
+#[cfg(test)]
+mod untested_tests {
+    use super::*;
+    use crate::shader::compile_and_link;
+    use crate::shader::ir::{GlApi, NullSampler};
+    use crate::target::DepthState;
+
+    const VS_VARY: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec4 a_color;
+varying vec4 v_color;
+void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    const FS_SMOOTH: &str = r#"
+precision highp float;
+varying vec4 v_color;
+void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
+"#;
+
+    fn vertex(x: f32, y: f32, z: f32, color: [f32; 4]) -> ClipVertex {
+        let mut varyings = [0.0; MAX_VARYING_SLOTS];
+        varyings[0..4].copy_from_slice(&color);
+        ClipVertex {
+            clip: [x, y, z, 1.0],
+            point_size: 1.0,
+            varyings,
+        }
+    }
+
+    fn render_vrs(verts: &[ClipVertex], depth_test: bool) -> (RenderTarget, usize) {
+        let prog = compile_and_link(VS_VARY, FS_SMOOTH, GlApi::WebGl1, &[]).expect("link");
+        let (w, h) = (64u32, 64u32);
+        let mut t = RenderTarget::new(w, h, depth_test, false).expect("target");
+        let mut st = DrawState {
+            viewport: Rect {
+                x: 0,
+                y: 0,
+                w: w as i32,
+                h: h as i32,
+            },
+            ..DrawState::default()
+        };
+        if depth_test {
+            st.depth = DepthState {
+                test_enabled: true,
+                write_mask: true,
+                func: CompareFunc::Lequal,
+                ..DepthState::default()
+            };
+            t.clear_depth(1.0, true, None);
+        }
+        let mut r = Rasterizer::new();
+        r.set_vrs_2x2(true);
+        r.set_force_vm(true);
+        r.set_front_to_back_sort(false);
+        let mut vm = ShaderVm::new();
+        r.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            &prog,
+            &[],
+            &NullSampler,
+            &st,
+            &mut t,
+            &mut vm,
+        );
+        (t, r.vrs_quads_pushed)
+    }
+
+    /// The untested VRS staging and deferred finish must match the early-Z `push_vrs_quad`
+    /// path bit for bit across tiles, partial groups, and multiple triangles in one batch.
+    #[test]
+    pub(super) fn vrs_untested_opaque_matches_depth_tested_vrs_across_tiles() {
+        let verts = [
+            vertex(-0.9, -0.85, -0.5, [0.9, 0.2, 0.1, 1.0]),
+            vertex(0.95, -0.6, -0.5, [0.1, 0.8, 0.2, 1.0]),
+            vertex(-0.35, 0.9, -0.5, [0.2, 0.3, 0.9, 1.0]),
+            vertex(0.6, 0.85, -0.5, [0.7, 0.4, 0.1, 1.0]),
+            vertex(-0.75, 0.35, -0.5, [0.3, 0.6, 0.5, 1.0]),
+            vertex(0.4, -0.9, -0.5, [0.8, 0.1, 0.7, 1.0]),
+        ];
+        let (untested, untested_pushed) = render_vrs(&verts, false);
+        let (tested, tested_pushed) = render_vrs(&verts, true);
+        assert!(untested_pushed > 0, "untested draw must queue VRS quads");
+        assert_eq!(
+            untested_pushed, tested_pushed,
+            "both VRS paths must queue the same quad centres"
+        );
+        assert_eq!(
+            untested.primary_rgba8().unwrap(),
+            tested.primary_rgba8().unwrap(),
+            "untested VRS must match depth-tested VRS bit for bit"
+        );
     }
 }
