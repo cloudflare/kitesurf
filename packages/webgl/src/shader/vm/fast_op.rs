@@ -4371,6 +4371,8 @@ fn exec_cold_fast(
                 exec_slow_op(&mut regs[..], ctx, outs, active, all_active, ctx.fragment, slow);
             }
         }
+        // Kept as a second call site for the outlined handlers `run` also calls directly, so
+        // `wasm-opt -O3`'s single-caller inliner leaves them out of `run`.
         Tag::Sample => exec_sample_escape_fast(regs, ctx, active, slow_ops, op.imm() as usize),
         Tag::Sample2DLod | Tag::TexelFetch2D => {
             exec_sampler_other_fast(regs, ctx, active, all_active, op);
@@ -4531,18 +4533,11 @@ pub(super) fn run(
                     }
                 }
             }
-            Tag::Sample
-            | Tag::Sample2DLod
-            | Tag::TexelFetch2D
-            | Tag::RareMath
-            | Tag::BitBin
-            | Tag::LoadUniformIndexed
-            | Tag::LoadRegIndexed
+            Tag::LoadRegIndexed
             | Tag::ArgDot3
             | Tag::ArgDot3VecFmsub
             | Tag::ArgDot3VecFmsub2
             | Tag::ReduceDot3
-            | Tag::BinaryMath
             | Tag::Rsqrt
             | Tag::Not
             | Tag::Select
@@ -4593,6 +4588,15 @@ pub(super) fn run(
                     continue;
                 }
             }
+            Tag::Sample => {
+                exec_sample_escape_fast(
+                    &mut *regs.0,
+                    ctx,
+                    &masks.active,
+                    slow_ops,
+                    op.imm() as usize,
+                );
+            }
             Tag::Sample2D => {
                 exec_sample_2d_fast(
                     &mut *regs.0,
@@ -4604,8 +4608,28 @@ pub(super) fn run(
                     op.d(),
                 );
             }
+            Tag::Sample2DLod | Tag::TexelFetch2D => {
+                exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
+            }
+            Tag::RareMath | Tag::BitBin => {
+                exec_math_fast(&mut *regs.0, ctx, slow_ops, op);
+            }
+            Tag::LoadUniformIndexed => {
+                exec_load_uniform_indexed(
+                    &mut *regs.0,
+                    ctx.uniforms,
+                    op.a(),
+                    op.b(),
+                    op.imm(),
+                    op.c(),
+                    op.d(),
+                );
+            }
             Tag::UnaryMath | Tag::SinCos => {
                 exec_transcendental_fast(&mut *regs.0, &masks.active, op, false);
+            }
+            Tag::BinaryMath => {
+                exec_transcendental_fast(&mut *regs.0, &masks.active, op, true);
             }
             Tag::Deriv => {
                 if op.imm() == 0 {
