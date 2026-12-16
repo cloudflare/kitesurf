@@ -722,26 +722,45 @@ impl Texture {
         if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
             return;
         }
-        let mut reused = false;
+        let can_reuse = self
+            .faces
+            .get(face)
+            .and_then(|l| l.get(level))
+            .is_some_and(|l| {
+                l.width == width
+                    && l.height == height
+                    && l.depth == 1
+                    && l.format == TexFormat::Rgba16F
+                    && matches!(&l.data, TexelData::F16(dst) if dst.len() == count)
+            });
+        type UploadF16Fn = fn(&mut Texture, usize, usize, u32, u32, usize, usize, &[f32]);
+        static UPLOAD_F16: [UploadF16Fn; 2] = [
+            Texture::upload_rgba16f_flipped_alloc,
+            Texture::upload_rgba16f_flipped_reuse,
+        ];
+        UPLOAD_F16[usize::from(can_reuse)](self, face, level, width, height, w, h, rgba);
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn upload_rgba16f_flipped_reuse(
+        &mut self,
+        face: usize,
+        level: usize,
+        _width: u32,
+        _height: u32,
+        w: usize,
+        h: usize,
+        rgba: &[f32],
+    ) {
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            if l.width == width
-                && l.height == height
-                && l.depth == 1
-                && l.format == TexFormat::Rgba16F
-            {
-                if let TexelData::F16(dst) = &mut l.data {
-                    if dst.len() == count {
-                        encode_f16_flipped(dst, rgba, w, h);
-                        reused = true;
-                    }
+            if let TexelData::F16(dst) = &mut l.data {
+                if dst.len() == w * h * 4 {
+                    encode_f16_flipped(dst, rgba, w, h);
+                    self.is_float = true;
                 }
             }
         }
-        if reused {
-            self.is_float = true;
-            return;
-        }
-        self.upload_rgba16f_flipped_alloc(face, level, width, height, w, h, rgba);
     }
 
     /// Cold first-upload path for [`upload_rgba16f_flipped`], kept out of the reuse path.
@@ -759,14 +778,8 @@ impl Texture {
         rgba: &[f32],
     ) {
         let count = w * h * 4;
-        let mut half = Vec::with_capacity(count);
-        for row in 0..h {
-            let src = (h - 1 - row) * w * 4;
-            for chunk in rgba[src..src + w * 4].chunks_exact(4) {
-                let h4 = f32_to_f16_x4([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                half.extend_from_slice(&h4);
-            }
-        }
+        let mut half = vec![0u16; count];
+        encode_f16_flipped(&mut half, rgba, w, h);
         let _ = self.store_f16_level(face, level, width, height, half);
     }
 
@@ -1770,6 +1783,76 @@ impl Texture {
         sample_cube_cross_lod_quad(self, state, &faces, &ss, &ts, w, h, true)
     }
 
+    /// Same-face linear POT cube path, mirroring `sample_cube_face_pot_linear_into` so the hot
+    /// path keeps `s`/`t` in registers instead of spilling them across an out-of-line call.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cube_pot_linear_fast(
+        window: &[MipLevel],
+        dims: (u32, u32),
+        state: &SamplerState,
+        ss: Lane4,
+        ts: Lane4,
+        out: &mut [Lane16; 4],
+        q: usize,
+    ) -> bool {
+        let (w, h) = dims;
+        if w == 0 || h == 0 || !w.is_power_of_two() || !h.is_power_of_two() {
+            return false;
+        }
+        let Some(first) = window.first() else {
+            return false;
+        };
+        let single = state.mip_filter == MipFilterMode::None || window.len() <= 1;
+        let level = if single {
+            first
+        } else {
+            let max = window.len() - 1;
+            let lod = state.implicit_lod(ss, ts, w, h);
+            let (lo, hi, frac) = mip_levels(lod, state.mip_filter, max);
+            let Some(low) = window.get(lo) else {
+                return false;
+            };
+            if lo != hi {
+                let Some(high) = window.get(hi) else {
+                    return false;
+                };
+                if !cube_pot_level_quad_into(low, state, ss, ts, out, q) {
+                    return false;
+                }
+                let a = quad_color(out, q);
+                if !cube_pot_level_quad_into(high, state, ss, ts, out, q) {
+                    return false;
+                }
+                write_lerp_into(out, q, a, quad_color(out, q), Lane4::splat_f32(frac));
+                return true;
+            }
+            low
+        };
+        cube_pot_level_quad_into(level, state, ss, ts, out, q)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn sample_cube_same_face_cold(
+        &self,
+        state: &SamplerState,
+        x: Lane4,
+        y: Lane4,
+        z: Lane4,
+        out: &mut [Lane16; 4],
+        q: usize,
+    ) {
+        let (face, s, t) = cube_face_quad(x, y, z);
+        let f0 = cube_face_index(face);
+        if let Some((window, dims)) = self.level_window(f0, state) {
+            sample_cube_face_quad_into(window, dims, state, s, t, out, q);
+            return;
+        }
+        sample_cube_cross_face_into(self, state, x, y, z, out, q);
+    }
+
     /// Samples one cube quad straight into quad `q` of `out`, avoiding a color array.
     /// The caller has verified that `self` holds a complete, non-empty cube map.
     #[inline(never)]
@@ -1785,15 +1868,25 @@ impl Texture {
     ) {
         let (face, s, t) = cube_face_quad(x, y, z);
         let f0f = lane0_f32(face);
+        let same_face = face.eq(Lane4::splat_f32(f0f)).mask_all();
         // A quad that stays on one face (>95% on spheres and skyboxes) samples 4-wide.
-        if face.eq(Lane4::splat_f32(f0f)).mask_all() {
+        if same_face {
             let f0 = cube_face_index(face);
             if let Some((window, dims)) = self.level_window(f0, state) {
-                sample_cube_face_quad_into(window, dims, state, s, t, out, q);
-                return;
+                if state.min_filter == FilterMode::Linear
+                    && state.mag_filter == FilterMode::Linear
+                    && Self::sample_cube_pot_linear_fast(window, dims, state, s, t, out, q)
+                {
+                    return;
+                }
             }
         }
-        sample_cube_cross_face_into(self, state, x, y, z, out, q);
+        type CubeColdFn = fn(&Texture, &SamplerState, Lane4, Lane4, Lane4, &mut [Lane16; 4], usize);
+        static CUBE_COLD: [CubeColdFn; 2] = [
+            sample_cube_cross_face_into,
+            Texture::sample_cube_same_face_cold,
+        ];
+        CUBE_COLD[usize::from(same_face)](self, state, x, y, z, out, q);
     }
 
     /// Samples one cube quad at an explicit per-lane LOD straight into quad `q` of `out`.
