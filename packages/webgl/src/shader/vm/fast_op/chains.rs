@@ -252,7 +252,9 @@ pub(super) fn exec_vec_bin_smooth_u_chain(
 }
 
 /// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul` and
-/// `MaskedAddMaskedMulAdd` share the squared components, dot product and updated pair in locals.
+/// `MaskedAddMaskedMulAdd`. The mask update runs as four `Lane16` lanes; the continuation
+/// runs two quad stages so each keeps six slot offsets and its intermediates in XMM registers,
+/// and selects the `SubMul` product when the aliased `ra8` reuses `ra7`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn exec_sub_mul_masked_add_chain(
@@ -265,9 +267,14 @@ pub(super) fn exec_sub_mul_masked_add_chain(
     all_alive: bool,
 ) -> u64 {
     let (ra7, rb7, rc7, rd7) = (op1.a(), op1.b(), op1.c(), op1.d());
+    let rb7n = rb7.wrapping_add(1);
+    let ra7n = ra7.wrapping_add(1);
+    let (ra8, rc8, rd8, re8) = (op2.a(), op2.c(), op2.d(), op2.e());
+    let op3_c = op3.c();
+    let hi = (op3.imm() >> 8) as u8;
     let sq = regs[usize::from(rb7)];
+    let ds = regs[usize::from(rb7n)];
     let t = sq.mul(sq);
-    let ds = regs[usize::from(rb7.wrapping_add(1))];
     let dot = ds.mul_add(ds, t);
     let leaving = masks
         .active
@@ -282,43 +289,59 @@ pub(super) fn exec_sub_mul_masked_add_chain(
     let any = next_active.mask_any();
     let all_active = any && next_active.mask_all();
     masks.active = next_active;
-    let ra7_next = usize::from(ra7.wrapping_add(1));
-    let rb7n = rb7.wrapping_add(1);
-    let ds_slot = usize::from(rb7n);
     let mut target = u32::MAX;
     if !any {
-        let ds = regs[ds_slot];
+        let sq = regs[usize::from(rb7)];
+        let ds = regs[usize::from(rb7n)];
+        let t = sq.mul(sq);
         let dot = ds.mul_add(ds, t);
         regs[usize::from(ra7)] = t;
-        regs[ra7_next] = dot;
+        regs[usize::from(ra7n)] = dot;
         target = u32::from(op1.imm());
     } else {
-        let sq = regs[usize::from(rb7)];
-        let ds = regs[ds_slot];
-        let ds2 = ds.mul(ds);
-        regs[ra7_next] = ds2;
-        let (ra8, re8) = (op2.a(), op2.e());
-        let t8 = t.sub(ds2);
-        regs[usize::from(ra8)] = t8;
-        let v8 = regs[usize::from(re8)].mul(sq);
-        regs[usize::from(op2.d())] = v8;
-        let ma_dst = usize::from(op3.a());
-        let v = t8.add(regs[usize::from(op3.c())]);
-        let out = if all_active {
-            v
+        let ma_mask = if ra8 == ra7 {
+            Lane4::all_ones()
         } else {
-            Lane16::select(next_active, v, sq)
+            Lane4::zero()
         };
-        regs[ma_dst] = out;
-        let hi = usize::from((op3.imm() >> 8) as u8);
-        let v2 = v8.mul_add(ds, regs[hi]);
-        let mm_dst = usize::from(op3.d());
-        let out2 = if all_active {
-            v2
-        } else {
-            Lane16::select(next_active, v2, ds)
-        };
-        regs[mm_dst] = out2;
+        let mut t8_lanes = Lane16::zero();
+        let mut v8_lanes = Lane16::zero();
+        macro_rules! stage1 {
+            ($q:expr) => {{
+                let q = $q;
+                let sq = regs[usize::from(rb7)].0[q];
+                let ds = regs[usize::from(rb7n)].0[q];
+                let ds2 = ds.mul(ds);
+                regs[usize::from(rc8)].0[q] = ds2;
+                let t8 = sq.mul(sq).sub(ds2);
+                regs[usize::from(ra8)].0[q] = t8;
+                let v8 = regs[usize::from(re8)].0[q].mul(sq);
+                regs[usize::from(rd8)].0[q] = v8;
+                t8_lanes.0[q] = t8;
+                v8_lanes.0[q] = v8;
+            }};
+        }
+        stage1!(0);
+        stage1!(1);
+        stage1!(2);
+        stage1!(3);
+        macro_rules! stage2 {
+            ($q:expr) => {{
+                let q = $q;
+                let sq = regs[usize::from(rb7)].0[q];
+                let ds = regs[usize::from(rb7n)].0[q];
+                let ma_a = Lane4::select(ma_mask, v8_lanes.0[q], t8_lanes.0[q]);
+                let v = ma_a.add(regs[usize::from(op3_c)].0[q]);
+                let active = masks.active.0[q];
+                regs[usize::from(rb7)].0[q] = Lane4::select(active, v, sq);
+                let v2 = v8_lanes.0[q].mul_add(ds, regs[usize::from(hi)].0[q]);
+                regs[usize::from(rb7n)].0[q] = Lane4::select(active, v2, ds);
+            }};
+        }
+        stage2!(0);
+        stage2!(1);
+        stage2!(2);
+        stage2!(3);
     }
     u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
@@ -555,43 +578,41 @@ pub(super) fn exec_norm3_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     quad!(3);
 }
 
-/// Three-lane `VecBin` add/sub followed by `Norm3`: the intermediate vector stays in locals for
-/// the normalization while the `VecBin` destination is still written for later readers.
+/// Three-lane `VecBin` add/sub followed by `Norm3`: one 2x2 quad at a time keeps the differences
+/// and `inv` in three XMM registers. Fusion only emits this tag for a `VecBin` whose windows fit
+/// the fixed file, so the single hoisted check proves the source/destination offsets; `dst_norm`
+/// keeps byte-wrapped slots because `Norm3` encodes no window check.
 #[inline(never)]
 pub(super) fn exec_vec_bin_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
-    let mut regs = FastRegs(regs);
-    let dst_norm = u16::from(op.a());
-    let dst_vec = u16::from(op.b());
-    let src_a = u16::from(op.c());
-    let src_b = u16::from(op.d());
+    let dst_norm = op.a();
+    let dst_vec = usize::from(op.b());
+    let src_a = usize::from(op.c());
+    let src_b = usize::from(op.d());
     let is_add = op.e() == VecBinOp::Add as u8;
+    if src_a + 2 >= FAST_REG_CAP || src_b + 2 >= FAST_REG_CAP || dst_vec + 2 >= FAST_REG_CAP {
+        return;
+    }
+    let n0 = usize::from(dst_norm);
+    let n1 = usize::from(dst_norm.wrapping_add(1));
+    let n2 = usize::from(dst_norm.wrapping_add(2));
     macro_rules! quad {
         ($q:expr) => {{
             let q = $q;
-            let qb = q as u8;
-            let (a0, a1, a2) = (
-                regs.get_q4(src_a, qb),
-                regs.get_q4(src_a + 1, qb),
-                regs.get_q4(src_a + 2, qb),
-            );
-            let (b0, b1, b2) = (
-                regs.get_q4(src_b, qb),
-                regs.get_q4(src_b + 1, qb),
-                regs.get_q4(src_b + 2, qb),
-            );
+            let (a0, a1, a2) = (regs[src_a].0[q], regs[src_a + 1].0[q], regs[src_a + 2].0[q]);
+            let (b0, b1, b2) = (regs[src_b].0[q], regs[src_b + 1].0[q], regs[src_b + 2].0[q]);
             let (x, y, z) = if is_add {
                 (a0.add(b0), a1.add(b1), a2.add(b2))
             } else {
                 (a0.sub(b0), a1.sub(b1), a2.sub(b2))
             };
-            regs.set_q4(dst_vec, qb, x);
-            regs.set_q4(dst_vec + 1, qb, y);
-            regs.set_q4(dst_vec + 2, qb, z);
+            regs[dst_vec].0[q] = x;
+            regs[dst_vec + 1].0[q] = y;
+            regs[dst_vec + 2].0[q] = z;
             let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
             let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
-            regs.set_q4(dst_norm, qb, x.mul(inv));
-            regs.set_q4(dst_norm + 1, qb, y.mul(inv));
-            regs.set_q4(dst_norm + 2, qb, z.mul(inv));
+            regs[n0].0[q] = x.mul(inv);
+            regs[n1].0[q] = y.mul(inv);
+            regs[n2].0[q] = z.mul(inv);
         }};
     }
     quad!(0);
