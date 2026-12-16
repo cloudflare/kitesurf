@@ -1302,11 +1302,22 @@ const MAX_TEMPS: usize = 32;
 /// Fixed 32-lane temporary file shared by every tape kernel.
 type TapeRegs = [Lane16; MAX_TEMPS];
 /// Longest tape a kernel stores; covers the 23-tap UnrealBloom Gaussian blur.
-const MAX_TAPE_OPS: usize = 109;
+const MAX_TAPE_OPS: usize = 122;
 /// Most texture samples a tape may carry; covers the 23-tap UnrealBloom Gaussian blur.
 const MAX_TAPE_SAMPLES: u8 = 24;
 /// Largest window of literal constants a tape can address.
-const MAX_TAPE_CONSTS: usize = 32;
+const MAX_TAPE_CONSTS: usize = 16;
+/// Most outlined ops an unfused tape that needs the 32-temp dispatch may carry before the VM
+/// is faster; keeps heavy vector shaders like MSDF UI on `fast_op::run`.
+const MAX_WIDE_UNFUSED_OPS: usize = 48;
+/// Live setup ops are rejected once they reach this share of body ops (1/5) on a body of at
+/// least `MIN_SETUP_BODY_OPS` ops and at least `MIN_LIVE_SETUP_OPS` ops; the VM runs setup
+/// once per draw instead of every batch, while small tapes still beat VM dispatch.
+const SETUP_BODY_DIVISOR: usize = 5;
+/// Minimum live setup op count before the setup-share guard applies.
+const MIN_LIVE_SETUP_OPS: usize = 4;
+/// Minimum body op count before the setup-share guard applies.
+const MIN_SETUP_BODY_OPS: usize = 16;
 /// Distinct scalar UV offsets a shifted sample op can reference.
 const MAX_UV_DELTAS: usize = 8;
 /// Delta table byte reserved for coordinates with no UV offset; no real operand encodes it.
@@ -1403,7 +1414,6 @@ const K_SUB_DIV_CLAMP: u8 = 0x80 | K_CLAMP;
 const K_LEN2: u8 = 0x80 | K_SQRT;
 const K_MULADD_SIN: u8 = 0x80 | K_MULADD;
 const K_VSELECT: u8 = 0x80 | K_SELECT;
-const K_CROSS3: u8 = 0x80 | K_DOT3;
 const K_VFMSUB_S: u8 = 0x80 | K_VFMADDS;
 const K_SMOOTHSTEP: u8 = 0x80 | K_MUL;
 const K_SMOOTHSTEP_PRE: u8 = 0x80 | K_DIV;
@@ -1639,7 +1649,6 @@ fn emit_op(
 fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
     match kind {
         K_DOT3 => [3, 3, 0, 0],
-        K_CROSS3 => [3, 3, 0, 0],
         K_NORM3 => [3, 0, 0, 0],
         K_VADD | K_VSUB | K_VMUL | K_DIV | K_MAX | K_MIN => [width, width, 0, 0],
         K_VMULS => [width, 1, 0, 0],
@@ -2951,13 +2960,7 @@ fn encode_tape_ops(
         } else {
             match kind {
                 K_DISCARD_IF | K_DISCARD_CMP => 0,
-                K_DOT3 | K_DOT3_MAX => {
-                    if op.kind() & 0x80 != 0 && kind == K_DOT3 {
-                        width as u8
-                    } else {
-                        1
-                    }
-                }
+                K_DOT3 | K_DOT3_MAX => 1,
                 K_NORM3 | K_NORM3_BIN => 3,
                 K_SAMPLE2D => 4,
                 K_SAMPLE2D_MADD | K_SAMPLE2D_MULS => width as u8,
@@ -2986,6 +2989,11 @@ fn encode_tape_ops(
     // Fused sample ops reserve the last four temp slots, so a tape that cannot fit its
     // scratch lanes inside MAX_TEMPS stays on the VM.
     if needs_scratch && max_temp > (MAX_TEMPS - 4) as u8 {
+        return None;
+    }
+    // Unfused tapes past 16 temps take the wide outlined dispatch; once they carry many
+    // outlined ops the VM's packed fast path is faster, so keep them off the tape.
+    if !has_fused && max_temp > 16 && *op_len > MAX_WIDE_UNFUSED_OPS {
         return None;
     }
     tape.len = *op_len as u8;
@@ -3196,9 +3204,6 @@ fn emit_ir_op(
         }
         Op::Dot3 { dst, a, b } => {
             emit_op(raw, regs, K_DOT3, 3, dst, 1, a, b, NO_REG)?;
-        }
-        Op::Cross3 { dst, a, b } => {
-            emit_op(raw, regs, K_CROSS3, 3, dst, 3, a, b, NO_REG)?;
         }
         Op::Norm3 { dst, src } => {
             emit_op(raw, regs, K_NORM3, 3, dst, 3, src, NO_REG, NO_REG)?;
@@ -3717,117 +3722,6 @@ fn remap_high_uniforms(
     Some(())
 }
 
-/// Allocates `lanes` fresh IR registers for a mask or masked-write temporary.
-fn alloc_ir_run(regs: &mut Vec<Option<RVal>>, num_regs: &mut usize, lanes: usize) -> Option<u16> {
-    if lanes == 0 {
-        return None;
-    }
-    let end = num_regs.checked_add(lanes)?;
-    if end > usize::from(u16::MAX) + 1 {
-        return None;
-    }
-    let id = u16::try_from(*num_regs).ok()?;
-    *num_regs = end;
-    if regs.len() < end {
-        regs.resize(end, None);
-    }
-    Some(id)
-}
-
-fn emit_mask_cmp(
-    raw: &mut Vec<RawOp>,
-    regs: &mut Vec<Option<RVal>>,
-    num_regs: &mut usize,
-    cmp: CmpOp,
-    a: u16,
-    b: u16,
-) -> Option<u16> {
-    let dst = alloc_ir_run(regs, num_regs, 1)?;
-    emit_op(raw, regs, K_CMP, 1, dst, 1, a, b, NO_REG)?;
-    if let Some(last) = raw.last_mut() {
-        last.imm = cmp as u8;
-    }
-    Some(dst)
-}
-
-fn emit_mask_copy(
-    raw: &mut Vec<RawOp>,
-    regs: &mut Vec<Option<RVal>>,
-    num_regs: &mut usize,
-    src: u16,
-) -> Option<u16> {
-    let dst = alloc_ir_run(regs, num_regs, 1)?;
-    emit_op(raw, regs, K_MOV, 1, dst, 1, src, NO_REG, NO_REG)?;
-    Some(dst)
-}
-
-fn emit_mask_and(
-    raw: &mut Vec<RawOp>,
-    regs: &mut Vec<Option<RVal>>,
-    num_regs: &mut usize,
-    a: u16,
-    b: u16,
-) -> Option<u16> {
-    let dst = alloc_ir_run(regs, num_regs, 1)?;
-    emit_op(raw, regs, K_AND, 1, dst, 1, a, b, NO_REG)?;
-    Some(dst)
-}
-
-fn emit_mask_not(
-    raw: &mut Vec<RawOp>,
-    regs: &mut Vec<Option<RVal>>,
-    num_regs: &mut usize,
-    src: u16,
-) -> Option<u16> {
-    let dst = alloc_ir_run(regs, num_regs, 1)?;
-    emit_op(raw, regs, K_NOT, 1, dst, 1, src, NO_REG, NO_REG)?;
-    Some(dst)
-}
-
-fn emit_masked_mov(
-    raw: &mut Vec<RawOp>,
-    regs: &mut Vec<Option<RVal>>,
-    count: u8,
-    dst: u16,
-    src: u16,
-    mask: Option<u16>,
-) -> Option<()> {
-    if let Some(m) = mask {
-        emit_op(raw, regs, K_VSELECT, count, dst, count, m, src, dst)?;
-        return Some(());
-    }
-    if dst == src {
-        return Some(());
-    }
-    for k in 0..u16::from(count) {
-        let v = src_of(regs, src.checked_add(k)?)?;
-        *regs.get_mut(dst as usize + k as usize)? = Some(v);
-    }
-    Some(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_masked_fmadd_s(
-    raw: &mut Vec<RawOp>,
-    regs: &mut Vec<Option<RVal>>,
-    num_regs: &mut usize,
-    count: u8,
-    dst: u16,
-    a: u16,
-    s: u16,
-    c: u16,
-    mask: Option<u16>,
-) -> Option<()> {
-    let Some(m) = mask else {
-        emit_op(raw, regs, K_VFMADDS, count, dst, count, a, s, c)?;
-        return Some(());
-    };
-    let tmp = alloc_ir_run(regs, num_regs, usize::from(count))?;
-    emit_op(raw, regs, K_VFMADDS, count, tmp, count, a, s, c)?;
-    emit_op(raw, regs, K_VSELECT, count, dst, count, m, tmp, dst)?;
-    Some(())
-}
-
 /// Recognizes a straight-line fragment body as a native micro tape. Anything the tape cannot
 /// reproduce exactly returns `None`, so the VM keeps the shader.
 fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFragKernel> {
@@ -3868,136 +3762,45 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     let mut num_regs = fs.num_regs;
     rename_setup_outputs(&mut setup_raw, &mut regs, &mut num_regs)?;
     let mut raw: Vec<RawOp> = Vec::new();
-    let mut mask_stack: Vec<u16> = Vec::new();
-    let mut has_branch = false;
     let mut pc = 0usize;
     while pc < body.len() {
         let op = &body[pc];
-        if matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. }) {
+        if allow_discard && matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. }) {
             let is_discard = matches!(body.get(pc + 1), Some(Op::Discard))
                 && matches!(body.get(pc + 2), Some(Op::MaskPop));
-            if is_discard {
-                if !allow_discard {
-                    return None;
+            if !is_discard {
+                return None;
+            }
+            match *op {
+                Op::MaskPush { cond, skip } if skip as usize == pc + 2 => {
+                    emit_op(
+                        &mut raw,
+                        &mut regs,
+                        K_DISCARD_IF,
+                        1,
+                        0,
+                        0,
+                        cond,
+                        NO_REG,
+                        NO_REG,
+                    )?;
                 }
-                match *op {
-                    Op::MaskPush { cond, skip } if skip as usize == pc + 2 => {
-                        emit_op(
-                            &mut raw,
-                            &mut regs,
-                            K_DISCARD_IF,
-                            1,
-                            0,
-                            0,
-                            cond,
-                            NO_REG,
-                            NO_REG,
-                        )?;
-                    }
-                    Op::IfCmp {
-                        op: cmp,
-                        a,
-                        b,
-                        skip,
-                    } if skip as usize == pc + 2 => {
-                        emit_op(&mut raw, &mut regs, K_DISCARD_CMP, 1, 0, 0, a, b, NO_REG)?;
-                        if let Some(last) = raw.last_mut() {
-                            last.imm = cmp as u8;
-                        }
-                    }
-                    _ => return None,
-                }
-                discards += 1;
-                pc += 3;
-                continue;
-            }
-        }
-        match *op {
-            Op::IfCmp {
-                op: cmp,
-                a,
-                b,
-                skip: _,
-            } => {
-                has_branch = true;
-                let cond = emit_mask_cmp(&mut raw, &mut regs, &mut num_regs, cmp, a, b)?;
-                let mask = match mask_stack.last().copied() {
-                    Some(parent) => {
-                        emit_mask_and(&mut raw, &mut regs, &mut num_regs, parent, cond)?
-                    }
-                    None => cond,
-                };
-                mask_stack.push(mask);
-                pc += 1;
-                continue;
-            }
-            Op::MaskPush { cond, skip: _ } => {
-                has_branch = true;
-                let mask = match mask_stack.last().copied() {
-                    Some(parent) => {
-                        emit_mask_and(&mut raw, &mut regs, &mut num_regs, parent, cond)?
-                    }
-                    None => emit_mask_copy(&mut raw, &mut regs, &mut num_regs, cond)?,
-                };
-                mask_stack.push(mask);
-                pc += 1;
-                continue;
-            }
-            Op::MaskElse { skip: _ } => {
-                has_branch = true;
-                let current = mask_stack.pop()?;
-                let parent = mask_stack.last().copied();
-                let flipped = emit_mask_not(&mut raw, &mut regs, &mut num_regs, current)?;
-                let mask = match parent {
-                    Some(parent) => {
-                        emit_mask_and(&mut raw, &mut regs, &mut num_regs, parent, flipped)?
-                    }
-                    None => flipped,
-                };
-                mask_stack.push(mask);
-                pc += 1;
-                continue;
-            }
-            Op::MaskPop => {
-                mask_stack.pop()?;
-                pc += 1;
-                continue;
-            }
-            Op::MaskedMov { dst, src } => {
-                let mask = mask_stack.last().copied();
-                emit_masked_mov(&mut raw, &mut regs, 1, dst, src, mask)?;
-                pc += 1;
-                continue;
-            }
-            Op::VecMaskedMov { count, dst, src } => {
-                let mask = mask_stack.last().copied();
-                emit_masked_mov(&mut raw, &mut regs, count, dst, src, mask)?;
-                pc += 1;
-                continue;
-            }
-            Op::VecMaskedFmaddS {
-                count,
-                dst,
-                a,
-                s,
-                c,
-            } => {
-                let mask = mask_stack.last().copied();
-                emit_masked_fmadd_s(
-                    &mut raw,
-                    &mut regs,
-                    &mut num_regs,
-                    count,
-                    dst,
+                Op::IfCmp {
+                    op: cmp,
                     a,
-                    s,
-                    c,
-                    mask,
-                )?;
-                pc += 1;
-                continue;
+                    b,
+                    skip,
+                } if skip as usize == pc + 2 => {
+                    emit_op(&mut raw, &mut regs, K_DISCARD_CMP, 1, 0, 0, a, b, NO_REG)?;
+                    if let Some(last) = raw.last_mut() {
+                        last.imm = cmp as u8;
+                    }
+                }
+                _ => return None,
             }
-            _ => {}
+            discards += 1;
+            pc += 3;
+            continue;
         }
         if is_control(op) {
             return None;
@@ -4013,9 +3816,6 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
         )?;
         pc += 1;
     }
-    if !mask_stack.is_empty() {
-        return None;
-    }
     if samples > MAX_TAPE_SAMPLES {
         return None;
     }
@@ -4026,7 +3826,17 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     for (ch, slot) in out_vals.iter_mut().enumerate() {
         *slot = src_of(&regs, ret.wrapping_add(ch as u16))?;
     }
+    let body_len = raw.len();
     let mut raw = interleave_setup_ops(setup_raw, raw, &out_vals, fs.num_regs, num_regs);
+    let live_setup = raw.len() - body_len;
+    // The VM runs setup ops once per draw; a tape re-runs every live setup op per batch.
+    // Reject tapes whose setup work is a large share of the body (e.g. uniform-heavy UBOs).
+    if live_setup >= MIN_LIVE_SETUP_OPS
+        && body_len >= MIN_SETUP_BODY_OPS
+        && live_setup * SETUP_BODY_DIVISOR >= body_len
+    {
+        return None;
+    }
     fuse_sample2d(&mut raw, &out_vals);
     fuse_uv_offsets(&mut raw, &out_vals);
     fuse_lit_ops(&mut raw, &out_vals);
@@ -4049,10 +3859,7 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     };
     encode_tape(&raw, num_regs, out_vals, &mut tape)?;
     tape.discard = discards > 0;
-    if (tape.discard || has_branch) && tape.uses_aux() {
-        return None;
-    }
-    if tape.discard && has_branch {
+    if tape.discard && tape.uses_aux() {
         return None;
     }
     Some(NativeFragKernel::Micro(tape))
@@ -5543,45 +5350,6 @@ fn tape_dot3(
     true
 }
 
-/// Evaluates `cross(a, b)` over three-lane runs, matching the VM's quad order.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn tape_cross3(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
-    let mask = MAX_TEMPS - 1;
-    let dst = op.dst() as usize & mask;
-    if dst + 3 > MAX_TEMPS {
-        return false;
-    }
-    let (head, rest) = regs.split_at_mut(dst);
-    let (out_slice, tail) = rest.split_at_mut(3);
-    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else {
-        return false;
-    };
-    let Some(a) = resolve_run3(op.a(), head, tail, dst, 3, inputs, uniforms, consts) else {
-        return false;
-    };
-    let Some(b) = resolve_run3(op.b(), head, tail, dst, 3, inputs, uniforms, consts) else {
-        return false;
-    };
-    for q in 0..4 {
-        let av = a.quad(q);
-        let bv = b.quad(q);
-        let o0 = av[1].mul(bv[2]).sub(av[2].mul(bv[1]));
-        let o1 = av[2].mul(bv[0]).sub(av[0].mul(bv[2]));
-        let o2 = av[0].mul(bv[1]).sub(av[1].mul(bv[0]));
-        out[0].0[q] = o0;
-        out[1].0[q] = o1;
-        out[2].0[q] = o2;
-    }
-    true
-}
-
 /// Normalizes one quad, matching the `Lane16` operation order bit for bit.
 #[inline(always)]
 fn norm3_quad(x: Lane4, y: Lane4, z: Lane4) -> (Lane4, Lane4, Lane4) {
@@ -6606,12 +6374,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             }
             K_SQRT | K_RSQRT => tape_sqrt(regs, op, inputs, uniforms, consts),
             K_DOT3 => {
-                let ok = if op.kind() & 0x80 != 0 {
-                    tape_cross3(regs, op, inputs, uniforms, consts)
-                } else {
-                    tape_dot3(regs, op, inputs, uniforms, consts)
-                };
-                if !ok {
+                if !tape_dot3(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
@@ -7647,7 +7410,7 @@ void main() {
     fn micro_tape_stays_compact() {
         let size = core::mem::size_of::<NativeFragKernel>();
         println!("size_of::<NativeFragKernel>() = {size}");
-        // 109 five-byte micro-ops plus the constant window, UV deltas and output operands.
+        // 122 five-byte micro-ops plus the constant window, UV deltas and output operands.
         assert!(size <= 720, "kernel is {size} bytes");
     }
 
@@ -9121,17 +8884,12 @@ void main() {
 }"#;
 
     #[test]
-    fn bump_pbr_with_cross3_is_a_micro_tape_and_matches_the_vm() {
+    fn bump_pbr_with_cross3_stays_on_the_vm() {
         let prog = program(BUMP_VS, BUMP_FS);
-        let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else {
-            unreachable!()
-        };
-        let ops = &tape.ops[..tape.len as usize];
-        assert!(
-            ops.iter()
-                .any(|op| op.kind() & 0x1f == K_DOT3 && op.kind() & 0x80 != 0),
-            "cross3 must be present"
+        assert_eq!(
+            recognize_opts(&prog, true, true),
+            None,
+            "cross3 stays on the packed VM instead of the wide outlined tape"
         );
     }
 
@@ -9747,15 +9505,12 @@ void main() {
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 "#;
-        let cases: [(&str, &str, &str); 8] = [
+        let cases: [(&str, &str, &str); 5] = [
             ("aces", VS_UV2, ACES_FS),
-            ("fxaa", VS_UV2, FXAA_FS),
-            ("msdf_ui", MSDF_UI_VS, MSDF_UI_FS),
             ("msdf_text", MSDF_TEXT_VS, MSDF_TEXT_FS),
             ("heat_splat", HEAT_SPLAT_VS, HEAT_SPLAT_FS),
             ("heat_display", VS_UV2, HEAT_DISPLAY_FS),
             ("toon_main", TOON_VS, TOON_MAIN_FS),
-            ("ubo", UBO_VS, UBO_FS),
         ];
         for (name, vs, fs) in cases {
             let prog = compile_and_link(vs, fs, GlApi::WebGl2, &[]).expect("links");
@@ -9766,6 +9521,115 @@ void main() {
                 "{name} must be a micro tape"
             );
             check_kernel_parity(&prog, &kernel, 64);
+        }
+        let ubo = compile_and_link(UBO_VS, UBO_FS, GlApi::WebGl2, &[]).expect("ubo links");
+        assert_eq!(
+            recognize_opts(&ubo, true, true),
+            None,
+            "setup-heavy UBO must stay on the VM"
+        );
+        let fxaa = compile_and_link(VS_UV2, FXAA_FS, GlApi::WebGl2, &[]).expect("fxaa links");
+        assert_eq!(
+            recognize_opts(&fxaa, true, true),
+            None,
+            "branching FXAA must stay on the VM"
+        );
+        let msdf_ui =
+            compile_and_link(MSDF_UI_VS, MSDF_UI_FS, GlApi::WebGl2, &[]).expect("msdf ui links");
+        assert_eq!(
+            recognize_opts(&msdf_ui, true, true),
+            None,
+            "wide unfused MSDF UI must stay on the VM"
+        );
+    }
+
+    #[test]
+    fn branching_shaders_stay_on_the_vm() {
+        const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+"#;
+        const TEX_FORMATS_PACKED_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uT0;
+uniform sampler2D uT1;
+uniform sampler2D uT2;
+uniform sampler2D uT3;
+uniform sampler2D uT4;
+uniform sampler2D uT5;
+uniform sampler2D uT6;
+uniform sampler2D uT7;
+out vec4 fragColor;
+void main() {
+  vec2 tile = vUv * vec2(4.0, 2.0);
+  int col = int(floor(tile.x));
+  int row = int(floor(tile.y));
+  vec2 uv = fract(tile) * 3.0;
+  vec4 c;
+  if (row == 0) {
+    if (col == 0) c = texture(uT0, uv);
+    else if (col == 1) c = texture(uT1, uv);
+    else if (col == 2) c = texture(uT2, uv);
+    else c = texture(uT3, uv);
+  } else {
+    if (col == 0) c = texture(uT4, uv);
+    else if (col == 1) c = texture(uT5, uv);
+    else if (col == 2) c = texture(uT6, uv);
+    else c = texture(uT7, uv);
+  }
+  fragColor = vec4(c.rgb, 1.0);
+}"#;
+        const TEX_WRAP_MIRRORED_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uS0;
+uniform sampler2D uS1;
+uniform sampler2D uS2;
+uniform sampler2D uS3;
+out vec4 fragColor;
+void main() {
+  vec2 uv = vUv * vec2(5.0, 4.0) + vec2(0.13, 0.27);
+  vec4 c;
+  if (vUv.x < 0.5) {
+    if (vUv.y < 0.5) c = texture(uS0, uv);
+    else c = texture(uS1, uv);
+  } else {
+    if (vUv.y < 0.5) c = texture(uS2, uv);
+    else c = texture(uS3, uv);
+  }
+  fragColor = vec4(c.rgb, 1.0);
+}"#;
+        const FXAA_EARLY_EXIT_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uScene;
+uniform vec2 uTexel;
+out vec4 fragColor;
+void main() {
+  vec3 c = texture(uScene, vUv).rgb;
+  float l = dot(c, vec3(0.299, 0.587, 0.114));
+  if (l < 0.05) {
+    fragColor = vec4(c, 1.0);
+    return;
+  }
+  vec3 n = texture(uScene, vUv + uTexel).rgb;
+  vec3 s = texture(uScene, vUv - uTexel).rgb;
+  fragColor = vec4(mix(c, (n + s) * 0.5, 0.5), 1.0);
+}"#;
+        for (name, fs) in [
+            ("tex-formats-packed", TEX_FORMATS_PACKED_FS),
+            ("tex-wrap-mirrored", TEX_WRAP_MIRRORED_FS),
+            ("fxaa-early-exit", FXAA_EARLY_EXIT_FS),
+        ] {
+            let prog = compile_and_link(VS, fs, GlApi::WebGl2, &[]).expect("links");
+            assert_eq!(
+                recognize_opts(&prog, true, true),
+                None,
+                "{name} must stay on the VM so untaken branches skip their samples"
+            );
         }
     }
 
