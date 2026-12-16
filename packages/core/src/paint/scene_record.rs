@@ -2299,44 +2299,29 @@ fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
 }
 
 // Counts consecutive pixels equal to `prev_u32` after the caller matched the first one.
-// Scalar head keeps short runs off SIMD; the chunk loop handles long uniform runs.
+// The SIMD path checks 64-byte blocks in 16-byte chunks and stops at the first mismatch.
 // Returns the slice after the stopping pixel and that pixel's value when it was loaded.
 #[inline(always)]
 fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], Option<u32>) {
     let mut matched = 1usize;
-    let head = 3usize;
-    while matched < head {
-        let Some((px, tail)) = rem.split_first_chunk::<4>() else {
-            return (matched, rem, None);
-        };
-        let value = u32::from_le_bytes(*px);
-        if value != prev_u32 {
-            return (matched, tail, Some(value));
-        }
-        matched += 1;
-        rem = tail;
-    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::{i32x4_bitmask, i32x4_eq, i32x4_splat, u64x2};
         let prev_v = i32x4_splat(prev_u32 as i32);
-        loop {
-            let Some((chunk, tail)) = rem.split_first_chunk::<16>() else {
-                break;
-            };
-            let ws = chunk.as_chunks::<8>().0;
-            let v = u64x2(u64::from_le_bytes(ws[0]), u64::from_le_bytes(ws[1]));
-            let mask = i32x4_bitmask(i32x4_eq(v, prev_v));
-            if mask != 0b1111 {
-                let k = mask.trailing_ones() as usize;
-                matched += k;
-                let (_, rest) = rem.split_at(k * 4);
-                let Some((px, tail)) = rest.split_first_chunk::<4>() else {
-                    return (matched, rest, None);
-                };
-                return (matched, tail, Some(u32::from_le_bytes(*px)));
+        while let Some((chunk, tail)) = rem.split_first_chunk::<64>() {
+            let px = chunk.as_chunks::<4>().0;
+            for base in [0usize, 4, 8, 12] {
+                let ws = chunk[base * 4..(base + 4) * 4].as_chunks::<8>().0;
+                let v = u64x2(u64::from_le_bytes(ws[0]), u64::from_le_bytes(ws[1]));
+                let mask = i32x4_bitmask(i32x4_eq(v, prev_v));
+                if mask != 0b1111 {
+                    let k = (mask.trailing_ones() as usize) & 3;
+                    matched += base + k;
+                    let value = u32::from_le_bytes(px[(base + k) & 15]);
+                    return (matched, &rem[(base + k + 1) * 4..], Some(value));
+                }
             }
-            matched += 4;
+            matched += 16;
             rem = tail;
         }
     }
@@ -2515,21 +2500,20 @@ pub(crate) fn encode_qoi_rgba_into(
             }
             let Some(value) = mismatch else { break };
             current = value;
-        } else {
-            let Some(next_fill) =
-                encode_qoi_pixel(current, prev_u32, fill, out, start, limit, buf, index)
-            else {
-                out.truncate(start);
-                return false;
-            };
-            fill = next_fill;
-            prev_u32 = current;
-            let Some((px, tail)) = rest.split_first_chunk::<4>() else {
-                break;
-            };
-            rest = tail;
-            current = u32::from_le_bytes(*px);
         }
+        let Some(next_fill) =
+            encode_qoi_pixel(current, prev_u32, fill, out, start, limit, buf, index)
+        else {
+            out.truncate(start);
+            return false;
+        };
+        fill = next_fill;
+        prev_u32 = current;
+        let Some((px, tail)) = rest.split_first_chunk::<4>() else {
+            break;
+        };
+        rest = tail;
+        current = u32::from_le_bytes(*px);
     }
     if out.len() - start + fill > limit {
         out.truncate(start);
@@ -3338,6 +3322,90 @@ mod tests {
             reference_qoi_rgba(&noise, 128, 128)
         );
         assert!(encode_qoi_rgba(&noise, 128, 128).is_none());
+    }
+
+    fn assert_qoi_reference_parity(rgba: &[u8], w: u32, h: u32, label: &str) -> Option<Vec<u8>> {
+        let expected = reference_qoi_rgba(rgba, w, h);
+        let actual = encode_qoi_rgba(rgba, w, h);
+        assert_eq!(actual, expected, "{label} QOI mismatch");
+        if let Some(qoi) = &actual {
+            assert_eq!(
+                crate::paint::scene_replay::decode_qoi_rgba(qoi, w, h).as_deref(),
+                Some(rgba),
+                "{label} must round-trip bit-exactly"
+            );
+        }
+        actual
+    }
+
+    #[test]
+    fn qoi_simd_run_and_chunk_boundaries_match_reference() {
+        // Exact QOI run counts around SIMD strides, 16-pixel chunks, and the 62-pixel cap.
+        for run in [0usize, 1, 2, 3, 4, 5, 15, 16, 61, 62, 63, 124, 125] {
+            let (pre, post) = (8usize, 8usize);
+            let w = pre + 1 + run + post;
+            let mut rgba = Vec::with_capacity(w * 4);
+            for x in 0..w {
+                let px: [u8; 4] = if x < pre {
+                    [10, 20, 30, 255]
+                } else if x <= pre + run {
+                    [40, 50, 60, 128]
+                } else {
+                    [70, 80, 90, 255]
+                };
+                rgba.extend_from_slice(&px);
+            }
+            let qoi = assert_qoi_reference_parity(&rgba, w as u32, 1, &format!("run {run}"));
+            assert!(qoi.is_some(), "run {run} should encode");
+        }
+        // Adjacent distinct pixels cover the no-run path without run chunks.
+        let distinct: Vec<u8> = (0..128u32)
+            .flat_map(|x| [100 + (x & 1) as u8, 100, 100, 255])
+            .collect();
+        let qoi = assert_qoi_reference_parity(&distinct, 128, 1, "distinct");
+        assert!(qoi.is_some(), "distinct should encode");
+        // Long runs crossing run-chunk and staging-buffer flush boundaries, with alpha changes.
+        let runs_and_alpha = qoi_pattern(256, 64, |x, y| {
+            let alpha = if (x + y) % 37 == 0 { 128 } else { 255 };
+            let v = ((x / 8) * 3) as u8;
+            [v, 40u8.wrapping_add((y / 4) as u8), 70, alpha]
+        });
+        let qoi = assert_qoi_reference_parity(&runs_and_alpha, 256, 64, "runs_and_alpha")
+            .expect("runs_and_alpha should encode");
+        assert!(
+            qoi.len() > 1024,
+            "expected staging flushes, got {}",
+            qoi.len()
+        );
+        // Mixed op families with alpha transitions across staging-buffer boundaries.
+        let mixed = qoi_pattern(128, 64, |x, y| {
+            let (bx, by) = (x / 4, y / 4);
+            match (bx * 3 + by * 5) % 11 {
+                0 => [10, 20, 30, 255],
+                1 => [10, 20, 30, 128],
+                2 => [11, 21, 31, 255],
+                3 => [50, 60, 70, 255],
+                4 => [10, 20, 30, 255],
+                5 => [200, 100, 50, 255],
+                6 => [0, 0, 0, 0],
+                _ => [((bx * 7) % 251) as u8, ((by * 11) % 251) as u8, 9, 255],
+            }
+        });
+        let qoi =
+            assert_qoi_reference_parity(&mixed, 128, 64, "mixed").expect("mixed should encode");
+        assert!(qoi.len() > 512, "expected mixed flush, got {}", qoi.len());
+        // A long uniform span surrounded by short runs crosses run chunks and flushes.
+        let mut span = Vec::with_capacity(1800 * 4);
+        for x in 0..400u32 {
+            span.extend_from_slice(&[(x / 2) as u8, (x / 4) as u8, 9, 255]);
+        }
+        span.extend_from_slice(&[40, 50, 60, 255].repeat(1000));
+        for x in 0..400u32 {
+            span.extend_from_slice(&[(x / 2 + 80) as u8, (x / 4 + 40) as u8, 9, 255]);
+        }
+        let qoi = assert_qoi_reference_parity(&span, 1800, 1, "long span")
+            .expect("long span should encode");
+        assert!(qoi.len() > 512, "expected span flush, got {}", qoi.len());
     }
 
     #[test]
