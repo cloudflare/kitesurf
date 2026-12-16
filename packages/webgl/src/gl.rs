@@ -290,17 +290,27 @@ enum AttribPointer {
 struct VertexArray {
     attribs: [VertexAttrib; MAX_VERTEX_ATTRIBS],
     element_buffer: u32,
+    /// Bumped by any attribute layout, enable or generic value change, so a cached draw
+    /// key invalidates when the VAO's inputs change.
+    layout_gen: u64,
 }
 
 impl Default for VertexArray {
     fn default() -> Self {
-        Self { attribs: [VertexAttrib::DEFAULT; MAX_VERTEX_ATTRIBS], element_buffer: 0 }
+        Self {
+            attribs: [VertexAttrib::DEFAULT; MAX_VERTEX_ATTRIBS],
+            element_buffer: 0,
+            layout_gen: 0,
+        }
     }
 }
 
 /// Fallback vertex array for a bound id that no longer exists.
-static EMPTY_VAO: VertexArray =
-    VertexArray { attribs: [VertexAttrib::DEFAULT; MAX_VERTEX_ATTRIBS], element_buffer: 0 };
+static EMPTY_VAO: VertexArray = VertexArray {
+    attribs: [VertexAttrib::DEFAULT; MAX_VERTEX_ATTRIBS],
+    element_buffer: 0,
+    layout_gen: 0,
+};
 
 /// One active attribute resolved once per draw call, hoisting the buffer lookup and layout.
 #[derive(Clone, Copy)]
@@ -557,6 +567,16 @@ struct ProgramObject {
     clip_probe_sig: u64,
     /// True when the same draw's buffer versions changed on consecutive draws.
     clip_probe_changed: bool,
+    /// Global buffer-write generation when `clip_probe_sig` was computed.
+    clip_probe_buf_gen: u64,
+    /// Cached 128-bit clip key and the inputs it was built from.
+    clip_key_valid: bool,
+    clip_key: u128,
+    clip_key_probe_id: u64,
+    clip_key_probe_sig: u64,
+    clip_key_uniform_gen: u64,
+    clip_key_link_gen: u64,
+    clip_key_indices_gen: u64,
     /// True when no draw-level op writes a register `ShaderVm::init_draw` fills, so the
     /// register file still holds this shader's constants, uniforms and setup results.
     vs_setup_stable: bool,
@@ -599,6 +619,14 @@ impl ProgramObject {
             clip_probe_id: 0,
             clip_probe_sig: 0,
             clip_probe_changed: false,
+            clip_probe_buf_gen: 0,
+            clip_key_valid: false,
+            clip_key: 0,
+            clip_key_probe_id: 0,
+            clip_key_probe_sig: 0,
+            clip_key_uniform_gen: 0,
+            clip_key_link_gen: 0,
+            clip_key_indices_gen: 0,
             vs_setup_stable: false,
             fs_branch_slots: Box::new([]),
             fs_spec_source: None,
@@ -863,6 +891,14 @@ fn build_and_commit_program(
         clip_probe_id: 0,
         clip_probe_sig: 0,
         clip_probe_changed: false,
+        clip_probe_buf_gen: 0,
+        clip_key_valid: false,
+        clip_key: 0,
+        clip_key_probe_id: 0,
+        clip_key_probe_sig: 0,
+        clip_key_uniform_gen: 0,
+        clip_key_link_gen: 0,
+        clip_key_indices_gen: 0,
         vs_setup_stable,
         fs_branch_slots,
         fs_spec_source,
@@ -1609,6 +1645,8 @@ impl StaticClipCache {
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Domain-separation tag for a sequential index range in `ClipKey`.
+const SEQ_INDICES_TAG: u64 = 0x5345_5155_454e_5449;
 
 /// Finalizes a 64-bit value with the splitmix64 avalanche, keeping the second hash distinct.
 fn splitmix64(mut value: u64) -> u64 {
@@ -1779,6 +1817,8 @@ pub struct GlContext {
     dedup_cached_indices: Vec<u32>,
     /// True while `remap` and `used_verts` still hold the mapping for `dedup_cached_indices`.
     dedup_cache_valid: bool,
+    /// `min_idx` of the cached dense dedup input, so a cache hit skips the index scan.
+    dedup_cached_min: u32,
     /// Active attribute `(location, input slot)` pairs, expanded per matrix column.
     active_locs: Vec<(u32, u32)>,
     index_scratch: Vec<u32>,
@@ -1948,6 +1988,7 @@ impl GlContext {
             dedup_remapped: Vec::new(),
             dedup_cached_indices: Vec::new(),
             dedup_cache_valid: false,
+            dedup_cached_min: 0,
             active_locs: Vec::new(),
             index_scratch: Vec::new(),
             attrib_inputs: vec![Lane16::zero(); MAX_ATTRIB_SLOTS].into_boxed_slice(),
@@ -3108,7 +3149,9 @@ impl GlContext {
         if loc as usize >= MAX_VERTEX_ATTRIBS {
             return None;
         }
-        self.vaos.get_mut(&self.bound_vao).map(|v| &mut v.attribs[loc as usize])
+        let vao = self.vaos.get_mut(&self.bound_vao)?;
+        vao.layout_gen = vao.layout_gen.wrapping_add(1);
+        Some(&mut vao.attribs[loc as usize])
     }
 
     pub fn vertex_attrib_pointer(
@@ -8451,6 +8494,9 @@ impl GlContext {
         if indices.len() < 32 {
             return None;
         }
+        if self.dedup_cache_valid && self.dedup_cached_indices.as_slice() == indices {
+            return Some(Dedup::Dense(self.dedup_cached_min));
+        }
         let first = indices.first().copied().unwrap_or(0);
         let mut min_idx = u32::MAX;
         let mut max_idx = 0u32;
@@ -8466,9 +8512,6 @@ impl GlContext {
         }
         let span = ((max_idx.wrapping_sub(min_idx)) as usize).saturating_add(1);
         if span < indices.len() && span <= 65_536 {
-            if self.dedup_cache_valid && self.dedup_cached_indices.as_slice() == indices {
-                return Some(Dedup::Dense(min_idx));
-            }
             self.dedup_cache_valid = false;
             if self.remap.len() < span {
                 self.remap.resize(span, u32::MAX);
@@ -8498,6 +8541,7 @@ impl GlContext {
                 self.dedup_cached_indices.clear();
                 self.dedup_cached_indices.extend_from_slice(indices);
                 self.dedup_cache_valid = true;
+                self.dedup_cached_min = min_idx;
             } else {
                 self.dedup_cached_indices.clear();
             }
@@ -8977,35 +9021,55 @@ impl GlContext {
         }
     }
 
-    /// Identity and buffer-version fingerprint of a draw's vertex stream, cheap enough to
-    /// check before hashing indices and uniforms.
-    fn clip_buffer_probe(
+    /// Identity of a draw's vertex stream and VAO layout, cheap enough to check before
+    /// hashing indices and uniforms.
+    fn clip_probe_id(
         bound_vao: u32,
         vao: &VertexArray,
-        buffers: &HashMap<u32, BufferObject>,
         primitive: PrimitiveMode,
         index_len: usize,
         base_instance: u32,
-    ) -> (u64, u64) {
+        first_index: u32,
+        sequential: bool,
+    ) -> u64 {
         let mut id = FNV_OFFSET_BASIS;
-        let mut sig = FNV_OFFSET_BASIS;
         id = (id ^ bound_vao as u64).wrapping_mul(FNV_PRIME);
         id = (id ^ primitive as u64).wrapping_mul(FNV_PRIME);
         id = (id ^ base_instance as u64).wrapping_mul(FNV_PRIME);
         id = (id ^ index_len as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ first_index as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ u64::from(sequential)).wrapping_mul(FNV_PRIME);
         id = (id ^ vao.element_buffer as u64).wrapping_mul(FNV_PRIME);
-        let element_version =
-            buffers.get(&vao.element_buffer).map_or(0, |buffer| buffer.version);
+        id = (id ^ vao.layout_gen).wrapping_mul(FNV_PRIME);
+        for attrib in &vao.attribs {
+            if attrib.enabled {
+                id = (id ^ attrib.buffer as u64).wrapping_mul(FNV_PRIME);
+            }
+        }
+        id
+    }
+
+    /// Buffer-version fingerprint of a draw's vertex stream.
+    fn clip_probe_sig(vao: &VertexArray, buffers: &HashMap<u32, BufferObject>) -> u64 {
+        let mut sig = FNV_OFFSET_BASIS;
+        let element_version = if vao.element_buffer == 0 {
+            0
+        } else {
+            buffers.get(&vao.element_buffer).map_or(0, |buffer| buffer.version)
+        };
         sig = (sig ^ element_version).wrapping_mul(FNV_PRIME);
         for attrib in &vao.attribs {
             if !attrib.enabled {
                 continue;
             }
-            id = (id ^ attrib.buffer as u64).wrapping_mul(FNV_PRIME);
-            let version = buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version);
+            let version = if attrib.buffer == 0 {
+                0
+            } else {
+                buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version)
+            };
             sig = (sig ^ version).wrapping_mul(FNV_PRIME);
         }
-        (id, sig)
+        sig
     }
 
     /// 128-bit `StaticClipCache` key over every input that determines a draw's vertex
@@ -9021,6 +9085,8 @@ impl GlContext {
         base_instance: u32,
         instance_count: u32,
         varying_slots: usize,
+        sequential: bool,
+        indices_gen: Option<u64>,
     ) -> Option<u128> {
         if instance_count != 1 || self.max_memory_bytes < CLIP_CACHE_MAX_BYTES {
             return None;
@@ -9031,48 +9097,80 @@ impl GlContext {
         if clip_bytes > CLIP_CACHE_MAX_ENTRY_BYTES {
             return None;
         }
+        let link_gen = self.program_link_gen;
+        let buf_gen = self.next_buffer_version;
         let program = self.programs.get_mut(&pid)?;
         if !program.vs_sampler_slots.is_empty() {
             return None;
         }
         let vao = self.vaos.get(&self.bound_vao)?;
-        let (probe_id, probe_sig) = Self::clip_buffer_probe(
+        let first_index = indices.first().copied().unwrap_or(0);
+        let probe_id = Self::clip_probe_id(
             self.bound_vao,
             vao,
-            &self.buffers,
             primitive,
             indices.len(),
             base_instance,
+            first_index,
+            sequential,
         );
         let allow = if program.clip_probe_valid && program.clip_probe_id == probe_id {
-            if program.clip_probe_sig == probe_sig {
+            if program.clip_probe_buf_gen == buf_gen {
                 program.clip_probe_changed = false;
                 true
             } else {
-                program.clip_probe_sig = probe_sig;
-                let allow = !program.clip_probe_changed;
-                program.clip_probe_changed = true;
-                allow
+                let probe_sig = Self::clip_probe_sig(vao, &self.buffers);
+                program.clip_probe_buf_gen = buf_gen;
+                if program.clip_probe_sig == probe_sig {
+                    program.clip_probe_changed = false;
+                    true
+                } else {
+                    program.clip_probe_sig = probe_sig;
+                    let allow = !program.clip_probe_changed;
+                    program.clip_probe_changed = true;
+                    allow
+                }
             }
         } else {
+            let probe_sig = Self::clip_probe_sig(vao, &self.buffers);
             program.clip_probe_valid = true;
             program.clip_probe_id = probe_id;
             program.clip_probe_sig = probe_sig;
+            program.clip_probe_buf_gen = buf_gen;
             program.clip_probe_changed = false;
             true
         };
         if !allow {
             return None;
         }
+        let probe_sig = program.clip_probe_sig;
+        if let Some(gen) = indices_gen {
+            if program.clip_key_valid
+                && program.clip_key_probe_id == probe_id
+                && program.clip_key_probe_sig == probe_sig
+                && program.clip_key_uniform_gen == program.uniform_gen
+                && program.clip_key_link_gen == link_gen
+                && program.clip_key_indices_gen == gen
+            {
+                return Some(program.clip_key);
+            }
+        }
         let mut key = ClipKey::new();
         key.write_u32(pid);
-        key.write_u64(self.program_link_gen);
+        key.write_u64(link_gen);
         key.write_u64(program.uniform_gen);
         key.write_u64(stride as u64);
         key.write_u32(primitive as u32);
         key.write_u32(base_instance);
-        // The resolved indices already encode mode, first, count, and index type/offset.
-        key.write_u32s(indices);
+        // A sequential draw's indices are `first..first + len`, so two writes identify them.
+        if sequential {
+            key.write_u64(SEQ_INDICES_TAG);
+            key.write_u32(first_index);
+            key.write_u32(indices.len() as u32);
+        } else {
+            // The resolved indices already encode mode, first, count, and index type/offset.
+            key.write_u32s(indices);
+        }
         // The synced stage uniforms already include every UBO the VS reads.
         key.write_f32s(&program.vs_uniforms);
         for attrib in &vao.attribs {
@@ -9088,8 +9186,11 @@ impl GlContext {
                 let divisor_buffer =
                     attrib.divisor as u64 | ((attrib.buffer as u64) << 32);
                 key.write_u64(divisor_buffer);
-                let version =
-                    self.buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version);
+                let version = if attrib.buffer == 0 {
+                    0
+                } else {
+                    self.buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version)
+                };
                 key.write_u64(version);
             } else {
                 key.write_u64(0);
@@ -9102,8 +9203,25 @@ impl GlContext {
             }
         }
         key.write_u32(vao.element_buffer);
-        key.write_u64(self.buffers.get(&vao.element_buffer).map_or(0, |b| b.version));
-        Some(key.finish())
+        let element_version = if vao.element_buffer == 0 {
+            0
+        } else {
+            self.buffers.get(&vao.element_buffer).map_or(0, |b| b.version)
+        };
+        key.write_u64(element_version);
+        let key = key.finish();
+        if let Some(gen) = indices_gen {
+            program.clip_key_valid = true;
+            program.clip_key = key;
+            program.clip_key_probe_id = probe_id;
+            program.clip_key_probe_sig = probe_sig;
+            program.clip_key_uniform_gen = program.uniform_gen;
+            program.clip_key_link_gen = link_gen;
+            program.clip_key_indices_gen = gen;
+        } else {
+            program.clip_key_valid = false;
+        }
+        Some(key)
     }
 
     /// Selects the fragment specialization for the current `fs_uniforms`, compiling and caching
@@ -9320,6 +9438,13 @@ impl GlContext {
         // Trailing vertices that complete no primitive stay out of the shared batch.
         let indices: &[u32] = if batched { indices.get(..valid_len).unwrap_or(indices) } else { indices };
         let dedup = if sequential { None } else { self.build_dedup(indices) };
+        let indices_gen = if sequential {
+            Some(0)
+        } else if matches!(dedup, Some(Dedup::Dense(_))) && self.dedup_cache_valid {
+            Some(u64::from(self.dedup_gen))
+        } else {
+            None
+        };
         if needs_ubo_sync {
             self.sync_uniform_blocks(pid);
         }
@@ -9357,6 +9482,8 @@ impl GlContext {
                 base_instance,
                 instance_count,
                 varying_slots,
+                sequential,
+                indices_gen,
             )
         } else {
             None
@@ -9436,41 +9563,57 @@ impl GlContext {
         let vs_sampler_set: &BoundSamplers<'_> = vs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
         let total_slots = vert_out::VARYING_BASE as usize + varying_slots;
         let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
-        self.active_locs.clear();
-        // A `divisor > 0` attribute holds the same value for every vertex of one instance, so
-        // its slots fold once per instance instead of once per vertex lane.
         let mut inst_attr_mask = 0u64;
-        for attrib in &compiled.attributes {
-            let cols = attribute_columns(attrib.ty);
-            let rows = attrib.ty.scalar_count().checked_div(cols).unwrap_or(0);
-            let base_slot = attrib.location * 4;
-            for col in 0..cols {
-                let slot = base_slot + (col * rows) as u32;
-                let location = attrib.location + col as u32;
-                self.active_locs.push((location, slot));
-                let per_instance = vao
-                    .attribs
-                    .get(location as usize)
-                    .is_some_and(|attrib| attrib.enabled && attrib.divisor > 0);
-                if per_instance {
-                    let bit = slot as usize;
-                    let count = rows.min(MAX_ATTRIB_SLOTS.saturating_sub(bit));
-                    if count > 0 {
-                        let bits = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
-                        inst_attr_mask |= bits << bit;
+        if !cache_hit {
+            self.active_locs.clear();
+            // A `divisor > 0` attribute holds the same value for every vertex of one instance,
+            // so its slots fold once per instance instead of once per vertex lane.
+            for attrib in &compiled.attributes {
+                let cols = attribute_columns(attrib.ty);
+                let rows = attrib.ty.scalar_count().checked_div(cols).unwrap_or(0);
+                let base_slot = attrib.location * 4;
+                for col in 0..cols {
+                    let slot = base_slot + (col * rows) as u32;
+                    let location = attrib.location + col as u32;
+                    self.active_locs.push((location, slot));
+                    let per_instance = vao
+                        .attribs
+                        .get(location as usize)
+                        .is_some_and(|attrib| attrib.enabled && attrib.divisor > 0);
+                    if per_instance {
+                        let bit = slot as usize;
+                        let count = rows.min(MAX_ATTRIB_SLOTS.saturating_sub(bit));
+                        if count > 0 {
+                            let bits = if count >= 64 { u64::MAX } else { (1u64 << count) - 1 };
+                            inst_attr_mask |= bits << bit;
+                        }
                     }
                 }
             }
-        }
-        if self.vs_outputs.len() != total_slots {
-            self.vs_outputs.resize_with(total_slots, Lane16::zero);
-        }
-        // `init_draw` only fills registers the draw-level ops never write, so consecutive
-        // draws of one program with unchanged uniforms can reuse its register file.
-        let draw_key = (pid, program.uniform_gen);
-        if !program.vs_setup_stable || self.last_vs_draw != draw_key {
-            self.vs_vm.init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
-            self.last_vs_draw = draw_key;
+            if self.vs_outputs.len() != total_slots {
+                self.vs_outputs.resize_with(total_slots, Lane16::zero);
+            }
+            // `init_draw` only fills registers the draw-level ops never write, so consecutive
+            // draws of one program with unchanged uniforms can reuse its register file.
+            let draw_key = (pid, program.uniform_gen);
+            if !program.vs_setup_stable || self.last_vs_draw != draw_key {
+                self.vs_vm.init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
+                self.last_vs_draw = draw_key;
+            }
+            // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan,
+            // and a stage the kernel declines leaves `None` so the batch runs the VM unchanged.
+            match program.vs_fast.as_ref() {
+                Some(kernel) => update_vs_plan(
+                    &mut self.vs_plan,
+                    &mut self.vs_scratch,
+                    kernel,
+                    &program.vs_uniforms,
+                    pid,
+                    program.uniform_gen,
+                    inst_attr_mask,
+                ),
+                None => self.vs_plan = None,
+            }
         }
         // Triangles, Lines and Points batch whole instances into one raster pass; connected
         // primitives draw per instance so separate instances never join up.
@@ -9479,31 +9622,22 @@ impl GlContext {
         } else {
             1
         };
-        // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan, and a
-        // stage the kernel declines leaves `None` so the batch runs the VM unchanged.
-        match program.vs_fast.as_ref() {
-            Some(kernel) => update_vs_plan(
-                &mut self.vs_plan,
-                &mut self.vs_scratch,
-                kernel,
-                &program.vs_uniforms,
-                pid,
-                program.uniform_gen,
-                inst_attr_mask,
-            ),
-            None => self.vs_plan = None,
-        }
         let mut data_slices: [&[u8]; MAX_VERTEX_ATTRIBS] = [&[]; MAX_VERTEX_ATTRIBS];
-        let Some((vertex_count, instance_attrib_count)) = Self::resolve_active_attribs(
-            &self.buffers,
-            vao,
-            &self.active_locs,
-            self.per_vertex_attribs.as_mut(),
-            self.per_instance_attribs.as_mut(),
-            &mut data_slices,
-        ) else {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
+        let (vertex_count, instance_attrib_count) = if cache_hit {
+            (0, 0)
+        } else {
+            let Some(counts) = Self::resolve_active_attribs(
+                &self.buffers,
+                vao,
+                &self.active_locs,
+                self.per_vertex_attribs.as_mut(),
+                self.per_instance_attribs.as_mut(),
+                &mut data_slices,
+            ) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            counts
         };
         let per_vertex = self.per_vertex_attribs.get(..vertex_count).unwrap_or(&[]);
         let per_instance = self.per_instance_attribs.get(..instance_attrib_count).unwrap_or(&[]);
@@ -9511,8 +9645,10 @@ impl GlContext {
             Ok(inputs) => inputs,
             Err(_) => return,
         };
-        Self::splat_generic_attribs(per_vertex, inputs);
-        Self::splat_generic_attribs(per_instance, inputs);
+        if !cache_hit {
+            Self::splat_generic_attribs(per_vertex, inputs);
+            Self::splat_generic_attribs(per_instance, inputs);
+        }
         // Cache entries store the raw pre-cull stream, so only uncached draws fuse culling.
         let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none();
         let (draw_program, draw_kernel) = match fs_variant.and_then(|i| program.fs_spec_cache.get(i))
@@ -22750,6 +22886,83 @@ void main(){
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
         assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![0, 0, 255, 255]);
+    }
+
+    /// A cached clip entry keys on the VAO layout, so moving an attribute offset re-draws.
+    #[test]
+    fn clip_cache_rekeys_when_vao_layout_changes_without_buffer_write() {
+        let mut ctx = clip_position_context(8);
+        let verts = [
+            [-0.9f32, -0.9, 0.0, 1.0],
+            [-0.1, -0.9, 0.0, 1.0],
+            [-0.5, 0.9, 0.0, 1.0],
+            [0.1, -0.9, 0.0, 1.0],
+            [0.9, -0.9, 0.0, 1.0],
+            [0.5, 0.9, 0.0, 1.0],
+        ];
+        upload_clip_verts(&mut ctx, &verts);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        let left = ctx.read_pixels(0, 0, 8, 8);
+        assert_eq!(ctx.clip_cache_hits, 0, "the first draw shades");
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
+        assert_eq!(ctx.read_pixels(0, 0, 8, 8), left, "the hit is bit-identical");
+
+        // Moving the attribute offset changes only the VAO layout, never the buffer version.
+        ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 48);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache_hits, 1, "a VAO layout change must miss the cache");
+        let right = ctx.read_pixels(0, 0, 8, 8);
+        assert_ne!(right, left, "the moved offset must draw the second triangle");
+        assert_eq!(&right[(4 * 8 + 1) * 4..][..4], &[0, 0, 0, 255], "left half stays blank");
+        assert_ne!(&right[(4 * 8 + 6) * 4..][..4], &[0, 0, 0, 255], "right half paints");
+    }
+
+    /// A cached dense dedup mapping keeps its nonzero minimum index across repeat draws.
+    #[test]
+    fn dedup_cache_hit_reuses_nonzero_min_index() {
+        let mut ctx = make_context(8, 8, GlApi::WebGl2, true, true, 1_000_000);
+        let prog = solid_program(&mut ctx, 1.0, 0.0, 0.0, 1.0);
+        ctx.use_program(prog);
+        let vao = ctx.create_vertex_array();
+        ctx.bind_vertex_array(vao);
+        let vbo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+        let mut bytes = Vec::new();
+        for _ in 0..100 {
+            for value in [10.0f32, 10.0] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for value in [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0, 3.0, 3.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        ctx.buffer_data(constants::ARRAY_BUFFER, &bytes);
+        ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 8, 0);
+        ctx.enable_vertex_attrib_array(0);
+        let ibo = ctx.create_buffer();
+        ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ibo);
+        let mut indices = Vec::new();
+        for _ in 0..6 {
+            indices.extend_from_slice(&[100u32, 101, 102, 100, 102, 103]);
+        }
+        upload_short_indices(&mut ctx, &indices);
+        ctx.viewport(0, 0, 8, 8);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        let first_gen = ctx.dedup_gen;
+        assert!(ctx.dedup_cache_valid, "dense dedup input must be cached");
+        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
+        assert_eq!(ctx.dedup_gen, first_gen, "repeat indices reuse the cached mapping");
+        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255], "cached min index is kept");
     }
 
     /// Repeat indexed draws reuse the dense dedup mapping; changed indices rebuild it.
