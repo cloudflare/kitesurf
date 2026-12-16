@@ -9,7 +9,7 @@
 
 use crate::math::{Lane4, Lane16};
 use crate::shader::ir::{
-    builtin_id, CmpOp, CompiledShader, Op, TextureSampler, TrivialFragment, VecBinOp,
+    builtin_id, CmpOp, CompiledShader, Op, TextureSampler, TrivialFragment, VecBinOp, VecUnOp,
 };
 use crate::shader::CompiledProgram;
 use crate::texture::Fast2DUnit;
@@ -39,7 +39,11 @@ pub(crate) enum ColorMod {
     /// The sampled RGB with a literal alpha, as `vec4(texture2D(..).rgb, a)` writes.
     SampleRgbConstAlpha(f32),
     /// `sample * scale + bias`, per channel; `fused` when the IR used one `MulAdd`.
-    Affine { scale: [Leaf; 4], bias: [Leaf; 4], fused: bool },
+    Affine {
+        scale: [Leaf; 4],
+        bias: [Leaf; 4],
+        fused: bool,
+    },
 }
 
 /// A fragment program the rasterizer can evaluate without the VM.
@@ -49,9 +53,17 @@ pub(crate) enum NativeFragKernel {
     /// Writes depth only: every color output is masked off.
     DepthOnly,
     /// Writes an interpolated 3- or 4-component varying; `alpha_const` fills a vec3 alpha.
-    VaryingColor { slot: u16, has_alpha: bool, alpha_const: f32 },
+    VaryingColor {
+        slot: u16,
+        has_alpha: bool,
+        alpha_const: f32,
+    },
     /// Writes `texture2D(sampler, v_uv)`, optionally multiplied by `color`.
-    TexturedModulated { uv_slot: u16, sampler: u8, color: ColorMod },
+    TexturedModulated {
+        uv_slot: u16,
+        sampler: u8,
+        color: ColorMod,
+    },
     /// Samples a 2D texture at `normalize(v_normal).xy * uv_scale + uv_bias`. When `outs`
     /// has a spare row, that row holds the resolved UVs instead of the shadow stack.
     NormalMappedTex2D {
@@ -92,13 +104,18 @@ impl NativeFragKernel {
     ) -> bool {
         match self {
             Self::DepthOnly => true,
-            Self::VaryingColor { slot, has_alpha, alpha_const } => {
+            Self::VaryingColor {
+                slot,
+                has_alpha,
+                alpha_const,
+            } => {
                 let s = *slot as usize;
                 // A `varying vec3` allocates three scalar slots; only the alpha form needs four.
                 let need = if *has_alpha { 4 } else { 3 };
-                let Some(src) = inputs.get(s..s + need) else { return false };
-                let (Some(&c0), Some(&c1), Some(&c2)) =
-                    (src.first(), src.get(1), src.get(2))
+                let Some(src) = inputs.get(s..s + need) else {
+                    return false;
+                };
+                let (Some(&c0), Some(&c1), Some(&c2)) = (src.first(), src.get(1), src.get(2))
                 else {
                     return false;
                 };
@@ -108,14 +125,20 @@ impl NativeFragKernel {
                 } else {
                     Lane16::splat_f32(*alpha_const)
                 };
-                let Some(out) = outs.first_mut() else { return false };
+                let Some(out) = outs.first_mut() else {
+                    return false;
+                };
                 out[0] = c0;
                 out[1] = c1;
                 out[2] = c2;
                 out[3] = alpha;
                 true
             }
-            Self::TexturedModulated { uv_slot, sampler, color } => {
+            Self::TexturedModulated {
+                uv_slot,
+                sampler,
+                color,
+            } => {
                 let s = *uv_slot as usize;
                 let Some(uv) = inputs
                     .get(s..s + 2)
@@ -123,7 +146,9 @@ impl NativeFragKernel {
                 else {
                     return false;
                 };
-                let Some(out) = outs.first_mut() else { return false };
+                let Some(out) = outs.first_mut() else {
+                    return false;
+                };
                 samplers.sample_2d_16(*sampler, &uv[0], &uv[1], &active, out);
                 apply_color_mod_in_place(color, inputs, uniforms, out)
             }
@@ -135,7 +160,9 @@ impl NativeFragKernel {
                 if tape.has_discard() {
                     return false;
                 }
-                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, None)
+                eval_tape(
+                    tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, None,
+                )
             }
         }
     }
@@ -157,7 +184,9 @@ impl NativeFragKernel {
                 if tape.has_discard() {
                     return false;
                 }
-                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, aux)
+                eval_tape(
+                    tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, aux,
+                )
             }
             _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
@@ -227,8 +256,16 @@ fn normal_uv_into(
         let inv = d.max(lim).rsqrt();
         let uq = x.mul(inv).xor(sign_u);
         let vq = y.mul(inv).xor(sign_v);
-        u.0[q] = if fused { uq.mul_add(s0, b0) } else { uq.mul(s0).add(b0) };
-        v.0[q] = if fused { vq.mul_add(s1, b1) } else { vq.mul(s1).add(b1) };
+        u.0[q] = if fused {
+            uq.mul_add(s0, b0)
+        } else {
+            uq.mul(s0).add(b0)
+        };
+        v.0[q] = if fused {
+            vq.mul_add(s1, b1)
+        } else {
+            vq.mul(s1).add(b1)
+        };
     }
 }
 
@@ -257,11 +294,23 @@ fn eval_normal_mapped_tex2d(
         return false;
     };
     let normal_slot = *normal_slot as usize;
-    let Some((out, rest)) = outs.split_first_mut() else { return false };
+    let Some((out, rest)) = outs.split_first_mut() else {
+        return false;
+    };
     let Some(scratch) = rest.first_mut() else {
         return eval_normal_mapped_tex2d_local(
-            inputs, uniforms, samplers, normal_slot, uv_scale, uv_bias, *neg, *fused, *sampler,
-            color, active, out,
+            inputs,
+            uniforms,
+            samplers,
+            normal_slot,
+            uv_scale,
+            uv_bias,
+            *neg,
+            *fused,
+            *sampler,
+            color,
+            active,
+            out,
         );
     };
     let Some(n) = inputs
@@ -271,7 +320,15 @@ fn eval_normal_mapped_tex2d(
         return false;
     };
     let (u_row, v_row) = scratch.split_at_mut(1);
-    normal_uv_into(n, uv_scale, uv_bias, *neg, *fused, &mut u_row[0], &mut v_row[0]);
+    normal_uv_into(
+        n,
+        uv_scale,
+        uv_bias,
+        *neg,
+        *fused,
+        &mut u_row[0],
+        &mut v_row[0],
+    );
     samplers.sample_2d_16(*sampler, &u_row[0], &v_row[0], active, out);
     apply_color_mod_in_place(color, inputs, uniforms, out)
 }
@@ -302,7 +359,15 @@ fn eval_normal_mapped_tex2d_local(
     };
     let mut uv = [Lane16::zero(); 2];
     let (u_row, v_row) = uv.split_at_mut(1);
-    normal_uv_into(n, uv_scale, uv_bias, neg, fused, &mut u_row[0], &mut v_row[0]);
+    normal_uv_into(
+        n,
+        uv_scale,
+        uv_bias,
+        neg,
+        fused,
+        &mut u_row[0],
+        &mut v_row[0],
+    );
     samplers.sample_2d_16(sampler, &uv[0], &uv[1], active, out);
     apply_color_mod_in_place(color, inputs, uniforms, out)
 }
@@ -340,9 +405,13 @@ fn apply_color_mod_in_place(
         }
         ColorMod::Varying { slot } => {
             let m = *slot as usize;
-            let Some(mods) = inputs.get(m..m + 4) else { return false };
+            let Some(mods) = inputs.get(m..m + 4) else {
+                return false;
+            };
             for (ch, dst) in out.iter_mut().enumerate() {
-                let Some(modifier) = mods.get(ch) else { return false };
+                let Some(modifier) = mods.get(ch) else {
+                    return false;
+                };
                 *dst = dst.mul(*modifier);
             }
         }
@@ -351,9 +420,17 @@ fn apply_color_mod_in_place(
         }
         ColorMod::Affine { scale, bias, fused } => {
             for (ch, dst) in out.iter_mut().enumerate() {
-                let Some(s) = resolve_leaf(scale[ch], inputs, uniforms) else { return false };
-                let Some(b) = resolve_leaf(bias[ch], inputs, uniforms) else { return false };
-                *dst = if *fused { dst.mul_add(s, b) } else { dst.mul(s).add(b) };
+                let Some(s) = resolve_leaf(scale[ch], inputs, uniforms) else {
+                    return false;
+                };
+                let Some(b) = resolve_leaf(bias[ch], inputs, uniforms) else {
+                    return false;
+                };
+                *dst = if *fused {
+                    dst.mul_add(s, b)
+                } else {
+                    dst.mul(s).add(b)
+                };
             }
         }
     }
@@ -394,7 +471,10 @@ pub(crate) fn recognize_opts(
                         alpha_const: 1.0,
                     });
                 }
-                TrivialFragment::Sampled2D { sampler_slot, uv_varying_slot } => {
+                TrivialFragment::Sampled2D {
+                    sampler_slot,
+                    uv_varying_slot,
+                } => {
                     return Some(NativeFragKernel::TexturedModulated {
                         uv_slot: uv_varying_slot,
                         sampler: sampler_slot,
@@ -443,8 +523,17 @@ enum UvSource {
 #[derive(Clone, Copy)]
 enum Val {
     Leaf(Leaf),
-    Normal { normal_slot: u16, axis: u8, neg: bool },
-    NormalScaled { normal_slot: u16, axis: u8, neg: bool, scale: f32 },
+    Normal {
+        normal_slot: u16,
+        axis: u8,
+        neg: bool,
+    },
+    NormalScaled {
+        normal_slot: u16,
+        axis: u8,
+        neg: bool,
+        scale: f32,
+    },
     NormalUv {
         normal_slot: u16,
         axis: u8,
@@ -453,9 +542,25 @@ enum Val {
         bias: f32,
         fused: bool,
     },
-    Sample { sampler: u8, uv: UvSource, channel: u8 },
-    Scaled { sampler: u8, uv: UvSource, channel: u8, factor: Leaf },
-    Affine { sampler: u8, uv: UvSource, channel: u8, scale: Leaf, bias: Leaf, fused: bool },
+    Sample {
+        sampler: u8,
+        uv: UvSource,
+        channel: u8,
+    },
+    Scaled {
+        sampler: u8,
+        uv: UvSource,
+        channel: u8,
+        factor: Leaf,
+    },
+    Affine {
+        sampler: u8,
+        uv: UvSource,
+        channel: u8,
+        scale: Leaf,
+        bias: Leaf,
+        fused: bool,
+    },
 }
 
 /// True for any op that ends a straight-line block or retires lanes.
@@ -503,18 +608,37 @@ fn const_f32(v: Val) -> Option<f32> {
 
 fn combine_mul(a: Val, b: Val) -> Option<Val> {
     let scaled = |s: Val, f: Val| match (s, f) {
-        (Val::Sample { sampler, uv, channel }, Val::Leaf(factor)) => {
-            Some(Val::Scaled { sampler, uv, channel, factor })
-        }
+        (
+            Val::Sample {
+                sampler,
+                uv,
+                channel,
+            },
+            Val::Leaf(factor),
+        ) => Some(Val::Scaled {
+            sampler,
+            uv,
+            channel,
+            factor,
+        }),
         _ => None,
     };
     if let Some(value) = scaled(a, b).or_else(|| scaled(b, a)) {
         return Some(value);
     }
     let normal_scaled = |n: Val, c: Val| match n {
-        Val::Normal { normal_slot, axis, neg } => {
+        Val::Normal {
+            normal_slot,
+            axis,
+            neg,
+        } => {
             let scale = const_f32(c)?;
-            Some(Val::NormalScaled { normal_slot, axis, neg, scale })
+            Some(Val::NormalScaled {
+                normal_slot,
+                axis,
+                neg,
+                scale,
+            })
         }
         _ => None,
     };
@@ -523,19 +647,47 @@ fn combine_mul(a: Val, b: Val) -> Option<Val> {
 
 /// Builds `sample * scale + bias` from one `MulAdd`, matching the VM's fused evaluation.
 fn combine_affine(a: Val, b: Val, c: Val) -> Option<Val> {
-    let (Val::Sample { sampler, uv, channel }, Val::Leaf(scale), Val::Leaf(bias)) = (a, b, c)
+    let (
+        Val::Sample {
+            sampler,
+            uv,
+            channel,
+        },
+        Val::Leaf(scale),
+        Val::Leaf(bias),
+    ) = (a, b, c)
     else {
         return None;
     };
-    Some(Val::Affine { sampler, uv, channel, scale, bias, fused: true })
+    Some(Val::Affine {
+        sampler,
+        uv,
+        channel,
+        scale,
+        bias,
+        fused: true,
+    })
 }
 
 /// Builds an unfused `sample * scale + bias` from a `Mul` result plus a `Leaf` bias.
 fn combine_add(a: Val, b: Val) -> Option<Val> {
     match (a, b) {
-        (Val::Scaled { sampler, uv, channel, factor }, Val::Leaf(bias)) => {
-            Some(Val::Affine { sampler, uv, channel, scale: factor, bias, fused: false })
-        }
+        (
+            Val::Scaled {
+                sampler,
+                uv,
+                channel,
+                factor,
+            },
+            Val::Leaf(bias),
+        ) => Some(Val::Affine {
+            sampler,
+            uv,
+            channel,
+            scale: factor,
+            bias,
+            fused: false,
+        }),
         _ => None,
     }
 }
@@ -545,9 +697,18 @@ fn mul_val(a: Val, b: Val) -> Option<Val> {
         return Some(value);
     }
     let normal_scaled = |n: Val, c: Val| match n {
-        Val::Normal { normal_slot, axis, neg } => {
+        Val::Normal {
+            normal_slot,
+            axis,
+            neg,
+        } => {
             let scale = const_f32(c)?;
-            Some(Val::NormalScaled { normal_slot, axis, neg, scale })
+            Some(Val::NormalScaled {
+                normal_slot,
+                axis,
+                neg,
+                scale,
+            })
         }
         _ => None,
     };
@@ -560,15 +721,32 @@ fn add_val(a: Val, b: Val) -> Option<Val> {
     }
     match (a, b) {
         (
-            Val::NormalScaled { normal_slot, axis, neg, scale },
+            Val::NormalScaled {
+                normal_slot,
+                axis,
+                neg,
+                scale,
+            },
             Val::Leaf(Leaf::Const(bits)),
         )
         | (
             Val::Leaf(Leaf::Const(bits)),
-            Val::NormalScaled { normal_slot, axis, neg, scale },
+            Val::NormalScaled {
+                normal_slot,
+                axis,
+                neg,
+                scale,
+            },
         ) => {
             let bias = f32::from_bits(bits);
-            Some(Val::NormalUv { normal_slot, axis, neg, scale, bias, fused: false })
+            Some(Val::NormalUv {
+                normal_slot,
+                axis,
+                neg,
+                scale,
+                bias,
+                fused: false,
+            })
         }
         _ => None,
     }
@@ -579,10 +757,21 @@ fn mul_add_val(a: Val, b: Val, c: Val) -> Option<Val> {
         return Some(value);
     }
     let fused = |n: Val, s: Val, c: Val| match n {
-        Val::Normal { normal_slot, axis, neg } => {
+        Val::Normal {
+            normal_slot,
+            axis,
+            neg,
+        } => {
             let scale = const_f32(s)?;
             let bias = const_f32(c)?;
-            Some(Val::NormalUv { normal_slot, axis, neg, scale, bias, fused: true })
+            Some(Val::NormalUv {
+                normal_slot,
+                axis,
+                neg,
+                scale,
+                bias,
+                fused: true,
+            })
         }
         _ => None,
     };
@@ -633,20 +822,26 @@ fn uv_source_of(src: &[Option<Val>], u: u16, v: u16) -> Option<UvSource> {
 
 fn textured_kernel(uv: UvSource, sampler: u8, color: ColorMod) -> NativeFragKernel {
     match uv {
-        UvSource::Varying(uv_slot) => {
-            NativeFragKernel::TexturedModulated { uv_slot, sampler, color }
-        }
-        UvSource::NormalMapped { normal_slot, uv_scale, uv_bias, neg, fused } => {
-            NativeFragKernel::NormalMappedTex2D {
-                normal_slot,
-                uv_scale,
-                uv_bias,
-                neg,
-                fused,
-                sampler,
-                color,
-            }
-        }
+        UvSource::Varying(uv_slot) => NativeFragKernel::TexturedModulated {
+            uv_slot,
+            sampler,
+            color,
+        },
+        UvSource::NormalMapped {
+            normal_slot,
+            uv_scale,
+            uv_bias,
+            neg,
+            fused,
+        } => NativeFragKernel::NormalMappedTex2D {
+            normal_slot,
+            uv_scale,
+            uv_bias,
+            neg,
+            fused,
+            sampler,
+            color,
+        },
     }
 }
 
@@ -726,7 +921,16 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     return None;
                 }
             }
-            Op::VecMov { count, dst, src: from } | Op::VecMaskedMov { count, dst, src: from } => {
+            Op::VecMov {
+                count,
+                dst,
+                src: from,
+            }
+            | Op::VecMaskedMov {
+                count,
+                dst,
+                src: from,
+            } => {
                 for c in 0..count as u16 {
                     let value = get_reg(&src, from.wrapping_add(c))?;
                     if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
@@ -737,7 +941,11 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
             Op::Sample2D { dst, sampler, u, v } => {
                 let uv = uv_source_of(&src, u, v)?;
                 for c in 0..4u16 {
-                    let value = Val::Sample { sampler, uv, channel: c as u8 };
+                    let value = Val::Sample {
+                        sampler,
+                        uv,
+                        channel: c as u8,
+                    };
                     if !store_reg(&mut src, dst.wrapping_add(c) as usize, value) {
                         return None;
                     }
@@ -756,7 +964,11 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     }
                 }
                 for k in 0..3u16 {
-                    let value = Val::Normal { normal_slot: slot0, axis: k as u8, neg: false };
+                    let value = Val::Normal {
+                        normal_slot: slot0,
+                        axis: k as u8,
+                        neg: false,
+                    };
                     if !store_reg(&mut src, dst.wrapping_add(k) as usize, value) {
                         return None;
                     }
@@ -764,15 +976,41 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
             }
             Op::Neg { dst, src: from } => {
                 let value = match get_reg(&src, from)? {
-                    Val::Normal { normal_slot, axis, neg } => {
-                        Val::Normal { normal_slot, axis, neg: !neg }
-                    }
-                    Val::NormalScaled { normal_slot, axis, neg, scale } => {
-                        Val::NormalScaled { normal_slot, axis, neg: !neg, scale }
-                    }
-                    Val::NormalUv { normal_slot, axis, neg, scale, bias, fused } => {
-                        Val::NormalUv { normal_slot, axis, neg: !neg, scale, bias, fused }
-                    }
+                    Val::Normal {
+                        normal_slot,
+                        axis,
+                        neg,
+                    } => Val::Normal {
+                        normal_slot,
+                        axis,
+                        neg: !neg,
+                    },
+                    Val::NormalScaled {
+                        normal_slot,
+                        axis,
+                        neg,
+                        scale,
+                    } => Val::NormalScaled {
+                        normal_slot,
+                        axis,
+                        neg: !neg,
+                        scale,
+                    },
+                    Val::NormalUv {
+                        normal_slot,
+                        axis,
+                        neg,
+                        scale,
+                        bias,
+                        fused,
+                    } => Val::NormalUv {
+                        normal_slot,
+                        axis,
+                        neg: !neg,
+                        scale,
+                        bias,
+                        fused,
+                    },
                     _ => return None,
                 };
                 if !store_reg(&mut src, dst as usize, value) {
@@ -797,7 +1035,13 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     return None;
                 }
             }
-            Op::VecFmadd { count, dst, a, b, c } => {
+            Op::VecFmadd {
+                count,
+                dst,
+                a,
+                b,
+                c,
+            } => {
                 for l in 0..count as u16 {
                     let value = mul_add_val(
                         get_reg(&src, a.wrapping_add(l))?,
@@ -809,7 +1053,13 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     }
                 }
             }
-            Op::VecFmaddS { count, dst, a, s, c } => {
+            Op::VecFmaddS {
+                count,
+                dst,
+                a,
+                s,
+                c,
+            } => {
                 let factor = get_reg(&src, s)?;
                 for l in 0..count as u16 {
                     let value = mul_add_val(
@@ -822,7 +1072,13 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     }
                 }
             }
-            Op::VecBin { op: VecBinOp::Mul, count, dst, a, b } => {
+            Op::VecBin {
+                op: VecBinOp::Mul,
+                count,
+                dst,
+                a,
+                b,
+            } => {
                 for c in 0..count as u16 {
                     let value = mul_val(
                         get_reg(&src, a.wrapping_add(c))?,
@@ -833,7 +1089,13 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     }
                 }
             }
-            Op::VecBin { op: VecBinOp::Add, count, dst, a, b } => {
+            Op::VecBin {
+                op: VecBinOp::Add,
+                count,
+                dst,
+                a,
+                b,
+            } => {
                 for c in 0..count as u16 {
                     let value = add_val(
                         get_reg(&src, a.wrapping_add(c))?,
@@ -844,7 +1106,13 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     }
                 }
             }
-            Op::VecBinS { op: VecBinOp::Mul, count, dst, a, s } => {
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count,
+                dst,
+                a,
+                s,
+            } => {
                 let factor = get_reg(&src, s)?;
                 for c in 0..count as u16 {
                     let value = mul_val(get_reg(&src, a.wrapping_add(c))?, factor)?;
@@ -853,7 +1121,13 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
                     }
                 }
             }
-            Op::VecBinS { op: VecBinOp::Add, count, dst, a, s } => {
+            Op::VecBinS {
+                op: VecBinOp::Add,
+                count,
+                dst,
+                a,
+                s,
+            } => {
                 let factor = get_reg(&src, s)?;
                 for c in 0..count as u16 {
                     let value = add_val(get_reg(&src, a.wrapping_add(c))?, factor)?;
@@ -890,12 +1164,8 @@ fn recognize_ops(fs: &CompiledShader) -> Option<NativeFragKernel> {
 
 fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
     // A contiguous varying write, optionally with a constant alpha in the fourth channel.
-    if let [
-        Val::Leaf(Leaf::Input(s0)),
-        Val::Leaf(Leaf::Input(s1)),
-        Val::Leaf(Leaf::Input(s2)),
-        Val::Leaf(Leaf::Input(s3)),
-    ] = values
+    if let [Val::Leaf(Leaf::Input(s0)), Val::Leaf(Leaf::Input(s1)), Val::Leaf(Leaf::Input(s2)), Val::Leaf(Leaf::Input(s3))] =
+        values
     {
         if s1 == s0.wrapping_add(1) && s2 == s1.wrapping_add(1) && s3 == s2.wrapping_add(1) {
             return Some(NativeFragKernel::VaryingColor {
@@ -905,12 +1175,8 @@ fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
             });
         }
     }
-    if let [
-        Val::Leaf(Leaf::Input(s0)),
-        Val::Leaf(Leaf::Input(s1)),
-        Val::Leaf(Leaf::Input(s2)),
-        Val::Leaf(Leaf::Const(bits)),
-    ] = values
+    if let [Val::Leaf(Leaf::Input(s0)), Val::Leaf(Leaf::Input(s1)), Val::Leaf(Leaf::Input(s2)), Val::Leaf(Leaf::Const(bits))] =
+        values
     {
         if s1 == s0.wrapping_add(1) && s2 == s1.wrapping_add(1) {
             return Some(NativeFragKernel::VaryingColor {
@@ -921,12 +1187,19 @@ fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
         }
     }
     // `vec4(texture2D(t, uv).rgb, a)`: three sampled channels plus a literal alpha.
-    if let [
-        Val::Sample { sampler, uv, channel: 0 },
-        Val::Sample { sampler: s1, uv: uv1, channel: 1 },
-        Val::Sample { sampler: s2, uv: uv2, channel: 2 },
-        Val::Leaf(Leaf::Const(bits)),
-    ] = values
+    if let [Val::Sample {
+        sampler,
+        uv,
+        channel: 0,
+    }, Val::Sample {
+        sampler: s1,
+        uv: uv1,
+        channel: 1,
+    }, Val::Sample {
+        sampler: s2,
+        uv: uv2,
+        channel: 2,
+    }, Val::Leaf(Leaf::Const(bits))] = values
     {
         if s1 == sampler && uv1 == uv && s2 == sampler && uv2 == uv {
             return Some(textured_kernel(
@@ -946,12 +1219,21 @@ fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
     let mut affine_fused = None;
     for (ch, value) in values.iter().enumerate() {
         match *value {
-            Val::Sample { sampler, uv, channel } if channel as usize == ch => {
+            Val::Sample {
+                sampler,
+                uv,
+                channel,
+            } if channel as usize == ch => {
                 all_scaled = false;
                 all_affine = false;
                 sample = Some((sampler, uv));
             }
-            Val::Scaled { sampler, uv, channel, factor } if channel as usize == ch => {
+            Val::Scaled {
+                sampler,
+                uv,
+                channel,
+                factor,
+            } if channel as usize == ch => {
                 all_sample = false;
                 all_affine = false;
                 factors[ch] = factor;
@@ -960,9 +1242,14 @@ fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
                     _ => sample = Some((sampler, uv)),
                 }
             }
-            Val::Affine { sampler, uv, channel, scale, bias, fused }
-                if channel as usize == ch =>
-            {
+            Val::Affine {
+                sampler,
+                uv,
+                channel,
+                scale,
+                bias,
+                fused,
+            } if channel as usize == ch => {
                 all_sample = false;
                 all_scaled = false;
                 scales[ch] = scale;
@@ -989,7 +1276,11 @@ fn classify_values(values: [Val; 4]) -> Option<NativeFragKernel> {
     }
     if all_affine {
         let fused = affine_fused?;
-        let color = ColorMod::Affine { scale: scales, bias: biases, fused };
+        let color = ColorMod::Affine {
+            scale: scales,
+            bias: biases,
+            fused,
+        };
         return Some(textured_kernel(uv, sampler, color));
     }
     None
@@ -1011,11 +1302,11 @@ const MAX_TEMPS: usize = 32;
 /// Fixed 32-lane temporary file shared by every tape kernel.
 type TapeRegs = [Lane16; MAX_TEMPS];
 /// Longest tape a kernel stores; covers the 23-tap UnrealBloom Gaussian blur.
-const MAX_TAPE_OPS: usize = 128;
+const MAX_TAPE_OPS: usize = 109;
 /// Most texture samples a tape may carry; covers the 23-tap UnrealBloom Gaussian blur.
 const MAX_TAPE_SAMPLES: u8 = 24;
 /// Largest window of literal constants a tape can address.
-const MAX_TAPE_CONSTS: usize = 8;
+const MAX_TAPE_CONSTS: usize = 32;
 /// Distinct scalar UV offsets a shifted sample op can reference.
 const MAX_UV_DELTAS: usize = 8;
 /// Delta table byte reserved for coordinates with no UV offset; no real operand encodes it.
@@ -1080,6 +1371,27 @@ const EXT_COS: u8 = 9;
 const EXT_ABS: u8 = 10;
 const EXT_MUL_SIN: u8 = 11;
 const EXT_MUL_COS: u8 = 12;
+const EXT_FLOOR: u8 = 13;
+const EXT_FRACT: u8 = 14;
+const EXT_EXP: u8 = 15;
+const EXT_EXP2: u8 = 16;
+const EXT_LOG: u8 = 17;
+const EXT_LOG2: u8 = 18;
+const EXT_VNEG: u8 = 19;
+const EXT_VABS: u8 = 20;
+const EXT_VSQRT: u8 = 21;
+const EXT_VFLOOR: u8 = 22;
+const EXT_VFRACT: u8 = 23;
+const EXT_VEXP: u8 = 24;
+const EXT_VEXP2: u8 = 25;
+const EXT_VSIN: u8 = 26;
+const EXT_VCOS: u8 = 27;
+const EXT_VMAXS: u8 = 28;
+const EXT_VMINS: u8 = 29;
+const EXT_VDIVS: u8 = 30;
+const EXT_VSTEPS: u8 = 31;
+const EXT_VSTEPR: u8 = 32;
+const EXT_VDIVR: u8 = 33;
 
 /// Fused micro-op kinds that reuse a base opcode with bit 7 set. Each keeps the operands
 /// needed to reproduce the unfused pair or triple bit for bit.
@@ -1090,6 +1402,14 @@ const K_VMUL_SUBR: u8 = 0x80 | K_VMULS;
 const K_SUB_DIV_CLAMP: u8 = 0x80 | K_CLAMP;
 const K_LEN2: u8 = 0x80 | K_SQRT;
 const K_MULADD_SIN: u8 = 0x80 | K_MULADD;
+const K_VSELECT: u8 = 0x80 | K_SELECT;
+const K_CROSS3: u8 = 0x80 | K_DOT3;
+const K_VFMSUB_S: u8 = 0x80 | K_VFMADDS;
+const K_SMOOTHSTEP: u8 = 0x80 | K_MUL;
+const K_SMOOTHSTEP_PRE: u8 = 0x80 | K_DIV;
+const K_NOT: u8 = 0x80 | K_NEG;
+const K_VMIXS: u8 = 0x80 | K_POW;
+const K_VCLAMPS: u8 = 0x80 | K_MIN;
 
 /// One native SIMD micro-op. The packed head holds `kind` in its low byte (opcode in its low
 /// five bits, `width - 1` in bits 5-6), `dst` next, then operands `a` and `b`; `c` holds the
@@ -1119,7 +1439,10 @@ impl MicroOp {
 
     #[inline(always)]
     fn new(kind: u8, dst: u8, a: u8, b: u8, c: u8) -> Self {
-        Self { head: u32::from_le_bytes([kind, dst, a, b]), c }
+        Self {
+            head: u32::from_le_bytes([kind, dst, a, b]),
+            c,
+        }
     }
 
     #[inline(always)]
@@ -1316,11 +1639,16 @@ fn emit_op(
 fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
     match kind {
         K_DOT3 => [3, 3, 0, 0],
+        K_CROSS3 => [3, 3, 0, 0],
         K_NORM3 => [3, 0, 0, 0],
-        K_VADD | K_VSUB | K_VMUL => [width, width, 0, 0],
+        K_VADD | K_VSUB | K_VMUL | K_DIV | K_MAX | K_MIN => [width, width, 0, 0],
         K_VMULS => [width, 1, 0, 0],
         K_VFMADD => [width, width, width, 0],
-        K_VFMADDS => [width, 1, width, 0],
+        K_VFMADDS | K_VFMSUB_S => [width, 1, width, 0],
+        K_VSELECT => [1, width, width, 0],
+        K_SMOOTHSTEP | K_SMOOTHSTEP_PRE => [width, width, width, 0],
+        K_VMIXS => [width, width, 1, 0],
+        K_VCLAMPS => [width, 1, 1, 0],
         K_LOAD => [width, 0, 0, 0],
         K_SAMPLE2D | K_CMP | K_AND | K_DISCARD_CMP => [1, 1, 0, 0],
         K_SAMPLE2D_MULS => [1, 1, 1, 0],
@@ -1340,7 +1668,12 @@ fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
 fn raw_reads(op: &RawOp, out: &mut [u16; 16]) -> usize {
     let mut n = 0;
     let ol = operand_lanes(op.kind(), op.width);
-    for (vals, lanes) in [(&op.a(), ol[0]), (&op.b(), ol[1]), (&op.c(), ol[2]), (&op.d, ol[3])] {
+    for (vals, lanes) in [
+        (&op.a(), ol[0]),
+        (&op.b(), ol[1]),
+        (&op.c(), ol[2]),
+        (&op.d, ol[3]),
+    ] {
         for &v in &vals[..lanes as usize] {
             if let RVal::Temp(r) = v {
                 if n < out.len() {
@@ -1362,13 +1695,7 @@ fn raw_reads(op: &RawOp, out: &mut [u16; 16]) -> usize {
 }
 
 /// Encodes one operand, widening the varying and uniform coverage the caller must satisfy.
-fn enc_src(
-    v: RVal,
-    lanes: u8,
-    map: &[u8],
-    inputs: &mut u8,
-    uniforms: &mut u8,
-) -> Option<u8> {
+fn enc_src(v: RVal, lanes: u8, map: &[u8], inputs: &mut u8, uniforms: &mut u8) -> Option<u8> {
     match v {
         RVal::Temp(r) => {
             let p = *map.get(r as usize)?;
@@ -1440,8 +1767,7 @@ fn run_is_contiguous(vals: &[RVal; 4], lanes: u8, map: &[u8]) -> Option<u8> {
                     return None;
                 }
             }
-            (usize::from(slot) + lanes <= MAX_TAPE_CONSTS)
-                .then_some((SRC_CONST << 6) | slot as u8)
+            (usize::from(slot) + lanes <= MAX_TAPE_CONSTS).then_some((SRC_CONST << 6) | slot as u8)
         }
         RVal::Unused => None,
     }
@@ -1451,19 +1777,30 @@ fn run_is_contiguous(vals: &[RVal; 4], lanes: u8, map: &[u8]) -> Option<u8> {
 struct Hoist {
     input: u64,
     uniform: u64,
-    constant: u8,
+    constant: u64,
     uniform_base: u8,
     constant_base: u8,
 }
 
 impl Hoist {
-    const NONE: Self =
-        Self { input: 0, uniform: 0, constant: 0, uniform_base: 0, constant_base: 0 };
+    const NONE: Self = Self {
+        input: 0,
+        uniform: 0,
+        constant: 0,
+        uniform_base: 0,
+        constant_base: 0,
+    };
 
-    fn new(input: u64, uniform: u64, constant: u8) -> Self {
+    fn new(input: u64, uniform: u64, constant: u64) -> Self {
         let uniform_base = input.count_ones() as u8;
         let constant_base = uniform_base + uniform.count_ones() as u8;
-        Self { input, uniform, constant, uniform_base, constant_base }
+        Self {
+            input,
+            uniform,
+            constant,
+            uniform_base,
+            constant_base,
+        }
     }
 
     fn slot(&self, v: RVal) -> Option<u8> {
@@ -1473,7 +1810,7 @@ impl Hoist {
                 (self.uniform, u32::from(i), self.uniform_base)
             }
             RVal::Const(c) if (c as usize) < MAX_TAPE_CONSTS => {
-                (u64::from(self.constant), u32::from(c), self.constant_base)
+                (self.constant, u32::from(c), self.constant_base)
             }
             _ => return None,
         };
@@ -1501,24 +1838,29 @@ impl Hoist {
     }
 }
 
-fn mark_source(v: RVal, input: &mut u64, uniform: &mut u64, constant: &mut u8) {
+fn mark_source(v: RVal, input: &mut u64, uniform: &mut u64, constant: &mut u64) {
     match v {
         RVal::Input(s) if (s as usize) < 64 => *input |= 1u64 << s,
         RVal::Uniform(i) if (i as usize) < 64 => *uniform |= 1u64 << i,
-        RVal::Const(c) if (c as usize) < MAX_TAPE_CONSTS => *constant |= 1u8 << c,
+        RVal::Const(c) if (c as usize) < MAX_TAPE_CONSTS => *constant |= 1u64 << c,
         _ => {}
     }
 }
 
 /// Scans raw ops for the source bitmasks and whether hoisting is worth its load ops.
 #[inline(never)]
-fn source_masks(raw: &[RawOp]) -> (u64, u64, u8, bool) {
-    let (mut input, mut uniform, mut constant) = (0u64, 0u64, 0u8);
+fn source_masks(raw: &[RawOp]) -> (u64, u64, u64, bool) {
+    let (mut input, mut uniform, mut constant) = (0u64, 0u64, 0u64);
     let (mut any_uv, mut any_other) = (false, false);
     let mut reads = 0u32;
     for op in raw {
         let ol = operand_lanes(op.kind(), op.width);
-        for (vals, lanes) in [(&op.a(), ol[0]), (&op.b(), ol[1]), (&op.c(), ol[2]), (&op.d, ol[3])] {
+        for (vals, lanes) in [
+            (&op.a(), ol[0]),
+            (&op.b(), ol[1]),
+            (&op.c(), ol[2]),
+            (&op.d, ol[3]),
+        ] {
             for &v in &vals[..lanes as usize] {
                 mark_source(v, &mut input, &mut uniform, &mut constant);
                 if matches!(v, RVal::Input(_) | RVal::Uniform(_) | RVal::Const(_)) {
@@ -1643,7 +1985,9 @@ fn reg_live_after(raw: &[RawOp], out_vals: &[RVal; 4], start: usize, reg: u16) -
             return false;
         }
     }
-    out_vals.iter().any(|v| matches!(v, RVal::Temp(r) if *r == reg))
+    out_vals
+        .iter()
+        .any(|v| matches!(v, RVal::Temp(r) if *r == reg))
 }
 
 /// Fuses `Sample2D` plus a scalar weight mul/madd when the sample run dies at the consumer.
@@ -1671,8 +2015,7 @@ fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
         let wn = u16::from(width);
         let sbase = sample.dst();
         let dst = consumer.dst();
-        let sample_lanes =
-            (0..wn).all(|k| consumer.a()[k as usize] == RVal::Temp(sbase + k));
+        let sample_lanes = (0..wn).all(|k| consumer.a()[k as usize] == RVal::Temp(sbase + k));
         let dst_clear = runs_disjoint(dst, wn, sbase, 4);
         let weight_clear = !matches!(consumer.b()[0], RVal::Temp(r) if sbase <= r && r < sbase + 4);
         let sample_clear = (sbase..sbase + 4).all(|r| !reg_live_after(raw, out_vals, i + 2, r));
@@ -1688,8 +2031,8 @@ fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             }
             if acc_ok {
                 let same = acc_base == dst;
-                let disjoint = runs_disjoint(acc_base, wn, dst, wn)
-                    && runs_disjoint(acc_base, wn, sbase, 4);
+                let disjoint =
+                    runs_disjoint(acc_base, wn, dst, wn) && runs_disjoint(acc_base, wn, sbase, 4);
                 let acc_clear =
                     (acc_base..acc_base + wn).all(|r| !reg_live_after(raw, out_vals, i + 2, r));
                 acc_ok = (same || disjoint) && acc_clear;
@@ -1700,14 +2043,22 @@ fn fuse_sample2d(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             continue;
         }
         let fused = RawOp {
-            kind: if madd { K_SAMPLE2D_MADD } else { K_SAMPLE2D_MULS },
+            kind: if madd {
+                K_SAMPLE2D_MADD
+            } else {
+                K_SAMPLE2D_MULS
+            },
             width,
             dst,
             lanes: consumer.lanes,
             a: sample.a(),
             b: sample.b(),
             c: consumer.b(),
-            d: if madd { consumer.c() } else { [RVal::Unused; 4] },
+            d: if madd {
+                consumer.c()
+            } else {
+                [RVal::Unused; 4]
+            },
             du: RVal::Unused,
             dv: RVal::Unused,
             imm: sample.imm,
@@ -1731,10 +2082,8 @@ fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             && second.width == 3
             && second.lanes == 3
         {
-            let lanes_ok =
-                (0..3).all(|k| second.a()[k] == RVal::Temp(first.dst() + k as u16));
-            let dead = (0..3)
-                .all(|r| !reg_live_after(raw, out_vals, i + 2, first.dst() + r));
+            let lanes_ok = (0..3).all(|k| second.a()[k] == RVal::Temp(first.dst() + k as u16));
+            let dead = (0..3).all(|r| !reg_live_after(raw, out_vals, i + 2, first.dst() + r));
             if lanes_ok && dead {
                 raw[i] = RawOp {
                     kind: K_NORM3_BIN,
@@ -1802,8 +2151,7 @@ fn fuse_sin_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             && second.width == 1
             && second.lanes == 1
             && second.a()[0] == RVal::Temp(first.dst())
-            && (first.dst() == second.dst()
-                || !reg_live_after(raw, out_vals, i + 2, first.dst()));
+            && (first.dst() == second.dst() || !reg_live_after(raw, out_vals, i + 2, first.dst()));
         let trig = matches!(second.imm, EXT_SIN | EXT_COS);
         if !(scalar && feeds && trig) {
             i += 1;
@@ -1821,7 +2169,11 @@ fn fuse_sin_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
                 d: [RVal::Unused; 4],
                 du: RVal::Unused,
                 dv: RVal::Unused,
-                imm: if second.imm == EXT_SIN { EXT_MUL_SIN } else { EXT_MUL_COS },
+                imm: if second.imm == EXT_SIN {
+                    EXT_MUL_SIN
+                } else {
+                    EXT_MUL_COS
+                },
             }
         } else if first.kind() == K_MULADD && second.imm == EXT_SIN {
             RawOp {
@@ -1856,9 +2208,8 @@ fn fuse_chain_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4], consts: &[f32; MAX
             let first = raw[i];
             let second = raw[i + 1];
             let third = raw[i + 2];
-            if let Some(fused) =
-                fuse_len2(first, second, third, raw, out_vals, i)
-                    .or_else(|| fuse_sub_div_clamp(first, second, third, raw, out_vals, i, consts))
+            if let Some(fused) = fuse_len2(first, second, third, raw, out_vals, i)
+                .or_else(|| fuse_sub_div_clamp(first, second, third, raw, out_vals, i, consts))
             {
                 raw[i] = fused;
                 raw.remove(i + 1);
@@ -2010,10 +2361,7 @@ fn fuse_vmul_pair(
     out_vals: &[RVal; 4],
     i: usize,
 ) -> Option<RawOp> {
-    if first.kind() != K_VMULS
-        || first.width == 0
-        || first.width > 4
-        || first.lanes != first.width
+    if first.kind() != K_VMULS || first.width == 0 || first.width > 4 || first.lanes != first.width
     {
         return None;
     }
@@ -2021,7 +2369,12 @@ fn fuse_vmul_pair(
     if second.width != width
         || second.lanes != width
         || !temp_run(&second.a(), width, first.dst())
-        || !runs_disjoint(first.dst(), u16::from(width), second.dst(), u16::from(width))
+        || !runs_disjoint(
+            first.dst(),
+            u16::from(width),
+            second.dst(),
+            u16::from(width),
+        )
     {
         return None;
     }
@@ -2105,10 +2458,20 @@ fn resolve_uv_coord(raw: &[RawOp], i: usize, v: RVal) -> Option<UvCoord> {
         return None;
     }
     let RVal::Temp(t) = v else {
-        return Some(UvCoord { base: v, delta: RVal::Unused, sub: false });
+        return Some(UvCoord {
+            base: v,
+            delta: RVal::Unused,
+            sub: false,
+        });
     };
-    let plain = UvCoord { base: v, delta: RVal::Unused, sub: false };
-    let Some(d) = last_write(raw, i, t) else { return Some(plain) };
+    let plain = UvCoord {
+        base: v,
+        delta: RVal::Unused,
+        sub: false,
+    };
+    let Some(d) = last_write(raw, i, t) else {
+        return Some(plain);
+    };
     let op = &raw[d];
     if op.kind() == K_NEG && op.width == 1 && op.lanes == 1 && op.dst() == t {
         return None;
@@ -2151,14 +2514,18 @@ fn resolve_uv_coord(raw: &[RawOp], i: usize, v: RVal) -> Option<UvCoord> {
 /// Resolves the `(u, v)` sample coordinates, fusing a 2-lane `VADD`/`VSUB` offset pair as
 /// well as scalar offset ops.
 #[inline(never)]
-fn resolve_uv_pair(raw: &[RawOp], i: usize, u_src: RVal, v_src: RVal) -> Option<(UvCoord, UvCoord)> {
+fn resolve_uv_pair(
+    raw: &[RawOp],
+    i: usize,
+    u_src: RVal,
+    v_src: RVal,
+) -> Option<(UvCoord, UvCoord)> {
     if let (RVal::Temp(tu), RVal::Temp(tv)) = (u_src, v_src) {
         if tu != tv && (tu == tv.wrapping_add(1) || tv == tu.wrapping_add(1)) {
             let base_t = tu.min(tv);
             if let Some(d) = last_write(raw, i, base_t) {
                 let op = raw[d];
-                let vector =
-                    matches!(op.kind(), K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
+                let vector = matches!(op.kind(), K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
                 if vector && op.dst() == base_t && last_write(raw, i, base_t + 1) == Some(d) {
                     let u_lane = if tu == base_t { 0 } else { 1 };
                     let v_lane = 1 - u_lane;
@@ -2289,9 +2656,7 @@ fn fuse_uv_offsets(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             let scalar =
                 matches!(op.kind(), K_ADD | K_SUB | K_NEG) && op.width == 1 && op.lanes == 1;
             let vector = matches!(op.kind(), K_VADD | K_VSUB) && op.width == 2 && op.lanes == 2;
-            if (scalar || vector)
-                && !run_live_after(raw, out_vals, i + 1, op.dst(), op.lanes)
-            {
+            if (scalar || vector) && !run_live_after(raw, out_vals, i + 1, op.dst(), op.lanes) {
                 raw.remove(i);
                 changed = true;
             } else {
@@ -2360,7 +2725,13 @@ fn emit_hoist_group(
         push_op(
             tape,
             op_len,
-            MicroOp::new(K_LOAD | (width_bits << 5), *next_slot, (tag << 6) | start as u8, 0, 0),
+            MicroOp::new(
+                K_LOAD | (width_bits << 5),
+                *next_slot,
+                (tag << 6) | start as u8,
+                0,
+                0,
+            ),
         )?;
         *next_slot += count as u8;
         mask &= !(((1u64 << count) - 1) << start);
@@ -2374,16 +2745,12 @@ fn emit_hoist_ops(tape: &mut MicroTape, op_len: &mut usize, hoist: &Hoist) -> Op
     let mut next_slot = 0u8;
     emit_hoist_group(SRC_INPUT, hoist.input, tape, op_len, &mut next_slot)?;
     emit_hoist_group(SRC_UNIFORM, hoist.uniform, tape, op_len, &mut next_slot)?;
-    emit_hoist_group(SRC_CONST, u64::from(hoist.constant), tape, op_len, &mut next_slot)?;
+    emit_hoist_group(SRC_CONST, hoist.constant, tape, op_len, &mut next_slot)?;
     Some(next_slot)
 }
 
 /// Adds or finds one UV delta operand byte in the tape's compact table.
-fn delta_slot(
-    deltas: &mut [u8; MAX_UV_DELTAS],
-    count: &mut usize,
-    byte: u8,
-) -> Option<u8> {
+fn delta_slot(deltas: &mut [u8; MAX_UV_DELTAS], count: &mut usize, byte: u8) -> Option<u8> {
     for (i, &d) in deltas.iter().enumerate().take(*count) {
         if d == byte {
             return Some(i as u8);
@@ -2519,9 +2886,17 @@ fn encode_tape_ops(
         } else {
             c
         };
-        let sub_bit = if op.kind() == K_NORM3_BIN && op.imm != 0 { 1u8 << 7 } else { 0 };
+        let sub_bit = if op.kind() == K_NORM3_BIN && op.imm != 0 {
+            1u8 << 7
+        } else {
+            0
+        };
         let kind = op.kind() | (width_bits << 5) | if uv { 1u8 << 7 } else { 0 } | sub_bit;
-        let dst_bits = if fused_sample { base | ((op.imm & 7) << 5) } else { base };
+        let dst_bits = if fused_sample {
+            base | ((op.imm & 7) << 5)
+        } else {
+            base
+        };
         push_op(tape, op_len, MicroOp::new(kind, dst_bits, a, b, c_byte))?;
         if !fused_sample {
             *used |= run_mask(base, op.lanes);
@@ -2576,12 +2951,24 @@ fn encode_tape_ops(
         } else {
             match kind {
                 K_DISCARD_IF | K_DISCARD_CMP => 0,
-                K_DOT3 | K_DOT3_MAX => 1,
+                K_DOT3 | K_DOT3_MAX => {
+                    if op.kind() & 0x80 != 0 && kind == K_DOT3 {
+                        width as u8
+                    } else {
+                        1
+                    }
+                }
                 K_NORM3 | K_NORM3_BIN => 3,
                 K_SAMPLE2D => 4,
                 K_SAMPLE2D_MADD | K_SAMPLE2D_MULS => width as u8,
-                K_VADD | K_VSUB | K_VMUL | K_VMULS | K_VFMADD | K_VFMADDS | K_LOAD => {
-                    width as u8
+                K_VADD | K_VSUB | K_VMUL | K_VMULS | K_VFMADD | K_VFMADDS | K_LOAD | K_DIV
+                | K_MAX | K_MIN | K_SELECT | K_POW => width as u8,
+                K_MUL => {
+                    if op.kind() & 0x80 != 0 {
+                        width as u8
+                    } else {
+                        1
+                    }
                 }
                 _ => 1,
             }
@@ -2635,9 +3022,22 @@ fn encode_tape(
     let mut used: u32 = 0;
     if hoist.input != 0 || hoist.uniform != 0 || hoist.constant != 0 {
         let next_slot = emit_hoist_ops(tape, &mut op_len, &hoist)?;
-        used = if next_slot >= 32 { u32::MAX } else { (1u32 << next_slot) - 1 };
+        used = if next_slot >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << next_slot) - 1
+        };
     }
-    encode_tape_ops(raw, &dead, num_regs, out_vals, &hoist, tape, &mut op_len, &mut used)
+    encode_tape_ops(
+        raw,
+        &dead,
+        num_regs,
+        out_vals,
+        &hoist,
+        tape,
+        &mut op_len,
+        &mut used,
+    )
 }
 
 /// First run of `lanes` consecutive free temporaries.
@@ -2649,9 +3049,9 @@ fn alloc_run(used: u32, lanes: u8) -> Option<u8> {
     if lanes > MAX_TEMPS {
         return None;
     }
-    (0..=MAX_TEMPS - lanes).find(|&base| used & run_mask(base as u8, lanes as u8) == 0).map(
-        |base| base as u8,
-    )
+    (0..=MAX_TEMPS - lanes)
+        .find(|&base| used & run_mask(base as u8, lanes as u8) == 0)
+        .map(|base| base as u8)
 }
 
 fn run_mask(base: u8, lanes: u8) -> u32 {
@@ -2663,11 +3063,13 @@ fn run_mask(base: u8, lanes: u8) -> u32 {
 }
 
 /// Appends one constant value to the compact window and returns its slot.
-fn alloc_const(
-    consts: &mut [f32; MAX_TAPE_CONSTS],
-    next: &mut u8,
-    value: f32,
-) -> Option<u16> {
+fn alloc_const(consts: &mut [f32; MAX_TAPE_CONSTS], next: &mut u8, value: f32) -> Option<u16> {
+    let bits = value.to_bits();
+    for (i, &v) in consts.iter().enumerate().take(usize::from(*next)) {
+        if v.to_bits() == bits {
+            return Some(i as u16);
+        }
+    }
     let slot = usize::from(*next);
     if slot >= MAX_TAPE_CONSTS {
         return None;
@@ -2711,6 +3113,9 @@ fn emit_ir_op(
         }
         Op::Neg { dst, src } => {
             emit_op(raw, regs, K_NEG, 1, dst, 1, src, NO_REG, NO_REG)?;
+        }
+        Op::Not { dst, src } => {
+            emit_op(raw, regs, K_NOT, 1, dst, 1, src, NO_REG, NO_REG)?;
         }
         Op::Add { dst, a, b } => {
             emit_op(raw, regs, K_ADD, 1, dst, 1, a, b, NO_REG)?;
@@ -2770,22 +3175,59 @@ fn emit_ir_op(
         Op::Rsqrt { dst, src } => {
             emit_op(raw, regs, K_RSQRT, 1, dst, 1, src, NO_REG, NO_REG)?;
         }
+        Op::Floor { dst, src }
+        | Op::Fract { dst, src }
+        | Op::Exp { dst, src }
+        | Op::Exp2 { dst, src }
+        | Op::Log { dst, src }
+        | Op::Log2 { dst, src } => {
+            let code = match *op {
+                Op::Floor { .. } => EXT_FLOOR,
+                Op::Fract { .. } => EXT_FRACT,
+                Op::Exp { .. } => EXT_EXP,
+                Op::Exp2 { .. } => EXT_EXP2,
+                Op::Log { .. } => EXT_LOG,
+                _ => EXT_LOG2,
+            };
+            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = code;
+            }
+        }
         Op::Dot3 { dst, a, b } => {
             emit_op(raw, regs, K_DOT3, 3, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Cross3 { dst, a, b } => {
+            emit_op(raw, regs, K_CROSS3, 3, dst, 3, a, b, NO_REG)?;
         }
         Op::Norm3 { dst, src } => {
             emit_op(raw, regs, K_NORM3, 3, dst, 3, src, NO_REG, NO_REG)?;
         }
-        Op::VecBin { op, count, dst, a, b } => {
+        Op::VecBin {
+            op,
+            count,
+            dst,
+            a,
+            b,
+        } => {
             let kind = match op {
                 VecBinOp::Add => K_VADD,
                 VecBinOp::Sub => K_VSUB,
                 VecBinOp::Mul => K_VMUL,
+                VecBinOp::Div => K_DIV,
+                VecBinOp::Min => K_MIN,
+                VecBinOp::Max => K_MAX,
                 _ => return None,
             };
             emit_op(raw, regs, kind, count, dst, count, a, b, NO_REG)?;
         }
-        Op::VecBinS { op, count, dst, a, s } => {
+        Op::VecBinS {
+            op,
+            count,
+            dst,
+            a,
+            s,
+        } => {
             let code = match op {
                 VecBinOp::Mul => {
                     emit_op(raw, regs, K_VMULS, count, dst, count, a, s, NO_REG)?;
@@ -2794,12 +3236,132 @@ fn emit_ir_op(
                 VecBinOp::Add => EXT_VADDS,
                 VecBinOp::Sub => EXT_VSUBS,
                 VecBinOp::SubR => EXT_VSUBR,
-                _ => return None,
+                VecBinOp::Min => EXT_VMINS,
+                VecBinOp::Max => EXT_VMAXS,
+                VecBinOp::Div => EXT_VDIVS,
+                VecBinOp::DivR => EXT_VDIVR,
+                VecBinOp::Step => EXT_VSTEPS,
+                VecBinOp::StepR => EXT_VSTEPR,
             };
             emit_op(raw, regs, K_EXT, count, dst, count, a, s, NO_REG)?;
             if let Some(last) = raw.last_mut() {
                 last.imm = code;
             }
+        }
+        Op::VecUn {
+            op,
+            count,
+            dst,
+            src,
+        } => {
+            let code = match op {
+                VecUnOp::Neg => EXT_VNEG,
+                VecUnOp::Abs => EXT_VABS,
+                VecUnOp::Sqrt => EXT_VSQRT,
+                VecUnOp::Floor => EXT_VFLOOR,
+                VecUnOp::Fract => EXT_VFRACT,
+                VecUnOp::Exp => EXT_VEXP,
+                VecUnOp::Exp2 => EXT_VEXP2,
+                VecUnOp::Sin => EXT_VSIN,
+                VecUnOp::Cos => EXT_VCOS,
+            };
+            emit_op(raw, regs, K_EXT, count, dst, count, src, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = code;
+            }
+        }
+        Op::VecSelect {
+            count,
+            dst,
+            cond,
+            t,
+            f,
+        } => {
+            emit_op(raw, regs, K_VSELECT, count, dst, count, cond, t, f)?;
+        }
+        Op::VecFmsubS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => {
+            emit_op(raw, regs, K_VFMSUB_S, count, dst, count, a, s, c)?;
+        }
+        Op::VecMixS {
+            dst,
+            a,
+            b,
+            t,
+            count,
+        } => {
+            emit_op(raw, regs, K_VMIXS, count, dst, count, a, b, t)?;
+        }
+        Op::VecClampS {
+            dst,
+            src,
+            lo,
+            hi,
+            count,
+        } => {
+            emit_op(raw, regs, K_VCLAMPS, count, dst, count, src, lo, hi)?;
+        }
+        Op::Smoothstep {
+            dst,
+            x,
+            e0,
+            e1,
+            count,
+            flags,
+        } => {
+            let fixed_x = flags & 0b100 != 0;
+            let fixed_e0 = flags & 0b1 != 0;
+            let fixed_e1 = flags & 0b10 != 0;
+            let mut av = [RVal::Unused; 4];
+            let mut bv = [RVal::Unused; 4];
+            let mut cv = [RVal::Unused; 4];
+            for k in 0..count as u16 {
+                let lane = k as usize;
+                av[lane] = if fixed_x {
+                    src_of(regs, x)?
+                } else {
+                    src_of(regs, x.checked_add(k)?)?
+                };
+                bv[lane] = if fixed_e0 {
+                    src_of(regs, e0)?
+                } else {
+                    src_of(regs, e0.checked_add(k)?)?
+                };
+                cv[lane] = if fixed_e1 {
+                    src_of(regs, e1)?
+                } else {
+                    src_of(regs, e1.checked_add(k)?)?
+                };
+            }
+            if raw.len() >= MAX_TAPE_OPS {
+                return None;
+            }
+            for k in 0..u16::from(count) {
+                *regs.get_mut(dst as usize + k as usize)? = Some(RVal::Temp(dst + k));
+            }
+            let kind = if flags & 0b1000 != 0 {
+                K_SMOOTHSTEP_PRE
+            } else {
+                K_SMOOTHSTEP
+            };
+            raw.push(RawOp {
+                kind,
+                width: count,
+                dst,
+                lanes: count,
+                a: av,
+                b: bv,
+                c: cv,
+                d: [RVal::Unused; 4],
+                du: RVal::Unused,
+                dv: RVal::Unused,
+                imm: 0,
+            });
         }
         Op::LoadBuiltin { dst, id } => {
             let code = match id {
@@ -2848,10 +3410,22 @@ fn emit_ir_op(
                 last.imm = EXT_FWIDTH;
             }
         }
-        Op::VecFmadd { count, dst, a, b, c } => {
+        Op::VecFmadd {
+            count,
+            dst,
+            a,
+            b,
+            c,
+        } => {
             emit_op(raw, regs, K_VFMADD, count, dst, count, a, b, c)?;
         }
-        Op::VecFmaddS { count, dst, a, s, c } => {
+        Op::VecFmaddS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => {
             emit_op(raw, regs, K_VFMADDS, count, dst, count, a, s, c)?;
         }
         Op::Sample2D { dst, sampler, u, v } => {
@@ -3143,6 +3717,117 @@ fn remap_high_uniforms(
     Some(())
 }
 
+/// Allocates `lanes` fresh IR registers for a mask or masked-write temporary.
+fn alloc_ir_run(regs: &mut Vec<Option<RVal>>, num_regs: &mut usize, lanes: usize) -> Option<u16> {
+    if lanes == 0 {
+        return None;
+    }
+    let end = num_regs.checked_add(lanes)?;
+    if end > usize::from(u16::MAX) + 1 {
+        return None;
+    }
+    let id = u16::try_from(*num_regs).ok()?;
+    *num_regs = end;
+    if regs.len() < end {
+        regs.resize(end, None);
+    }
+    Some(id)
+}
+
+fn emit_mask_cmp(
+    raw: &mut Vec<RawOp>,
+    regs: &mut Vec<Option<RVal>>,
+    num_regs: &mut usize,
+    cmp: CmpOp,
+    a: u16,
+    b: u16,
+) -> Option<u16> {
+    let dst = alloc_ir_run(regs, num_regs, 1)?;
+    emit_op(raw, regs, K_CMP, 1, dst, 1, a, b, NO_REG)?;
+    if let Some(last) = raw.last_mut() {
+        last.imm = cmp as u8;
+    }
+    Some(dst)
+}
+
+fn emit_mask_copy(
+    raw: &mut Vec<RawOp>,
+    regs: &mut Vec<Option<RVal>>,
+    num_regs: &mut usize,
+    src: u16,
+) -> Option<u16> {
+    let dst = alloc_ir_run(regs, num_regs, 1)?;
+    emit_op(raw, regs, K_MOV, 1, dst, 1, src, NO_REG, NO_REG)?;
+    Some(dst)
+}
+
+fn emit_mask_and(
+    raw: &mut Vec<RawOp>,
+    regs: &mut Vec<Option<RVal>>,
+    num_regs: &mut usize,
+    a: u16,
+    b: u16,
+) -> Option<u16> {
+    let dst = alloc_ir_run(regs, num_regs, 1)?;
+    emit_op(raw, regs, K_AND, 1, dst, 1, a, b, NO_REG)?;
+    Some(dst)
+}
+
+fn emit_mask_not(
+    raw: &mut Vec<RawOp>,
+    regs: &mut Vec<Option<RVal>>,
+    num_regs: &mut usize,
+    src: u16,
+) -> Option<u16> {
+    let dst = alloc_ir_run(regs, num_regs, 1)?;
+    emit_op(raw, regs, K_NOT, 1, dst, 1, src, NO_REG, NO_REG)?;
+    Some(dst)
+}
+
+fn emit_masked_mov(
+    raw: &mut Vec<RawOp>,
+    regs: &mut Vec<Option<RVal>>,
+    count: u8,
+    dst: u16,
+    src: u16,
+    mask: Option<u16>,
+) -> Option<()> {
+    if let Some(m) = mask {
+        emit_op(raw, regs, K_VSELECT, count, dst, count, m, src, dst)?;
+        return Some(());
+    }
+    if dst == src {
+        return Some(());
+    }
+    for k in 0..u16::from(count) {
+        let v = src_of(regs, src.checked_add(k)?)?;
+        *regs.get_mut(dst as usize + k as usize)? = Some(v);
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_masked_fmadd_s(
+    raw: &mut Vec<RawOp>,
+    regs: &mut Vec<Option<RVal>>,
+    num_regs: &mut usize,
+    count: u8,
+    dst: u16,
+    a: u16,
+    s: u16,
+    c: u16,
+    mask: Option<u16>,
+) -> Option<()> {
+    let Some(m) = mask else {
+        emit_op(raw, regs, K_VFMADDS, count, dst, count, a, s, c)?;
+        return Some(());
+    };
+    let tmp = alloc_ir_run(regs, num_regs, usize::from(count))?;
+    emit_op(raw, regs, K_VFMADDS, count, tmp, count, a, s, c)?;
+    emit_op(raw, regs, K_VSELECT, count, dst, count, m, tmp, dst)?;
+    Some(())
+}
+
 /// Recognizes a straight-line fragment body as a native micro tape. Anything the tape cannot
 /// reproduce exactly returns `None`, so the VM keeps the shader.
 fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFragKernel> {
@@ -3183,36 +3868,153 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     let mut num_regs = fs.num_regs;
     rename_setup_outputs(&mut setup_raw, &mut regs, &mut num_regs)?;
     let mut raw: Vec<RawOp> = Vec::new();
+    let mut mask_stack: Vec<u16> = Vec::new();
+    let mut has_branch = false;
     let mut pc = 0usize;
     while pc < body.len() {
         let op = &body[pc];
-        if allow_discard && matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. }) {
+        if matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. }) {
             let is_discard = matches!(body.get(pc + 1), Some(Op::Discard))
                 && matches!(body.get(pc + 2), Some(Op::MaskPop));
-            if !is_discard {
-                return None;
-            }
-            match *op {
-                Op::MaskPush { cond, skip } if skip as usize == pc + 2 => {
-                    emit_op(&mut raw, &mut regs, K_DISCARD_IF, 1, 0, 0, cond, NO_REG, NO_REG)?;
+            if is_discard {
+                if !allow_discard {
+                    return None;
                 }
-                Op::IfCmp { op: cmp, a, b, skip } if skip as usize == pc + 2 => {
-                    emit_op(&mut raw, &mut regs, K_DISCARD_CMP, 1, 0, 0, a, b, NO_REG)?;
-                    if let Some(last) = raw.last_mut() {
-                        last.imm = cmp as u8;
+                match *op {
+                    Op::MaskPush { cond, skip } if skip as usize == pc + 2 => {
+                        emit_op(
+                            &mut raw,
+                            &mut regs,
+                            K_DISCARD_IF,
+                            1,
+                            0,
+                            0,
+                            cond,
+                            NO_REG,
+                            NO_REG,
+                        )?;
                     }
+                    Op::IfCmp {
+                        op: cmp,
+                        a,
+                        b,
+                        skip,
+                    } if skip as usize == pc + 2 => {
+                        emit_op(&mut raw, &mut regs, K_DISCARD_CMP, 1, 0, 0, a, b, NO_REG)?;
+                        if let Some(last) = raw.last_mut() {
+                            last.imm = cmp as u8;
+                        }
+                    }
+                    _ => return None,
                 }
-                _ => return None,
+                discards += 1;
+                pc += 3;
+                continue;
             }
-            discards += 1;
-            pc += 3;
-            continue;
+        }
+        match *op {
+            Op::IfCmp {
+                op: cmp,
+                a,
+                b,
+                skip: _,
+            } => {
+                has_branch = true;
+                let cond = emit_mask_cmp(&mut raw, &mut regs, &mut num_regs, cmp, a, b)?;
+                let mask = match mask_stack.last().copied() {
+                    Some(parent) => {
+                        emit_mask_and(&mut raw, &mut regs, &mut num_regs, parent, cond)?
+                    }
+                    None => cond,
+                };
+                mask_stack.push(mask);
+                pc += 1;
+                continue;
+            }
+            Op::MaskPush { cond, skip: _ } => {
+                has_branch = true;
+                let mask = match mask_stack.last().copied() {
+                    Some(parent) => {
+                        emit_mask_and(&mut raw, &mut regs, &mut num_regs, parent, cond)?
+                    }
+                    None => emit_mask_copy(&mut raw, &mut regs, &mut num_regs, cond)?,
+                };
+                mask_stack.push(mask);
+                pc += 1;
+                continue;
+            }
+            Op::MaskElse { skip: _ } => {
+                has_branch = true;
+                let current = mask_stack.pop()?;
+                let parent = mask_stack.last().copied();
+                let flipped = emit_mask_not(&mut raw, &mut regs, &mut num_regs, current)?;
+                let mask = match parent {
+                    Some(parent) => {
+                        emit_mask_and(&mut raw, &mut regs, &mut num_regs, parent, flipped)?
+                    }
+                    None => flipped,
+                };
+                mask_stack.push(mask);
+                pc += 1;
+                continue;
+            }
+            Op::MaskPop => {
+                mask_stack.pop()?;
+                pc += 1;
+                continue;
+            }
+            Op::MaskedMov { dst, src } => {
+                let mask = mask_stack.last().copied();
+                emit_masked_mov(&mut raw, &mut regs, 1, dst, src, mask)?;
+                pc += 1;
+                continue;
+            }
+            Op::VecMaskedMov { count, dst, src } => {
+                let mask = mask_stack.last().copied();
+                emit_masked_mov(&mut raw, &mut regs, count, dst, src, mask)?;
+                pc += 1;
+                continue;
+            }
+            Op::VecMaskedFmaddS {
+                count,
+                dst,
+                a,
+                s,
+                c,
+            } => {
+                let mask = mask_stack.last().copied();
+                emit_masked_fmadd_s(
+                    &mut raw,
+                    &mut regs,
+                    &mut num_regs,
+                    count,
+                    dst,
+                    a,
+                    s,
+                    c,
+                    mask,
+                )?;
+                pc += 1;
+                continue;
+            }
+            _ => {}
         }
         if is_control(op) {
             return None;
         }
-        emit_ir_op(op, fs, &mut regs, &mut raw, &mut consts, &mut next_const, &mut samples)?;
+        emit_ir_op(
+            op,
+            fs,
+            &mut regs,
+            &mut raw,
+            &mut consts,
+            &mut next_const,
+            &mut samples,
+        )?;
         pc += 1;
+    }
+    if !mask_stack.is_empty() {
+        return None;
     }
     if samples > MAX_TAPE_SAMPLES {
         return None;
@@ -3247,7 +4049,10 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     };
     encode_tape(&raw, num_regs, out_vals, &mut tape)?;
     tape.discard = discards > 0;
-    if tape.discard && tape.uses_aux() {
+    if (tape.discard || has_branch) && tape.uses_aux() {
+        return None;
+    }
+    if tape.discard && has_branch {
         return None;
     }
     Some(NativeFragKernel::Micro(tape))
@@ -3362,16 +4167,14 @@ fn lane_src<'a>(
         return LaneSrc::Lane(&regs[((src as usize) + off) & mask]);
     }
     match src >> 6 {
-        SRC_INPUT => inputs
-            .get((src as usize & 63) + off)
-            .map_or_else(
-                || {
-                    LaneSrc::Splat(Lane4::splat_f32(f32::from_bits(
-                        u32::from(src) ^ (off as u32),
-                    )))
-                },
-                LaneSrc::Lane,
-            ),
+        SRC_INPUT => inputs.get((src as usize & 63) + off).map_or_else(
+            || {
+                LaneSrc::Splat(Lane4::splat_f32(f32::from_bits(
+                    u32::from(src) ^ (off as u32),
+                )))
+            },
+            LaneSrc::Lane,
+        ),
         SRC_UNIFORM => LaneSrc::Splat(Lane4::splat_f32(
             uniforms
                 .get((src as usize & 63) + off)
@@ -3421,7 +4224,8 @@ fn resolve_run<'a>(
             if end <= dst {
                 head.get(base..end).map(Run::Lanes)
             } else if base >= dst + dst_lanes {
-                tail.get(base - dst - dst_lanes..end - dst - dst_lanes).map(Run::Lanes)
+                tail.get(base - dst - dst_lanes..end - dst - dst_lanes)
+                    .map(Run::Lanes)
             } else {
                 None
             }
@@ -3567,11 +4371,15 @@ fn tape_load(
     let base = usize::from(op.a() & 63) | (usize::from(op.c()) << 6);
     match op.a() >> 6 {
         SRC_INPUT => {
-            let Some(src) = inputs.get(base..base + width) else { return false };
+            let Some(src) = inputs.get(base..base + width) else {
+                return false;
+            };
             out.copy_from_slice(src);
         }
         SRC_UNIFORM => {
-            let Some(src) = uniforms.get(base..base + width) else { return false };
+            let Some(src) = uniforms.get(base..base + width) else {
+                return false;
+            };
             for (slot, &v) in out.iter_mut().zip(src) {
                 *slot = Lane16::splat_f32(v);
             }
@@ -3600,9 +4408,10 @@ fn lane16_src(
         return regs[((src as usize) + off) & (MAX_TEMPS - 1)];
     }
     match src >> 6 {
-        SRC_INPUT => inputs.get((src as usize & 63) + off).copied().unwrap_or_else(|| {
-            Lane16::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32)))
-        }),
+        SRC_INPUT => inputs
+            .get((src as usize & 63) + off)
+            .copied()
+            .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(src) ^ (off as u32)))),
         SRC_UNIFORM => Lane16::splat_f32(
             uniforms
                 .get((src as usize & 63) + off)
@@ -3646,6 +4455,75 @@ fn tape_vbin(
             K_MIN => av.min(bv),
             _ => return false,
         };
+    }
+    true
+}
+
+/// Evaluates `smoothstep` over a contiguous lane run, matching the VM's quad order.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_smoothstep(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let full = op.kind();
+    let width = usize::from((full >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
+        return false;
+    }
+    let precomputed = full & 0x1f == K_DIV;
+    let zero = Lane4::splat_f32(0.0);
+    let one = Lane4::splat_f32(1.0);
+    let two = Lane4::splat_f32(2.0);
+    let three = Lane4::splat_f32(3.0);
+    for k in 0..width {
+        let x = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
+        let e0 = quads_of(lane_src(op.b(), k, regs, mask, inputs, uniforms, consts));
+        let e1 = quads_of(lane_src(op.c(), k, regs, mask, inputs, uniforms, consts));
+        let out = &mut regs[(dst + k) & mask];
+        for q in 0..4 {
+            let num = x[q].sub(e0[q]);
+            let raw = if precomputed {
+                num.mul(e1[q])
+            } else {
+                num.div(e1[q].sub(e0[q]))
+            };
+            let t = raw.max(zero).min(one);
+            out.0[q] = t.mul(t).mul(three.sub(two.mul(t)));
+        }
+    }
+    true
+}
+
+/// Evaluates `min(max(src, lo), hi)` over a contiguous lane run.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_vec_clamp_s(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
+        return false;
+    }
+    let lo = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let hi = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
+    for k in 0..width {
+        let src = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
+        let out = &mut regs[(dst + k) & mask];
+        for q in 0..4 {
+            out.0[q] = src[q].max(lo[q]).min(hi[q]);
+        }
     }
     true
 }
@@ -3694,12 +4572,20 @@ fn tape_vmuls(
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out, tail) = rest.split_at_mut(width);
-    let Some(a) = resolve_run(op.a(), width, head, tail, dst, width, inputs, uniforms, consts)
-    else {
+    let Some(a) = resolve_run(
+        op.a(),
+        width,
+        head,
+        tail,
+        dst,
+        width,
+        inputs,
+        uniforms,
+        consts,
+    ) else {
         return false;
     };
-    let Some(s) = resolve_run1(op.b(), head, tail, dst, width, inputs, uniforms, consts)
-    else {
+    let Some(s) = resolve_run1(op.b(), head, tail, dst, width, inputs, uniforms, consts) else {
         return false;
     };
     let factor = s.lane16();
@@ -3734,13 +4620,18 @@ fn tape_vfmadds(
     if dst + width > MAX_TEMPS {
         return false;
     }
+    let sub = op.kind() & 0x80 != 0;
     let s = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
     for k in 0..width {
         let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
         let c = quads_of(lane_src(op.c(), k, regs, mask, inputs, uniforms, consts));
         let out = &mut regs[(dst + k) & mask];
         for q in 0..4 {
-            out.0[q] = a[q].mul_add(s[q], c[q]);
+            out.0[q] = if sub {
+                a[q].mul_sub(s[q], c[q])
+            } else {
+                a[q].mul_add(s[q], c[q])
+            };
         }
     }
     true
@@ -3829,8 +4720,16 @@ fn sample_window(
     let (head, rest) = regs.split_at_mut(dst);
     let (window, tail) = rest.split_at_mut(4);
     let out: &mut [Lane16; 4] = window.try_into().ok()?;
-    let u_ref = if u < dst { head.get(u)? } else { tail.get(u - dst - 4)? };
-    let v_ref = if v < dst { head.get(v)? } else { tail.get(v - dst - 4)? };
+    let u_ref = if u < dst {
+        head.get(u)?
+    } else {
+        tail.get(u - dst - 4)?
+    };
+    let v_ref = if v < dst {
+        head.get(v)?
+    } else {
+        tail.get(v - dst - 4)?
+    };
     Some((u_ref, v_ref, out))
 }
 
@@ -3983,14 +4882,24 @@ fn tape_sample2d_fused<const FMA: bool>(
         let u = op.a() as usize & (MAX_TEMPS - 1);
         let v = op.b() as usize & (MAX_TEMPS - 1);
         let (before, out_slice) = regs.split_at_mut(scratch);
-        let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else { return };
-        let (Some(u_ref), Some(v_ref)) = (before.get(u), before.get(v)) else { return };
+        let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else {
+            return;
+        };
+        let (Some(u_ref), Some(v_ref)) = (before.get(u), before.get(v)) else {
+            return;
+        };
         sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
     } else if op.a() >> 6 == SRC_INPUT && op.b() >> 6 == SRC_INPUT {
-        let Some(u_ref) = inputs.get((op.a() & 63) as usize) else { return };
-        let Some(v_ref) = inputs.get((op.b() & 63) as usize) else { return };
+        let Some(u_ref) = inputs.get((op.a() & 63) as usize) else {
+            return;
+        };
+        let Some(v_ref) = inputs.get((op.b() & 63) as usize) else {
+            return;
+        };
         let (_, out_slice) = regs.split_at_mut(scratch);
-        let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else { return };
+        let Some(out) = <&mut [Lane16; 4]>::try_from(out_slice).ok() else {
+            return;
+        };
         sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
     } else {
         tape_sample2d_fused_slow::<FMA>(regs, op, inputs, uniforms, consts, samplers, active);
@@ -4185,9 +5094,21 @@ fn uv_coord(
     let id = delta_id & 7;
     if deltas.scalar_mask & (1 << id) != 0 {
         let off = Lane16::splat_f32(deltas.scalar[id as usize]);
-        return if delta_id & 8 != 0 { base.sub(off) } else { base.add(off) };
+        return if delta_id & 8 != 0 {
+            base.sub(off)
+        } else {
+            base.add(off)
+        };
     }
-    let d = lane_at_slice(tape.uv_deltas[id as usize], 0, regs, mask, inputs, uniforms, &tape.consts);
+    let d = lane_at_slice(
+        tape.uv_deltas[id as usize],
+        0,
+        regs,
+        mask,
+        inputs,
+        uniforms,
+        &tape.consts,
+    );
     if delta_id & 8 != 0 {
         base.sub(d)
     } else {
@@ -4252,7 +5173,9 @@ fn tape_sample2d_uv<const FMA: bool>(
     }
     {
         let (_, scratch_slice) = regs.split_at_mut(scratch);
-        let Some(out) = <&mut [Lane16; 4]>::try_from(scratch_slice).ok() else { return };
+        let Some(out) = <&mut [Lane16; 4]>::try_from(scratch_slice).ok() else {
+            return;
+        };
         sample_2d_16_with(unit, samplers, fused_sampler(op), &u, &v, active, out);
     }
     let w = scalar_lane(op.c(), regs, mask, inputs, uniforms, &tape.consts);
@@ -4365,8 +5288,12 @@ fn tape_sample2d_madd_uv_run(
     let scratch = MAX_TEMPS - 4;
     let dst = (first.dst() as usize & 31) & mask;
     let (head, tail) = regs.split_at_mut(scratch);
-    let Ok(scratch_arr) = <&mut [Lane16; 4]>::try_from(tail) else { return 0 };
-    let Some(acc) = head.get_mut(dst..dst + width) else { return 0 };
+    let Ok(scratch_arr) = <&mut [Lane16; 4]>::try_from(tail) else {
+        return 0;
+    };
+    let Some(acc) = head.get_mut(dst..dst + width) else {
+        return 0;
+    };
     let u_base = inputs
         .get((first.a() & 63) as usize)
         .copied()
@@ -4469,11 +5396,25 @@ fn tape_select(
 ) {
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
+    let full = op.kind();
+    let width = usize::from((full >> 5) & 3) + 1;
+    let vector = full & 0x80 != 0;
     let cond = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
-    let t = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
-    let f = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
-    for q in 0..4 {
-        regs[dst].0[q] = Lane4::select(cond[q], t[q], f[q]);
+    if !vector {
+        let t = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+        let f = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
+        for q in 0..4 {
+            regs[dst].0[q] = Lane4::select(cond[q], t[q], f[q]);
+        }
+        return;
+    }
+    for k in 0..width {
+        let t = quads_of(lane_src(op.b(), k, regs, mask, inputs, uniforms, consts));
+        let f = quads_of(lane_src(op.c(), k, regs, mask, inputs, uniforms, consts));
+        let out = &mut regs[(dst + k) & mask];
+        for q in 0..4 {
+            out.0[q] = Lane4::select(cond[q], t[q], f[q]);
+        }
     }
 }
 
@@ -4507,6 +5448,30 @@ fn tape_pow(
     let dst = op.dst() as usize & (MAX_TEMPS - 1);
     for q in 0..4 {
         tape_pow_quad(regs, dst, q, op, inputs, uniforms, consts);
+    }
+}
+
+/// Evaluates `a + (b - a) * t` over a contiguous lane run.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_vec_mix_s(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    let t = quads_of(lane_src(op.c(), 0, regs, mask, inputs, uniforms, consts));
+    for k in 0..width {
+        let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
+        let b = quads_of(lane_src(op.b(), k, regs, mask, inputs, uniforms, consts));
+        let out = &mut regs[(dst + k) & mask];
+        for q in 0..4 {
+            out.0[q] = b[q].sub(a[q]).mul_add(t[q], a[q]);
+        }
     }
 }
 
@@ -4559,13 +5524,13 @@ fn tape_dot3(
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(1);
-    let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else { return false };
-    let Some(a) = resolve_run3(op.a(), head, tail, dst, 1, inputs, uniforms, consts)
-    else {
+    let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else {
         return false;
     };
-    let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts)
-    else {
+    let Some(a) = resolve_run3(op.a(), head, tail, dst, 1, inputs, uniforms, consts) else {
+        return false;
+    };
+    let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts) else {
         return false;
     };
     let mut quads = [Lane4::zero(); 4];
@@ -4575,6 +5540,45 @@ fn tape_dot3(
         quads[q] = av[0].mul(bv[0]).add(av[1].mul(bv[1])).add(av[2].mul(bv[2]));
     }
     out[0] = Lane16(quads);
+    true
+}
+
+/// Evaluates `cross(a, b)` over three-lane runs, matching the VM's quad order.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_cross3(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + 3 > MAX_TEMPS {
+        return false;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (out_slice, tail) = rest.split_at_mut(3);
+    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else {
+        return false;
+    };
+    let Some(a) = resolve_run3(op.a(), head, tail, dst, 3, inputs, uniforms, consts) else {
+        return false;
+    };
+    let Some(b) = resolve_run3(op.b(), head, tail, dst, 3, inputs, uniforms, consts) else {
+        return false;
+    };
+    for q in 0..4 {
+        let av = a.quad(q);
+        let bv = b.quad(q);
+        let o0 = av[1].mul(bv[2]).sub(av[2].mul(bv[1]));
+        let o1 = av[2].mul(bv[0]).sub(av[0].mul(bv[2]));
+        let o2 = av[0].mul(bv[1]).sub(av[1].mul(bv[0]));
+        out[0].0[q] = o0;
+        out[1].0[q] = o1;
+        out[2].0[q] = o2;
+    }
     true
 }
 
@@ -4642,9 +5646,10 @@ fn tape_norm3(
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(3);
-    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else { return false };
-    let Some(src) = resolve_run3(op.a(), head, tail, dst, 3, inputs, uniforms, consts)
-    else {
+    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else {
+        return false;
+    };
+    let Some(src) = resolve_run3(op.a(), head, tail, dst, 3, inputs, uniforms, consts) else {
         return false;
     };
     match src {
@@ -4731,13 +5736,13 @@ fn tape_norm3_bin(
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(3);
-    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else { return false };
-    let Some(a) = resolve_run3(a_src, head, tail, dst, 3, inputs, uniforms, consts)
-    else {
+    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else {
         return false;
     };
-    let Some(b) = resolve_run3(b_src, head, tail, dst, 3, inputs, uniforms, consts)
-    else {
+    let Some(a) = resolve_run3(a_src, head, tail, dst, 3, inputs, uniforms, consts) else {
+        return false;
+    };
+    let Some(b) = resolve_run3(b_src, head, tail, dst, 3, inputs, uniforms, consts) else {
         return false;
     };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
@@ -4764,17 +5769,16 @@ fn tape_dot3_max(
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (out_slice, tail) = rest.split_at_mut(1);
-    let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else { return false };
-    let Some(a) = resolve_run3(op.a(), head, tail, dst, 1, inputs, uniforms, consts)
-    else {
+    let Ok(out) = <&mut [Lane16; 1]>::try_from(out_slice) else {
         return false;
     };
-    let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts)
-    else {
+    let Some(a) = resolve_run3(op.a(), head, tail, dst, 1, inputs, uniforms, consts) else {
         return false;
     };
-    let Some(cap) = resolve_run1(op.c(), head, tail, dst, 1, inputs, uniforms, consts)
-    else {
+    let Some(b) = resolve_run3(op.b(), head, tail, dst, 1, inputs, uniforms, consts) else {
+        return false;
+    };
+    let Some(cap) = resolve_run1(op.c(), head, tail, dst, 1, inputs, uniforms, consts) else {
         return false;
     };
     for q in 0..4 {
@@ -4808,9 +5812,10 @@ fn tape_cold_op(
         }
         K_NEG => {
             let v = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
+            let not = op.kind() & 0x80 != 0;
             let mut out = [Lane4::zero(); 4];
             for q in 0..4 {
-                out[q] = v[q].neg();
+                out[q] = if not { v[q].not() } else { v[q].neg() };
             }
             regs[dst] = Lane16(out);
         }
@@ -4863,33 +5868,9 @@ fn tape_cold_op(
         }
         K_VFMADD => {
             for k in 0..width {
-                let x = quads_of(lane_src(
-                    op.a(),
-                    k,
-                    regs,
-                    mask,
-                    inputs,
-                    uniforms,
-                    consts,
-                ));
-                let y = quads_of(lane_src(
-                    op.b(),
-                    k,
-                    regs,
-                    mask,
-                    inputs,
-                    uniforms,
-                    consts,
-                ));
-                let z = quads_of(lane_src(
-                    op.c(),
-                    k,
-                    regs,
-                    mask,
-                    inputs,
-                    uniforms,
-                    consts,
-                ));
+                let x = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
+                let y = quads_of(lane_src(op.b(), k, regs, mask, inputs, uniforms, consts));
+                let z = quads_of(lane_src(op.c(), k, regs, mask, inputs, uniforms, consts));
                 let mut out = [Lane4::zero(); 4];
                 for q in 0..4 {
                     out[q] = x[q].mul_add(y[q], z[q]);
@@ -4961,12 +5942,10 @@ fn sin_quads_into(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16) 
             let c3 = Lane4::splat_f32(-0.166_656_76);
             let c5 = Lane4::splat_f32(0.008_313_191);
             let c7 = Lane4::splat_f32(-0.000_185_225_39);
-            let (y0, y1) =
-                sin_fast_pair(x0, x1, inv_pi, zero, pi1, pi2, pi3, c1, c3, c5, c7);
+            let (y0, y1) = sin_fast_pair(x0, x1, inv_pi, zero, pi1, pi2, pi3, c1, c3, c5, c7);
             out.0[0] = y0;
             out.0[1] = y1;
-            let (y2, y3) =
-                sin_fast_pair(x2, x3, inv_pi, zero, pi1, pi2, pi3, c1, c3, c5, c7);
+            let (y2, y3) = sin_fast_pair(x2, x3, inv_pi, zero, pi1, pi2, pi3, c1, c3, c5, c7);
             out.0[2] = y2;
             out.0[3] = y3;
             return;
@@ -5063,12 +6042,10 @@ fn cos_quads_into(x0: Lane4, x1: Lane4, x2: Lane4, x3: Lane4, out: &mut Lane16) 
             let c6 = Lane4::splat_f32(-0.001_386_861_1);
             let c8 = Lane4::splat_f32(0.000_023_476_086);
             let one = Lane4::splat_f32(1.0);
-            let (y0, y1) =
-                cos_fast_pair(x0, x1, inv_pi, pi1, pi2, pi3, c2, c4, c6, c8, one);
+            let (y0, y1) = cos_fast_pair(x0, x1, inv_pi, pi1, pi2, pi3, c2, c4, c6, c8, one);
             out.0[0] = y0;
             out.0[1] = y1;
-            let (y2, y3) =
-                cos_fast_pair(x2, x3, inv_pi, pi1, pi2, pi3, c2, c4, c6, c8, one);
+            let (y2, y3) = cos_fast_pair(x2, x3, inv_pi, pi1, pi2, pi3, c2, c4, c6, c8, one);
             out.0[2] = y2;
             out.0[3] = y3;
             return;
@@ -5278,6 +6255,158 @@ fn tape_vbin_s(
     true
 }
 
+/// One quad of a scalar unary extension op.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_scalar_unary_quad(
+    regs: &mut TapeRegs,
+    dst: usize,
+    q: usize,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let mask = MAX_TEMPS - 1;
+    let v = lane_at_q_slice(op.a(), 0, q, regs, mask, inputs, uniforms, consts);
+    regs[dst].0[q] = match op.c() {
+        EXT_FLOOR => v.floor(),
+        EXT_FRACT => v.fract(),
+        EXT_EXP => v.exp(),
+        EXT_EXP2 => v.exp2(),
+        EXT_LOG => v.log(),
+        EXT_LOG2 => v.log2(),
+        _ => return false,
+    };
+    true
+}
+
+/// Evaluates the scalar unary extension ops added past `EXT_MUL_COS`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_scalar_unary(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if width != 1 || dst + width > MAX_TEMPS {
+        return false;
+    }
+    for q in 0..4 {
+        if !tape_scalar_unary_quad(regs, dst, q, op, inputs, uniforms, consts) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn vec_un_extra_lane(code: u8, v: Lane4) -> Option<Lane4> {
+    Some(match code {
+        EXT_VNEG => v.neg(),
+        EXT_VABS => v.abs(),
+        EXT_VSQRT => v.sqrt(),
+        EXT_VFLOOR => v.floor(),
+        EXT_VFRACT => v.fract(),
+        EXT_VEXP => v.exp(),
+        EXT_VEXP2 => v.exp2(),
+        EXT_VSIN => v.sin(),
+        EXT_VCOS => v.cos(),
+        _ => return None,
+    })
+}
+
+/// One quad of a vector unary extension op.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_vec_unary_quad(
+    regs: &mut TapeRegs,
+    dst: usize,
+    off: usize,
+    q: usize,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let mask = MAX_TEMPS - 1;
+    let v = lane_at_q_slice(op.a(), off, q, regs, mask, inputs, uniforms, consts);
+    let Some(out) = vec_un_extra_lane(op.c(), v) else {
+        return false;
+    };
+    regs[dst].0[q] = out;
+    true
+}
+
+/// Evaluates the vector unary extension ops added past `EXT_MUL_COS`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_vec_unary(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
+        return false;
+    }
+    for k in 0..width {
+        let d = (dst + k) & mask;
+        for q in 0..4 {
+            if !tape_vec_unary_quad(regs, d, k, q, op, inputs, uniforms, consts) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Evaluates the scalar-broadcast extension ops added past `EXT_MUL_COS`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_vec_bin_s_extra(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let width = usize::from((op.kind() >> 5) & 3) + 1;
+    let mask = MAX_TEMPS - 1;
+    let dst = op.dst() as usize & mask;
+    if dst + width > MAX_TEMPS {
+        return false;
+    }
+    let code = op.c();
+    let s = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
+    let one = Lane4::splat_f32(1.0);
+    for k in 0..width {
+        let a = quads_of(lane_src(op.a(), k, regs, mask, inputs, uniforms, consts));
+        let out = &mut regs[(dst + k) & mask];
+        for q in 0..4 {
+            out.0[q] = match code {
+                EXT_VMAXS => a[q].max(s[q]),
+                EXT_VMINS => a[q].min(s[q]),
+                EXT_VDIVS => a[q].div(s[q]),
+                EXT_VSTEPS => s[q].ge(a[q]).and(one),
+                EXT_VSTEPR => a[q].ge(s[q]).and(one),
+                EXT_VDIVR => s[q].div(a[q]),
+                _ => return false,
+            };
+        }
+    }
+    true
+}
+
 /// Evaluates a tape over all 16 lanes at once, loading each operand only in the arm that
 /// reads it so at most two Lane16 values stay live on x86-64.
 #[inline(never)]
@@ -5296,8 +6425,13 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
 ) -> bool {
     let consts = &tape.consts;
     // Every temporary lane is written before it is read, so the shared file needs no zeroing.
-    let mut run_ctx =
-        RunCtx { deltas: UvDeltas::none(), inputs, consts, active, fast_unit: None };
+    let mut run_ctx = RunCtx {
+        deltas: UvDeltas::none(),
+        inputs,
+        consts,
+        active,
+        fast_unit: None,
+    };
     if FUSED && tape.uv_delta_count != 0 {
         run_ctx.deltas.resolve_into(tape, uniforms);
     }
@@ -5322,7 +6456,10 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             if run_ctx.fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
                 run_ctx.fast_unit = Some((sampler, samplers.fast_2d_unit(sampler)));
             }
-            let unit = run_ctx.fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
+            let unit = run_ctx
+                .fast_unit
+                .as_ref()
+                .and_then(|(_, unit)| unit.as_ref());
             if kind == K_SAMPLE2D_MADD {
                 if op.kind() & 0x80 != 0 {
                     let regs = &mut *tape_regs;
@@ -5362,9 +6499,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     );
                 } else {
                     let regs = &mut *tape_regs;
-                    tape_sample2d_madd(
-                        regs, op, inputs, uniforms, consts, samplers, active, unit,
-                    );
+                    tape_sample2d_madd(regs, op, inputs, uniforms, consts, samplers, active, unit);
                 }
             } else if op.kind() & 0x80 != 0 {
                 let regs = &mut *tape_regs;
@@ -5384,9 +6519,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 );
             } else {
                 let regs = &mut *tape_regs;
-                tape_sample2d_muls(
-                    regs, op, inputs, uniforms, consts, samplers, active, unit,
-                );
+                tape_sample2d_muls(regs, op, inputs, uniforms, consts, samplers, active, unit);
             }
             continue;
         }
@@ -5429,7 +6562,16 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN => {
-                if !tape_vbin(regs, op, inputs, uniforms, consts) {
+                if op.kind() & 0x80 != 0 {
+                    let ok = if op.kind() & 0x1f == K_MIN {
+                        tape_vec_clamp_s(regs, op, inputs, uniforms, consts)
+                    } else {
+                        tape_smoothstep(regs, op, inputs, uniforms, consts)
+                    };
+                    if !ok {
+                        return false;
+                    }
+                } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
@@ -5455,10 +6597,21 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_SELECT => tape_select(regs, op, inputs, uniforms, consts),
-            K_POW => tape_pow(regs, op, inputs, uniforms, consts),
+            K_POW => {
+                if op.kind() & 0x80 != 0 {
+                    tape_vec_mix_s(regs, op, inputs, uniforms, consts);
+                } else {
+                    tape_pow(regs, op, inputs, uniforms, consts);
+                }
+            }
             K_SQRT | K_RSQRT => tape_sqrt(regs, op, inputs, uniforms, consts),
             K_DOT3 => {
-                if !tape_dot3(regs, op, inputs, uniforms, consts) {
+                let ok = if op.kind() & 0x80 != 0 {
+                    tape_cross3(regs, op, inputs, uniforms, consts)
+                } else {
+                    tape_dot3(regs, op, inputs, uniforms, consts)
+                };
+                if !ok {
                     return false;
                 }
             }
@@ -5488,6 +6641,21 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                                 return false;
                             }
                         }
+                        code if (EXT_FLOOR..=EXT_LOG2).contains(&code) => {
+                            if !tape_scalar_unary(regs, op, inputs, uniforms, consts) {
+                                return false;
+                            }
+                        }
+                        code if (EXT_VNEG..=EXT_VCOS).contains(&code) => {
+                            if !tape_vec_unary(regs, op, inputs, uniforms, consts) {
+                                return false;
+                            }
+                        }
+                        code if (EXT_VMAXS..=EXT_VDIVR).contains(&code) => {
+                            if !tape_vec_bin_s_extra(regs, op, inputs, uniforms, consts) {
+                                return false;
+                            }
+                        }
                         _ => return false,
                     }
                 } else if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
@@ -5511,7 +6679,9 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             }
         }
     }
-    let Some(out) = outs.first_mut() else { return false };
+    let Some(out) = outs.first_mut() else {
+        return false;
+    };
     tape_out(tape, tape_regs, inputs, uniforms, out);
     true
 }
@@ -5584,7 +6754,17 @@ fn eval_tape_owned(
     tape_regs: &mut [Lane16; 32],
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
-    eval_tape(tape, inputs, uniforms, samplers, &active, outs, discard_mask, tape_regs, aux)
+    eval_tape(
+        tape,
+        inputs,
+        uniforms,
+        samplers,
+        &active,
+        outs,
+        discard_mask,
+        tape_regs,
+        aux,
+    )
 }
 
 /// Evaluates a tape for one 16-lane batch into `outs[0]`.
@@ -5601,9 +6781,7 @@ fn eval_tape(
     tape_regs: &mut [Lane16; 32],
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
-    if usize::from(tape.inputs) > inputs.len()
-        || usize::from(tape.uniforms) > uniforms.len()
-    {
+    if usize::from(tape.inputs) > inputs.len() || usize::from(tape.uniforms) > uniforms.len() {
         return false;
     }
     let ops = tape.ops.get(..tape.len as usize).unwrap_or(&tape.ops);
@@ -5661,7 +6839,11 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         );
         assert_eq!(
             recognize(&prog, true),
-            Some(NativeFragKernel::VaryingColor { slot: 0, has_alpha: true, alpha_const: 1.0 })
+            Some(NativeFragKernel::VaryingColor {
+                slot: 0,
+                has_alpha: true,
+                alpha_const: 1.0
+            })
         );
     }
 
@@ -5705,7 +6887,10 @@ varying vec2 v_uv;
 void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
 "#;
         let prog = program(VS, FS);
-        assert_eq!(prog.fs.reflection.trivial, None, "modulated shader is not trivial");
+        assert_eq!(
+            prog.fs.reflection.trivial, None,
+            "modulated shader is not trivial"
+        );
         assert_eq!(
             recognize(&prog, true),
             Some(NativeFragKernel::TexturedModulated {
@@ -5733,7 +6918,11 @@ void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         assert_eq!(prog.fs.reflection.trivial, None);
         assert_eq!(
             recognize(&prog, true),
-            Some(NativeFragKernel::VaryingColor { slot: 0, has_alpha: false, alpha_const: 1.0 })
+            Some(NativeFragKernel::VaryingColor {
+                slot: 0,
+                has_alpha: false,
+                alpha_const: 1.0
+            })
         );
     }
 
@@ -5743,7 +6932,10 @@ void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             VS_VEC3,
             "precision highp float;\nvarying vec3 v_rgb;\nvoid main() { gl_FragColor = vec4(v_rgb, 1.0); }",
         );
-        assert_eq!(prog.total_varying_slots, 3, "a vec3 varying allocates three scalar slots");
+        assert_eq!(
+            prog.total_varying_slots, 3,
+            "a vec3 varying allocates three scalar slots"
+        );
         let kernel = recognize(&prog, true).expect("kernel");
         // Exactly the slots `Batch::fs_in` holds, so a fourth read would fall back to the VM.
         let inputs = [
@@ -5760,7 +6952,10 @@ void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             &mut outs,
             &mut [Lane16::zero(); 32],
         );
-        assert!(ran, "a three-slot vec3 kernel must run instead of falling back to the VM");
+        assert!(
+            ran,
+            "a three-slot vec3 kernel must run instead of falling back to the VM"
+        );
         assert_eq!(outs[0][0].to_array()[0], 0.25);
         assert_eq!(outs[0][1].to_array()[0], 0.5);
         assert_eq!(outs[0][2].to_array()[0], 0.75);
@@ -5789,7 +6984,11 @@ void main() { v_rgb = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             &mut outs,
             &mut [Lane16::zero(); 32],
         ));
-        assert_eq!(outs[0][3].to_array()[0], 0.4, "the alpha form reads the fourth slot");
+        assert_eq!(
+            outs[0][3].to_array()[0],
+            0.4,
+            "the alpha form reads the fourth slot"
+        );
     }
 
     #[test]
@@ -6186,7 +7385,11 @@ void main() {
 
     impl<'a> Probe<'a> {
         fn new(inner: &'a crate::texture::BoundSamplers<'a>, disable: bool) -> Self {
-            Self { inner, resolves: core::cell::Cell::new(0), disable }
+            Self {
+                inner,
+                resolves: core::cell::Cell::new(0),
+                disable,
+            }
         }
     }
 
@@ -6201,7 +7404,12 @@ void main() {
         }
 
         fn sample_2d_16(
-            &self, sampler: u8, u: &Lane16, v: &Lane16, active: &Lane16, out: &mut [Lane16; 4],
+            &self,
+            sampler: u8,
+            u: &Lane16,
+            v: &Lane16,
+            active: &Lane16,
+            out: &mut [Lane16; 4],
         ) {
             self.inner.sample_2d_16(sampler, u, v, active, out);
         }
@@ -6252,7 +7460,9 @@ void main() {
 "#;
         let prog = program(VS_UV, FS);
         let kernel = recognize(&prog, true).expect("blur9 is a native kernel");
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!("blur9 is a micro tape") };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!("blur9 is a micro tape")
+        };
         let ops = &tape.ops[..tape.len as usize];
         let taps = ops
             .iter()
@@ -6352,7 +7562,10 @@ void main() {
 
     fn parity_compiled(prog: &CompiledProgram, rounds: u32) -> NativeFragKernel {
         let kernel = parity_any_compiled(prog, rounds);
-        assert!(matches!(kernel, NativeFragKernel::Micro(_)), "expected a micro tape");
+        assert!(
+            matches!(kernel, NativeFragKernel::Micro(_)),
+            "expected a micro tape"
+        );
         kernel
     }
 
@@ -6367,6 +7580,12 @@ void main() {
         let sampler = GradientSampler;
         let mut rng = Rng(0x9e37_79b9);
         let mut vm = ShaderVm::new();
+        let zero_quads = [Lane4::zero(); 4];
+        let aux = TapeAux {
+            frag_x: &zero_quads,
+            frag_y: &zero_quads,
+            deriv_scale: 1.0,
+        };
         for _ in 0..rounds {
             let uniforms = uniforms_for(prog, &mut rng);
             let inputs = inputs_for(prog, &mut rng);
@@ -6383,13 +7602,14 @@ void main() {
                 &mut vm_out,
             );
             let mut native_out = [[Lane16::zero(); 4]; 1];
-            assert!(kernel.eval_color(
+            assert!(kernel.eval_color_ctx(
                 &inputs,
                 &uniforms,
                 &sampler,
                 active,
                 &mut native_out,
                 &mut [Lane16::zero(); 32],
+                Some(&aux),
             ));
             for ch in 0..4 {
                 assert_eq!(
@@ -6404,25 +7624,39 @@ void main() {
     #[test]
     fn micro_tape_tracks_temp_bounds() {
         let lit = recognize(&program(VS_LIT, FS_LIT), true).expect("lit");
-        let NativeFragKernel::Micro(lit) = lit else { unreachable!() };
-        assert!(lit.num_temps <= 16, "lit_sphere_3d num_temps={}", lit.num_temps);
+        let NativeFragKernel::Micro(lit) = lit else {
+            unreachable!()
+        };
+        assert!(
+            lit.num_temps <= 16,
+            "lit_sphere_3d num_temps={}",
+            lit.num_temps
+        );
         let fog = recognize(&program(AQ_VS, AQ_FS_FOG), true).expect("fog");
-        let NativeFragKernel::Micro(fog) = fog else { unreachable!() };
-        assert!(fog.num_temps <= 16, "diffuse_fog num_temps={}", fog.num_temps);
+        let NativeFragKernel::Micro(fog) = fog else {
+            unreachable!()
+        };
+        assert!(
+            fog.num_temps <= 16,
+            "diffuse_fog num_temps={}",
+            fog.num_temps
+        );
     }
 
     #[test]
     fn micro_tape_stays_compact() {
         let size = core::mem::size_of::<NativeFragKernel>();
         println!("size_of::<NativeFragKernel>() = {size}");
-        // 128 five-byte micro-ops plus the constant window, UV deltas and output operands.
+        // 109 five-byte micro-ops plus the constant window, UV deltas and output operands.
         assert!(size <= 720, "kernel is {size} bytes");
     }
 
     #[test]
     fn lit_sphere_is_a_micro_tape_and_matches_the_vm() {
         let kernel = parity(VS_LIT, FS_LIT, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         assert!(!tape.has_fused(), "lit_sphere has no fused sample ops");
     }
 
@@ -6459,8 +7693,9 @@ void main() {
         // recognize and reproduce the folded stage as well as the raw one.
         let vs = crate::shader::glsl::compile_stage(AQ_VS, ShaderStage::Vertex, GlApi::WebGl1)
             .expect("vs compiles");
-        let fs = crate::shader::glsl::compile_stage(AQ_FS_FOG, ShaderStage::Fragment, GlApi::WebGl1)
-            .expect("fs compiles");
+        let fs =
+            crate::shader::glsl::compile_stage(AQ_FS_FOG, ShaderStage::Fragment, GlApi::WebGl1)
+                .expect("fs compiles");
         let linked = crate::shader::link::link_raw(vs, fs, &[]).expect("links");
         let shininess = linked
             .uniforms
@@ -6468,11 +7703,9 @@ void main() {
             .find(|u| u.name == "shininess")
             .and_then(|u| u.fs_offset)
             .expect("shininess offset");
-        let specialized = crate::shader::opt::specialize_uniforms(
-            &linked.fs,
-            &[(u32::from(shininess), 24.0)],
-        )
-        .expect("specializes");
+        let specialized =
+            crate::shader::opt::specialize_uniforms(&linked.fs, &[(u32::from(shininess), 24.0)])
+                .expect("specializes");
         let prog = CompiledProgram {
             fs: specialized,
             vs: crate::shader::opt::optimize_and_verify(linked.vs).expect("vs optimizes"),
@@ -6553,8 +7786,13 @@ void main() {
             flat_varying_mask: linked.flat_varying_mask,
         };
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
-        assert!(usize::from(tape.len) <= MAX_TAPE_OPS, "tape length fits the op cap");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        assert!(
+            usize::from(tape.len) <= MAX_TAPE_OPS,
+            "tape length fits the op cap"
+        );
     }
 
     #[test]
@@ -6753,14 +7991,21 @@ void main() {
     }
 
     fn discard_parity(prog: &CompiledProgram, cap: Option<f32>, rounds: u32) {
-        assert_eq!(recognize(prog, true), None, "default recognize must reject discard");
+        assert_eq!(
+            recognize(prog, true),
+            None,
+            "default recognize must reject discard"
+        );
         assert_eq!(
             recognize_opts(prog, false, true),
             None,
             "a masked-color discard shader must stay on the VM"
         );
         let kernel = recognize_opts(prog, true, true).expect("discard kernel recognized");
-        assert!(matches!(kernel, NativeFragKernel::Micro(_)), "expected a micro tape");
+        assert!(
+            matches!(kernel, NativeFragKernel::Micro(_)),
+            "expected a micro tape"
+        );
         assert!(kernel.uses_discard());
         let cap_offset = prog
             .uniforms
@@ -6777,8 +8022,11 @@ void main() {
                 uniforms[off] = value;
             }
             let inputs = inputs_for(prog, &mut rng);
-            let active =
-                if round % 3 == 0 { mask_from_bits(0x3653) } else { Lane16::all_ones() };
+            let active = if round % 3 == 0 {
+                mask_from_bits(0x3653)
+            } else {
+                Lane16::all_ones()
+            };
             vm.init_draw(&prog.fs, &uniforms, &sampler);
             let mut vm_out = [[Lane16::zero(); 4]; 1];
             let alive = vm.exec_fragment(
@@ -6815,7 +8063,10 @@ void main() {
             );
             let active_bits = lane16_bits(active);
             let want_discard = active_bits & !lane16_bits(alive);
-            assert_eq!(discard_mask, want_discard, "discard mask differs from the VM");
+            assert_eq!(
+                discard_mask, want_discard,
+                "discard mask differs from the VM"
+            );
             let native = [
                 bits(native_out[0][0]),
                 bits(native_out[0][1]),
@@ -6830,7 +8081,8 @@ void main() {
             ];
             for ch in 0..4 {
                 for lane in 0..16 {
-                    let survivor = active_bits & (1 << lane) != 0 && discard_mask & (1 << lane) == 0;
+                    let survivor =
+                        active_bits & (1 << lane) != 0 && discard_mask & (1 << lane) == 0;
                     if survivor {
                         assert_eq!(
                             native[ch][lane], expected[ch][lane],
@@ -6866,8 +8118,7 @@ void main() {
         let uniforms = uniforms_for(&prog, &mut rng);
         let inputs = inputs_for(&prog, &mut rng);
         let partial = Lane16::from_array([
-            -1.0, -1.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, -1.0, -1.0, 0.0,
-            0.0,
+            -1.0, -1.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, -1.0, -1.0, 0.0, 0.0,
         ]);
         let mut whole = [[Lane16::zero(); 4]; 1];
         assert!(kernel.eval_color(
@@ -6932,18 +8183,36 @@ void main() {
     fn multi_tap_blur9_is_a_micro_tape_and_matches_the_vm() {
         let prog = program(VS_FULLSCREEN, FS_BLUR9);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
-        assert_eq!(tape.len, 9, "nine-tap blur absorbs all UV offsets into nine sample ops");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        assert_eq!(
+            tape.len, 9,
+            "nine-tap blur absorbs all UV offsets into nine sample ops"
+        );
         assert!(tape.num_temps <= 16);
         assert!(usize::from(tape.num_temps) <= MAX_TEMPS - 4);
         assert!(tape.needs_scratch(), "fused taps reserve the scratch lanes");
         assert!(tape.has_fused());
         let ops = &tape.ops[..tape.len as usize];
-        let fused_muls = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS).count();
-        let fused_madd = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MADD).count();
-        assert_eq!((fused_muls, fused_madd), (1, 8), "one mul tap and eight madd taps fuse");
+        let fused_muls = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS)
+            .count();
+        let fused_madd = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MADD)
+            .count();
+        assert_eq!(
+            (fused_muls, fused_madd),
+            (1, 8),
+            "one mul tap and eight madd taps fuse"
+        );
         let uv_path = ops.iter().filter(|op| op.kind() & 0x80 != 0).count();
-        assert_eq!(uv_path, 8, "the eight shifted taps take the shifted-sample path");
+        assert_eq!(
+            uv_path, 8,
+            "the eight shifted taps take the shifted-sample path"
+        );
         assert_eq!(
             tape.uv_deltas[..2].iter().filter(|&&d| d != 0).count(),
             2,
@@ -6976,17 +8245,35 @@ void main() {
     fn webgl_blur9_case_is_a_micro_tape_and_matches_the_vm() {
         let prog = program(VS_FULLSCREEN, BLUR_FS_WEBGL);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
-        assert_eq!(tape.len, 9, "all eight shifted taps fuse into the nine sample ops");
+        assert_eq!(
+            tape.len, 9,
+            "all eight shifted taps fuse into the nine sample ops"
+        );
         assert!(tape.needs_scratch());
         assert!(tape.has_fused());
         assert!(usize::from(tape.num_temps) <= MAX_TEMPS - 4);
-        let fused_muls = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS).count();
-        let fused_madd = ops.iter().filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MADD).count();
-        assert_eq!((fused_muls, fused_madd), (1, 8), "one mul tap and eight madd taps fuse");
+        let fused_muls = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS)
+            .count();
+        let fused_madd = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_SAMPLE2D_MADD)
+            .count();
+        assert_eq!(
+            (fused_muls, fused_madd),
+            (1, 8),
+            "one mul tap and eight madd taps fuse"
+        );
         let uv_path = ops.iter().filter(|op| op.kind() & 0x80 != 0).count();
-        assert_eq!(uv_path, 8, "the eight shifted taps take the shifted-sample path");
+        assert_eq!(
+            uv_path, 8,
+            "the eight shifted taps take the shifted-sample path"
+        );
         assert_eq!(tape.uv_delta_count, 8, "all eight scalar UV offsets fit");
     }
 
@@ -6997,7 +8284,11 @@ void main() {
         scalar[1] = 2.0;
         let base = Lane16::splat_f32(-0.0);
         let out = apply_scalar_offset(base, 0, &scalar);
-        assert_eq!(bits(out), bits(base), "no-delta must not turn -0.0 into +0.0");
+        assert_eq!(
+            bits(out),
+            bits(base),
+            "no-delta must not turn -0.0 into +0.0"
+        );
         let plus = apply_scalar_offset(Lane16::splat_f32(1.0), 1, &scalar);
         let minus = apply_scalar_offset(Lane16::splat_f32(1.0), 1 | 8, &scalar);
         assert_eq!(plus.to_array()[0], 3.0);
@@ -7019,11 +8310,19 @@ void main() {
 "#;
         let prog = program(VS_UV, FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let mut deltas = UvDeltas::none();
         deltas.resolve_into(&tape, &[0.0; 8]);
-        assert!(!deltas.all_scalar, "a temp offset must not use the scalar fast path");
-        assert!(tape.uv_delta_count > 0, "the temp offset still fuses as a UV delta");
+        assert!(
+            !deltas.all_scalar,
+            "a temp offset must not use the scalar fast path"
+        );
+        assert!(
+            tape.uv_delta_count > 0,
+            "the temp offset still fuses as a UV delta"
+        );
     }
 
     #[test]
@@ -7068,7 +8367,10 @@ void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
             "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = vec4(n * gl_FragCoord.x, 1.0);\n}",
         );
         assert!(
-            matches!(recognize(&frag_coord, true), Some(NativeFragKernel::Micro(_))),
+            matches!(
+                recognize(&frag_coord, true),
+                Some(NativeFragKernel::Micro(_))
+            ),
             "gl_FragCoord.x matches the tape"
         );
         let frag_coord_z = program(
@@ -7089,7 +8391,7 @@ void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
             matches!(recognize(&two_taps, true), Some(NativeFragKernel::Micro(_))),
             "two taps match the tape"
         );
-        // Math the tape cannot reproduce exactly: `tan`, `smoothstep`, `textureCube`.
+        // Math the tape cannot reproduce exactly: `tan`, `textureCube`.
         let tan = program(
             VS_N,
             "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);\n  gl_FragColor = vec4(n * tan(d), 1.0);\n}",
@@ -7099,7 +8401,9 @@ void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
             VS_N,
             "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);\n  gl_FragColor = vec4(n * smoothstep(0.1, 0.9, d), 1.0);\n}",
         );
-        assert_eq!(recognize(&smooth, true), None, "smoothstep must not match");
+        let smooth_kernel = recognize(&smooth, true).expect("smoothstep matches the tape");
+        assert!(matches!(smooth_kernel, NativeFragKernel::Micro(_)));
+        check_kernel_parity(&smooth, &smooth_kernel, 64);
         let cube = program(
             VS_N,
             "precision highp float;\nuniform samplerCube u_c;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = textureCube(u_c, n) * n.x;\n}",
@@ -7134,11 +8438,17 @@ void main() {
 "#;
         let prog = program(VS_UV, FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
-        assert!(ops.iter().any(|op| op.kind() & 0x1f == K_SAMPLE2D), "sample must stay unfused");
         assert!(
-            !ops.iter().any(|op| matches!(op.kind() & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)),
+            ops.iter().any(|op| op.kind() & 0x1f == K_SAMPLE2D),
+            "sample must stay unfused"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind() & 0x1f, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)),
             "a later read of the sample temp forbids fusion"
         );
     }
@@ -7147,11 +8457,22 @@ void main() {
     fn lit_sphere_fuses_norm3_and_dot3_ops() {
         let prog = program(VS_LIT, FS_LIT);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
-        assert_eq!(tape.len, 11, "lit_sphere fuses sub/norm3 and dot3/max pairs");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        assert_eq!(
+            tape.len, 11,
+            "lit_sphere fuses sub/norm3 and dot3/max pairs"
+        );
         let ops = &tape.ops[..tape.len as usize];
-        let norm3_bin = ops.iter().filter(|op| op.kind() & 0x1f == K_NORM3_BIN).count();
-        let dot3_max = ops.iter().filter(|op| op.kind() & 0x1f == K_DOT3_MAX).count();
+        let norm3_bin = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_NORM3_BIN)
+            .count();
+        let dot3_max = ops
+            .iter()
+            .filter(|op| op.kind() & 0x1f == K_DOT3_MAX)
+            .count();
         assert_eq!((norm3_bin, dot3_max), (3, 2));
     }
 
@@ -7170,7 +8491,9 @@ void main() {
 "#;
         let prog = program(VS_UV, FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         assert!(
             ops.iter().any(|op| op.kind() & 0x1f == K_SAMPLE2D_MULS),
@@ -7253,7 +8576,11 @@ void main() {
             .iter()
             .find(|op| matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD))
             .expect("sample stays");
-        assert_eq!(sample.a()[0], RVal::Temp(10), "a clobbered base forbids fusion");
+        assert_eq!(
+            sample.a()[0],
+            RVal::Temp(10),
+            "a clobbered base forbids fusion"
+        );
         assert_eq!(sample.du, RVal::Unused);
         assert_eq!(sample.imm & UV_PATH_BIT, 0);
     }
@@ -7265,19 +8592,33 @@ void main() {
         for k in 0..8u16 {
             let pair = k % 4;
             let kind = if k < 4 { K_ADD } else { K_SUB };
-            raw.push(scalar_raw(kind, 10 + 2 * k, RVal::Input(0), RVal::Uniform(2 * pair)));
+            raw.push(scalar_raw(
+                kind,
+                10 + 2 * k,
+                RVal::Input(0),
+                RVal::Uniform(2 * pair),
+            ));
             raw.push(scalar_raw(
                 kind,
                 11 + 2 * k,
                 RVal::Input(1),
                 RVal::Uniform(2 * pair + 1),
             ));
-            raw.push(fused_sample_raw(40, RVal::Temp(10 + 2 * k), RVal::Temp(11 + 2 * k)));
+            raw.push(fused_sample_raw(
+                40,
+                RVal::Temp(10 + 2 * k),
+                RVal::Temp(11 + 2 * k),
+            ));
         }
         fuse_uv_offsets(&mut raw, &out_vals);
         assert_eq!(raw.len(), 8, "all sixteen offset ops are dropped");
-        assert!(raw.iter().all(|op| op.imm & UV_PATH_BIT != 0), "all eight samples fuse");
-        assert!(raw.iter().all(|op| op.du != RVal::Unused && op.dv != RVal::Unused));
+        assert!(
+            raw.iter().all(|op| op.imm & UV_PATH_BIT != 0),
+            "all eight samples fuse"
+        );
+        assert!(raw
+            .iter()
+            .all(|op| op.du != RVal::Unused && op.dv != RVal::Unused));
     }
 
     #[test]
@@ -7287,14 +8628,23 @@ void main() {
         for k in 0..8u16 {
             let pair = k % 4;
             let kind = if k < 4 { K_ADD } else { K_SUB };
-            raw.push(scalar_raw(kind, 10 + 2 * k, RVal::Input(0), RVal::Uniform(2 * pair)));
+            raw.push(scalar_raw(
+                kind,
+                10 + 2 * k,
+                RVal::Input(0),
+                RVal::Uniform(2 * pair),
+            ));
             raw.push(scalar_raw(
                 kind,
                 11 + 2 * k,
                 RVal::Input(1),
                 RVal::Uniform(2 * pair + 1),
             ));
-            raw.push(fused_sample_raw(40, RVal::Temp(10 + 2 * k), RVal::Temp(11 + 2 * k)));
+            raw.push(fused_sample_raw(
+                40,
+                RVal::Temp(10 + 2 * k),
+                RVal::Temp(11 + 2 * k),
+            ));
         }
         raw.push(scalar_raw(K_ADD, 30, RVal::Input(0), RVal::Uniform(8)));
         raw.push(fused_sample_raw(41, RVal::Temp(30), RVal::Input(1)));
@@ -7302,11 +8652,13 @@ void main() {
         let unfused = raw
             .iter()
             .filter(|op| {
-                matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
-                    && op.imm & UV_PATH_BIT == 0
+                matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) && op.imm & UV_PATH_BIT == 0
             })
             .count();
-        assert_eq!(unfused, 1, "the ninth distinct delta leaves its sample unfused");
+        assert_eq!(
+            unfused, 1,
+            "the ninth distinct delta leaves its sample unfused"
+        );
     }
 
     #[test]
@@ -7321,11 +8673,13 @@ void main() {
         let unfused = raw
             .iter()
             .filter(|op| {
-                matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD)
-                    && op.imm & UV_PATH_BIT == 0
+                matches!(op.kind(), K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) && op.imm & UV_PATH_BIT == 0
             })
             .count();
-        assert_eq!(unfused, 1, "the no-delta sentinel leaves room for seven real deltas");
+        assert_eq!(
+            unfused, 1,
+            "the no-delta sentinel leaves room for seven real deltas"
+        );
     }
 
     const FS_SINGLE_USE_TEX: &str = r#"precision mediump float;
@@ -7342,14 +8696,23 @@ void main() {
     fn single_use_sources_skip_hoist_and_match_the_vm() {
         let prog = program(VS_UV, FS_SINGLE_USE_TEX);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
-        assert_eq!(ops.len(), 3, "single-use textured multiply needs no hoist loads");
+        assert_eq!(
+            ops.len(),
+            3,
+            "single-use textured multiply needs no hoist loads"
+        );
         assert!(
             ops.iter().all(|op| op.kind() & 0x1f != K_LOAD),
             "single-use sources must not hoist"
         );
-        assert!(tape.num_temps <= 16, "without hoisting the tape fits the 16-temp file");
+        assert!(
+            tape.num_temps <= 16,
+            "without hoisting the tape fits the 16-temp file"
+        );
         // Negative control: repeated sources still hoist and stay bit-exact.
         const FS_REUSED: &str = r#"precision mediump float;
 varying vec2 v_uv;
@@ -7361,7 +8724,9 @@ void main() {
 "#;
         let reused = program(VS_UV, FS_REUSED);
         let kernel = parity_compiled(&reused, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         assert!(
             ops.iter().any(|op| op.kind() & 0x1f == K_LOAD),
@@ -7394,7 +8759,9 @@ void main() {
 "#;
         let prog = compile_and_link(VS, FS, GlApi::WebGl2, &[]).expect("links");
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         assert!(
             ops.iter().all(|op| op.kind() & 0x1f != K_LOAD),
@@ -7419,7 +8786,9 @@ void main() {
 "#;
         let prog = program(VS_UV, FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         for kind in [K_VSUB, K_VADD, K_VMUL, K_SUB] {
             assert!(
@@ -7444,10 +8813,15 @@ void main() {
 "#;
         let prog = program(VS_UV, FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         for kind in [K_ADD, K_MUL, K_MULADD] {
-            assert!(ops.iter().any(|op| op.kind() & 0x1f == kind), "op {kind} must be present");
+            assert!(
+                ops.iter().any(|op| op.kind() & 0x1f == kind),
+                "op {kind} must be present"
+            );
         }
     }
 
@@ -7468,7 +8842,9 @@ void main() {
 "#;
         let prog = program(VS_LIT, FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         for kind in [K_NORM3, K_NORM3_BIN, K_DOT3_MAX] {
             assert!(
@@ -7514,7 +8890,10 @@ void main() {
         masks: &[Lane16],
     ) -> NativeFragKernel {
         let kernel = recognize(prog, true).expect("recognized");
-        assert!(matches!(kernel, NativeFragKernel::Micro(_)), "expected a micro tape");
+        assert!(
+            matches!(kernel, NativeFragKernel::Micro(_)),
+            "expected a micro tape"
+        );
         let sampler = GradientSampler;
         let mut rng = Rng(0x51ed_270b);
         let uniforms = uniforms_for(prog, &mut rng);
@@ -7529,7 +8908,11 @@ void main() {
             point_coord_y: Lane16::zero(),
         };
         for deriv_scale in [1.0f32, 0.5] {
-            let aux = TapeAux { frag_x: &frag_x.0, frag_y: &frag_y.0, deriv_scale };
+            let aux = TapeAux {
+                frag_x: &frag_x.0,
+                frag_y: &frag_y.0,
+                deriv_scale,
+            };
             for &active in masks {
                 let mut vm = ShaderVm::new();
                 vm.set_deriv_scale(deriv_scale);
@@ -7592,7 +8975,9 @@ void main() {
             mask_from_bits(0x0F0F),
         ];
         let kernel = parity_aux_masks(&prog, frag_x, frag_y, &masks);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         assert!(usize::from(tape.len) <= MAX_TAPE_OPS);
         assert!(tape.num_temps <= 16, "sprite tape temps={}", tape.num_temps);
         let ops = &tape.ops[..tape.len as usize];
@@ -7647,7 +9032,9 @@ void main() {
         let frag_y = Lane16::from_array(core::array::from_fn(|i| (i / 8) as f32 + 0.5));
         let masks = [Lane16::all_ones(), mask_from_bits(0x3653)];
         let kernel = parity_aux_masks(&prog, frag_x, frag_y, &masks);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
         for code in [EXT_DFDX, EXT_DFDY] {
             assert!(
@@ -7734,12 +9121,17 @@ void main() {
 }"#;
 
     #[test]
-    fn bump_pbr_stays_on_the_vm_without_cross3() {
+    fn bump_pbr_with_cross3_is_a_micro_tape_and_matches_the_vm() {
         let prog = program(BUMP_VS, BUMP_FS);
-        assert_eq!(
-            recognize(&prog, true),
-            None,
-            "cross3 must keep BUMP_PBR off the micro-tape path"
+        let kernel = parity_compiled(&prog, 64);
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        assert!(
+            ops.iter()
+                .any(|op| op.kind() & 0x1f == K_DOT3 && op.kind() & 0x80 != 0),
+            "cross3 must be present"
         );
     }
 
@@ -7747,7 +9139,9 @@ void main() {
     fn clip_frustum_is_a_micro_tape_and_matches_the_vm() {
         let prog = program(CLIP_FRUSTUM_VS, CLIP_FRUSTUM_FS);
         let kernel = parity_compiled(&prog, 64);
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         assert!(usize::from(tape.len) <= MAX_TAPE_OPS);
         let ops = &tape.ops[..tape.len as usize];
         for code in [EXT_COS, EXT_ABS] {
@@ -7771,27 +9165,74 @@ void main() {
         )
         .expect("sprite links");
         let kernel = recognize(&prog, true).expect("sprite recognized");
-        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
         let ops = &tape.ops[..tape.len as usize];
-        let fused = |base: u8| ops.iter().any(|op| op.kind() & 0x80 != 0 && op.kind() & 0x1f == base);
+        let fused = |base: u8| {
+            ops.iter()
+                .any(|op| op.kind() & 0x80 != 0 && op.kind() & 0x1f == base)
+        };
         assert!(fused(K_VSUB), "vUv * 2.0 - 1.0 fuses into one op");
-        assert!(fused(K_SQRT), "length(p) fuses the multiply, multiply-add and root");
-        assert!(fused(K_CLAMP), "clamp((1 - r) / edge, 0, 1) fuses into one op");
+        assert!(
+            fused(K_SQRT),
+            "length(p) fuses the multiply, multiply-add and root"
+        );
+        assert!(
+            fused(K_CLAMP),
+            "clamp((1 - r) / edge, 0, 1) fuses into one op"
+        );
         assert!(fused(K_VMUL), "the chained vector-scalar multiplies fuse");
     }
 
     #[test]
     fn sin_lane16_fast_path_matches_the_reference() {
         let v = Lane16::from_array([
-            0.0, -0.0, 1e-8, -1e-8, 0.5, -1.0, 2.0, -2.0, 3.141_592_7, 100.0, 65_535.5,
-            -65_535.5, 65_536.0, -65_536.0, 1.25, -3.5,
+            0.0,
+            -0.0,
+            1e-8,
+            -1e-8,
+            0.5,
+            -1.0,
+            2.0,
+            -2.0,
+            3.141_592_7,
+            100.0,
+            65_535.5,
+            -65_535.5,
+            65_536.0,
+            -65_536.0,
+            1.25,
+            -3.5,
         ]);
-        assert_eq!(bits(sin_lane16(v)), bits(v.sin()), "in-range lanes share the fast path");
+        assert_eq!(
+            bits(sin_lane16(v)),
+            bits(v.sin()),
+            "in-range lanes share the fast path"
+        );
         let slow = Lane16::from_array([
-            65_537.0, -65_537.0, f32::NAN, f32::INFINITY, 0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0,
-            -3.0, 4.0, -4.0, 5.0, -5.0,
+            65_537.0,
+            -65_537.0,
+            f32::NAN,
+            f32::INFINITY,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            4.0,
+            -4.0,
+            5.0,
+            -5.0,
         ]);
-        assert_eq!(bits(sin_lane16(slow)), bits(slow.sin()), "out-of-range lanes stay exact");
+        assert_eq!(
+            bits(sin_lane16(slow)),
+            bits(slow.sin()),
+            "out-of-range lanes stay exact"
+        );
         let mut rng = Rng(0x243f_6a88);
         for _ in 0..64 {
             let v = Lane16::from_array(core::array::from_fn(|_| rng.f32() * 16_384.0));
@@ -7802,15 +9243,51 @@ void main() {
     #[test]
     fn cos_lane16_fast_path_matches_the_reference() {
         let v = Lane16::from_array([
-            0.0, -0.0, 1e-8, -1e-8, 0.5, -1.0, 2.0, -2.0, 3.141_592_7, 100.0, 65_535.5,
-            -65_535.5, 65_536.0, -65_536.0, 1.25, -3.5,
+            0.0,
+            -0.0,
+            1e-8,
+            -1e-8,
+            0.5,
+            -1.0,
+            2.0,
+            -2.0,
+            3.141_592_7,
+            100.0,
+            65_535.5,
+            -65_535.5,
+            65_536.0,
+            -65_536.0,
+            1.25,
+            -3.5,
         ]);
-        assert_eq!(bits(cos_lane16(v)), bits(v.cos()), "in-range lanes share the fast path");
+        assert_eq!(
+            bits(cos_lane16(v)),
+            bits(v.cos()),
+            "in-range lanes share the fast path"
+        );
         let slow = Lane16::from_array([
-            65_537.0, -65_537.0, f32::NAN, f32::INFINITY, 0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0,
-            -3.0, 4.0, -4.0, 5.0, -5.0,
+            65_537.0,
+            -65_537.0,
+            f32::NAN,
+            f32::INFINITY,
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            3.0,
+            -3.0,
+            4.0,
+            -4.0,
+            5.0,
+            -5.0,
         ]);
-        assert_eq!(bits(cos_lane16(slow)), bits(slow.cos()), "out-of-range lanes stay exact");
+        assert_eq!(
+            bits(cos_lane16(slow)),
+            bits(slow.cos()),
+            "out-of-range lanes stay exact"
+        );
         let mut rng = Rng(0x243f_6a88);
         for _ in 0..64 {
             let v = Lane16::from_array(core::array::from_fn(|_| rng.f32() * 16_384.0));
@@ -7954,20 +9431,27 @@ void main() {{
             const BATCHES: u32 = 200_000;
             let start = std::time::Instant::now();
             for _ in 0..BATCHES {
-                vm.exec_fragment(&prog.fs, &uniforms, &sampler, &b, &inputs, active, &mut vm_out);
+                vm.exec_fragment(
+                    &prog.fs,
+                    &uniforms,
+                    &sampler,
+                    &b,
+                    &inputs,
+                    active,
+                    &mut vm_out,
+                );
             }
             let vm_time = start.elapsed();
             let start = std::time::Instant::now();
             for _ in 0..BATCHES {
-                let ran =
-                    kernel.eval_color(
-                        &inputs,
-                        &uniforms,
-                        &sampler,
-                        active,
-                        &mut native_out,
-                        &mut [Lane16::zero(); 32],
-                    );
+                let ran = kernel.eval_color(
+                    &inputs,
+                    &uniforms,
+                    &sampler,
+                    active,
+                    &mut native_out,
+                    &mut [Lane16::zero(); 32],
+                );
                 core::hint::black_box(ran);
             }
             let native_time = start.elapsed();
@@ -7980,5 +9464,357 @@ void main() {{
                 vm_time.as_secs_f64() / native_time.as_secs_f64()
             );
         }
+    }
+
+    #[test]
+    fn corpus_target_shaders_are_micro_tapes_and_match_the_vm() {
+        const VS_UV2: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+"#;
+        const ACES_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+out vec4 fragColor;
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+void main() {
+  fragColor = vec4(aces(texture(uTex, vUv).rgb), 1.0);
+}
+"#;
+        const FXAA_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uScene;
+uniform vec2 uTexel;
+out vec4 fragColor;
+float luma(vec3 c) {
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+vec3 aces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+void main() {
+  vec2 t = uTexel;
+  vec3 rgbM = texture(uScene, vUv).rgb;
+  vec3 rgbNW = texture(uScene, vUv + vec2(-t.x, -t.y)).rgb;
+  vec3 rgbNE = texture(uScene, vUv + vec2(t.x, -t.y)).rgb;
+  vec3 rgbSW = texture(uScene, vUv + vec2(-t.x, t.y)).rgb;
+  vec3 rgbSE = texture(uScene, vUv + vec2(t.x, t.y)).rgb;
+  float lM = luma(rgbM);
+  float lNW = luma(rgbNW);
+  float lNE = luma(rgbNE);
+  float lSW = luma(rgbSW);
+  float lSE = luma(rgbSE);
+  float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+  float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+  float range = lMax - lMin;
+  vec3 col = rgbM;
+  if (range >= max(0.0312, lMax * 0.125)) {
+    float edgeH = abs(lNW + lNE - 2.0 * lM) + abs(lNW - lNE) * 0.5;
+    float edgeV = abs(lNW + lSW - 2.0 * lM) + abs(lNW - lSW) * 0.5;
+    vec2 dir;
+    if (edgeH > edgeV) {
+      dir = vec2(0.0, 1.0);
+    } else {
+      dir = vec2(1.0, 0.0);
+    }
+    float l1 = luma(texture(uScene, vUv + dir * t * 1.5).rgb);
+    float l2 = luma(texture(uScene, vUv - dir * t * 1.5).rgb);
+    float toward = l1 - l2;
+    float offset = clamp(toward / (abs(toward) + range + 0.0001), -1.0, 1.0) * 1.5;
+    vec3 rgbA = texture(uScene, vUv + dir * t * offset).rgb;
+    float edgeBlend = smoothstep(0.0, 0.25, range);
+    col = mix(rgbM, rgbA, 0.75 * edgeBlend);
+  }
+  col = aces(col * 1.25);
+  col = pow(col, vec3(1.0 / 2.2));
+  fragColor = vec4(col, 1.0);
+}
+"#;
+        const MSDF_UI_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vLocal;
+in vec2 vHalf;
+in float vRadius;
+in vec4 vColor;
+out vec4 fragColor;
+void main() {
+  vec2 scale = vec2(800.0 / 600.0, 1.0);
+  vec2 p = vLocal * vHalf * scale;
+  vec2 ext = vHalf * scale;
+  float r = min(vRadius, min(ext.x, ext.y));
+  vec2 q = abs(p) - (ext - vec2(r));
+  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  float aa = max(fwidth(d), 0.0005);
+  float alpha = 1.0 - smoothstep(-aa, aa, d);
+  float border = smoothstep(-aa * 3.0, -aa, d) * (1.0 - smoothstep(-aa, 0.0, d));
+  vec3 col = vColor.rgb + vec3(0.22, 0.28, 0.38) * border;
+  float a = alpha * vColor.a;
+  fragColor = vec4(col * a, a);
+}
+"#;
+        const MSDF_UI_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aLocal;
+layout(location = 2) in vec2 aHalf;
+layout(location = 3) in float aRadius;
+layout(location = 4) in vec4 aColor;
+out vec2 vLocal;
+out vec2 vHalf;
+out float vRadius;
+out vec4 vColor;
+void main() {
+  vLocal = aLocal;
+  vHalf = aHalf;
+  vRadius = aRadius;
+  vColor = aColor;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+        const MSDF_TEXT_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+in vec4 vColor;
+uniform sampler2D uAtlas;
+out vec4 fragColor;
+float median3(vec3 c) {
+  return c.r + c.g + c.b - min(c.r, min(c.g, c.b)) - max(c.r, max(c.g, c.b));
+}
+void main() {
+  vec3 m = texture(uAtlas, vUv).rgb;
+  float sd = median3(m);
+  float w = max(fwidth(sd), 0.0005);
+  float alpha = smoothstep(0.5 - w, 0.5 + w, sd);
+  float a = alpha * vColor.a;
+  fragColor = vec4(vColor.rgb * a, a);
+}
+"#;
+        const MSDF_TEXT_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aColor;
+out vec2 vUv;
+out vec4 vColor;
+void main() {
+  vUv = aUv;
+  vColor = aColor;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+        const HEAT_SPLAT_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vLocal;
+in float vWeight;
+out vec4 fragColor;
+void main() {
+  float r2 = dot(vLocal, vLocal);
+  float g = exp(-r2 * 3.0);
+  fragColor = vec4(g * vWeight, 0.0, 0.0, 0.0);
+}
+"#;
+        const HEAT_SPLAT_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aLocal;
+layout(location = 2) in float aWeight;
+out vec2 vLocal;
+out float vWeight;
+void main() {
+  vLocal = aLocal;
+  vWeight = aWeight;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+        const HEAT_DISPLAY_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uHeat;
+uniform sampler2D uLut;
+uniform float uScale;
+out vec4 fragColor;
+void main() {
+  float t = clamp(texture(uHeat, vUv).r * uScale, 0.0, 1.0);
+  vec3 col = texture(uLut, vec2(t, 0.5)).rgb;
+  fragColor = vec4(col, 1.0);
+}
+"#;
+        const TOON_MAIN_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec3 vNormal;
+uniform vec3 uBaseColor;
+uniform vec3 uRimColor;
+uniform vec3 uLightDir;
+uniform vec3 uEye;
+out vec4 fragColor;
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 L = normalize(uLightDir);
+  vec3 V = normalize(uEye - vWorld);
+  float ndl = max(dot(N, L), 0.0);
+  float band = floor(ndl * 4.0 + 0.5) / 4.0;
+  float ndv = max(dot(N, V), 0.0);
+  float rim = smoothstep(0.55, 0.8, 1.0 - ndv);
+  vec3 col = uBaseColor * (0.22 + 0.78 * band) + uRimColor * rim;
+  fragColor = vec4(col, 1.0);
+}
+"#;
+        const TOON_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform mat3 uNormalMat;
+out vec3 vWorld;
+out vec3 vNormal;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vNormal = uNormalMat * aNormal;
+  gl_Position = uMvp * vec4(aPos, 1.0);
+}
+"#;
+        const UBO_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+layout(std140) uniform Block0 {
+  mat4 uMvp;
+  vec4 uTint;
+} b0;
+layout(std140) uniform Block1 {
+  mat4 uModel;
+  vec4 uOffset;
+} b1;
+out vec4 vTint;
+out vec2 vLocal;
+void main() {
+  vec4 world = b1.uModel * vec4(aPos, 0.0, 1.0) + b1.uOffset;
+  gl_Position = b0.uMvp * world;
+  vTint = b0.uTint;
+  vLocal = aPos;
+}
+"#;
+        const UBO_FS: &str = r#"#version 300 es
+precision highp float;
+struct Light {
+  vec4 color;
+  vec4 dir;
+};
+layout(std140) uniform Block2 {
+  Light lights[2];
+} b2;
+layout(std140) uniform Block3 {
+  vec4 weights[4];
+} b3;
+layout(std140) uniform Block4 {
+  mat4 uProj;
+} b4;
+layout(std140) uniform Block5 {
+  mat3 uNormalMat;
+  vec4 uColor;
+} b5;
+layout(std140) uniform Block6 {
+  vec2 uUvScale;
+  vec4 uBias;
+} b6;
+layout(std140) uniform Block7 {
+  vec4 uAccent;
+} b7;
+in vec4 vTint;
+in vec2 vLocal;
+out vec4 fragColor;
+void main() {
+  Light l0 = b2.lights[0];
+  Light l1 = b2.lights[1];
+  vec3 n = b5.uNormalMat * vec3(vLocal, 1.0);
+  float wsum = b3.weights[0].x + b3.weights[1].y + b3.weights[2].z + b3.weights[3].w;
+  vec3 proj = (b4.uProj * vec4(vLocal, 0.0, 1.0)).xyz;
+  vec2 uv = vLocal * b6.uUvScale + b6.uBias.xy;
+  float ndl = clamp(dot(n, l0.dir.xyz), 0.0, 1.0);
+  float wave = fract(uv.x * 0.7 + proj.x * 0.25);
+  vec3 col = vTint.rgb * b5.uColor.rgb * (0.35 + 0.65 * wsum)
+           + l0.color.rgb * ndl * 0.6
+           + l1.color.rgb * wave * 0.4
+           + b7.uAccent.rgb * 0.25;
+  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+"#;
+        let cases: [(&str, &str, &str); 8] = [
+            ("aces", VS_UV2, ACES_FS),
+            ("fxaa", VS_UV2, FXAA_FS),
+            ("msdf_ui", MSDF_UI_VS, MSDF_UI_FS),
+            ("msdf_text", MSDF_TEXT_VS, MSDF_TEXT_FS),
+            ("heat_splat", HEAT_SPLAT_VS, HEAT_SPLAT_FS),
+            ("heat_display", VS_UV2, HEAT_DISPLAY_FS),
+            ("toon_main", TOON_VS, TOON_MAIN_FS),
+            ("ubo", UBO_VS, UBO_FS),
+        ];
+        for (name, vs, fs) in cases {
+            let prog = compile_and_link(vs, fs, GlApi::WebGl2, &[]).expect("links");
+            let kernel = recognize(&prog, true)
+                .unwrap_or_else(|| panic!("{name} must be recognized as a native kernel"));
+            assert!(
+                matches!(kernel, NativeFragKernel::Micro(_)),
+                "{name} must be a micro tape"
+            );
+            check_kernel_parity(&prog, &kernel, 64);
+        }
+    }
+
+    #[test]
+    fn vec_fmsub_select_un_and_scalar_transcendentals_match_the_vm() {
+        const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+void main() {
+  vec3 a = vec3(vUv, 1.0) * 2.5 - vec3(0.1, 0.2, 0.3);
+  vec3 b = vec3(vUv.y, vUv.x, 0.5) * 1.5 - vec3(0.4, 0.5, 0.6);
+  vec3 r = vUv.x > 0.5 ? a : b;
+  vec3 p = vec3(vUv.x + 0.5, vUv.y + 0.5, 0.75);
+  vec3 e = exp2(p * 0.5);
+  vec3 q = fract(sqrt(e));
+  float s = exp2(vUv.x) + log2(vUv.y + 1.0);
+  fragColor = vec4(r * 0.5 + q * 0.25, s * 0.5);
+}
+"#;
+        let prog = compile_and_link(VS, FS, GlApi::WebGl2, &[]).expect("links");
+        let kernel = recognize(&prog, true).expect("synthetic ops recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            unreachable!()
+        };
+        let ops = &tape.ops[..tape.len as usize];
+        let has = |kind: u8, fused: bool| {
+            ops.iter()
+                .any(|op| op.kind() & 0x1f == kind && (op.kind() & 0x80 != 0) == fused)
+        };
+        assert!(has(K_VFMADDS, true), "VecFmsubS must be present");
+        assert!(has(K_SELECT, true), "VecSelect must be present");
+        assert!(
+            ops.iter().any(|op| {
+                op.kind() & 0x80 != 0 && matches!(op.c(), EXT_VEXP2 | EXT_VFRACT | EXT_VSQRT)
+            }),
+            "VecUn ops must be present"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| op.kind() == K_EXT && matches!(op.c(), EXT_EXP2 | EXT_LOG2)),
+            "scalar Exp2/Log2 must be present"
+        );
+        check_kernel_parity(&prog, &kernel, 64);
     }
 }
