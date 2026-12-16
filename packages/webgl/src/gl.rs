@@ -1471,8 +1471,8 @@ fn wrap_gl(wrap: WrapMode) -> u32 {
 /// Which unique-vertex mapping a draw uses, so the expansion loop reads the slot directly.
 #[derive(Clone, Copy)]
 enum Dedup {
-    /// Dense span: `remap[index - min]` is the unique slot.
-    Dense(u32),
+    /// Dense span: the cached `remap` maps each index onto its unique slot.
+    Dense,
     /// High span: `dedup_remapped[position]` is the unique slot.
     Sparse,
 }
@@ -1815,10 +1815,8 @@ pub struct GlContext {
     dedup_remapped: Vec<u32>,
     /// Last dense dedup input, so repeated draws of one mesh reuse `remap` and `used_verts`.
     dedup_cached_indices: Vec<u32>,
-    /// True while `remap` and `used_verts` still hold the mapping for `dedup_cached_indices`.
+    /// True while `remap`, `used_verts` and `dedup_remapped` match `dedup_cached_indices`.
     dedup_cache_valid: bool,
-    /// `min_idx` of the cached dense dedup input, so a cache hit skips the index scan.
-    dedup_cached_min: u32,
     /// Active attribute `(location, input slot)` pairs, expanded per matrix column.
     active_locs: Vec<(u32, u32)>,
     index_scratch: Vec<u32>,
@@ -1988,7 +1986,6 @@ impl GlContext {
             dedup_remapped: Vec::new(),
             dedup_cached_indices: Vec::new(),
             dedup_cache_valid: false,
-            dedup_cached_min: 0,
             active_locs: Vec::new(),
             index_scratch: Vec::new(),
             attrib_inputs: vec![Lane16::zero(); MAX_ATTRIB_SLOTS].into_boxed_slice(),
@@ -8512,7 +8509,7 @@ impl GlContext {
         if self.dedup_cache_valid
             && Self::indices_match(self.dedup_cached_indices.as_slice(), indices)
         {
-            return Some(Dedup::Dense(self.dedup_cached_min));
+            return Some(Dedup::Dense);
         }
         let first = indices.first().copied().unwrap_or(0);
         let mut min_idx = u32::MAX;
@@ -8540,29 +8537,32 @@ impl GlContext {
             let stamps = self.remap_stamp.get_mut(..span)?;
             let remap = self.remap.get_mut(..span)?;
             self.used_verts.clear();
+            self.dedup_remapped.clear();
+            self.dedup_remapped.reserve(indices.len());
             let used = &mut self.used_verts;
+            let remapped = &mut self.dedup_remapped;
             let max_slot = span.saturating_sub(1);
             for &index in indices {
                 // `min_idx` and `max_idx` bound every slot in `0..span`.
                 let slot = ((index.wrapping_sub(min_idx)) as usize).min(max_slot);
-                let Some(stamp) = stamps.get_mut(slot) else { continue };
+                let Some(stamp) = stamps.get_mut(slot) else { return None };
                 if *stamp != gen {
                     *stamp = gen;
-                    if let Some(dst) = remap.get_mut(slot) {
-                        *dst = used.len() as u32;
-                    }
+                    let Some(dst) = remap.get_mut(slot) else { return None };
+                    *dst = used.len() as u32;
                     used.push(index);
                 }
+                let Some(&mapped) = remap.get(slot) else { return None };
+                remapped.push(mapped);
             }
             if indices.len() <= MAX_DEDUP_CACHE_INDICES {
                 self.dedup_cached_indices.clear();
                 self.dedup_cached_indices.extend_from_slice(indices);
                 self.dedup_cache_valid = true;
-                self.dedup_cached_min = min_idx;
             } else {
                 self.dedup_cached_indices.clear();
             }
-            return Some(Dedup::Dense(min_idx));
+            return Some(Dedup::Dense);
         }
         self.dedup_cache_valid = false;
         self.dedup_cached_indices.clear();
@@ -9461,17 +9461,15 @@ impl GlContext {
         let dedup = if sequential { None } else { self.build_dedup(indices) };
         let indices_gen = if sequential {
             Some(0)
-        } else if matches!(dedup, Some(Dedup::Dense(_))) && self.dedup_cache_valid {
+        } else if matches!(dedup, Some(Dedup::Dense)) && self.dedup_cache_valid {
             Some(u64::from(self.dedup_gen))
         } else {
             None
         };
-        if needs_ubo_sync {
-            self.sync_uniform_blocks(pid);
-        }
+        SYNC_UNIFORM_BLOCKS[usize::from(needs_ubo_sync)](self, pid);
         // Constant uniform gates are specialized once per distinct value set, so the draw below
         // runs the folded fragment stage without recompiling.
-        let fs_variant = if has_fs_branch { self.select_fs_variant(pid) } else { None };
+        let fs_variant = SELECT_FS_VARIANT[usize::from(has_fs_branch)](self, pid);
         let draw_fbo = self.bound_draw_fbo;
         if !self.dirty_fbos.is_empty() && has_samplers {
             self.sync_fbo_sampler_dependencies(pid);
@@ -9495,20 +9493,18 @@ impl GlContext {
         // A static draw's vertex output is reused verbatim when nothing it reads changed.
         // A uniform change makes every cached entry for this program unreachable, so skip
         // hashing and copying the stream while the draw's uniforms animate.
-        let cache_key = if cache_stable {
-            self.clip_cache_key(
-                pid,
-                primitive,
-                indices,
-                base_instance,
-                instance_count,
-                varying_slots,
-                sequential,
-                indices_gen,
-            )
-        } else {
-            None
-        };
+        let want_cache_key = cache_stable && instance_count == 1;
+        let cache_key = CLIP_CACHE_KEY[usize::from(want_cache_key)](
+            self,
+            pid,
+            primitive,
+            indices,
+            base_instance,
+            instance_count,
+            varying_slots,
+            sequential,
+            indices_gen,
+        );
         let mut cache_hit = false;
         let mut cached_stream = None;
         if let Some(key) = cache_key {
@@ -9734,7 +9730,7 @@ impl GlContext {
                 } else {
                     TriangleCull::None
                 };
-                if let Some(dedup) = dedup {
+                if dedup.is_some() {
                     // Pack the deduped vertex list across instances so a 24-vertex mesh fills every
                     // lane instead of shading 16 + 8 padded lanes once per instance.
                     self.unique_verts.begin(varying_slots);
@@ -9774,42 +9770,17 @@ impl GlContext {
                     let stride = self.unique_verts.stride();
                     let precomputed =
                         if collect_outcodes { Some(self.unique_outcodes.as_slice()) } else { None };
-                    match dedup {
-                        Dedup::Dense(min_idx) => {
-                            // Resolve the remap once for every index occurrence in this group.
-                            let remap = &self.remap;
-                            let last_slot = remap.len().saturating_sub(1);
-                            self.dedup_remapped.clear();
-                            self.dedup_remapped.reserve(indices.len());
-                            for &index in indices {
-                                let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
-                                let mapped = remap.get(slot).copied().unwrap_or(0);
-                                self.dedup_remapped.push(mapped);
-                            }
-                            Self::expand_sparse_vertices(
-                                &mut self.clip_verts,
-                                &self.unique_verts,
-                                stride,
-                                unique_len,
-                                group as usize,
-                                &self.dedup_remapped,
-                                cull,
-                                precomputed,
-                            );
-                        }
-                        Dedup::Sparse => {
-                            Self::expand_sparse_vertices(
-                                &mut self.clip_verts,
-                                &self.unique_verts,
-                                stride,
-                                unique_len,
-                                group as usize,
-                                &self.dedup_remapped,
-                                cull,
-                                precomputed,
-                            );
-                        }
-                    }
+                    // Both dedup builders leave the per-index slot list in `dedup_remapped`.
+                    Self::expand_sparse_vertices(
+                        &mut self.clip_verts,
+                        &self.unique_verts,
+                        stride,
+                        unique_len,
+                        group as usize,
+                        &self.dedup_remapped,
+                        cull,
+                        precomputed,
+                    );
                 } else {
                     let shade_cull = match cull {
                         TriangleCull::Test { .. } => cull,
@@ -9916,6 +9887,8 @@ impl GlContext {
     fn trim_draw_scratch(&mut self, draw_oom: bool) {
         if self.remap.capacity().saturating_mul(size_of::<u32>()) > MAX_RETAINED_SCRATCH_BYTES
             || self.used_verts.capacity().saturating_mul(size_of::<u32>())
+                > MAX_RETAINED_SCRATCH_BYTES
+            || self.dedup_remapped.capacity().saturating_mul(size_of::<u32>())
                 > MAX_RETAINED_SCRATCH_BYTES
         {
             self.dedup_cache_valid = false;
@@ -10642,19 +10615,16 @@ fn read_elem4(words: &[[u8; 4]], at: usize) -> (f32, f32, f32, f32) {
     )
 }
 
-/// Fills the four 4-lane quads of a 1-component attribute from `at(lane)`.
-#[inline(always)]
-fn fill_lane_quads_1(
-    words: &[[u8; 4]],
-    quad: &mut [Lane16; 4],
-    at: impl Fn(usize) -> usize,
-) {
+/// Fills the four 4-lane quads of a 1-component attribute from the per-lane word bases.
+#[inline(never)]
+fn fill_lane_quads_1(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
     let mut q = 0;
     while q < 4 {
         let lane = q * 4;
         let mut values = [0.0f32; 4];
         for (offset, value) in values.iter_mut().enumerate() {
-            let Some(&word) = words.get(at(lane + offset)) else { return };
+            let Some(&at) = bases.get(lane + offset) else { return };
+            let Some(&word) = words.get(at) else { return };
             *value = f32::from_le_bytes(word);
         }
         quad[0].0[q] = Lane4::from_f32s(values[0], values[1], values[2], values[3]);
@@ -10662,21 +10632,16 @@ fn fill_lane_quads_1(
     }
 }
 
-/// Fills the four 4-lane quads of a 2-component attribute from `at(lane)`.
-#[inline(always)]
-fn fill_lane_quads_2(
-    words: &[[u8; 4]],
-    quad: &mut [Lane16; 4],
-    at: impl Fn(usize) -> usize,
-) {
+/// Fills the four 4-lane quads of a 2-component attribute from the per-lane word bases.
+#[inline(never)]
+fn fill_lane_quads_2(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
     let mut q = 0;
     while q < 4 {
         let lane = q * 4;
         let mut rows = [Lane4::zero(); 4];
         for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(chunk) = words.get(at(lane + offset)..at(lane + offset) + 2) else {
-                return;
-            };
+            let Some(&at) = bases.get(lane + offset) else { return };
+            let Some(chunk) = words.get(at..at + 2) else { return };
             let Some(&[a, b]) = chunk.first_chunk::<2>() else { return };
             *row = Lane4::from_f32s(
                 f32::from_le_bytes(a),
@@ -10692,29 +10657,19 @@ fn fill_lane_quads_2(
     }
 }
 
-/// Fills the four 4-lane quads of a 3-component attribute from `at(lane)`.
-#[inline(always)]
-fn fill_lane_quads_3(
-    words: &[[u8; 4]],
-    quad: &mut [Lane16; 4],
-    at: impl Fn(usize) -> usize,
-) {
+/// Fills the four 4-lane quads of a 3-component attribute from the per-lane word bases.
+#[inline(never)]
+fn fill_lane_quads_3(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
     let mut q = 0;
     while q < 4 {
         let lane = q * 4;
         let mut rows = [Lane4::zero(); 4];
         for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(chunk) = words.get(at(lane + offset)..at(lane + offset) + 3) else {
-                return;
-            };
+            let Some(&at) = bases.get(lane + offset) else { return };
+            let Some(chunk) = words.get(at..at + 3) else { return };
             let Some(&[a, b, c]) = chunk.first_chunk::<3>() else { return };
             let a = f32::from_le_bytes(a);
-            *row = Lane4::from_f32s(
-                a,
-                f32::from_le_bytes(b),
-                f32::from_le_bytes(c),
-                a,
-            );
+            *row = Lane4::from_f32s(a, f32::from_le_bytes(b), f32::from_le_bytes(c), a);
         }
         let rows = Lane4::transpose4(rows);
         quad[0].0[q] = rows[0];
@@ -10724,21 +10679,16 @@ fn fill_lane_quads_3(
     }
 }
 
-/// Fills the four 4-lane quads of a 4-component attribute from `at(lane)`.
-#[inline(always)]
-fn fill_lane_quads_4(
-    words: &[[u8; 4]],
-    quad: &mut [Lane16; 4],
-    at: impl Fn(usize) -> usize,
-) {
+/// Fills the four 4-lane quads of a 4-component attribute from the per-lane word bases.
+#[inline(never)]
+fn fill_lane_quads_4(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
     let mut q = 0;
     while q < 4 {
         let lane = q * 4;
         let mut rows = [Lane4::zero(); 4];
         for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(chunk) = words.get(at(lane + offset)..at(lane + offset) + 4) else {
-                return;
-            };
+            let Some(&at) = bases.get(lane + offset) else { return };
+            let Some(chunk) = words.get(at..at + 4) else { return };
             let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else { return };
             *row = Lane4::from_f32s(
                 f32::from_le_bytes(a),
@@ -11013,45 +10963,49 @@ fn write_float_lanes_contiguous(
             try_const!(4, 3);
             try_const!(5, 3);
             let span_len = 15 * step + size;
-            let Some(span) = floats.get(start..start + span_len) else { return false };
+            if floats.get(start..start + span_len).is_none() {
+                return false;
+            }
+            let word_bases = core::array::from_fn(|lane| start + lane * step);
             match size {
                 1 => {
-                    fill_lane_quads_1(span, quad, |lane| lane * step);
+                    fill_lane_quads_1(floats, &word_bases, quad);
                     quad[1] = Lane16::splat_f32(0.0);
                     quad[2] = Lane16::splat_f32(0.0);
                     quad[3] = Lane16::splat_f32(1.0);
                 }
                 2 => {
-                    fill_lane_quads_2(span, quad, |lane| lane * step);
+                    fill_lane_quads_2(floats, &word_bases, quad);
                     quad[2] = Lane16::splat_f32(0.0);
                     quad[3] = Lane16::splat_f32(1.0);
                 }
                 3 => {
-                    fill_lane_quads_3(span, quad, |lane| lane * step);
+                    fill_lane_quads_3(floats, &word_bases, quad);
                     quad[3] = Lane16::splat_f32(1.0);
                 }
-                _ => fill_lane_quads_4(span, quad, |lane| lane * step),
+                _ => fill_lane_quads_4(floats, &word_bases, quad),
             }
             return true;
         }
     }
+    let word_bases = core::array::from_fn(|lane| bases[lane] >> 2);
     match size {
         1 => {
-            fill_lane_quads_1(floats, quad, |lane| bases[lane] >> 2);
+            fill_lane_quads_1(floats, &word_bases, quad);
             quad[1] = Lane16::splat_f32(0.0);
             quad[2] = Lane16::splat_f32(0.0);
             quad[3] = Lane16::splat_f32(1.0);
         }
         2 => {
-            fill_lane_quads_2(floats, quad, |lane| bases[lane] >> 2);
+            fill_lane_quads_2(floats, &word_bases, quad);
             quad[2] = Lane16::splat_f32(0.0);
             quad[3] = Lane16::splat_f32(1.0);
         }
         3 => {
-            fill_lane_quads_3(floats, quad, |lane| bases[lane] >> 2);
+            fill_lane_quads_3(floats, &word_bases, quad);
             quad[3] = Lane16::splat_f32(1.0);
         }
-        _ => fill_lane_quads_4(floats, quad, |lane| bases[lane] >> 2),
+        _ => fill_lane_quads_4(floats, &word_bases, quad),
     }
     true
 }
@@ -11127,24 +11081,27 @@ fn write_float_lanes_sequential(
     try_const!(4, 3);
     try_const!(5, 3);
     let span_len = 15 * step + size;
-    let Some(span) = floats.get(start..start + span_len) else { return false };
+    if floats.get(start..start + span_len).is_none() {
+        return false;
+    }
+    let bases = core::array::from_fn(|lane| start + lane * step);
     match size {
         1 => {
-            fill_lane_quads_1(span, quad, |lane| lane * step);
+            fill_lane_quads_1(floats, &bases, quad);
             quad[1] = Lane16::splat_f32(0.0);
             quad[2] = Lane16::splat_f32(0.0);
             quad[3] = Lane16::splat_f32(1.0);
         }
         2 => {
-            fill_lane_quads_2(span, quad, |lane| lane * step);
+            fill_lane_quads_2(floats, &bases, quad);
             quad[2] = Lane16::splat_f32(0.0);
             quad[3] = Lane16::splat_f32(1.0);
         }
         3 => {
-            fill_lane_quads_3(span, quad, |lane| lane * step);
+            fill_lane_quads_3(floats, &bases, quad);
             quad[3] = Lane16::splat_f32(1.0);
         }
-        _ => fill_lane_quads_4(span, quad, |lane| lane * step),
+        _ => fill_lane_quads_4(floats, &bases, quad),
     }
     true
 }
@@ -11700,6 +11657,55 @@ fn generic_component(attrib: &ResolvedAttrib, data: &[u8], base: usize, comp: us
 /// Empty sampler set for a vertex stage that declares no samplers, so a draw builds none.
 static NO_SAMPLERS: BoundSamplers<'static> = BoundSamplers { units: [None; MAX_SAMPLERS] };
 
+/// Runtime-indexed uniform-block sync dispatch, keeping `sync_uniform_blocks` outlined.
+type SyncUniformBlocksFn = fn(&mut GlContext, u32);
+
+fn sync_uniform_blocks_skip(_: &mut GlContext, _: u32) {}
+
+const SYNC_UNIFORM_BLOCKS: [SyncUniformBlocksFn; 2] =
+    [sync_uniform_blocks_skip, GlContext::sync_uniform_blocks];
+
+/// Runtime-indexed specialization dispatch, keeping the cold compile path off draws.
+type SelectFsVariantFn = fn(&mut GlContext, u32) -> Option<usize>;
+
+fn select_fs_variant_skip(_: &mut GlContext, _: u32) -> Option<usize> {
+    None
+}
+
+const SELECT_FS_VARIANT: [SelectFsVariantFn; 2] =
+    [select_fs_variant_skip, GlContext::select_fs_variant];
+
+/// Runtime-indexed clip-cache key dispatch, keeping `clip_cache_key` out of `draw_indices`.
+type ClipCacheKeyFn = fn(
+    &mut GlContext,
+    u32,
+    PrimitiveMode,
+    &[u32],
+    u32,
+    u32,
+    usize,
+    bool,
+    Option<u64>,
+) -> Option<u128>;
+
+#[allow(clippy::too_many_arguments)]
+fn clip_cache_key_skip(
+    _: &mut GlContext,
+    _: u32,
+    _: PrimitiveMode,
+    _: &[u32],
+    _: u32,
+    _: u32,
+    _: usize,
+    _: bool,
+    _: Option<u64>,
+) -> Option<u128> {
+    None
+}
+
+const CLIP_CACHE_KEY: [ClipCacheKeyFn; 2] =
+    [clip_cache_key_skip, GlContext::clip_cache_key];
+
 /// Immutable sampler sources one draw resolves a stage's linked sampler slots against.
 struct SamplerSources<'a> {
     textures: &'a HashMap<u32, Texture>,
@@ -11778,36 +11784,139 @@ fn lane_value(slot: Option<&Lane16>, quad: usize, lane: usize, default: f32) -> 
     }
 }
 
-/// Writes one row's clip outcode, kept scalar so the cold fallback loop stays vector-free.
-#[inline(never)]
-fn write_clip_outcode_row<const STRIDE: usize>(row: &[f32; STRIDE], dst: &mut u8) {
-    *dst = clip_outcode(row[0], row[1], row[2], row[3]);
+/// Outcode of one quad's clip lanes, SIMD on wasm and scalar elsewhere.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn clip_outcode_quad(clip: [Lane4; 4]) -> [u8; 4] {
+    clip_outcode_lane4(clip[0], clip[1], clip[2], clip[3])
+}
+
+/// Outcode of one quad's clip lanes, SIMD on wasm and scalar elsewhere.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn clip_outcode_quad(clip: [Lane4; 4]) -> [u8; 4] {
+    let x = clip[0].to_f32s();
+    let y = clip[1].to_f32s();
+    let z = clip[2].to_f32s();
+    let w = clip[3].to_f32s();
+    core::array::from_fn(|lane| clip_outcode(x[lane], y[lane], z[lane], w[lane]))
 }
 
 /// Writes outcodes for a short outcode slice, stopping when either side runs out.
 #[inline(never)]
-fn write_clip_outcodes_fallback<const STRIDE: usize>(
-    rows: &[[f32; STRIDE]],
+fn write_clip_outcodes_fallback(
+    data: &[f32],
+    stride: usize,
     codes: &mut [u8],
     written: usize,
 ) {
     for row_index in 0..written {
         let Some(dst) = codes.get_mut(row_index) else { break };
-        let Some(row) = rows.get(row_index) else { break };
-        write_clip_outcode_row(row, dst);
+        let base = row_index.saturating_mul(stride);
+        let Some(row) = data.get(base..base.saturating_add(stride)) else { break };
+        let Some(&[x, y, z, w]) = row.get(..4) else { break };
+        *dst = clip_outcode(x, y, z, w);
     }
 }
 
-/// Writes the partial final quad's rows and their outcodes, kept off the full-batch path.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+/// Appends `batch_len` clip vertices with a runtime stride, transposing each quad.
 #[inline(never)]
-fn write_tail_clip_rows<const STRIDE: usize>(
-    slots: &[Lane16; STRIDE],
-    full_quads: usize,
-    tail_rows: &mut [[f32; STRIDE]],
-    codes: &mut [u8],
+fn append_clip_vertices_stride(
+    outputs: &[Lane16],
+    batch_len: usize,
+    out: &mut ClipVerts,
+    mut outcodes: Option<&mut [u8]>,
 ) {
-    for (lane, row) in tail_rows.iter_mut().enumerate() {
+    let stride = out.stride();
+    let written = batch_len.min(16);
+    let out_vec = out.flat_mut();
+    let start = out_vec.len();
+    out_vec.resize(start + batch_len * stride, 0.0);
+    let Some(vertices) = out_vec.get_mut(start..) else { return };
+    let Some(slots) = outputs.get(..stride) else { return };
+    let (column_groups, column_tail) = slots.as_chunks::<4>();
+    let Some((first_group, rest_groups)) = column_groups.split_first() else { return };
+    let full_quads = (written >> 2).min(4);
+    let mut exact: Option<&mut [u8]> = None;
+    let mut fallback: Option<&mut [u8]> = None;
+    if let Some(codes) = outcodes.as_deref_mut() {
+        if codes.len() >= written {
+            exact = codes.get_mut(..written);
+        } else {
+            fallback = Some(codes);
+        }
+    }
+    let (code_chunks, code_tail) = match exact {
+        Some(exact) => exact.as_chunks_mut::<4>(),
+        None => (&mut [][..], &mut [][..]),
+    };
+    let mut rows = vertices.chunks_exact_mut(stride);
+    for quad in 0..full_quads {
+        let (Some(r0), Some(r1), Some(r2), Some(r3)) =
+            (rows.next(), rows.next(), rows.next(), rows.next())
+        else {
+            return;
+        };
+        let clip = [
+            first_group[0].0[quad],
+            first_group[1].0[quad],
+            first_group[2].0[quad],
+            first_group[3].0[quad],
+        ];
+        let (r0_chunks, r0_tail) = r0.as_chunks_mut::<4>();
+        let (r1_chunks, r1_tail) = r1.as_chunks_mut::<4>();
+        let (r2_chunks, r2_tail) = r2.as_chunks_mut::<4>();
+        let (r3_chunks, r3_tail) = r3.as_chunks_mut::<4>();
+        let rows4 = Lane4::transpose4(clip);
+        if let Some(chunk) = r0_chunks.first_mut() {
+            *chunk = rows4[0].to_f32s();
+        }
+        if let Some(chunk) = r1_chunks.first_mut() {
+            *chunk = rows4[1].to_f32s();
+        }
+        if let Some(chunk) = r2_chunks.first_mut() {
+            *chunk = rows4[2].to_f32s();
+        }
+        if let Some(chunk) = r3_chunks.first_mut() {
+            *chunk = rows4[3].to_f32s();
+        }
+        for ((((group, c0), c1), c2), c3) in rest_groups
+            .iter()
+            .zip(r0_chunks.iter_mut().skip(1))
+            .zip(r1_chunks.iter_mut().skip(1))
+            .zip(r2_chunks.iter_mut().skip(1))
+            .zip(r3_chunks.iter_mut().skip(1))
+        {
+            let rows4 = Lane4::transpose4([
+                group[0].0[quad],
+                group[1].0[quad],
+                group[2].0[quad],
+                group[3].0[quad],
+            ]);
+            *c0 = rows4[0].to_f32s();
+            *c1 = rows4[1].to_f32s();
+            *c2 = rows4[2].to_f32s();
+            *c3 = rows4[3].to_f32s();
+        }
+        for ((((slot, t0), t1), t2), t3) in column_tail
+            .iter()
+            .zip(r0_tail.iter_mut())
+            .zip(r1_tail.iter_mut())
+            .zip(r2_tail.iter_mut())
+            .zip(r3_tail.iter_mut())
+        {
+            let values = slot.0[quad].to_f32s();
+            *t0 = values[0];
+            *t1 = values[1];
+            *t2 = values[2];
+            *t3 = values[3];
+        }
+        if let Some(code) = code_chunks.get_mut(quad) {
+            *code = clip_outcode_quad(clip);
+        }
+    }
+    for lane in 0..written - full_quads * 4 {
+        let Some(row) = rows.next() else { return };
         for (cell, slot) in row.iter_mut().zip(slots.iter()) {
             if let Some(&lane4) = slot.0.get(full_quads) {
                 let values = lane4.to_f32s();
@@ -11819,165 +11928,13 @@ fn write_tail_clip_rows<const STRIDE: usize>(
                 };
             }
         }
-    }
-    for (dst, row) in codes.iter_mut().zip(tail_rows.iter()) {
-        write_clip_outcode_row(row, dst);
-    }
-}
-
-/// Appends `batch_len` clip vertices with a fixed stream stride, transposing each quad.
-#[inline(never)]
-fn append_clip_vertices_stride<const STRIDE: usize>(
-    outputs: &[Lane16],
-    batch_len: usize,
-    out: &mut ClipVerts,
-    mut outcodes: Option<&mut [u8]>,
-) {
-    let written = batch_len.min(16);
-    let out_vec = out.flat_mut();
-    let start = out_vec.len();
-    out_vec.resize(start + batch_len * STRIDE, 0.0);
-    let Some(vertices) = out_vec.get_mut(start..) else { return };
-    let (rows, _) = vertices.as_chunks_mut::<STRIDE>();
-    let Some(slots) = outputs.get(..STRIDE) else { return };
-    let Ok(slots) = <&[Lane16; STRIDE]>::try_from(slots) else { return };
-    let full_quads = written >> 2;
-    let split = (full_quads * 4).min(rows.len());
-    let (full_rows, tail_rows) = rows.split_at_mut(split);
-    let Some(tail_rows) = tail_rows.get_mut(..written - full_quads * 4) else { return };
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let mut exact: Option<&mut [u8]> = None;
-        let mut fallback: Option<&mut [u8]> = None;
-        if let Some(codes) = outcodes.as_deref_mut() {
-            if codes.len() >= written {
-                exact = codes.get_mut(..written);
-            } else {
-                fallback = Some(codes);
-            }
-        }
-        let (code_chunks, code_tail) = match exact {
-            Some(exact) => exact.as_chunks_mut::<4>(),
-            None => (&mut [][..], &mut [][..]),
-        };
-        let (column_groups, column_tail) = slots.as_chunks::<4>();
-        macro_rules! write_quad {
-            ($q:literal) => {
-                if full_quads > $q {
-                    let Some(block) = full_rows.get_mut($q * 4..$q * 4 + 4) else { return };
-                    let [r0, r1, r2, r3] = block else { return };
-                    let clip = [
-                        slots[0].0[$q],
-                        slots[1].0[$q],
-                        slots[2].0[$q],
-                        slots[3].0[$q],
-                    ];
-                    let (c0, t0) = r0.as_chunks_mut::<4>();
-                    let (c1, t1) = r1.as_chunks_mut::<4>();
-                    let (c2, t2) = r2.as_chunks_mut::<4>();
-                    let (c3, t3) = r3.as_chunks_mut::<4>();
-                    let rows4 = Lane4::transpose4(clip);
-                    if let Some(chunk) = c0.first_mut() {
-                        *chunk = rows4[0].to_f32s();
-                    }
-                    if let Some(chunk) = c1.first_mut() {
-                        *chunk = rows4[1].to_f32s();
-                    }
-                    if let Some(chunk) = c2.first_mut() {
-                        *chunk = rows4[2].to_f32s();
-                    }
-                    if let Some(chunk) = c3.first_mut() {
-                        *chunk = rows4[3].to_f32s();
-                    }
-                    for ((((group, c0), c1), c2), c3) in column_groups
-                        .iter()
-                        .skip(1)
-                        .zip(c0.iter_mut().skip(1))
-                        .zip(c1.iter_mut().skip(1))
-                        .zip(c2.iter_mut().skip(1))
-                        .zip(c3.iter_mut().skip(1))
-                    {
-                        let rows4 = Lane4::transpose4([
-                            group[0].0[$q],
-                            group[1].0[$q],
-                            group[2].0[$q],
-                            group[3].0[$q],
-                        ]);
-                        *c0 = rows4[0].to_f32s();
-                        *c1 = rows4[1].to_f32s();
-                        *c2 = rows4[2].to_f32s();
-                        *c3 = rows4[3].to_f32s();
-                    }
-                    for ((((slot, t0), t1), t2), t3) in column_tail
-                        .iter()
-                        .zip(t0.iter_mut())
-                        .zip(t1.iter_mut())
-                        .zip(t2.iter_mut())
-                        .zip(t3.iter_mut())
-                    {
-                        let values = slot.0[$q].to_f32s();
-                        *t0 = values[0];
-                        *t1 = values[1];
-                        *t2 = values[2];
-                        *t3 = values[3];
-                    }
-                    if let Some(code) = code_chunks.get_mut($q) {
-                        *code = clip_outcode_lane4(clip[0], clip[1], clip[2], clip[3]);
-                    }
-                }
-            };
-        }
-        write_quad!(0);
-        write_quad!(1);
-        write_quad!(2);
-        write_quad!(3);
-        if !tail_rows.is_empty() {
-            write_tail_clip_rows(slots, full_quads, tail_rows, code_tail);
-        }
-        if let Some(codes) = fallback {
-            write_clip_outcodes_fallback(rows, codes, written);
+        if let Some(code) = code_tail.get_mut(lane) {
+            let Some(&[x, y, z, w]) = row.get(..4) else { continue };
+            *code = clip_outcode(x, y, z, w);
         }
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        macro_rules! write_quad {
-            ($q:literal) => {
-                if full_quads > $q {
-                    let Some(block) = full_rows.get_mut($q * 4..$q * 4 + 4) else { return };
-                    let [r0, r1, r2, r3] = block else { return };
-                    for i in 0..STRIDE {
-                        let values = slots[i].0[$q].to_f32s();
-                        r0[i] = values[0];
-                        r1[i] = values[1];
-                        r2[i] = values[2];
-                        r3[i] = values[3];
-                    }
-                }
-            };
-        }
-        write_quad!(0);
-        write_quad!(1);
-        write_quad!(2);
-        write_quad!(3);
-        for (lane, row) in tail_rows.iter_mut().enumerate() {
-            for (cell, slot) in row.iter_mut().zip(slots.iter()) {
-                let values = slot.0.get(full_quads).copied().unwrap_or_else(Lane4::zero).to_f32s();
-                *cell = match lane {
-                    0 => values[0],
-                    1 => values[1],
-                    2 => values[2],
-                    _ => values[3],
-                };
-            }
-        }
-        let Some(codes) = outcodes.as_deref_mut() else { return };
-        let Some(exact) = codes.get_mut(..written) else {
-            write_clip_outcodes_fallback(rows, codes, written);
-            return;
-        };
-        for (dst, row) in exact.iter_mut().zip(rows.iter()) {
-            *dst = clip_outcode(row[0], row[1], row[2], row[3]);
-        }
+    if let Some(codes) = fallback {
+        write_clip_outcodes_fallback(vertices, stride, codes, written);
     }
 }
 
@@ -12058,23 +12015,8 @@ fn append_clip_vertices(
     }
     let count = varying_slots.min(MAX_VARYING_SLOTS);
     if outputs.len() >= stride && stride == CLIP_HEADER_FLOATS + count {
-        macro_rules! by_vary {
-            ($($vary:literal),*) => {
-                match count {
-                    $($vary => {
-                        append_clip_vertices_stride::<{ $vary + CLIP_HEADER_FLOATS }>(
-                            outputs,
-                            batch_len,
-                            out,
-                            outcodes,
-                        );
-                        return;
-                    })*
-                    _ => {}
-                }
-            };
-        }
-        by_vary!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        append_clip_vertices_stride(outputs, batch_len, out, outcodes);
+        return;
     }
     append_clip_vertices_runtime(outputs, batch_len, count, out, outcodes);
 }
