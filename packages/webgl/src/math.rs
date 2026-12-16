@@ -11,10 +11,10 @@ use core::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_add, f32x4_ceil, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_div,
     f32x4_eq, f32x4_extract_lane, f32x4_floor, f32x4_ge, f32x4_gt, f32x4_le, f32x4_lt, f32x4_mul,
     f32x4_ne, f32x4_nearest, f32x4_neg, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sqrt, f32x4_sub,
-    f32x4_trunc, i32x4, i32x4_add, i32x4_all_true, i32x4_bitmask, i32x4_extract_lane, i32x4_lt,
-    i32x4_max, i32x4_shl, i32x4_shuffle, i32x4_splat, i32x4_sub, i8x16_bitmask, i8x16_shuffle,
-    u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, u32x4_shr, v128, v128_and, v128_andnot,
-    v128_any_true, v128_not, v128_or, v128_xor,
+    f32x4_trunc, i32x4, i32x4_add, i32x4_all_true, i32x4_bitmask, i32x4_eq, i32x4_extract_lane,
+    i32x4_lt, i32x4_max, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
+    i8x16_bitmask, i8x16_shuffle, u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, u32x4_shr,
+    v128, v128_and, v128_andnot, v128_any_true, v128_not, v128_or, v128_xor,
 };
 
 #[cfg(all(
@@ -28,7 +28,8 @@ use core::arch::wasm32::{
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128", target_feature = "relaxed-simd"))]
 use core::arch::wasm32::{
-    f32x4_relaxed_madd, f32x4_relaxed_nmadd, i32x4_relaxed_laneselect, i32x4_relaxed_trunc_f32x4,
+    f32x4_relaxed_madd, f32x4_relaxed_max, f32x4_relaxed_min, f32x4_relaxed_nmadd,
+    i32x4_relaxed_laneselect, i32x4_relaxed_trunc_f32x4,
 };
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -140,6 +141,58 @@ impl core::fmt::Debug for Lane4 {
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
 pub struct Lane16(pub [Lane4; 4]);
+
+/// `min(x, bound)` for a finite bound, keeping a NaN in `x`. LLVM lowers `pmin` to
+/// `relaxed_min`, whose x86 second-operand NaN rule keeps the bound; putting the bound first
+/// under `+relaxed-simd` keeps `x` on x86 and NaN on ARM64.
+#[inline(always)]
+fn bound_min(bound: Lane4, x: Lane4) -> Lane4 {
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    {
+        Lane4(f32x4_relaxed_min(bound.0, x.0))
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(target_feature = "relaxed-simd")
+    ))]
+    {
+        Lane4(f32x4_pmin(x.0, bound.0))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        x.min(bound)
+    }
+}
+
+/// `max(x, bound)` for a finite bound, keeping a NaN in `x`; see `bound_min`.
+#[inline(always)]
+fn bound_max(bound: Lane4, x: Lane4) -> Lane4 {
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))]
+    {
+        Lane4(f32x4_relaxed_max(bound.0, x.0))
+    }
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(target_feature = "relaxed-simd")
+    ))]
+    {
+        Lane4(f32x4_pmax(x.0, bound.0))
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        x.max(bound)
+    }
+}
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -297,9 +350,9 @@ fn cos_v128(x: v128) -> v128 {
 fn quadrant_pair_v128(q: v128, sin: v128, cos: v128) -> (v128, v128) {
     // Odd `k` swaps the pair; bit 1 of `k` sets the sign, and `cos` is `sin` at `k + 1`,
     // whose sign mask is this one flipped by bit 0 of `k`. Reuse bit 0's sign bit for the
-    // odd mask, so the mask setup costs five instructions.
+    // odd mask.
     let bit0 = i32x4_shl(q, 31);
-    let odd = i32x4_lt(bit0, i32x4_splat(0));
+    let odd = i32x4_shr(bit0, 31);
     let neg_sin = i32x4_shl(v128_and(q, i32x4_splat(2)), 30);
     let neg_cos = v128_xor(neg_sin, bit0);
     let s = v128_xor(laneselect(cos, sin, odd), neg_sin);
@@ -455,7 +508,7 @@ impl Lane4 {
         #[cfg(target_feature = "relaxed-simd")]
         {
             let clamped = f32x4_pmin(f32x4_splat(255.0), f32x4_pmax(f32x4_splat(0.0), scaled));
-            let finite = v128_and(clamped, f32x4_eq(self.0, self.0));
+            let finite = v128_and(clamped, f32x4_eq(scaled, scaled));
             trunc_i32_bounded_v128(finite)
         }
         #[cfg(not(target_feature = "relaxed-simd"))]
@@ -559,7 +612,7 @@ impl Lane4 {
     /// alone saturates. `min`/`max` keep `NaN` so `exp2(NaN)` stays `NaN`.
     #[inline(always)]
     pub fn exp2(self) -> Self {
-        let x = Self::max(Self::min(self, Self::splat_f32(128.0)), Self::splat_f32(-127.0)).0;
+        let x = bound_max(Self::splat_f32(-127.0), bound_min(Self::splat_f32(128.0), self)).0;
         let n = f32x4_nearest(x);
         let f = f32x4_sub(x, n);
         let f2 = f32x4_mul(f, f);
@@ -1067,7 +1120,7 @@ impl Lane4 {
     /// GLSL `fract`: `x - floor(x)`, capped below 1.0 so a tiny negative cannot round up.
     #[inline(always)]
     pub fn fract(self) -> Self {
-        self.sub(self.floor()).min(Self::splat_f32(f32::from_bits(0x3F7F_FFFF)))
+        bound_min(Self::splat_f32(f32::from_bits(0x3F7F_FFFF)), self.sub(self.floor()))
     }
 
     #[inline(always)]
@@ -1105,7 +1158,10 @@ impl Lane4 {
         let ax = x.abs();
         let swap = ay.gt(ax);
         let num = Self::select(swap, ax, ay);
-        let den = Self::select(swap, ay, ax).max(Self::splat_f32(f32::MIN_POSITIVE));
+        let den = bound_max(
+            Self::splat_f32(f32::MIN_POSITIVE),
+            Self::select(swap, ay, ax),
+        );
         let mut r = Self::atan_unit(num.div(den));
         r = Self::select(swap, Self::splat_f32(FRAC_PI_2).sub(r), r);
         // Sign-bit tests, not `< 0`, so `-0.0` takes the negative quadrant and keeps its sign.
@@ -1118,7 +1174,10 @@ impl Lane4 {
 
     #[inline(always)]
     pub fn asin(self) -> Self {
-        let clamped = self.max(Self::splat_f32(-1.0)).min(Self::splat_f32(1.0));
+        let clamped = bound_min(
+            Self::splat_f32(1.0),
+            bound_max(Self::splat_f32(-1.0), self),
+        );
         // `(1 - |x|) * (1 + |x|)` is exact near `+-1`, where `1 - x * x` cancels.
         let a = clamped.abs();
         let den = Self::splat_f32(1.0).sub(a).mul(Self::splat_f32(1.0).add(a)).sqrt();
@@ -1148,7 +1207,10 @@ impl Lane4 {
 
     #[inline(always)]
     pub fn tanh(self) -> Self {
-        let c = self.max(Self::splat_f32(-9.0)).min(Self::splat_f32(9.0));
+        let c = bound_min(
+            Self::splat_f32(9.0),
+            bound_max(Self::splat_f32(-9.0), self),
+        );
         let e2 = c.mul(Self::splat_f32(2.0)).exp();
         let one = Self::splat_f32(1.0);
         e2.sub(one).div(e2.add(one))
@@ -1339,29 +1401,22 @@ impl Lane16 {
 
     #[inline(always)]
     pub fn any_true(self) -> bool {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            self.0[0].any_true()
-                || self.0[1].any_true()
-                || self.0[2].any_true()
-                || self.0[3].any_true()
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        {
-            let lo = self.0[0].or(self.0[1]);
-            let hi = self.0[2].or(self.0[3]);
-            lo.or(hi).any_true()
-        }
+        let lo = self.0[0].or(self.0[1]);
+        let hi = self.0[2].or(self.0[3]);
+        lo.or(hi).any_true()
     }
 
     #[inline(always)]
     pub fn all_true(self) -> bool {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            self.0[0].all_true()
-                && self.0[1].all_true()
-                && self.0[2].all_true()
-                && self.0[3].all_true()
+            let zero = i32x4_splat(0);
+            let z0 = i32x4_eq(self.0[0].0, zero);
+            let z1 = i32x4_eq(self.0[1].0, zero);
+            let z2 = i32x4_eq(self.0[2].0, zero);
+            let z3 = i32x4_eq(self.0[3].0, zero);
+            let zeros = v128_or(v128_or(z0, z1), v128_or(z2, z3));
+            i8x16_bitmask(zeros) == 0
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
@@ -1405,13 +1460,24 @@ impl Lane16 {
     }
 
     /// Active quads as a 4-bit mask (`bit q` = quad `q` has a lane with bit 7 set): four
-    /// `vpmovmskb` and three shifts, no branches.
+    /// `vpmovmskb`, arithmetic nonzero tests and shifts, no branches.
     #[inline(always)]
     pub fn quad_mask(self) -> u8 {
-        (self.0[0].mask_any() as u8)
-            | ((self.0[1].mask_any() as u8) << 1)
-            | ((self.0[2].mask_any() as u8) << 2)
-            | ((self.0[3].mask_any() as u8) << 3)
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            let bit = |m: u16| ((u32::from(m) + 0xffff) >> 16) as u8;
+            bit(i8x16_bitmask(self.0[0].0))
+                | (bit(i8x16_bitmask(self.0[1].0)) << 1)
+                | (bit(i8x16_bitmask(self.0[2].0)) << 2)
+                | (bit(i8x16_bitmask(self.0[3].0)) << 3)
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            (self.0[0].mask_any() as u8)
+                | ((self.0[1].mask_any() as u8) << 1)
+                | ((self.0[2].mask_any() as u8) << 2)
+                | ((self.0[3].mask_any() as u8) << 3)
+        }
     }
 
     /// `mask ? self : 0` per quad; see `Lane4::mask_zero`.
