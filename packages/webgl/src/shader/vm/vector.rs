@@ -699,6 +699,7 @@ fn vec_fmadd_s_checked(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, co
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn exec_vec_masked_fmadd_s(
     regs: &mut [Lane16],
     dst: u16,
@@ -715,6 +716,7 @@ fn exec_vec_masked_fmadd_s(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn try_vec_masked_fmadd_s(
     regs: &mut [Lane16],
     dst: u16,
@@ -790,6 +792,7 @@ fn masked_fmadd_s_quad(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn vec_masked_fmadd_s_checked(
     regs: &mut [Lane16],
     dst: u16,

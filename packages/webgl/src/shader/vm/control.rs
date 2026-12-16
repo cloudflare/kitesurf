@@ -194,7 +194,7 @@ pub(super) fn exec_loop_ctl(
             let next = st(&masks.stack, sp_val).and(mask_from_nonzero(rd(regs, cond)));
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
-                Some(u32::from(exit))
+                Some(exit)
             } else {
                 push_depth(&mut sp_val);
                 st_set(&mut masks.stack, sp_val, next);
@@ -207,7 +207,7 @@ pub(super) fn exec_loop_ctl(
             let next = st(&masks.stack, sp_val).and(rd(regs, a).lt(rd(regs, b)));
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
-                Some(u32::from(exit))
+                Some(exit)
             } else {
                 push_depth(&mut sp_val);
                 st_set(&mut masks.stack, sp_val, next);
@@ -226,7 +226,7 @@ pub(super) fn exec_loop_ctl(
                 if next_active.mask_any() {
                     None
                 } else {
-                    Some(u32::from(skip))
+                    Some(skip)
                 }
             } else {
                 None
@@ -245,7 +245,7 @@ pub(super) fn exec_loop_ctl(
             if next_active.mask_any() {
                 None
             } else {
-                Some(u32::from(skip))
+                Some(skip)
             }
         }
         Op::ExitIfCmp {
@@ -267,7 +267,7 @@ pub(super) fn exec_loop_ctl(
             if next_active.mask_any() {
                 None
             } else {
-                Some(u32::from(skip))
+                Some(skip)
             }
         }
         _ => None,
@@ -303,7 +303,7 @@ pub(super) fn exec_mask_ctl(
             if active.mask_any() {
                 None
             } else {
-                Some(u32::from(skip))
+                Some(skip)
             }
         }
         Op::IfCmp {
@@ -321,7 +321,7 @@ pub(super) fn exec_mask_ctl(
             if active.mask_any() {
                 None
             } else {
-                Some(u32::from(skip))
+                Some(skip)
             }
         }
         Op::MaskPop => {
@@ -347,7 +347,7 @@ pub(super) fn exec_mask_ctl(
             if active.mask_any() {
                 None
             } else {
-                Some(u32::from(skip))
+                Some(skip)
             }
         }
         Op::LoopLtAnd { a, b, flag, exit } => {
@@ -357,7 +357,7 @@ pub(super) fn exec_mask_ctl(
             let next = st(&masks.stack, sp_val).and(cond);
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
-                Some(u32::from(exit))
+                Some(exit)
             } else {
                 push_depth(&mut sp_val);
                 st_set(&mut masks.stack, sp_val, next);
@@ -374,7 +374,7 @@ pub(super) fn exec_mask_ctl(
                 all_active = active.mask_all();
                 masks.active = active;
             }
-            Some(u32::from(target))
+            Some(target)
         }
         _ => None,
     };
@@ -493,7 +493,7 @@ pub(super) fn reflect3_lanes(regs: &mut [Lane16], dst: u16, i: u16, n: u16) {
 }
 
 enum LaneSrcIter<'a> {
-    Fixed(core::iter::Take<core::iter::Repeat<&'a Lane16>>),
+    Fixed(core::iter::RepeatN<&'a Lane16>),
     Seq(core::slice::Iter<'a, Lane16>),
 }
 
@@ -566,17 +566,17 @@ fn try_smoothstep(
     let e0_slice = split.pick(usize::from(e0), e0_len)?;
     let e1_slice = split.pick(usize::from(e1), e1_len)?;
     let x_iter = if fixed_x {
-        LaneSrcIter::Fixed(core::iter::repeat(x_slice.first()?).take(count_i))
+        LaneSrcIter::Fixed(core::iter::repeat_n(x_slice.first()?, count_i))
     } else {
         LaneSrcIter::Seq(x_slice.iter())
     };
     let e0_iter = if fixed_e0 {
-        LaneSrcIter::Fixed(core::iter::repeat(e0_slice.first()?).take(count_i))
+        LaneSrcIter::Fixed(core::iter::repeat_n(e0_slice.first()?, count_i))
     } else {
         LaneSrcIter::Seq(e0_slice.iter())
     };
     let e1_iter = if fixed_e1 {
-        LaneSrcIter::Fixed(core::iter::repeat(e1_slice.first()?).take(count_i))
+        LaneSrcIter::Fixed(core::iter::repeat_n(e1_slice.first()?, count_i))
     } else {
         LaneSrcIter::Seq(e1_slice.iter())
     };

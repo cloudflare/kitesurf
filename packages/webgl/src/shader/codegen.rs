@@ -892,7 +892,7 @@ impl Builder {
     }
 
     fn construct_struct(&mut self, ty: &Ty, args: &[Val]) -> Result<Val, String> {
-        let def = self.struct_def(ty).ok_or_else(|| err_unknown_struct())?;
+        let def = self.struct_def(ty).ok_or_else(err_unknown_struct)?;
         if args.len() != def.fields.len() {
             return Err(err_struct_field_count(
                 &def.name,

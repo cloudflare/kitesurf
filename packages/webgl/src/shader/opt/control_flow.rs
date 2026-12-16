@@ -594,6 +594,7 @@ pub(super) fn try_convert_if(
 /// branchless `Select`s, handling both `MaskPush` and fused `IfCmp` forms. Returns `None` when no
 /// such head exists, so a branch-free shader keeps its op vector and skips the dataflow indexes.
 #[inline(never)]
+#[allow(clippy::box_collection)]
 pub(super) fn if_convert(
     ops: &[Op],
     next_reg: &mut usize,

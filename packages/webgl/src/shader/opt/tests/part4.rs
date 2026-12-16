@@ -2320,7 +2320,7 @@ pub(super) fn clamp_fusion_allows_a_lower_destination_overlap() {
     );
 
     // A higher destination would overwrite an unread source lane.
-    let clobber = vec![
+    let clobber = [
         Op::VecBinS {
             op: VecBinOp::Max,
             count: 2,

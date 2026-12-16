@@ -1473,7 +1473,7 @@ pub(super) fn vectorize_runs_filtered_owned(mut ops: Vec<Op>, accept: fn(&Op) ->
         for width in [4usize, 3, 2] {
             let end = j + width;
             if end <= len && (!has_jumps || !targets[j + 1..end].contains(&true)) {
-                if let Some(fused) = try_vectorize(&ops[j..end]).filter(|op| accept(op)) {
+                if let Some(fused) = try_vectorize(&ops[j..end]).filter(&accept) {
                     matched = Some((end, fused, None));
                     break;
                 }

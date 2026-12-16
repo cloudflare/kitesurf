@@ -149,8 +149,8 @@ fn fast_source(src: &str) -> Option<bool> {
             i += 1;
         }
         let trimmed = src[line_start..i].trim_start();
-        if trimmed.starts_with('#') {
-            let directive = trimmed[1..].trim_start();
+        if let Some(stripped) = trimmed.strip_prefix('#') {
+            let directive = stripped.trim_start();
             let name_len = directive
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
@@ -461,7 +461,7 @@ impl Compiler {
     }
 
     pub(super) fn check_lanes(&self, ty: &Ty, what: impl FnOnce() -> String) -> Result<(), String> {
-        if ty.checked_lanes().map_or(true, |n| n > u16::MAX as usize) {
+        if ty.checked_lanes().is_none_or(|n| n > u16::MAX as usize) {
             return Err(err_lanes_too_many(&what(), ty));
         }
         Ok(())

@@ -302,10 +302,7 @@ impl CoefPool {
         }
         let mask = self.table.len() - 1;
         let mut slot = (coef_hash(&coef) as usize) & mask;
-        loop {
-            let Some(&entry) = self.table.get(slot) else {
-                break;
-            };
+        while let Some(&entry) = self.table.get(slot) {
             if entry == EMPTY_SLOT {
                 break;
             }
@@ -1399,7 +1396,6 @@ impl VsFastPlan {
             });
             written |= 1u128 << slot;
         }
-        drop(builder);
         let pure_affine = compile_affine(
             steps.as_slice(),
             plan_coefs.len(),

@@ -525,7 +525,7 @@ fn simple_float(text: &str) -> Option<f32> {
             seen_dot = true;
             continue;
         }
-        if b < b'0' || b > b'9' {
+        if !b.is_ascii_digit() {
             return None;
         }
         seen_digit = true;

@@ -1061,9 +1061,7 @@ impl Compiler {
                 &sampler_owned
             }
             _ => {
-                if let Err(e) = self.toks.expect_ident() {
-                    return Err(e);
-                }
+                self.toks.expect_ident()?;
                 unreachable!()
             }
         };

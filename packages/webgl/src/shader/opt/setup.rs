@@ -81,6 +81,7 @@ pub(super) fn push_binary(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn push_ternary(
     out: &mut [(u16, u32); MAX_TRACKED_WRITES],
     len: &mut usize,

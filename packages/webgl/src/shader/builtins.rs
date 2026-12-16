@@ -161,6 +161,7 @@ fn emit_bin(b: &mut Builder, op: LowBin, dst: u16, a: u16, c: u16) {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn emit_bin_src(
     b: &mut Builder,
     op: LowBin,
@@ -198,6 +199,7 @@ fn emit_un_lanes(b: &mut Builder, op: LowUn, dst: u16, src: u16, n: u8) {
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn emit_select_lanes(
     b: &mut Builder,
     dst: u16,
@@ -2747,7 +2749,7 @@ fn const_value_diff(b: &Builder, e0: &Val, e1: &Val) -> Option<f32> {
 
 #[inline(never)]
 fn reduce_bool_impl(b: &mut Builder, v: &Val, all: bool) -> Val {
-    let n = v.ty.lanes() as usize;
+    let n = v.ty.lanes();
     let mut slots: Vec<Val> = Vec::with_capacity(n);
     half_push_swizzle(b, &mut slots, v, "x");
     let mut acc = 0u8;
