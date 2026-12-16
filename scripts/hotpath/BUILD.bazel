@@ -299,6 +299,9 @@ js_test(
     args = ["$(rootpath //packages/core/pkg:kitesurf_core_bg.wasm)"],
     data = [
         "webgl-cases.mjs",
+        "webgl-corpus-2d-sim.mjs",
+        "webgl-corpus-3d.mjs",
+        "webgl-corpus-api.mjs",
         "webgl-extra-cases.mjs",
         "webgl-helpers.mjs",
         "webgl-real-cases.mjs",
