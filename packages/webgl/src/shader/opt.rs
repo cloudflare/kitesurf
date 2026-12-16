@@ -7002,11 +7002,35 @@ fn vectorize_shared_mul_add(run: &[Op], count: u8, n: u16) -> Option<[Op; 2]> {
     };
     let dst = seq(&|p| p.0)?;
     let c = same(&|p| p.3)?;
+    if !scalar_ok(dst, c) {
+        return None;
+    }
+    if let (Some(a), Some(b)) = (seq(&|p| p.1), seq(&|p| p.2)) {
+        if count < 3 || !range_ok(dst, a) || !range_ok(dst, b) {
+            return None;
+        }
+        return Some([
+            Op::VecBin {
+                op: VecBinOp::Mul,
+                count,
+                dst,
+                a,
+                b,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Add,
+                count,
+                dst,
+                a: dst,
+                s: c,
+            },
+        ]);
+    }
     let (a, s) = match (seq(&|p| p.1), same(&|p| p.2)) {
         (Some(a), Some(s)) => (a, s),
         _ => (seq(&|p| p.2)?, same(&|p| p.1)?),
     };
-    if !range_ok(dst, a) || !scalar_ok(dst, s) || !scalar_ok(dst, c) {
+    if !range_ok(dst, a) || !scalar_ok(dst, s) {
         return None;
     }
     Some([
@@ -7310,17 +7334,74 @@ fn negate_scalar(shader: &mut CompiledShader, s: u16) -> Option<u16> {
         shader.setup_ops.push(Op::Neg { dst: r, src: s });
         return Some(r);
     }
+    // A draw-level setup output is invariant when the body never rewrites it.
+    if shader.setup_ops.iter().any(|op| op.writes_reg(s))
+        && !shader.ops.iter().any(|op| op.writes_reg(s))
+    {
+        if let Some(&Op::Neg { dst, .. }) = shader
+            .setup_ops
+            .iter()
+            .find(|op| matches!(op, Op::Neg { src, .. } if *src == s))
+        {
+            return Some(dst);
+        }
+        let r = alloc_fresh(&mut shader.num_regs, 1)?;
+        shader.setup_ops.push(Op::Neg { dst: r, src: s });
+        return Some(r);
+    }
     None
 }
 
-/// Fuses a `VecBinS` multiply with a later subtract in the same block, dropping the multiply and
-/// writing the result where the subtract was.
+/// Fuses `VecBinS` multiplies with a later subtract and the other multiply-add lowerings.
 #[inline(never)]
 fn fuse_vec_fmsub(shader: &mut CompiledShader) {
     if shader.ops.len() < 2 {
         return;
     }
-    // A site is a `VecBinS` multiply paired with a `VecBin` subtract; without both, none exists.
+    let mut scaled = false;
+    let mut subtracted = false;
+    let mut scalar_sub = false;
+    let mut prev_mul = false;
+    for op in &shader.ops {
+        match op {
+            Op::VecBinS {
+                op: VecBinOp::Mul, ..
+            } => {
+                scaled = true;
+                prev_mul = false;
+            }
+            Op::VecBin {
+                op: VecBinOp::Sub, ..
+            } => {
+                subtracted = true;
+                prev_mul = false;
+            }
+            Op::Mul { .. } => prev_mul = true,
+            Op::Sub { .. } => {
+                scalar_sub |= prev_mul;
+                prev_mul = false;
+            }
+            _ => prev_mul = false,
+        }
+    }
+    if scaled && subtracted {
+        fuse_vec_fmsub_sites(shader);
+    }
+    if scalar_sub {
+        fuse_scalar_fmsub_sites(shader);
+    }
+    if shader.ops.iter().any(|op| matches!(op, Op::Neg { .. })) {
+        fuse_neg_uses(shader);
+    }
+}
+
+/// Fuses a `VecBinS` multiply with a later subtract in the same block, dropping the multiply and
+/// writing the result where the subtract was.
+#[inline(never)]
+fn fuse_vec_fmsub_sites(shader: &mut CompiledShader) {
+    if shader.ops.len() < 2 {
+        return;
+    }
     let mut scaled = false;
     let mut subtracted = false;
     for op in &shader.ops {
@@ -7404,6 +7485,372 @@ fn fuse_vec_fmsub(shader: &mut CompiledShader) {
         i += 1;
     }
     remap[shader.ops.len()] = out.len() as u32;
+    remap_targets(&mut out, &remap);
+    shader.ops = out;
+}
+
+#[derive(Clone, Copy)]
+enum NegUseKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+struct NegUse {
+    at: usize,
+    dst: u16,
+    kind: NegUseKind,
+    other: u16,
+}
+
+struct NegPlan {
+    neg_at: usize,
+    src: u16,
+    uses: Vec<NegUse>,
+}
+
+/// Folds a scalar `Neg` into every local use that can absorb it: `x + (-s)` becomes `x - s`,
+/// `x - (-s)` becomes `x + s`, `(-s) * c` becomes `s * (-c)` and `c / (-s)` becomes `(-c) / s`.
+#[inline(never)]
+fn fuse_neg_uses(shader: &mut CompiledShader) {
+    let has_adjacent_use = shader.ops.windows(2).any(|w| match (w[0], w[1]) {
+        (
+            Op::Neg { dst, .. },
+            Op::Add { a, b, .. }
+            | Op::Sub { a, b, .. }
+            | Op::Mul { a, b, .. }
+            | Op::Div { a, b, .. },
+        ) => a == dst || b == dst,
+        _ => false,
+    });
+    if !has_adjacent_use {
+        return;
+    }
+    let blocks = block_ids(&shader.ops);
+    let targets = collect_jump_targets(&shader.ops);
+    let mut plans: Vec<NegPlan> = Vec::new();
+    let mut claimed = vec![false; shader.ops.len()];
+    let mut reads = Vec::new();
+    for (i, op) in shader.ops.iter().enumerate() {
+        let Op::Neg { dst: t, src: s } = *op else {
+            continue;
+        };
+        if t == s || targets[i] {
+            continue;
+        }
+        let block = blocks[i];
+        let mut uses: Vec<NegUse> = Vec::new();
+        let mut ok = true;
+        let mut src_written = false;
+        let mut last_use = i;
+        for (k, op) in shader.ops.iter().enumerate().skip(i + 1) {
+            if blocks[k] != block {
+                break;
+            }
+            if targets[k] {
+                ok = false;
+                break;
+            }
+            reads.clear();
+            op.collect_reads(&mut reads);
+            let reads_t = reads.iter().filter(|&&r| r == t).count();
+            if reads_t > 0 {
+                if src_written || claimed[k] {
+                    ok = false;
+                    break;
+                }
+                let replacement = match *op {
+                    Op::Add { dst, a, b } if a == t && b != t => Some((dst, NegUseKind::Add, b)),
+                    Op::Add { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Add, a)),
+                    Op::Sub { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Sub, a)),
+                    Op::Mul { dst, a, b } if a == t && b != t => Some((dst, NegUseKind::Mul, b)),
+                    Op::Mul { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Mul, a)),
+                    Op::Div { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Div, a)),
+                    _ => None,
+                };
+                let Some((dst, kind, other)) = replacement else {
+                    ok = false;
+                    break;
+                };
+                if reads_t != 1 {
+                    ok = false;
+                    break;
+                }
+                uses.push(NegUse {
+                    at: k,
+                    dst,
+                    kind,
+                    other,
+                });
+                last_use = k;
+            }
+            if op.writes_reg(s) {
+                src_written = true;
+            }
+            if op.writes_reg(t) || op.is_control() {
+                break;
+            }
+        }
+        if !ok || uses.is_empty() {
+            continue;
+        }
+        if !temp_dead_after_control(&shader.ops, t, 1, last_use, 0) {
+            continue;
+        }
+        for use_op in &uses {
+            claimed[use_op.at] = true;
+        }
+        plans.push(NegPlan {
+            neg_at: i,
+            src: s,
+            uses,
+        });
+    }
+    if plans.is_empty() {
+        return;
+    }
+    let mut negated: Vec<(u16, u16)> = Vec::new();
+    let mut replacements: Vec<(usize, Op)> = Vec::new();
+    let mut removed = vec![false; shader.ops.len()];
+    for plan in plans {
+        let mut rewritten = Vec::with_capacity(plan.uses.len());
+        let mut ok = true;
+        for use_op in &plan.uses {
+            let op = match use_op.kind {
+                NegUseKind::Add => Op::Sub {
+                    dst: use_op.dst,
+                    a: use_op.other,
+                    b: plan.src,
+                },
+                NegUseKind::Sub => Op::Add {
+                    dst: use_op.dst,
+                    a: use_op.other,
+                    b: plan.src,
+                },
+                NegUseKind::Mul => {
+                    let Some(neg_other) = cached_negate(shader, use_op.other, &mut negated) else {
+                        ok = false;
+                        break;
+                    };
+                    Op::Mul {
+                        dst: use_op.dst,
+                        a: plan.src,
+                        b: neg_other,
+                    }
+                }
+                NegUseKind::Div => {
+                    let Some(neg_other) = cached_negate(shader, use_op.other, &mut negated) else {
+                        ok = false;
+                        break;
+                    };
+                    Op::Div {
+                        dst: use_op.dst,
+                        a: neg_other,
+                        b: plan.src,
+                    }
+                }
+            };
+            rewritten.push((use_op.at, op));
+        }
+        if !ok {
+            continue;
+        }
+        removed[plan.neg_at] = true;
+        replacements.extend(rewritten);
+    }
+    if !removed.iter().any(|&r| r) {
+        return;
+    }
+    let mut ops = std::mem::take(&mut shader.ops);
+    for (at, op) in replacements {
+        ops[at] = op;
+    }
+    let keep: Vec<bool> = removed.iter().map(|&r| !r).collect();
+    shader.ops = retain_ops(ops, &keep);
+}
+
+/// One negated scalar per pass, so a shared factor adds one setup op or constant.
+fn cached_negate(shader: &mut CompiledShader, s: u16, cache: &mut Vec<(u16, u16)>) -> Option<u16> {
+    if let Some(&(_, to)) = cache.iter().find(|&&(from, _)| from == s) {
+        return Some(to);
+    }
+    let to = negate_scalar(shader, s)?;
+    cache.push((s, to));
+    Some(to)
+}
+
+enum ScalarFmsubKind {
+    SubTmpFrom { x: u16 },
+    TmpMinus { y: u16 },
+}
+
+struct RawScalarFmsub {
+    at: usize,
+    dst: u16,
+    a: u16,
+    b: u16,
+    kind: ScalarFmsubKind,
+}
+
+fn scalar_fmsub_at(
+    ops: &[Op],
+    blocks: &[u32],
+    reads: &[u32],
+    targets: &[bool],
+    i: usize,
+) -> Option<RawScalarFmsub> {
+    if i + 1 >= ops.len() || targets[i + 1] || blocks[i] != blocks[i + 1] {
+        return None;
+    }
+    let Op::Mul { dst: tmp, a, b } = ops[i] else {
+        return None;
+    };
+    let Op::Sub { dst, a: x, b: y } = ops[i + 1] else {
+        return None;
+    };
+    if dst != tmp {
+        let unread = reads.get(tmp as usize).copied().unwrap_or(0) == 1;
+        if !unread && !value_dead_after(ops, blocks, tmp, 1, i + 1) {
+            return None;
+        }
+    }
+    if y == tmp && x != tmp {
+        return Some(RawScalarFmsub {
+            at: i,
+            dst,
+            a,
+            b,
+            kind: ScalarFmsubKind::SubTmpFrom { x },
+        });
+    }
+    if x == tmp && y != tmp {
+        return Some(RawScalarFmsub {
+            at: i,
+            dst,
+            a,
+            b,
+            kind: ScalarFmsubKind::TmpMinus { y },
+        });
+    }
+    None
+}
+
+/// Fuses adjacent scalar `Mul` + `Sub` into one `MulAdd` when one operand can be negated at
+/// draw level: `x - a*b` becomes `a*(-b) + x` and `a*b - y` becomes `a*b + (-y)`.
+#[inline(never)]
+fn fuse_scalar_fmsub_sites(shader: &mut CompiledShader) {
+    if !shader
+        .ops
+        .windows(2)
+        .any(|w| matches!((w[0], w[1]), (Op::Mul { .. }, Op::Sub { .. })))
+    {
+        return;
+    }
+    let blocks = block_ids(&shader.ops);
+    let reads = count_reads(&shader.ops, shader.num_regs);
+    let targets = collect_jump_targets(&shader.ops);
+    // The smoothstep lowering has a `Mul`+`Sub` tail that its own pass folds; leave it intact.
+    let mut in_smoothstep = Vec::new();
+    if has_smoothstep_candidate(&shader.ops) {
+        let mut written = vec![false; shader.num_regs];
+        for op in &shader.ops {
+            mark_writes(op, &mut written, true);
+        }
+        in_smoothstep.resize(shader.ops.len(), false);
+        let mut k = 0;
+        while k < shader.ops.len() {
+            if let Some((_, len)) =
+                match_smoothstep(&shader.ops, &targets, &written, &shader.const_inits, k)
+            {
+                for slot in &mut in_smoothstep[k..k + len] {
+                    *slot = true;
+                }
+                k += len;
+            } else {
+                k += 1;
+            }
+        }
+    }
+    let mut raws = Vec::new();
+    let mut i = 0;
+    while i + 1 < shader.ops.len() {
+        if in_smoothstep.get(i).copied().unwrap_or(false)
+            || in_smoothstep.get(i + 1).copied().unwrap_or(false)
+        {
+            i += 1;
+            continue;
+        }
+        match scalar_fmsub_at(&shader.ops, &blocks, &reads, &targets, i) {
+            Some(site) => {
+                raws.push(site);
+                i += 2;
+            }
+            None => i += 1,
+        }
+    }
+    if raws.is_empty() {
+        return;
+    }
+    let mut negated: Vec<(u16, u16)> = Vec::new();
+    let mut replacements: Vec<(usize, Op)> = Vec::with_capacity(raws.len());
+    for raw in raws {
+        let op = match raw.kind {
+            ScalarFmsubKind::SubTmpFrom { x } => {
+                if let Some(nb) = cached_negate(shader, raw.b, &mut negated) {
+                    Op::MulAdd {
+                        dst: raw.dst,
+                        a: raw.a,
+                        b: nb,
+                        c: x,
+                    }
+                } else if let Some(na) = cached_negate(shader, raw.a, &mut negated) {
+                    Op::MulAdd {
+                        dst: raw.dst,
+                        a: na,
+                        b: raw.b,
+                        c: x,
+                    }
+                } else {
+                    continue;
+                }
+            }
+            ScalarFmsubKind::TmpMinus { y } => {
+                let Some(ny) = cached_negate(shader, y, &mut negated) else {
+                    continue;
+                };
+                Op::MulAdd {
+                    dst: raw.dst,
+                    a: raw.a,
+                    b: raw.b,
+                    c: ny,
+                }
+            }
+        };
+        replacements.push((raw.at, op));
+    }
+    if replacements.is_empty() {
+        return;
+    }
+    let ops = std::mem::take(&mut shader.ops);
+    let mut out = Vec::with_capacity(ops.len());
+    let mut remap = vec![0u32; ops.len() + 1];
+    let mut next = 0;
+    let mut i = 0;
+    while i < ops.len() {
+        remap[i] = out.len() as u32;
+        if let Some(&(at, op)) = replacements.get(next).filter(|&&(at, _)| at == i) {
+            debug_assert_eq!(at, i);
+            remap[i + 1] = out.len() as u32;
+            out.push(op);
+            next += 1;
+            i += 2;
+            continue;
+        }
+        out.push(ops[i]);
+        i += 1;
+    }
+    remap[ops.len()] = out.len() as u32;
     remap_targets(&mut out, &remap);
     shader.ops = out;
 }
@@ -7782,13 +8229,78 @@ fn try_fuse_dot3(first: Op, second: Op, third: Op, use_count: &[u32]) -> Option<
     })
 }
 
+/// Fuses `MulAdd(a0, b0, c0)` + `MulAdd(a1, b1, d0)` + `MulAdd(a2, b2, d1)` over two contiguous
+/// vec3 ranges into `Dot3` plus one `Add` for the initial addend.
+fn try_fuse_dot3_add(first: Op, second: Op, third: Op, use_count: &[u32]) -> Option<[Op; 2]> {
+    let Op::MulAdd {
+        dst: d0,
+        a: a0,
+        b: b0,
+        c: c0,
+    } = first
+    else {
+        return None;
+    };
+    let Op::MulAdd {
+        dst: d1,
+        a: a1,
+        b: b1,
+        c: c1,
+    } = second
+    else {
+        return None;
+    };
+    let Op::MulAdd {
+        dst: d2,
+        a: a2,
+        b: b2,
+        c: c2,
+    } = third
+    else {
+        return None;
+    };
+    if c1 != d0 || c2 != d1 || d0 == d1 || d2 == c0 {
+        return None;
+    }
+    if !dot_lane(a0, b0, 1, a1, b1) || !dot_lane(a0, b0, 2, a2, b2) {
+        return None;
+    }
+    if use_count.get(d0 as usize).copied().unwrap_or(0) != 1
+        || use_count.get(d1 as usize).copied().unwrap_or(0) != 1
+    {
+        return None;
+    }
+    let overlaps = |r: u16| r >= a0 && r < a0.wrapping_add(3) || r >= b0 && r < b0.wrapping_add(3);
+    if overlaps(d0) || overlaps(d1) {
+        return None;
+    }
+    Some([
+        Op::Dot3 {
+            dst: d2,
+            a: a0,
+            b: b0,
+        },
+        Op::Add {
+            dst: d2,
+            a: d2,
+            b: c0,
+        },
+    ])
+}
+
 /// Rewrites every adjacent `Mul`/`MulAdd`/`MulAdd` chain into one `Dot3`, retargeting jumps.
 #[inline(never)]
 fn fuse_dot3(ops: Vec<Op>, use_count: &[u32]) -> Vec<Op> {
-    // The chain is one `Mul` plus two `MulAdd`s; without both shapes no window can fuse.
-    if !ops.iter().any(|op| matches!(op, Op::Mul { .. }))
-        || !ops.iter().any(|op| matches!(op, Op::MulAdd { .. }))
-    {
+    // A `Mul`+two-`MulAdd` or three-`MulAdd` window is the only shape that can fuse.
+    let has_mul = ops.iter().any(|op| matches!(op, Op::Mul { .. }));
+    let has_mul_add = ops.iter().any(|op| matches!(op, Op::MulAdd { .. }));
+    let has_chain = ops.windows(3).any(|w| {
+        matches!(
+            (w[0], w[1], w[2]),
+            (Op::MulAdd { .. }, Op::MulAdd { .. }, Op::MulAdd { .. })
+        )
+    });
+    if !(has_mul && has_mul_add) && !has_chain {
         return ops;
     }
     let targets = collect_jump_targets(&ops);
@@ -7802,6 +8314,14 @@ fn fuse_dot3(ops: Vec<Op>, use_count: &[u32]) -> Vec<Op> {
                 remap[i + 1] = out.len() as u32;
                 remap[i + 2] = out.len() as u32;
                 out.push(fused);
+                i += 3;
+                continue;
+            }
+            if let Some([dot, add]) = try_fuse_dot3_add(ops[i], ops[i + 1], ops[i + 2], use_count) {
+                remap[i + 1] = out.len() as u32;
+                remap[i + 2] = out.len() as u32;
+                out.push(dot);
+                out.push(add);
                 i += 3;
                 continue;
             }
@@ -11672,6 +12192,74 @@ fn temp_dead_after(ops: &[Op], targets: &[bool], base: u16, count: u8, from: usi
     temp_dead_after_mask(ops, targets, base, count, from, 0)
 }
 
+/// True when no path after `from` reads a live lane of `base..base + count` before an
+/// all-lanes write kills it. Unlike `temp_dead_after_mask`, this follows control-flow edges and
+/// loops, so a temp reused in a later block still proves dead.
+fn temp_dead_after_control(ops: &[Op], base: u16, count: u8, from: usize, dead: u32) -> bool {
+    let n = u16::from(count);
+    if n == 0 {
+        return true;
+    }
+    let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+    if dead & full == full {
+        return true;
+    }
+    let lo = u32::from(base);
+    let hi = lo + u32::from(n);
+    let states = 1usize << n;
+    let mut seen = vec![false; ops.len() * states];
+    let mut stack = vec![(from + 1, dead & full)];
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    while let Some((pc, dead)) = stack.pop() {
+        if dead == full || pc >= ops.len() {
+            continue;
+        }
+        let slot = pc * states + dead as usize;
+        if seen[slot] {
+            continue;
+        }
+        seen[slot] = true;
+        let op = &ops[pc];
+        reads.clear();
+        op.collect_reads(&mut reads);
+        for &r in &reads {
+            let r32 = u32::from(r);
+            if r32 >= lo && r32 < hi && dead & (1 << (r32 - lo)) == 0 {
+                return false;
+            }
+        }
+        let mut next_dead = dead;
+        if op.writes_all_lanes() {
+            writes.clear();
+            op.collect_writes(&mut writes);
+            for &r in &writes {
+                let r32 = u32::from(r);
+                if r32 >= lo && r32 < hi {
+                    next_dead |= 1 << (r32 - lo);
+                }
+            }
+        }
+        if next_dead == full {
+            continue;
+        }
+        match *op {
+            Op::Jump { target } | Op::LoopEnd { target } => {
+                stack.push((target as usize, next_dead));
+            }
+            _ => {
+                if let Some(target) = op.jump_target() {
+                    stack.push((target as usize, next_dead));
+                }
+                if pc + 1 < ops.len() {
+                    stack.push((pc + 1, next_dead));
+                }
+            }
+        }
+    }
+    true
+}
+
 fn temp_dead_after_mask(
     ops: &[Op],
     targets: &[bool],
@@ -11747,6 +12335,7 @@ fn fuse_mix_pair_impl(
         }
         local_dead.is_some_and(|(ops, targets, second_index)| {
             temp_dead_after_mask(ops, targets, tmp, count, second_index, dead)
+                || temp_dead_after_control(ops, tmp, count, second_index, dead)
         })
     };
     match (first, second) {
@@ -11804,7 +12393,7 @@ fn fuse_mix_pair_impl(
                 || in_span_range(lo, tmp, count)
                 || in_span_range(hi, tmp, count)
                 || !temp_unused(tmp, count)
-                || dst_clobbers_src(dst, src, count)
+                || (dst > src && ranges_overlap(dst, src, u16::from(count)))
                 || in_span_range(lo, dst, count)
                 || in_span_range(hi, dst, count)
             {
@@ -24208,5 +24797,575 @@ void main() { fragColor = min(u_a, u_b); }
             vec![(5, 2_147_483_648.0)],
         );
         assert!(matches!(out[1], Op::Abs { dst: 11, src: 10 }), "{out:?}");
+    }
+
+    #[test]
+    fn clamp_fusion_proves_temp_dead_across_control_flow() {
+        let reads = vec![2u32; 64];
+        let ops = vec![
+            Op::VecBinS {
+                op: VecBinOp::Max,
+                count: 2,
+                dst: 60,
+                a: 20,
+                s: 22,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Min,
+                count: 2,
+                dst: 30,
+                a: 60,
+                s: 23,
+            },
+            Op::MaskElse { skip: 4 },
+            Op::Add {
+                dst: 70,
+                a: 1,
+                b: 2,
+            },
+            Op::Add {
+                dst: 71,
+                a: 1,
+                b: 2,
+            },
+        ];
+        let out = super::fuse_mix_clamp(&ops, 64, &mut super::Scratch::default())
+            .expect("the temp is dead after the branch");
+        assert!(
+            matches!(
+                out[0],
+                Op::VecClampS {
+                    dst: 30,
+                    src: 20,
+                    lo: 22,
+                    hi: 23,
+                    count: 2
+                }
+            ),
+            "{out:?}"
+        );
+
+        // A read of the temp after the branch keeps the pair scalar.
+        let mut live = ops.clone();
+        live[3] = Op::Add {
+            dst: 70,
+            a: 60,
+            b: 1,
+        };
+        assert!(
+            super::fuse_mix_clamp(&live, 64, &mut super::Scratch::default()).is_none(),
+            "a later read must block fusion"
+        );
+    }
+
+    #[test]
+    fn clamp_fusion_allows_a_lower_destination_overlap() {
+        let reads = vec![1u32; 64];
+        let pair = vec![
+            Op::VecBinS {
+                op: VecBinOp::Max,
+                count: 2,
+                dst: 60,
+                a: 56,
+                s: 22,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Min,
+                count: 2,
+                dst: 55,
+                a: 60,
+                s: 23,
+            },
+        ];
+        let out = super::fuse_mix_clamp(&pair, 64, &mut super::Scratch::default())
+            .expect("dst below src reads before it writes");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Op::VecClampS {
+                    dst: 55,
+                    src: 56,
+                    lo: 22,
+                    hi: 23,
+                    count: 2
+                }]
+            ),
+            "{out:?}"
+        );
+
+        // A higher destination would overwrite an unread source lane.
+        let clobber = vec![
+            Op::VecBinS {
+                op: VecBinOp::Max,
+                count: 2,
+                dst: 60,
+                a: 56,
+                s: 22,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Min,
+                count: 2,
+                dst: 57,
+                a: 60,
+                s: 23,
+            },
+        ];
+        assert_eq!(super::fuse_mix_pair(clobber[0], clobber[1], &reads), None);
+    }
+
+    #[test]
+    fn scalar_mul_sub_fuses_with_negated_invariants() {
+        let raw = frag(
+            with_prologue({
+                let mut body = vec![
+                    Op::Mul { dst: 5, a: 1, b: 6 },
+                    Op::Sub { dst: 7, a: 8, b: 5 },
+                    Op::Mov { dst: 20, src: 7 },
+                    Op::Mov { dst: 21, src: 7 },
+                    Op::Mov { dst: 22, src: 7 },
+                    Op::Mov { dst: 23, src: 7 },
+                ];
+                body.extend(stores(20));
+                body
+            }),
+            24,
+            vec![(6, 2.0), (8, 1.0)],
+            Vec::new(),
+        );
+        let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), Some(1e-6));
+        assert!(
+            optimized
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MulAdd { .. })),
+            "{:?}",
+            optimized.ops
+        );
+
+        // A setup output is negated once in setup and fused into the body.
+        let mut shader = compiled_shader(
+            vec![
+                Op::Mul { dst: 5, a: 9, b: 1 },
+                Op::Sub { dst: 7, a: 8, b: 5 },
+            ],
+            32,
+            vec![(8, 1.0), (6, 3.0)],
+        );
+        shader.setup_ops.push(Op::Mov { dst: 9, src: 6 });
+        super::fuse_scalar_fmsub_sites(&mut shader);
+        assert!(
+            shader
+                .setup_ops
+                .iter()
+                .any(|op| matches!(op, Op::Neg { src: 9, .. })),
+            "{:?}",
+            shader.setup_ops
+        );
+        assert!(
+            matches!(shader.ops.as_slice(), [Op::MulAdd { dst: 7, .. }]),
+            "{:?}",
+            shader.ops
+        );
+
+        // Both factors varying: nothing can be negated at draw level.
+        let mut varying = compiled_shader(
+            vec![
+                Op::Mul { dst: 5, a: 1, b: 2 },
+                Op::Sub { dst: 7, a: 8, b: 5 },
+            ],
+            32,
+            vec![(8, 1.0)],
+        );
+        let before = varying.ops.clone();
+        super::fuse_scalar_fmsub_sites(&mut varying);
+        assert_eq!(varying.ops, before);
+
+        // A live product after the subtract keeps the pair.
+        let mut live = compiled_shader(
+            vec![
+                Op::Mul { dst: 5, a: 1, b: 6 },
+                Op::Sub { dst: 7, a: 8, b: 5 },
+                Op::Add { dst: 9, a: 5, b: 8 },
+            ],
+            32,
+            vec![(6, 2.0), (8, 1.0)],
+        );
+        let before = live.ops.clone();
+        super::fuse_scalar_fmsub_sites(&mut live);
+        assert_eq!(live.ops, before);
+    }
+
+    #[test]
+    fn smoothstep_tail_stays_intact_under_scalar_fmsub() {
+        let fs = "precision highp float;
+            varying float x;
+            void main() {
+                gl_FragColor = vec4(smoothstep(0.1, 0.9, x), 0.0, 0.0, 1.0);
+            }";
+        let (raw, optimized) = compile_frag(fs);
+        assert!(
+            optimized
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Smoothstep { .. })),
+            "{:?}",
+            optimized.ops
+        );
+        differential(raw, &[], &varyings(), Lane16::all_ones(), Some(1e-5));
+    }
+
+    #[test]
+    fn dot3_add_chain_fuses_and_matches_vm() {
+        let first = Op::MulAdd {
+            dst: 10,
+            a: 1,
+            b: 1,
+            c: 4,
+        };
+        let second = Op::MulAdd {
+            dst: 11,
+            a: 2,
+            b: 2,
+            c: 10,
+        };
+        let third = Op::MulAdd {
+            dst: 12,
+            a: 3,
+            b: 3,
+            c: 11,
+        };
+        let use_count = super::count_reads(&[first, second, third], 32);
+        let [dot, add] =
+            super::try_fuse_dot3_add(first, second, third, &use_count).expect("contiguous chain");
+        assert!(matches!(
+            dot,
+            Op::Dot3 {
+                dst: 12,
+                a: 1,
+                b: 1
+            }
+        ));
+        assert!(matches!(
+            add,
+            Op::Add {
+                dst: 12,
+                a: 12,
+                b: 4
+            }
+        ));
+
+        let shared = [first, second, third, Op::Mov { dst: 30, src: 10 }];
+        let shared_count = super::count_reads(&shared, 32);
+        assert!(super::try_fuse_dot3_add(shared[0], shared[1], shared[2], &shared_count).is_none());
+
+        let gapped = Op::MulAdd {
+            dst: 11,
+            a: 4,
+            b: 4,
+            c: 10,
+        };
+        assert!(super::try_fuse_dot3_add(first, gapped, third, &use_count).is_none());
+
+        let aliased = Op::MulAdd {
+            dst: 4,
+            a: 3,
+            b: 3,
+            c: 11,
+        };
+        assert!(super::try_fuse_dot3_add(first, second, aliased, &use_count).is_none());
+
+        let raw = frag(
+            with_prologue({
+                let mut body = vec![
+                    first,
+                    second,
+                    third,
+                    Op::Mov { dst: 20, src: 12 },
+                    Op::Mov { dst: 21, src: 12 },
+                    Op::Mov { dst: 22, src: 12 },
+                    Op::Mov { dst: 23, src: 12 },
+                ];
+                body.extend(stores(20));
+                body
+            }),
+            24,
+            Vec::new(),
+            Vec::new(),
+        );
+        let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), Some(1e-6));
+        assert!(
+            optimized.ops.iter().any(|op| matches!(op, Op::Dot3 { .. })),
+            "{:?}",
+            optimized.ops
+        );
+    }
+
+    #[test]
+    fn vectorizes_mul_add_with_two_ranges_and_shared_addend() {
+        let run = vec![
+            Op::MulAdd {
+                dst: 10,
+                a: 1,
+                b: 5,
+                c: 9,
+            },
+            Op::MulAdd {
+                dst: 11,
+                a: 2,
+                b: 6,
+                c: 9,
+            },
+            Op::MulAdd {
+                dst: 12,
+                a: 3,
+                b: 7,
+                c: 9,
+            },
+        ];
+        let out = super::vectorize_shared_mul_add(&run, 3, 3).expect("two ranges pack");
+        assert!(
+            matches!(
+                out[0],
+                Op::VecBin {
+                    op: VecBinOp::Mul,
+                    count: 3,
+                    dst: 10,
+                    a: 1,
+                    b: 5
+                }
+            ),
+            "{out:?}"
+        );
+        assert!(
+            matches!(
+                out[1],
+                Op::VecBinS {
+                    op: VecBinOp::Add,
+                    count: 3,
+                    dst: 10,
+                    a: 10,
+                    s: 9
+                }
+            ),
+            "{out:?}"
+        );
+
+        // Two lanes do not shrink, so the pair stays scalar `MulAdd`s.
+        assert_eq!(super::vectorize_shared_mul_add(&run[..2], 2, 2), None);
+
+        let varying_c = vec![
+            Op::MulAdd {
+                dst: 10,
+                a: 1,
+                b: 5,
+                c: 9,
+            },
+            Op::MulAdd {
+                dst: 11,
+                a: 2,
+                b: 6,
+                c: 10,
+            },
+            Op::MulAdd {
+                dst: 12,
+                a: 3,
+                b: 7,
+                c: 9,
+            },
+        ];
+        assert_eq!(super::vectorize_shared_mul_add(&varying_c, 3, 3), None);
+
+        let clobber = vec![
+            Op::MulAdd {
+                dst: 10,
+                a: 1,
+                b: 9,
+                c: 8,
+            },
+            Op::MulAdd {
+                dst: 11,
+                a: 2,
+                b: 10,
+                c: 8,
+            },
+            Op::MulAdd {
+                dst: 12,
+                a: 3,
+                b: 11,
+                c: 8,
+            },
+        ];
+        assert_eq!(super::vectorize_shared_mul_add(&clobber, 3, 3), None);
+    }
+
+    #[test]
+    fn neg_fusion_absorbs_local_uses_and_rejects_unsafe_cases() {
+        let mut add_sub = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Add {
+                    dst: 10,
+                    a: 2,
+                    b: 5,
+                },
+                Op::Sub {
+                    dst: 11,
+                    a: 3,
+                    b: 5,
+                },
+                Op::Add {
+                    dst: 12,
+                    a: 5,
+                    b: 4,
+                },
+            ],
+            32,
+            Vec::new(),
+        );
+        super::fuse_neg_uses(&mut add_sub);
+        assert_eq!(
+            add_sub.ops,
+            vec![
+                Op::Sub {
+                    dst: 10,
+                    a: 2,
+                    b: 1
+                },
+                Op::Add {
+                    dst: 11,
+                    a: 3,
+                    b: 1
+                },
+                Op::Sub {
+                    dst: 12,
+                    a: 4,
+                    b: 1
+                },
+            ]
+        );
+
+        let mut mul = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Mul {
+                    dst: 10,
+                    a: 5,
+                    b: 6,
+                },
+            ],
+            32,
+            vec![(6, 2.0)],
+        );
+        super::fuse_neg_uses(&mut mul);
+        assert!(
+            matches!(
+                mul.ops.as_slice(),
+                [Op::Mul { dst: 10, a: 1, b }] if mul
+                    .const_inits
+                    .iter()
+                    .any(|&(r, v)| r == *b && v.to_bits() == (-2.0f32).to_bits())
+            ),
+            "{:?}",
+            mul.ops
+        );
+
+        let mut div = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Div {
+                    dst: 10,
+                    a: 6,
+                    b: 5,
+                },
+            ],
+            32,
+            vec![(6, 1.0)],
+        );
+        super::fuse_neg_uses(&mut div);
+        assert!(
+            matches!(
+                div.ops.as_slice(),
+                [Op::Div { dst: 10, a, b: 1 }] if div
+                    .const_inits
+                    .iter()
+                    .any(|&(r, v)| r == *a && v.to_bits() == (-1.0f32).to_bits())
+            ),
+            "{:?}",
+            div.ops
+        );
+
+        // The source changing between the negation and its use blocks absorption.
+        let mut overwritten = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Mov { dst: 1, src: 2 },
+                Op::Add {
+                    dst: 10,
+                    a: 3,
+                    b: 5,
+                },
+            ],
+            32,
+            Vec::new(),
+        );
+        let before = overwritten.ops.clone();
+        super::fuse_neg_uses(&mut overwritten);
+        assert_eq!(overwritten.ops, before);
+
+        // A read in a later block keeps the negation.
+        let mut later = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Add {
+                    dst: 10,
+                    a: 2,
+                    b: 5,
+                },
+                Op::MaskPop,
+                Op::Add {
+                    dst: 11,
+                    a: 3,
+                    b: 5,
+                },
+            ],
+            32,
+            Vec::new(),
+        );
+        let before = later.ops.clone();
+        super::fuse_neg_uses(&mut later);
+        assert_eq!(later.ops, before);
+
+        // An unsupported consumer, or a varying multiplier, also keeps it.
+        let mut maxed = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Max {
+                    dst: 10,
+                    a: 5,
+                    b: 2,
+                },
+            ],
+            32,
+            Vec::new(),
+        );
+        let before = maxed.ops.clone();
+        super::fuse_neg_uses(&mut maxed);
+        assert_eq!(maxed.ops, before);
+
+        let mut varying_mul = compiled_shader(
+            vec![
+                Op::Neg { dst: 5, src: 1 },
+                Op::Mul {
+                    dst: 10,
+                    a: 5,
+                    b: 2,
+                },
+            ],
+            32,
+            Vec::new(),
+        );
+        let before = varying_mul.ops.clone();
+        super::fuse_neg_uses(&mut varying_mul);
+        assert_eq!(varying_mul.ops, before);
     }
 }
