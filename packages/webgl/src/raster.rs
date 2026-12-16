@@ -7106,14 +7106,22 @@ impl<'a> Raster<'a> {
                     cov_bits &= !0b1100;
                 }
             }
-            // The barycentrics are extrapolated for helper lanes too, so the
-            // group's derivative stencil stays affine outside the triangle.
+            // Helper lanes (`cov_bits == 0`) keep the quad centre so the coarse derivative stencil
+            // stays affine; partially covered quads sample a covered pixel to avoid extrapolating
+            // curved normals outside thin triangles.
             let w2 = e0.mul(inv_area);
             let w1 = e2.mul(inv_area);
             let w1s = w1.to_f32s();
-            let c1c = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
             let w2s = w2.to_f32s();
-            let c2c = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
+            let (c1c, c2c) = if cov_bits == 0xF || cov_bits == 0 {
+                (
+                    (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
+                    (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
+                )
+            } else {
+                let pick = (cov_bits.trailing_zeros() as usize) & 3;
+                (w1s[pick], w2s[pick])
+            };
             let z = if needs_z {
                 interp_depth_lane(&self.consts.zc, w1, w2, bias)
             } else {
@@ -7929,11 +7937,19 @@ impl<'a> Raster<'a> {
         if self.batch.vrs_stage_len == 0 {
             self.batch.vrs_stage_start = q;
         }
-        // The quad centre is the average of the four sample points, exact for affine weights.
+        // Full-visibility quads shade at the centre; partial quads pick a visible pixel so thin
+        // curved triangles do not extrapolate normals outside the triangle into specular spikes.
         let w1s = w1.to_f32s();
         let w2s = w2.to_f32s();
-        let c1 = (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25;
-        let c2 = (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25;
+        let (c1, c2) = if ok_bits == 0xF {
+            (
+                (w1s[0] + w1s[1] + w1s[2] + w1s[3]) * 0.25,
+                (w2s[0] + w2s[1] + w2s[2] + w2s[3]) * 0.25,
+            )
+        } else {
+            let pick = (ok_bits.trailing_zeros() as usize) & 3;
+            (w1s[pick], w2s[pick])
+        };
         self.batch.vrs_stage_c1[lane] = c1;
         self.batch.vrs_stage_c2[lane] = c2;
         self.batch.vrs_stage_len += 1;
@@ -9501,6 +9517,7 @@ impl<'a> Raster<'a> {
             && ((cov_a != 0 && self.pending_has_quad(qx, qy))
                 || (cov_b != 0 && self.pending_has_quad(qxb, qy)))
         {
+            self.finish_staged_vrs(tri);
             self.flush();
         }
         let (cur_a, cur_b) = match self.load_depth_pair(qx, qy) {
@@ -17754,6 +17771,116 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
                 assert_eq!(ce, cv, "VRS wrote outside the triangle");
             }
         }
+    }
+
+    /// Curved specular meshes with narrow triangles must flush staged VRS lanes before overlap
+    /// flushes and sample partial quads inside the triangle rather than extrapolating outside.
+    #[test]
+    fn vrs_2x2_curved_specular_mesh_avoids_stale_and_extrapolated_speckles() {
+        const VS_SPEC: &str = r#"
+precision highp float;
+attribute vec3 a_pos;
+attribute vec3 a_norm;
+varying vec3 v_norm;
+void main() {
+    v_norm = a_norm;
+    gl_Position = vec4(a_pos, 1.0);
+}
+"#;
+        const FS_SPEC: &str = r#"
+precision highp float;
+varying vec3 v_norm;
+void main() {
+    vec3 n = normalize(v_norm);
+    vec3 l = normalize(vec3(0.4, 0.6, 0.7));
+    vec3 h = normalize(l + vec3(0.0, 0.0, 1.0));
+    float diff = max(dot(n, l), 0.0);
+    float spec = pow(max(dot(n, h), 0.0), 64.0);
+    vec3 c = vec3(0.18) + vec3(0.55) * diff + vec3(0.95) * spec;
+    gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+}
+"#;
+        let prog = program(VS_SPEC, FS_SPEC);
+        let mut st = state(128, 128);
+        st.depth = depth_state();
+
+        // Thin curved spout-like tube (32 rings x 12 sides) producing dense narrow triangles.
+        let (rings, sides) = (32usize, 12usize);
+        let mut verts = Vec::with_capacity(rings * sides * 6);
+        let push_v = |verts: &mut Vec<ClipVertex>, u: usize, v: usize| {
+            let tu = u as f32 / rings as f32;
+            let phi = (v % sides) as f32 * std::f32::consts::TAU / sides as f32;
+            let cx = -0.75 + tu * 1.5;
+            let cy = (tu * std::f32::consts::PI).sin() * 0.35;
+            let r = 0.14 - tu * 0.05;
+            let nx = phi.cos() * 0.25;
+            let ny = phi.sin();
+            let nz = phi.cos() * 0.968;
+            let x = cx + nx * r;
+            let y = cy + ny * r;
+            let z = 0.2 - nz * r;
+            let mut varyings = [0.0f32; MAX_VARYING_SLOTS];
+            varyings[0] = nx;
+            varyings[1] = ny;
+            varyings[2] = nz;
+            verts.push(ClipVertex {
+                clip: [x, y, z, 1.0],
+                point_size: 1.0,
+                varyings,
+            });
+        };
+        for u in 0..rings {
+            for v in 0..sides {
+                push_v(&mut verts, u, v);
+                push_v(&mut verts, u + 1, v);
+                push_v(&mut verts, u + 1, v + 1);
+                push_v(&mut verts, u, v);
+                push_v(&mut verts, u + 1, v + 1);
+                push_v(&mut verts, u, v + 1);
+            }
+        }
+
+        let exact = render_with_vrs(&prog, &st, &verts, 128, 128, false);
+        let vrs = render_with_vrs(&prog, &st, &verts, 128, 128, true);
+        let (pe, pv) = (exact.primary_rgba8().unwrap(), vrs.primary_rgba8().unwrap());
+        let luma = |buf: &[u8], x: usize, y: usize| -> i32 {
+            let o = (y * 128 + x) * 4;
+            (buf[o] as i32 + buf[o + 1] as i32 + buf[o + 2] as i32) / 3
+        };
+        let mut max_overshoot = 0i32;
+        let mut speckles = 0usize;
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let o = (y * 128 + x) * 4;
+                assert_eq!(pe[o + 3], pv[o + 3], "VRS must preserve native silhouette coverage");
+                if pe[o + 3] == 0 {
+                    continue;
+                }
+                let lv = luma(pv, x, y);
+                let mut lo = i32::MAX;
+                let mut hi = i32::MIN;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = (x as i32 + dx).clamp(0, 127) as usize;
+                        let ny = (y as i32 + dy).clamp(0, 127) as usize;
+                        if pe[(ny * 128 + nx) * 4 + 3] != 0 {
+                            let l = luma(pe, nx, ny);
+                            lo = lo.min(l);
+                            hi = hi.max(l);
+                        }
+                    }
+                }
+                let over = (lv - hi).max(lo - lv).max(0);
+                max_overshoot = max_overshoot.max(over);
+                if over > 12 {
+                    speckles += 1;
+                }
+            }
+        }
+        assert!(
+            speckles == 0,
+            "VRS produced {speckles} out-of-neighborhood speckles >12/255 (max_overshoot={max_overshoot})"
+        );
     }
 
     /// Discard and `gl_FragCoord` shaders keep the per-pixel path, so their output is
