@@ -1010,10 +1010,10 @@ const SRC_CONST: u8 = 3;
 const MAX_TEMPS: usize = 32;
 /// Fixed 32-lane temporary file shared by every tape kernel.
 type TapeRegs = [Lane16; MAX_TEMPS];
-/// Longest tape a kernel stores; covers Aquarium's specialized `diffuse_fog` stage.
-const MAX_TAPE_OPS: usize = 64;
-/// Most texture samples a tape may carry; covers the nine-tap bloom blur.
-const MAX_TAPE_SAMPLES: u8 = 12;
+/// Longest tape a kernel stores; covers the 23-tap UnrealBloom Gaussian blur.
+const MAX_TAPE_OPS: usize = 128;
+/// Most texture samples a tape may carry; covers the 23-tap UnrealBloom Gaussian blur.
+const MAX_TAPE_SAMPLES: u8 = 24;
 /// Largest window of literal constants a tape can address.
 const MAX_TAPE_CONSTS: usize = 8;
 /// Distinct scalar UV offsets a shifted sample op can reference.
@@ -2419,17 +2419,39 @@ fn encode_tape_ops(
     let mut delta_count = 0usize;
     for (i, op) in raw.iter().enumerate() {
         let lanes = operand_lanes(op.kind(), op.width);
-        let a = enc_run(
-            &op.a(),
-            lanes[0],
-            &map,
-            hoist,
-            &mut inputs,
-            &mut uniforms,
-            used,
-            tape,
-            op_len,
-        )?;
+        let high_load = if op.kind() == K_LOAD {
+            match op.a()[0] {
+                RVal::Uniform(idx) if idx >= 64 => Some((idx, op.width)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let a = if let Some((idx, width)) = high_load {
+            let top = idx.checked_add(u16::from(width) - 1)?;
+            if top >= 255 {
+                return None;
+            }
+            for k in 1..usize::from(width) {
+                if op.a()[k] != RVal::Uniform(idx + k as u16) {
+                    return None;
+                }
+            }
+            uniforms = uniforms.max((top + 1) as u8);
+            (SRC_UNIFORM << 6) | (idx & 63) as u8
+        } else {
+            enc_run(
+                &op.a(),
+                lanes[0],
+                &map,
+                hoist,
+                &mut inputs,
+                &mut uniforms,
+                used,
+                tape,
+                op_len,
+            )?
+        };
         let b = enc_run(
             &op.b(),
             lanes[1],
@@ -2490,7 +2512,9 @@ fn encode_tape_ops(
             }
         }
         let width_bits = op.width.saturating_sub(1) & 3;
-        let c_byte = if matches!(op.kind(), K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_EXT) {
+        let c_byte = if let Some((idx, _)) = high_load {
+            (idx >> 6) as u8
+        } else if matches!(op.kind(), K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_EXT) {
             op.imm
         } else {
             c
@@ -2842,6 +2866,283 @@ fn emit_ir_op(
     Some(())
 }
 
+/// Rewrites setup operands through `map` and gives each setup output a fresh register id, so
+/// body writes cannot alias it and setup ops can be scheduled just before their first use.
+fn rename_setup_outputs(
+    setup: &mut [RawOp],
+    regs: &mut [Option<RVal>],
+    num_regs: &mut usize,
+) -> Option<()> {
+    let base_regs = regs.len();
+    let mut map = vec![u16::MAX; base_regs];
+    for op in setup.iter_mut() {
+        let ol = operand_lanes(op.kind(), op.width);
+        for (vals, n) in [
+            (&mut op.a, ol[0]),
+            (&mut op.b, ol[1]),
+            (&mut op.c, ol[2]),
+            (&mut op.d, ol[3]),
+        ] {
+            for v in vals.iter_mut().take(n as usize) {
+                remap_setup_val(v, &map);
+            }
+        }
+        remap_setup_val(&mut op.du, &map);
+        remap_setup_val(&mut op.dv, &map);
+        let lanes = usize::from(op.lanes);
+        if lanes == 0 {
+            continue;
+        }
+        let fresh = *num_regs;
+        let end = fresh.checked_add(lanes)?;
+        if end > usize::from(u16::MAX) + 1 {
+            return None;
+        }
+        let fresh16 = u16::try_from(fresh).ok()?;
+        let dst = usize::from(op.dst);
+        if dst.checked_add(lanes)? > map.len() {
+            return None;
+        }
+        for k in 0..lanes {
+            map[dst + k] = fresh16 + k as u16;
+        }
+        op.dst = fresh16;
+        *num_regs = end;
+    }
+    for slot in regs.iter_mut() {
+        if let Some(RVal::Temp(r)) = *slot {
+            if let Some(&fresh) = map.get(r as usize) {
+                if fresh != u16::MAX {
+                    *slot = Some(RVal::Temp(fresh));
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn remap_setup_val(v: &mut RVal, map: &[u16]) {
+    if let RVal::Temp(r) = *v {
+        if let Some(&fresh) = map.get(r as usize) {
+            if fresh != u16::MAX {
+                *v = RVal::Temp(fresh);
+            }
+        }
+    }
+}
+
+fn note_setup_use(reg: u16, base_regs: usize, owner: &[usize], anchor: &mut [usize], at: usize) {
+    let Some(&i) = (reg as usize)
+        .checked_sub(base_regs)
+        .and_then(|x| owner.get(x))
+    else {
+        return;
+    };
+    if i < anchor.len() && at < anchor[i] {
+        anchor[i] = at;
+    }
+}
+
+/// Schedules setup ops just before the body op that first needs them, shrinking their live
+/// ranges so a 23-tap blur fits the fixed 32-temp tape file.
+fn interleave_setup_ops(
+    setup: Vec<RawOp>,
+    body: Vec<RawOp>,
+    out_vals: &[RVal; 4],
+    base_regs: usize,
+    num_regs: usize,
+) -> Vec<RawOp> {
+    if setup.is_empty() {
+        return body;
+    }
+    let span = num_regs.saturating_sub(base_regs);
+    let mut owner = vec![usize::MAX; span];
+    for (i, op) in setup.iter().enumerate() {
+        let dst = op.dst() as usize;
+        for k in 0..usize::from(op.lanes) {
+            let r = dst + k;
+            if let Some(slot) = r.checked_sub(base_regs).and_then(|x| owner.get_mut(x)) {
+                *slot = i;
+            }
+        }
+    }
+    let mut anchor = vec![usize::MAX; setup.len()];
+    let mut reads = [0u16; 16];
+    for (j, op) in body.iter().enumerate() {
+        let n = raw_reads(op, &mut reads);
+        for &r in &reads[..n] {
+            if (r as usize) >= base_regs {
+                note_setup_use(r, base_regs, &owner, &mut anchor, j);
+            }
+        }
+    }
+    for v in out_vals {
+        if let RVal::Temp(r) = *v {
+            if (r as usize) >= base_regs {
+                note_setup_use(r, base_regs, &owner, &mut anchor, body.len());
+            }
+        }
+    }
+    for i in (0..setup.len()).rev() {
+        let at = anchor[i];
+        if at == usize::MAX {
+            continue;
+        }
+        let n = raw_reads(&setup[i], &mut reads);
+        for &r in &reads[..n] {
+            if (r as usize) >= base_regs {
+                note_setup_use(r, base_regs, &owner, &mut anchor, at);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(setup.len() + body.len());
+    for j in 0..=body.len() {
+        for (i, op) in setup.iter().enumerate() {
+            if anchor[i] == j {
+                out.push(*op);
+            }
+        }
+        if j < body.len() {
+            out.push(body[j]);
+        }
+    }
+    out
+}
+
+fn each_operand_mut(op: &mut RawOp, mut f: impl FnMut(&mut RVal)) {
+    let ol = operand_lanes(op.kind(), op.width);
+    for (vals, n) in [
+        (&mut op.a, ol[0]),
+        (&mut op.b, ol[1]),
+        (&mut op.c, ol[2]),
+        (&mut op.d, ol[3]),
+    ] {
+        for v in vals.iter_mut().take(n as usize) {
+            f(v);
+        }
+    }
+    f(&mut op.du);
+    f(&mut op.dv);
+}
+
+fn visit_operands(op: &RawOp, mut f: impl FnMut(RVal)) {
+    let ol = operand_lanes(op.kind(), op.width);
+    for (vals, n) in [
+        (op.a(), ol[0]),
+        (op.b(), ol[1]),
+        (op.c(), ol[2]),
+        (op.d, ol[3]),
+    ] {
+        for &v in vals.iter().take(n as usize) {
+            f(v);
+        }
+    }
+    f(op.du);
+    f(op.dv);
+}
+
+/// Moves uniforms at slots past the six-bit operand field into leading `K_LOAD` ops, whose
+/// `c` byte carries the high slot bits, so unused `std140` blocks cannot block recognition.
+fn remap_high_uniforms(
+    raw: &mut Vec<RawOp>,
+    out_vals: &mut [RVal; 4],
+    num_regs: &mut usize,
+) -> Option<()> {
+    let mut highs: Vec<u16> = Vec::new();
+    for op in raw.iter() {
+        visit_operands(op, |v| {
+            if let RVal::Uniform(idx) = v {
+                if idx >= 64 {
+                    highs.push(idx);
+                }
+            }
+        });
+    }
+    for v in out_vals.iter() {
+        if let RVal::Uniform(idx) = *v {
+            if idx >= 64 {
+                highs.push(idx);
+            }
+        }
+    }
+    if highs.is_empty() {
+        return Some(());
+    }
+    highs.sort_unstable();
+    highs.dedup();
+    let mut mapping: Vec<(u16, u16)> = Vec::with_capacity(highs.len());
+    let mut loads: Vec<RawOp> = Vec::new();
+    let mut i = 0usize;
+    while i < highs.len() {
+        let start = highs[i];
+        let mut len = 1usize;
+        while i + len < highs.len() && len < 4 && highs[i + len] == start + len as u16 {
+            len += 1;
+        }
+        if usize::from(start) + len > 255 {
+            return None;
+        }
+        let fresh = *num_regs;
+        let end = fresh.checked_add(len)?;
+        if end > usize::from(u16::MAX) + 1 {
+            return None;
+        }
+        let fresh16 = u16::try_from(fresh).ok()?;
+        let mut a = [RVal::Unused; 4];
+        for k in 0..len {
+            let idx = start + k as u16;
+            a[k] = RVal::Uniform(idx);
+            mapping.push((idx, fresh16 + k as u16));
+        }
+        loads.push(RawOp {
+            kind: K_LOAD,
+            width: len as u8,
+            dst: fresh16,
+            lanes: len as u8,
+            a,
+            b: [RVal::Unused; 4],
+            c: [RVal::Unused; 4],
+            d: [RVal::Unused; 4],
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm: 0,
+        });
+        *num_regs = end;
+        i += len;
+    }
+    let find = |idx: u16| -> Option<RVal> {
+        mapping
+            .binary_search_by_key(&idx, |&(old, _)| old)
+            .ok()
+            .map(|pos| RVal::Temp(mapping[pos].1))
+    };
+    for op in raw.iter_mut() {
+        each_operand_mut(op, |v| {
+            if let RVal::Uniform(idx) = *v {
+                if idx >= 64 {
+                    if let Some(replacement) = find(idx) {
+                        *v = replacement;
+                    }
+                }
+            }
+        });
+    }
+    for v in out_vals.iter_mut() {
+        if let RVal::Uniform(idx) = *v {
+            if idx >= 64 {
+                if let Some(replacement) = find(idx) {
+                    *v = replacement;
+                }
+            }
+        }
+    }
+    let mut merged = Vec::with_capacity(loads.len() + raw.len());
+    merged.extend(loads);
+    merged.append(raw);
+    *raw = merged;
+    Some(())
+}
+
 /// Recognizes a straight-line fragment body as a native micro tape. Anything the tape cannot
 /// reproduce exactly returns `None`, so the VM keeps the shader.
 fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFragKernel> {
@@ -2862,15 +3163,26 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     for &(r, idx) in &fs.uniform_inits {
         *regs.get_mut(r as usize)? = Some(RVal::Uniform(idx));
     }
-    let mut raw: Vec<RawOp> = Vec::new();
+    let mut setup_raw: Vec<RawOp> = Vec::new();
     let mut samples = 0u8;
     let mut discards = 0u8;
     for op in &fs.setup_ops {
         if is_control(op) {
             return None;
         }
-        emit_ir_op(op, fs, &mut regs, &mut raw, &mut consts, &mut next_const, &mut samples)?;
+        emit_ir_op(
+            op,
+            fs,
+            &mut regs,
+            &mut setup_raw,
+            &mut consts,
+            &mut next_const,
+            &mut samples,
+        )?;
     }
+    let mut num_regs = fs.num_regs;
+    rename_setup_outputs(&mut setup_raw, &mut regs, &mut num_regs)?;
+    let mut raw: Vec<RawOp> = Vec::new();
     let mut pc = 0usize;
     while pc < body.len() {
         let op = &body[pc];
@@ -2905,15 +3217,20 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     if samples > MAX_TAPE_SAMPLES {
         return None;
     }
+    if setup_raw.len() + raw.len() > MAX_TAPE_OPS {
+        return None;
+    }
     let mut out_vals = [RVal::Unused; 4];
     for (ch, slot) in out_vals.iter_mut().enumerate() {
         *slot = src_of(&regs, ret.wrapping_add(ch as u16))?;
     }
+    let mut raw = interleave_setup_ops(setup_raw, raw, &out_vals, fs.num_regs, num_regs);
     fuse_sample2d(&mut raw, &out_vals);
     fuse_uv_offsets(&mut raw, &out_vals);
     fuse_lit_ops(&mut raw, &out_vals);
     fuse_chain_ops(&mut raw, &out_vals, &consts);
     fuse_sin_ops(&mut raw, &out_vals);
+    remap_high_uniforms(&mut raw, &mut out_vals, &mut num_regs)?;
     let mut tape = MicroTape {
         ops: [MicroOp::NONE; MAX_TAPE_OPS],
         len: 0,
@@ -2928,7 +3245,7 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
         uv_delta_count: 0,
         uv_ops: [0; MAX_TAPE_SAMPLES as usize],
     };
-    encode_tape(&raw, fs.num_regs, out_vals, &mut tape)?;
+    encode_tape(&raw, num_regs, out_vals, &mut tape)?;
     tape.discard = discards > 0;
     if tape.discard && tape.uses_aux() {
         return None;
@@ -3244,8 +3561,10 @@ fn tape_load(
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
-    let Some(out) = regs.get_mut(dst..dst + width) else { return false };
-    let base = (op.a() & 63) as usize;
+    let Some(out) = regs.get_mut(dst..dst + width) else {
+        return false;
+    };
+    let base = usize::from(op.a() & 63) | (usize::from(op.c()) << 6);
     match op.a() >> 6 {
         SRC_INPUT => {
             let Some(src) = inputs.get(base..base + width) else { return false };
@@ -5783,15 +6102,27 @@ void main() {
             if d.ty.is_sampler() {
                 continue;
             }
-            for k in 0..d.ty.scalar_count() {
-                let v = match d.name.as_str() {
-                    "uShininess" | "shininess" => 8.0 + rng.f32().abs(),
-                    "specularFactor" | "fogMult" => rng.f32().abs(),
-                    "fogPower" => 1.0 + rng.f32().abs(),
-                    "fogOffset" => rng.f32() * 0.25,
-                    _ => rng.f32() * 0.5 + 0.5,
-                };
-                u[off as usize + k] = v;
+            let per = d.ty.scalar_count();
+            let elems = d.array_len.max(1) as usize;
+            let stride = if d.array_stride == 0 {
+                per as usize
+            } else {
+                d.array_stride as usize
+            };
+            for e in 0..elems {
+                for k in 0..per {
+                    let v = match d.name.as_str() {
+                        "uShininess" | "shininess" => 8.0 + rng.f32().abs(),
+                        "specularFactor" | "fogMult" => rng.f32().abs(),
+                        "fogPower" => 1.0 + rng.f32().abs(),
+                        "fogOffset" => rng.f32() * 0.25,
+                        "gaussianWeights" => rng.f32().abs() + 0.01,
+                        _ => rng.f32() * 0.5 + 0.5,
+                    };
+                    if let Some(slot) = u.get_mut(off as usize + e * stride + k as usize) {
+                        *slot = v;
+                    }
+                }
             }
         }
         u
@@ -6028,6 +6359,11 @@ void main() {
     /// Runs the native kernel and the VM on one batch and compares every output bit.
     fn parity_any_compiled(prog: &CompiledProgram, rounds: u32) -> NativeFragKernel {
         let kernel = recognize(prog, true).expect("recognized");
+        check_kernel_parity(prog, &kernel, rounds);
+        kernel
+    }
+
+    fn check_kernel_parity(prog: &CompiledProgram, kernel: &NativeFragKernel, rounds: u32) {
         let sampler = GradientSampler;
         let mut rng = Rng(0x9e37_79b9);
         let mut vm = ShaderVm::new();
@@ -6063,7 +6399,6 @@ void main() {
                 );
             }
         }
-        kernel
     }
 
     #[test]
@@ -6080,8 +6415,8 @@ void main() {
     fn micro_tape_stays_compact() {
         let size = core::mem::size_of::<NativeFragKernel>();
         println!("size_of::<NativeFragKernel>() = {size}");
-        // 64 five-byte micro-ops plus the constant window and output operands.
-        assert!(size <= 384, "kernel is {size} bytes");
+        // 128 five-byte micro-ops plus the constant window, UV deltas and output operands.
+        assert!(size <= 720, "kernel is {size} bytes");
     }
 
     #[test]
@@ -6219,7 +6554,7 @@ void main() {
         };
         let kernel = parity_compiled(&prog, 64);
         let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
-        assert!(usize::from(tape.len) <= MAX_TAPE_OPS, "tape length fits the 64-op cap");
+        assert!(usize::from(tape.len) <= MAX_TAPE_OPS, "tape length fits the op cap");
     }
 
     #[test]
@@ -6692,12 +7027,12 @@ void main() {
     }
 
     #[test]
-    fn more_than_twelve_samples_stays_on_the_vm() {
+    fn more_than_max_samples_stays_on_the_vm() {
         let mut fs = String::from(
             "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_a;\n\
              void main() {\n  vec4 s = vec4(0.0);\n",
         );
-        for k in 0..13 {
+        for k in 0..u32::from(MAX_TAPE_SAMPLES) + 1 {
             fs.push_str(&format!(
                 "  s += texture2D(u_a, v_uv + vec2({:.2}, 0.0)) * 0.1;\n",
                 k as f32 * 0.01
@@ -6705,7 +7040,12 @@ void main() {
         }
         fs.push_str("  gl_FragColor = s;\n}\n");
         let prog = program(VS_UV, &fs);
-        assert_eq!(recognize(&prog, true), None, "13 taps exceed the sample cap");
+        assert_eq!(
+            recognize(&prog, true),
+            None,
+            "{} taps exceed the sample cap",
+            u32::from(MAX_TAPE_SAMPLES) + 1
+        );
     }
 
     #[test]
@@ -7475,6 +7815,116 @@ void main() {
         for _ in 0..64 {
             let v = Lane16::from_array(core::array::from_fn(|_| rng.f32() * 16_384.0));
             assert_eq!(bits(cos_lane16(v)), bits(v.cos()));
+        }
+    }
+
+    #[test]
+    fn maplibre_unused_ubo_prelude_is_a_micro_tape_and_matches_the_vm() {
+        const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"#version 300 es
+precision mediump float;
+layout(std140) uniform ProjectionUBO {
+  highp mat4 u_projection_matrix;
+  highp mat4 u_projection_fallback_matrix;
+  highp vec4 u_projection_tile_mercator_coords;
+  highp vec4 u_projection_clipping_plane;
+  highp vec4 u_projection_tile_origin;
+  highp vec2 u_projection_tile_origin_position;
+  highp float u_projection_transition;
+  highp int u_projection_clip_antimeridian;
+};
+layout(std140) uniform FrameUBO {
+  highp vec2 u_units_to_pixels;
+  highp vec2 u_world_size;
+  highp float u_camera_to_center_distance;
+  highp float u_symbol_fade_change;
+  highp float u_aspect_ratio;
+  highp float u_device_pixel_ratio;
+  highp vec2 u_viewport_size;
+  highp vec2 u_pixel_extrude_scale;
+  highp float u_pitch;
+};
+uniform vec4 u_color;
+uniform float u_opacity;
+out highp vec4 fragColor;
+void main() { fragColor = u_color * u_opacity; }
+"#;
+        let prog = compile_and_link(VS, FS, GlApi::WebGl2, &[]).expect("links");
+        let offset = prog
+            .uniforms
+            .iter()
+            .find(|u| u.name == "u_color")
+            .and_then(|u| u.fs_offset)
+            .expect("u_color offset");
+        assert!(
+            offset >= 64,
+            "u_color sits at slot {offset} past the six-bit field"
+        );
+        let kernel = super::super::recognize_fast_kernel(&prog, true, true)
+            .expect("unused std140 blocks must not block recognition");
+        assert!(matches!(kernel, NativeFragKernel::Micro(_)));
+        check_kernel_parity(&prog, &kernel, 64);
+    }
+
+    fn bloom_blur_program(pairs: u32) -> CompiledProgram {
+        const VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec2 aPos;
+out vec2 vUv;
+void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }
+"#;
+        let fs = format!(
+            r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D colorTexture;
+uniform vec2 invSize;
+uniform vec2 direction;
+uniform float centerWeight;
+uniform float gaussianOffsets[{pairs}];
+uniform float gaussianWeights[{pairs}];
+out vec4 fragColor;
+void main() {{
+  vec3 diffuseSum = texture(colorTexture, vUv).rgb * centerWeight;
+  for (int i = 0; i < {pairs}; i++) {{
+    vec2 uvOffset = direction * invSize * gaussianOffsets[i];
+    vec3 sample1 = texture(colorTexture, vUv + uvOffset).rgb;
+    vec3 sample2 = texture(colorTexture, vUv - uvOffset).rgb;
+    diffuseSum += (sample1 + sample2) * gaussianWeights[i];
+  }}
+  fragColor = vec4(diffuseSum, 1.0);
+}}
+"#
+        );
+        compile_and_link(VS, &fs, GlApi::WebGl2, &[]).expect("bloom blur links")
+    }
+
+    #[test]
+    fn threejs_unreal_bloom_blurs_are_micro_tapes_and_match_the_vm() {
+        for (pairs, taps) in [(7u32, 15usize), (11u32, 23usize)] {
+            let prog = bloom_blur_program(pairs);
+            let kernel = super::super::recognize_fast_kernel(&prog, true, true)
+                .unwrap_or_else(|| panic!("{taps}-tap blur must be recognized"));
+            let NativeFragKernel::Micro(tape) = kernel else {
+                unreachable!()
+            };
+            assert!(usize::from(tape.len) <= MAX_TAPE_OPS);
+            assert!(usize::from(tape.num_temps) <= MAX_TEMPS);
+            let samples = tape.ops[..usize::from(tape.len)]
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op.kind() & 0x1f,
+                        K_SAMPLE2D | K_SAMPLE2D_MULS | K_SAMPLE2D_MADD
+                    )
+                })
+                .count();
+            assert_eq!(samples, taps, "{taps}-tap blur keeps every tap");
+            check_kernel_parity(&prog, &kernel, 64);
         }
     }
 
