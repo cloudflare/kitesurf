@@ -9,13 +9,13 @@ use crate::shader::ir::{TextureSampler, MAX_SAMPLERS};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    f32x4, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_mul,
-    f32x4_nearest, f32x4_replace_lane, f32x4_splat, i8x16_shuffle, i16x8_add, i16x8_mul, i16x8_splat,
-    i16x8_sub, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_gt, i32x4_lt, i32x4_max,
-    i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl, i32x4_shr, i32x4_shuffle, i32x4_splat, i32x4_sub,
-    i64x2_extract_lane, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_narrow_i32x4,
-    u32x4, u32x4_extend_low_u16x8, u32x4_lt, u32x4_shr, u32x4_splat, v128, v128_and, v128_or,
-    v128_xor,
+    f32x4, f32x4_convert_i32x4, f32x4_convert_u32x4, f32x4_extract_lane, f32x4_ge, f32x4_lt,
+    f32x4_mul, f32x4_nearest, f32x4_replace_lane, f32x4_splat, i8x16_bitmask, i8x16_shuffle,
+    i16x8_add, i16x8_mul, i16x8_splat, i16x8_sub, i32x4, i32x4_add, i32x4_eq, i32x4_extract_lane,
+    i32x4_gt, i32x4_lt, i32x4_max, i32x4_min, i32x4_mul, i32x4_ne, i32x4_shl, i32x4_shr,
+    i32x4_shuffle, i32x4_splat, i32x4_sub, i64x2_extract_lane, u16x8_extend_high_u8x16,
+    u16x8_extend_low_u8x16, u16x8_narrow_i32x4, u32x4, u32x4_extend_low_u16x8, u32x4_lt, u32x4_shr,
+    u32x4_splat, v128, v128_and, v128_or, v128_xor,
 };
 
 #[cfg(all(
@@ -8119,10 +8119,71 @@ fn encode_f16_flipped(dst: &mut [u16], rgba: &[f32], w: usize, h: usize) {
         .chunks_exact_mut(row_floats)
         .zip(src.chunks_exact(row_floats).rev())
     {
-        for (out_chunk, in_chunk) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+        encode_f16_row(dst_row, src_row);
+    }
+}
+
+/// Encodes one RGBA row into half floats, two pixels per step on wasm32 SIMD128.
+#[inline(always)]
+fn encode_f16_row(dst: &mut [u16], src: &[f32]) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let mut src_chunks = src.chunks_exact(8);
+        let mut dst_chunks = dst.chunks_exact_mut(8);
+        let mut valid_bits = 0xffffu32;
+        let zero = i32x4_splat(0);
+        let abs_mask = i32x4_splat(0x7fff_ffff);
+        for (out_chunk, in_chunk) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+            let lo = f32x4(in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]);
+            let hi = f32x4(in_chunk[4], in_chunk[5], in_chunk[6], in_chunk[7]);
+            let pair = v128_or(lo, hi);
+            let packed = if i8x16_bitmask(i32x4_eq(pair, zero)) == 0xffff {
+                zero
+            } else {
+                let abs_lo = v128_and(lo, abs_mask);
+                let normal_lo = f16_fast_normal_mask(abs_lo);
+                let valid_lo = v128_or(normal_lo, i32x4_eq(abs_lo, zero));
+                let h_lo = f32_bits_to_f16_fast_lanes(lo, abs_lo, normal_lo);
+                let abs_hi = v128_and(hi, abs_mask);
+                let normal_hi = f16_fast_normal_mask(abs_hi);
+                let valid_hi = v128_or(normal_hi, i32x4_eq(abs_hi, zero));
+                let h_hi = f32_bits_to_f16_fast_lanes(hi, abs_hi, normal_hi);
+                valid_bits &= u32::from(i8x16_bitmask(v128_and(valid_lo, valid_hi)));
+                u16x8_narrow_i32x4(h_lo, h_hi)
+            };
+            store_u16x8(out_chunk, packed);
+        }
+        let rem_src = src_chunks.remainder();
+        let rem_dst = dst_chunks.into_remainder();
+        for (out_chunk, in_chunk) in rem_dst.chunks_exact_mut(4).zip(rem_src.chunks_exact(4)) {
+            let bits = f32x4(in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]);
+            let abs = v128_and(bits, abs_mask);
+            let normal = f16_fast_normal_mask(abs);
+            let valid = v128_or(normal, i32x4_eq(abs, zero));
+            valid_bits &= u32::from(i8x16_bitmask(valid));
+            let half = f32_bits_to_f16_fast_lanes(bits, abs, normal);
+            store_u16x4(out_chunk, u16x8_narrow_i32x4(half, half));
+        }
+        if valid_bits != 0xffff {
+            encode_f16_row_scalar(dst, src);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        for (out_chunk, in_chunk) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             let h4 = f32_to_f16_x4([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
             out_chunk.copy_from_slice(&h4);
         }
+    }
+}
+
+/// Exact scalar encode of a whole wasm32 row whose fast-path mask rejected a lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+fn encode_f16_row_scalar(dst: &mut [u16], src: &[f32]) {
+    for (out, &value) in dst.iter_mut().zip(src) {
+        *out = f32_to_f16(value);
     }
 }
 
@@ -8238,52 +8299,141 @@ fn f16_to_f32_bits(h: u16) -> u32 {
     }
 }
 
+/// Lowest normal finite f32 magnitude that converts without subnormal work.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const F16_FAST_MIN: f32 = f32::from_bits(0x3880_0000);
+
+/// First f32 magnitude whose half value rounds to infinity; at or above takes the slow path.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const F16_FAST_MAX: f32 = f32::from_bits(0x477f_f000);
+
+/// `0x0fff - 0x3800_0000`: folds exponent rebias and the round-to-nearest-even bias into one add.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const F16_FAST_ROUND_BIAS: i32 = 0x0fff - 0x3800_0000;
+
+/// Lane mask of `|bits|` values that are normal finite and cannot overflow to infinity.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_fast_normal_mask(abs: v128) -> v128 {
+    v128_and(
+        f32x4_ge(abs, f32x4_splat(F16_FAST_MIN)),
+        f32x4_lt(abs, f32x4_splat(F16_FAST_MAX)),
+    )
+}
+
+/// Converts normal-or-zero lanes to half bits; zero lanes keep only their sign bit.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f32_bits_to_f16_fast_lanes(bits: v128, abs: v128, normal: v128) -> v128 {
+    let sign = i32x4_shl(u32x4_shr(bits, 31), 15);
+    let round_bit = u32x4_shr(i32x4_shl(abs, 18), 31);
+    let rounded = i32x4_add(
+        i32x4_add(abs, i32x4_splat(F16_FAST_ROUND_BIAS)),
+        round_bit,
+    );
+    v128_or(sign, v128_and(u32x4_shr(rounded, 13), normal))
+}
+
+/// Cold exact branchless conversion for a quad with a subnormal, overflow, infinity or NaN lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(always)]
+fn f32_bits_to_f16_x4_slow(bits: v128) -> v128 {
+    let sign = v128_and(u32x4_shr(bits, 16), i32x4_splat(0x8000));
+    let exp = v128_and(u32x4_shr(bits, 23), i32x4_splat(0xff));
+    let mant = v128_and(bits, i32x4_splat(0x007f_ffff));
+    let rebias = i32x4_sub(exp, i32x4_splat(112));
+    let rounded = i32x4_add(
+        i32x4_add(mant, i32x4_splat(0x0fff)),
+        v128_and(u32x4_shr(mant, 13), i32x4_splat(1)),
+    );
+    let half_mant = u32x4_shr(rounded, 13);
+    let carry = v128_and(u32x4_shr(half_mant, 10), i32x4_splat(1));
+    let half_exp = i32x4_add(rebias, carry);
+    let normal_raw = v128_or(
+        v128_or(sign, i32x4_shl(half_exp, 10)),
+        v128_and(half_mant, i32x4_splat(0x03ff)),
+    );
+    let normal = lane_select_i32(
+        normal_raw,
+        v128_or(sign, i32x4_splat(0x7c00)),
+        i32x4_lt(half_exp, i32x4_splat(0x1f)),
+    );
+    let abs_bits = v128_and(bits, i32x4_splat(0x7fff_ffff));
+    let scaled = f32x4_mul(abs_bits, f32x4_splat(16_777_216.0));
+    let sub = v128_or(sign, crate::math::trunc_i32_bounded_v128(f32x4_nearest(scaled)));
+    let special = v128_or(
+        sign,
+        v128_or(
+            i32x4_splat(0x7c00),
+            v128_and(i32x4_ne(mant, i32x4_splat(0)), i32x4_splat(0x0200)),
+        ),
+    );
+    let low = lane_select_i32(sub, normal, i32x4_lt(exp, i32x4_splat(113)));
+    lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(255)))
+}
+
+/// Encodes four packed f32 lanes as half bits; bit-identical to `f32_to_f16`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f32_bits_to_f16_x4(bits: v128) -> v128 {
+    let abs = v128_and(bits, i32x4_splat(0x7fff_ffff));
+    let normal = f16_fast_normal_mask(abs);
+    let valid = v128_or(normal, i32x4_eq(abs, i32x4_splat(0)));
+    if i8x16_bitmask(valid) == 0xffff {
+        f32_bits_to_f16_fast_lanes(bits, abs, normal)
+    } else {
+        f32_bits_to_f16_x4_slow(bits)
+    }
+}
+
+/// Stores eight packed half-float lanes to a 16-byte output slice.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn store_u16x8(out: &mut [u16], packed: v128) {
+    let lo = i64x2_extract_lane::<0>(packed) as u64;
+    let hi = i64x2_extract_lane::<1>(packed) as u64;
+    let halves = [
+        lo as u16,
+        (lo >> 16) as u16,
+        (lo >> 32) as u16,
+        (lo >> 48) as u16,
+        hi as u16,
+        (hi >> 16) as u16,
+        (hi >> 32) as u16,
+        (hi >> 48) as u16,
+    ];
+    out.copy_from_slice(&halves);
+}
+
+/// Stores four packed half-float lanes to an 8-byte output slice.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn store_u16x4(out: &mut [u16], packed: v128) {
+    let lo = i64x2_extract_lane::<0>(packed) as u64;
+    let halves = [
+        lo as u16,
+        (lo >> 16) as u16,
+        (lo >> 32) as u16,
+        (lo >> 48) as u16,
+    ];
+    out.copy_from_slice(&halves);
+}
+
 /// Encodes four f32 lanes as half floats; bit-identical to `f32_to_f16`.
 #[inline(always)]
 fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let bits = f32x4(v[0], v[1], v[2], v[3]);
-        let sign = v128_and(u32x4_shr(bits, 16), i32x4_splat(0x8000));
-        let exp = v128_and(u32x4_shr(bits, 23), i32x4_splat(0xff));
-        let mant = v128_and(bits, i32x4_splat(0x007f_ffff));
-        let rebias = i32x4_sub(exp, i32x4_splat(112));
-        let rounded = i32x4_add(
-            i32x4_add(mant, i32x4_splat(0x0fff)),
-            v128_and(u32x4_shr(mant, 13), i32x4_splat(1)),
-        );
-        let half_mant = u32x4_shr(rounded, 13);
-        let carry = v128_and(u32x4_shr(half_mant, 10), i32x4_splat(1));
-        let half_exp = i32x4_add(rebias, carry);
-        let normal_raw = v128_or(
-            v128_or(sign, i32x4_shl(half_exp, 10)),
-            v128_and(half_mant, i32x4_splat(0x03ff)),
-        );
-        let normal = lane_select_i32(
-            normal_raw,
-            v128_or(sign, i32x4_splat(0x7c00)),
-            i32x4_lt(half_exp, i32x4_splat(0x1f)),
-        );
-        let abs_bits = v128_and(bits, i32x4_splat(0x7fff_ffff));
-        let scaled = f32x4_mul(abs_bits, f32x4_splat(16_777_216.0));
-        let sub = v128_or(sign, crate::math::trunc_i32_bounded_v128(f32x4_nearest(scaled)));
-        let special = v128_or(
-            sign,
-            v128_or(
-                i32x4_splat(0x7c00),
-                v128_and(i32x4_ne(mant, i32x4_splat(0)), i32x4_splat(0x0200)),
-            ),
-        );
-        let low = lane_select_i32(sub, normal, i32x4_lt(exp, i32x4_splat(113)));
-        let res = lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(255)));
+        let res = f32_bits_to_f16_x4(bits);
         let packed = u16x8_narrow_i32x4(res, res);
         let lo = i64x2_extract_lane::<0>(packed) as u64;
-        let bytes = lo.to_le_bytes();
         [
-            u16::from_le_bytes([bytes[0], bytes[1]]),
-            u16::from_le_bytes([bytes[2], bytes[3]]),
-            u16::from_le_bytes([bytes[4], bytes[5]]),
-            u16::from_le_bytes([bytes[6], bytes[7]]),
+            lo as u16,
+            (lo >> 16) as u16,
+            (lo >> 32) as u16,
+            (lo >> 48) as u16,
         ]
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -11895,6 +12045,16 @@ fn rows_uniform(row0: v128, row1: v128) -> bool {
     Lane4(i32x4_eq(diff, i32x4_splat(0))).mask_all()
 }
 
+/// True when both pre-shifted row vectors have equal top-row and bottom-row pairs.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn rows_paired(row0: v128, row1: v128) -> bool {
+    let s0 = i32x4_shuffle::<1, 0, 3, 2>(row0, row0);
+    let s1 = i32x4_shuffle::<1, 0, 3, 2>(row1, row1);
+    let diff = v128_or(v128_xor(row0, s0), v128_xor(row1, s1));
+    Lane4(i32x4_eq(diff, i32x4_splat(0))).mask_all()
+}
+
 /// True when both X tap vectors have one value for all four lanes.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -13134,24 +13294,26 @@ fn srgb_linear_pot_color(level: &SrgbLevel<'_>, x: QuadAxis, y: QuadAxis) -> [La
                     srgb_blend_corners::<3>(c00, c10, c01, c11, fx, fy),
                 ]);
             }
-            let top = (
-                srgb_u8_to_lane4(pixels[tap_lane::<0>(i00) & mask]),
-                srgb_u8_to_lane4(pixels[tap_lane::<0>(i10) & mask]),
-                srgb_u8_to_lane4(pixels[tap_lane::<0>(i01) & mask]),
-                srgb_u8_to_lane4(pixels[tap_lane::<0>(i11) & mask]),
-            );
-            let bot = (
-                srgb_u8_to_lane4(pixels[tap_lane::<2>(i00) & mask]),
-                srgb_u8_to_lane4(pixels[tap_lane::<2>(i10) & mask]),
-                srgb_u8_to_lane4(pixels[tap_lane::<2>(i01) & mask]),
-                srgb_u8_to_lane4(pixels[tap_lane::<2>(i11) & mask]),
-            );
-            return Lane4::transpose4([
-                srgb_blend_corners::<0>(top.0, top.1, top.2, top.3, fx, fy),
-                srgb_blend_corners::<1>(top.0, top.1, top.2, top.3, fx, fy),
-                srgb_blend_corners::<2>(bot.0, bot.1, bot.2, bot.3, fx, fy),
-                srgb_blend_corners::<3>(bot.0, bot.1, bot.2, bot.3, fx, fy),
-            ]);
+            if rows_paired(y.0, y.1) {
+                let top = (
+                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i00) & mask]),
+                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i10) & mask]),
+                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i01) & mask]),
+                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i11) & mask]),
+                );
+                let bot = (
+                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i00) & mask]),
+                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i10) & mask]),
+                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i01) & mask]),
+                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i11) & mask]),
+                );
+                return Lane4::transpose4([
+                    srgb_blend_corners::<0>(top.0, top.1, top.2, top.3, fx, fy),
+                    srgb_blend_corners::<1>(top.0, top.1, top.2, top.3, fx, fy),
+                    srgb_blend_corners::<2>(bot.0, bot.1, bot.2, bot.3, fx, fy),
+                    srgb_blend_corners::<3>(bot.0, bot.1, bot.2, bot.3, fx, fy),
+                ]);
+            }
         }
         if rows_same && x_pairs_uniform(x.0, x.1) {
             let (r0, r1) = (tap_lane::<0>(y.0) << shift, tap_lane::<0>(y.1) << shift);
@@ -15586,6 +15748,177 @@ mod tests {
                     "f32 bits {:#010x}",
                     value.to_bits()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn f32_to_f16_x4_and_encode_flipped_match_scalar_at_every_boundary() {
+        let mut values: Vec<f32> = Vec::new();
+        let mut push = |bits: u32| {
+            values.push(f32::from_bits(bits));
+            values.push(f32::from_bits(bits | 0x8000_0000));
+        };
+        for bits in 0x387f_f000u32..=0x3880_1000 {
+            push(bits);
+        }
+        for bits in 0x477f_e000u32..=0x4780_1000 {
+            push(bits);
+        }
+        for bits in 0x32ff_f000u32..=0x3300_1000 {
+            push(bits);
+        }
+        drop(push);
+        for h in 0u16..=u16::MAX {
+            let bits = f16_to_f32(h).to_bits();
+            values.push(f32::from_bits(bits));
+            values.push(f32::from_bits(bits ^ 0x8000_0000));
+        }
+        for exp in [113u32, 127, 142] {
+            for base in [0u32, 0x7fe000] {
+                for low in 0..0x2000u32 {
+                    let bits = (exp << 23) | base | low;
+                    values.push(f32::from_bits(bits));
+                    values.push(f32::from_bits(bits | 0x8000_0000));
+                }
+            }
+        }
+        for chunk in values.chunks(4) {
+            let mut v = [0.0f32; 4];
+            v[..chunk.len()].copy_from_slice(chunk);
+            let got = f32_to_f16_x4(v);
+            for (i, &value) in chunk.iter().enumerate() {
+                assert_eq!(
+                    got[i],
+                    f32_to_f16(value),
+                    "f32 bits {:#010x}",
+                    value.to_bits()
+                );
+            }
+        }
+        assert_eq!(f32_to_f16(f32::from_bits(0x477f_efff)), 0x7bff);
+        assert_eq!(f32_to_f16(f32::from_bits(0x477f_f000)), 0x7c00);
+        assert_eq!(f32_to_f16(f32::from_bits(0x3880_0000)), 0x0400);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+
+        let (mut fast_values, mut slow_values) = (Vec::new(), Vec::new());
+        for &value in &values {
+            let abs = value.to_bits() & 0x7fff_ffff;
+            let fast = abs == 0 || (0x3880_0000..0x477f_f000).contains(&abs);
+            if fast {
+                fast_values.push(value);
+            } else {
+                slow_values.push(value);
+            }
+        }
+        let check_encode = |w: usize, source: &[f32]| {
+            let row_floats = w * 4;
+            let rows = source.len().div_ceil(row_floats).max(1);
+            let count = rows * row_floats;
+            let rgba: Vec<f32> =
+                (0..count).map(|i| source.get(i).copied().unwrap_or(0.0)).collect();
+            let mut dst = vec![0x1234u16; count];
+            encode_f16_flipped(&mut dst, &rgba, w, rows);
+            for row in 0..rows {
+                for col in 0..row_floats {
+                    let src = (rows - 1 - row) * row_floats + col;
+                    let out = row * row_floats + col;
+                    assert_eq!(
+                        dst[out],
+                        f32_to_f16(rgba[src]),
+                        "w={w} rows={rows} row={row} col={col} bits={:#010x}",
+                        rgba[src].to_bits()
+                    );
+                }
+            }
+        };
+        check_encode(16, &fast_values);
+        check_encode(7, &fast_values);
+        check_encode(16, &slow_values);
+        check_encode(7, &values);
+
+        let special = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            2.0f32.powi(-14),
+            2.0f32.powi(-15),
+            2.0f32.powi(-24),
+            2.0f32.powi(-25),
+            f32::from_bits(0x007f_ffff),
+            f32::from_bits(0x0080_0000),
+            65504.0,
+            65519.0,
+            65520.0,
+            65536.0,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+            f32::from_bits(0x7fc0_0001),
+            f32::from_bits(0xffc0_0001),
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 3.0 * 2.0f32.powi(-11),
+        ];
+        let fast = [
+            0.0f32,
+            -0.0,
+            0.25,
+            -0.5,
+            1.0,
+            1.5,
+            2.0f32.powi(-14),
+            -2.0f32.powi(-14),
+            65504.0,
+            -65504.0,
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 3.0 * 2.0f32.powi(-11),
+        ];
+        let cases: [(usize, usize, &[f32]); 7] = [
+            (1, 2, &special),
+            (2, 3, &fast),
+            (3, 2, &special),
+            (5, 3, &special),
+            (7, 3, &fast),
+            (8, 2, &fast),
+            (9, 2, &special),
+        ];
+        for (w, h, source) in cases {
+            let count = w * h * 4;
+            let rgba: Vec<f32> = (0..count).map(|i| source[i % source.len()]).collect();
+            let mut dst = vec![0x1234u16; count];
+            encode_f16_flipped(&mut dst, &rgba, w, h);
+            for row in 0..h {
+                for col in 0..w * 4 {
+                    let src = (h - 1 - row) * w * 4 + col;
+                    let out = row * w * 4 + col;
+                    assert_eq!(
+                        dst[out],
+                        f32_to_f16(rgba[src]),
+                        "w={w} h={h} row={row} col={col} bits={:#010x}",
+                        rgba[src].to_bits()
+                    );
+                }
+            }
+        }
+        let zero_mix = [
+            0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -0.0, -0.0, -0.0, -0.0, 0.0, 0.0, 0.0,
+            0.0, 0.5, 0.0, 0.0, 0.0,
+        ];
+        let (w, h) = (10usize, 3usize);
+        let count = w * h * 4;
+        let rgba: Vec<f32> = (0..count).map(|i| zero_mix[i % zero_mix.len()]).collect();
+        let mut dst = vec![0x5555u16; count];
+        encode_f16_flipped(&mut dst, &rgba, w, h);
+        for row in 0..h {
+            for col in 0..w * 4 {
+                let src = (h - 1 - row) * w * 4 + col;
+                let out = row * w * 4 + col;
+                assert_eq!(dst[out], f32_to_f16(rgba[src]), "zero mix row {row} col {col}");
             }
         }
     }
