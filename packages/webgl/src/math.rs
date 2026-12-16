@@ -49,11 +49,11 @@ const TRIG_FAST_LIMIT: f32 = 65_536.0;
 
 /// `log2(1 + f) / f` degree-6 minimax on `[sqrt(0.5) - 1, sqrt(2) - 1]`, `INV_LN_2` folded in.
 const LOG2_C: [f32; 7] = [
-    1.442_696_45,
-    -0.721_364_02,
+    1.442_696_5,
+    -0.721_364,
     0.480_629_15,
     -0.359_350_65,
-    0.295_633_61,
+    0.295_633_6,
     -0.269_506_28,
     0.172_128_74,
 ];
@@ -841,8 +841,8 @@ fn sin_fast_f32(x: f32) -> f32 {
     // `+ 0.0` turns `k = -0.0` into `+0.0`, so `sin(-0.0)` keeps its sign.
     let k = (x * core::f32::consts::FRAC_1_PI).round_ties_even() + 0.0;
     let mut r = x - k * PI_1;
-    r = r - k * PI_2;
-    r = r - k * PI_3;
+    r -= k * PI_2;
+    r -= k * PI_3;
     let r2 = r * r;
     let r4 = r2 * r2;
     let p = r4.mul_add(C7.mul_add(r2, C5), C3.mul_add(r2, C1));
@@ -863,8 +863,8 @@ fn cos_fast_f32(x: f32) -> f32 {
     const PI_3: f32 = 6.349_878_8e-6;
     let k = (x * core::f32::consts::FRAC_1_PI).round_ties_even();
     let mut r = x - k * PI_1;
-    r = r - k * PI_2;
-    r = r - k * PI_3;
+    r -= k * PI_2;
+    r -= k * PI_3;
     let s = r * r;
     let s2 = s * s;
     let p01 = C2.mul_add(s, 1.0);
@@ -1537,13 +1537,7 @@ impl Lane4 {
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn scalar_to_u8(v: f32) -> u8 {
-    let c = if v < 0.0 {
-        0.0
-    } else if v > 1.0 {
-        1.0
-    } else {
-        v
-    };
+    let c = v.clamp(0.0, 1.0);
     (c * 255.0 + 0.5) as u8
 }
 

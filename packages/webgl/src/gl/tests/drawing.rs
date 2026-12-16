@@ -1181,7 +1181,7 @@ fn append_clip_vertices_outcodes_match_clip_outcode() {
     for batch_len in [1usize, 5, 16] {
         let mut out = ClipVerts::new();
         out.begin(0);
-        let mut codes = vec![0xAAu8; 16];
+        let mut codes = [0xAAu8; 16];
         append_clip_vertices(
             &outputs,
             batch_len,
@@ -1189,10 +1189,10 @@ fn append_clip_vertices_outcodes_match_clip_outcode() {
             &mut out,
             Some(&mut codes[..batch_len]),
         );
-        for lane in 0..batch_len {
+        for (lane, &code) in codes.iter().enumerate().take(batch_len) {
             let at = lane * out.stride();
             assert_eq!(
-                codes[lane],
+                code,
                 clip_outcode_at(out.flat(), at),
                 "lane={lane} batch_len={batch_len}"
             );

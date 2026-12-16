@@ -1174,9 +1174,9 @@ impl GlContext {
         {
             return false;
         }
-        for index in 0..MAX_MRT_OUTPUTS {
+        for (index, &format) in formats.iter().enumerate() {
             let expected = if index < plane_count {
-                Some(formats[index])
+                Some(format)
             } else {
                 None
             };

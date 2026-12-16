@@ -368,26 +368,18 @@ pub(super) fn read_float_element_aligned(
     }
     let size = attrib.size.clamp(1, 4);
     let start = base >> 2;
-    let Some(chunk) = floats.get(start..start + size) else {
-        return None;
-    };
+    let chunk = floats.get(start..start + size)?;
     match size {
         1 => {
-            let Some(&[a]) = chunk.first_chunk::<1>() else {
-                return None;
-            };
+            let &[a] = chunk.first_chunk::<1>()?;
             Some((f32::from_le_bytes(a), 0.0, 0.0, 1.0))
         }
         2 => {
-            let Some(&[a, b]) = chunk.first_chunk::<2>() else {
-                return None;
-            };
+            let &[a, b] = chunk.first_chunk::<2>()?;
             Some((f32::from_le_bytes(a), f32::from_le_bytes(b), 0.0, 1.0))
         }
         3 => {
-            let Some(&[a, b, c]) = chunk.first_chunk::<3>() else {
-                return None;
-            };
+            let &[a, b, c] = chunk.first_chunk::<3>()?;
             Some((
                 f32::from_le_bytes(a),
                 f32::from_le_bytes(b),
@@ -396,9 +388,7 @@ pub(super) fn read_float_element_aligned(
             ))
         }
         _ => {
-            let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else {
-                return None;
-            };
+            let &[a, b, c, d] = chunk.first_chunk::<4>()?;
             Some((
                 f32::from_le_bytes(a),
                 f32::from_le_bytes(b),
@@ -885,8 +875,8 @@ pub(super) fn write_float_lanes_contiguous(
         .and_then(|delta| first.checked_add(delta));
     if step >= size && sequential_end == Some(bases[15]) {
         let mut is_sequential = true;
-        for lane in 1..15 {
-            is_sequential &= bases[lane] == first + lane * attrib.stride;
+        for (lane, &base) in bases.iter().enumerate().take(15).skip(1) {
+            is_sequential &= base == first + lane * attrib.stride;
         }
         if is_sequential {
             let start = first >> 2;
@@ -1285,20 +1275,20 @@ pub(super) enum InstanceLanes {
 pub(super) fn classify_instance_lanes(instances: &[u32; 16]) -> InstanceLanes {
     let first = instances[0];
     let mut same = true;
-    for lane in 1..16 {
-        same &= instances[lane] == first;
+    for &instance in &instances[1..] {
+        same &= instance == first;
     }
     if same {
         return InstanceLanes::Same(first);
     }
     let second = instances[8];
     let mut left_same = true;
-    for lane in 1..8 {
-        left_same &= instances[lane] == first;
+    for &instance in &instances[1..8] {
+        left_same &= instance == first;
     }
     let mut right_same = true;
-    for lane in 9..16 {
-        right_same &= instances[lane] == second;
+    for &instance in &instances[9..] {
+        right_same &= instance == second;
     }
     if left_same && right_same {
         InstanceLanes::Halves(first, second)
@@ -1327,8 +1317,8 @@ impl LaneRuns {
     pub(super) fn classify(indices: &[u32; 16]) -> Self {
         let first_index = indices[0];
         let mut sequential = true;
-        for lane in 1..16 {
-            sequential &= indices[lane] == first_index.wrapping_add(lane as u32);
+        for (lane, &index) in indices.iter().enumerate().skip(1) {
+            sequential &= index == first_index.wrapping_add(lane as u32);
         }
         if sequential {
             return Self {
@@ -1338,12 +1328,12 @@ impl LaneRuns {
         }
         let second_index = indices[8];
         let mut left = true;
-        for lane in 1..8 {
-            left &= indices[lane] == first_index.wrapping_add(lane as u32);
+        for (lane, &index) in indices.iter().enumerate().take(8).skip(1) {
+            left &= index == first_index.wrapping_add(lane as u32);
         }
         let mut right = true;
-        for lane in 9..16 {
-            right &= indices[lane] == second_index.wrapping_add((lane - 8) as u32);
+        for (lane, &index) in indices.iter().enumerate().skip(9) {
+            right &= index == second_index.wrapping_add((lane - 8) as u32);
         }
         Self {
             sequential,
@@ -1468,7 +1458,7 @@ pub(super) fn fetch_float_instance_runs(
     let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
         return;
     };
-    for comp in 0..4 {
+    for (comp, slot) in quad.iter_mut().enumerate() {
         for q in 0..4 {
             let lane = q * 4;
             let mut values = [0.0f32; 4];
@@ -1476,7 +1466,7 @@ pub(super) fn fetch_float_instance_runs(
                 let base = instance_base(attrib, instances[lane + offset]);
                 read_float_component_into(attrib, data, base, comp, value);
             }
-            quad[comp].0[q] = Lane4::from_f32s(values[0], values[1], values[2], values[3]);
+            slot.0[q] = Lane4::from_f32s(values[0], values[1], values[2], values[3]);
         }
     }
 }
@@ -1557,12 +1547,12 @@ pub(super) fn fetch_generic_instance(
         return;
     };
     let mut values = [0.0f32; 16];
-    for comp in 0..4 {
+    for (comp, slot) in quad.iter_mut().enumerate() {
         for (lane, value) in values.iter_mut().enumerate() {
             let base = instance_base(attrib, instances[lane]);
             read_generic_component_into(attrib, data, base, comp, value);
         }
-        quad[comp] = Lane16::from_array(values);
+        *slot = Lane16::from_array(values);
     }
 }
 

@@ -764,6 +764,7 @@ pub(super) fn detect_vs_fast(vs: &CompiledShader) -> Option<VsFastKernel> {
 
 /// Links two stages and returns the result boxed so the caller keeps no large local.
 #[inline(never)]
+#[allow(clippy::boxed_local)]
 pub(super) fn link_stages_boxed(
     vs: Box<RawShader>,
     fs: Box<RawShader>,
@@ -903,6 +904,7 @@ pub(super) fn commit_program(
 
 /// Builds, prices and commits a linked `ProgramObject` without holding it on `link_program`.
 #[inline(never)]
+#[allow(clippy::boxed_local)]
 pub(super) fn build_and_commit_program(
     programs: &mut IdMap<Box<ProgramObject>>,
     prog: u32,

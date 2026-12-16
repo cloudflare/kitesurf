@@ -370,7 +370,7 @@ impl GlContext {
     pub(super) fn boxed_rasterizer(max_memory_bytes: usize) -> One<Rasterizer> {
         let ctor = core::hint::black_box(Rasterizer::new as fn() -> Rasterizer);
         let mut storage = Vec::with_capacity(1);
-        storage.resize_with(1, || ctor());
+        storage.resize_with(1, ctor);
         let mut rasterizer = One(storage);
         rasterizer.set_max_scratch_bytes(max_memory_bytes);
         rasterizer
@@ -381,7 +381,7 @@ impl GlContext {
     pub(super) fn boxed_shader_vm() -> One<ShaderVm> {
         let ctor = core::hint::black_box(ShaderVm::new as fn() -> ShaderVm);
         let mut storage = Vec::with_capacity(1);
-        storage.resize_with(1, || ctor());
+        storage.resize_with(1, ctor);
         One(storage)
     }
 

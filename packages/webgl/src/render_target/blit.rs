@@ -69,7 +69,7 @@ impl RenderTarget {
             linear,
         };
         if !linear || same_size {
-            let kind: usize = match (&*args.src, &*args.dst) {
+            let kind: usize = match (args.src, &*args.dst) {
                 (ColorPlane::Rgba8(s), ColorPlane::Rgba8(d)) if s.srgb == d.srgb => 0,
                 (ColorPlane::Rgba32F(_), ColorPlane::Rgba8(d)) if !d.srgb => 1,
                 (ColorPlane::Rgba32F(_), ColorPlane::Rgba32F(_)) => 2,

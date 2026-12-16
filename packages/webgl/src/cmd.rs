@@ -1413,8 +1413,8 @@ fn execute_with_scratch(
     let Ok(mut scratch) = scratch.try_borrow_mut() else {
         return run_commands_private(ctx, bytes);
     };
-    let result = run_commands(ctx, bytes, &mut *scratch);
-    shrink_scratch(&mut *scratch);
+    let result = run_commands(ctx, bytes, &mut scratch);
+    shrink_scratch(&mut scratch);
     result
 }
 

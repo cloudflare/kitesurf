@@ -755,20 +755,14 @@ impl GlContext {
             for &index in indices {
                 // `min_idx` and `max_idx` bound every slot in `0..span`.
                 let slot = ((index.wrapping_sub(min_idx)) as usize).min(max_slot);
-                let Some(stamp) = stamps.get_mut(slot) else {
-                    return None;
-                };
+                let stamp = stamps.get_mut(slot)?;
                 if *stamp != gen {
                     *stamp = gen;
-                    let Some(dst) = remap.get_mut(slot) else {
-                        return None;
-                    };
+                    let dst = remap.get_mut(slot)?;
                     *dst = used.len() as u32;
                     used.push(index);
                 }
-                let Some(&mapped) = remap.get(slot) else {
-                    return None;
-                };
+                let &mapped = remap.get(slot)?;
                 remapped.push(mapped);
             }
             if indices.len() <= MAX_DEDUP_CACHE_INDICES {
@@ -1125,6 +1119,7 @@ impl GlContext {
     }
 
     /// Copies `group` instances of the sparse deduped list, dropping rejected triangles.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn expand_sparse_stride_culled<const STRIDE: usize>(
         clip_verts: &mut ClipVerts,
         unique_verts: &ClipVerts,
@@ -1189,6 +1184,7 @@ impl GlContext {
 
     /// Copies `group` instances of the high-span deduped vertex list into `clip_verts`.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn expand_sparse_vertices(
         clip_verts: &mut ClipVerts,
         unique_verts: &ClipVerts,
@@ -1832,7 +1828,7 @@ impl GlContext {
                 let fast_raw = primitive != PrimitiveMode::Triangles
                     || entry.stride < CLIP_HEADER_FLOATS
                     || draw_height == 0
-                    || ((entry.clip.len() / entry.stride) % 3 == 0
+                    || ((entry.clip.len() / entry.stride).is_multiple_of(3)
                         && !entry.frustum_reject
                         && self.draw_state.cull_mode == CullMode::None
                         && self.draw_state.viewport.w > 0
@@ -2079,7 +2075,7 @@ impl GlContext {
                 let first_instance = base_instance.wrapping_add(done);
                 self.clip_verts.begin(varying_slots);
                 let cull = if fuse_cull {
-                    TriangleCull::for_draw(&state, draw_height, self.clip_verts.stride())
+                    TriangleCull::for_draw(state, draw_height, self.clip_verts.stride())
                 } else {
                     TriangleCull::None
                 };
@@ -2174,7 +2170,7 @@ impl GlContext {
                 if primitive == PrimitiveMode::Triangles && !fuse_cull {
                     // Rejecting here skips the clip, varying and bin work a culled triangle would
                     // only pay for before the rasterizer dropped it anyway.
-                    Self::reject_triangle_verts(&mut self.clip_verts, &state, draw_height);
+                    Self::reject_triangle_verts(&mut self.clip_verts, state, draw_height);
                 }
                 let target: &mut RenderTarget = if is_default {
                     &mut self.default_target

@@ -573,7 +573,7 @@ impl GlContext {
             && unpack.row_length == 0
             && unpack.skip_pixels == 0
             && unpack.skip_rows == 0
-            && row_bytes % unpack.alignment.max(1) == 0
+            && row_bytes.is_multiple_of(unpack.alignment.max(1))
             && data.len() >= needed;
         let level_replaceable = plain_rgba8
             && self.textures.get(&id).is_some_and(|tex| {

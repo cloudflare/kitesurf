@@ -845,7 +845,7 @@ fn f32_to_f16_simd_matches_scalar_on_edge_and_tie_values() {
     }
     for pad in 0..4 {
         let mut sample = values.clone();
-        sample.extend(core::iter::repeat(0.5f32).take(pad));
+        sample.extend(core::iter::repeat_n(0.5f32, pad));
         let mut out = vec![0u8; sample.len() * 2];
         f32_to_f16_slice(&sample, &mut out);
         for (index, &value) in sample.iter().enumerate() {
@@ -862,7 +862,7 @@ fn f16_to_f32_simd_matches_scalar_for_all_65536_patterns() {
     let patterns: Vec<u16> = (0u32..=0xffff).map(|value| value as u16).collect();
     for pad in 0..4 {
         let mut sample = patterns.clone();
-        sample.extend(core::iter::repeat(0x3c00u16).take(pad));
+        sample.extend(core::iter::repeat_n(0x3c00u16, pad));
         let mut out = vec![0.0f32; sample.len()];
         f16_to_f32_slice(&sample, &mut out);
         for (index, &bits) in sample.iter().enumerate() {
@@ -1036,7 +1036,7 @@ fn fbo_refresh_skips_unrelated_edits_and_reloads_external_mutations() {
         })
         .collect();
     assert!(
-        floats.iter().any(|p| *p == [0.0, 1.0, 0.0, 1.0]),
+        floats.contains(&[0.0, 1.0, 0.0, 1.0]),
         "refreshed target must pick up the sub-image"
     );
 
@@ -1188,7 +1188,8 @@ fn tex_sub_image_2d_fast_paths_match_reference_uploads() {
     let mut ctx = context(GlApi::WebGl2);
     let full: Vec<u8> = (0..4 * 3 * 4).map(|i| (i * 37 + 11) as u8).collect();
     let sub: Vec<u8> = (0..2 * 2 * 4).map(|i| (i * 53 + 7) as u8).collect();
-    let cases: [(i32, i32, i32, i32, &[u8], bool, bool); 6] = [
+    type SubImageCase<'a> = (i32, i32, i32, i32, &'a [u8], bool, bool);
+    let cases: [SubImageCase<'_>; 6] = [
         (0, 0, 4, 3, &full, false, false),
         (0, 0, 4, 3, &full, true, false),
         (1, 1, 2, 2, &sub, false, false),

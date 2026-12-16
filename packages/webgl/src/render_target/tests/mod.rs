@@ -167,6 +167,7 @@ fn seeded_rgba8(width: u32, height: u32) -> RenderTarget {
     target
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_sized_pair(
     src_w: u32,
     src_h: u32,
@@ -255,7 +256,7 @@ fn seeded_rgba32f(width: u32, height: u32) -> RenderTarget {
         ];
         for (i, slot) in buf.iter_mut().enumerate() {
             let k = i as u32;
-            *slot = if k % 7 == 0 {
+            *slot = if k.is_multiple_of(7) {
                 special[(k as usize / 7) % special.len()]
             } else {
                 f32::from_bits(k.wrapping_mul(0x9E37_79B9).wrapping_add(0x1234_5678))

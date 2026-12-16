@@ -430,7 +430,7 @@ fn align_up_u64(value: u64, align: u64) -> u64 {
     if align.is_power_of_two() {
         (value + align - 1) & !(align - 1)
     } else {
-        (value + align - 1) / align * align
+        value.div_ceil(align) * align
     }
 }
 

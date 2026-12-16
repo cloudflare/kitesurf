@@ -192,7 +192,7 @@ pub(super) fn append_clip_vertices_stride(
     outputs: &[Lane16],
     batch_len: usize,
     out: &mut ClipVerts,
-    mut outcodes: Option<&mut [u8]>,
+    outcodes: Option<&mut [u8]>,
 ) {
     let stride = out.stride();
     let written = batch_len.min(16);
@@ -212,7 +212,7 @@ pub(super) fn append_clip_vertices_stride(
     let full_quads = (written >> 2).min(4);
     let mut exact: Option<&mut [u8]> = None;
     let mut fallback: Option<&mut [u8]> = None;
-    if let Some(codes) = outcodes.as_deref_mut() {
+    if let Some(codes) = outcodes {
         if codes.len() >= written {
             exact = codes.get_mut(..written);
         } else {
@@ -331,7 +331,7 @@ pub(super) fn append_clip_vertices_runtime(
         return;
     };
     let vary_limit = count.min(stride.saturating_sub(CLIP_HEADER_FLOATS));
-    let clip_x = outputs.get(0);
+    let clip_x = outputs.first();
     let clip_y = outputs.get(1);
     let clip_z = outputs.get(2);
     let clip_w = outputs.get(3);
@@ -714,6 +714,7 @@ pub(super) fn fill_vertex_outcodes(
 
 /// True when the triangle is dropped, using outcodes already computed for its vertices.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn triangle_rejected_codes(
     state: &DrawState,
     height: f32,
@@ -997,6 +998,7 @@ impl LanePattern {
 }
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shade_packed_instances(
     vm: &mut ShaderVm,
     per_vertex: &[ResolvedAttrib],
@@ -1092,7 +1094,7 @@ pub(super) fn shade_packed_instances(
             shader,
             uniforms,
             samplers,
-            plan.as_deref_mut(),
+            plan,
             &lane_indices,
             &lane_instances,
             // The padded tail is not part of the periodic stream, so classify it directly.
