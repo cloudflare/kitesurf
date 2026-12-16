@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use blitz_dom::{local_name, ElementData, LocalName};
 use blitz_traits::NodeId;
@@ -47,9 +47,9 @@ pub(crate) struct WebGlRegistry {
     pub(crate) contexts: HashMap<u32, Box<GlContext>>,
     /// Contexts whose first draw this frame already scheduled a present.
     pub(crate) drawn_notified: HashSet<u32>,
-    /// Size and pixel hash of each context's last published frame, so an unchanged frame is
-    /// not copied out or pushed again.
-    pub(crate) last_present_hash: HashMap<u32, (u32, u32, u64)>,
+    /// Size, content hash and a weak reference to each context's last published frame, so an
+    /// unchanged frame is compared in place and not copied out or pushed again.
+    pub(crate) last_present: HashMap<u32, (u32, u32, u64, Weak<Vec<u8>>)>,
     /// Contexts tainted by a cross-origin source, refused for readback and export.
     pub(crate) tainted: HashSet<u32>,
 }
@@ -59,7 +59,7 @@ impl WebGlRegistry {
     pub(crate) fn release(&mut self, node_id: u32) {
         self.contexts.remove(&node_id);
         self.drawn_notified.remove(&node_id);
-        self.last_present_hash.remove(&node_id);
+        self.last_present.remove(&node_id);
         self.tainted.remove(&node_id);
         clear_presented_hash();
     }
@@ -638,7 +638,7 @@ impl DomHandle {
                 }
                 registry.contexts.insert(node_id, Box::new(ctx));
                 registry.drawn_notified.remove(&node_id);
-                registry.last_present_hash.remove(&node_id);
+                registry.last_present.remove(&node_id);
                 registry.tainted.remove(&node_id);
                 true
             }
@@ -652,7 +652,7 @@ impl DomHandle {
             let _ = ctx.resize(width, height);
         });
         if let Ok(mut registry) = self.webgl.try_borrow_mut() {
-            registry.last_present_hash.remove(&node_id);
+            registry.last_present.remove(&node_id);
         }
     }
 
@@ -699,7 +699,10 @@ impl DomHandle {
             Err(_) => return -2,
         };
         registry.drawn_notified.remove(&node_id);
-        let prev_hash = registry.last_present_hash.get(&node_id).copied();
+        let prev = registry
+            .last_present
+            .get(&node_id)
+            .map(|(w, h, hash, frame)| (*w, *h, *hash, frame.clone()));
         let Some(ctx) = registry.contexts.get_mut(&node_id) else {
             return -1;
         };
@@ -714,15 +717,21 @@ impl DomHandle {
                 return None;
             }
             let pixels = ctx.framebuffer_rgba8();
-            if prev_hash.is_none() {
-                let (rgba, hash) = copy_rgba_with_hash(pixels);
-                return Some((width, height, hash, rgba));
-            }
-            let hash = image_hash_u64(pixels);
-            if prev_hash == Some((width, height, hash)) {
+            let unchanged = prev
+                .as_ref()
+                .is_some_and(|(prev_w, prev_h, prev_hash, frame)| {
+                    *prev_w == width
+                        && *prev_h == height
+                        && match frame.upgrade() {
+                            Some(last) => last.as_slice() == pixels,
+                            None => image_hash_u64(pixels) == *prev_hash,
+                        }
+                });
+            if unchanged {
                 return None;
             }
-            Some((width, height, hash, pixels.to_vec()))
+            let (rgba, hash) = copy_rgba_with_hash(pixels);
+            Some((width, height, hash, rgba))
         }));
         let rendered = match rendered {
             Ok(rendered) => rendered,
@@ -735,7 +744,7 @@ impl DomHandle {
             // Apply the display-box cap even on a no-op present so the first drawn frame
             // after layout already renders at the display box size.
             if let Some((display_width, display_height)) = box_size {
-                let has_content = registry.last_present_hash.contains_key(&node_id);
+                let has_content = registry.last_present.contains_key(&node_id);
                 if let Some(ctx) = registry.contexts.get_mut(&node_id) {
                     if !would_wipe_preserved(&**ctx, has_content) {
                         ctx.set_display_size(display_width, display_height);
@@ -744,15 +753,15 @@ impl DomHandle {
             }
             return 2;
         };
+        let rgba = Arc::new(rgba);
         registry
-            .last_present_hash
-            .insert(node_id, (width, height, hash));
+            .last_present
+            .insert(node_id, (width, height, hash, Arc::downgrade(&rgba)));
         drop(registry);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
             Err(_) => return -2,
         };
-        let rgba = Arc::new(rgba);
         let rc = doc.kitesurf_set_canvas_image(internal_id, width, height, Arc::clone(&rgba));
         drop(doc);
         if rc >= 0 {
@@ -767,7 +776,7 @@ impl DomHandle {
         // the pixels just read out.
         if let Some((display_width, display_height)) = box_size {
             if let Ok(mut registry) = self.webgl.try_borrow_mut() {
-                let has_content = registry.last_present_hash.contains_key(&node_id);
+                let has_content = registry.last_present.contains_key(&node_id);
                 if let Some(ctx) = registry.contexts.get_mut(&node_id) {
                     if !would_wipe_preserved(&**ctx, has_content) {
                         ctx.set_display_size(display_width, display_height);
