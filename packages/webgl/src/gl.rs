@@ -1457,6 +1457,34 @@ const CLIP_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Largest vertex stream a single cache entry will store.
 const CLIP_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
+/// Draw state that determines `reject_triangle_verts` output for one cached stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipRejectKey {
+    cull_mode: CullMode,
+    front_face: FrontFace,
+    height: u32,
+    viewport: [i32; 4],
+}
+
+impl ClipRejectKey {
+    fn new(state: &DrawState, height: u32) -> Self {
+        let viewport = state.viewport;
+        Self {
+            cull_mode: state.cull_mode,
+            front_face: state.front_face,
+            height,
+            viewport: [viewport.x, viewport.y, viewport.w, viewport.h],
+        }
+    }
+}
+
+/// Which buffer of a cached entry a hit draws from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedClipStream {
+    Raw,
+    Culled,
+}
+
 /// One cached vertex-shader result: compact clip vertices plus the indices that made them.
 #[derive(Clone, Debug, Default)]
 struct ClipCacheEntry {
@@ -1466,6 +1494,10 @@ struct ClipCacheEntry {
     indices: Vec<u32>,
     /// True when some triangle's vertices share an outside frustum half-space.
     frustum_reject: bool,
+    /// Draw state `culled` was built for, or `None` before the first rejected hit.
+    culled_key: Option<ClipRejectKey>,
+    /// Culled copy of `clip` for `culled_key`; `None` when rejection left `clip` unchanged.
+    culled: Option<Vec<f32>>,
 }
 
 impl ClipCacheEntry {
@@ -1473,6 +1505,10 @@ impl ClipCacheEntry {
     fn bytes(&self) -> usize {
         self.clip.capacity().saturating_mul(size_of::<f32>())
             + self.indices.capacity().saturating_mul(size_of::<u32>())
+            + self
+                .culled
+                .as_ref()
+                .map_or(0, |culled| culled.capacity().saturating_mul(size_of::<f32>()))
     }
 }
 
@@ -1509,6 +1545,58 @@ impl StaticClipCache {
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.entries.push(entry);
+    }
+
+    /// Returns the stream to draw from for `entries[index]`, building and caching the
+    /// culled copy for `state`/`height` when it was built for other state. The flag is
+    /// true when a new culled stream was materialized.
+    #[inline(never)]
+    fn prepare_culled(
+        &mut self,
+        index: usize,
+        state: &DrawState,
+        height: u32,
+    ) -> (usize, CachedClipStream, bool) {
+        let reject = ClipRejectKey::new(state, height);
+        let entry = &mut self.entries[index];
+        if entry.culled_key == Some(reject) {
+            let stream = if entry.culled.is_some() {
+                CachedClipStream::Culled
+            } else {
+                CachedClipStream::Raw
+            };
+            return (index, stream, false);
+        }
+        let old_bytes = entry.bytes();
+        let mut culled = entry.culled.take().unwrap_or_default();
+        culled.clear();
+        culled.extend_from_slice(&entry.clip);
+        reject_triangle_flat(&mut culled, entry.stride, state, height);
+        let same = culled.len() == entry.clip.len();
+        if same {
+            drop(culled);
+            entry.culled = None;
+        } else {
+            entry.culled = Some(culled);
+        }
+        entry.culled_key = Some(reject);
+        let new_bytes = entry.bytes();
+        let key = entry.key;
+        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        while self.bytes > CLIP_CACHE_MAX_BYTES && self.entries.len() > 1 {
+            let Some(position) = self.entries.iter().position(|old| old.key != key) else {
+                break;
+            };
+            let evicted = self.entries.remove(position);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes());
+        }
+        let index = self.entries.iter().position(|old| old.key == key).unwrap_or(0);
+        let stream = if self.entries[index].culled.is_some() {
+            CachedClipStream::Culled
+        } else {
+            CachedClipStream::Raw
+        };
+        (index, stream, true)
     }
 
     fn clear(&mut self) {
@@ -9274,25 +9362,34 @@ impl GlContext {
             None
         };
         let mut cache_hit = false;
-        let mut borrow_index = None;
+        let mut cached_stream = None;
         if let Some(key) = cache_key {
             if let Some(index) = self.clip_cache.position(key) {
                 let entry = &self.clip_cache.entries[index];
                 debug_assert_eq!(entry.stride, CLIP_HEADER_FLOATS + varying_slots);
                 debug_assert_eq!(entry.indices.len(), indices.len());
-                let borrow_raw = primitive != PrimitiveMode::Triangles
-                    || !clip_stream_needs_reject(
-                        &entry.clip,
-                        entry.stride,
-                        entry.frustum_reject,
-                        &self.draw_state,
-                        draw_height,
-                    );
-                if borrow_raw {
-                    borrow_index = Some(index);
+                let fast_raw = primitive != PrimitiveMode::Triangles
+                    || entry.stride < CLIP_HEADER_FLOATS
+                    || draw_height == 0
+                    || ((entry.clip.len() / entry.stride) % 3 == 0
+                        && !entry.frustum_reject
+                        && self.draw_state.cull_mode == CullMode::None
+                        && self.draw_state.viewport.w > 0
+                        && self.draw_state.viewport.h > 0);
+                if fast_raw {
+                    cached_stream = Some((index, CachedClipStream::Raw));
                 } else {
-                    self.clip_verts.begin(varying_slots);
-                    self.clip_verts.flat_mut().extend_from_slice(&entry.clip);
+                    let (index, stream, changed) =
+                        self.clip_cache.prepare_culled(index, &self.draw_state, draw_height);
+                    if changed {
+                        mirror_culled_scratch(
+                            &mut self.clip_verts,
+                            &self.clip_cache.entries[index],
+                            stream,
+                            varying_slots,
+                        );
+                    }
+                    cached_stream = Some((index, stream));
                 }
                 cache_hit = true;
             }
@@ -9568,7 +9665,7 @@ impl GlContext {
                 }
             }
             let is_default = draw_fbo == 0;
-            if primitive == PrimitiveMode::Triangles && !fuse_cull && borrow_index.is_none() {
+            if primitive == PrimitiveMode::Triangles && !fuse_cull && cached_stream.is_none() {
                 // Rejecting here skips the clip, varying and bin work a culled triangle would
                 // only pay for before the rasterizer dropped it anyway.
                 Self::reject_triangle_verts(&mut self.clip_verts, &state, draw_height);
@@ -9581,10 +9678,19 @@ impl GlContext {
                     None => return,
                 }
             };
-            let (vertices, stride) = match borrow_index
-                .and_then(|index| self.clip_cache.entries.get(index))
-            {
-                Some(entry) => (entry.clip.as_slice(), entry.stride),
+            let (vertices, stride) = match cached_stream {
+                Some((index, stream)) => match self.clip_cache.entries.get(index) {
+                    Some(entry) => {
+                        let vertices = match stream {
+                            CachedClipStream::Raw => entry.clip.as_slice(),
+                            CachedClipStream::Culled => {
+                                entry.culled.as_deref().unwrap_or(entry.clip.as_slice())
+                            }
+                        };
+                        (vertices, entry.stride)
+                    }
+                    None => (self.clip_verts.flat(), self.clip_verts.stride()),
+                },
                 None => (self.clip_verts.flat(), self.clip_verts.stride()),
             };
             self.rasterizer.draw_primitives_cached(
@@ -9622,47 +9728,7 @@ impl GlContext {
     #[inline(never)]
     fn reject_triangle_verts(clip_verts: &mut ClipVerts, state: &DrawState, height: u32) {
         let stride = clip_verts.stride();
-        if stride < CLIP_HEADER_FLOATS || height == 0 {
-            return;
-        }
-        let data = clip_verts.flat_mut();
-        let count = data.len() / stride;
-        if state.cull_mode == CullMode::FrontAndBack || state.viewport.w <= 0
-            || state.viewport.h <= 0
-        {
-            data.clear();
-            return;
-        }
-        let total = (count / 3) * 3 * stride;
-        let mut write = 0usize;
-        let mut run_start = 0usize;
-        for triangle in 0..count / 3 {
-            let base = triangle * 3 * stride;
-            let rejected = triangle_rejected_at(
-                state,
-                height as f32,
-                data,
-                base,
-                base + stride,
-                base + stride * 2,
-            );
-            if rejected {
-                if run_start < base {
-                    if write != run_start {
-                        data.copy_within(run_start..base, write);
-                    }
-                    write += base - run_start;
-                }
-                run_start = base + 3 * stride;
-            }
-        }
-        if run_start < total {
-            if write != run_start {
-                data.copy_within(run_start..total, write);
-            }
-            write += total - run_start;
-        }
-        data.truncate(write);
+        reject_triangle_flat(clip_verts.flat_mut(), stride, state, height);
     }
 
     /// Replaces a rejected draw's rasterizer scratch with a fresh capped one.
@@ -11980,8 +12046,72 @@ fn store_clip_cache_entry(
         stride,
         indices: indices.to_vec(),
         frustum_reject,
+        culled_key: None,
+        culled: None,
     };
     cache.insert(entry);
+}
+
+/// Copies the stream a newly culled cache entry draws from into `clip_verts`, so the
+/// scratch buffer matches the rejected stream uncached draws would produce.
+#[inline(never)]
+fn mirror_culled_scratch(
+    clip_verts: &mut ClipVerts,
+    entry: &ClipCacheEntry,
+    stream: CachedClipStream,
+    varying_slots: usize,
+) {
+    let data = match stream {
+        CachedClipStream::Raw => entry.clip.as_slice(),
+        CachedClipStream::Culled => entry.culled.as_deref().unwrap_or(entry.clip.as_slice()),
+    };
+    clip_verts.begin(varying_slots);
+    clip_verts.flat_mut().extend_from_slice(data);
+}
+
+/// Culls a raw clip stream in place, mirroring the uncached triangle rejection.
+fn reject_triangle_flat(data: &mut Vec<f32>, stride: usize, state: &DrawState, height: u32) {
+    if stride < CLIP_HEADER_FLOATS || height == 0 {
+        return;
+    }
+    let count = data.len() / stride;
+    if state.cull_mode == CullMode::FrontAndBack
+        || state.viewport.w <= 0
+        || state.viewport.h <= 0
+    {
+        data.clear();
+        return;
+    }
+    let total = (count / 3) * 3 * stride;
+    let mut write = 0usize;
+    let mut run_start = 0usize;
+    for triangle in 0..count / 3 {
+        let base = triangle * 3 * stride;
+        let rejected = triangle_rejected_at(
+            state,
+            height as f32,
+            data,
+            base,
+            base + stride,
+            base + stride * 2,
+        );
+        if rejected {
+            if run_start < base {
+                if write != run_start {
+                    data.copy_within(run_start..base, write);
+                }
+                write += base - run_start;
+            }
+            run_start = base + 3 * stride;
+        }
+    }
+    if run_start < total {
+        if write != run_start {
+            data.copy_within(run_start..total, write);
+        }
+        write += total - run_start;
+    }
+    data.truncate(write);
 }
 
 /// Drops a scratch allocation that a one-off draw grew past the retain cap.
@@ -12200,47 +12330,6 @@ fn triangle_rejected_at(
         }
     }
     state.cull_mode != CullMode::None && triangle_culled_at(state, height, data, at0, at1, at2)
-}
-
-/// True when a cached stream has any triangle whose winding is culled by `state`.
-#[inline(never)]
-fn clip_stream_culls_any(data: &[f32], stride: usize, state: &DrawState, height: u32) -> bool {
-    let count = data.len() / stride;
-    let height = height as f32;
-    (0..count / 3).any(|triangle| {
-        let base = triangle * 3 * stride;
-        triangle_culled_at(state, height, data, base, base + stride, base + stride * 2)
-    })
-}
-
-/// True when `reject_triangle_verts` would change a cached triangle stream.
-fn clip_stream_needs_reject(
-    data: &[f32],
-    stride: usize,
-    frustum_reject: bool,
-    state: &DrawState,
-    height: u32,
-) -> bool {
-    if stride < CLIP_HEADER_FLOATS || height == 0 {
-        return false;
-    }
-    let count = data.len() / stride;
-    if count % 3 != 0 {
-        return true;
-    }
-    match TriangleCull::for_draw(state, height, stride) {
-        TriangleCull::None => false,
-        TriangleCull::RejectAll => count != 0,
-        TriangleCull::Test { .. } => {
-            if frustum_reject {
-                true
-            } else if state.cull_mode == CullMode::None {
-                false
-            } else {
-                clip_stream_culls_any(data, stride, state, height)
-            }
-        }
-    }
 }
 
 /// Yields the next `(start, end)` chunk of `len` indices and advances `off` past it.
@@ -21422,6 +21511,120 @@ void main(){
         assert!(ctx.clip_verts.flat().is_empty(), "the hit borrows the cached stream");
         assert_eq!(ctx.read_pixels(0, 0, 8, 8), first, "the borrowed stream draws the pixels");
         assert_ne!(first, vec![0u8; 64], "the triangle painted pixels");
+    }
+
+    /// A back-face-culled repeat draw borrows the cached culled stream without copying.
+    #[test]
+    fn clip_cache_reuses_culled_stream_without_copying_on_repeat_draw() {
+        let mut ctx = clip_position_context(32);
+        let triangles = rejection_triangles();
+        let verts = [triangles[0], triangles[1]].concat();
+        upload_clip_verts(&mut ctx, &verts);
+        ctx.enable(constants::CULL_FACE);
+        ctx.cull_face(constants::BACK);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+        let first = ctx.read_pixels(0, 0, 32, 32);
+        assert_eq!(ctx.clip_cache_hits, 0, "the first draw shades");
+        assert_eq!(ctx.clip_cache.entries.len(), 1);
+        let stride = ctx.clip_cache.entries[0].stride;
+        assert_eq!(ctx.clip_cache.entries[0].clip.len(), verts.len() * stride);
+        assert!(ctx.clip_cache.entries[0].culled_key.is_none());
+
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+        assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
+        let entry = &ctx.clip_cache.entries[0];
+        let state = ctx.draw_state_snapshot();
+        assert_eq!(entry.culled_key, Some(ClipRejectKey::new(&state, 32)));
+        let mut expected = entry.clip.clone();
+        reject_triangle_flat(&mut expected, stride, &state, 32);
+        assert_eq!(entry.culled.as_deref(), Some(expected.as_slice()));
+        assert_eq!(expected.len(), 3 * stride, "only the front triangle survives");
+        assert_eq!(ctx.read_pixels(0, 0, 32, 32), first);
+
+        ctx.clip_verts.begin(0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+        assert_eq!(ctx.clip_cache_hits, 2, "the second repeat hits the cache");
+        assert!(ctx.clip_verts.flat().is_empty(), "the hit borrows the culled stream");
+        assert_eq!(ctx.read_pixels(0, 0, 32, 32), first);
+        assert_eq!(ctx.clip_cache.entries.len(), 1, "no new cache entry was stored");
+    }
+
+    /// Cull mode, front face and viewport changes rebuild a cached culled stream from raw.
+    #[test]
+    fn clip_cache_culled_stream_rejects_again_after_state_changes() {
+        let verts = rejection_triangles().concat();
+        let mut cached = clip_position_context(32);
+        let mut reference = clip_position_context_with_budget(32, 2 * 1024 * 1024);
+        upload_clip_verts(&mut cached, &verts);
+        upload_clip_verts(&mut reference, &verts);
+        for ctx in [&mut cached, &mut reference] {
+            ctx.enable(constants::CULL_FACE);
+            ctx.cull_face(constants::BACK);
+        }
+        let draw = |ctx: &mut GlContext| {
+            ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+        };
+        let assert_entry = |ctx: &GlContext| {
+            let entry = &ctx.clip_cache.entries[0];
+            let state = ctx.draw_state_snapshot();
+            assert_eq!(entry.culled_key, Some(ClipRejectKey::new(&state, 32)));
+            let mut expected = entry.clip.clone();
+            reject_triangle_flat(&mut expected, entry.stride, &state, 32);
+            assert_eq!(entry.culled.as_deref(), Some(expected.as_slice()));
+        };
+        draw(&mut cached);
+        draw(&mut reference);
+        draw(&mut cached);
+        draw(&mut reference);
+        assert_eq!(cached.clip_cache_hits, 1);
+        assert_eq!(cached.read_pixels(0, 0, 32, 32), reference.read_pixels(0, 0, 32, 32));
+        let raw_clip = cached.clip_cache.entries[0].clip.clone();
+        let stride = cached.clip_cache.entries[0].stride;
+        assert_eq!(raw_clip.len(), verts.len() * stride);
+
+        let mut previous_key = cached.clip_cache.entries[0].culled_key;
+        let mut previous_culled = cached.clip_cache.entries[0].culled.clone();
+        let changes: [fn(&mut GlContext); 3] = [
+            |ctx| ctx.cull_face(constants::FRONT),
+            |ctx| ctx.front_face(constants::CW),
+            |ctx| ctx.viewport(0, 0, 0, 32),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            for ctx in [&mut cached, &mut reference] {
+                change(ctx);
+            }
+            draw(&mut cached);
+            draw(&mut reference);
+            assert_eq!(cached.clip_cache_hits, 2 + index as u64, "cache hit skips shading");
+            assert_eq!(cached.clip_cache.entries.len(), 1, "state changes keep one entry");
+            assert_eq!(cached.clip_cache.entries[0].clip, raw_clip, "raw stream preserved");
+            assert_eq!(cached.clip_verts.flat(), reference.clip_verts.flat());
+            assert_eq!(
+                cached.read_pixels(0, 0, 32, 32),
+                reference.read_pixels(0, 0, 32, 32),
+                "stale culled geometry for state change {index}"
+            );
+            assert_entry(&cached);
+            let key = cached.clip_cache.entries[0].culled_key;
+            let culled = cached.clip_cache.entries[0].culled.clone();
+            assert_ne!(key, previous_key, "state change must invalidate the culled key");
+            assert_ne!(culled, previous_culled, "state change must rebuild the culled stream");
+            previous_key = key;
+            previous_culled = culled;
+        }
+        assert!(
+            cached.clip_cache.entries[0]
+                .culled
+                .as_deref()
+                .is_some_and(|culled| culled.is_empty()),
+            "the negative viewport clears the culled stream"
+        );
     }
 
     /// Consecutive buffer rewrites skip clip-cache hashing and stores, then recover when static.
