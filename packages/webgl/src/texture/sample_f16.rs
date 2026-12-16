@@ -4,6 +4,45 @@
 
 use super::*;
 
+/// Decodes one RGBA16F texel and folds its absolute half bits into `max_bits`, so
+/// callers check Inf/NaN once per batch. Finite halves, subnormals and signed zero
+/// match the scalar `f16_to_f32` bit for bit.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_plain_texel_at(
+    pixels: &[[u16; 4]],
+    index: usize,
+    last: usize,
+    max_bits: v128,
+) -> (Lane4, v128) {
+    let h = pixels[index.min(last)];
+    let raw = i64x2(
+        (u64::from(h[0])
+            | (u64::from(h[1]) << 16)
+            | (u64::from(h[2]) << 32)
+            | (u64::from(h[3]) << 48)) as i64,
+        0,
+    );
+    let raw32 = u32x4_extend_low_u16x8(raw);
+    let abs32 = v128_and(raw32, i32x4_splat(0x7fff));
+    let max_bits = i32x4_max(max_bits, abs32);
+    let normal = i32x4_add(i32x4_shl(abs32, 13), i32x4_splat(0x3800_0000));
+    let half_min = Lane4::splat_f32(1.0 / 32768.0);
+    let shifted = Lane4(normal).sub(half_min);
+    let sub = shifted.add(shifted);
+    let is_sub = f32x4_lt(shifted.0, half_min.0);
+    let mag = lane_select_i32(sub.0, normal, is_sub);
+    let sign = i32x4_shl(v128_xor(raw32, abs32), 16);
+    (Lane4(v128_or(sign, mag)), max_bits)
+}
+
+/// True when `max_bits` holds no half exponent of all ones (Inf or NaN).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_max_finite(max_bits: v128) -> bool {
+    i8x16_bitmask(i32x4_ge(max_bits, i32x4_splat(0x7c00))) == 0
+}
+
 /// One Rgba16F level's pixels with the taps and gather its 4-quad kernel needs.
 #[derive(Clone, Copy)]
 pub(super) struct F16Level<'a> {
@@ -129,10 +168,10 @@ pub(super) fn sample_f16_single_level_quad(
             let (p01, p11) = (row_offset_taps(x.0, y.1, w), row_offset_taps(x.1, y.1, w));
             let (quad, acc) =
                 f16_linear_quad_acc(pixels, p00, p10, p01, p11, x.2, y.2, last, i32x4_splat(0));
-            if i8x16_bitmask(acc) != 0 {
-                None
-            } else {
+            if f16_max_finite(acc) {
                 Some(quad)
+            } else {
+                None
             }
         }
         FilterMode::Nearest => {
@@ -146,8 +185,8 @@ pub(super) fn sample_f16_single_level_quad(
     }
 }
 
-/// Decodes and bilerps one linear RGBA16F quad, ORing each texel's Inf/NaN mask into
-/// `special_acc` so the caller checks once for the whole batch.
+/// Decodes and bilerps one linear RGBA16F quad, folding each texel's absolute half bits
+/// into `max_bits` so the caller checks for Inf/NaN once for the whole batch.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -160,9 +199,9 @@ pub(super) fn f16_linear_quad_acc(
     fx: Lane4,
     fy: Lane4,
     last: usize,
-    special_acc: v128,
+    max_bits: v128,
 ) -> ([Lane4; 4], v128) {
-    let mut acc = special_acc;
+    let mut acc = max_bits;
     let (a, b, c, d) = (
         tap_array(p00),
         tap_array(p10),
@@ -172,20 +211,21 @@ pub(super) fn f16_linear_quad_acc(
     let (fxs, fys) = (fx.to_f32s(), fy.to_f32s());
     let mut lanes = [Lane4::zero(); 4];
     for l in 0..4 {
-        let (c00, a1) = f16_finite_texel_at(pixels, a[l], last, acc);
-        let (c10, a2) = f16_finite_texel_at(pixels, b[l], last, a1);
-        let top = c00.add(c10.sub(c00).mul(Lane4::splat_f32(fxs[l])));
-        let (c01, a3) = f16_finite_texel_at(pixels, c[l], last, a2);
-        let (c11, a4) = f16_finite_texel_at(pixels, d[l], last, a3);
+        let (c00, a1) = f16_plain_texel_at(pixels, a[l], last, acc);
+        let (c10, a2) = f16_plain_texel_at(pixels, b[l], last, a1);
+        let (c01, a3) = f16_plain_texel_at(pixels, c[l], last, a2);
+        let (c11, a4) = f16_plain_texel_at(pixels, d[l], last, a3);
         acc = a4;
-        let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fxs[l])));
+        let fx_l = Lane4::splat_f32(fxs[l]);
+        let top = c00.add(c10.sub(c00).mul(fx_l));
+        let bot = c01.add(c11.sub(c01).mul(fx_l));
         lanes[l] = top.add(bot.sub(top).mul(Lane4::splat_f32(fys[l])));
     }
     (Lane4::transpose4(lanes), acc)
 }
 
 /// Writes one linear RGBA16F quad into `out[q]` on the plain fast path, threading each
-/// texel's Inf/NaN mask through `special_acc` so the caller checks it once per batch.
+/// texel's absolute half bits through `max_bits` so the caller checks it once per batch.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -241,7 +281,7 @@ pub(super) fn sample_f16_linear_plain_quad(
         out,
         q,
     );
-    i8x16_bitmask(acc) == 0
+    f16_max_finite(acc)
 }
 
 /// Texel offsets of one RGBA16F quad, kept in the target's tap vector form.
@@ -473,20 +513,20 @@ pub(super) fn sample_f16_linear_plain_rows_4quads(
     let mut cached_x = usize::MAX;
     let (mut cache0, mut cache1, mut cache2, mut cache3) =
         (Lane4::zero(), Lane4::zero(), Lane4::zero(), Lane4::zero());
-    let mut special_acc = i32x4_splat(0);
+    let mut max_bits = i32x4_splat(0);
     macro_rules! decode_col {
         ($cx:expr) => {{
             let cx = $cx;
-            let (c0, a1) = f16_finite_texel_at(pixels, r0t + cx, last, special_acc);
-            let (c1, a2) = f16_finite_texel_at(pixels, r1t + cx, last, a1);
+            let (c0, a1) = f16_plain_texel_at(pixels, r0t + cx, last, max_bits);
+            let (c1, a2) = f16_plain_texel_at(pixels, r1t + cx, last, a1);
             let (c2, c3, a3) = if rows_same {
                 (c0, c1, a2)
             } else {
-                let (c2, a3) = f16_finite_texel_at(pixels, r0b + cx, last, a2);
-                let (c3, a4) = f16_finite_texel_at(pixels, r1b + cx, last, a3);
+                let (c2, a3) = f16_plain_texel_at(pixels, r0b + cx, last, a2);
+                let (c3, a4) = f16_plain_texel_at(pixels, r1b + cx, last, a3);
                 (c2, c3, a4)
             };
-            special_acc = a3;
+            max_bits = a3;
             (c0, c1, c2, c3)
         }};
     }
@@ -525,11 +565,12 @@ pub(super) fn sample_f16_linear_plain_rows_4quads(
         let p3 = blend_rgba_splat(c2, d2, c3, d3, splat_lane4(fx, 3), fy_bot);
         write_quad_into(out, q, Lane4::transpose4([p0, p1, p2, p3]));
     }
-    i8x16_bitmask(special_acc) == 0
+    f16_max_finite(max_bits)
 }
 
 /// Row-hoisted plain Rgba16F batch for strips whose active quads each have one constant V:
-/// resolves each row once, caches decoded texel columns, and skips inactive quads.
+/// resolves each row once, skips inactive quads, and keeps the lane loop rolled with no
+/// column-cache branches.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -549,31 +590,13 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
         return false;
     }
     let last = pixels.len() - 1;
-    let mut cached_x = usize::MAX;
-    let (mut cache0, mut cache1) = (Lane4::zero(), Lane4::zero());
-    let mut special_acc = i32x4_splat(0);
+    let mut max_bits = i32x4_splat(0);
     let mut r0 = 0usize;
     let mut r1 = 0usize;
     let mut fy_splat = Lane4::zero();
     let mut prev_v_bits = 0i32;
     let mut have_row = false;
     let uniform_v = v_all_equal(v);
-    macro_rules! col_at {
-        ($cx:expr) => {{
-            let cx = $cx;
-            if cx == cached_x {
-                (cache0, cache1)
-            } else {
-                let (c0, a1) = f16_finite_texel_at(pixels, r0 + cx, last, special_acc);
-                let (c1, a2) = f16_finite_texel_at(pixels, r1 + cx, last, a1);
-                special_acc = a2;
-                cached_x = cx;
-                cache0 = c0;
-                cache1 = c1;
-                (c0, c1)
-            }
-        }};
-    }
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
@@ -587,7 +610,6 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
             r0 = tap_lane::<0>(y0) * w;
             r1 = tap_lane::<0>(y1) * w;
             fy_splat = splat_lane4(fy, 0);
-            cached_x = usize::MAX;
             prev_v_bits = v_bits;
             have_row = true;
         }
@@ -598,8 +620,11 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
         let fxs = fx.to_f32s();
         let mut lanes = [Lane4::zero(); 4];
         for l in 0..4 {
-            let (c00, c01) = col_at!(xa[l]);
-            let (c10, c11) = col_at!(xb[l]);
+            let (c00, a1) = f16_plain_texel_at(pixels, r0 + xa[l], last, max_bits);
+            let (c10, a2) = f16_plain_texel_at(pixels, r0 + xb[l], last, a1);
+            let (c01, a3) = f16_plain_texel_at(pixels, r1 + xa[l], last, a2);
+            let (c11, a4) = f16_plain_texel_at(pixels, r1 + xb[l], last, a3);
+            max_bits = a4;
             let fx_l = Lane4::splat_f32(fxs[l]);
             let top = c00.add(c10.sub(c00).mul(fx_l));
             let bot = c01.add(c11.sub(c01).mul(fx_l));
@@ -607,7 +632,7 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
         }
         write_quad_into(out, q, Lane4::transpose4(lanes));
     }
-    i8x16_bitmask(special_acc) == 0
+    f16_max_finite(max_bits)
 }
 
 /// Linear Rgba16F plain POT batch without the shared-row shortcut; false when a sampled
@@ -629,7 +654,6 @@ pub(super) fn sample_f16_linear_plain_general_4quads(
 ) -> bool {
     let last = pixels.len() - 1;
     let wv = i32x4_splat(w as i32);
-    let offsets = |xs: Tap4, ys: Tap4| i32x4_add(i32x4_mul(ys, wv), xs);
     let mut acc = i32x4_splat(0);
     for q in 0..4 {
         if qm & (1 << q) == 0 {
@@ -640,13 +664,14 @@ pub(super) fn sample_f16_linear_plain_general_4quads(
         else {
             return false;
         };
-        let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
-        let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
+        let (row0, row1) = (i32x4_mul(y.0, wv), i32x4_mul(y.1, wv));
+        let (p00, p10) = (i32x4_add(row0, x.0), i32x4_add(row0, x.1));
+        let (p01, p11) = (i32x4_add(row1, x.0), i32x4_add(row1, x.1));
         acc = sample_f16_linear_plain_quad_acc(
             pixels, p00, p10, p01, p11, x.2, y.2, last, acc, out, q,
         );
     }
-    i8x16_bitmask(acc) == 0
+    f16_max_finite(acc)
 }
 
 /// Runtime-indexed table so `wasm-opt -O3` keeps the row-hoisted kernels out of the plain
@@ -790,4 +815,226 @@ pub(super) fn sample_f16_level_quad_into(
         }
     }
     true
+}
+
+#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
+mod plain_tests {
+    use super::*;
+
+    fn test_level(w: u32, h: u32, value: impl Fn(u32, u32, usize) -> u16) -> MipLevel {
+        let mut data = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..4 {
+                    data.push(value(x, y, c));
+                }
+            }
+        }
+        MipLevel {
+            width: w,
+            height: h,
+            depth: 1,
+            format: TexFormat::Rgba16F,
+            data: TexelData::F16(data),
+        }
+    }
+
+    fn lanes16(rows: [[f32; 4]; 4]) -> Lane16 {
+        Lane16(core::array::from_fn(|q| {
+            Lane4::from_f32s(rows[q][0], rows[q][1], rows[q][2], rows[q][3])
+        }))
+    }
+
+    fn state_for(wrap_s: WrapMode, wrap_t: WrapMode) -> SamplerState {
+        SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::None,
+            wrap_s,
+            wrap_t,
+            ..SamplerState::default()
+        }
+    }
+
+    fn assert_quads_match_scalar(
+        level: &MipLevel,
+        us: &[[f32; 4]; 4],
+        vs: &[[f32; 4]; 4],
+        wrap_s: WrapMode,
+        wrap_t: WrapMode,
+        qm: u8,
+        out: &[Lane16; 4],
+        label: &str,
+    ) {
+        for q in 0..4 {
+            if qm & (1 << q) == 0 {
+                for c in 0..4 {
+                    assert_eq!(
+                        out[c].0[q].to_f32s(),
+                        [7.0; 4],
+                        "{label} inactive q{q} c{c}"
+                    );
+                }
+                continue;
+            }
+            for l in 0..4 {
+                let want = sample_level(
+                    level,
+                    us[q][l],
+                    vs[q][l],
+                    FilterMode::Linear,
+                    wrap_s,
+                    wrap_t,
+                );
+                for (c, &value) in want.iter().enumerate() {
+                    assert_eq!(
+                        out[c].0[q].to_f32s()[l].to_bits(),
+                        value.to_bits(),
+                        "{label} q{q} l{l} c{c}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Plain F16 kernels decode subnormals, signed zero, same-row and same-column taps bit-exactly.
+    #[test]
+    fn f16_plain_decode_edges_and_same_row_match_scalar() {
+        let halves = [
+            0x0000u16, 0x8000, 0x0001, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x3c00, 0xbc00, 0x7bff,
+            0xfbff,
+        ];
+        for &(w, h) in &[(4u32, 4u32), (5, 3)] {
+            let level = test_level(w, h, |x, y, c| {
+                halves[((x + y * 2 + c as u32) as usize) % halves.len()]
+            });
+            let wraps: &[WrapMode] = if w.is_power_of_two() && h.is_power_of_two() {
+                &[WrapMode::ClampToEdge, WrapMode::Repeat]
+            } else {
+                &[WrapMode::ClampToEdge]
+            };
+            for &wrap in wraps {
+                let state = state_for(wrap, wrap);
+                let f16 = f16_level(&level, &state).expect("f16 level");
+                let xr = wrap == WrapMode::Repeat;
+                let (xb, yb) = ((w - 1) as i32, (h - 1) as i32);
+                let mut us = [[0.0f32; 4]; 4];
+                let mut vs = [[0.0f32; 4]; 4];
+                for q in 0..4 {
+                    let v = [0.0f32, 1.0, 0.375, 0.25][q];
+                    for l in 0..4 {
+                        us[q][l] = [0.0, 0.125, 0.5, 0.875, 1.0, 0.375][(q + l) % 6];
+                        vs[q][l] = v;
+                    }
+                }
+                let (u, v) = (lanes16(us), lanes16(vs));
+                for &qm in &[0xFu8, 0x3, 0x5, 0xA] {
+                    let sentinel = Lane16([Lane4::splat_f32(7.0); 4]);
+                    let mut out = [sentinel; 4];
+                    assert!(sample_f16_linear_plain_4quads(
+                        f16.pixels, w as usize, h as usize, xb, yb, xr, xr, &u, &v, qm, &mut out,
+                    ));
+                    assert_quads_match_scalar(&level, &us, &vs, wrap, wrap, qm, &out, "vrs");
+                    let mut direct = [sentinel; 4];
+                    assert!(sample_f16_linear_plain_vrs_row_4quads(
+                        f16.pixels,
+                        w as usize,
+                        xb,
+                        yb,
+                        xr,
+                        xr,
+                        &u,
+                        &v,
+                        qm,
+                        &mut direct,
+                    ));
+                    for c in 0..4 {
+                        for q in 0..4 {
+                            assert_eq!(
+                                direct[c].0[q].to_f32s(),
+                                out[c].0[q].to_f32s(),
+                                "vrs direct {w}x{h} {wrap:?} qm={qm:#x} q{q} c{c}"
+                            );
+                        }
+                    }
+                }
+                let mut fine_us = [[0.0f32; 4]; 4];
+                let mut fine_vs = [[0.0f32; 4]; 4];
+                for q in 0..4 {
+                    let qx = 8 * q;
+                    let qy = 8 + 4 * q;
+                    let ux = [
+                        qx as f32 + 0.5,
+                        qx as f32 + 1.5,
+                        qx as f32 + 0.5,
+                        qx as f32 + 1.5,
+                    ];
+                    let vy = [
+                        qy as f32 + 0.5,
+                        qy as f32 + 0.5,
+                        qy as f32 + 1.5,
+                        qy as f32 + 1.5,
+                    ];
+                    for l in 0..4 {
+                        fine_us[q][l] = ux[l] / w as f32;
+                        fine_vs[q][l] = vy[l] / h as f32;
+                    }
+                }
+                let (fu, fv) = (lanes16(fine_us), lanes16(fine_vs));
+                for &qm in &[0xFu8, 0x3, 0xC, 0x5] {
+                    let sentinel = Lane16([Lane4::splat_f32(7.0); 4]);
+                    let mut out = [sentinel; 4];
+                    assert!(sample_f16_linear_plain_4quads(
+                        f16.pixels, w as usize, h as usize, xb, yb, xr, xr, &fu, &fv, qm, &mut out,
+                    ));
+                    assert_quads_match_scalar(
+                        &level, &fine_us, &fine_vs, wrap, wrap, qm, &out, "fine",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Inf and NaN texels make every plain F16 kernel decline to the scalar path.
+    #[test]
+    fn f16_plain_kernels_decline_inf_and_nan_texels() {
+        for &special in &[0x7c00u16, 0xfc00, 0x7e00, 0xffff] {
+            let level = test_level(5, 3, |x, y, c| {
+                if x == 2 && y == 1 && c == 3 {
+                    special
+                } else {
+                    0x3c00
+                }
+            });
+            let state = state_for(WrapMode::ClampToEdge, WrapMode::ClampToEdge);
+            let f16 = f16_level(&level, &state).expect("f16 level");
+            let us = [
+                [0.1f32, 0.2, 0.3, 0.4],
+                [0.25, 0.3, 0.35, 0.4],
+                [0.5, 0.55, 0.6, 0.65],
+                [0.7, 0.75, 0.8, 0.85],
+            ];
+            let vs = [[0.5f32; 4]; 4];
+            let (u, v) = (lanes16(us), lanes16(vs));
+            let mut out = [Lane16::zero(); 4];
+            assert!(!sample_f16_linear_plain_4quads(
+                f16.pixels, 5, 3, 4, 2, false, false, &u, &v, 0xF, &mut out,
+            ));
+            assert!(!sample_f16_linear_plain_vrs_row_4quads(
+                f16.pixels, 5, 4, 2, false, false, &u, &v, 0xF, &mut out,
+            ));
+            assert!(!sample_f16_linear_plain_general_4quads(
+                f16.pixels, 5, 4, 2, false, false, &u, &v, 0xF, &mut out,
+            ));
+            let fine_us = [[0.3f32, 0.5, 0.3, 0.5]; 4];
+            let fine_vs = [[0.25f32, 0.25, 0.75, 0.75]; 4];
+            let (fu, fv) = (lanes16(fine_us), lanes16(fine_vs));
+            assert!(!sample_f16_linear_plain_rows_4quads(
+                f16.pixels, 5, 4, 2, false, false, &fu, &fv, 0xF, &mut out,
+            ));
+            assert!(!sample_f16_linear_plain_4quads(
+                f16.pixels, 5, 3, 4, 2, false, false, &fu, &fv, 0xF, &mut out,
+            ));
+        }
+    }
 }
