@@ -1790,35 +1790,86 @@ fn fixed_alpha_lanes(src: v128, alpha: u16) -> v128 {
     i16x8_shuffle::<0, 1, 2, 8, 4, 5, 6, 8>(src, fill)
 }
 
+/// Fixed-point blend family codes used by the const-generic pair helpers.
+const FIXED_SRC_ALPHA: u8 = 0;
+const FIXED_SRC_ALPHA_ONE_ALPHA: u8 = 1;
+const FIXED_PREMULT: u8 = 2;
+const FIXED_SRC_ALPHA_ONE: u8 = 3;
+const FIXED_SRC_ALPHA_ONE_ALPHA_ONE: u8 = 4;
+const FIXED_SRC_ALPHA_ONE_KEEP: u8 = 5;
+
+/// Maps a fast blend kind to its fixed-point family code, or `None` for the other formulas.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_fixed_code(kind: BlendFastKind) -> Option<u8> {
+    match kind {
+        BlendFastKind::SrcAlpha { alpha_one: false } => Some(FIXED_SRC_ALPHA),
+        BlendFastKind::SrcAlpha { alpha_one: true } => Some(FIXED_SRC_ALPHA_ONE_ALPHA),
+        BlendFastKind::Premult => Some(FIXED_PREMULT),
+        BlendFastKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::SrcAlpha,
+        } => Some(FIXED_SRC_ALPHA_ONE),
+        BlendFastKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::One,
+        } => Some(FIXED_SRC_ALPHA_ONE_ALPHA_ONE),
+        BlendFastKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::Keep,
+        } => Some(FIXED_SRC_ALPHA_ONE_KEEP),
+        _ => None,
+    }
+}
+
+/// Blends two RGBA8 pixels at once in one `u16x8` vector, specialized on the family code.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_fixed_pair_u16_const<const KIND: u8>(src: v128, dst: v128) -> v128 {
+    let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
+    if KIND <= FIXED_SRC_ALPHA_ONE_ALPHA {
+        let inv = i16x8_sub(i16x8_splat(255), a);
+        let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA {
+            fixed_alpha_lanes(src, 255)
+        } else {
+            src
+        };
+        fp_div255_v128(i16x8_add(i16x8_mul(s, a), i16x8_mul(dst, inv)))
+    } else if KIND == FIXED_PREMULT {
+        let inv = i16x8_sub(i16x8_splat(255), a);
+        let d = fp_div255_v128(i16x8_mul(dst, inv));
+        u16x8_min(i16x8_add(src, d), i16x8_splat(255))
+    } else {
+        let s = if KIND == FIXED_SRC_ALPHA_ONE_ALPHA_ONE {
+            fixed_alpha_lanes(src, 255)
+        } else if KIND == FIXED_SRC_ALPHA_ONE_KEEP {
+            fixed_alpha_lanes(src, 0)
+        } else {
+            src
+        };
+        let term = fp_div255_v128(i16x8_mul(s, a));
+        u16x8_min(i16x8_add(term, dst), i16x8_splat(255))
+    }
+}
+
 /// Blends two RGBA8 pixels at once in one `u16x8` vector for the fixed-point families.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn blend_fixed_pair_u16(kind: BlendFixedKind, src: v128, dst: v128) -> v128 {
-    let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
-    let inv = i16x8_sub(i16x8_splat(255), a);
     match kind {
-        BlendFixedKind::SrcAlpha { alpha_one } => {
-            let s = if alpha_one {
-                fixed_alpha_lanes(src, 255)
-            } else {
-                src
-            };
-            let sum = i16x8_add(i16x8_mul(s, a), i16x8_mul(dst, inv));
-            fp_div255_v128(sum)
+        BlendFixedKind::SrcAlpha { alpha_one: false } => {
+            blend_fixed_pair_u16_const::<FIXED_SRC_ALPHA>(src, dst)
         }
-        BlendFixedKind::Premult => {
-            let d = fp_div255_v128(i16x8_mul(dst, inv));
-            u16x8_min(i16x8_add(src, d), i16x8_splat(255))
+        BlendFixedKind::SrcAlpha { alpha_one: true } => {
+            blend_fixed_pair_u16_const::<FIXED_SRC_ALPHA_ONE_ALPHA>(src, dst)
         }
-        BlendFixedKind::SrcAlphaOne { alpha } => {
-            let s = match alpha {
-                SrcAlphaOneAlpha::SrcAlpha => src,
-                SrcAlphaOneAlpha::One => fixed_alpha_lanes(src, 255),
-                SrcAlphaOneAlpha::Keep => fixed_alpha_lanes(src, 0),
-            };
-            let term = fp_div255_v128(i16x8_mul(s, a));
-            u16x8_min(i16x8_add(term, dst), i16x8_splat(255))
-        }
+        BlendFixedKind::Premult => blend_fixed_pair_u16_const::<FIXED_PREMULT>(src, dst),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::SrcAlpha,
+        } => blend_fixed_pair_u16_const::<FIXED_SRC_ALPHA_ONE>(src, dst),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::One,
+        } => blend_fixed_pair_u16_const::<FIXED_SRC_ALPHA_ONE_ALPHA_ONE>(src, dst),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::Keep,
+        } => blend_fixed_pair_u16_const::<FIXED_SRC_ALPHA_ONE_KEEP>(src, dst),
     }
 }
 
@@ -1857,6 +1908,15 @@ fn narrow_fixed_pair(v: v128) -> ([u8; 4], [u8; 4]) {
         (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes(),
         (i32x4_extract_lane::<1>(bytes) as u32).to_le_bytes(),
     )
+}
+
+/// Packs a channel quad already proved finite and inside `0..=1` into bytes with the same
+/// round-to-nearest as `pack_u8`; skips the NaN clamp and range bounds the unit check proved.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pack_u8_lanes_unit(v: Lane4) -> v128 {
+    let scaled = v.mul(Lane4::splat_f32(255.0)).add(Lane4::splat_f32(0.5));
+    crate::math::trunc_i32_bounded_v128(scaled.0)
 }
 
 /// Packs four finite channel quads (each lane in `0..=2`) into RGBA8 pixels.
@@ -1909,6 +1969,36 @@ fn minmax_cached_quad(
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
+fn blend_cached_fixed_quad_const<const KIND: u8>(
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [[u8; 4]; 4],
+) -> [[u8; 4]; 4] {
+    let packed = v128_or(
+        v128_or(pack_u8_lanes_unit(sr), i32x4_shl(pack_u8_lanes_unit(sg), 8)),
+        v128_or(
+            i32x4_shl(pack_u8_lanes_unit(sb), 16),
+            i32x4_shl(pack_u8_lanes_unit(sa), 24),
+        ),
+    );
+    let out01 = blend_fixed_pair_u16_const::<KIND>(
+        u16x8_extend_low_u8x16(packed),
+        fixed_dst_pair(dst[0], dst[1]),
+    );
+    let out23 = blend_fixed_pair_u16_const::<KIND>(
+        u16x8_extend_high_u8x16(packed),
+        fixed_dst_pair(dst[2], dst[3]),
+    );
+    let (p0, p1) = narrow_fixed_pair(out01);
+    let (p2, p3) = narrow_fixed_pair(out23);
+    [p0, p1, p2, p3]
+}
+
+/// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
 fn blend_cached_fixed_quad_kind(
     fixed: BlendFixedKind,
     sr: Lane4,
@@ -1917,26 +2007,26 @@ fn blend_cached_fixed_quad_kind(
     sa: Lane4,
     dst: [[u8; 4]; 4],
 ) -> [[u8; 4]; 4] {
-    let packed = v128_or(
-        v128_or(pack_u8_lanes(sr), i32x4_shl(pack_u8_lanes(sg), 8)),
-        v128_or(
-            i32x4_shl(pack_u8_lanes(sb), 16),
-            i32x4_shl(pack_u8_lanes(sa), 24),
-        ),
-    );
-    let out01 = blend_fixed_pair_u16(
-        fixed,
-        u16x8_extend_low_u8x16(packed),
-        fixed_dst_pair(dst[0], dst[1]),
-    );
-    let out23 = blend_fixed_pair_u16(
-        fixed,
-        u16x8_extend_high_u8x16(packed),
-        fixed_dst_pair(dst[2], dst[3]),
-    );
-    let (p0, p1) = narrow_fixed_pair(out01);
-    let (p2, p3) = narrow_fixed_pair(out23);
-    [p0, p1, p2, p3]
+    match fixed {
+        BlendFixedKind::SrcAlpha { alpha_one: false } => {
+            blend_cached_fixed_quad_const::<FIXED_SRC_ALPHA>(sr, sg, sb, sa, dst)
+        }
+        BlendFixedKind::SrcAlpha { alpha_one: true } => {
+            blend_cached_fixed_quad_const::<FIXED_SRC_ALPHA_ONE_ALPHA>(sr, sg, sb, sa, dst)
+        }
+        BlendFixedKind::Premult => {
+            blend_cached_fixed_quad_const::<FIXED_PREMULT>(sr, sg, sb, sa, dst)
+        }
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::SrcAlpha,
+        } => blend_cached_fixed_quad_const::<FIXED_SRC_ALPHA_ONE>(sr, sg, sb, sa, dst),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::One,
+        } => blend_cached_fixed_quad_const::<FIXED_SRC_ALPHA_ONE_ALPHA_ONE>(sr, sg, sb, sa, dst),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::Keep,
+        } => blend_cached_fixed_quad_const::<FIXED_SRC_ALPHA_ONE_KEEP>(sr, sg, sb, sa, dst),
+    }
 }
 
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
@@ -2289,7 +2379,7 @@ fn blend_fast_vrs_quad_fixed(
     src_lane: Lane4,
     qm: u32,
 ) {
-    let packed = pack_u8_lanes(src_lane);
+    let packed = pack_u8_lanes_unit(src_lane);
     let src_bytes =
         i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0>(packed, packed);
     let src = u16x8_extend_low_u8x16(src_bytes);
@@ -4182,6 +4272,411 @@ fn write_pixel_att(
     write_pixel_color(state, target, idx, i, r, g, b, a);
 }
 
+/// Writes two pixels of one `Rgba32F` row from a shared pixel colour, with one bounds
+/// check per row; the split `[f32; 4]` assignments lower to two `v128.store`s.
+#[inline(always)]
+fn store_f32_row_pair(floats: &mut [f32], top: usize, color: [f32; 4]) {
+    let Some(dst) = floats.get_mut(top..top + 8) else {
+        return;
+    };
+    let (lo, hi) = dst.split_at_mut(4);
+    let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
+        return;
+    };
+    *lo = color;
+    *hi = color;
+}
+
+/// Writes two distinct pixels of one `Rgba32F` row with one bounds check for the row.
+#[inline(always)]
+fn store_f32_row_pair2(floats: &mut [f32], top: usize, first: [f32; 4], second: [f32; 4]) {
+    let Some(dst) = floats.get_mut(top..top + 8) else {
+        return;
+    };
+    let (lo, hi) = dst.split_at_mut(4);
+    let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
+        return;
+    };
+    *lo = first;
+    *hi = second;
+}
+
+/// Adds a shared pixel colour to two pixels of one `Rgba32F` row, replacing alpha with
+/// `one` where `mask` is set. One bounds check per row and one vector add per pixel.
+#[inline(always)]
+fn add_f32_row_pair(floats: &mut [f32], top: usize, color: Lane4, mask: Lane4, one: Lane4) {
+    let Some(dst) = floats.get_mut(top..top + 8) else {
+        return;
+    };
+    let (lo, hi) = dst.split_at_mut(4);
+    let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
+        return;
+    };
+    let p0 = Lane4::select(
+        mask,
+        one,
+        color.add(Lane4::from_f32s(lo[0], lo[1], lo[2], lo[3])),
+    );
+    let p1 = Lane4::select(
+        mask,
+        one,
+        color.add(Lane4::from_f32s(hi[0], hi[1], hi[2], hi[3])),
+    );
+    *lo = p0.to_f32s();
+    *hi = p1.to_f32s();
+}
+
+/// Writes two adjacent depth values of one row, with one bounds check for the pair.
+#[inline(always)]
+fn store_depth_row2(buf: &mut [f32], top: usize, z0: f32, z1: f32) {
+    let Some(dst) = buf.get_mut(top..top + 2) else {
+        return;
+    };
+    let Ok(dst) = <&mut [f32; 2]>::try_from(dst) else {
+        return;
+    };
+    *dst = [z0, z1];
+}
+
+/// Partial-mask or out-of-bounds VRS `Rgba32F` quad, outlined so the full-quad fast path
+/// keeps a small frame and no spills.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_vrs_f32_partial(
+    batch: &Batch,
+    q: usize,
+    floats: &mut [f32],
+    mut depth: Option<&mut [f32]>,
+    width: usize,
+    height: usize,
+    additive: bool,
+    force: bool,
+) {
+    let m = vrs_mask_ok(batch.vrs_mask[q]);
+    if m == 0 {
+        return;
+    }
+    let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+    let slot = (q >> 2) & QUAD_MASK;
+    let lane = q & 3;
+    let color = [
+        lane_of(batch.outs[0][0].0[slot], lane),
+        lane_of(batch.outs[0][1].0[slot], lane),
+        lane_of(batch.outs[0][2].0[slot], lane),
+        lane_of(batch.outs[0][3].0[slot], lane),
+    ];
+    let zs = sanitize_depth_lane(batch.vrs_depth[q]).to_f32s();
+    let in_bounds =
+        px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+    let base = if in_bounds {
+        py0 as usize * width + px0 as usize
+    } else {
+        0
+    };
+    let mut bits = m;
+    while bits != 0 {
+        let li = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let at = if in_bounds {
+            base + (li >> 1) * width + (li & 1)
+        } else {
+            let px = px0 + (li as i32 & 1);
+            let py = py0 + (li as i32 >> 1);
+            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                continue;
+            }
+            py as usize * width + px as usize
+        };
+        if let Some(buf) = depth.as_deref_mut() {
+            if let Some(slot) = buf.get_mut(at) {
+                *slot = zs[li & 3];
+            }
+        }
+        store_f32_pixel(floats, at * 4, color, additive, force);
+    }
+}
+
+/// Full-quad MRT depth loop, kept out of line so the flush dispatcher keeps one frame.
+fn flush_mrt_depth_loop(
+    batch: &Batch,
+    alive_bits: u32,
+    early: u32,
+    buf: &mut [f32],
+    width: usize,
+    height: usize,
+) {
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let lane0 = ql * 4;
+        let m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+        if m == 0 {
+            continue;
+        }
+        let px0 = batch.qx[ql];
+        let py0 = batch.qy[ql];
+        let in_bounds =
+            px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+        if m == 0xF && in_bounds {
+            let base = py0 as usize * width + px0 as usize;
+            let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
+            store_depth_row2(buf, base, zs[0], zs[1]);
+            store_depth_row2(buf, base + width, zs[2], zs[3]);
+            continue;
+        }
+        flush_mrt_depth_partial(batch, q, alive_bits, early, buf, width);
+    }
+}
+
+fn flush_mrt_depth_loop_entry(
+    batch: &Batch,
+    alive_bits: u32,
+    early: u32,
+    buf: &mut [f32],
+    width: usize,
+    height: usize,
+) {
+    flush_mrt_depth_loop(batch, alive_bits, early, buf, width, height);
+}
+
+type MrtDepthLoopFn = for<'a, 'b> fn(&'a Batch, u32, u32, &'b mut [f32], usize, usize);
+const MRT_DEPTH_LOOP: [MrtDepthLoopFn; 2] = [flush_mrt_depth_loop, flush_mrt_depth_loop_entry];
+
+/// Full-quad `Rgba32F` MRT loop, kept out of line so the flush dispatcher keeps one frame.
+fn flush_mrt_rgba32f_loop(
+    batch: &Batch,
+    i: usize,
+    alive_bits: u32,
+    early: u32,
+    floats: &mut [f32],
+    width: usize,
+    height: usize,
+) {
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let lane0 = ql * 4;
+        let m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+        if m == 0 {
+            continue;
+        }
+        let px0 = batch.qx[ql];
+        let py0 = batch.qy[ql];
+        let in_bounds =
+            px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+        if m == 0xF && in_bounds {
+            let base = py0 as usize * width + px0 as usize;
+            let [c0, c1, c2, c3] = Lane4::transpose4([
+                batch.outs[i][0].0[ql],
+                batch.outs[i][1].0[ql],
+                batch.outs[i][2].0[ql],
+                batch.outs[i][3].0[ql],
+            ]);
+            store_f32_row_pair2(floats, base * 4, c0.to_f32s(), c1.to_f32s());
+            store_f32_row_pair2(floats, (base + width) * 4, c2.to_f32s(), c3.to_f32s());
+            continue;
+        }
+        flush_mrt_rgba32f_partial(batch, i, q, alive_bits, early, floats, width);
+    }
+}
+
+fn flush_mrt_rgba32f_loop_entry(
+    batch: &Batch,
+    i: usize,
+    alive_bits: u32,
+    early: u32,
+    floats: &mut [f32],
+    width: usize,
+    height: usize,
+) {
+    flush_mrt_rgba32f_loop(batch, i, alive_bits, early, floats, width, height);
+}
+
+type MrtRgba32fLoopFn = for<'a, 'b> fn(&'a Batch, usize, u32, u32, &'b mut [f32], usize, usize);
+const MRT_RGBA32F_LOOP: [MrtRgba32fLoopFn; 2] =
+    [flush_mrt_rgba32f_loop, flush_mrt_rgba32f_loop_entry];
+
+/// Full-quad `Rgba8` MRT loop, kept out of line so the flush dispatcher keeps one frame.
+fn flush_mrt_rgba8_loop(
+    batch: &Batch,
+    i: usize,
+    alive_bits: u32,
+    early: u32,
+    bytes: &mut [u8],
+    width: usize,
+    height: usize,
+) {
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let lane0 = ql * 4;
+        let m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+        if m == 0 {
+            continue;
+        }
+        let px0 = batch.qx[ql];
+        let py0 = batch.qy[ql];
+        let in_bounds =
+            px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+        if m == 0xF && in_bounds {
+            let w = pack_rgba8_quad_or_words(
+                batch.outs[i][0].0[ql],
+                batch.outs[i][1].0[ql],
+                batch.outs[i][2].0[ql],
+                batch.outs[i][3].0[ql],
+                0,
+            );
+            let base = py0 as usize * width + px0 as usize;
+            let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
+            let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
+            let top_base = base * 4;
+            if let Some(dst) = bytes.get_mut(top_base..top_base + 8) {
+                dst.copy_from_slice(&top.to_le_bytes());
+            }
+            let bot_base = (base + width) * 4;
+            if let Some(dst) = bytes.get_mut(bot_base..bot_base + 8) {
+                dst.copy_from_slice(&bot.to_le_bytes());
+            }
+            continue;
+        }
+        flush_mrt_rgba8_partial(batch, i, q, alive_bits, early, bytes, width);
+    }
+}
+
+fn flush_mrt_rgba8_loop_entry(
+    batch: &Batch,
+    i: usize,
+    alive_bits: u32,
+    early: u32,
+    bytes: &mut [u8],
+    width: usize,
+    height: usize,
+) {
+    flush_mrt_rgba8_loop(batch, i, alive_bits, early, bytes, width, height);
+}
+
+type MrtRgba8LoopFn = for<'a, 'b> fn(&'a Batch, usize, u32, u32, &'b mut [u8], usize, usize);
+const MRT_RGBA8_LOOP: [MrtRgba8LoopFn; 2] = [flush_mrt_rgba8_loop, flush_mrt_rgba8_loop_entry];
+
+/// Partial-mask or out-of-bounds MRT depth quad, outlined from the full-quad flush.
+#[cold]
+#[inline(never)]
+fn flush_mrt_depth_partial(
+    batch: &Batch,
+    q: usize,
+    alive_bits: u32,
+    early: u32,
+    buf: &mut [f32],
+    width: usize,
+) {
+    let ql = q & QUAD_MASK;
+    let lane0 = ql * 4;
+    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+    if m == 0 {
+        return;
+    }
+    let px0 = batch.qx[ql];
+    let py0 = batch.qy[ql];
+    let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
+    while m != 0 {
+        let li = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let px = px0 + (li as i32 & 1);
+        let py = py0 + (li as i32 >> 1);
+        if px < 0 || py < 0 {
+            continue;
+        }
+        let idx = py as usize * width + px as usize;
+        if let Some(slot) = buf.get_mut(idx) {
+            *slot = zs[li];
+        }
+    }
+}
+
+/// Partial-mask or out-of-bounds `Rgba32F` MRT quad, outlined from the full-quad flush.
+#[cold]
+#[inline(never)]
+fn flush_mrt_rgba32f_partial(
+    batch: &Batch,
+    i: usize,
+    q: usize,
+    alive_bits: u32,
+    early: u32,
+    floats: &mut [f32],
+    width: usize,
+) {
+    let ql = q & QUAD_MASK;
+    let lane0 = ql * 4;
+    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+    if m == 0 {
+        return;
+    }
+    let px0 = batch.qx[ql];
+    let py0 = batch.qy[ql];
+    let rs = batch.outs[i][0].0[ql].to_f32s();
+    let gs = batch.outs[i][1].0[ql].to_f32s();
+    let bs = batch.outs[i][2].0[ql].to_f32s();
+    let as_ = batch.outs[i][3].0[ql].to_f32s();
+    while m != 0 {
+        let li = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let px = px0 + (li as i32 & 1);
+        let py = py0 + (li as i32 >> 1);
+        if px < 0 || py < 0 {
+            continue;
+        }
+        let idx = py as usize * width + px as usize;
+        let base = idx * 4;
+        if let Some(dst) = floats.get_mut(base..base + 4) {
+            dst[0] = rs[li];
+            dst[1] = gs[li];
+            dst[2] = bs[li];
+            dst[3] = as_[li];
+        }
+    }
+}
+
+/// Partial-mask or out-of-bounds `Rgba8` MRT quad, outlined from the full-quad flush.
+#[cold]
+#[inline(never)]
+fn flush_mrt_rgba8_partial(
+    batch: &Batch,
+    i: usize,
+    q: usize,
+    alive_bits: u32,
+    early: u32,
+    bytes: &mut [u8],
+    width: usize,
+) {
+    let ql = q & QUAD_MASK;
+    let lane0 = ql * 4;
+    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
+    if m == 0 {
+        return;
+    }
+    let px0 = batch.qx[ql];
+    let py0 = batch.qy[ql];
+    let w = pack_rgba8_quad_or_words(
+        batch.outs[i][0].0[ql],
+        batch.outs[i][1].0[ql],
+        batch.outs[i][2].0[ql],
+        batch.outs[i][3].0[ql],
+        0,
+    );
+    while m != 0 {
+        let li = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let px = px0 + (li as i32 & 1);
+        let py = py0 + (li as i32 >> 1);
+        if px < 0 || py < 0 {
+            continue;
+        }
+        let idx = py as usize * width + px as usize;
+        let base = idx * 4;
+        if let Some(dst) = bytes.get_mut(base..base + 4) {
+            dst.copy_from_slice(&w[li].to_le_bytes());
+        }
+    }
+}
+
 /// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
 /// The `[f32; 4]` assignment lowers to one `v128.load`/`v128.store` pair on wasm.
 #[inline(always)]
@@ -4371,6 +4866,204 @@ fn write_rgba8_px_masked(bytes: &mut [u8], idx: usize, px: [u8; 4], keep: u32) {
         dst.copy_from_slice(&out);
     }
 }
+
+/// Partial-mask or out-of-bounds `gl_FragDepth` target quad, outlined so the full-quad
+/// SIMD flush keeps one compact frame.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_frag_depth_target_quad_general<const LEQUAL: bool>(
+    batch: &Batch,
+    alive_bits: u32,
+    q: usize,
+    depth_buf: &mut [f32],
+    bytes: &mut [u8],
+    width: usize,
+    write_depth: bool,
+    full_mask: bool,
+    keep: u32,
+    alpha_or: u32,
+) {
+    let ql = q & QUAD_MASK;
+    let m = (alive_bits >> (ql * 4)) & 0xF;
+    if m == 0 {
+        return;
+    }
+    let px0 = batch.qx[ql];
+    let py0 = batch.qy[ql];
+    let px0u = px0 as usize;
+    let row0 = (py0 as usize) * width;
+    let row1 = row0 + width;
+    let base = row0 + px0u;
+    let (i0, i1, i2, i3) = if m == 0xF {
+        (base, base + 1, row1 + px0u, row1 + px0u + 1)
+    } else {
+        (
+            if m & 1 != 0 { base } else { 0 },
+            if m & 2 != 0 { base + 1 } else { 0 },
+            if m & 4 != 0 { row1 + px0u } else { 0 },
+            if m & 8 != 0 { row1 + px0u + 1 } else { 0 },
+        )
+    };
+    let cur = Lane4::from_f32s(depth_buf[i0], depth_buf[i1], depth_buf[i2], depth_buf[i3]);
+    let zs = sanitize_depth_lane(batch.depth[ql]);
+    let written = frag_depth_quad(batch, ql);
+    let z = resolve_frag_depth_lane(written, zs);
+    let cmp = if LEQUAL { z.le(cur) } else { z.lt(cur) };
+    let pass = m & cmp.bitmask();
+    if pass == 0 {
+        return;
+    }
+    let idxs = [i0, i1, i2, i3];
+    if write_depth {
+        let zf = z.to_f32s();
+        if pass == 0xF {
+            if let Some(dst) = depth_buf.get_mut(i0..i0 + 2) {
+                dst.copy_from_slice(&zf[0..2]);
+            } else {
+                depth_buf[i0] = zf[0];
+                depth_buf[i1] = zf[1];
+            }
+            if let Some(dst) = depth_buf.get_mut(i2..i2 + 2) {
+                dst.copy_from_slice(&zf[2..4]);
+            } else {
+                depth_buf[i2] = zf[2];
+                depth_buf[i3] = zf[3];
+            }
+        } else {
+            let mut dm = pass;
+            while dm != 0 {
+                let li = dm.trailing_zeros() as usize;
+                dm &= dm - 1;
+                depth_buf[idxs[li & 3]] = zf[li & 3];
+            }
+        }
+    }
+    let w = pack_rgba8_quad_or_words(
+        batch.outs[0][0].0[ql],
+        batch.outs[0][1].0[ql],
+        batch.outs[0][2].0[ql],
+        batch.outs[0][3].0[ql],
+        alpha_or,
+    );
+    if full_mask {
+        if pass == 0xF {
+            let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
+            let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
+            let base0 = i0 * 4;
+            if let Some(dst) = bytes.get_mut(base0..base0 + 8) {
+                dst.copy_from_slice(&top.to_le_bytes());
+            } else {
+                for li in 0..2 {
+                    let base = idxs[li] * 4;
+                    if let Some(dst) = bytes.get_mut(base..base + 4) {
+                        dst.copy_from_slice(&w[li].to_le_bytes());
+                    }
+                }
+            }
+            let base2 = i2 * 4;
+            if let Some(dst) = bytes.get_mut(base2..base2 + 8) {
+                dst.copy_from_slice(&bot.to_le_bytes());
+            } else {
+                for li in 2..4 {
+                    let base = idxs[li] * 4;
+                    if let Some(dst) = bytes.get_mut(base..base + 4) {
+                        dst.copy_from_slice(&w[li].to_le_bytes());
+                    }
+                }
+            }
+        } else {
+            let mut cm = pass;
+            while cm != 0 {
+                let li = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                let base = idxs[li & 3] * 4;
+                if let Some(dst) = bytes.get_mut(base..base + 4) {
+                    dst.copy_from_slice(&w[li & 3].to_le_bytes());
+                }
+            }
+        }
+    } else {
+        let mut cm = pass;
+        while cm != 0 {
+            let li = cm.trailing_zeros() as usize;
+            cm &= cm - 1;
+            let px_word = w[li & 3].to_le_bytes();
+            write_rgba8_px_masked(bytes, idxs[li & 3], px_word, keep);
+        }
+    }
+}
+
+fn frag_depth_target_general_less(
+    batch: &Batch,
+    alive_bits: u32,
+    q: usize,
+    depth_buf: &mut [f32],
+    bytes: &mut [u8],
+    width: usize,
+    write_depth: bool,
+    full_mask: bool,
+    keep: u32,
+    alpha_or: u32,
+) {
+    flush_frag_depth_target_quad_general::<false>(
+        batch,
+        alive_bits,
+        q,
+        depth_buf,
+        bytes,
+        width,
+        write_depth,
+        full_mask,
+        keep,
+        alpha_or,
+    );
+}
+
+fn frag_depth_target_general_lequal(
+    batch: &Batch,
+    alive_bits: u32,
+    q: usize,
+    depth_buf: &mut [f32],
+    bytes: &mut [u8],
+    width: usize,
+    write_depth: bool,
+    full_mask: bool,
+    keep: u32,
+    alpha_or: u32,
+) {
+    flush_frag_depth_target_quad_general::<true>(
+        batch,
+        alive_bits,
+        q,
+        depth_buf,
+        bytes,
+        width,
+        write_depth,
+        full_mask,
+        keep,
+        alpha_or,
+    );
+}
+
+type FragDepthGeneralFn = for<'a, 'b, 'c> fn(
+    &'a Batch,
+    u32,
+    usize,
+    &'b mut [f32],
+    &'c mut [u8],
+    usize,
+    bool,
+    bool,
+    u32,
+    u32,
+);
+
+/// `0` = `LESS`, `1` = `LEQUAL` partial-quad fallback.
+const FRAG_DEPTH_GENERAL: [FragDepthGeneralFn; 2] = [
+    frag_depth_target_general_less,
+    frag_depth_target_general_lequal,
+];
 
 /// Cold cached blend commit: builds the scalar RGBA arrays out of the caller's frame.
 #[inline(never)]
@@ -6422,6 +7115,42 @@ fn hot_flush_single(r: &mut Raster<'_>, alive_bits: u32, early: u32, front: bool
     r.flush_single(alive_bits, early, front);
 }
 
+/// Runtime-indexed cached blend flush: fixed-point family codes `0..=5`, or `6` for the
+/// generic float/canvas loop.
+type BlendCachedFlushFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32);
+
+fn blend_cached_flush_fixed_0(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<true, FIXED_SRC_ALPHA>(mask);
+}
+fn blend_cached_flush_fixed_1(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<true, FIXED_SRC_ALPHA_ONE_ALPHA>(mask);
+}
+fn blend_cached_flush_fixed_2(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<true, FIXED_PREMULT>(mask);
+}
+fn blend_cached_flush_fixed_3(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<true, FIXED_SRC_ALPHA_ONE>(mask);
+}
+fn blend_cached_flush_fixed_4(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<true, FIXED_SRC_ALPHA_ONE_ALPHA_ONE>(mask);
+}
+fn blend_cached_flush_fixed_5(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<true, FIXED_SRC_ALPHA_ONE_KEEP>(mask);
+}
+fn blend_cached_flush_generic(r: &mut Raster<'_>, mask: u32) {
+    r.flush_alpha_blend_cached_impl::<false, 0>(mask);
+}
+
+const BLEND_CACHED_FLUSH: [BlendCachedFlushFn; 7] = [
+    blend_cached_flush_fixed_0,
+    blend_cached_flush_fixed_1,
+    blend_cached_flush_fixed_2,
+    blend_cached_flush_fixed_3,
+    blend_cached_flush_fixed_4,
+    blend_cached_flush_fixed_5,
+    blend_cached_flush_generic,
+];
+
 /// `(code << 1) | lequal`: `0` = opaque, `1` = fast blend, `2` = discard cached,
 /// `3` = single. Each entry is duplicated across the runtime `lequal` bit so the index
 /// never folds to a direct call.
@@ -6455,6 +7184,18 @@ fn cold_flush_mrt(r: &mut Raster<'_>, alive: u32, early: u32, front: bool) {
     r.flush_mrt(alive, early, front);
 }
 
+fn cold_flush_mrt_generic_back(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
+    r.flush_mrt_generic::<false>(alive, early);
+}
+
+fn cold_flush_mrt_generic_front(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
+    r.flush_mrt_generic::<true>(alive, early);
+}
+
+/// `0` = back-facing, `1` = front-facing generic MRT fallback. Two distinct entries keep
+/// `wasm-opt` from inlining the per-pixel fallback back into `flush_mrt`.
+const MRT_GENERIC: [ColdFlushFn; 2] = [cold_flush_mrt_generic_back, cold_flush_mrt_generic_front];
+
 fn cold_flush_mrt_frag_depth(r: &mut Raster<'_>, alive: u32, _early: u32, front: bool) {
     r.flush_mrt_frag_depth(alive, front);
 }
@@ -6473,11 +7214,11 @@ const F32_TARGET_FLUSH: [ColdFlushFn; 2] = [cold_flush_f32_opaque, cold_flush_f3
 type VrsF32FlushFn = for<'a, 'b> fn(&'a mut Raster<'b>);
 
 fn cold_vrs_f32_opaque(r: &mut Raster<'_>) {
-    r.flush_vrs_f32(false);
+    r.flush_vrs_f32::<false>();
 }
 
 fn cold_vrs_f32_additive(r: &mut Raster<'_>) {
-    r.flush_vrs_f32(true);
+    r.flush_vrs_f32::<true>();
 }
 
 /// `0` = opaque, `1` = additive.
@@ -12574,9 +13315,10 @@ impl<'a> Raster<'a> {
     }
 
     /// `Rgba32F` VRS flush: broadcasts each quad centre to its covered pixels and writes
-    /// full-resolution depth, adding the destination for additive blends.
+    /// full-resolution depth, adding the destination for additive blends. The opaque and
+    /// additive loops are separate monomorphizations so the inner row stores stay branch-free.
     #[inline(never)]
-    fn flush_vrs_f32(&mut self, additive: bool) {
+    fn flush_vrs_f32<const ADDITIVE: bool>(&mut self) {
         let ctx = self.ctx;
         let force = ctx.force_opaque_alpha;
         let write_depth = self.flush_write_depth;
@@ -12592,57 +13334,90 @@ impl<'a> Raster<'a> {
         let Some(Some(ColorPlane::Rgba32F(floats))) = colors.get_mut(0) else {
             return;
         };
+        let floats = floats.as_mut_slice();
+        let mut depth_slice: Option<&mut [f32]> = if write_depth {
+            depth.as_deref_mut()
+        } else {
+            None
+        };
+        let alpha_mask = if ADDITIVE && force {
+            Lane4::from_bits([0, 0, 0, u32::MAX])
+        } else {
+            Lane4::zero()
+        };
+        let alpha_one = Lane4::from_bits([0, 0, 0, 1.0f32.to_bits()]);
+        if n == 0 {
+            return;
+        }
+        let alpha0 = if force {
+            Lane4::splat_f32(1.0)
+        } else {
+            batch.outs[0][3].0[0]
+        };
+        let mut colors = Lane4::transpose4([
+            batch.outs[0][0].0[0],
+            batch.outs[0][1].0[0],
+            batch.outs[0][2].0[0],
+            alpha0,
+        ]);
         for q in 0..n {
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            if lane == 0 && q != 0 {
+                let alpha = if force {
+                    Lane4::splat_f32(1.0)
+                } else {
+                    batch.outs[0][3].0[slot]
+                };
+                colors = Lane4::transpose4([
+                    batch.outs[0][0].0[slot],
+                    batch.outs[0][1].0[slot],
+                    batch.outs[0][2].0[slot],
+                    alpha,
+                ]);
+            }
             let m = vrs_mask_ok(batch.vrs_mask[q]);
             if m == 0 {
                 continue;
             }
             let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
-            let slot = (q >> 2) & QUAD_MASK;
-            let lane = q & 3;
-            let color = [
-                lane_of(batch.outs[0][0].0[slot], lane),
-                lane_of(batch.outs[0][1].0[slot], lane),
-                lane_of(batch.outs[0][2].0[slot], lane),
-                lane_of(batch.outs[0][3].0[slot], lane),
-            ];
-            let zs = if write_depth {
-                sanitize_depth_lane(batch.vrs_depth[q]).to_f32s()
+            let color = colors[lane];
+            let zl = if write_depth {
+                sanitize_depth_lane(batch.vrs_depth[q])
             } else {
-                [0.0; 4]
+                Lane4::zero()
             };
             let in_bounds =
                 px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
-            let base = if in_bounds {
-                py0 as usize * width + px0 as usize
-            } else {
-                0
-            };
-            // Walking the set bits keeps one bounds-checked pixel store instead of four
-            // unrolled copies; in-bounds quads skip the per-lane coordinate bounds checks.
-            let mut bits = m;
-            while bits != 0 {
-                let li = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let at = if in_bounds {
-                    base + (li >> 1) * width + (li & 1)
-                } else {
-                    let px = px0 + (li as i32 & 1);
-                    let py = py0 + (li as i32 >> 1);
-                    if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
-                        continue;
-                    }
-                    py as usize * width + px as usize
-                };
-                if write_depth {
-                    if let Some(buf) = depth.as_mut() {
-                        if let Some(slot) = buf.get_mut(at) {
-                            *slot = zs[li & 3];
-                        }
-                    }
+            if m == 0xF && in_bounds {
+                let base = py0 as usize * width + px0 as usize;
+                if let Some(buf) = depth_slice.as_deref_mut() {
+                    let zs = zl.to_f32s();
+                    store_depth_row2(buf, base, zs[0], zs[1]);
+                    store_depth_row2(buf, base + width, zs[2], zs[3]);
                 }
-                store_f32_pixel(floats, at * 4, color, additive, force);
+                let top = base * 4;
+                let bot = (base + width) * 4;
+                if ADDITIVE {
+                    add_f32_row_pair(floats, top, color, alpha_mask, alpha_one);
+                    add_f32_row_pair(floats, bot, color, alpha_mask, alpha_one);
+                } else {
+                    let px = color.to_f32s();
+                    store_f32_row_pair(floats, top, px);
+                    store_f32_row_pair(floats, bot, px);
+                }
+                continue;
             }
+            flush_vrs_f32_partial(
+                batch,
+                q,
+                floats,
+                depth_slice.as_deref_mut(),
+                width,
+                height,
+                ADDITIVE,
+                force,
+            );
         }
     }
 
@@ -13013,11 +13788,36 @@ impl<'a> Raster<'a> {
         *dirty_depth = dirty_d;
     }
 
+    /// Runtime-indexed blend flush dispatch so each fixed-point family keeps its own
+    /// compact, monomorphic quad loop and the generic fallback stays out of line.
+    #[inline(never)]
+    fn flush_alpha_blend_cached(&mut self, write_mask: u32) {
+        let idx = {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                if self.flush_vrs_2x2 {
+                    blend_fixed_code(self.blend_fast).map_or(6, usize::from)
+                } else {
+                    6
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                let _ = self.flush_vrs_2x2;
+                6
+            }
+        };
+        BLEND_CACHED_FLUSH[idx](self, write_mask);
+    }
+
     /// 4-wide alpha blend into the loaded tile cache: one SIMD formula per quad, with
     /// destination pixels read and written in place so painter's order survives. `div_255`
     /// turns the destination bytes into f32, so the flush issues no vector divides.
     #[inline(never)]
-    fn flush_alpha_blend_cached(&mut self, write_mask: u32) {
+    fn flush_alpha_blend_cached_impl<const FIXED: bool, const KIND: u8>(
+        &mut self,
+        write_mask: u32,
+    ) {
         let tile = *self.tile;
         let kind = self.blend_fast;
         let depth_test = self.flush_depth_test;
@@ -13036,13 +13836,6 @@ impl<'a> Raster<'a> {
             }
         }
         self.ensure_color_rows(rows);
-        let vrs_2x2 = self.flush_vrs_2x2;
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        let fixed_kind = if vrs_2x2 {
-            blend_fixed_kind(kind)
-        } else {
-            None
-        };
         let batch = &*self.batch;
         let Some(cache) = self.cache.as_mut() else {
             return;
@@ -13135,15 +13928,21 @@ impl<'a> Raster<'a> {
             let sg = batch.outs[0][1].0[ql];
             let sb = batch.outs[0][2].0[ql];
             let sa = batch.outs[0][3].0[ql];
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            let [p0, p1, p2, p3] = match fixed_kind {
-                Some(fixed) if src_lanes_in_unit(sr, sg, sb, sa) => {
-                    blend_cached_fixed_quad_kind(fixed, sr, sg, sb, sa, dst)
+            let [p0, p1, p2, p3] = {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                {
+                    if FIXED && src_lanes_in_unit(sr, sg, sb, sa) {
+                        blend_cached_fixed_quad_const::<KIND>(sr, sg, sb, sa, dst)
+                    } else {
+                        blend_cached_generic_quad(kind, false, sr, sg, sb, sa, dst)
+                    }
                 }
-                _ => blend_cached_generic_quad(kind, vrs_2x2, sr, sg, sb, sa, dst),
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                {
+                    let _ = (FIXED, KIND, sr, sg, sb, sa);
+                    blend_cached_generic_quad(kind, false, sr, sg, sb, sa, dst)
+                }
             };
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            let [p0, p1, p2, p3] = blend_cached_generic_quad(kind, vrs_2x2, sr, sg, sb, sa, dst);
             let p0 = or_packed_px(p0, alpha_or);
             let p1 = or_packed_px(p1, alpha_or);
             let p2 = or_packed_px(p2, alpha_or);
@@ -13609,9 +14408,15 @@ impl<'a> Raster<'a> {
     /// passes use it on every draw, so it stays out of the cold section.
     #[inline(never)]
     fn flush_mrt(&mut self, alive_bits: u32, early: u32, front: bool) {
-        if self.flush_mrt_opaque(alive_bits, early) {
+        if self.flush_mrt_opaque(alive_bits, early, front) {
             return;
         }
+        MRT_GENERIC[usize::from(front)](self, alive_bits, early, front);
+    }
+
+    /// Per-pixel MRT fallback for blended, stencilled, masked, or unsupported-format draws.
+    #[inline(never)]
+    fn flush_mrt_generic<const FRONT: bool>(&mut self, alive_bits: u32, early: u32) {
         let ctx = self.ctx;
         for q in 0..self.batch.quads {
             let ql = q & QUAD_MASK;
@@ -13628,13 +14433,13 @@ impl<'a> Raster<'a> {
                 let py = py0 + (li as i32 >> 1);
                 let z = sanitize_depth(lane_of(self.batch.depth[ql], li));
                 if ctx.uses_discard {
-                    if !self.test_px(px, py, z, front) {
+                    if !self.test_px(px, py, z, FRONT) {
                         continue;
                     }
                 } else if early & (1 << lane) == 0 {
                     continue;
                 }
-                self.commit_px_mrt(px, py, z, front, lane, ctx.color_outputs);
+                self.commit_px_mrt(px, py, z, FRONT, lane, ctx.color_outputs);
             }
         }
     }
@@ -13643,7 +14448,7 @@ impl<'a> Raster<'a> {
     /// attachments: writes depth and every output straight into its plane with no per-pixel
     /// attachment dispatch.
     #[inline(never)]
-    fn flush_mrt_opaque(&mut self, alive_bits: u32, early: u32) -> bool {
+    fn flush_mrt_opaque(&mut self, alive_bits: u32, early: u32, front: bool) -> bool {
         let ctx = self.ctx;
         let count = ctx.color_outputs;
         if ctx.uses_discard
@@ -13675,33 +14480,14 @@ impl<'a> Raster<'a> {
             ctx.state.depth.test_enabled && ctx.state.depth.write_mask && ctx.has_depth;
         let batch = &*self.batch;
         let RenderTarget { colors, depth, .. } = &mut *self.target;
-        if write_depth {
-            if let Some(depth_buf) = depth.as_mut() {
-                for q in 0..batch.quads {
-                    let ql = q & QUAD_MASK;
-                    let lane0 = ql * 4;
-                    let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
-                    if m == 0 {
-                        continue;
-                    }
-                    let px0 = batch.qx[ql];
-                    let py0 = batch.qy[ql];
-                    let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
-                    while m != 0 {
-                        let li = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let px = px0 + (li as i32 & 1);
-                        let py = py0 + (li as i32 >> 1);
-                        if px < 0 || py < 0 {
-                            continue;
-                        }
-                        let idx = py as usize * width + px as usize;
-                        if let Some(slot) = depth_buf.get_mut(idx) {
-                            *slot = zs[li];
-                        }
-                    }
-                }
-            }
+        let variant = usize::from(front);
+        let mut depth_buf: Option<&mut [f32]> = if write_depth {
+            depth.as_deref_mut()
+        } else {
+            None
+        };
+        if let Some(buf) = depth_buf.as_deref_mut() {
+            MRT_DEPTH_LOOP[variant](batch, alive_bits, early, buf, width, height);
         }
         for i in 0..count {
             let Some(att) = ctx.state.draw_buffers[i] else {
@@ -13709,118 +14495,26 @@ impl<'a> Raster<'a> {
             };
             match colors.get_mut(att) {
                 Some(Some(ColorPlane::Rgba32F(floats))) => {
-                    for q in 0..batch.quads {
-                        let ql = q & QUAD_MASK;
-                        let lane0 = ql * 4;
-                        let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
-                        if m == 0 {
-                            continue;
-                        }
-                        let px0 = batch.qx[ql];
-                        let py0 = batch.qy[ql];
-                        let rs = batch.outs[i][0].0[ql].to_f32s();
-                        let gs = batch.outs[i][1].0[ql].to_f32s();
-                        let bs = batch.outs[i][2].0[ql].to_f32s();
-                        let as_ = batch.outs[i][3].0[ql].to_f32s();
-                        if m == 0xF
-                            && px0 >= 0
-                            && py0 >= 0
-                            && px0 + 1 < width as i32
-                            && py0 + 1 < height as i32
-                        {
-                            let top = (py0 as usize * width + px0 as usize) * 4;
-                            let bot = ((py0 as usize + 1) * width + px0 as usize) * 4;
-                            if let Some(dst) = floats.get_mut(top..top + 8) {
-                                dst[0] = rs[0];
-                                dst[1] = gs[0];
-                                dst[2] = bs[0];
-                                dst[3] = as_[0];
-                                dst[4] = rs[1];
-                                dst[5] = gs[1];
-                                dst[6] = bs[1];
-                                dst[7] = as_[1];
-                            }
-                            if let Some(dst) = floats.get_mut(bot..bot + 8) {
-                                dst[0] = rs[2];
-                                dst[1] = gs[2];
-                                dst[2] = bs[2];
-                                dst[3] = as_[2];
-                                dst[4] = rs[3];
-                                dst[5] = gs[3];
-                                dst[6] = bs[3];
-                                dst[7] = as_[3];
-                            }
-                            continue;
-                        }
-                        while m != 0 {
-                            let li = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let px = px0 + (li as i32 & 1);
-                            let py = py0 + (li as i32 >> 1);
-                            if px < 0 || py < 0 {
-                                continue;
-                            }
-                            let idx = py as usize * width + px as usize;
-                            let base = idx * 4;
-                            if let Some(dst) = floats.get_mut(base..base + 4) {
-                                dst[0] = rs[li];
-                                dst[1] = gs[li];
-                                dst[2] = bs[li];
-                                dst[3] = as_[li];
-                            }
-                        }
-                    }
+                    MRT_RGBA32F_LOOP[variant](
+                        batch,
+                        i,
+                        alive_bits,
+                        early,
+                        floats.as_mut_slice(),
+                        width,
+                        height,
+                    );
                 }
                 Some(Some(ColorPlane::Rgba8(px))) if !px.srgb => {
-                    let bytes = &mut px.bytes;
-                    for q in 0..batch.quads {
-                        let ql = q & QUAD_MASK;
-                        let lane0 = ql * 4;
-                        let mut m = ((alive_bits >> lane0) & 0xF) & ((early >> lane0) & 0xF);
-                        if m == 0 {
-                            continue;
-                        }
-                        let px0 = batch.qx[ql];
-                        let py0 = batch.qy[ql];
-                        let packed = pack_rgba8_quad(
-                            batch.outs[i][0].0[ql],
-                            batch.outs[i][1].0[ql],
-                            batch.outs[i][2].0[ql],
-                            batch.outs[i][3].0[ql],
-                        );
-                        if m == 0xF
-                            && px0 >= 0
-                            && py0 >= 0
-                            && px0 + 1 < width as i32
-                            && py0 + 1 < height as i32
-                        {
-                            let top = (py0 as usize * width + px0 as usize) * 4;
-                            let bot = ((py0 as usize + 1) * width + px0 as usize) * 4;
-                            if let Some(dst) = bytes.get_mut(top..top + 8) {
-                                dst[0..4].copy_from_slice(&packed[0]);
-                                dst[4..8].copy_from_slice(&packed[1]);
-                            }
-                            if let Some(dst) = bytes.get_mut(bot..bot + 8) {
-                                dst[0..4].copy_from_slice(&packed[2]);
-                                dst[4..8].copy_from_slice(&packed[3]);
-                            }
-                            continue;
-                        }
-                        while m != 0 {
-                            let li = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let px = px0 + (li as i32 & 1);
-                            let py = py0 + (li as i32 >> 1);
-                            if px < 0 || py < 0 {
-                                continue;
-                            }
-                            let idx = py as usize * width + px as usize;
-                            let base = idx * 4;
-                            if let Some(dst) = bytes.get_mut(base..base + 4) {
-                                dst.copy_from_slice(&packed[li]);
-                            }
-                        }
-                    }
+                    MRT_RGBA8_LOOP[variant](
+                        batch,
+                        i,
+                        alive_bits,
+                        early,
+                        &mut px.bytes,
+                        width,
+                        height,
+                    );
                 }
                 _ => {}
             }
@@ -14039,6 +14733,7 @@ impl<'a> Raster<'a> {
             return false;
         }
         let width = target.width as usize;
+        let height = target.height as usize;
         let Some(depth_buf) = target.depth.as_mut() else {
             return false;
         };
@@ -14062,106 +14757,90 @@ impl<'a> Raster<'a> {
             }
             let px0 = batch.qx[ql];
             let py0 = batch.qy[ql];
-            let px0u = px0 as usize;
-            let row0 = (py0 as usize) * width;
-            let row1 = row0 + width;
-            let base = row0 + px0u;
-            let (i0, i1, i2, i3) = if m == 0xF {
-                (base, base + 1, row1 + px0u, row1 + px0u + 1)
-            } else {
-                (
-                    if m & 1 != 0 { base } else { 0 },
-                    if m & 2 != 0 { base + 1 } else { 0 },
-                    if m & 4 != 0 { row1 + px0u } else { 0 },
-                    if m & 8 != 0 { row1 + px0u + 1 } else { 0 },
-                )
-            };
-            let cur = Lane4::from_f32s(depth_buf[i0], depth_buf[i1], depth_buf[i2], depth_buf[i3]);
-            let zs = sanitize_depth_lane(batch.depth[ql]);
-            let written = frag_depth_quad(batch, ql);
-            let z = resolve_frag_depth_lane(written, zs);
-            let cmp = if lequal { z.le(cur) } else { z.lt(cur) };
-            let pass = m & cmp.bitmask();
-            if pass == 0 {
+            let in_bounds =
+                px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
+            if m != 0xF || !in_bounds || !full_mask {
+                FRAG_DEPTH_GENERAL[usize::from(lequal)](
+                    batch,
+                    alive_bits,
+                    q,
+                    depth_buf,
+                    &mut px.bytes,
+                    width,
+                    write_depth,
+                    full_mask,
+                    keep,
+                    alpha_or,
+                );
                 continue;
             }
-            let idxs = [i0, i1, i2, i3];
-            if write_depth {
-                let zf = z.to_f32s();
-                if pass == 0xF {
-                    if let Some(dst) = depth_buf.get_mut(i0..i0 + 2) {
-                        dst.copy_from_slice(&zf[0..2]);
+            {
+                let base = py0 as usize * width + px0 as usize;
+                let cur = match (
+                    depth_buf
+                        .get(base..base + 2)
+                        .and_then(|s| <&[f32; 2]>::try_from(s).ok()),
+                    depth_buf
+                        .get(base + width..base + width + 2)
+                        .and_then(|s| <&[f32; 2]>::try_from(s).ok()),
+                ) {
+                    (Some(d0), Some(d1)) => Lane4::from_f32s(d0[0], d0[1], d1[0], d1[1]),
+                    _ => continue,
+                };
+                let zs = sanitize_depth_lane(batch.depth[ql]);
+                let written = frag_depth_quad(batch, ql);
+                let z = resolve_frag_depth_lane(written, zs);
+                let cmp = if lequal { z.le(cur) } else { z.lt(cur) };
+                let pass = cmp.bitmask() & 0xF;
+                if pass == 0 {
+                    continue;
+                }
+                if write_depth {
+                    let zf = z.to_f32s();
+                    if pass == 0xF {
+                        store_depth_row2(depth_buf, base, zf[0], zf[1]);
+                        store_depth_row2(depth_buf, base + width, zf[2], zf[3]);
                     } else {
-                        depth_buf[i0] = zf[0];
-                        depth_buf[i1] = zf[1];
-                    }
-                    if let Some(dst) = depth_buf.get_mut(i2..i2 + 2) {
-                        dst.copy_from_slice(&zf[2..4]);
-                    } else {
-                        depth_buf[i2] = zf[2];
-                        depth_buf[i3] = zf[3];
-                    }
-                } else {
-                    let mut dm = pass;
-                    while dm != 0 {
-                        let li = dm.trailing_zeros() as usize;
-                        dm &= dm - 1;
-                        depth_buf[idxs[li & 3]] = zf[li & 3];
+                        let mut dm = pass;
+                        while dm != 0 {
+                            let li = dm.trailing_zeros() as usize;
+                            dm &= dm - 1;
+                            let idx = base + (li >> 1) * width + (li & 1);
+                            depth_buf[idx] = zf[li & 3];
+                        }
                     }
                 }
-            }
-            let w = pack_rgba8_quad_or_words(
-                batch.outs[0][0].0[ql],
-                batch.outs[0][1].0[ql],
-                batch.outs[0][2].0[ql],
-                batch.outs[0][3].0[ql],
-                alpha_or,
-            );
-            if full_mask {
+                let w = pack_rgba8_quad_or_words(
+                    batch.outs[0][0].0[ql],
+                    batch.outs[0][1].0[ql],
+                    batch.outs[0][2].0[ql],
+                    batch.outs[0][3].0[ql],
+                    alpha_or,
+                );
                 if pass == 0xF {
                     let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
                     let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
-                    let base0 = i0 * 4;
+                    let base0 = base * 4;
                     if let Some(dst) = px.bytes.get_mut(base0..base0 + 8) {
                         dst.copy_from_slice(&top.to_le_bytes());
-                    } else {
-                        for li in 0..2 {
-                            let base = idxs[li] * 4;
-                            if let Some(dst) = px.bytes.get_mut(base..base + 4) {
-                                dst.copy_from_slice(&w[li].to_le_bytes());
-                            }
-                        }
                     }
-                    let base2 = i2 * 4;
+                    let base2 = (base + width) * 4;
                     if let Some(dst) = px.bytes.get_mut(base2..base2 + 8) {
                         dst.copy_from_slice(&bot.to_le_bytes());
-                    } else {
-                        for li in 2..4 {
-                            let base = idxs[li] * 4;
-                            if let Some(dst) = px.bytes.get_mut(base..base + 4) {
-                                dst.copy_from_slice(&w[li].to_le_bytes());
-                            }
-                        }
                     }
                 } else {
                     let mut cm = pass;
                     while cm != 0 {
                         let li = cm.trailing_zeros() as usize;
                         cm &= cm - 1;
-                        let base = idxs[li & 3] * 4;
+                        let idx = base + (li >> 1) * width + (li & 1);
+                        let base = idx * 4;
                         if let Some(dst) = px.bytes.get_mut(base..base + 4) {
                             dst.copy_from_slice(&w[li & 3].to_le_bytes());
                         }
                     }
                 }
-            } else {
-                let mut cm = pass;
-                while cm != 0 {
-                    let li = cm.trailing_zeros() as usize;
-                    cm &= cm - 1;
-                    let px_word = w[li & 3].to_le_bytes();
-                    write_rgba8_px_masked(&mut px.bytes, idxs[li & 3], px_word, keep);
-                }
+                continue;
             }
         }
         true
@@ -16721,6 +17400,121 @@ void main() { gl_FragColor = vec4(gl_PointCoord, 0.0, 1.0); }"#,
         let depth = fast.depth.as_ref().expect("depth attachment");
         assert!((depth[12 * w as usize + 2] - 0.125).abs() < 1e-6);
         assert!((depth[10 * w as usize + 10] - 0.25).abs() < 1e-6);
+    }
+
+    /// Fast opaque MRT (`Rgba8` + `Rgba32F` + depth) matches the generic per-pixel path
+    /// bit-exact, and blend, masked color, and stencil states stay on the generic path.
+    #[test]
+    fn mrt_opaque_flush_matches_generic_and_bypasses_negative_controls() {
+        const VS2: &str = "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }";
+        let fs = "#version 300 es\nprecision highp float;\nout vec4 a;\nout vec4 b;\n\
+             void main() { a = vec4(0.8, 0.4, 0.2, 1.0); b = vec4(0.25, 0.5, 0.75, 1.0); }";
+        let prog = program2(VS2, fs);
+        let (w, h) = (9u32, 7u32);
+        let make = || {
+            let mut t = target(w, h);
+            t.colors[0] = Some(ColorPlane::new_rgba8(w, h));
+            t.colors[1] = Some(ColorPlane::new_rgba32f(w, h));
+            t
+        };
+        let mut base = state(w, h);
+        base.depth = depth_state();
+        base.draw_buffers = [Some(0), Some(1), None, None];
+        let render = |state: &DrawState| {
+            let mut t = make();
+            draw(
+                PrimitiveMode::Triangles,
+                &fullscreen(-0.25),
+                &prog,
+                state,
+                &mut t,
+            );
+            t
+        };
+        let assert_same = |a: &RenderTarget, b: &RenderTarget, label: &str| {
+            assert_eq!(
+                a.primary_rgba8(),
+                b.primary_rgba8(),
+                "{label}: attachment 0"
+            );
+            assert_eq!(a.depth, b.depth, "{label}: depth");
+            for att in 0..2 {
+                match (a.colors[att].as_ref(), b.colors[att].as_ref()) {
+                    (Some(ColorPlane::Rgba8(x)), Some(ColorPlane::Rgba8(y))) => {
+                        assert_eq!(x.bytes, y.bytes, "{label}: rgba8 attachment {att}");
+                    }
+                    (Some(ColorPlane::Rgba32F(x)), Some(ColorPlane::Rgba32F(y))) => {
+                        assert_eq!(x.len(), y.len(), "{label}: float length {att}");
+                        for (i, (u, v)) in x.iter().zip(y.iter()).enumerate() {
+                            assert_eq!(u.to_bits(), v.to_bits(), "{label}: float {att} lane {i}");
+                        }
+                    }
+                    _ => panic!("{label}: attachment {att} format mismatch"),
+                }
+            }
+        };
+
+        let fast = render(&base);
+        let reference = render(&generic_state(base));
+        assert_same(&fast, &reference, "opaque mrt");
+
+        // Blend enabled: one-one onto a zero clear equals the source, but must not take the
+        // opaque fast path; compare with the generic reference.
+        let mut blend = base;
+        blend.blend = BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::One,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            eq_rgb: BlendEquation::Add,
+            eq_alpha: BlendEquation::Add,
+            ..BlendState::default()
+        };
+        let blended = render(&blend);
+        assert_same(&blended, &fast, "blend control");
+        assert_same(&blended, &render(&generic_state(blend)), "blend reference");
+
+        // Partial color mask: the masked green channel must stay clear on both planes.
+        let mut masked = base;
+        masked.color_mask = [true, false, true, true];
+        let masked_out = render(&masked);
+        let rgba = masked_out.primary_rgba8().expect("rgba8 plane");
+        assert_eq!(rgba[0..4], [204, 0, 51, 255], "masked rgba8 pixel");
+        let floats = match masked_out.colors[1].as_ref().expect("float plane") {
+            ColorPlane::Rgba32F(v) => v,
+            _ => panic!("expected Rgba32F"),
+        };
+        assert_eq!(&floats[0..4], &[0.25, 0.0, 0.75, 1.0], "masked float pixel");
+        assert_same(
+            &masked_out,
+            &render(&generic_state(masked)),
+            "mask reference",
+        );
+
+        // Stencil test `Never`: the draw must write neither color nor depth.
+        let never = StencilFace {
+            func: CompareFunc::Never,
+            ..StencilFace::default()
+        };
+        let mut stencilled = base;
+        stencilled.stencil = StencilState {
+            enabled: true,
+            front: never,
+            back: never,
+        };
+        let stencil_out = render(&stencilled);
+        assert_eq!(
+            stencil_out.primary_rgba8().expect("rgba8"),
+            &[0u8; 9 * 7 * 4]
+        );
+        assert!(stencil_out
+            .depth
+            .as_ref()
+            .expect("depth")
+            .iter()
+            .all(|&z| z == 1.0));
     }
 
     /// MRT color outputs and `gl_FragDepth` share one batch without aliasing each other.
