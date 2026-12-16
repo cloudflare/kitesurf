@@ -7,6 +7,7 @@
 //! fusion, draw-invariant hoisting plus reciprocal division, masked-store sinking, vector-run
 //! coalescing, linear-scan register allocation, then bounds/mask-depth verification.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -791,7 +792,6 @@ macro_rules! op_writes {
 
 /// Where `for_each_scalar_read_mut` sends each scalar operand it visits.
 enum ScalarReadMap<'a> {
-    Alias(&'a AliasTable),
     Regs(&'a RegMap<u16>),
     Custom(&'a mut dyn FnMut(&mut u16)),
 }
@@ -810,7 +810,6 @@ impl<'a> ScalarReadState<'a> {
     #[inline(always)]
     fn map(&mut self, r: &mut u16) {
         let mapped = match &mut self.map {
-            ScalarReadMap::Alias(alias) => alias.get(*r),
             ScalarReadMap::Regs(regs) => regs.get(*r),
             ScalarReadMap::Custom(f) => {
                 (**f)(r);
@@ -899,6 +898,18 @@ impl Op {
                 | Op::ReturnVec4 { .. }
         ) || self.is_control()
             || self.is_sampler()
+    }
+
+    /// Root ops that also write a register, so liveness can test a writer without a control-flow
+    /// scan: every other root op reports `writes_any == false` and seeds on that path already.
+    fn is_writing_root(&self) -> bool {
+        matches!(
+            self,
+            Op::StoreRegIndexed { .. }
+                | Op::ExitIf { .. }
+                | Op::ExitIfCmp { .. }
+                | Op::EndIfExit { .. }
+        ) || self.is_sampler()
     }
 
     /// True when this op reads a register in `base..base + len`.
@@ -1091,6 +1102,26 @@ impl Op {
             };
         }
         op_writes!(self, one, range);
+    }
+
+    /// Appends every register this op writes to `out` and reports whether it has a write operand
+    /// at all, matching `writes_any` without a second op match.
+    fn collect_writes_flagged(&self, out: &mut Vec<u16>) -> bool {
+        let mut wrote = 0u32;
+        macro_rules! one {
+            ($r:expr) => {{
+                wrote += 1;
+                out.push($r);
+            }};
+        }
+        macro_rules! range {
+            ($b:expr, $n:expr) => {{
+                wrote += 1;
+                push_span(out, $b, $n);
+            }};
+        }
+        op_writes!(self, one, range);
+        wrote != 0
     }
 
     /// Records every read/write site of this op in the adjacency fill pass.
@@ -1985,36 +2016,6 @@ impl Op {
         }
     }
 
-    /// The one contiguous range this op writes, when it writes exactly one.
-    fn write_range(&self) -> Option<(u16, u16)> {
-        match *self {
-            Op::Dot3 { dst, .. } => Some((dst, 1)),
-            Op::ReduceDot3 { dst, .. } => Some((dst, 1)),
-            Op::MaskedClearIf { dst, .. } => Some((dst, 1)),
-            Op::BitUn { dst, .. } => Some((dst, 1)),
-            Op::BitfieldExtract { dst, .. } => Some((dst, 1)),
-            Op::BitfieldInsert { dst, .. } => Some((dst, 1)),
-            Op::ArgDot3 { dst, .. } => Some((dst, 3)),
-            Op::Cross3 { dst, .. } | Op::Norm3 { dst, .. } => Some((dst, 3)),
-            Op::Reflect3 { dst, .. } => Some((dst, 3)),
-            Op::Smoothstep { dst, count, .. } => Some((dst, u16::from(count))),
-            Op::VecMov { count, dst, .. }
-            | Op::VecLoadInput { count, dst, .. }
-            | Op::VecMaskedMov { count, dst, .. }
-            | Op::VecUn { count, dst, .. }
-            | Op::VecBinS { count, dst, .. }
-            | Op::VecBin { count, dst, .. }
-            | Op::VecFmaddS { count, dst, .. }
-            | Op::VecMaskedFmaddS { count, dst, .. }
-            | Op::VecFmsubS { count, dst, .. }
-            | Op::VecFmadd { count, dst, .. }
-            | Op::VecSelect { count, dst, .. }
-            | Op::VecMixS { count, dst, .. }
-            | Op::VecClampS { count, dst, .. } => Some((dst, u16::from(count))),
-            _ => None,
-        }
-    }
-
     /// Visits each multi-register operand that is only read, as `(&mut base, len)`.
     fn for_each_read_range_mut(&mut self, mut f: impl FnMut(&mut u16, usize)) {
         self.visit_read_ranges_mut(&mut f);
@@ -2521,6 +2522,42 @@ fn fill_jump_targets(ops: &[Op], targets: &mut Vec<bool>) {
     }
 }
 
+/// Marks jump targets in `targets` and control ops in `control`, sizing each table lazily so a
+/// branch-free stream fills neither. Returns whether each table holds any entries.
+fn scan_targets_and_control(
+    ops: &[Op],
+    targets: &mut Vec<bool>,
+    control: &mut Vec<bool>,
+) -> (bool, bool) {
+    targets.clear();
+    control.clear();
+    let mut has_targets = false;
+    let mut has_control = false;
+    for (i, op) in ops.iter().enumerate() {
+        if let Some(t) = op.jump_target() {
+            if !has_targets {
+                targets.resize(ops.len() + 1, false);
+                has_targets = true;
+            }
+            if let Some(slot) = targets.get_mut(t as usize) {
+                *slot = true;
+            }
+            if !has_control {
+                control.resize(ops.len(), false);
+                has_control = true;
+            }
+            control[i] = true;
+        } else if matches!(op, Op::MaskPop | Op::ReturnVec4 { .. }) {
+            if !has_control {
+                control.resize(ops.len(), false);
+                has_control = true;
+            }
+            control[i] = true;
+        }
+    }
+    (has_targets, has_control)
+}
+
 fn remap_targets(ops: &mut [Op], remap: &[u32]) {
     for op in ops {
         op.remap_target(remap);
@@ -2588,6 +2625,10 @@ struct RegRefs {
     writes: Adjacency,
     /// Whether each op writes any register, in range or not.
     writes_any: Vec<bool>,
+    /// Flattened per-op write registers and their start offsets, reused by `liveness` so the
+    /// write index fills from one op match instead of two.
+    write_flat: Vec<u16>,
+    write_starts: Vec<u32>,
     /// Reused liveness scratch: live registers, kept ops, and the work queue.
     live: Vec<bool>,
     keep: Vec<bool>,
@@ -2914,6 +2955,251 @@ fn contiguous_alias(alias: &AliasTable, base: u16, len: usize) -> Option<u16> {
     first
 }
 
+/// Maps one scalar read register through `alias`, reporting whether it changed.
+#[inline]
+fn alias_scalar(alias: &AliasTable, r: &mut u16) -> bool {
+    if let Some(src) = alias.get(*r) {
+        *r = src;
+        true
+    } else {
+        false
+    }
+}
+
+/// Maps one contiguous read range through `alias`, refusing a result that starts inside the op's
+/// own written range `write`.
+#[inline]
+fn alias_range(alias: &AliasTable, base: &mut u16, len: usize, write: Option<u16>) -> bool {
+    let Some(mapped) = contiguous_alias(alias, *base, len) else { return false };
+    if mapped == *base {
+        return false;
+    }
+    let disjoint = match write {
+        Some(dst) => {
+            u32::from(mapped) >= u32::from(dst)
+                || u32::from(mapped) + len as u32 <= u32::from(dst)
+        }
+        None => true,
+    };
+    if disjoint {
+        *base = mapped;
+        true
+    } else {
+        false
+    }
+}
+
+impl Op {
+    /// Rewrites this op's scalar and contiguous-range reads through `alias`, matching the two
+    /// visitor passes `propagate_copies` runs in sequence without dispatching twice.
+    #[inline(never)]
+    fn propagate_alias_reads(&mut self, alias: &AliasTable) -> bool {
+        let mut changed = false;
+        match self {
+            Op::StoreOutput { src, .. }
+            | Op::Mov { src, .. }
+            | Op::Neg { src, .. }
+            | Op::Not { src, .. }
+            | Op::Sin { src, .. }
+            | Op::Cos { src, .. }
+            | Op::SinCos { src, .. }
+            | Op::Tan { src, .. }
+            | Op::Asin { src, .. }
+            | Op::Acos { src, .. }
+            | Op::Atan { src, .. }
+            | Op::Sinh { src, .. }
+            | Op::Cosh { src, .. }
+            | Op::Tanh { src, .. }
+            | Op::Sqrt { src, .. }
+            | Op::Rsqrt { src, .. }
+            | Op::Abs { src, .. }
+            | Op::Floor { src, .. }
+            | Op::Fract { src, .. }
+            | Op::Exp { src, .. }
+            | Op::Exp2 { src, .. }
+            | Op::Log { src, .. }
+            | Op::Log2 { src, .. }
+            | Op::Sign { src, .. }
+            | Op::Trunc { src, .. }
+            | Op::Ceil { src, .. }
+            | Op::Round { src, .. }
+            | Op::DfDx { src, .. }
+            | Op::DfDy { src, .. }
+            | Op::Fwidth { src, .. }
+            | Op::MaskedMov { src, .. }
+            | Op::BitCast { src, .. }
+            | Op::BitUn { src, .. }
+            | Op::TextureSize2D { lod: src, .. }
+            | Op::TextureSize3D { lod: src, .. }
+            | Op::LoopPush { cond: src, .. }
+            | Op::MaskPush { cond: src, .. }
+            | Op::LoadUniformIndexed { idx: src, .. }
+            | Op::LoadRegIndexed { idx: src, .. }
+            | Op::ExitIf { cond: src, .. }
+            | Op::MaskedClearIf { cond: src, .. } => {
+                changed |= alias_scalar(alias, src);
+            }
+            Op::Add { a, b, .. }
+            | Op::Sub { a, b, .. }
+            | Op::Mul { a, b, .. }
+            | Op::Div { a, b, .. }
+            | Op::Mod { a, b, .. }
+            | Op::FloorMod { a, b, .. }
+            | Op::BitBin { a, b, .. }
+            | Op::Lt { a, b, .. }
+            | Op::Le { a, b, .. }
+            | Op::Gt { a, b, .. }
+            | Op::Ge { a, b, .. }
+            | Op::Eq { a, b, .. }
+            | Op::Ne { a, b, .. }
+            | Op::And { a, b, .. }
+            | Op::Or { a, b, .. }
+            | Op::Min { a, b, .. }
+            | Op::Max { a, b, .. }
+            | Op::Pow { a, b, .. }
+            | Op::Atan2 { y: a, x: b, .. }
+            | Op::MaskedAdd { a, b, .. }
+            | Op::MaskedSub { a, b, .. }
+            | Op::MaskedMul { a, b, .. }
+            | Op::LoopLt { a, b, .. }
+            | Op::IfCmp { a, b, .. }
+            | Op::ExitIfCmp { a, b, .. }
+            | Op::Step { edge: a, x: b, .. }
+            | Op::Sample2D { u: a, v: b, .. }
+            | Op::StoreRegIndexed { idx: a, src: b, .. } => {
+                changed |= alias_scalar(alias, a);
+                changed |= alias_scalar(alias, b);
+            }
+            Op::MulAdd { a, b, c, .. }
+            | Op::MaskedMulAdd { a, b, c, .. }
+            | Op::Clamp { x: a, lo: b, hi: c, .. }
+            | Op::LoopLtAnd { a, b, flag: c, .. }
+            | Op::Select { cond: a, t: b, f: c, .. }
+            | Op::Sample2DLod { u: a, v: b, lod: c, .. }
+            | Op::SampleCube { x: a, y: b, z: c, .. }
+            | Op::TexelFetch2D { x: a, y: b, lod: c, .. }
+            | Op::Sample2DShadow { u: a, v: b, ref_z: c, .. }
+            | Op::Sample2DArray { u: a, v: b, layer: c, .. }
+            | Op::Sample3D { u: a, v: b, w: c, .. }
+            | Op::BitfieldExtract { val: a, offset: b, bits: c, .. } => {
+                changed |= alias_scalar(alias, a);
+                changed |= alias_scalar(alias, b);
+                changed |= alias_scalar(alias, c);
+            }
+            Op::BitfieldInsert { base, insert, offset, bits, .. } => {
+                changed |= alias_scalar(alias, base);
+                changed |= alias_scalar(alias, insert);
+                changed |= alias_scalar(alias, offset);
+                changed |= alias_scalar(alias, bits);
+            }
+            Op::Dot3 { dst, a, b, .. } | Op::Cross3 { dst, a, b, .. } => {
+                changed |= alias_range(alias, a, 3, Some(*dst));
+                changed |= alias_range(alias, b, 3, Some(*dst));
+            }
+            Op::ArgDot3 { dst, dir, base, count, score, .. } => {
+                if *score != u16::MAX {
+                    changed |= alias_scalar(alias, score);
+                }
+                let write = Some(*dst);
+                changed |= alias_range(alias, dir, 3, write);
+                changed |= alias_range(alias, base, 3 * usize::from(*count), write);
+            }
+            Op::ReduceDot3 { dst, dir, base, count, .. } => {
+                let write = Some(*dst);
+                changed |= alias_range(alias, dir, 3, write);
+                changed |= alias_range(alias, base, 3 * usize::from(*count), write);
+            }
+            Op::Norm3 { dst, src } => {
+                changed |= alias_range(alias, src, 3, Some(*dst));
+            }
+            Op::Reflect3 { dst, i, n } => {
+                let write = Some(*dst);
+                changed |= alias_range(alias, i, 3, write);
+                changed |= alias_range(alias, n, 3, write);
+            }
+            Op::Smoothstep { dst, x, e0, e1, count, flags, .. } => {
+                let n = usize::from(*count);
+                let write = Some(*dst);
+                for (r, bit) in [(&mut *x, 0b100u8), (&mut *e0, 0b1), (&mut *e1, 0b10)] {
+                    if *flags & bit != 0 {
+                        changed |= alias_scalar(alias, r);
+                    }
+                }
+                for (base, bit) in [(&mut *x, 0b100u8), (&mut *e0, 0b1), (&mut *e1, 0b10)] {
+                    let len = if *flags & bit != 0 { 1 } else { n };
+                    changed |= alias_range(alias, base, len, write);
+                }
+            }
+            Op::VecMov { count, dst, src, .. }
+            | Op::VecMaskedMov { count, dst, src, .. }
+            | Op::VecUn { count, dst, src, .. } => {
+                changed |= alias_range(alias, src, usize::from(*count), Some(*dst));
+            }
+            Op::VecBinS { count, dst, a, s, .. } => {
+                changed |= alias_scalar(alias, s);
+                changed |= alias_range(alias, a, usize::from(*count), Some(*dst));
+            }
+            Op::VecBin { count, dst, a, b, .. } => {
+                let n = usize::from(*count);
+                let write = Some(*dst);
+                changed |= alias_range(alias, a, n, write);
+                changed |= alias_range(alias, b, n, write);
+            }
+            Op::VecFmaddS { count, dst, a, s, c, .. }
+            | Op::VecMaskedFmaddS { count, dst, a, s, c, .. }
+            | Op::VecFmsubS { count, dst, a, s, c, .. } => {
+                changed |= alias_scalar(alias, s);
+                let n = usize::from(*count);
+                let write = Some(*dst);
+                changed |= alias_range(alias, a, n, write);
+                changed |= alias_range(alias, c, n, write);
+            }
+            Op::VecFmadd { count, dst, a, b, c } => {
+                let n = usize::from(*count);
+                let write = Some(*dst);
+                changed |= alias_range(alias, a, n, write);
+                changed |= alias_range(alias, b, n, write);
+                changed |= alias_range(alias, c, n, write);
+            }
+            Op::VecSelect { count, dst, cond, t, f: fv, .. } => {
+                changed |= alias_scalar(alias, cond);
+                let n = usize::from(*count);
+                let write = Some(*dst);
+                changed |= alias_range(alias, t, n, write);
+                changed |= alias_range(alias, fv, n, write);
+            }
+            Op::VecMixS { count, dst, a, b, t, .. } => {
+                changed |= alias_scalar(alias, t);
+                let n = usize::from(*count);
+                let write = Some(*dst);
+                changed |= alias_range(alias, a, n, write);
+                changed |= alias_range(alias, b, n, write);
+            }
+            Op::VecClampS { count, dst, src, lo, hi, .. } => {
+                changed |= alias_scalar(alias, lo);
+                changed |= alias_scalar(alias, hi);
+                changed |= alias_range(alias, src, usize::from(*count), Some(*dst));
+            }
+            Op::VecStoreOutput { count, src, .. } => {
+                changed |= alias_range(alias, src, usize::from(*count), None);
+            }
+            Op::ReturnVec4 { src } => {
+                changed |= alias_range(alias, src, 4, None);
+            }
+            Op::SampleCubeLod { dir, lod, .. }
+            | Op::Sample2DArrayLod { uvl: dir, lod, .. }
+            | Op::Sample3DLod { uvw: dir, lod, .. }
+            | Op::TexelFetch2DArray { xyl: dir, lod, .. }
+            | Op::TexelFetch3D { xyz: dir, lod, .. } => {
+                changed |= alias_scalar(alias, lod);
+                changed |= alias_range(alias, dir, 3, None);
+            }
+            _ => {}
+        }
+        changed
+    }
+}
+
 /// Replaces reads of `dst` with `src` for `Mov { dst, src }` within each basic block, tracking
 /// aliases until either side is overwritten. Range reads follow the chain only while their lanes
 /// stay contiguous and never resolve below the op's own destination range, and dead-op elimination
@@ -2921,47 +3207,24 @@ fn contiguous_alias(alias: &AliasTable, base: u16, len: usize) -> Option<u16> {
 #[inline(never)]
 fn propagate_copies(ops: &mut [Op], scratch: &mut Scratch) -> bool {
     // Only a `Mov`/`VecMov` can seed the alias table; without one no read is ever rewritten.
-    let Scratch { alias, targets, .. } = scratch;
+    let Scratch { alias, targets, control, .. } = scratch;
     if !ops.iter().any(|op| matches!(op, Op::Mov { .. } | Op::VecMov { .. })) {
         return false;
     }
-    fill_jump_targets(ops, targets);
+    let (has_targets, has_control) = scan_targets_and_control(ops, targets, control);
     alias.reset();
     let mut any = false;
     let mut changed = false;
 
     for (i, op) in ops.iter_mut().enumerate() {
-        if targets[i] {
+        if has_targets && targets[i] {
             alias.clear();
             any = false;
         }
         if any {
-            {
-                let mut state = ScalarReadState::new(ScalarReadMap::Alias(&*alias));
-                changed |= op.for_each_scalar_read_mut(&mut state);
-            }
-            let write = op.write_range();
-            op.for_each_read_range_mut(|base, len| {
-                let Some(mapped) = contiguous_alias(alias, *base, len) else { return };
-                if mapped == *base {
-                    return;
-                }
-                // A range that starts inside the destination would read lanes this op already
-                // wrote, which the copy chain describes only before the op runs.
-                let disjoint = match write {
-                    Some((dst, _)) => {
-                        u32::from(mapped) >= u32::from(dst)
-                            || u32::from(mapped) + len as u32 <= u32::from(dst)
-                    }
-                    None => true,
-                };
-                if disjoint {
-                    *base = mapped;
-                    changed = true;
-                }
-            });
+            changed |= op.propagate_alias_reads(&*alias);
         }
-        if op.is_control() {
+        if has_control && control[i] {
             alias.clear();
             any = false;
             continue;
@@ -4271,15 +4534,63 @@ pub fn live_registers(ops: &[Op], num_regs: usize) -> Vec<bool> {
 /// Fills `refs.live` with every register a surviving op reads and `refs.keep` with every op that
 /// survives, reusing the buffers across calls.
 fn liveness(ops: &[Op], num_regs: usize, refs: &mut RegRefs) {
-    refs.rebuild_writes(ops, num_regs);
-    let RegRefs { writes, writes_any, live, keep, queue, .. } = refs;
+    let RegRefs {
+        writes,
+        writes_any,
+        write_flat,
+        write_starts,
+        live,
+        keep,
+        queue,
+        ..
+    } = refs;
+    writes_any.clear();
+    writes_any.resize(ops.len(), false);
+    writes.off.clear();
+    writes.off.resize(num_regs + 1, 0);
+    write_flat.clear();
+    write_starts.clear();
+    write_starts.push(0);
+    {
+        let counts = &mut writes.off[1..];
+        for (i, op) in ops.iter().enumerate() {
+            let start = write_flat.len();
+            writes_any[i] = op.collect_writes_flagged(write_flat);
+            for &r in &write_flat[start..] {
+                bump_reg(counts, r);
+            }
+            write_starts.push(write_flat.len() as u32);
+        }
+    }
+    for i in 0..num_regs {
+        writes.off[i + 1] += writes.off[i];
+    }
+    let total = writes.off.get(num_regs).copied().unwrap_or(0) as usize;
+    writes.idx.clear();
+    writes.idx.resize(total, 0);
+    writes.cursor.clear();
+    writes.cursor.extend_from_slice(&writes.off[..num_regs]);
+    {
+        let cursor = &mut writes.cursor;
+        let idx = &mut writes.idx;
+        for i in 0..ops.len() {
+            let start = write_starts[i] as usize;
+            let end = write_starts[i + 1] as usize;
+            for &r in &write_flat[start..end] {
+                if let Some(slot) = cursor.get_mut(r as usize) {
+                    idx[*slot as usize] = i as u32;
+                    *slot += 1;
+                }
+            }
+        }
+    }
     live.clear();
     live.resize(num_regs, false);
     keep.clear();
     keep.resize(ops.len(), false);
     queue.clear();
     for i in 0..ops.len() {
-        if ops[i].is_root() || !writes_any[i] {
+        if !writes_any[i] || ops[i].is_writing_root() {
             mark_op_live(i, ops, live, keep, queue);
         }
     }
@@ -4757,48 +5068,66 @@ fn bump_writes(op: &Op, ver: &mut [u32]) {
     op.bump_writes_into(ver);
 }
 
+/// Bumps the write version of the contiguous `dst..dst + width` range a pure `CseKey` writes,
+/// matching `op_writes!` without re-matching the op.
+fn bump_cse_writes(dst: u16, width: u16, ver: &mut [u32]) {
+    for k in 0..width {
+        bump_reg(ver, dst.wrapping_add(k));
+    }
+}
+
 /// Replaces a pure expression that recomputes one already available in the same straight-line
 /// block with a `Mov` of the earlier result.
 #[inline(never)]
 fn eliminate_common_subexprs(ops: &mut [Op], num_regs: usize, scratch: &mut Scratch) -> bool {
-    let Scratch { ver, cse, targets, .. } = scratch;
-    fill_jump_targets(ops, targets);
+    let Scratch { ver, cse, targets, control, .. } = scratch;
+    let (has_targets, has_control) = scan_targets_and_control(ops, targets, control);
+    let check_blocks = has_targets || has_control;
     ver.clear();
     ver.resize(num_regs, 0);
     cse.clear();
     let mut changed = false;
     let mut epoch = 1u32;
     for (i, op) in ops.iter_mut().enumerate() {
-        if targets[i] || op.is_control() {
+        if check_blocks && ((has_targets && targets[i]) || (has_control && control[i])) {
             epoch += 1;
         }
         let Some((key, dst)) = CseKey::of(op) else {
             bump_writes(op, ver);
             continue;
         };
-        let prev_dst = cse
-            .get(&key)
-            .filter(|entry| entry.epoch == epoch && entry.valid(key, ver))
-            .map(|entry| entry.dst);
-        if let Some(prev_dst) = prev_dst {
-            let width = key.dst_width();
-            let safe = width == 1 || prev_dst >= dst || prev_dst.saturating_add(width) <= dst;
-            if safe {
-                *op = if width == 1 {
-                    Op::Mov { dst, src: prev_dst }
-                } else {
-                    Op::VecMov { count: width as u8, dst, src: prev_dst }
-                };
-                bump_writes(op, ver);
-                changed = true;
-                continue;
+        let width = key.dst_width();
+        match cse.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let entry = *slot.get();
+                if entry.epoch == epoch && entry.valid(key, ver) {
+                    let prev_dst = entry.dst;
+                    let safe =
+                        width == 1 || prev_dst >= dst || prev_dst.saturating_add(width) <= dst;
+                    if safe {
+                        *op = if width == 1 {
+                            Op::Mov { dst, src: prev_dst }
+                        } else {
+                            Op::VecMov { count: width as u8, dst, src: prev_dst }
+                        };
+                        bump_cse_writes(dst, width, ver);
+                        changed = true;
+                        continue;
+                    }
+                }
+                bump_cse_writes(dst, width, ver);
+                // An op that overwrites one of its own inputs leaves `dst` holding a value the
+                // key no longer describes, so it cannot stand in for a later copy of it.
+                if !key.reads_dst(dst) {
+                    *slot.get_mut() = CseEntry::new(key, dst, ver, epoch);
+                }
             }
-        }
-        bump_writes(op, ver);
-        // An op that overwrites one of its own inputs leaves `dst` holding a value the key no
-        // longer describes, so it cannot stand in for a later copy of it.
-        if !key.reads_dst(dst) {
-            cse.insert(key, CseEntry::new(key, dst, ver, epoch));
+            Entry::Vacant(slot) => {
+                bump_cse_writes(dst, width, ver);
+                if !key.reads_dst(dst) {
+                    slot.insert(CseEntry::new(key, dst, ver, epoch));
+                }
+            }
         }
     }
     changed
@@ -9439,6 +9768,7 @@ struct Scratch {
     refs: RegRefs,
     /// Index tables the final lowering passes reuse, so a shader pays no fresh allocation for them.
     targets: Vec<bool>,
+    control: Vec<bool>,
     leader: Vec<bool>,
     block_of: Vec<usize>,
     blocks: Vec<(usize, usize)>,
@@ -9921,6 +10251,42 @@ fn has_arg_dot3_seed(ops: &[Op]) -> bool {
     })
 }
 
+const CLEAN_CSE: u8 = 1;
+const CLEAN_PROP: u8 = 2;
+const CLEAN_DCE: u8 = 4;
+const CLEAN_SINGLE: u8 = 8;
+
+/// Op stream each cleanup pass last settled on, with a bit per pass known to be a no-op there, so
+/// repeated cleanup triplets over unchanged ops are skipped.
+#[derive(Default)]
+struct CleanState {
+    ops: Vec<Op>,
+    mask: u8,
+}
+
+impl CleanState {
+    /// True when every pass in `bits` is known to leave `ops` unchanged.
+    #[inline(never)]
+    fn skips(&self, bits: u8, ops: &[Op]) -> bool {
+        (self.mask & bits) == bits && self.ops.as_slice() == ops
+    }
+
+    /// Records whether the passes in `bits` settled on `ops`, clearing stale bits on a new stream.
+    #[inline(never)]
+    fn record(&mut self, bits: u8, ops: &[Op], unchanged: bool) {
+        if !unchanged {
+            self.mask = 0;
+            return;
+        }
+        if self.ops.as_slice() != ops {
+            self.ops.clear();
+            self.ops.extend_from_slice(ops);
+            self.mask = 0;
+        }
+        self.mask |= bits;
+    }
+}
+
 /// Optimizes `raw` in semantics-preserving passes and proves the result is safe for the VM.
 #[inline(never)]
 pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
@@ -9938,6 +10304,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
         id: next_shader_id(),
     };
     let mut scratch = Scratch::default();
+    let mut clean = CleanState::default();
     verify(&shader)?;
 
     // 0. Algebraic constant folding and fast-math identities over immutable draw constants.
@@ -9953,13 +10320,25 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
 
     // 1. Copy propagation and dead-op elimination.
     let n = shader.num_regs;
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+        clean.record(CLEAN_PROP | CLEAN_DCE, &shader.ops, !prop && shader.ops.len() == before);
+    }
 
     // 2. Basic-block CSE, then `Mul`+`Add` and `Sin`+`Cos` fusion.
-    eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+    if !clean.skips(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let cse = eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+        clean.record(
+            CLEAN_CSE | CLEAN_PROP | CLEAN_DCE,
+            &shader.ops,
+            !cse && !prop && shader.ops.len() == before,
+        );
+    }
     let use_count = count_reads(&shader.ops, n);
     let write_count = count_writes(&shader.ops, n);
     shader.ops = fuse_mul_add(&shader.ops, &use_count, &write_count);
@@ -9988,9 +10367,17 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
 
     // 4. CSE again over the reduced ops, then sink single-use temporaries into their stores.
     let n = shader.num_regs;
-    eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+    if !clean.skips(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let cse = eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+        clean.record(
+            CLEAN_CSE | CLEAN_PROP | CLEAN_DCE,
+            &shader.ops,
+            !cse && !prop && shader.ops.len() == before,
+        );
+    }
     shader.ops = sink_into_stores(&shader.ops, n);
 
     // 5. Tiny-if conversion, the copy chains it exposes, then control-flow fusion.
@@ -10006,13 +10393,20 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
         shader.ops = *converted;
     }
     let n = shader.num_regs;
-    for _ in 0..4 {
-        propagate_copies(&mut shader.ops, &mut scratch);
-        let changed = propagate_single_defs(&mut shader);
-        shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
-        if !changed {
-            break;
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
+        let mut settled = false;
+        for _ in 0..4 {
+            let mut changed = propagate_copies(&mut shader.ops, &mut scratch);
+            changed |= propagate_single_defs(&mut shader);
+            let before = shader.ops.len();
+            shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+            changed |= shader.ops.len() != before;
+            if !changed {
+                settled = true;
+                break;
+            }
         }
+        clean.record(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops, settled);
     }
     let mut is_zero = vec![false; n];
     for &(r, v) in &shader.const_inits {
@@ -10055,13 +10449,21 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     // the straight-line arms to CSE and the vector pass below.
     fold_constant_branches(&mut shader, &mut scratch);
     let n = shader.num_regs;
-    eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let cse = eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(
+            CLEAN_CSE | CLEAN_PROP | CLEAN_DCE,
+            &shader.ops,
+            !cse && !prop && shader.ops.len() == before,
+        );
+    }
     // Canonical constant arms let the selects a loop conversion exposed coalesce into `VecSelect`.
     canonicalize_constant_tuples(&mut shader);
     pack_select_tuples(&mut shader);
@@ -10072,26 +10474,41 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     fuse_vec_fmsub(&mut shader);
     shader.ops = eliminate_dead_stores(std::mem::take(&mut shader.ops), shader.num_regs, &mut scratch);
     let n = shader.num_regs;
-    for _ in 0..4 {
-        propagate_copies(&mut shader.ops, &mut scratch);
-        let changed = propagate_single_defs(&mut shader);
-        shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
-        if !changed {
-            break;
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
+        let mut settled = false;
+        for _ in 0..4 {
+            let mut changed = propagate_copies(&mut shader.ops, &mut scratch);
+            changed |= propagate_single_defs(&mut shader);
+            let before = shader.ops.len();
+            shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
+            changed |= shader.ops.len() != before;
+            if !changed {
+                settled = true;
+                break;
+            }
         }
+        clean.record(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops, settled);
     }
     fold_constants(&mut shader, &mut scratch);
     // Copy propagation can turn a gate's condition into a direct constant read; fold it now and
     // let CSE merge the straight-line arms it exposes.
     fold_constant_branches(&mut shader, &mut scratch);
     let n = shader.num_regs;
-    eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let cse = eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(
+            CLEAN_CSE | CLEAN_PROP | CLEAN_DCE,
+            &shader.ops,
+            !cse && !prop && shader.ops.len() == before,
+        );
+    }
     // Integer and `sqrt` exponents lower to `Mul` chains and `Sqrt`/`Rsqrt`, not `Pow`.
     reduce_const_pow(&mut shader);
 
@@ -10100,23 +10517,35 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     canonicalize_constant_tuples(&mut shader);
     eliminate_dead_setup_ops(&mut shader);
     fold_constants(&mut shader, &mut scratch);
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(CLEAN_PROP | CLEAN_DCE, &shader.ops, !prop && shader.ops.len() == before);
+    }
     // The final fold turns the inlined early-return gates into constant `MaskPush`es; dropping
     // them here exposes the arms to CSE before allocation.
     fold_constant_branches(&mut shader, &mut scratch);
     let n = shader.num_regs;
-    eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let cse = eliminate_common_subexprs(&mut shader.ops, n, &mut scratch);
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(
+            CLEAN_CSE | CLEAN_PROP | CLEAN_DCE,
+            &shader.ops,
+            !cse && !prop && shader.ops.len() == before,
+        );
+    }
     // Fuse directional-search reductions and pack constant vector initializers before allocation.
     // Packing needs an adjacent `Mov` pair, the only shape it can rewrite.
     if has_adjacent_movs(&shader.ops) {
@@ -10128,11 +10557,15 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     }
     // `fuse` leaves dead copies (e.g. `Mov { dst: bestDot, src: p.y }`) between a seed `VecMov`
     // and its `ArgDot3`; dropping them lets `self_seed_arg_dot3` see the pair adjacent.
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_DCE, &shader.ops) {
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(CLEAN_DCE, &shader.ops, shader.ops.len() == before);
+    }
     if has_arg_dot3_seed(&shader.ops) {
         reduction::self_seed_arg_dot3(&mut shader);
     }
@@ -10140,11 +10573,15 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     if has_if_head(&shader.ops) {
         reduction::fuse_masked_clears(&mut shader);
     }
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_DCE, &shader.ops) {
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(CLEAN_DCE, &shader.ops, shader.ops.len() == before);
+    }
     // `pack_const_movs` and the reduction passes create new constant tuples; canonicalize them
     // again so shorter tuples can share lanes and scalar reads follow the packed layout.
     canonicalize_constant_tuples(&mut shader);
@@ -10162,22 +10599,28 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     }
     // The last vectorization mints `VecMov`s after the copy chains ran, so propagate them once
     // more: reads of a copied range move to the copy's destination and the copy becomes dead.
-    propagate_copies(&mut shader.ops, &mut scratch);
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        let prop = propagate_copies(&mut shader.ops, &mut scratch);
+        let before = shader.ops.len();
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+        clean.record(CLEAN_PROP | CLEAN_DCE, &shader.ops, !prop && shader.ops.len() == before);
+    }
     // Only scalar `Sin`/`Cos` pairs survive to here; a contiguous run already packed into
     // `VecUn`. Fusing the remaining pairs adds no registers and cannot re-expand.
     shader.ops = fuse_sincos(&shader.ops);
     let use_count = count_reads(&shader.ops, shader.num_regs);
     shader.ops = fuse_dot3(&shader.ops, &use_count);
-    shader.ops = eliminate_dead_ops(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch.refs,
-    );
+    if !clean.skips(CLEAN_DCE, &shader.ops) {
+        shader.ops = eliminate_dead_ops(
+            std::mem::take(&mut shader.ops),
+            shader.num_regs,
+            &mut scratch.refs,
+        );
+    }
     prune_dead_inits(&mut shader);
     allocate_registers(&mut shader);
     // A shader just past the fast-path register cap trades its coldest pinned constants for
