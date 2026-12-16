@@ -166,6 +166,12 @@ impl Tag {
     pub(crate) const SubMulAddChain: u8 = 124;
     pub(crate) const VecBinSmoothU: u8 = 125;
     pub(crate) const ScalarSinChain: u8 = 126;
+    pub(crate) const Sample2DShadow: u8 = 127;
+    pub(crate) const VecBinSMulAddS: u8 = 128;
+    pub(crate) const LoadInputStoreOutput: u8 = 129;
+    pub(crate) const MulChain3: u8 = 130;
+    pub(crate) const Vec3SubNorm3: u8 = 131;
+    pub(crate) const VecLoadInputReturnVec4: u8 = 132;
 }
 
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.
@@ -378,13 +384,31 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
                 Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
             }
         }
+        Op::Sample2DShadow { dst, sampler, u, v, ref_z } => {
+            if dst < FAST_REG_CAP as u16
+                && u < FAST_REG_CAP as u16
+                && v < FAST_REG_CAP as u16
+                && ref_z < FAST_REG_CAP as u16
+            {
+                Some(FastOp::new(
+                    Tag::Sample2DShadow,
+                    dst as u8,
+                    u as u8,
+                    v as u8,
+                    ref_z as u8,
+                    sampler,
+                    0,
+                ))
+            } else {
+                Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
+            }
+        }
         Op::SampleCube { .. } | Op::TextureSize2D { .. } => {
             Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
         }
         // The W34 texture ops stay on the shared cold sampler path: they re-read their wide op and
         // never add a dispatch arm (or a register window) to the hot loop.
         Op::SampleCubeLod { .. }
-        | Op::Sample2DShadow { .. }
         | Op::Sample2DArray { .. }
         | Op::Sample2DArrayLod { .. }
         | Op::Sample3D { .. }
@@ -1069,6 +1093,54 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
         (Tag::Deriv, Tag::Max) if a.imm() == 0 && a.c() == 2 && b.b() == a.a() => {
             Some(FastOp::new(Tag::Deriv, a.a(), a.b(), a.c(), b.a(), b.c(), 1))
         }
+        (Tag::VecLoadInput, Tag::ReturnVec4)
+            if a.b() == 4 && b.a() == a.a() && a.imm() <= u8::MAX as u16 =>
+        {
+            Some(FastOp::new(
+                Tag::VecLoadInputReturnVec4,
+                a.a(),
+                a.imm() as u8,
+                0,
+                0,
+                0,
+                0,
+            ))
+        }
+        (Tag::LoadInput, Tag::StoreOutput)
+            if b.a() == a.a() && b.imm() <= u8::MAX as u16 =>
+        {
+            Some(FastOp::new(
+                Tag::LoadInputStoreOutput,
+                a.a(),
+                b.imm() as u8,
+                0,
+                0,
+                0,
+                a.imm(),
+            ))
+        }
+        (Tag::VecBinS, Tag::VecBinS)
+            if a.e() == VecBinOp::Mul as u8
+                && b.e() == VecBinOp::Add as u8
+                && b.b() == a.a()
+                && b.d() == a.d()
+                && a.d() <= 4
+                && ranges_disjoint_or_same(a.a(), a.b(), a.d())
+                && ranges_disjoint_or_same(b.a(), b.b(), b.d())
+                && ranges_disjoint_or_same(b.a(), a.b(), a.d())
+                && !reg_in_window(b.c(), a.a(), a.d()) =>
+        {
+            let skip_dst1 = if a.a() == b.a() { 0x100 } else { 0 };
+            Some(FastOp::new(
+                Tag::VecBinSMulAddS,
+                a.a(),
+                a.b(),
+                a.c(),
+                b.a(),
+                b.c(),
+                u16::from(a.d()) | skip_dst1,
+            ))
+        }
         (Tag::VecBinS, Tag::VecBinS)
             if a.e() == VecBinOp::Mul as u8
                 && (b.e() == VecBinOp::Sub as u8 || b.e() == VecBinOp::SubR as u8)
@@ -1248,19 +1320,12 @@ fn fuse_triple(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     ))
 }
 
-/// Fuses the Mandelbrot inner-loop chain `dot`/`exit`, `SubMul`, `MaskedAddMaskedMulAdd` and the
-/// following `MaskedAdd` into one super-op whose next three words carry the original tail ops.
-fn fuse_sub_mul_masked_add_chain(
-    a: FastOp,
-    b: FastOp,
-    c: FastOp,
-    d: FastOp,
-) -> Option<FastOp> {
+/// Fuses the Mandelbrot inner-loop chain `dot`/`exit`, `SubMul` and `MaskedAddMaskedMulAdd`
+/// into one super-op whose two following words carry the original second and third ops.
+fn fuse_sub_mul_masked_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     if a.tag() != Tag::MulMulAddExitVecBin2
         || b.tag() != Tag::SubMul
         || c.tag() != Tag::MaskedAddMaskedMulAdd
-        || d.tag() != Tag::MaskedAdd
-        || a.e() != CmpOp::Gt as u8
     {
         return None;
     }
@@ -1371,6 +1436,98 @@ fn fuse_vec_bin_smooth_u(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     Some(FastOp::new(Tag::VecBinSmoothU, a.a(), a.b(), a.c(), a.d(), a.e(), 0))
 }
 
+/// Fuses three scalar `Mul`s where the second multiplies the first result and the third squares
+/// the second, keeping the intermediate products in registers.
+fn fuse_mul_chain3(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+    if a.tag() != Tag::Mul || b.tag() != Tag::Mul || c.tag() != Tag::Mul {
+        return None;
+    }
+    let a1 = a.a();
+    let a2 = b.a();
+    if b.b() != a1 && b.c() != a1 {
+        return None;
+    }
+    if c.b() != a2 || c.c() != a2 {
+        return None;
+    }
+    Some(FastOp::new(Tag::MulChain3, a.a(), a.b(), a.c(), 0, 0, 0))
+}
+
+/// Fuses a two-lane vector subtract plus the third scalar subtract and the `Norm3` of the
+/// resulting vec3 into one super-op whose two following words carry the original tail ops.
+fn fuse_vec3_sub_norm3(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+    if b.tag() != Tag::Sub || c.tag() != Tag::Norm3 {
+        return None;
+    }
+    let b2 = a.a().wrapping_add(2);
+    let is_s = match a.tag() {
+        Tag::VecBin => {
+            if a.e() != VecBinOp::Sub as u8
+                || !ranges_disjoint_or_same(a.a(), a.c(), 2)
+                || reg_in_window(b2, a.c(), 2)
+            {
+                return None;
+            }
+            false
+        }
+        Tag::VecBinS => {
+            if a.e() != VecBinOp::SubR as u8 || a.c() == b2 {
+                return None;
+            }
+            true
+        }
+        _ => return None,
+    };
+    if a.d() != 2
+        || !ranges_disjoint_or_same(a.a(), a.b(), 2)
+        || reg_in_window(b2, a.b(), 2)
+        || b.a() != b2
+        || c.b() != a.a()
+        || reg_in_window(b.b(), a.a(), 3)
+        || reg_in_window(b.c(), a.a(), 3)
+    {
+        return None;
+    }
+    let imm = u16::from(b.c()) | if is_s { 0x100 } else { 0 };
+    Some(FastOp::new(
+        Tag::Vec3SubNorm3,
+        c.a(),
+        a.a(),
+        a.b(),
+        a.c(),
+        b.b(),
+        imm,
+    ))
+}
+
+/// Fuses `VecLoadInput`, a following `LoadInputStoreOutput` of another register, and
+/// `ReturnVec4` of the loaded window into one super-op.
+fn fuse_vec_load_return(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
+    if a.tag() != Tag::VecLoadInput
+        || b.tag() != Tag::LoadInputStoreOutput
+        || c.tag() != Tag::ReturnVec4
+    {
+        return None;
+    }
+    if a.b() != 4
+        || c.a() != a.a()
+        || a.imm() > u8::MAX as u16
+        || b.imm() > u8::MAX as u16
+        || reg_in_window(b.a(), a.a(), 4)
+    {
+        return None;
+    }
+    Some(FastOp::new(
+        Tag::VecLoadInputReturnVec4,
+        a.a(),
+        a.imm() as u8,
+        b.a(),
+        b.b(),
+        b.imm() as u8,
+        1,
+    ))
+}
+
 /// Fuses a scalar `Mul`, `Add` or fast `AddMul` with the following safe-range
 /// `MulAddUnaryMulFract` sine step, forwarding the scalar result into the sine's multiply-add.
 /// The head records the scalar shape in `e` (1 = `Mul`, 2 = `Add`, 3 = fast `AddMul`) and keeps
@@ -1456,18 +1613,21 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
     while i < n {
         match raw[i].tag() {
             Tag::SubMulMaskedAddChain => {
-                if i + 3 >= n || out.len() + 3 > u16::MAX as usize {
+                if i + 2 >= n || out.len() + 2 > u16::MAX as usize {
                     return None;
                 }
                 let at = u16::try_from(out.len()).ok()?;
-                for k in 0..4 {
+                for k in 0..3 {
                     out.push(raw[i + k]);
                     map[i + k] = at + k as u16;
                 }
-                i += 4;
+                i += 3;
                 continue;
             }
-            Tag::SubMulAddChain | Tag::VecBinSmoothU => {
+            Tag::SubMulAddChain
+            | Tag::VecBinSmoothU
+            | Tag::MulChain3
+            | Tag::Vec3SubNorm3 => {
                 if i + 2 >= n || out.len() + 2 > u16::MAX as usize {
                     return None;
                 }
@@ -1535,24 +1695,17 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
                 i += 3;
                 continue;
             }
-            if i + 3 < n && !frozen[i + 3] && !targets[i + 3] {
-                if let Some(head) = fuse_sub_mul_masked_add_chain(
-                    raw[i],
-                    raw[i + 1],
-                    raw[i + 2],
-                    raw[i + 3],
-                ) {
-                    if out.len() + 3 > u16::MAX as usize {
-                        return None;
-                    }
-                    let at = u16::try_from(out.len()).ok()?;
-                    for k in 0..4 {
-                        out.push(if k == 0 { head } else { raw[i + k] });
-                        map[i + k] = at + k as u16;
-                    }
-                    i += 4;
-                    continue;
+            if let Some(head) = fuse_sub_mul_masked_add_chain(raw[i], raw[i + 1], raw[i + 2]) {
+                if out.len() + 2 > u16::MAX as usize {
+                    return None;
                 }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..3 {
+                    out.push(if k == 0 { head } else { raw[i + k] });
+                    map[i + k] = at + k as u16;
+                }
+                i += 3;
+                continue;
             }
             if let Some(head) = fuse_sub_mul_add_chain(raw[i], raw[i + 1], raw[i + 2]) {
                 if out.len() + 2 > u16::MAX as usize {
@@ -1575,6 +1728,39 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
                     out.push(if k == 0 { head } else { raw[i + k] });
                     map[i + k] = at + k as u16;
                 }
+                i += 3;
+                continue;
+            }
+            if let Some(head) = fuse_mul_chain3(raw[i], raw[i + 1], raw[i + 2]) {
+                if out.len() + 2 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..3 {
+                    out.push(if k == 0 { head } else { raw[i + k] });
+                    map[i + k] = at + k as u16;
+                }
+                i += 3;
+                continue;
+            }
+            if let Some(head) = fuse_vec3_sub_norm3(raw[i], raw[i + 1], raw[i + 2]) {
+                if out.len() + 2 > u16::MAX as usize {
+                    return None;
+                }
+                let at = u16::try_from(out.len()).ok()?;
+                for k in 0..3 {
+                    out.push(if k == 0 { head } else { raw[i + k] });
+                    map[i + k] = at + k as u16;
+                }
+                i += 3;
+                continue;
+            }
+            if let Some(fused) = fuse_vec_load_return(raw[i], raw[i + 1], raw[i + 2]) {
+                let at = u16::try_from(out.len()).ok()?;
+                out.push(fused);
+                map[i] = at;
+                map[i + 1] = at;
+                map[i + 2] = at;
                 i += 3;
                 continue;
             }
@@ -2191,6 +2377,85 @@ fn exec_vec_load(
             regs.wr(dst + u16::from(k), v);
         }
     });
+}
+
+/// `LoadInput` followed by `StoreOutput` of that register: the loaded value goes straight to the
+/// output slot while the register write stays observable.
+#[inline(never)]
+fn exec_load_input_store_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    active: &Lane16,
+    all_active: bool,
+    op: FastOp,
+) {
+    let value = match ctx.inputs.get(usize::from(op.imm())) {
+        Some(v) => *v,
+        None => Lane16::zero(),
+    };
+    regs[usize::from(op.a())] = value;
+    let slot = usize::from(op.b());
+    if ctx.fragment {
+        if let Some(out) = outs.frag.as_mut().and_then(|out| out.get_mut(slot / 4)) {
+            if all_active {
+                out[slot % 4] = value;
+            } else {
+                let old = out[slot % 4];
+                out[slot % 4] = Lane16::select(*active, value, old);
+            }
+        }
+    } else if let Some(out) = outs.vert.as_mut().and_then(|out| out.get_mut(slot)) {
+        *out = value;
+    }
+}
+
+/// `VecLoadInput` and a `ReturnVec4` of its window, optionally with an intervening
+/// `LoadInputStoreOutput` of a disjoint register: the returned lanes come straight from the
+/// loaded inputs instead of round-tripping through the register file.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_vec_load_return_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    masks: &mut LaneMasks,
+    op: FastOp,
+    sp: usize,
+    all_alive: bool,
+    all_active: bool,
+) -> ExitState {
+    if op.imm() & 1 != 0 {
+        let mid = FastOp::new(
+            Tag::LoadInputStoreOutput,
+            op.c(),
+            op.d(),
+            0,
+            0,
+            0,
+            u16::from(op.e()),
+        );
+        exec_load_input_store_fast(regs, ctx, outs, &masks.active, all_active, mid);
+    }
+    let dst = op.ra();
+    let slot = usize::from(op.b());
+    let full_return = ctx.fragment && (all_active || (sp == 0 && all_alive));
+    if full_return {
+        if let Some(out) = outs.frag.as_mut().and_then(|out| out.first_mut()) {
+            let active = masks.active;
+            for c in 0..4 {
+                let v = ctx.inputs.get(slot + c).copied().unwrap_or_else(Lane16::zero);
+                regs[usize::from((dst + c as u16) as u8)] = v;
+                out[c] = if all_active { v } else { Lane16::select(active, v, out[c]) };
+            }
+            return ExitState { all_alive, all_active, stop: true };
+        }
+        exec_vec_load(regs, ctx.inputs, dst, slot, 4);
+        return ExitState { all_alive, all_active, stop: true };
+    }
+    exec_vec_load(regs, ctx.inputs, dst, slot, 4);
+    let ret = FastOp::new(Tag::ReturnVec4, op.a(), 0, 0, 0, 0, 0);
+    exec_return_vec4_slow(regs, ctx, outs, masks, ret, sp, all_alive, all_active)
 }
 
 /// Writes `count` contiguous registers to their output slots with the scalar `StoreOutput` lane
@@ -2945,6 +3210,26 @@ fn exec_sample_escape_fast(
     }
 }
 
+/// `Sample2DShadow` direct path: one sampler call into `dst`, matching the cold escape's
+/// active-mask handling without the wide-op indirection.
+#[inline(never)]
+fn exec_sample_2d_shadow_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    active: &Lane16,
+    op: FastOp,
+) {
+    let (dst, u, v, rz) = (
+        usize::from(op.a()),
+        usize::from(op.b()),
+        usize::from(op.c()),
+        usize::from(op.d()),
+    );
+    let value =
+        ctx.samplers.sample_2d_shadow_16(usize::from(op.e()), &regs[u], &regs[v], &regs[rz], active);
+    regs[dst] = value;
+}
+
 /// The four-candidate self-seeded `ArgDot3` scan, shared by plain `ArgDot3` and
 /// `ArgDot3VecFmsub` so the latter skips the eligibility tests and the wide fallback.
 #[inline(never)]
@@ -3074,8 +3359,8 @@ fn sin_fast_v128_local(x: v128) -> v128 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn sin_quad_in_fast_range(x: v128) -> bool {
-    Lane4(f32x4_le(f32x4_abs(x), f32x4_splat(65_536.0))).mask_all()
+fn sin_quad_fast_mask(x: v128, limit: v128) -> Lane4 {
+    Lane4(f32x4_le(f32x4_abs(x), limit))
 }
 
 /// Slow `sin` for one quad outside the polynomial range, outlined with a register-width signature
@@ -3095,10 +3380,11 @@ fn sin_lane16_fast(v: Lane16) -> Lane16 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let [q0, q1, q2, q3] = [v.0[0].0, v.0[1].0, v.0[2].0, v.0[3].0];
-        let fast = sin_quad_in_fast_range(q0)
-            & sin_quad_in_fast_range(q1)
-            & sin_quad_in_fast_range(q2)
-            & sin_quad_in_fast_range(q3);
+        let limit = f32x4_splat(65_536.0);
+        let fast = sin_quad_fast_mask(q0, limit)
+            .and(sin_quad_fast_mask(q1, limit))
+            .and(sin_quad_fast_mask(q2, limit).and(sin_quad_fast_mask(q3, limit)))
+            .mask_all();
         if fast {
             return Lane16([
                 Lane4(sin_fast_v128_local(q0)),
@@ -3144,32 +3430,24 @@ fn exec_scalar_sin_chain_fast(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op
     let mut regs = FastRegs(regs);
     let kind = op1.e();
     let a1 = op1.a();
+    let b = regs.rd(u16::from(op1.b()));
+    let c = if op1.c() == op1.b() { b } else { regs.rd(u16::from(op1.c())) };
     let out = match kind {
-        1 => {
-            let b = regs.rd(u16::from(op1.b()));
-            let c = if op1.c() == op1.b() { b } else { regs.rd(u16::from(op1.c())) };
-            b.mul(c)
-        }
-        2 => regs.rd(u16::from(op1.b())).add(regs.rd(u16::from(op1.c()))),
+        1 => b.mul(c),
+        2 => b.add(c),
         _ => {
-            let b = regs.rd(u16::from(op1.b()));
-            let c = if op1.c() == op1.b() { b } else { regs.rd(u16::from(op1.c())) };
             let t = b.add(c);
             let bimm = op1.imm() as u8;
             let r = if bimm == a1 { t } else { regs.rd(u16::from(bimm)) };
             t.mul(r)
         }
     };
+    let write_reg = if kind == 3 { op1.d() } else { a1 };
     let (a2, e2) = (op2.a(), op2.e());
-    if kind == 3 {
-        let d1 = op1.d();
-        if d1 != a2 && d1 != e2 {
-            regs.wr(u16::from(d1), out);
-        }
-    } else if a1 != a2 && a1 != e2 {
-        regs.wr(u16::from(a1), out);
+    if write_reg != a2 && write_reg != e2 {
+        regs.wr(u16::from(write_reg), out);
     }
-    let fwd = if kind == 3 { op1.d() } else { a1 };
+    let fwd = write_reg;
     let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
     let b = if ob == fwd { out } else { regs.rd(u16::from(ob)) };
     let c = if oc == fwd { out } else { regs.rd(u16::from(oc)) };
@@ -3521,6 +3799,43 @@ fn exec_vec_bin_s_mul_sub_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     }
 }
 
+/// `VecBinS` `x * s1` followed by `VecBinS` `Add` of `s2`: one helper call keeps the first
+/// product in a register instead of storing and reloading it.
+#[inline(never)]
+fn exec_vec_bin_s_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    let count = op.imm() as u8;
+    let skip_dst1 = op.imm() & 0x100 != 0;
+    let s1 = regs.rd(u16::from(op.c()));
+    let s2 = regs.rd(u16::from(op.e()));
+    let (src, dst1, dst2) = (op.rb(), op.ra(), op.rd());
+    macro_rules! step {
+        ($i:expr) => {{
+            let t = regs.rd(src + $i).mul(s1);
+            if !skip_dst1 {
+                regs.wr(dst1 + $i, t);
+            }
+            regs.wr(dst2 + $i, t.add(s2));
+        }};
+    }
+    if count > 0 {
+        let i = 0u16;
+        step!(i);
+    }
+    if count > 1 {
+        let i = 1u16;
+        step!(i);
+    }
+    if count > 2 {
+        let i = 2u16;
+        step!(i);
+    }
+    if count > 3 {
+        let i = 3u16;
+        step!(i);
+    }
+}
+
 /// `VecBinS` `x * s1` followed by another `VecBinS` `Mul` of that result: one helper call keeps
 /// the first product in a register instead of storing and reloading it.
 #[inline(never)]
@@ -3792,6 +4107,85 @@ fn exec_vec_un_fast(
     }
 }
 
+/// Three scalar `Mul`s where the second uses the first result and the third squares the second:
+/// each intermediate stays in a register and only the surviving destinations are stored.
+#[inline(never)]
+fn exec_mul_chain3(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op2: FastOp, op3: FastOp) {
+    let (a1, b1, c1) = (op1.a(), op1.b(), op1.c());
+    let (a2, b2, c2) = (op2.a(), op2.b(), op2.c());
+    let a3 = op3.a();
+    let v1 = {
+        let b = regs[usize::from(b1)];
+        let c = if c1 == b1 { b } else { regs[usize::from(c1)] };
+        b.mul(c)
+    };
+    if a1 != a2 && a1 != a3 {
+        regs[usize::from(a1)] = v1;
+    }
+    let b = if b2 == a1 { v1 } else { regs[usize::from(b2)] };
+    let c = if c2 == b2 {
+        b
+    } else if c2 == a1 {
+        v1
+    } else {
+        regs[usize::from(c2)]
+    };
+    let v2 = b.mul(c);
+    if a2 != a3 {
+        regs[usize::from(a2)] = v2;
+    }
+    regs[usize::from(a3)] = v2.mul(v2);
+}
+
+/// Two-lane vector subtract plus the scalar third component and `Norm3`: the differences stay
+/// in locals for the normalization, and the intermediate vector registers are still written.
+#[inline(never)]
+fn exec_vec3_sub_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let base = op.b();
+    let src1 = op.c();
+    let src2 = op.d();
+    let sub_a = op.e();
+    let sub_b = op.imm() as u8;
+    let is_s = op.imm() & 0x100 != 0;
+    let z = regs[usize::from(sub_a)].sub(regs[usize::from(sub_b)]);
+    regs[usize::from(base.wrapping_add(2))] = z;
+    let s1 = usize::from(src1);
+    let s2 = usize::from(src2);
+    let (x0, x1) = if is_s {
+        let s = regs[s2];
+        (s.sub(regs[s1]), s.sub(regs[s1.wrapping_add(1)]))
+    } else {
+        (
+            regs[s1].sub(regs[s2]),
+            regs[s1.wrapping_add(1)].sub(regs[s2.wrapping_add(1)]),
+        )
+    };
+    regs[usize::from(base)] = x0;
+    regs[usize::from(base.wrapping_add(1))] = x1;
+    let dst = op.a();
+    let (o0, o1, o2) = (
+        usize::from(dst),
+        usize::from(dst.wrapping_add(1)),
+        usize::from(dst.wrapping_add(2)),
+    );
+    let zreg = usize::from(base.wrapping_add(2));
+    macro_rules! quad {
+        ($q:expr) => {{
+            let q = $q;
+            let (x, y, zz) = (x0.0[q], x1.0[q], regs[zreg].0[q]);
+            let d = x.mul(x).add(y.mul(y)).add(zz.mul(zz));
+            let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
+            regs[o0].0[q] = x.mul(inv);
+            regs[o1].0[q] = y.mul(inv);
+            regs[o2].0[q] = zz.mul(inv);
+        }};
+    }
+    quad!(0);
+    quad!(1);
+    quad!(2);
+    quad!(3);
+}
+
 /// Three chained `SubMulAddFast` bilinear-mix steps: the shared temporary subtract and the two
 /// intermediate mixes stay in registers, and the second/third op words supply their operands.
 #[inline(never)]
@@ -3909,9 +4303,8 @@ fn exec_vec_bin_smooth_u_chain(
     }
 }
 
-/// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul`,
-/// `MaskedAddMaskedMulAdd` and the following `MaskedAdd` share the squared components, dot
-/// product, updated pair and counter increment in locals.
+/// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul` and
+/// `MaskedAddMaskedMulAdd` share the squared components, dot product and updated pair in locals.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn exec_sub_mul_masked_add_chain(
@@ -3920,7 +4313,6 @@ fn exec_sub_mul_masked_add_chain(
     op1: FastOp,
     op2: FastOp,
     op3: FastOp,
-    op4: FastOp,
     sp: usize,
     all_alive: bool,
 ) -> u64 {
@@ -3929,7 +4321,7 @@ fn exec_sub_mul_masked_add_chain(
     let t = sq.mul(sq);
     let ds = regs[usize::from(rb7.wrapping_add(1))];
     let dot = ds.mul_add(ds, t);
-    let leaving = dot.gt(regs[usize::from(rc7)]).and(masks.active);
+    let leaving = masks.active.and(cmp_mask_byte(op1.e(), dot, regs[usize::from(rc7)]));
     let still = regs[usize::from(rd7)].andnot(leaving);
     regs[usize::from(rd7)] = still;
     let next = st(&masks.stack, sp).and(still);
@@ -3979,22 +4371,6 @@ fn exec_sub_mul_masked_add_chain(
             Lane16::select(next_active, v2, old2)
         };
         regs[mm_dst] = out2;
-        let b4 = regs[usize::from(op4.b())];
-        let c4 = if op4.c() == op4.b() { b4 } else { regs[usize::from(op4.c())] };
-        let v4 = b4.add(c4);
-        let out4 = if all_active {
-            v4
-        } else {
-            let old4 = if op4.a() == op4.b() {
-                b4
-            } else if op4.a() == op4.c() {
-                c4
-            } else {
-                regs[usize::from(op4.a())]
-            };
-            Lane16::select(next_active, v4, old4)
-        };
-        regs[usize::from(op4.a())] = out4;
     }
     u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
@@ -5018,6 +5394,9 @@ pub(super) fn run(
                     op.d(),
                 );
             }
+            Tag::Sample2DShadow => {
+                exec_sample_2d_shadow_fast(&mut *regs.0, ctx, &masks.active, op);
+            }
             Tag::Sample2DLod | Tag::TexelFetch2D => {
                 exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
             }
@@ -5069,6 +5448,16 @@ pub(super) fn run(
                     Some(v) => *regs.slot_mut(op.a()) = *v,
                     None => exec_zero_fast(&mut *regs.0, op.a()),
                 }
+            }
+            Tag::LoadInputStoreOutput => {
+                exec_load_input_store_fast(
+                    &mut *regs.0,
+                    ctx,
+                    &mut *outs,
+                    &masks.active,
+                    all_active,
+                    op,
+                );
             }
             Tag::StoreOutput => {
                 let value = *regs.slot(op.a());
@@ -5225,6 +5614,9 @@ pub(super) fn run(
             }
             Tag::VecBinS => {
                 exec_vec_bin_s_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
+            }
+            Tag::VecBinSMulAddS => {
+                exec_vec_bin_s_mul_add_fast(&mut *regs.0, op);
             }
             Tag::VecBinSMulSub => {
                 exec_vec_bin_s_mul_sub_fast(&mut *regs.0, op);
@@ -5448,14 +5840,12 @@ pub(super) fn run(
             Tag::SubMulMaskedAddChain => {
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
                 let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-                let op4 = fast_ops.get(pc + 3).copied().unwrap_or(op);
                 let packed = exec_sub_mul_masked_add_chain(
                     &mut *regs.0,
                     &mut *masks,
                     op,
                     op2,
                     op3,
-                    op4,
                     sp,
                     all_alive,
                 );
@@ -5466,7 +5856,7 @@ pub(super) fn run(
                     pc = target as usize;
                     continue;
                 }
-                pc += 3;
+                pc += 2;
             }
             Tag::SubMulAddChain => {
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
@@ -5478,6 +5868,16 @@ pub(super) fn run(
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
                 let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
                 exec_vec_bin_smooth_u_chain(&mut *regs.0, op, op2, op3);
+                pc += 2;
+            }
+            Tag::MulChain3 => {
+                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+                exec_mul_chain3(&mut *regs.0, op, op2, op3);
+                pc += 2;
+            }
+            Tag::Vec3SubNorm3 => {
+                exec_vec3_sub_norm3(&mut *regs.0, op);
                 pc += 2;
             }
             Tag::ScalarSinChain => {
@@ -5552,6 +5952,23 @@ pub(super) fn run(
                     let parent = st(&masks.stack, sp);
                     masks.active = if all_alive { parent } else { parent.andnot(masks.retired) };
                     all_active = masks.active.mask_all();
+                }
+            }
+            Tag::VecLoadInputReturnVec4 => {
+                let state = exec_vec_load_return_fast(
+                    &mut *regs.0,
+                    ctx,
+                    &mut *outs,
+                    &mut *masks,
+                    op,
+                    sp,
+                    all_alive,
+                    all_active,
+                );
+                all_alive = state.all_alive;
+                all_active = state.all_active;
+                if state.stop {
+                    break;
                 }
             }
             Tag::ReturnVec4 => {
@@ -7315,6 +7732,18 @@ mod tests {
         fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {
             (1.0, 1.0)
         }
+
+        fn sample_2d_shadow_16(
+            &self,
+            _slot: usize,
+            u: &Lane16,
+            v: &Lane16,
+            ref_z: &Lane16,
+            active: &Lane16,
+        ) -> Lane16 {
+            let lit = u.add(*v).lt(*ref_z);
+            Lane16::select(lit, Lane16::splat_f32(1.0), Lane16::splat_f32(0.0)).and(*active)
+        }
     }
 
     /// The exact `webgl.sprite-batch` shader compacts into a fused packed stream (with `Tag::Deriv`
@@ -7637,5 +8066,290 @@ void main() {
                 }
             }
         }
+    }
+
+    /// The exact `webgl.shadow-pcf` fragment shader compacts with direct shadow sampling and
+    /// fused `VecBinS` multiply-add pairs, matching the wide interpreter on every mask.
+    #[test]
+    fn shadow_shader_compacts_and_matches_wide_vm() {
+        use crate::shader::compile_and_link;
+        use crate::shader::ir::GlApi;
+        const SHADOW_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform mat4 uLightViewProj;
+uniform mat4 uModel;
+out vec4 vShadowCoord;
+out vec3 vWorld;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vShadowCoord = uLightViewProj * world;
+  gl_Position = uViewProj * world;
+}"#;
+        const SHADOW_FS: &str = r#"#version 300 es
+precision highp float;
+in vec4 vShadowCoord;
+in vec3 vWorld;
+uniform highp sampler2DShadow uShadow;
+uniform vec3 uBaseColor;
+out vec4 fragColor;
+void main() {
+  vec3 proj = vShadowCoord.xyz / vShadowCoord.w;
+  proj = proj * 0.5 + 0.5;
+  proj.z -= 0.003;
+  float lit = texture(uShadow, vec3(proj.xy, proj.z));
+  float shade = 0.3 + 0.7 * lit;
+  vec3 col = uBaseColor * shade + vec3(0.02, 0.02, 0.03);
+  fragColor = vec4(col, 1.0);
+}"#;
+        let prog = compile_and_link(SHADOW_VS, SHADOW_FS, GlApi::WebGl2, &[("aPos".into(), 0)])
+            .expect("SHADOW_FS compiles and links");
+        let mut fast = prog.fs.clone();
+        fast.compact_for_program();
+        let packed = fast.fast_ops.as_deref().expect("shadow compacts");
+        assert!(packed.iter().any(|o| o.tag() == Tag::Sample2DShadow));
+        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::VecBinSMulAddS).count(), 2);
+        assert!(!packed.iter().any(|o| matches!(o.tag(), Tag::Slow | Tag::Sample)));
+        let mut wide = prog.fs;
+        wide.num_regs = 300;
+        let inputs: Vec<Lane16> = (0..usize::from(prog.total_varying_slots))
+            .map(|slot| {
+                Lane16::from_array(core::array::from_fn(|i| {
+                    ((i * 3 + slot * 5) % 17) as f32 / 17.0 - 0.25
+                }))
+            })
+            .collect();
+        let builtins = FragmentBuiltins {
+            frag_coord_x: Lane16::zero(),
+            frag_coord_y: Lane16::zero(),
+            frag_coord_z: Lane16::zero(),
+            frag_coord_w: Lane16::zero(),
+            front_facing: Lane16::zero(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let sampler = GradientSampler;
+        for &active in &parity_masks() {
+            let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut vm_fast = ShaderVm::new();
+            let mut vm_wide = ShaderVm::new();
+            vm_fast.init_draw(&fast, &[], &sampler);
+            vm_wide.init_draw(&wide, &[], &sampler);
+            let mf = vm_fast.exec_fragment(
+                &fast,
+                &[],
+                &sampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_fast,
+            );
+            let mw = vm_wide.exec_fragment(
+                &wide,
+                &[],
+                &sampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_wide,
+            );
+            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            for slot in 0..MAX_MRT_OUTPUTS {
+                for lane in 0..4 {
+                    assert_eq!(
+                        out_fast[slot][lane].to_array().map(f32::to_bits),
+                        out_wide[slot][lane].to_array().map(f32::to_bits),
+                        "slot {slot} lane {lane}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// New fusion pairs and chains lower only on their exact shapes and keep bit-exact parity
+    /// with the wide stream across full, partial and dead-quad masks.
+    #[test]
+    fn new_chain_and_pair_fusions_match_the_wide_stream() {
+        use crate::shader::ir::VecBinOp;
+        let load_store = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::StoreOutput { slot: 0, src: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::StoreOutput { slot: 1, src: 1 },
+        ];
+        let (tags, _) = lowered_tags(&load_store);
+        assert_eq!(tags, vec![Tag::LoadInputStoreOutput, Tag::LoadInputStoreOutput]);
+        assert_parity_masks(load_store, 8, Vec::new(), &parity_masks());
+
+        let split_load_store = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::StoreOutput { slot: 0, src: 0 },
+        ];
+        let (tags, _) = lowered_tags(&split_load_store);
+        assert!(!tags.contains(&Tag::LoadInputStoreOutput), "{tags:?}");
+        assert_parity_masks(split_load_store, 8, Vec::new(), &parity_masks());
+
+        let load_return = vec![
+            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::ReturnVec4 { src: 0 },
+        ];
+        let (tags, _) = lowered_tags(&load_return);
+        assert_eq!(tags, vec![Tag::VecLoadInputReturnVec4]);
+        assert_parity_masks(load_return, 8, Vec::new(), &parity_masks());
+
+        let load_store_return = vec![
+            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::LoadInput { dst: 4, slot: 1 },
+            Op::StoreOutput { slot: 1, src: 4 },
+            Op::ReturnVec4 { src: 0 },
+        ];
+        let (tags, _) = lowered_tags(&load_store_return);
+        assert_eq!(tags, vec![Tag::VecLoadInputReturnVec4]);
+        assert_parity_masks(load_store_return, 8, Vec::new(), &parity_masks());
+
+        let load_depth_return = vec![
+            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::LoadInput { dst: 4, slot: 1 },
+            Op::StoreOutput { slot: 16, src: 4 },
+            Op::ReturnVec4 { src: 0 },
+        ];
+        let (tags, _) = lowered_tags(&load_depth_return);
+        assert_eq!(tags, vec![Tag::VecLoadInputReturnVec4]);
+        assert_parity_masks(load_depth_return, 8, Vec::new(), &parity_masks());
+
+        let load_store_return_split = vec![
+            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::LoadInput { dst: 2, slot: 1 },
+            Op::StoreOutput { slot: 1, src: 2 },
+            Op::ReturnVec4 { src: 0 },
+        ];
+        let (tags, _) = lowered_tags(&load_store_return_split);
+        assert!(!tags.contains(&Tag::VecLoadInputReturnVec4), "{tags:?}");
+        assert_parity_masks(load_store_return_split, 8, Vec::new(), &parity_masks());
+
+        let mul_add_s = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
+            Op::VecBinS { op: VecBinOp::Add, count: 2, dst: 3, a: 3, s: 2 },
+            Op::StoreOutput { slot: 0, src: 3 },
+            Op::StoreOutput { slot: 1, src: 4 },
+        ];
+        let (tags, _) = lowered_tags(&mul_add_s);
+        assert!(tags.contains(&Tag::VecBinSMulAddS), "{tags:?}");
+        assert_parity_masks(mul_add_s, 8, Vec::new(), &parity_masks());
+
+        let mul_add_s_alias = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
+            Op::VecBinS { op: VecBinOp::Add, count: 2, dst: 5, a: 3, s: 2 },
+            Op::StoreOutput { slot: 0, src: 3 },
+            Op::StoreOutput { slot: 1, src: 5 },
+            Op::StoreOutput { slot: 2, src: 6 },
+        ];
+        let (tags, _) = lowered_tags(&mul_add_s_alias);
+        assert!(tags.contains(&Tag::VecBinSMulAddS), "{tags:?}");
+        assert_parity_masks(mul_add_s_alias, 8, Vec::new(), &parity_masks());
+
+        let mul_add_s_split = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
+            Op::VecBinS { op: VecBinOp::Add, count: 2, dst: 5, a: 4, s: 2 },
+            Op::StoreOutput { slot: 0, src: 3 },
+            Op::StoreOutput { slot: 1, src: 5 },
+        ];
+        let (tags, _) = lowered_tags(&mul_add_s_split);
+        assert!(!tags.contains(&Tag::VecBinSMulAddS), "{tags:?}");
+        assert_parity_masks(mul_add_s_split, 8, Vec::new(), &parity_masks());
+
+        let mul_chain = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::Mul { dst: 2, a: 0, b: 0 },
+            Op::Mul { dst: 3, a: 2, b: 1 },
+            Op::Mul { dst: 2, a: 3, b: 3 },
+            Op::StoreOutput { slot: 0, src: 2 },
+            Op::StoreOutput { slot: 1, src: 3 },
+        ];
+        let (tags, _) = lowered_tags(&mul_chain);
+        assert!(tags.contains(&Tag::MulChain3), "{tags:?}");
+        assert_parity_masks(mul_chain, 8, Vec::new(), &parity_masks());
+
+        let mul_chain_split = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::Mul { dst: 2, a: 0, b: 0 },
+            Op::Mul { dst: 3, a: 2, b: 1 },
+            Op::Mul { dst: 4, a: 3, b: 0 },
+            Op::StoreOutput { slot: 0, src: 4 },
+        ];
+        let (tags, _) = lowered_tags(&mul_chain_split);
+        assert!(!tags.contains(&Tag::MulChain3), "{tags:?}");
+        assert_parity_masks(mul_chain_split, 8, Vec::new(), &parity_masks());
+
+        let vec3_norm = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBin { op: VecBinOp::Sub, count: 2, dst: 3, a: 0, b: 1 },
+            Op::Sub { dst: 5, a: 0, b: 2 },
+            Op::Norm3 { dst: 6, src: 3 },
+            Op::StoreOutput { slot: 0, src: 6 },
+            Op::StoreOutput { slot: 1, src: 7 },
+            Op::StoreOutput { slot: 2, src: 8 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_norm);
+        assert!(tags.contains(&Tag::Vec3SubNorm3), "{tags:?}");
+        assert_parity_masks(vec3_norm, 12, Vec::new(), &parity_masks());
+
+        let vec3_norm_s = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBinS { op: VecBinOp::SubR, count: 2, dst: 3, a: 0, s: 2 },
+            Op::Sub { dst: 5, a: 0, b: 2 },
+            Op::Norm3 { dst: 3, src: 3 },
+            Op::StoreOutput { slot: 0, src: 3 },
+            Op::StoreOutput { slot: 1, src: 4 },
+            Op::StoreOutput { slot: 2, src: 5 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_norm_s);
+        assert!(tags.contains(&Tag::Vec3SubNorm3), "{tags:?}");
+        assert_parity_masks(vec3_norm_s, 12, Vec::new(), &parity_masks());
+
+        let vec3_norm_split = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBin { op: VecBinOp::Sub, count: 2, dst: 3, a: 0, b: 1 },
+            Op::Sub { dst: 5, a: 3, b: 2 },
+            Op::Norm3 { dst: 6, src: 3 },
+            Op::StoreOutput { slot: 0, src: 6 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_norm_split);
+        assert!(!tags.contains(&Tag::Vec3SubNorm3), "{tags:?}");
+        assert_parity_masks(vec3_norm_split, 12, Vec::new(), &parity_masks());
+
+        let vec3_norm_source_alias = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecBin { op: VecBinOp::Sub, count: 2, dst: 3, a: 0, b: 4 },
+            Op::Sub { dst: 5, a: 0, b: 2 },
+            Op::Norm3 { dst: 6, src: 3 },
+            Op::StoreOutput { slot: 0, src: 6 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_norm_source_alias);
+        assert!(!tags.contains(&Tag::Vec3SubNorm3), "{tags:?}");
+        assert_parity_masks(vec3_norm_source_alias, 12, Vec::new(), &parity_masks());
     }
 }
