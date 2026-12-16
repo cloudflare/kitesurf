@@ -4,6 +4,215 @@
 
 use super::*;
 
+/// Opaque commit loop specialized on whether the depth plane is written.
+type OpaqueFlushLoopFn = for<'a, 'b> fn(&'a Batch, &'b mut TileCache, Rect, u32, u32);
+
+fn flush_opaque_loop<const WRITE_DEPTH: bool>(
+    batch: &Batch,
+    cache: &mut TileCache,
+    tile: Rect,
+    write_mask: u32,
+    alpha_or: u32,
+) {
+    let mut dirty_c = cache.dirty_color;
+    let mut dirty_d = cache.dirty_depth;
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let lane0 = ql * 4;
+        let qm = (write_mask >> lane0) & 0xF;
+        if qm == 0 {
+            continue;
+        }
+        let packed = pack_rgba8_quad_or_words(
+            batch.outs[0][0].0[ql],
+            batch.outs[0][1].0[ql],
+            batch.outs[0][2].0[ql],
+            batch.outs[0][3].0[ql],
+            alpha_or,
+        );
+        let px0 = batch.qx[ql];
+        let py0 = batch.qy[ql];
+        let zl = if WRITE_DEPTH {
+            sanitize_depth_lane(batch.depth[ql])
+        } else {
+            Lane4::zero()
+        };
+        let row0 = (py0 - tile.y) * TILE_STRIDE as i32;
+        let row1 = (py0 + 1 - tile.y) * TILE_STRIDE as i32;
+        let at0 = (row0 + (px0 - tile.x)) as usize & TILE_MASK;
+        let at1 = (row0 + (px0 + 1 - tile.x)) as usize & TILE_MASK;
+        let at2 = (row1 + (px0 - tile.x)) as usize & TILE_MASK;
+        let at3 = (row1 + (px0 + 1 - tile.x)) as usize & TILE_MASK;
+        let rows = quad_row_mask(py0, tile.y, qm);
+        dirty_c |= rows;
+        if WRITE_DEPTH {
+            dirty_d |= rows;
+            if qm & 1 != 0 {
+                cache.depth[at0] = lane_of(zl, 0);
+            }
+            if qm & 2 != 0 {
+                cache.depth[at1] = lane_of(zl, 1);
+            }
+            if qm & 4 != 0 {
+                cache.depth[at2] = lane_of(zl, 2);
+            }
+            if qm & 8 != 0 {
+                cache.depth[at3] = lane_of(zl, 3);
+            }
+        }
+        if qm & 1 != 0 {
+            cache.color[at0] = packed[0].to_le_bytes();
+        }
+        if qm & 2 != 0 {
+            cache.color[at1] = packed[1].to_le_bytes();
+        }
+        if qm & 4 != 0 {
+            cache.color[at2] = packed[2].to_le_bytes();
+        }
+        if qm & 8 != 0 {
+            cache.color[at3] = packed[3].to_le_bytes();
+        }
+    }
+    cache.dirty_color = dirty_c;
+    cache.dirty_depth = dirty_d;
+}
+
+/// `false` = color only, `true` = depth and color.
+const OPAQUE_FLUSH_LOOP: [OpaqueFlushLoopFn; 2] =
+    [flush_opaque_loop::<false>, flush_opaque_loop::<true>];
+
+/// Discard commit loop specialized on whether depth is tested and written.
+type DiscardFlushLoopFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32);
+
+fn flush_discard_loop<const TEST: bool, const WRITE_DEPTH: bool>(
+    r: &mut Raster<'_>,
+    alive_bits: u32,
+) {
+    let ctx = r.ctx;
+    let tile = *r.tile;
+    let func = ctx.state.depth.func;
+    let alpha_or = if ctx.force_opaque_alpha {
+        0xFF00_0000
+    } else {
+        0
+    };
+    if r.cache.is_none() {
+        return;
+    }
+    let mut rows = 0u32;
+    for q in 0..r.batch.quads {
+        let ql = q & QUAD_MASK;
+        let qm = (alive_bits >> (ql * 4)) & 0xF;
+        if qm != 0 {
+            rows |= quad_row_mask(r.batch.qy[ql], tile.y, qm);
+        }
+    }
+    r.ensure_color_rows(rows);
+    let batch = &*r.batch;
+    let Some(cache) = r.cache.as_deref_mut() else {
+        return;
+    };
+    let mut dirty_c = 0u32;
+    let mut dirty_d = 0u32;
+    let mut full_quads = 0usize;
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let lane0 = ql * 4;
+        let qm = (alive_bits >> lane0) & 0xF;
+        if qm == 0 {
+            continue;
+        }
+        let px0 = batch.qx[ql];
+        let py0 = batch.qy[ql];
+        let idx = ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
+        let at1 = (idx + 1) & TILE_MASK;
+        let at2 = (idx + TILE_STRIDE) & TILE_MASK;
+        let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
+        let zl = if TEST {
+            sanitize_depth_lane(batch.depth[ql])
+        } else {
+            Lane4::zero()
+        };
+        let pass = if TEST {
+            let cur = Lane4::from_f32s(
+                cache.depth[idx],
+                cache.depth[at1],
+                cache.depth[at2],
+                cache.depth[at3],
+            );
+            let cmp = match func {
+                CompareFunc::Never => Lane4::zero(),
+                CompareFunc::Less => zl.lt(cur),
+                CompareFunc::Equal => zl.eq(cur),
+                CompareFunc::Lequal => zl.le(cur),
+                CompareFunc::Greater => zl.gt(cur),
+                CompareFunc::Notequal => zl.ne(cur),
+                CompareFunc::Gequal => zl.ge(cur),
+                CompareFunc::Always => Lane4::all_ones(),
+            };
+            cmp.bitmask() & qm
+        } else {
+            qm
+        };
+        if pass == 0 {
+            continue;
+        }
+        let dirty_rows = quad_row_mask(py0, tile.y, pass);
+        dirty_c |= dirty_rows;
+        if WRITE_DEPTH {
+            dirty_d |= dirty_rows;
+            if pass & 1 != 0 {
+                cache.depth[idx] = lane_of(zl, 0);
+            }
+            if pass & 2 != 0 {
+                cache.depth[at1] = lane_of(zl, 1);
+            }
+            if pass & 4 != 0 {
+                cache.depth[at2] = lane_of(zl, 2);
+            }
+            if pass & 8 != 0 {
+                cache.depth[at3] = lane_of(zl, 3);
+            }
+        }
+        let packed = pack_rgba8_quad_or_words(
+            batch.outs[0][0].0[ql],
+            batch.outs[0][1].0[ql],
+            batch.outs[0][2].0[ql],
+            batch.outs[0][3].0[ql],
+            alpha_or,
+        );
+        if pass & 1 != 0 {
+            cache.color[idx] = packed[0].to_le_bytes();
+        }
+        if pass & 2 != 0 {
+            cache.color[at1] = packed[1].to_le_bytes();
+        }
+        if pass & 4 != 0 {
+            cache.color[at2] = packed[2].to_le_bytes();
+        }
+        if pass & 8 != 0 {
+            cache.color[at3] = packed[3].to_le_bytes();
+        }
+        full_quads += usize::from(pass == 0xF);
+    }
+    cache.dirty_color |= dirty_c;
+    cache.dirty_depth |= dirty_d;
+    #[cfg(test)]
+    {
+        r.discard_full_quads += full_quads;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = full_quads;
+    }
+}
+
+/// `false` = no depth test, `true` = depth test without depth writes.
+const DISCARD_FLUSH_LOOP: [DiscardFlushLoopFn; 2] = [
+    flush_discard_loop::<false, false>,
+    flush_discard_loop::<true, false>,
+];
+
 impl<'a> Raster<'a> {
     /// Depth-only flush: writes the early-Z depth for the covered, passed lanes.
     #[inline(never)]
@@ -72,98 +281,7 @@ impl<'a> Raster<'a> {
             return;
         };
         let batch = &*self.batch;
-        let TileCache {
-            color,
-            depth,
-            dirty_color,
-            dirty_depth,
-            ..
-        } = cache;
-        let mut dirty_c = *dirty_color;
-        let mut dirty_d = *dirty_depth;
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let lane0 = ql * 4;
-            let qm = (write_mask >> lane0) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let [p0, p1, p2, p3] = pack_rgba8_quad(
-                batch.outs[0][0].0[ql],
-                batch.outs[0][1].0[ql],
-                batch.outs[0][2].0[ql],
-                batch.outs[0][3].0[ql],
-            );
-            let p0 = or_packed_px(p0, alpha_or);
-            let p1 = or_packed_px(p1, alpha_or);
-            let p2 = or_packed_px(p2, alpha_or);
-            let p3 = or_packed_px(p3, alpha_or);
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let (z0, z1, z2, z3) = if write_depth {
-                let zs = sanitize_depth_lane(batch.depth[ql]).to_f32s();
-                (zs[0], zs[1], zs[2], zs[3])
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
-            if qm == 0xF {
-                let idx =
-                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
-                if write_depth {
-                    depth[idx] = z0;
-                    depth[(idx + 1) & TILE_MASK] = z1;
-                    depth[(idx + TILE_STRIDE) & TILE_MASK] = z2;
-                    depth[(idx + TILE_STRIDE + 1) & TILE_MASK] = z3;
-                    dirty_d |= row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
-                }
-                color[idx] = p0;
-                color[(idx + 1) & TILE_MASK] = p1;
-                color[(idx + TILE_STRIDE) & TILE_MASK] = p2;
-                color[(idx + TILE_STRIDE + 1) & TILE_MASK] = p3;
-                dirty_c |= row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
-                continue;
-            }
-            let row0 = (py0 - tile.y) * TILE_STRIDE as i32;
-            let row1 = (py0 + 1 - tile.y) * TILE_STRIDE as i32;
-            let at0 = (row0 + (px0 - tile.x)) as usize & TILE_MASK;
-            let at1 = (row0 + (px0 + 1 - tile.x)) as usize & TILE_MASK;
-            let at2 = (row1 + (px0 - tile.x)) as usize & TILE_MASK;
-            let at3 = (row1 + (px0 + 1 - tile.x)) as usize & TILE_MASK;
-            if qm & 1 != 0 {
-                if write_depth {
-                    depth[at0] = z0;
-                    dirty_d |= row_mask(at0);
-                }
-                color[at0] = p0;
-                dirty_c |= row_mask(at0);
-            }
-            if qm & 2 != 0 {
-                if write_depth {
-                    depth[at1] = z1;
-                    dirty_d |= row_mask(at1);
-                }
-                color[at1] = p1;
-                dirty_c |= row_mask(at1);
-            }
-            if qm & 4 != 0 {
-                if write_depth {
-                    depth[at2] = z2;
-                    dirty_d |= row_mask(at2);
-                }
-                color[at2] = p2;
-                dirty_c |= row_mask(at2);
-            }
-            if qm & 8 != 0 {
-                if write_depth {
-                    depth[at3] = z3;
-                    dirty_d |= row_mask(at3);
-                }
-                color[at3] = p3;
-                dirty_c |= row_mask(at3);
-            }
-        }
-        *dirty_color = dirty_c;
-        *dirty_depth = dirty_d;
+        OPAQUE_FLUSH_LOOP[usize::from(write_depth)](batch, cache, tile, write_mask, alpha_or);
     }
 
     /// Discard + opaque tile-cache draw: inline depth test, then packed bytes. The caller
@@ -171,131 +289,12 @@ impl<'a> Raster<'a> {
     #[inline(never)]
     pub(super) fn flush_discard_cached(&mut self, alive_bits: u32) {
         let ctx = self.ctx;
-        let tile = *self.tile;
         let test = ctx.state.depth.test_enabled && ctx.has_depth;
         let write_depth = test && ctx.state.depth.write_mask;
-        let func = ctx.state.depth.func;
-        let lequal = func == CompareFunc::Lequal;
-        let simd_test = test && matches!(func, CompareFunc::Less | CompareFunc::Lequal);
-        let alpha_or = if ctx.force_opaque_alpha {
-            0xFF00_0000
+        if test && write_depth {
+            flush_discard_loop::<true, true>(self, alive_bits);
         } else {
-            0
-        };
-        if self.cache.is_none() {
-            return;
-        }
-        let mut rows = 0u32;
-        for q in 0..self.batch.quads {
-            let ql = q & QUAD_MASK;
-            let qm = (alive_bits >> (ql * 4)) & 0xF;
-            if qm != 0 {
-                rows |= quad_row_mask(self.batch.qy[ql], tile.y, qm);
-            }
-        }
-        self.ensure_color_rows(rows);
-        let batch = &*self.batch;
-        let Some(cache) = self.cache.as_mut() else {
-            return;
-        };
-        let mut full_quads = 0usize;
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let lane0 = ql * 4;
-            let qm = (alive_bits >> lane0) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let [p0, p1, p2, p3] = pack_rgba8_quad_or(
-                batch.outs[0][0].0[ql],
-                batch.outs[0][1].0[ql],
-                batch.outs[0][2].0[ql],
-                batch.outs[0][3].0[ql],
-                alpha_or,
-            );
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let zl = sanitize_depth_lane(batch.depth[ql]);
-            let zs = zl.to_f32s();
-            let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
-            if !ctx.force_opaque_alpha && qm == 0xF {
-                let idx =
-                    ((py0 - tile.y) as usize * TILE_STRIDE + (px0 - tile.x) as usize) & TILE_MASK;
-                let at1 = (idx + 1) & TILE_MASK;
-                let at2 = (idx + TILE_STRIDE) & TILE_MASK;
-                let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
-                let pass = if simd_test {
-                    let cur = Lane4::from_f32s(
-                        cache.depth[idx],
-                        cache.depth[at1],
-                        cache.depth[at2],
-                        cache.depth[at3],
-                    );
-                    if lequal { zl.le(cur) } else { zl.lt(cur) }.all_true()
-                } else if test {
-                    func.test_f32(z0, cache.depth[idx])
-                        && func.test_f32(z1, cache.depth[at1])
-                        && func.test_f32(z2, cache.depth[at2])
-                        && func.test_f32(z3, cache.depth[at3])
-                } else {
-                    true
-                };
-                if pass {
-                    if write_depth {
-                        cache.depth[idx] = z0;
-                        cache.depth[at1] = z1;
-                        cache.depth[at2] = z2;
-                        cache.depth[at3] = z3;
-                        cache.mark_depth_quad(idx);
-                    }
-                    cache.color[idx] = p0;
-                    cache.color[at1] = p1;
-                    cache.color[at2] = p2;
-                    cache.color[at3] = p3;
-                    cache.mark_color_quad(idx);
-                    full_quads += 1;
-                    continue;
-                }
-            }
-            let mut m = qm;
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let li = i & 3;
-                let px_i = px0 + (li as i32 & 1);
-                let py_i = py0 + (li as i32 >> 1);
-                let at =
-                    ((py_i - tile.y) as usize * TILE_STRIDE + (px_i - tile.x) as usize) & TILE_MASK;
-                let z = match li {
-                    0 => z0,
-                    1 => z1,
-                    2 => z2,
-                    _ => z3,
-                };
-                if test && !func.test_f32(z, cache.depth[at]) {
-                    continue;
-                }
-                if write_depth {
-                    cache.depth[at] = z;
-                    cache.mark_depth(at);
-                }
-                let p = match li {
-                    0 => p0,
-                    1 => p1,
-                    2 => p2,
-                    _ => p3,
-                };
-                cache.color[at] = p;
-                cache.mark_color(at);
-            }
-        }
-        #[cfg(test)]
-        {
-            self.discard_full_quads += full_quads;
-        }
-        #[cfg(not(test))]
-        {
-            let _ = full_quads;
+            DISCARD_FLUSH_LOOP[usize::from(test)](self, alive_bits);
         }
     }
 

@@ -344,49 +344,62 @@ impl<'a> Raster<'a> {
         if px.srgb {
             return false;
         }
+        let depth_len = width * height;
+        let Some(depth_buf) = depth_buf.get_mut(..depth_len) else {
+            return false;
+        };
+        let Some(bytes) = px.bytes.get_mut(..depth_len * 4) else {
+            return false;
+        };
         let lequal = state.depth.func == CompareFunc::Lequal;
         let write_depth = state.depth.write_mask;
         let force = ctx.force_opaque_alpha;
         let full_mask = state.color_mask == [true; 4];
         let keep = color_mask_keep(force_alpha_mask(state.color_mask, force));
         let alpha_or = if force { 0xFF00_0000 } else { 0 };
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let m = (alive_bits >> (ql * 4)) & 0xF;
-            if m == 0 {
-                continue;
-            }
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let in_bounds =
-                px0 >= 0 && py0 >= 0 && (px0 as usize) + 1 < width && (py0 as usize) + 1 < height;
-            if m != 0xF || !in_bounds || !full_mask {
-                FRAG_DEPTH_GENERAL[usize::from(lequal)](
-                    batch,
-                    alive_bits,
-                    q,
-                    depth_buf,
-                    &mut px.bytes,
-                    width,
-                    write_depth,
-                    full_mask,
-                    keep,
-                    alpha_or,
-                );
-                continue;
-            }
-            {
-                let base = py0 as usize * width + px0 as usize;
-                let cur = match (
-                    depth_buf
-                        .get(base..base + 2)
-                        .and_then(|s| <&[f32; 2]>::try_from(s).ok()),
-                    depth_buf
-                        .get(base + width..base + width + 2)
-                        .and_then(|s| <&[f32; 2]>::try_from(s).ok()),
-                ) {
-                    (Some(d0), Some(d1)) => Lane4::from_f32s(d0[0], d0[1], d1[0], d1[1]),
-                    _ => continue,
+        let mut fast_done = 0u32;
+        if full_mask {
+            for q in 0..batch.quads {
+                let ql = q & QUAD_MASK;
+                let m = (alive_bits >> (ql * 4)) & 0xF;
+                if m != 0xF {
+                    continue;
+                }
+                let px0 = batch.qx[ql];
+                let py0 = batch.qy[ql];
+                if px0 < 0 || py0 < 0 {
+                    continue;
+                }
+                let px0u = px0 as usize;
+                let py0u = py0 as usize;
+                if px0u + 1 >= width || py0u + 1 >= height {
+                    continue;
+                }
+                fast_done |= 1 << q;
+                let base = py0u * width + px0u;
+                let top_end = base + 2;
+                let bot_start = base + width;
+                let bot_end = bot_start + 2;
+                if base > top_end
+                    || top_end > depth_buf.len()
+                    || bot_start > bot_end
+                    || bot_end > depth_buf.len()
+                {
+                    continue;
+                }
+                let cur = {
+                    let top = &depth_buf[base..top_end];
+                    let bot = &depth_buf[bot_start..bot_end];
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    {
+                        let a = Lane4::from_f32s(top[0], top[1], 0.0, 0.0);
+                        let b = Lane4::from_f32s(bot[0], bot[1], 0.0, 0.0);
+                        Lane4(core::arch::wasm32::i32x4_shuffle::<0, 1, 4, 5>(a.0, b.0))
+                    }
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                    {
+                        Lane4::from_f32s(top[0], top[1], bot[0], bot[1])
+                    }
                 };
                 let zs = sanitize_depth_lane(batch.depth[ql]);
                 let written = frag_depth_quad(batch, ql);
@@ -397,18 +410,17 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 if write_depth {
-                    let zf = z.to_f32s();
-                    if pass == 0xF {
-                        store_depth_row2(depth_buf, base, zf[0], zf[1]);
-                        store_depth_row2(depth_buf, base + width, zf[2], zf[3]);
-                    } else {
-                        let mut dm = pass;
-                        while dm != 0 {
-                            let li = dm.trailing_zeros() as usize;
-                            dm &= dm - 1;
-                            let idx = base + (li >> 1) * width + (li & 1);
-                            depth_buf[idx] = zf[li & 3];
-                        }
+                    if pass & 1 != 0 && base < depth_buf.len() {
+                        depth_buf[base] = lane_of(z, 0);
+                    }
+                    if pass & 2 != 0 && base + 1 < depth_buf.len() {
+                        depth_buf[base + 1] = lane_of(z, 1);
+                    }
+                    if pass & 4 != 0 && bot_start < depth_buf.len() {
+                        depth_buf[bot_start] = lane_of(z, 2);
+                    }
+                    if pass & 8 != 0 && bot_start + 1 < depth_buf.len() {
+                        depth_buf[bot_start + 1] = lane_of(z, 3);
                     }
                 }
                 let w = pack_rgba8_quad_or_words(
@@ -419,30 +431,71 @@ impl<'a> Raster<'a> {
                     alpha_or,
                 );
                 if pass == 0xF {
+                    let base0 = base * 4;
+                    let base0_end = base0 + 8;
+                    let base2 = bot_start * 4;
+                    let base2_end = base2 + 8;
+                    if base0 > base0_end
+                        || base0_end > bytes.len()
+                        || base2 > base2_end
+                        || base2_end > bytes.len()
+                    {
+                        continue;
+                    }
                     let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
                     let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
-                    let base0 = base * 4;
-                    if let Some(dst) = px.bytes.get_mut(base0..base0 + 8) {
-                        dst.copy_from_slice(&top.to_le_bytes());
-                    }
-                    let base2 = (base + width) * 4;
-                    if let Some(dst) = px.bytes.get_mut(base2..base2 + 8) {
-                        dst.copy_from_slice(&bot.to_le_bytes());
-                    }
+                    bytes[base0..base0_end].copy_from_slice(&top.to_le_bytes());
+                    bytes[base2..base2_end].copy_from_slice(&bot.to_le_bytes());
                 } else {
-                    let mut cm = pass;
-                    while cm != 0 {
-                        let li = cm.trailing_zeros() as usize;
-                        cm &= cm - 1;
-                        let idx = base + (li >> 1) * width + (li & 1);
-                        let base = idx * 4;
-                        if let Some(dst) = px.bytes.get_mut(base..base + 4) {
-                            dst.copy_from_slice(&w[li & 3].to_le_bytes());
+                    let at0 = base * 4;
+                    let at1 = (base + 1) * 4;
+                    let at2 = bot_start * 4;
+                    let at3 = (bot_start + 1) * 4;
+                    if pass & 1 != 0 {
+                        if let Some(dst) = bytes.get_mut(at0..at0 + 4) {
+                            dst.copy_from_slice(&w[0].to_le_bytes());
+                        }
+                    }
+                    if pass & 2 != 0 {
+                        if let Some(dst) = bytes.get_mut(at1..at1 + 4) {
+                            dst.copy_from_slice(&w[1].to_le_bytes());
+                        }
+                    }
+                    if pass & 4 != 0 {
+                        if let Some(dst) = bytes.get_mut(at2..at2 + 4) {
+                            dst.copy_from_slice(&w[2].to_le_bytes());
+                        }
+                    }
+                    if pass & 8 != 0 {
+                        if let Some(dst) = bytes.get_mut(at3..at3 + 4) {
+                            dst.copy_from_slice(&w[3].to_le_bytes());
                         }
                     }
                 }
+            }
+        }
+        let general = FRAG_DEPTH_GENERAL[usize::from(lequal)];
+        for q in 0..batch.quads {
+            if fast_done & (1 << q) != 0 {
                 continue;
             }
+            let ql = q & QUAD_MASK;
+            let m = (alive_bits >> (ql * 4)) & 0xF;
+            if m == 0 {
+                continue;
+            }
+            general(
+                batch,
+                alive_bits,
+                q,
+                depth_buf,
+                bytes,
+                width,
+                write_depth,
+                full_mask,
+                keep,
+                alpha_or,
+            );
         }
         true
     }
