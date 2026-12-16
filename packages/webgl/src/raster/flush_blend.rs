@@ -37,7 +37,7 @@ pub(super) fn src_lanes_in_unit(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> b
     (0..4).all(|i| {
         [rs[i], gs[i], bs[i], as_[i]]
             .iter()
-            .all(|&v| v >= 0.0 && v <= 1.0)
+            .all(|&v| (0.0..=1.0).contains(&v))
     })
 }
 
@@ -327,9 +327,13 @@ pub(super) fn blend_cached_fixed_quad_const<const KIND: u8>(
         u16x8_extend_high_u8x16(packed),
         fixed_dst_pair(dst[2], dst[3]),
     );
-    let (p0, p1) = narrow_fixed_pair(out01);
-    let (p2, p3) = narrow_fixed_pair(out23);
-    [p0, p1, p2, p3]
+    let bytes = u8x16_narrow_i16x8(out01, out23);
+    [
+        (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<1>(bytes) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<2>(bytes) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<3>(bytes) as u32).to_le_bytes(),
+    ]
 }
 
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
@@ -453,7 +457,7 @@ pub(super) fn blend_cached_fast_quad(
                 return Some(px);
             }
         }
-        return Some(blend_cached_float_fast_quad(kind, sr, sg, sb, sa, dst));
+        Some(blend_cached_float_fast_quad(kind, sr, sg, sb, sa, dst))
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -509,6 +513,221 @@ pub(super) fn blend_cached_float_quad(
     pack_rgba8_quad(or_, og, ob, oa)
 }
 
+/// Blends one cached quad from the source lanes, stores its live pixels, and returns dirty rows.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
+    kind: BlendFastKind,
+    cache: &mut TileCache,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    idx: usize,
+    qm: u32,
+    alpha_or: u32,
+) -> u32 {
+    let at0 = idx;
+    let at1 = (idx + 1) & TILE_MASK;
+    let at2 = (idx + TILE_STRIDE) & TILE_MASK;
+    let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
+    let [p0, p1, p2, p3] = {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            if FIXED && src_lanes_in_unit(sr, sg, sb, sa) {
+                let dst = [
+                    cache.color[at0],
+                    cache.color[at1],
+                    cache.color[at2],
+                    cache.color[at3],
+                ];
+                blend_cached_fixed_quad_const::<KIND>(sr, sg, sb, sa, dst)
+            } else {
+                let dst = [
+                    cache.color[at0],
+                    cache.color[at1],
+                    cache.color[at2],
+                    cache.color[at3],
+                ];
+                blend_cached_generic_quad(kind, false, sr, sg, sb, sa, dst)
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        {
+            let _ = (FIXED, KIND, sr, sg, sb, sa);
+            let dst = [
+                cache.color[at0],
+                cache.color[at1],
+                cache.color[at2],
+                cache.color[at3],
+            ];
+            blend_cached_generic_quad(kind, false, sr, sg, sb, sa, dst)
+        }
+    };
+    let p0 = or_packed_px(p0, alpha_or);
+    let p1 = or_packed_px(p1, alpha_or);
+    let p2 = or_packed_px(p2, alpha_or);
+    let p3 = or_packed_px(p3, alpha_or);
+    let mut dirty = 0u32;
+    if qm == 0xF {
+        cache.color[at0] = p0;
+        cache.color[at1] = p1;
+        cache.color[at2] = p2;
+        cache.color[at3] = p3;
+        dirty |= row_mask(at0) | row_mask(at2);
+    } else {
+        if qm & 1 != 0 {
+            cache.color[at0] = p0;
+            dirty |= row_mask(at0);
+        }
+        if qm & 2 != 0 {
+            cache.color[at1] = p1;
+            dirty |= row_mask(at1);
+        }
+        if qm & 4 != 0 {
+            cache.color[at2] = p2;
+            dirty |= row_mask(at2);
+        }
+        if qm & 8 != 0 {
+            cache.color[at3] = p3;
+            dirty |= row_mask(at3);
+        }
+    }
+    dirty
+}
+
+/// Runtime-indexed depth-free blend loop for the tile cache.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blend_cached_nodepth_loop<const FIXED: bool, const KIND: u8>(
+    batch: &Batch,
+    cache: &mut TileCache,
+    tile: Rect,
+    write_mask: u32,
+    kind: BlendFastKind,
+    alpha_or: u32,
+    _write_depth: bool,
+    _func: CompareFunc,
+) {
+    let mut dirty_c = 0u32;
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let qm = (write_mask >> (ql * 4)) & 0xF;
+        if qm != 0 {
+            let px0 = batch.qx[ql];
+            let py0 = batch.qy[ql];
+            let idx = (((py0 - tile.y) * TILE_STRIDE as i32 + (px0 - tile.x)) as usize) & TILE_MASK;
+            dirty_c |= blend_cached_quad_store::<FIXED, KIND>(
+                kind,
+                cache,
+                batch.outs[0][0].0[ql],
+                batch.outs[0][1].0[ql],
+                batch.outs[0][2].0[ql],
+                batch.outs[0][3].0[ql],
+                idx,
+                qm,
+                alpha_or,
+            );
+        }
+    }
+    cache.dirty_color |= dirty_c;
+}
+
+/// Runtime-indexed depth-tested blend loop for the tile cache.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blend_cached_depth_loop<const FIXED: bool, const KIND: u8>(
+    batch: &Batch,
+    cache: &mut TileCache,
+    tile: Rect,
+    write_mask: u32,
+    kind: BlendFastKind,
+    alpha_or: u32,
+    write_depth: bool,
+    func: CompareFunc,
+) {
+    let mut dirty_c = 0u32;
+    let mut dirty_d = 0u32;
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let mut qm = (write_mask >> (ql * 4)) & 0xF;
+        if qm != 0 {
+            let px0 = batch.qx[ql];
+            let py0 = batch.qy[ql];
+            let idx = (((py0 - tile.y) * TILE_STRIDE as i32 + (px0 - tile.x)) as usize) & TILE_MASK;
+            let at0 = idx;
+            let at1 = (idx + 1) & TILE_MASK;
+            let at2 = (idx + TILE_STRIDE) & TILE_MASK;
+            let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
+            let zl = sanitize_depth_lane(batch.depth[ql]);
+            // A discard draw deferred its depth test to this flush; the others re-check
+            // against the same cache values early-Z saw, so both stay bit-identical.
+            let cur = Lane4::from_f32s(
+                cache.depth[at0],
+                cache.depth[at1],
+                cache.depth[at2],
+                cache.depth[at3],
+            );
+            let pass = match func {
+                CompareFunc::Less => zl.lt(cur),
+                CompareFunc::Lequal => zl.le(cur),
+                CompareFunc::Equal => zl.eq(cur),
+                CompareFunc::Greater => zl.gt(cur),
+                CompareFunc::Gequal => zl.ge(cur),
+                _ => Lane4::all_ones(),
+            };
+            qm &= pass.bitmask();
+            if qm != 0 {
+                if write_depth {
+                    let zs = zl.to_f32s();
+                    let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
+                    if qm == 0xF {
+                        cache.depth[at0] = z0;
+                        cache.depth[at1] = z1;
+                        cache.depth[at2] = z2;
+                        cache.depth[at3] = z3;
+                        dirty_d |= row_mask(at0) | row_mask(at2);
+                    } else {
+                        if qm & 1 != 0 {
+                            cache.depth[at0] = z0;
+                            dirty_d |= row_mask(at0);
+                        }
+                        if qm & 2 != 0 {
+                            cache.depth[at1] = z1;
+                            dirty_d |= row_mask(at1);
+                        }
+                        if qm & 4 != 0 {
+                            cache.depth[at2] = z2;
+                            dirty_d |= row_mask(at2);
+                        }
+                        if qm & 8 != 0 {
+                            cache.depth[at3] = z3;
+                            dirty_d |= row_mask(at3);
+                        }
+                    }
+                }
+                dirty_c |= blend_cached_quad_store::<FIXED, KIND>(
+                    kind,
+                    cache,
+                    batch.outs[0][0].0[ql],
+                    batch.outs[0][1].0[ql],
+                    batch.outs[0][2].0[ql],
+                    batch.outs[0][3].0[ql],
+                    idx,
+                    qm,
+                    alpha_or,
+                );
+            }
+        }
+    }
+    cache.dirty_color |= dirty_c;
+    cache.dirty_depth |= dirty_d;
+}
+
+/// Runtime-indexed blend loop dispatch: `0` skips depth entirely, `1` tests depth.
+pub(super) type BlendCachedLoopFn =
+    for<'a, 'b> fn(&'a Batch, &'b mut TileCache, Rect, u32, BlendFastKind, u32, bool, CompareFunc);
+
 impl<'a> Raster<'a> {
     /// Runtime-indexed blend flush dispatch so each fixed-point family keeps its own
     /// compact, monomorphic quad loop and the generic fallback stays out of line.
@@ -562,139 +781,19 @@ impl<'a> Raster<'a> {
         let Some(cache) = self.cache.as_mut() else {
             return;
         };
-        let mut dirty_c = 0u32;
-        let mut dirty_d = 0u32;
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let lane0 = ql * 4;
-            let mut qm = (write_mask >> lane0) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let col0 = (px0 - tile.x).clamp(0, TILE_SIZE - 1) as usize;
-            let col1 = (px0 + 1 - tile.x).clamp(0, TILE_SIZE - 1) as usize;
-            let row0 = (py0 - tile.y).clamp(0, TILE_SIZE - 1) as usize;
-            let row1 = (py0 + 1 - tile.y).clamp(0, TILE_SIZE - 1) as usize;
-            let at0 = row0 * TILE_STRIDE + col0;
-            let at1 = row0 * TILE_STRIDE + col1;
-            let at2 = row1 * TILE_STRIDE + col0;
-            let at3 = row1 * TILE_STRIDE + col1;
-            let zl = if depth_test {
-                sanitize_depth_lane(batch.depth[ql])
-            } else {
-                Lane4::zero()
-            };
-            let (z0, z1, z2, z3) = if write_depth {
-                let zs = zl.to_f32s();
-                (zs[0], zs[1], zs[2], zs[3])
-            } else {
-                (0.0, 0.0, 0.0, 0.0)
-            };
-            // A discard draw deferred its depth test to this flush; the others re-check
-            // against the same cache values early-Z saw, so both stay bit-identical.
-            if depth_test {
-                let cur = Lane4::from_f32s(
-                    cache.depth[at0],
-                    cache.depth[at1],
-                    cache.depth[at2],
-                    cache.depth[at3],
-                );
-                let pass = match func {
-                    CompareFunc::Less => zl.lt(cur),
-                    CompareFunc::Lequal => zl.le(cur),
-                    CompareFunc::Equal => zl.eq(cur),
-                    CompareFunc::Greater => zl.gt(cur),
-                    CompareFunc::Gequal => zl.ge(cur),
-                    _ => Lane4::all_ones(),
-                };
-                qm &= pass.bitmask();
-                if qm == 0 {
-                    continue;
-                }
-            }
-            if write_depth {
-                if qm == 0xF {
-                    cache.depth[at0] = z0;
-                    cache.depth[at1] = z1;
-                    cache.depth[at2] = z2;
-                    cache.depth[at3] = z3;
-                    dirty_d |= row_mask(at0) | row_mask((at0 + TILE_STRIDE) & TILE_MASK);
-                } else {
-                    if qm & 1 != 0 {
-                        cache.depth[at0] = z0;
-                        dirty_d |= row_mask(at0);
-                    }
-                    if qm & 2 != 0 {
-                        cache.depth[at1] = z1;
-                        dirty_d |= row_mask(at1);
-                    }
-                    if qm & 4 != 0 {
-                        cache.depth[at2] = z2;
-                        dirty_d |= row_mask(at2);
-                    }
-                    if qm & 8 != 0 {
-                        cache.depth[at3] = z3;
-                        dirty_d |= row_mask(at3);
-                    }
-                }
-            }
-            let dst = [
-                cache.color[at0],
-                cache.color[at1],
-                cache.color[at2],
-                cache.color[at3],
-            ];
-            let sr = batch.outs[0][0].0[ql];
-            let sg = batch.outs[0][1].0[ql];
-            let sb = batch.outs[0][2].0[ql];
-            let sa = batch.outs[0][3].0[ql];
-            let [p0, p1, p2, p3] = {
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                {
-                    if FIXED && src_lanes_in_unit(sr, sg, sb, sa) {
-                        blend_cached_fixed_quad_const::<KIND>(sr, sg, sb, sa, dst)
-                    } else {
-                        blend_cached_generic_quad(kind, false, sr, sg, sb, sa, dst)
-                    }
-                }
-                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                {
-                    let _ = (FIXED, KIND, sr, sg, sb, sa);
-                    blend_cached_generic_quad(kind, false, sr, sg, sb, sa, dst)
-                }
-            };
-            let p0 = or_packed_px(p0, alpha_or);
-            let p1 = or_packed_px(p1, alpha_or);
-            let p2 = or_packed_px(p2, alpha_or);
-            let p3 = or_packed_px(p3, alpha_or);
-            if qm == 0xF {
-                cache.color[at0] = p0;
-                cache.color[at1] = p1;
-                cache.color[at2] = p2;
-                cache.color[at3] = p3;
-                dirty_c |= row_mask(at0) | row_mask((at0 + TILE_STRIDE) & TILE_MASK);
-            } else {
-                if qm & 1 != 0 {
-                    cache.color[at0] = p0;
-                    dirty_c |= row_mask(at0);
-                }
-                if qm & 2 != 0 {
-                    cache.color[at1] = p1;
-                    dirty_c |= row_mask(at1);
-                }
-                if qm & 4 != 0 {
-                    cache.color[at2] = p2;
-                    dirty_c |= row_mask(at2);
-                }
-                if qm & 8 != 0 {
-                    cache.color[at3] = p3;
-                    dirty_c |= row_mask(at3);
-                }
-            }
-        }
-        cache.dirty_color |= dirty_c;
-        cache.dirty_depth |= dirty_d;
+        let table: [BlendCachedLoopFn; 2] = [
+            blend_cached_nodepth_loop::<FIXED, KIND>,
+            blend_cached_depth_loop::<FIXED, KIND>,
+        ];
+        table[usize::from(depth_test)](
+            batch,
+            cache,
+            tile,
+            write_mask,
+            kind,
+            alpha_or,
+            write_depth,
+            func,
+        );
     }
 }
