@@ -551,6 +551,12 @@ struct ProgramObject {
     uniform_gen: u64,
     /// `uniform_gen` at the last draw, so a clip-cache key is skipped while uniforms animate.
     clip_cache_gen: u64,
+    /// Draw identity and buffer versions of the last clip-cache probe.
+    clip_probe_valid: bool,
+    clip_probe_id: u64,
+    clip_probe_sig: u64,
+    /// True when the same draw's buffer versions changed on consecutive draws.
+    clip_probe_changed: bool,
     /// True when no draw-level op writes a register `ShaderVm::init_draw` fills, so the
     /// register file still holds this shader's constants, uniforms and setup results.
     vs_setup_stable: bool,
@@ -589,6 +595,10 @@ impl ProgramObject {
             ubo_sync_generation: 0,
             uniform_gen: 0,
             clip_cache_gen: u64::MAX,
+            clip_probe_valid: false,
+            clip_probe_id: 0,
+            clip_probe_sig: 0,
+            clip_probe_changed: false,
             vs_setup_stable: false,
             fs_branch_slots: Box::new([]),
             fs_spec_source: None,
@@ -849,6 +859,10 @@ fn build_and_commit_program(
         ubo_sync_generation: 0,
         uniform_gen,
         clip_cache_gen: u64::MAX,
+        clip_probe_valid: false,
+        clip_probe_id: 0,
+        clip_probe_sig: 0,
+        clip_probe_changed: false,
         vs_setup_stable,
         fs_branch_slots,
         fs_spec_source,
@@ -1450,6 +1464,8 @@ struct ClipCacheEntry {
     clip: Vec<f32>,
     stride: usize,
     indices: Vec<u32>,
+    /// True when some triangle's vertices share an outside frustum half-space.
+    frustum_reject: bool,
 }
 
 impl ClipCacheEntry {
@@ -1469,8 +1485,8 @@ struct StaticClipCache {
 }
 
 impl StaticClipCache {
-    fn get(&self, key: u128) -> Option<&ClipCacheEntry> {
-        self.entries.iter().find(|entry| entry.key == key)
+    fn position(&self, key: u128) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.key == key)
     }
 
     /// Inserts `entry`, evicting oldest entries until the entry and byte caps both hold.
@@ -1541,14 +1557,24 @@ impl ClipKey {
     }
 
     fn write_f32s(&mut self, values: &[f32]) {
-        for &value in values {
-            self.write_f32(value);
+        let mut chunks = values.chunks_exact(2);
+        for pair in &mut chunks {
+            let lo = pair[0].to_bits() as u64;
+            let hi = pair[1].to_bits() as u64;
+            self.write_u64(lo | (hi << 32));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            self.write_f32(last);
         }
     }
 
     fn write_u32s(&mut self, values: &[u32]) {
-        for &value in values {
-            self.write_u32(value);
+        let mut chunks = values.chunks_exact(2);
+        for pair in &mut chunks {
+            self.write_u64(pair[0] as u64 | ((pair[1] as u64) << 32));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            self.write_u32(last);
         }
     }
 
@@ -6606,7 +6632,7 @@ impl GlContext {
 
     /// Uploads the selected dirty bits of one FBO into their attached textures/renderbuffers.
     fn sync_fbo_mask(&mut self, id: u32, mask: u8) {
-        let Some(fbo) = self.framebuffers.get(&id) else {
+        let Some(fbo) = self.framebuffers.get_mut(&id) else {
             self.forget_dirty_fbo(id);
             return;
         };
@@ -6618,13 +6644,12 @@ impl GlContext {
         let depth = fbo.depth;
         let stencil = fbo.stencil;
         let (width, height) = (fbo.target.width, fbo.target.height);
-        if sync_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT) != 0 {
-            if let Some(fbo) = self.framebuffers.get_mut(&id) {
-                fbo.target.materialize_depth();
-                fbo.target.materialize_stencil();
-            }
+        if sync_mask & FBO_DEPTH_DIRTY_BIT != 0 {
+            fbo.target.materialize_depth();
         }
-        let Some(fbo) = self.framebuffers.get(&id) else { return };
+        if sync_mask & FBO_STENCIL_DIRTY_BIT != 0 {
+            fbo.target.materialize_stencil();
+        }
         for index in 0..MAX_MRT_OUTPUTS {
             if sync_mask & (1u8 << index) == 0 {
                 continue;
@@ -6669,12 +6694,9 @@ impl GlContext {
                 }
             }
         }
-        let mut clean = false;
-        if let Some(fbo) = self.framebuffers.get_mut(&id) {
-            fbo.fbo_dirty_mask &= !sync_mask;
-            clean = Self::dirty_texture_mask(fbo, fbo.fbo_dirty_mask) == 0;
-            fbo.dirty_listed = !clean;
-        }
+        fbo.fbo_dirty_mask &= !sync_mask;
+        let clean = Self::dirty_texture_mask(fbo, fbo.fbo_dirty_mask) == 0;
+        fbo.dirty_listed = !clean;
         if clean {
             self.forget_dirty_fbo(id);
         }
@@ -8867,27 +8889,52 @@ impl GlContext {
         }
     }
 
+    /// Identity and buffer-version fingerprint of a draw's vertex stream, cheap enough to
+    /// check before hashing indices and uniforms.
+    fn clip_buffer_probe(
+        bound_vao: u32,
+        vao: &VertexArray,
+        buffers: &HashMap<u32, BufferObject>,
+        primitive: PrimitiveMode,
+        index_len: usize,
+        base_instance: u32,
+    ) -> (u64, u64) {
+        let mut id = FNV_OFFSET_BASIS;
+        let mut sig = FNV_OFFSET_BASIS;
+        id = (id ^ bound_vao as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ primitive as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ base_instance as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ index_len as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ vao.element_buffer as u64).wrapping_mul(FNV_PRIME);
+        let element_version =
+            buffers.get(&vao.element_buffer).map_or(0, |buffer| buffer.version);
+        sig = (sig ^ element_version).wrapping_mul(FNV_PRIME);
+        for attrib in &vao.attribs {
+            if !attrib.enabled {
+                continue;
+            }
+            id = (id ^ attrib.buffer as u64).wrapping_mul(FNV_PRIME);
+            let version = buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version);
+            sig = (sig ^ version).wrapping_mul(FNV_PRIME);
+        }
+        (id, sig)
+    }
+
     /// 128-bit `StaticClipCache` key over every input that determines a draw's vertex
     /// output, or `None` when the draw must shade. Textures, instancing, and oversized
-    /// streams stay on the direct path.
+    /// streams stay on the direct path, and consecutive buffer rewrites stop caching.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn clip_cache_key(
-        &self,
+        &mut self,
         pid: u32,
-        program: &ProgramObject,
         primitive: PrimitiveMode,
         indices: &[u32],
         base_instance: u32,
         instance_count: u32,
         varying_slots: usize,
     ) -> Option<u128> {
-        if instance_count != 1 || !program.vs_sampler_slots.is_empty() {
-            return None;
-        }
-        // Keep the cache inside the context budget: only enable it when the whole cache cap
-        // fits, so a tiny test context never pins vertex output it cannot afford.
-        if self.max_memory_bytes < CLIP_CACHE_MAX_BYTES {
+        if instance_count != 1 || self.max_memory_bytes < CLIP_CACHE_MAX_BYTES {
             return None;
         }
         let stride = CLIP_HEADER_FLOATS + varying_slots.min(MAX_VARYING_SLOTS);
@@ -8896,7 +8943,39 @@ impl GlContext {
         if clip_bytes > CLIP_CACHE_MAX_ENTRY_BYTES {
             return None;
         }
+        let program = self.programs.get_mut(&pid)?;
+        if !program.vs_sampler_slots.is_empty() {
+            return None;
+        }
         let vao = self.vaos.get(&self.bound_vao)?;
+        let (probe_id, probe_sig) = Self::clip_buffer_probe(
+            self.bound_vao,
+            vao,
+            &self.buffers,
+            primitive,
+            indices.len(),
+            base_instance,
+        );
+        let allow = if program.clip_probe_valid && program.clip_probe_id == probe_id {
+            if program.clip_probe_sig == probe_sig {
+                program.clip_probe_changed = false;
+                true
+            } else {
+                program.clip_probe_sig = probe_sig;
+                let allow = !program.clip_probe_changed;
+                program.clip_probe_changed = true;
+                allow
+            }
+        } else {
+            program.clip_probe_valid = true;
+            program.clip_probe_id = probe_id;
+            program.clip_probe_sig = probe_sig;
+            program.clip_probe_changed = false;
+            true
+        };
+        if !allow {
+            return None;
+        }
         let mut key = ClipKey::new();
         key.write_u32(pid);
         key.write_u64(self.program_link_gen);
@@ -8909,22 +8988,30 @@ impl GlContext {
         // The synced stage uniforms already include every UBO the VS reads.
         key.write_f32s(&program.vs_uniforms);
         for attrib in &vao.attribs {
-            key.write_u64(attrib.enabled as u64);
-            key.write_u32(attrib.size as u32);
-            key.write_u32(attrib.ty);
-            key.write_u64(attrib.normalized as u64);
-            key.write_u32(attrib.stride as u32);
-            key.write_u64(attrib.offset as u64);
-            key.write_u32(attrib.divisor);
-            key.write_u32(attrib.buffer);
-            let buffer_version = if attrib.enabled {
-                self.buffers.get(&attrib.buffer).map_or(0, |b| b.version)
+            if attrib.enabled {
+                key.write_u64(1);
+                let size_ty = (attrib.size as u32 as u64) | ((attrib.ty as u64) << 32);
+                key.write_u64(size_ty);
+                let flags_stride = u64::from(attrib.normalized)
+                    | (u64::from(attrib.integer) << 1)
+                    | ((attrib.stride as u32 as u64) << 32);
+                key.write_u64(flags_stride);
+                key.write_u64(attrib.offset as u64);
+                let divisor_buffer =
+                    attrib.divisor as u64 | ((attrib.buffer as u64) << 32);
+                key.write_u64(divisor_buffer);
+                let version =
+                    self.buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version);
+                key.write_u64(version);
             } else {
-                0
-            };
-            key.write_u64(buffer_version);
-            key.write_u64(attrib.integer as u64);
-            key.write_f32s(&attrib.generic);
+                key.write_u64(0);
+                let lo = attrib.generic[0].to_bits() as u64
+                    | ((attrib.generic[1].to_bits() as u64) << 32);
+                let hi = attrib.generic[2].to_bits() as u64
+                    | ((attrib.generic[3].to_bits() as u64) << 32);
+                key.write_u64(lo);
+                key.write_u64(hi);
+            }
         }
         key.write_u32(vao.element_buffer);
         key.write_u64(self.buffers.get(&vao.element_buffer).map_or(0, |b| b.version));
@@ -9113,7 +9200,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         };
-        let (has_fs_branch, needs_ubo_sync) = {
+        let (has_fs_branch, needs_ubo_sync, has_samplers) = {
             let Some(program) = self.programs.get(&pid) else {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
@@ -9126,6 +9213,7 @@ impl GlContext {
                 !program.fs_branch_slots.is_empty(),
                 program.slab.block_count() != 0
                     && program.ubo_sync_generation != self.ubo_generation,
+                !program.fs_sampler_slots.is_empty() || !program.vs_sampler_slots.is_empty(),
             )
         };
         let batched = instance_count > 1
@@ -9151,23 +9239,31 @@ impl GlContext {
         // runs the folded fragment stage without recompiling.
         let fs_variant = if has_fs_branch { self.select_fs_variant(pid) } else { None };
         let draw_fbo = self.bound_draw_fbo;
-        if !self.dirty_fbos.is_empty() {
+        if !self.dirty_fbos.is_empty() && has_samplers {
             self.sync_fbo_sampler_dependencies(pid);
         }
         self.refresh_draw_state();
-        let Some(program) = self.programs.get(&pid) else { return };
-        let Some(compiled) = program.compiled.as_deref() else { return };
-        let varying_slots = compiled.total_varying_slots as usize;
+        let draw_height = if draw_fbo == 0 {
+            self.default_target.height
+        } else {
+            self.framebuffers.get(&draw_fbo).map_or(0, |fbo| fbo.target.height)
+        };
+        let (varying_slots, uniform_gen, cache_stable) = {
+            let Some(program) = self.programs.get(&pid) else { return };
+            let Some(compiled) = program.compiled.as_deref() else { return };
+            let uniform_gen = program.uniform_gen;
+            (
+                compiled.total_varying_slots as usize,
+                uniform_gen,
+                program.clip_cache_gen == u64::MAX || program.clip_cache_gen == uniform_gen,
+            )
+        };
         // A static draw's vertex output is reused verbatim when nothing it reads changed.
         // A uniform change makes every cached entry for this program unreachable, so skip
         // hashing and copying the stream while the draw's uniforms animate.
-        let uniform_gen = program.uniform_gen;
-        let cache_stable =
-            program.clip_cache_gen == u64::MAX || program.clip_cache_gen == uniform_gen;
         let cache_key = if cache_stable {
             self.clip_cache_key(
                 pid,
-                program,
                 primitive,
                 indices,
                 base_instance,
@@ -9178,12 +9274,26 @@ impl GlContext {
             None
         };
         let mut cache_hit = false;
+        let mut borrow_index = None;
         if let Some(key) = cache_key {
-            if let Some(entry) = self.clip_cache.get(key) {
+            if let Some(index) = self.clip_cache.position(key) {
+                let entry = &self.clip_cache.entries[index];
                 debug_assert_eq!(entry.stride, CLIP_HEADER_FLOATS + varying_slots);
                 debug_assert_eq!(entry.indices.len(), indices.len());
-                self.clip_verts.begin(varying_slots);
-                self.clip_verts.flat_mut().extend_from_slice(&entry.clip);
+                let borrow_raw = primitive != PrimitiveMode::Triangles
+                    || !clip_stream_needs_reject(
+                        &entry.clip,
+                        entry.stride,
+                        entry.frustum_reject,
+                        &self.draw_state,
+                        draw_height,
+                    );
+                if borrow_raw {
+                    borrow_index = Some(index);
+                } else {
+                    self.clip_verts.begin(varying_slots);
+                    self.clip_verts.flat_mut().extend_from_slice(&entry.clip);
+                }
                 cache_hit = true;
             }
         }
@@ -9191,6 +9301,8 @@ impl GlContext {
         if cache_hit {
             self.clip_cache_hits += 1;
         }
+        let Some(program) = self.programs.get(&pid) else { return };
+        let Some(compiled) = program.compiled.as_deref() else { return };
         // Each stage reads its own slots, so a vertex and a fragment sampler on slot 0 stay
         // separate bindings instead of overwriting one shared slot.
         let sources = SamplerSources {
@@ -9203,18 +9315,26 @@ impl GlContext {
             nearest_mips: self.quality.bilinear_mipmaps,
             webgl2: self.api == GlApi::WebGl2,
         };
-        let fs_samplers = Self::build_sampler_set(
-            &sources,
-            &program.fs_sampler_slots,
-            &program.fs_sampler_targets,
-            &program.fs_sampler_units,
-        );
-        let vs_samplers = Self::build_sampler_set(
-            &sources,
-            &program.vs_sampler_slots,
-            &program.vs_sampler_targets,
-            &program.vs_sampler_units,
-        );
+        let fs_samplers = if program.fs_sampler_slots.is_empty() {
+            None
+        } else {
+            Self::build_sampler_set(
+                &sources,
+                &program.fs_sampler_slots,
+                &program.fs_sampler_targets,
+                &program.fs_sampler_units,
+            )
+        };
+        let vs_samplers = if program.vs_sampler_slots.is_empty() {
+            None
+        } else {
+            Self::build_sampler_set(
+                &sources,
+                &program.vs_sampler_slots,
+                &program.vs_sampler_targets,
+                &program.vs_sampler_units,
+            )
+        };
         let fs_sampler_set: &BoundSamplers<'_> = fs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
         let vs_sampler_set: &BoundSamplers<'_> = vs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
         let total_slots = vert_out::VARYING_BASE as usize + varying_slots;
@@ -9296,11 +9416,6 @@ impl GlContext {
         };
         Self::splat_generic_attribs(per_vertex, inputs);
         Self::splat_generic_attribs(per_instance, inputs);
-        let draw_height = if draw_fbo == 0 {
-            self.default_target.height
-        } else {
-            self.framebuffers.get(&draw_fbo).map_or(0, |fbo| fbo.target.height)
-        };
         // Cache entries store the raw pre-cull stream, so only uncached draws fuse culling.
         let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none();
         let (draw_program, draw_kernel) = match fs_variant.and_then(|i| program.fs_spec_cache.get(i))
@@ -9315,7 +9430,7 @@ impl GlContext {
             let group = group_instances.min(instance_count - done);
             let first_instance = base_instance.wrapping_add(done);
             if cache_hit {
-                // The lookup above already filled `clip_verts` from the cached stream.
+                // The lookup above reused the cached stream, borrowed or copied.
             } else {
                 self.clip_verts.begin(varying_slots);
                 let cull = if fuse_cull {
@@ -9453,7 +9568,7 @@ impl GlContext {
                 }
             }
             let is_default = draw_fbo == 0;
-            if primitive == PrimitiveMode::Triangles && !fuse_cull {
+            if primitive == PrimitiveMode::Triangles && !fuse_cull && borrow_index.is_none() {
                 // Rejecting here skips the clip, varying and bin work a culled triangle would
                 // only pay for before the rasterizer dropped it anyway.
                 Self::reject_triangle_verts(&mut self.clip_verts, &state, draw_height);
@@ -9466,10 +9581,16 @@ impl GlContext {
                     None => return,
                 }
             };
+            let (vertices, stride) = match borrow_index
+                .and_then(|index| self.clip_cache.entries.get(index))
+            {
+                Some(entry) => (entry.clip.as_slice(), entry.stride),
+                None => (self.clip_verts.flat(), self.clip_verts.stride()),
+            };
             self.rasterizer.draw_primitives_cached(
                 primitive,
-                self.clip_verts.flat(),
-                self.clip_verts.stride(),
+                vertices,
+                stride,
                 draw_program,
                 &program.fs_uniforms,
                 fs_sampler_set,
@@ -9517,20 +9638,14 @@ impl GlContext {
         let mut run_start = 0usize;
         for triangle in 0..count / 3 {
             let base = triangle * 3 * stride;
-            let code0 = clip_outcode_at(data, base);
-            let mut rejected = false;
-            if code0 != 0 {
-                let at1 = base + stride;
-                let code1 = clip_outcode_at(data, at1);
-                if code1 != 0 {
-                    let at2 = at1 + stride;
-                    let code2 = clip_outcode_at(data, at2);
-                    rejected = code0 & code1 & code2 != 0;
-                }
-            }
-            if !rejected && state.cull_mode != CullMode::None {
-                rejected = triangle_culled(state, height as f32, data, base, stride);
-            }
+            let rejected = triangle_rejected_at(
+                state,
+                height as f32,
+                data,
+                base,
+                base + stride,
+                base + stride * 2,
+            );
             if rejected {
                 if run_start < base {
                     if write != run_start {
@@ -11840,11 +11955,31 @@ fn store_clip_cache_entry(
     key: u128,
     indices: &[u32],
 ) {
+    let data = clip_verts.flat();
+    let stride = clip_verts.stride();
+    let count = data.len().checked_div(stride).unwrap_or(0);
+    let mut frustum_reject = false;
+    if stride >= CLIP_HEADER_FLOATS {
+        for triangle in 0..count / 3 {
+            let base = triangle * 3 * stride;
+            let code0 = clip_outcode_at(data, base);
+            if code0 != 0
+                && code0
+                    & clip_outcode_at(data, base + stride)
+                    & clip_outcode_at(data, base + stride * 2)
+                    != 0
+            {
+                frustum_reject = true;
+                break;
+            }
+        }
+    }
     let entry = ClipCacheEntry {
         key,
-        clip: clip_verts.flat().to_vec(),
-        stride: clip_verts.stride(),
+        clip: data.to_vec(),
+        stride,
         indices: indices.to_vec(),
+        frustum_reject,
     };
     cache.insert(entry);
 }
@@ -12017,24 +12152,6 @@ fn triangle_culled_at(
     }
 }
 
-/// Culls a triangle at three contiguous clip vertices.
-fn triangle_culled(
-    state: &DrawState,
-    height: f32,
-    data: &[f32],
-    base: usize,
-    stride: usize,
-) -> bool {
-    triangle_culled_at(
-        state,
-        height,
-        data,
-        base,
-        base.saturating_add(stride),
-        base.saturating_add(stride.saturating_mul(2)),
-    )
-}
-
 /// Cull plan fused into triangle expansion, matching `reject_triangle_verts`.
 #[derive(Clone, Copy)]
 enum TriangleCull<'a> {
@@ -12083,6 +12200,47 @@ fn triangle_rejected_at(
         }
     }
     state.cull_mode != CullMode::None && triangle_culled_at(state, height, data, at0, at1, at2)
+}
+
+/// True when a cached stream has any triangle whose winding is culled by `state`.
+#[inline(never)]
+fn clip_stream_culls_any(data: &[f32], stride: usize, state: &DrawState, height: u32) -> bool {
+    let count = data.len() / stride;
+    let height = height as f32;
+    (0..count / 3).any(|triangle| {
+        let base = triangle * 3 * stride;
+        triangle_culled_at(state, height, data, base, base + stride, base + stride * 2)
+    })
+}
+
+/// True when `reject_triangle_verts` would change a cached triangle stream.
+fn clip_stream_needs_reject(
+    data: &[f32],
+    stride: usize,
+    frustum_reject: bool,
+    state: &DrawState,
+    height: u32,
+) -> bool {
+    if stride < CLIP_HEADER_FLOATS || height == 0 {
+        return false;
+    }
+    let count = data.len() / stride;
+    if count % 3 != 0 {
+        return true;
+    }
+    match TriangleCull::for_draw(state, height, stride) {
+        TriangleCull::None => false,
+        TriangleCull::RejectAll => count != 0,
+        TriangleCull::Test { .. } => {
+            if frustum_reject {
+                true
+            } else if state.cull_mode == CullMode::None {
+                false
+            } else {
+                clip_stream_culls_any(data, stride, state, height)
+            }
+        }
+    }
 }
 
 /// Yields the next `(start, end)` chunk of `len` indices and advances `off` past it.
@@ -21243,6 +21401,67 @@ void main(){
         assert_eq!(ctx.clip_cache_hits, 1, "a uniform change must miss the cache");
     }
 
+    /// A cache hit with no rejected triangle borrows the cached stream instead of copying.
+    #[test]
+    fn clip_cache_hit_borrows_the_cached_stream_without_copying() {
+        let mut ctx = clip_position_context(8);
+        let verts =
+            [[-0.9f32, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [-0.45, 0.0, 0.0, 1.0]];
+        upload_clip_verts(&mut ctx, &verts);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        let first = ctx.read_pixels(0, 0, 8, 8);
+        assert_eq!(ctx.clip_cache_hits, 0, "the first draw shades");
+        assert!(!ctx.clip_verts.flat().is_empty(), "the miss filled the scratch");
+        ctx.clip_verts.begin(0);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
+        assert!(ctx.clip_verts.flat().is_empty(), "the hit borrows the cached stream");
+        assert_eq!(ctx.read_pixels(0, 0, 8, 8), first, "the borrowed stream draws the pixels");
+        assert_ne!(first, vec![0u8; 64], "the triangle painted pixels");
+    }
+
+    /// Consecutive buffer rewrites skip clip-cache hashing and stores, then recover when static.
+    #[test]
+    fn consecutive_buffer_rewrites_skip_clip_cache_stores_until_static_again() {
+        let mut ctx = clip_position_context(8);
+        let encode = |verts: &[[f32; 4]]| -> Vec<u8> {
+            let mut bytes = Vec::with_capacity(verts.len() * 16);
+            for vertex in verts {
+                for value in vertex {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            bytes
+        };
+        let left = [[-0.9f32, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [-0.45, 0.0, 0.0, 1.0]];
+        let right = [[0.9f32, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [0.45, 0.0, 0.0, 1.0]];
+        let top = [[-0.8f32, 0.2, 0.0, 1.0], [0.0, 0.2, 0.0, 1.0], [-0.4, 0.9, 0.0, 1.0]];
+        upload_clip_verts(&mut ctx, &left);
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache.entries.len(), 1, "first draw stores one entry");
+        ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&right));
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache.entries.len(), 2, "the first rewrite stores its entry");
+        ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&top));
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache.entries.len(), 2, "consecutive rewrites skip stores");
+        ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&right));
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache.entries.len(), 2, "rewrites keep skipping stores");
+        assert_eq!(ctx.clip_cache_hits, 0, "dynamic draws never hit");
+        let painted = ctx.read_pixels(0, 0, 8, 8);
+        assert_ne!(painted, vec![0u8; 64], "dynamic draws still paint");
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache.entries.len(), 3, "static draw stores again");
+        ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+        assert_eq!(ctx.clip_cache_hits, 1, "static repeat hits again");
+        assert_eq!(ctx.read_pixels(0, 0, 8, 8), painted, "recovered cache matches pixels");
+    }
+
     /// A small tiled quad reports a dirty rect enclosing only its own 32x32 tiles, and
     /// `take_dirty` resets the frame bitset for the next frame.
     #[test]
@@ -21295,6 +21514,114 @@ void main(){
         );
         assert!(ctx.take_dirty(), "the draw marks the canvas dirty");
         assert_eq!(ctx.frame_dirty_rect(), None, "take_dirty resets the frame bitset");
+    }
+
+    /// Syncing one scalar plane leaves the other deferred and dirty until its own bit syncs.
+    #[test]
+    fn sync_fbo_mask_materializes_only_requested_scalar_planes() {
+        let mut ctx = GlContext::new(ContextConfig {
+            width: 4,
+            height: 4,
+            api: GlApi::WebGl2,
+            depth: true,
+            stencil: true,
+            alpha: true,
+            premultiplied_alpha: false,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        })
+        .expect("context");
+        let color = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, color);
+        ctx.tex_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            constants::RGBA8,
+            4,
+            4,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            None,
+        );
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 4, 4);
+        let stencil = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, stencil);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::STENCIL_INDEX8, 4, 4);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_2D,
+            color,
+            0,
+        );
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::STENCIL_ATTACHMENT,
+            constants::RENDERBUFFER,
+            stencil,
+        );
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_COMPLETE
+        );
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear_depth(0.25);
+        ctx.clear_stencil(7);
+        ctx.clear(
+            constants::COLOR_BUFFER_BIT
+                | constants::DEPTH_BUFFER_BIT
+                | constants::STENCIL_BUFFER_BIT,
+        );
+        {
+            let target = &ctx.framebuffers.get(&fbo).expect("fbo").target;
+            assert!(target.is_depth_deferred());
+            assert!(target.is_stencil_deferred());
+        }
+        // A color-only sync uploads the color plane and touches no scalar plane.
+        ctx.sync_fbo_mask(fbo, 1);
+        {
+            let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+            assert!(entry.target.is_depth_deferred());
+            assert!(entry.target.is_stencil_deferred());
+            assert_eq!(
+                entry.fbo_dirty_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT),
+                FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT
+            );
+        }
+        // A depth-only sync materializes depth but leaves stencil deferred and dirty.
+        ctx.sync_fbo_mask(fbo, FBO_DEPTH_DIRTY_BIT);
+        {
+            let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+            assert!(!entry.target.is_depth_deferred());
+            assert!(entry.target.is_stencil_deferred());
+            assert_eq!(entry.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT, FBO_STENCIL_DIRTY_BIT);
+        }
+        let depth_bytes = &ctx.renderbuffers.get(&depth).expect("depth rb").data;
+        assert_eq!(f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap()), 0.25);
+        assert!(
+            ctx.renderbuffers.get(&stencil).expect("stencil rb").data.iter().all(|&b| b == 0),
+            "stencil was not uploaded yet"
+        );
+        ctx.sync_fbo_mask(fbo, FBO_STENCIL_DIRTY_BIT);
+        {
+            let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+            assert!(!entry.target.is_depth_deferred());
+            assert!(!entry.target.is_stencil_deferred());
+            assert_eq!(entry.fbo_dirty_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT), 0);
+        }
+        assert!(
+            ctx.renderbuffers.get(&stencil).expect("stencil rb").data.iter().all(|&b| b == 7)
+        );
     }
 
     /// A display-capped readback prices the logical resample buffer and the packed result
