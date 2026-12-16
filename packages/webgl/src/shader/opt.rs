@@ -883,7 +883,7 @@ impl Op {
         )
     }
 
-    /// Texture sampling, which has observable side effects through the sampler contract.
+    /// Texture sampling and fetch ops, which `is_reorder_barrier` keeps in place.
     fn is_sampler(&self) -> bool {
         matches!(
             self,
@@ -923,18 +923,6 @@ impl Op {
                 | Op::EndIfExit { .. }
                 | Op::MaskElse { .. }
                 | Op::MaskPop
-                | Op::Sample2D { .. }
-                | Op::Sample2DLod { .. }
-                | Op::SampleCube { .. }
-                | Op::TexelFetch2D { .. }
-                | Op::SampleCubeLod { .. }
-                | Op::Sample2DShadow { .. }
-                | Op::Sample2DArray { .. }
-                | Op::Sample2DArrayLod { .. }
-                | Op::Sample3D { .. }
-                | Op::Sample3DLod { .. }
-                | Op::TexelFetch2DArray { .. }
-                | Op::TexelFetch3D { .. }
         )
     }
 
@@ -947,18 +935,6 @@ impl Op {
                 | Op::ExitIf { .. }
                 | Op::ExitIfCmp { .. }
                 | Op::EndIfExit { .. }
-                | Op::Sample2D { .. }
-                | Op::Sample2DLod { .. }
-                | Op::SampleCube { .. }
-                | Op::TexelFetch2D { .. }
-                | Op::SampleCubeLod { .. }
-                | Op::Sample2DShadow { .. }
-                | Op::Sample2DArray { .. }
-                | Op::Sample2DArrayLod { .. }
-                | Op::Sample3D { .. }
-                | Op::Sample3DLod { .. }
-                | Op::TexelFetch2DArray { .. }
-                | Op::TexelFetch3D { .. }
         )
     }
 
@@ -4937,6 +4913,8 @@ enum CseOp {
     MulAdd,
     Clamp,
     Select,
+    TextureSize2D,
+    TextureSize3D,
 }
 
 /// A pure expression's identity for common-subexpression elimination.
@@ -4946,12 +4924,14 @@ struct CseKey {
     a: u16,
     b: u16,
     c: u16,
+    sampler: u8,
 }
 
 impl Hash for CseKey {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let packed = (u64::from(self.op as u8) << 48)
+        let packed = (u64::from(self.op as u8) << 56)
+            | (u64::from(self.sampler) << 48)
             | (u64::from(self.a) << 32)
             | (u64::from(self.b) << 16)
             | u64::from(self.c);
@@ -4961,20 +4941,25 @@ impl Hash for CseKey {
 
 impl CseKey {
     fn unary(op: CseOp, a: u16) -> Self {
-        Self { op, a, b: 0, c: 0 }
+        Self { op, a, b: 0, c: 0, sampler: 0 }
     }
 
     fn binary(op: CseOp, a: u16, b: u16) -> Self {
-        Self { op, a, b, c: 0 }
+        Self { op, a, b, c: 0, sampler: 0 }
     }
 
     /// Binary key for operations whose operand order cannot change their result bits.
     fn comm(op: CseOp, a: u16, b: u16) -> Self {
-        Self { op, a: a.min(b), b: a.max(b), c: 0 }
+        Self { op, a: a.min(b), b: a.max(b), c: 0, sampler: 0 }
     }
 
     fn ternary(op: CseOp, a: u16, b: u16, c: u16) -> Self {
-        Self { op, a, b, c }
+        Self { op, a, b, c, sampler: 0 }
+    }
+
+    /// Key for a `textureSize` query: the sampler and `lod` register identify the result.
+    fn texture_size(op: CseOp, sampler: u8, lod: u16) -> Self {
+        Self { op, a: lod, b: 0, c: 0, sampler }
     }
 
     /// The key of `op` and the register it writes, if `op` is pure and unmasked.
@@ -5032,6 +5017,12 @@ impl CseKey {
             }
             Op::Clamp { dst, x, lo, hi } => (CseKey::ternary(Clamp, x, lo, hi), dst),
             Op::Select { dst, cond, t, f } => (CseKey::ternary(Select, cond, t, f), dst),
+            Op::TextureSize2D { dst, sampler, lod } => {
+                (CseKey::texture_size(TextureSize2D, sampler, lod), dst)
+            }
+            Op::TextureSize3D { dst, sampler, lod } => {
+                (CseKey::texture_size(TextureSize3D, sampler, lod), dst)
+            }
             _ => return None,
         };
         Some((key, dst))
@@ -5044,14 +5035,17 @@ impl CseKey {
             CseOp::Dot3 => in_range(self.a) || in_range(self.b),
             CseOp::Norm3 => in_range(self.a),
             CseOp::Cross3 => in_range(self.a) || in_range(self.b),
+            CseOp::TextureSize2D | CseOp::TextureSize3D => self.a == r,
             _ => self.a == r || self.b == r || self.c == r,
         }
     }
 
-    /// Registers the expression writes: `Norm3`/`Cross3` produce a contiguous vec3.
+    /// Registers the expression writes: `Norm3`/`Cross3` produce a contiguous vec3, and
+    /// `textureSize` produces two or three dimensions.
     fn dst_width(self) -> u16 {
         match self.op {
-            CseOp::Norm3 | CseOp::Cross3 => 3,
+            CseOp::Norm3 | CseOp::Cross3 | CseOp::TextureSize3D => 3,
+            CseOp::TextureSize2D => 2,
             _ => 1,
         }
     }
@@ -5069,6 +5063,7 @@ impl CseKey {
                 for_each_lane3(self.b, &mut f);
             }
             CseOp::Norm3 => for_each_lane3(self.a, &mut f),
+            CseOp::TextureSize2D | CseOp::TextureSize3D => f(self.a),
             _ => {
                 f(self.a);
                 f(self.b);
@@ -11568,6 +11563,104 @@ mod tests {
         let regs = super::max_reg(&ops);
         super::eliminate_common_subexprs(&mut ops, regs, &mut super::Scratch::default());
         assert!(matches!(ops[2], Op::Cross3 { .. }), "{ops:?}");
+    }
+
+    #[test]
+    fn eliminates_dead_texture_samples_only_when_every_channel_is_dead() {
+        let dead = vec![
+            Op::Sample2D { dst: 2, sampler: 0, u: 0, v: 1 },
+            Op::StoreOutput { slot: 0, src: 0 },
+        ];
+        let out = super::eliminate_dead_ops(dead, 8, &mut super::RegRefs::default());
+        assert_eq!(out, vec![Op::StoreOutput { slot: 0, src: 0 }]);
+
+        // Negative control: reading any one channel, including `.a` at `dst + 3`, keeps the
+        // sample and its inputs.
+        for src in 2..6u16 {
+            let kept = vec![
+                Op::Sample2D { dst: 2, sampler: 0, u: 0, v: 1 },
+                Op::StoreOutput { slot: 0, src },
+            ];
+            let out = super::eliminate_dead_ops(kept.clone(), 8, &mut super::RegRefs::default());
+            assert_eq!(out, kept, "channel {src} is live");
+        }
+
+        let dead_size = vec![
+            Op::TextureSize2D { dst: 2, sampler: 0, lod: 0 },
+            Op::StoreOutput { slot: 0, src: 0 },
+        ];
+        let out = super::eliminate_dead_ops(dead_size, 8, &mut super::RegRefs::default());
+        assert_eq!(out, vec![Op::StoreOutput { slot: 0, src: 0 }]);
+
+        let kept_size = vec![
+            Op::TextureSize2D { dst: 2, sampler: 0, lod: 0 },
+            Op::StoreOutput { slot: 0, src: 3 },
+        ];
+        let out = super::eliminate_dead_ops(kept_size.clone(), 8, &mut super::RegRefs::default());
+        assert_eq!(out, kept_size, "the height channel is live");
+    }
+
+    #[test]
+    fn cse_merges_identical_texture_size_queries() {
+        let mut ops = vec![
+            Op::TextureSize2D { dst: 10, sampler: 0, lod: 4 },
+            Op::TextureSize2D { dst: 12, sampler: 0, lod: 4 },
+            Op::TextureSize2D { dst: 14, sampler: 0, lod: 4 },
+            Op::TextureSize2D { dst: 16, sampler: 0, lod: 4 },
+        ];
+        let regs = super::max_reg(&ops);
+        super::eliminate_common_subexprs(&mut ops, regs, &mut super::Scratch::default());
+        assert_eq!(
+            ops.iter().filter(|op| matches!(op, Op::TextureSize2D { .. })).count(),
+            1,
+            "{ops:?}"
+        );
+        for (i, dst) in [(1, 12), (2, 14), (3, 16)] {
+            assert_eq!(ops[i], Op::VecMov { count: 2, dst, src: 10 }, "{ops:?}");
+        }
+
+        let mut vec3 = vec![
+            Op::TextureSize3D { dst: 10, sampler: 2, lod: 4 },
+            Op::TextureSize3D { dst: 13, sampler: 2, lod: 4 },
+        ];
+        let regs = super::max_reg(&vec3);
+        super::eliminate_common_subexprs(&mut vec3, regs, &mut super::Scratch::default());
+        assert_eq!(vec3[1], Op::VecMov { count: 3, dst: 13, src: 10 });
+    }
+
+    #[test]
+    fn cse_keeps_texture_size_queries_apart_by_sampler_lod_and_block() {
+        let mut ops = vec![
+            Op::TextureSize2D { dst: 10, sampler: 0, lod: 4 },
+            Op::TextureSize2D { dst: 12, sampler: 0, lod: 5 },
+            Op::TextureSize2D { dst: 14, sampler: 1, lod: 4 },
+            Op::TextureSize2D { dst: 16, sampler: 0, lod: 4 },
+        ];
+        let regs = super::max_reg(&ops);
+        super::eliminate_common_subexprs(&mut ops, regs, &mut super::Scratch::default());
+        assert!(matches!(ops[1], Op::TextureSize2D { .. }), "{ops:?}");
+        assert!(matches!(ops[2], Op::TextureSize2D { .. }), "{ops:?}");
+        assert_eq!(ops[3], Op::VecMov { count: 2, dst: 16, src: 10 });
+
+        // A write to the `lod` register invalidates the available query.
+        let mut rewritten = vec![
+            Op::TextureSize2D { dst: 10, sampler: 0, lod: 4 },
+            Op::Mov { dst: 4, src: 5 },
+            Op::TextureSize2D { dst: 12, sampler: 0, lod: 4 },
+        ];
+        let regs = super::max_reg(&rewritten);
+        super::eliminate_common_subexprs(&mut rewritten, regs, &mut super::Scratch::default());
+        assert!(matches!(rewritten[2], Op::TextureSize2D { .. }), "{rewritten:?}");
+
+        // A block boundary separates otherwise identical queries.
+        let mut split = vec![
+            Op::TextureSize2D { dst: 10, sampler: 0, lod: 4 },
+            Op::Jump { target: 2 },
+            Op::TextureSize2D { dst: 12, sampler: 0, lod: 4 },
+        ];
+        let regs = super::max_reg(&split);
+        super::eliminate_common_subexprs(&mut split, regs, &mut super::Scratch::default());
+        assert!(matches!(split[2], Op::TextureSize2D { .. }), "{split:?}");
     }
 
     #[test]
