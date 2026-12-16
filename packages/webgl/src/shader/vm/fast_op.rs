@@ -12,8 +12,8 @@ use super::{
     exec_discard, exec_divergent_return, exec_rare_math, exec_reduce_dot3, exec_sample,
     exec_sample_lod_fast, exec_sincos, exec_slow_op, exec_texel_fetch_fast,
     exec_unary_transcendental, exec_vec_op, index_clamp, mask_from_nonzero, merge_frag_return,
-    push_depth, reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set, write_batch, Ctx,
-    FastRegs, LaneMasks, Outs, RegFile, FAST_REG_CAP, SELF_SEED_SCORE,
+    merge_sampled_window, push_depth, reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set,
+    Ctx, FastRegs, LaneMasks, Outs, RegFile, FAST_REG_CAP, SELF_SEED_SCORE,
 };
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{CmpOp, Op, VecBinOp, VecUnOp};
@@ -2670,8 +2670,8 @@ fn sample_window4(
 }
 
 /// Samples `Tag::Sample2D` straight into `regs[dst..dst + 4]` when the inputs sit outside that
-/// window and every quad is live. An overlapping input, or a dead quad that must keep its old
-/// value, falls back to a masked temp merge, so this stays safe Rust with no aliasing.
+/// window and every lane is live. A partial batch, an overlapping input or a dead quad merges
+/// through a temp, writing only active lanes so inactive lanes keep their earlier values.
 #[inline(never)]
 fn exec_sample_2d_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -2683,19 +2683,27 @@ fn exec_sample_2d_fast(
     v: u8,
     sampler: u8,
 ) {
+    if !all_active && !active.mask_any() {
+        return;
+    }
     let (dst_i, u_i, v_i) = (usize::from(dst), usize::from(u), usize::from(v));
-    if all_active || active.quad_mask() == 0xF {
+    if all_active {
         if let Some((u_ref, v_ref, out)) = sample_window(regs, dst_i, u_i, v_i) {
             ctx.samplers
                 .sample_2d_16(sampler, u_ref, v_ref, active, out);
             return;
         }
     }
-    let (uv, vv) = (reg_at(&regs[..], u_i), reg_at(&regs[..], v_i));
     let mut out = [Lane16::zero(); 4];
-    ctx.samplers
-        .sample_2d_16(sampler, &uv, &vv, active, &mut out);
-    write_batch(&mut regs[..], u16::from(dst), active, out);
+    if let (Some(u_ref), Some(v_ref)) = (regs.get(u_i), regs.get(v_i)) {
+        ctx.samplers
+            .sample_2d_16(sampler, u_ref, v_ref, active, &mut out);
+    } else {
+        let (uv, vv) = (reg_at(&regs[..], u_i), reg_at(&regs[..], v_i));
+        ctx.samplers
+            .sample_2d_16(sampler, &uv, &vv, active, &mut out);
+    }
+    merge_sampled_window(&mut regs[..], dst_i, active, &out);
 }
 
 /// A uniform index register when every lane equals lane 0. NaN never matches, so it falls
@@ -3045,6 +3053,52 @@ fn exec_vec_op_fast(regs: &mut [Lane16], active: &Lane16, op: FastOp, all_active
         },
     };
     exec_vec_op(regs, original, active, all_active);
+}
+
+/// `VecMaskedFmaddS` direct path for counts up to four: one fused multiply-add per register
+/// with the active mask applied in place. Partial overlapping windows, `s` inside the window
+/// and counts above four keep the shared wide body.
+#[inline(never)]
+fn exec_vec_masked_fmadd_s_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    op: FastOp,
+    all_active: bool,
+) {
+    let count = op.e();
+    if count == 0 {
+        return;
+    }
+    let (dst, a, s, c) = (op.ra(), op.rb(), op.rc(), op.rd());
+    let count_i = usize::from(count);
+    let dst_i = usize::from(dst);
+    let dst_end = dst_i + count_i;
+    let partial_overlap = |r: u16| {
+        let r = usize::from(r);
+        r != dst_i && r < dst_end && r + count_i > dst_i
+    };
+    let s_i = usize::from(s);
+    if count > 4 || partial_overlap(a) || partial_overlap(c) || (s_i >= dst_i && s_i < dst_end) {
+        exec_vec_op_fast(&mut regs[..], active, op, all_active);
+        return;
+    }
+    let mut regs = FastRegs(regs);
+    let sv = regs.rd(s);
+    unroll4!(
+        count,
+        |k| {
+            let av = regs.rd(a + k);
+            let cv = regs.rd(c + k);
+            let v = av.mul_add(sv, cv);
+            let out = if all_active {
+                v
+            } else {
+                Lane16::select(*active, v, regs.rd(dst + k))
+            };
+            regs.wr(dst + k, out);
+        },
+        {}
+    );
 }
 
 /// One `VecBinOp` over one scalar lane, matching `vm::bin_apply` for the uniform-span path.
@@ -3635,7 +3689,8 @@ fn exec_math_fast(regs: &mut [Lane16; FAST_REG_CAP], ctx: &Ctx<'_>, slow_ops: &[
 }
 
 /// `SampleCubeLod` direct path: one `sample_cube_lod_16` call straight into the output window
-/// when every quad is live and the direction/lod inputs do not overlap it.
+/// when every lane is live and the direction/lod inputs do not overlap it; a partial batch
+/// merges through a temp so inactive lanes keep their earlier values.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_cube_lod_fast(
@@ -3647,25 +3702,36 @@ fn sample_cube_lod_fast(
     lod: u8,
     sampler: u8,
 ) {
+    let all_active = active.mask_all();
+    if !all_active && !active.mask_any() {
+        return;
+    }
     let dst_i = usize::from(dst);
     let dir_i = usize::from(dir);
     let (x_i, y_i, z_i) = (dir_i, dir_i.wrapping_add(1), dir_i.wrapping_add(2));
     let lod_i = usize::from(lod);
-    if active.quad_mask() == 0xF {
+    if all_active {
         if let Some((x, y, z, lv, out)) = sample_window4(regs, dst_i, x_i, y_i, z_i, lod_i) {
             ctx.samplers
                 .sample_cube_lod_16(usize::from(sampler), x, y, z, lv, active, out);
             return;
         }
     }
-    let x = reg_at(&regs[..], x_i);
-    let y = reg_at(&regs[..], y_i);
-    let z = reg_at(&regs[..], z_i);
-    let lv = reg_at(&regs[..], lod_i);
     let mut out = [Lane16::zero(); 4];
-    ctx.samplers
-        .sample_cube_lod_16(usize::from(sampler), &x, &y, &z, &lv, active, &mut out);
-    write_batch(&mut regs[..], u16::from(dst), active, out);
+    if let (Some(x), Some(y), Some(z), Some(lv)) =
+        (regs.get(x_i), regs.get(y_i), regs.get(z_i), regs.get(lod_i))
+    {
+        ctx.samplers
+            .sample_cube_lod_16(usize::from(sampler), x, y, z, lv, active, &mut out);
+    } else {
+        let x = reg_at(&regs[..], x_i);
+        let y = reg_at(&regs[..], y_i);
+        let z = reg_at(&regs[..], z_i);
+        let lv = reg_at(&regs[..], lod_i);
+        ctx.samplers
+            .sample_cube_lod_16(usize::from(sampler), &x, &y, &z, &lv, active, &mut out);
+    }
+    merge_sampled_window(&mut regs[..], dst_i, active, &out);
 }
 
 /// `TextureSize2D` direct path: uniform splats of the sampled texture size into `dst..dst+2`.
@@ -3741,15 +3807,19 @@ fn exec_sample_escape_fast(
     }
 }
 
-/// `Sample2DShadow` direct path: one sampler call into `dst`, matching the cold escape's
-/// active-mask handling without the wide-op indirection.
+/// `Sample2DShadow` direct path: one sampler call merged into `dst` for the active lanes,
+/// matching the cold escape's active-mask handling without the wide-op indirection.
 #[inline(never)]
 fn exec_sample_2d_shadow_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     ctx: &Ctx<'_>,
     active: &Lane16,
+    all_active: bool,
     op: FastOp,
 ) {
+    if !all_active && !active.mask_any() {
+        return;
+    }
     let (dst, u, v, rz) = (
         usize::from(op.a()),
         usize::from(op.b()),
@@ -3763,7 +3833,11 @@ fn exec_sample_2d_shadow_fast(
         &regs[rz],
         active,
     );
-    regs[dst] = value;
+    regs[dst] = if all_active {
+        value
+    } else {
+        Lane16::select(*active, value, regs[dst])
+    };
 }
 
 /// The four-candidate self-seeded `ArgDot3` scan, shared by plain `ArgDot3` and
@@ -6363,6 +6437,7 @@ fn exec_cold_fast(
             regs.wr(op.ra(), v);
         }
         Tag::VecFmadd => exec_vec_fmadd_fast(regs, &masks.active, op, all_active),
+        Tag::VecMaskedFmaddS => exec_vec_masked_fmadd_s_fast(regs, &masks.active, op, all_active),
         Tag::VecFmsubS => exec_vec_fmsub_s_cold(regs, &masks.active, op, all_active),
         Tag::VecSelect => exec_vec_select_cold(regs, &masks.active, op, all_active),
         Tag::VecClampS => exec_vec_clamp_s_cold(regs, &masks.active, op, all_active),
@@ -6387,7 +6462,7 @@ fn exec_cold_fast(
         }
         // Second call sites for the fused handlers `run` also calls directly, so `wasm-opt -O3`
         // leaves them out of `run` instead of growing its frame and register pressure.
-        Tag::Sample2DShadow => exec_sample_2d_shadow_fast(regs, ctx, &masks.active, op),
+        Tag::Sample2DShadow => exec_sample_2d_shadow_fast(regs, ctx, &masks.active, all_active, op),
         Tag::VecBinSMulAddS => exec_vec_bin_s_mul_add_fast(regs, op),
         Tag::Vec3SubNorm3 => exec_vec3_sub_norm3(regs, op),
         Tag::VecBinNorm3 => exec_vec_bin_norm3(regs, op),
@@ -6674,7 +6749,7 @@ pub(super) fn run(
                 );
             }
             Tag::Sample2DShadow => {
-                exec_sample_2d_shadow_fast(&mut *regs.0, ctx, &masks.active, op);
+                exec_sample_2d_shadow_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
             }
             Tag::Sample2DLod | Tag::SampleCubeLod | Tag::TextureSize2D => {
                 exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
@@ -6953,7 +7028,7 @@ pub(super) fn run(
                 exec_vec_un_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
             }
             Tag::VecMaskedFmaddS => {
-                exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
+                exec_vec_masked_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Lt => {
                 let v = regs.rd(op.rb()).lt(regs.rd(op.rc()));

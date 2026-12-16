@@ -331,7 +331,7 @@ fn index_clamp(v: f32, len: u16) -> usize {
     k as usize
 }
 
-fn write_quad(regs: &mut [Lane16], dst: u16, q: usize, out: [Lane4; 4]) {
+fn write_quad_active(regs: &mut [Lane16], dst: u16, q: usize, active: Lane4, out: [Lane4; 4]) {
     let Some(window) = regs
         .get_mut(usize::from(dst)..)
         .and_then(|r| r.get_mut(..4))
@@ -342,34 +342,32 @@ fn write_quad(regs: &mut [Lane16], dst: u16, q: usize, out: [Lane4; 4]) {
         return;
     };
     let q = q & 3;
-    window[0].0[q] = out[0];
-    window[1].0[q] = out[1];
-    window[2].0[q] = out[2];
-    window[3].0[q] = out[3];
+    window[0].0[q] = Lane4::select(active, out[0], window[0].0[q]);
+    window[1].0[q] = Lane4::select(active, out[1], window[1].0[q]);
+    window[2].0[q] = Lane4::select(active, out[2], window[2].0[q]);
+    window[3].0[q] = Lane4::select(active, out[3], window[3].0[q]);
 }
 
-fn write_batch_ref(regs: &mut [Lane16], dst: u16, active: &Lane16, out: &[Lane16; 4]) {
-    let Some(window) = regs
-        .get_mut(usize::from(dst)..)
-        .and_then(|r| r.get_mut(..4))
-    else {
+/// Merges a sampled batch into `regs[dst..dst + 4]`, writing only active lanes so inactive
+/// lanes keep their earlier values. Out-of-range windows are ignored.
+fn merge_sampled_window(regs: &mut [Lane16], dst: usize, active: &Lane16, out: &[Lane16; 4]) {
+    let Some(window) = regs.get_mut(dst..).and_then(|r| r.get_mut(..4)) else {
         return;
     };
     let Ok(window) = <&mut [Lane16; 4]>::try_from(window) else {
         return;
     };
     for_quads!(q, {
-        if active.0[q].mask_any() {
-            window[0].0[q] = out[0].0[q];
-            window[1].0[q] = out[1].0[q];
-            window[2].0[q] = out[2].0[q];
-            window[3].0[q] = out[3].0[q];
-        }
+        let mask = active.0[q];
+        window[0].0[q] = Lane4::select(mask, out[0].0[q], window[0].0[q]);
+        window[1].0[q] = Lane4::select(mask, out[1].0[q], window[1].0[q]);
+        window[2].0[q] = Lane4::select(mask, out[2].0[q], window[2].0[q]);
+        window[3].0[q] = Lane4::select(mask, out[3].0[q], window[3].0[q]);
     });
 }
 
-fn write_batch(regs: &mut [Lane16], dst: u16, active: &Lane16, out: [Lane16; 4]) {
-    write_batch_ref(regs, dst, active, &out);
+fn write_batch_ref(regs: &mut [Lane16], dst: u16, active: &Lane16, out: &[Lane16; 4]) {
+    merge_sampled_window(regs, usize::from(dst), active, out);
 }
 
 /// 16-wide SIMD128 shader interpreter with a per-draw register file and mask stack.
@@ -1140,7 +1138,7 @@ fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op) {
     match op {
         Op::Sample2D { dst, sampler, u, v } => {
             let (dst_i, u_i, v_i) = (usize::from(dst), usize::from(u), usize::from(v));
-            if active.quad_mask() == 0xF {
+            if active.mask_all() {
                 if let Some((u_ref, v_ref, _, out)) = sample_window3(regs, dst_i, u_i, v_i, u_i) {
                     ctx.samplers
                         .sample_2d_16(sampler, u_ref, v_ref, active, out);
@@ -1164,7 +1162,7 @@ fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op) {
                 usize::from(v),
                 usize::from(lod),
             );
-            if active.quad_mask() == 0xF {
+            if active.mask_all() {
                 if let Some((u_ref, v_ref, lod_ref, out)) =
                     sample_window3(regs, dst_i, u_i, v_i, lod_i)
                 {
@@ -1190,7 +1188,7 @@ fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op) {
                 usize::from(y),
                 usize::from(lod),
             );
-            if active.quad_mask() == 0xF {
+            if active.mask_all() {
                 if let Some((x_ref, y_ref, lod_ref, out)) =
                     sample_window3(regs, dst_i, x_i, y_i, lod_i)
                 {
@@ -1269,7 +1267,8 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
             let value = ctx
                 .samplers
                 .sample_2d_shadow_16(sampler as usize, uv, vv, rz, active);
-            wr(regs, dst, value);
+            let old = rd(regs, dst);
+            wr(regs, dst, Lane16::select(*active, value, old));
         }
         Op::Sample2DArray {
             dst,
@@ -1429,7 +1428,7 @@ fn sample_2d_quad(
     let uq = regs.get(usize::from(u)).map_or(Lane4::zero(), |r| r.0[q]);
     let vq = regs.get(usize::from(v)).map_or(Lane4::zero(), |r| r.0[q]);
     let out = ctx.samplers.sample_2d(sampler, uq, vq);
-    write_quad(regs, dst, q, out);
+    write_quad_active(regs, dst, q, active.0[q], out);
 }
 
 #[inline(never)]
@@ -1453,7 +1452,7 @@ fn sample_lod_quad(
     let vq = regs.get(usize::from(v)).map_or(Lane4::zero(), |r| r.0[q]);
     let lq = regs.get(usize::from(lod)).map_or(Lane4::zero(), |r| r.0[q]);
     let out = ctx.samplers.sample_2d_lod(sampler, uq, vq, lq);
-    write_quad(regs, dst, q, out);
+    write_quad_active(regs, dst, q, active.0[q], out);
 }
 
 #[inline(never)]
@@ -1477,12 +1476,13 @@ fn texel_fetch_quad(
     let yq = regs.get(usize::from(y)).map_or(Lane4::zero(), |r| r.0[q]);
     let lq = regs.get(usize::from(lod)).map_or(Lane4::zero(), |r| r.0[q]);
     let out = ctx.samplers.texel_fetch_2d(sampler, xq, yq, lq);
-    write_quad(regs, dst, q, out);
+    write_quad_active(regs, dst, q, active.0[q], out);
 }
 
 /// Samples `Sample2DLod` straight into `regs[dst..dst + 4]` when the inputs sit outside that
-/// window and every quad is live; an overlapping input or a dead quad merges through a temp. Both
-/// interpreters call this, so `wasm-opt -O3` cannot fold it into either dispatch loop.
+/// window and every lane is live; a partial batch merges through a temp, writing only active
+/// lanes so inactive lanes keep their earlier values. Both interpreters call this, so
+/// `wasm-opt -O3` cannot fold it into either dispatch loop.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn exec_sample_lod_fast(
@@ -1496,6 +1496,9 @@ fn exec_sample_lod_fast(
     sampler: u8,
     lod: u16,
 ) {
+    if !all_active && !active.mask_any() {
+        return;
+    }
     let (dst_i, u_i, v_i, lod_i) = (
         usize::from(dst),
         usize::from(u),
@@ -1509,14 +1512,22 @@ fn exec_sample_lod_fast(
             return;
         }
     }
-    for_quads!(q, {
-        sample_lod_quad(regs, ctx, active, dst, u, v, lod, sampler, q);
-    });
+    let mut tmp = [Lane16::zero(); 4];
+    if let (Some(u_ref), Some(v_ref), Some(lod_ref)) =
+        (regs.get(u_i), regs.get(v_i), regs.get(lod_i))
+    {
+        ctx.samplers
+            .sample_2d_lod_16(sampler, u_ref, v_ref, lod_ref, active, &mut tmp);
+        merge_sampled_window(regs, dst_i, active, &tmp);
+    } else {
+        for_quads!(q, {
+            sample_lod_quad(regs, ctx, active, dst, u, v, lod, sampler, q);
+        });
+    }
 }
 
-/// Fetches `TexelFetch2D` straight into `regs[dst..dst + 4]`, with the same window rule and quad
-/// masking as `exec_sample`'s per-quad `texel_fetch_2d` writes. Shared with `run_impl` for the
-/// same reason as `exec_sample_lod_fast`.
+/// Fetches `TexelFetch2D` straight into `regs[dst..dst + 4]` under the same window rule and
+/// active-lane merge as `exec_sample_lod_fast`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn exec_texel_fetch_fast(
@@ -1530,6 +1541,9 @@ fn exec_texel_fetch_fast(
     sampler: u8,
     lod: u16,
 ) {
+    if !all_active && !active.mask_any() {
+        return;
+    }
     let (dst_i, x_i, y_i, lod_i) = (
         usize::from(dst),
         usize::from(x),
@@ -1543,9 +1557,18 @@ fn exec_texel_fetch_fast(
             return;
         }
     }
-    for_quads!(q, {
-        texel_fetch_quad(regs, ctx, active, dst, x, y, lod, sampler, q);
-    });
+    let mut tmp = [Lane16::zero(); 4];
+    if let (Some(x_ref), Some(y_ref), Some(lod_ref)) =
+        (regs.get(x_i), regs.get(y_i), regs.get(lod_i))
+    {
+        ctx.samplers
+            .texel_fetch_2d_16(sampler, x_ref, y_ref, lod_ref, active, &mut tmp);
+        merge_sampled_window(regs, dst_i, active, &tmp);
+    } else {
+        for_quads!(q, {
+            texel_fetch_quad(regs, ctx, active, dst, x, y, lod, sampler, q);
+        });
+    }
 }
 
 /// Canonical all-ones/zero lane mask from a truthy boolean lane: nonzero lanes become all-ones.
@@ -5338,8 +5361,8 @@ fn exec_reduce_dot3_checked(
 #[cfg(test)]
 mod tests {
     use super::{
-        exec_sample, fast_op, run_slow, write_quad, Ctx, FastRegs, FragmentBuiltins, LaneMasks,
-        Outs, ShaderVm, SliceRegs, VertexBuiltins, FAST_REG_CAP,
+        exec_sample, fast_op, run_slow, Ctx, FastRegs, FragmentBuiltins, LaneMasks, Outs, ShaderVm,
+        SliceRegs, VertexBuiltins, FAST_REG_CAP,
     };
     use crate::math::{Lane16, Lane4};
     use crate::shader::ir::{
@@ -5443,7 +5466,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_sample_preserves_dead_quads_and_writes_whole_live_quads() {
+    fn batch_sample_preserves_inactive_lanes() {
         let active = lanes(|i| i as f32).lt(Lane16::splat_f32(7.0));
         let sampler = NullSampler;
         let ctx = Ctx {
@@ -5494,7 +5517,9 @@ mod tests {
                     }
                     _ => unreachable!(),
                 };
-                write_quad(&mut expected, 1, q, out);
+                for c in 0..4 {
+                    expected[1 + c].0[q] = Lane4::select(active.0[q], out[c], expected[1 + c].0[q]);
+                }
             }
             let mut actual = initial;
             exec_sample(&mut actual, &ctx, &active, op);
@@ -8765,6 +8790,479 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sampler that counts 16-wide vs per-quad calls and fills active lanes from its inputs.
+    struct CountingSampler {
+        batch_2d: core::cell::Cell<u32>,
+        quad_2d: core::cell::Cell<u32>,
+        batch_lod: core::cell::Cell<u32>,
+        quad_lod: core::cell::Cell<u32>,
+        batch_fetch: core::cell::Cell<u32>,
+        quad_fetch: core::cell::Cell<u32>,
+        batch_shadow: core::cell::Cell<u32>,
+    }
+
+    impl CountingSampler {
+        fn new() -> Self {
+            Self {
+                batch_2d: core::cell::Cell::new(0),
+                quad_2d: core::cell::Cell::new(0),
+                batch_lod: core::cell::Cell::new(0),
+                quad_lod: core::cell::Cell::new(0),
+                batch_fetch: core::cell::Cell::new(0),
+                quad_fetch: core::cell::Cell::new(0),
+                batch_shadow: core::cell::Cell::new(0),
+            }
+        }
+    }
+
+    fn counted_batch(active: &Lane16, sum: Lane16) -> [Lane16; 4] {
+        core::array::from_fn(|c| {
+            Lane16::select(
+                *active,
+                sum.add(Lane16::splat_f32(c as f32)),
+                Lane16::splat_f32(-999.0),
+            )
+        })
+    }
+
+    impl TextureSampler for CountingSampler {
+        fn sample_2d(&self, _sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            self.quad_2d.set(self.quad_2d.get() + 1);
+            [u, v, u.add(v), Lane4::splat_f32(1.0)]
+        }
+
+        fn sample_2d_lod(&self, _sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4] {
+            self.quad_lod.set(self.quad_lod.get() + 1);
+            [u, v, lod, Lane4::splat_f32(1.0)]
+        }
+
+        fn sample_cube(&self, _sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+            [x, y, z, Lane4::splat_f32(1.0)]
+        }
+
+        fn texel_fetch_2d(&self, _sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
+            self.quad_fetch.set(self.quad_fetch.get() + 1);
+            [x, y, lod, Lane4::splat_f32(1.0)]
+        }
+
+        fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {
+            (1.0, 1.0)
+        }
+
+        fn sample_2d_16(
+            &self,
+            _sampler: u8,
+            u: &Lane16,
+            v: &Lane16,
+            active: &Lane16,
+            out: &mut [Lane16; 4],
+        ) {
+            self.batch_2d.set(self.batch_2d.get() + 1);
+            *out = counted_batch(active, u.add(*v));
+        }
+
+        fn sample_2d_lod_16(
+            &self,
+            _sampler: u8,
+            u: &Lane16,
+            v: &Lane16,
+            lod: &Lane16,
+            active: &Lane16,
+            out: &mut [Lane16; 4],
+        ) {
+            self.batch_lod.set(self.batch_lod.get() + 1);
+            *out = counted_batch(active, u.add(*v).add(*lod));
+        }
+
+        fn texel_fetch_2d_16(
+            &self,
+            _sampler: u8,
+            x: &Lane16,
+            y: &Lane16,
+            lod: &Lane16,
+            active: &Lane16,
+            out: &mut [Lane16; 4],
+        ) {
+            self.batch_fetch.set(self.batch_fetch.get() + 1);
+            *out = counted_batch(active, x.add(*y).add(*lod));
+        }
+
+        fn sample_2d_shadow_16(
+            &self,
+            _slot: usize,
+            u: &Lane16,
+            v: &Lane16,
+            ref_z: &Lane16,
+            active: &Lane16,
+        ) -> Lane16 {
+            self.batch_shadow.set(self.batch_shadow.get() + 1);
+            Lane16::select(*active, u.add(*v).add(*ref_z), Lane16::splat_f32(-999.0))
+        }
+    }
+
+    fn run_fast_sampler(
+        op: Op,
+        initial: &[Lane16; FAST_REG_CAP],
+        active: Lane16,
+        sampler: &CountingSampler,
+    ) -> [Lane16; FAST_REG_CAP] {
+        let ctx = Ctx {
+            uniforms: &[],
+            samplers: sampler,
+            builtins: &[],
+            inputs: &[],
+            const_pool: &[],
+            fragment: true,
+            deriv_scale: 1.0,
+        };
+        let mut compiled = Vec::new();
+        assert!(fast_op::compile(&[op], &mut compiled), "{op:?}");
+        let mut actual = *initial;
+        let mut vert = [Lane16::zero(); 4];
+        let mut frag = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let mut outs = Outs {
+            vert: Some(&mut vert),
+            frag: Some(&mut frag),
+        };
+        fast_op::run(
+            &compiled,
+            &[op],
+            FastRegs(&mut actual),
+            &mut LaneMasks::new(),
+            &ctx,
+            &mut outs,
+            active,
+        );
+        actual
+    }
+
+    fn partial_sampler_state() -> ([Lane16; FAST_REG_CAP], Lane16) {
+        let active_lanes = [
+            true, false, true, false, false, true, false, true, false, false, false, false, true,
+            true, false, false,
+        ];
+        let active = Lane16([
+            Lane4::mask_from_bools([
+                active_lanes[0],
+                active_lanes[1],
+                active_lanes[2],
+                active_lanes[3],
+            ]),
+            Lane4::mask_from_bools([
+                active_lanes[4],
+                active_lanes[5],
+                active_lanes[6],
+                active_lanes[7],
+            ]),
+            Lane4::mask_from_bools([
+                active_lanes[8],
+                active_lanes[9],
+                active_lanes[10],
+                active_lanes[11],
+            ]),
+            Lane4::mask_from_bools([
+                active_lanes[12],
+                active_lanes[13],
+                active_lanes[14],
+                active_lanes[15],
+            ]),
+        ]);
+        let initial: [Lane16; FAST_REG_CAP] = core::array::from_fn(|r| {
+            Lane16::from_array(core::array::from_fn(|i| {
+                let sentinel = match i % 4 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => 1.0e30,
+                    _ => -1.0e30,
+                };
+                let value = ((r * 13 + i) as f32) * 0.25 - 3.0;
+                if active_lanes[i] {
+                    value
+                } else {
+                    sentinel
+                }
+            }))
+        });
+        (initial, active)
+    }
+
+    #[test]
+    fn partial_sample_lod_and_texel_fetch_use_batch_samplers_and_keep_inactive_lanes() {
+        let (initial, active) = partial_sampler_state();
+        let cases = [
+            (
+                Op::Sample2DLod {
+                    dst: 0,
+                    sampler: 0,
+                    u: 10,
+                    v: 11,
+                    lod: 12,
+                },
+                [10u16, 11, 12],
+            ),
+            (
+                Op::Sample2DLod {
+                    dst: 10,
+                    sampler: 0,
+                    u: 10,
+                    v: 11,
+                    lod: 12,
+                },
+                [10u16, 11, 12],
+            ),
+            (
+                Op::TexelFetch2D {
+                    dst: 0,
+                    sampler: 0,
+                    x: 10,
+                    y: 11,
+                    lod: 12,
+                },
+                [10u16, 11, 12],
+            ),
+            (
+                Op::TexelFetch2D {
+                    dst: 10,
+                    sampler: 0,
+                    x: 10,
+                    y: 11,
+                    lod: 12,
+                },
+                [10u16, 11, 12],
+            ),
+        ];
+        for (op, [a, b, c]) in cases {
+            let sampler = CountingSampler::new();
+            let actual = run_fast_sampler(op, &initial, active, &sampler);
+            let dst = match op {
+                Op::Sample2DLod { dst, .. } | Op::TexelFetch2D { dst, .. } => usize::from(dst),
+                _ => unreachable!(),
+            };
+            let sum = initial[usize::from(a)]
+                .add(initial[usize::from(b)])
+                .add(initial[usize::from(c)]);
+            for ch in 0..4 {
+                let want = Lane16::select(
+                    active,
+                    sum.add(Lane16::splat_f32(ch as f32)),
+                    initial[dst + ch],
+                );
+                assert_eq!(bits(actual[dst + ch]), bits(want), "{op:?} channel {ch}");
+            }
+            for r in 0..FAST_REG_CAP {
+                if r < dst || r >= dst + 4 {
+                    assert_eq!(bits(actual[r]), bits(initial[r]), "{op:?} reg {r}");
+                }
+            }
+            match op {
+                Op::Sample2DLod { .. } => {
+                    assert_eq!(sampler.batch_lod.get(), 1, "{op:?}");
+                    assert_eq!(sampler.quad_lod.get(), 0, "{op:?}");
+                }
+                Op::TexelFetch2D { .. } => {
+                    assert_eq!(sampler.batch_fetch.get(), 1, "{op:?}");
+                    assert_eq!(sampler.quad_fetch.get(), 0, "{op:?}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn dead_batch_samples_skip_the_sampler_and_keep_every_register() {
+        let (initial, _) = partial_sampler_state();
+        let dead = Lane16::zero();
+        let cases = [
+            Op::Sample2DLod {
+                dst: 0,
+                sampler: 0,
+                u: 10,
+                v: 11,
+                lod: 12,
+            },
+            Op::TexelFetch2D {
+                dst: 0,
+                sampler: 0,
+                x: 10,
+                y: 11,
+                lod: 12,
+            },
+            Op::Sample2D {
+                dst: 0,
+                sampler: 0,
+                u: 10,
+                v: 11,
+            },
+            Op::Sample2DShadow {
+                dst: 0,
+                sampler: 0,
+                u: 10,
+                v: 11,
+                ref_z: 12,
+            },
+        ];
+        for op in cases {
+            let sampler = CountingSampler::new();
+            let actual = run_fast_sampler(op, &initial, dead, &sampler);
+            assert_eq!(sampler.batch_2d.get(), 0, "{op:?}");
+            assert_eq!(sampler.quad_2d.get(), 0, "{op:?}");
+            assert_eq!(sampler.batch_lod.get(), 0, "{op:?}");
+            assert_eq!(sampler.quad_lod.get(), 0, "{op:?}");
+            assert_eq!(sampler.batch_fetch.get(), 0, "{op:?}");
+            assert_eq!(sampler.quad_fetch.get(), 0, "{op:?}");
+            assert_eq!(sampler.batch_shadow.get(), 0, "{op:?}");
+            for r in 0..FAST_REG_CAP {
+                assert_eq!(bits(actual[r]), bits(initial[r]), "{op:?} reg {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_sample_lod_16_matches_scalar_texture_reference_with_nan_inactive_lanes() {
+        use crate::texture::{
+            BoundSamplers, FilterMode, MipFilterMode, SamplerState, TexDataType, TexFormat,
+            Texture, TextureTarget, UnpackParams, WrapMode,
+        };
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        for (level, size) in [(0usize, 16u32), (1, 8), (2, 4)] {
+            let count = (size * size * 4) as usize;
+            let data: Vec<u8> = (0..count)
+                .map(|i| ((i * 7 + level * 31) & 0xff) as u8)
+                .collect();
+            tex.upload_2d(
+                0,
+                level,
+                size,
+                size,
+                TexFormat::Rgba8,
+                TexDataType::UnsignedByte,
+                Some(&data),
+                UnpackParams::default(),
+            )
+            .expect("upload level");
+        }
+        let (initial, active) = partial_sampler_state();
+        let base = SamplerState {
+            min_filter: FilterMode::Linear,
+            mip_filter: MipFilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let states = [
+            base,
+            SamplerState {
+                wrap_s: WrapMode::Repeat,
+                wrap_t: WrapMode::Repeat,
+                ..base
+            },
+        ];
+        for state in states {
+            let samplers = BoundSamplers {
+                units: [Some((&tex, state)); crate::shader::ir::MAX_SAMPLERS],
+            };
+            let op = Op::Sample2DLod {
+                dst: 0,
+                sampler: 0,
+                u: 10,
+                v: 11,
+                lod: 12,
+            };
+            let ctx = Ctx {
+                uniforms: &[],
+                samplers: &samplers,
+                builtins: &[],
+                inputs: &[],
+                const_pool: &[],
+                fragment: true,
+                deriv_scale: 1.0,
+            };
+            let mut compiled = Vec::new();
+            assert!(fast_op::compile(&[op], &mut compiled), "{op:?}");
+            let mut actual = initial;
+            let mut vert = [Lane16::zero(); 4];
+            let mut frag = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut outs = Outs {
+                vert: Some(&mut vert),
+                frag: Some(&mut frag),
+            };
+            fast_op::run(
+                &compiled,
+                &[op],
+                FastRegs(&mut actual),
+                &mut LaneMasks::new(),
+                &ctx,
+                &mut outs,
+                active,
+            );
+            let mut expected = initial;
+            for q in 0..4 {
+                if !active.0[q].mask_any() {
+                    continue;
+                }
+                let out =
+                    samplers.sample_2d_lod(0, initial[10].0[q], initial[11].0[q], initial[12].0[q]);
+                for c in 0..4 {
+                    expected[c].0[q] = Lane4::select(active.0[q], out[c], expected[c].0[q]);
+                }
+            }
+            for r in 0..FAST_REG_CAP {
+                assert_eq!(bits(actual[r]), bits(expected[r]), "reg {r} {state:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_sample_2d_and_shadow_keep_inactive_lanes() {
+        let (initial, active) = partial_sampler_state();
+        let sum = initial[10].add(initial[11]);
+        for op in [
+            Op::Sample2D {
+                dst: 0,
+                sampler: 0,
+                u: 10,
+                v: 11,
+            },
+            Op::Sample2D {
+                dst: 10,
+                sampler: 0,
+                u: 10,
+                v: 11,
+            },
+        ] {
+            let sampler = CountingSampler::new();
+            let actual = run_fast_sampler(op, &initial, active, &sampler);
+            let dst = match op {
+                Op::Sample2D { dst, .. } => usize::from(dst),
+                _ => unreachable!(),
+            };
+            for ch in 0..4 {
+                let value = sum.add(Lane16::splat_f32(ch as f32));
+                let want = Lane16::select(active, value, initial[dst + ch]);
+                assert_eq!(bits(actual[dst + ch]), bits(want), "{op:?} channel {ch}");
+            }
+            assert_eq!(sampler.batch_2d.get(), 1, "{op:?}");
+            assert_eq!(sampler.quad_2d.get(), 0, "{op:?}");
+        }
+
+        let op = Op::Sample2DShadow {
+            dst: 0,
+            sampler: 0,
+            u: 10,
+            v: 11,
+            ref_z: 12,
+        };
+        let sampler = CountingSampler::new();
+        let actual = run_fast_sampler(op, &initial, active, &sampler);
+        let want = Lane16::select(active, sum.add(initial[12]), initial[0]);
+        assert_eq!(bits(actual[0]), bits(want), "{op:?}");
+        for r in 1..FAST_REG_CAP {
+            assert_eq!(bits(actual[r]), bits(initial[r]), "{op:?} reg {r}");
+        }
+        assert_eq!(sampler.batch_shadow.get(), 1, "{op:?}");
     }
 
     #[test]
