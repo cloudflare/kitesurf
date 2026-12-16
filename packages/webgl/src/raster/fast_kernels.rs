@@ -3160,19 +3160,6 @@ fn tape_vbin(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
         return false;
     }
     let kind = op.kind & 0x1f;
-    if kind == K_CLAMP {
-        if width != 1 {
-            return false;
-        }
-        let x = quads_of(lane_src(op.a, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
-        let lo = quads_of(lane_src(op.b, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
-        let hi = quads_of(lane_src(op.c, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
-        let out = &mut regs[dst];
-        for q in 0..4 {
-            out.0[q] = x[q].max(lo[q]).min(hi[q]);
-        }
-        return true;
-    }
     for k in 0..width {
         let a = quads_of(lane_src(op.a, k, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
         let b = quads_of(lane_src(op.b, k, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
@@ -3188,6 +3175,25 @@ fn tape_vbin(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
                 _ => return false,
             };
         }
+    }
+    true
+}
+
+/// Clamps one scalar lane to `[lo, hi]`.
+#[inline(never)]
+fn tape_clamp(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
+    let width = usize::from((op.kind >> 5) & 3) + 1;
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    if width != 1 || dst + width > regs.len() {
+        return false;
+    }
+    let x = quads_of(lane_src(op.a, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
+    let lo = quads_of(lane_src(op.b, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
+    let hi = quads_of(lane_src(op.c, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
+    let out = &mut regs[dst];
+    for q in 0..4 {
+        out.0[q] = x[q].max(lo[q]).min(hi[q]);
     }
     true
 }
@@ -3248,6 +3254,27 @@ fn tape_vfmadds(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
     true
 }
 
+/// Evaluates `clamp((a - b) / c, 0, 1)` for one scalar lane.
+#[inline(never)]
+fn tape_sub_div_clamp(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
+    let width = usize::from((op.kind >> 5) & 3) + 1;
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    if width != 1 || dst + width > regs.len() {
+        return false;
+    }
+    let a = quads_of(lane_src(op.a, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
+    let b = quads_of(lane_src(op.b, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
+    let c = quads_of(lane_src(op.c, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
+    let zero = Lane4::zero();
+    let one = Lane4::splat_f32(1.0);
+    let out = &mut regs[dst];
+    for q in 0..4 {
+        out.0[q] = a[q].sub(b[q]).div(c[q]).max(zero).min(one);
+    }
+    true
+}
+
 /// Evaluates a fused multiply chain: `(a * s) +/- c`, `c - (a * s)` or `(a * s1) * s2`.
 #[inline(never)]
 fn tape_vmul_chain(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
@@ -3258,21 +3285,6 @@ fn tape_vmul_chain(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool
         return false;
     }
     let kind = op.kind & 0x1f;
-    if kind == K_CLAMP {
-        if width != 1 {
-            return false;
-        }
-        let a = quads_of(lane_src(op.a, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
-        let b = quads_of(lane_src(op.b, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
-        let c = quads_of(lane_src(op.c, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
-        let zero = Lane4::zero();
-        let one = Lane4::splat_f32(1.0);
-        let out = &mut regs[dst];
-        for q in 0..4 {
-            out.0[q] = a[q].sub(b[q]).div(c[q]).max(zero).min(one);
-        }
-        return true;
-    }
     let s1 = quads_of(lane_src(op.b, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
     let s2 = quads_of(lane_src(op.c, 0, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts));
     for k in 0..width {
@@ -4116,16 +4128,6 @@ fn tape_norm3_bin(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool 
     else {
         return false;
     };
-    if op.kind & 0x80 != 0 {
-        for q in 0..4 {
-            let av = a.quad(q);
-            let bv = b.quad(q);
-            out[0].0[q] = av[1].mul(bv[2]).sub(av[2].mul(bv[1]));
-            out[1].0[q] = av[2].mul(bv[0]).sub(av[0].mul(bv[2]));
-            out[2].0[q] = av[0].mul(bv[1]).sub(av[1].mul(bv[0]));
-        }
-        return true;
-    }
     let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
     let (n0, n1) =
@@ -4134,6 +4136,35 @@ fn tape_norm3_bin(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool 
     let (n2, n3) =
         norm3_pair(norm3_bin_quad(a, b, 2, sign), norm3_bin_quad(a, b, 3, sign));
     norm3_store_pair(out, 2, n2, n3);
+    true
+}
+
+/// Evaluates a vector cross product into three output lanes.
+#[inline(never)]
+fn tape_cross3(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) -> bool {
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    if dst + 3 > regs.len() {
+        return false;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (out_slice, tail) = rest.split_at_mut(3);
+    let Ok(out) = <&mut [Lane16; 3]>::try_from(out_slice) else { return false };
+    let Some(a) = resolve_run3(op.a, head, tail, dst, 3, ctx.inputs, ctx.uniforms, ctx.consts)
+    else {
+        return false;
+    };
+    let Some(b) = resolve_run3(op.b, head, tail, dst, 3, ctx.inputs, ctx.uniforms, ctx.consts)
+    else {
+        return false;
+    };
+    for q in 0..4 {
+        let av = a.quad(q);
+        let bv = b.quad(q);
+        out[0].0[q] = av[1].mul(bv[2]).sub(av[2].mul(bv[1]));
+        out[1].0[q] = av[2].mul(bv[0]).sub(av[0].mul(bv[2]));
+        out[2].0[q] = av[0].mul(bv[1]).sub(av[1].mul(bv[0]));
+    }
     true
 }
 
@@ -4347,6 +4378,74 @@ fn sin_lane16_slow(v: Lane16, out: &mut Lane16) {
     *out = v.sin();
 }
 
+/// Computes `cos` for one quad with the same constants and rounding as `cos_fast_v128`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn cos_fast_quad(x: Lane4) -> Lane4 {
+    let inv_pi = Lane4::splat_f32(core::f32::consts::FRAC_1_PI);
+    let k = x.mul(inv_pi).round();
+    let mut r = x.sub(k.mul(Lane4::splat_f32(3.140_625)));
+    r = r.sub(k.mul(Lane4::splat_f32(0.000_961_303_7)));
+    r = r.sub(k.mul(Lane4::splat_f32(6.349_878_8e-6)));
+    let s = r.mul(r);
+    let s2 = s.mul(s);
+    let p01 = Lane4::splat_f32(-0.499_999_9).mul_add(s, Lane4::splat_f32(1.0));
+    let p23 = Lane4::splat_f32(-0.001_386_861_1).mul_add(s, Lane4::splat_f32(0.041_665_67));
+    let p = s2.mul_add(
+        Lane4::splat_f32(0.000_023_476_086).mul_add(s2, p23),
+        p01,
+    );
+    let sign =
+        core::arch::wasm32::i32x4_shl(crate::math::trunc_i32_bounded_v128(k.0), 31);
+    Lane4(core::arch::wasm32::v128_xor(p.0, sign))
+}
+
+/// Writes `cos` for all 16 lanes; on wasm SIMD the common in-range case shares one constant
+/// setup across the four quads, and the exact per-lane fallback stays outlined.
+#[inline(always)]
+fn cos_lane16_into(v: Lane16, out: &mut Lane16) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let q = v.0;
+        let lim = Lane4::splat_f32(65_536.0);
+        let fast = q[0]
+            .abs()
+            .le(lim)
+            .and(q[1].abs().le(lim))
+            .and(q[2].abs().le(lim))
+            .and(q[3].abs().le(lim));
+        if fast.mask_all() {
+            out.0[0] = cos_fast_quad(q[0]);
+            out.0[1] = cos_fast_quad(q[1]);
+            out.0[2] = cos_fast_quad(q[2]);
+            out.0[3] = cos_fast_quad(q[3]);
+            return;
+        }
+        cos_lane16_slow(v, out);
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        *out = v.cos();
+    }
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn cos_lane16(v: Lane16) -> Lane16 {
+    let mut out = Lane16::zero();
+    cos_lane16_into(v, &mut out);
+    out
+}
+
+/// Exact per-lane cosine for angles outside the polynomial range.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+fn cos_lane16_slow(v: Lane16, out: &mut Lane16) {
+    *out = v.cos();
+}
+
 #[inline(never)]
 fn tape_sin(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) {
     let mask = regs.len() - 1;
@@ -4360,7 +4459,11 @@ fn tape_cos_abs(regs: &mut [Lane16], op: &MicroOp, ctx: &TapeCtx<'_>) {
     let mask = regs.len() - 1;
     let dst = op.dst as usize & mask;
     let v = scalar_lane(op.a, regs, mask, ctx.inputs, ctx.uniforms, ctx.consts);
-    regs[dst] = if op.c == EXT_COS { v.cos() } else { v.abs() };
+    if op.c == EXT_COS {
+        cos_lane16_into(v, &mut regs[dst]);
+    } else {
+        regs[dst] = v.abs();
+    }
 }
 
 #[inline(never)]
@@ -4523,17 +4626,35 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     return false;
                 }
             }
-            K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN | K_CLAMP | K_VADD | K_VSUB
-            | K_VMUL | K_VMULS => {
+            K_VMULS => {
                 if op.kind & 0x80 != 0 {
                     if !tape_vmul_chain(regs, op, &ctx) {
                         return false;
                     }
-                } else if kind == K_VMULS {
-                    if !tape_vmuls(regs, op, &ctx) {
+                } else if !tape_vmuls(regs, op, &ctx) {
+                    return false;
+                }
+            }
+            K_VADD | K_VSUB | K_VMUL => {
+                if op.kind & 0x80 != 0 {
+                    if !tape_vmul_chain(regs, op, &ctx) {
                         return false;
                     }
                 } else if !tape_vbin(regs, op, &ctx) {
+                    return false;
+                }
+            }
+            K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN => {
+                if !tape_vbin(regs, op, &ctx) {
+                    return false;
+                }
+            }
+            K_CLAMP => {
+                if op.kind & 0x80 != 0 {
+                    if !tape_sub_div_clamp(regs, op, &ctx) {
+                        return false;
+                    }
+                } else if !tape_clamp(regs, op, &ctx) {
                     return false;
                 }
             }
@@ -4586,7 +4707,11 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_NORM3_BIN => {
-                if !tape_norm3_bin(regs, op, &ctx) {
+                if op.kind & 0x80 != 0 {
+                    if !tape_cross3(regs, op, &ctx) {
+                        return false;
+                    }
+                } else if !tape_norm3_bin(regs, op, &ctx) {
                     return false;
                 }
             }
@@ -6815,6 +6940,25 @@ void main() {
         for _ in 0..64 {
             let v = Lane16::from_array(core::array::from_fn(|_| rng.f32() * 16_384.0));
             assert_eq!(bits(sin_lane16(v)), bits(v.sin()));
+        }
+    }
+
+    #[test]
+    fn cos_lane16_fast_path_matches_the_reference() {
+        let v = Lane16::from_array([
+            0.0, -0.0, 1e-8, -1e-8, 0.5, -1.0, 2.0, -2.0, 3.141_592_7, 100.0, 65_535.5,
+            -65_535.5, 65_536.0, -65_536.0, 1.25, -3.5,
+        ]);
+        assert_eq!(bits(cos_lane16(v)), bits(v.cos()), "in-range lanes share the fast path");
+        let slow = Lane16::from_array([
+            65_537.0, -65_537.0, f32::NAN, f32::INFINITY, 0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 3.0,
+            -3.0, 4.0, -4.0, 5.0, -5.0,
+        ]);
+        assert_eq!(bits(cos_lane16(slow)), bits(slow.cos()), "out-of-range lanes stay exact");
+        let mut rng = Rng(0x243f_6a88);
+        for _ in 0..64 {
+            let v = Lane16::from_array(core::array::from_fn(|_| rng.f32() * 16_384.0));
+            assert_eq!(bits(cos_lane16(v)), bits(v.cos()));
         }
     }
 
