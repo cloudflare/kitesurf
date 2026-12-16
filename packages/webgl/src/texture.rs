@@ -8273,11 +8273,34 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
     sign | ((half_exp as u16) << 10) | half_mant as u16
 }
 
+/// Slow half-float decode for subnormals, infinity and NaN, from u16-extended lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_to_f32_x4_bits_slow(raw: v128) -> v128 {
+    let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+    let abs = v128_and(raw, i32x4_splat(0x7fff));
+    let exp = u32x4_shr(abs, 10);
+    let mant = v128_and(raw, i32x4_splat(0x03ff));
+    let normal = v128_or(
+        sign,
+        i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+    );
+    let sub_scale = f32x4_splat(1.0 / 16_777_216.0);
+    let sub = v128_or(sign, f32x4_mul(f32x4_convert_i32x4(mant), sub_scale));
+    let inf = v128_or(sign, i32x4_splat(0x7f80_0000));
+    let special = lane_select_i32(
+        inf,
+        i32x4_splat(0x7fc0_0000),
+        i32x4_eq(mant, i32x4_splat(0)),
+    );
+    let low = lane_select_i32(sub, normal, i32x4_eq(exp, i32x4_splat(0)));
+    lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(31)))
+}
+
 /// Decodes four packed half-float channels in a v128; returns the f32 lane bits.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(improper_ctypes_definitions)]
-#[inline(never)]
-extern "C" fn f16_to_f32_x4_bits(raw: v128) -> v128 {
+#[inline(always)]
+fn f16_to_f32_x4_bits(raw: v128) -> v128 {
     let raw = u32x4_extend_low_u16x8(raw);
     let abs = v128_and(raw, i32x4_splat(0x7fff));
     let exp = u32x4_shr(abs, 10);
@@ -8295,22 +8318,7 @@ extern "C" fn f16_to_f32_x4_bits(raw: v128) -> v128 {
         );
         lane_select_i32(sign, normal, is_zero)
     } else {
-        let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
-        let mant = v128_and(raw, i32x4_splat(0x03ff));
-        let normal = v128_or(
-            sign,
-            i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
-        );
-        let sub_scale = f32x4_splat(1.0 / 16_777_216.0);
-        let sub = v128_or(sign, f32x4_mul(f32x4_convert_i32x4(mant), sub_scale));
-        let inf = v128_or(sign, i32x4_splat(0x7f80_0000));
-        let special = lane_select_i32(
-            inf,
-            i32x4_splat(0x7fc0_0000),
-            i32x4_eq(mant, i32x4_splat(0)),
-        );
-        let low = lane_select_i32(sub, normal, i32x4_eq(exp, i32x4_splat(0)));
-        lane_select_i32(special, low, i32x4_eq(exp, i32x4_splat(31)))
+        f16_to_f32_x4_bits_slow(raw)
     }
 }
 
@@ -11694,7 +11702,7 @@ fn f16_lane_at(pixels: &[[u16; 4]], index: usize, last: usize) -> Lane4 {
 }
 
 /// One RGBA16F linear lane: decode four corner texels and bilerp them in `Lane4`.
-#[inline(never)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn sample_f16_linear_lane(
     pixels: &[[u16; 4]],
@@ -11717,19 +11725,6 @@ fn sample_f16_linear_lane(
     let c11 = texel(p11);
     let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fx)));
     top.add(bot.sub(top).mul(Lane4::splat_f32(fy)))
-}
-
-/// One lane of a `Lane4` at a compile-time lane index, as an `f32`.
-#[inline(always)]
-fn lane_f32_const<const L: usize>(v: Lane4) -> f32 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        f32x4_extract_lane::<L>(v.0)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        v.to_f32s()[L]
-    }
 }
 
 /// Texel offsets of one RGBA16F quad, kept in the target's tap vector form.
@@ -11776,6 +11771,36 @@ fn sample_f16_nearest_quad_into(
 }
 
 /// Writes one linear RGBA16F quad transposed into `out`, from tap offsets in vector form.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_linear_quad_lanes(
+    pixels: &[[u16; 4]],
+    p00: Tap4,
+    p10: Tap4,
+    p01: Tap4,
+    p11: Tap4,
+    fx: Lane4,
+    fy: Lane4,
+    last: usize,
+    out: &mut [Lane16; 4],
+    q: usize,
+) {
+    let (a, b, c, d) = (tap_array(p00), tap_array(p10), tap_array(p01), tap_array(p11));
+    let (fxs, fys) = (fx.to_f32s(), fy.to_f32s());
+    let mut lanes = [Lane4::zero(); 4];
+    for l in 0..4 {
+        lanes[l] = sample_f16_linear_lane(
+            pixels, a[l], b[l], c[l], d[l], fxs[l], fys[l], last,
+        );
+    }
+    let quad = Lane4::transpose4(lanes);
+    out[0].0[q] = quad[0];
+    out[1].0[q] = quad[1];
+    out[2].0[q] = quad[2];
+    out[3].0[q] = quad[3];
+}
+
+/// Outlined wrapper around [`sample_f16_linear_quad_lanes`] for the general level path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_f16_linear_quad_into(
@@ -11790,53 +11815,7 @@ fn sample_f16_linear_quad_into(
     out: &mut [Lane16; 4],
     q: usize,
 ) {
-    let (a0, a1, a2, a3) = (
-        tap_lane::<0>(p00),
-        tap_lane::<1>(p00),
-        tap_lane::<2>(p00),
-        tap_lane::<3>(p00),
-    );
-    let (b0, b1, b2, b3) = (
-        tap_lane::<0>(p10),
-        tap_lane::<1>(p10),
-        tap_lane::<2>(p10),
-        tap_lane::<3>(p10),
-    );
-    let (c0, c1, c2, c3) = (
-        tap_lane::<0>(p01),
-        tap_lane::<1>(p01),
-        tap_lane::<2>(p01),
-        tap_lane::<3>(p01),
-    );
-    let (d0, d1, d2, d3) = (
-        tap_lane::<0>(p11),
-        tap_lane::<1>(p11),
-        tap_lane::<2>(p11),
-        tap_lane::<3>(p11),
-    );
-    let (fx0, fx1, fx2, fx3) = (
-        lane_f32_const::<0>(fx),
-        lane_f32_const::<1>(fx),
-        lane_f32_const::<2>(fx),
-        lane_f32_const::<3>(fx),
-    );
-    let (fy0, fy1, fy2, fy3) = (
-        lane_f32_const::<0>(fy),
-        lane_f32_const::<1>(fy),
-        lane_f32_const::<2>(fy),
-        lane_f32_const::<3>(fy),
-    );
-    let lanes = [
-        sample_f16_linear_lane(pixels, a0, b0, c0, d0, fx0, fy0, last),
-        sample_f16_linear_lane(pixels, a1, b1, c1, d1, fx1, fy1, last),
-        sample_f16_linear_lane(pixels, a2, b2, c2, d2, fx2, fy2, last),
-        sample_f16_linear_lane(pixels, a3, b3, c3, d3, fx3, fy3, last),
-    ];
-    let quad = Lane4::transpose4(lanes);
-    out[0].0[q] = quad[0];
-    out[1].0[q] = quad[1];
-    out[2].0[q] = quad[2];
-    out[3].0[q] = quad[3];
+    sample_f16_linear_quad_lanes(pixels, p00, p10, p01, p11, fx, fy, last, out, q);
 }
 
 /// Linear Rgba16F batch for plain POT repeat or clamp wraps, with both wrap kinds fixed at
@@ -11890,7 +11869,7 @@ fn sample_f16_linear_plain_4quads<const XR: bool, const YR: bool>(
         };
         let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
         let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
-        sample_f16_linear_quad_into(pixels, p00, p10, p01, p11, x.2, y.2, last, out, q);
+        sample_f16_linear_quad_lanes(pixels, p00, p10, p01, p11, x.2, y.2, last, out, q);
     }
     true
 }
@@ -13435,33 +13414,6 @@ fn srgb_axis_taps(wrap: AxisWrap, c: Lane4, size: u32) -> QuadAxis {
     }
 }
 
-/// One POT sRGB linear lane from four corner tap vectors at compile-time lane `L`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn srgb_linear_lane_pot<const L: usize>(
-    pixels: &[[u8; 4]],
-    i00: Tap4,
-    i10: Tap4,
-    i01: Tap4,
-    i11: Tap4,
-    mask: usize,
-    fx: Lane4,
-    fy: Lane4,
-) -> Lane4 {
-    let fx = splat_lane4(fx, L);
-    let top = srgb_blend_horizontal(
-        srgb_u8_to_lane4(pixels[tap_lane::<L>(i00) & mask]),
-        srgb_u8_to_lane4(pixels[tap_lane::<L>(i10) & mask]),
-        fx,
-    );
-    let bot = srgb_blend_horizontal(
-        srgb_u8_to_lane4(pixels[tap_lane::<L>(i01) & mask]),
-        srgb_u8_to_lane4(pixels[tap_lane::<L>(i11) & mask]),
-        fx,
-    );
-    top.add(bot.sub(top).mul(splat_lane4(fy, L)))
-}
-
 /// One horizontal sRGB lerp; the order matches `blend_rgba_splat` bit for bit.
 #[inline(always)]
 fn srgb_blend_horizontal(c00: Lane4, c10: Lane4, fx: Lane4) -> Lane4 {
@@ -13544,14 +13496,12 @@ fn srgb_linear_pot_two_columns(
     ])
 }
 
-/// General 4-lane POT sRGB decode, kept out of line so the shared-corner fast paths keep a
-/// small live set.
-#[cold]
-#[inline(never)]
+/// General 4-lane POT sRGB decode; one lane at a time keeps the live set to a single
+/// corner set, so inlining stays spill-free.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn srgb_linear_pot_general(
     pixels: &[[u8; 4]],
-    mask: usize,
     i00: Tap4,
     i10: Tap4,
     i01: Tap4,
@@ -13559,12 +13509,27 @@ fn srgb_linear_pot_general(
     fx: Lane4,
     fy: Lane4,
 ) -> [Lane4; 4] {
-    Lane4::transpose4([
-        srgb_linear_lane_pot::<0>(pixels, i00, i10, i01, i11, mask, fx, fy),
-        srgb_linear_lane_pot::<1>(pixels, i00, i10, i01, i11, mask, fx, fy),
-        srgb_linear_lane_pot::<2>(pixels, i00, i10, i01, i11, mask, fx, fy),
-        srgb_linear_lane_pot::<3>(pixels, i00, i10, i01, i11, mask, fx, fy),
-    ])
+    let Some(mask) = pixels.len().checked_sub(1) else {
+        return [Lane4::zero(); 4];
+    };
+    let (a, b, c, d) = (tap_array(i00), tap_array(i10), tap_array(i01), tap_array(i11));
+    let (fxs, fys) = (fx.to_f32s(), fy.to_f32s());
+    let mut lanes = [Lane4::zero(); 4];
+    for l in 0..4 {
+        let fx = Lane4::splat_f32(fxs[l]);
+        let top = srgb_blend_horizontal(
+            srgb_u8_to_lane4(pixels[a[l] & mask]),
+            srgb_u8_to_lane4(pixels[b[l] & mask]),
+            fx,
+        );
+        let bot = srgb_blend_horizontal(
+            srgb_u8_to_lane4(pixels[c[l] & mask]),
+            srgb_u8_to_lane4(pixels[d[l] & mask]),
+            fx,
+        );
+        lanes[l] = top.add(bot.sub(top).mul(Lane4::splat_f32(fys[l])));
+    }
+    Lane4::transpose4(lanes)
 }
 
 /// Bilinear sRGB blend of one POT quad from its resolved axis taps.
@@ -13643,7 +13608,7 @@ fn srgb_linear_pot_color(level: &SrgbLevel<'_>, x: QuadAxis, y: QuadAxis) -> [La
             );
         }
     }
-    srgb_linear_pot_general(pixels, mask, i00, i10, i01, i11, fx, fy)
+    srgb_linear_pot_general(pixels, i00, i10, i01, i11, fx, fy)
 }
 
 /// Bilinear sRGB blend of one NPOT quad from its resolved axis taps.
