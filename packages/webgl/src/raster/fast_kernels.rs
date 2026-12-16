@@ -3579,6 +3579,15 @@ struct UvDeltas {
     all_scalar: bool,
 }
 
+/// Operand context shared by a tape's shifted-sample run.
+struct RunCtx<'a, 'b> {
+    deltas: UvDeltas,
+    inputs: &'a [Lane16],
+    consts: &'a [f32; MAX_TAPE_CONSTS],
+    active: &'a Lane16,
+    fast_unit: Option<(u8, Option<Fast2DUnit<'b>>)>,
+}
+
 impl UvDeltas {
     /// The no-delta table: every slot reads its operand instead of a resolved scalar.
     fn none() -> Self {
@@ -3866,26 +3875,20 @@ fn fold_channel_lane(acc: &mut Lane16, sample: &Lane16, w: &Lane16) {
 /// Evaluates a run of shifted madd taps sharing one sampler, destination and base UV inputs,
 /// hoisting the base coordinates and folding through disjoint accumulator and scratch slices.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn tape_sample2d_madd_uv_run(
     regs: &mut [Lane16],
     ops: &[MicroOp],
     uv_ops: &[u8],
-    inputs: &[Lane16],
-    consts: &[f32; MAX_TAPE_CONSTS],
-    active: &Lane16,
-    deltas: &UvDeltas,
-    unit: Option<&Fast2DUnit<'_>>,
+    run: &RunCtx<'_, '_>,
 ) -> usize {
     let Some(first) = ops.first() else { return 0 };
-    let Some(unit) = unit else { return 0 };
-    if !deltas.all_scalar
-        || first.a >> 6 != SRC_INPUT
-        || first.b >> 6 != SRC_INPUT
-        || first.c < (SRC_CONST << 6)
-    {
+    let Some(unit) = run.fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref()) else {
         return 0;
-    }
+    };
+    let inputs = run.inputs;
+    let consts = run.consts;
+    let active = run.active;
+    let scalar = &run.deltas.scalar;
     let kind = first.kind;
     let width = usize::from((kind >> 5) & 3) + 1;
     let mask = regs.len() - 1;
@@ -3904,13 +3907,12 @@ fn tape_sample2d_madd_uv_run(
         .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.b))));
     let first_key = first.head_key();
     let mut used = 0usize;
-    for op in ops {
+    for (op, &packed) in ops.iter().zip(uv_ops) {
         if op.head_key() != first_key || op.c < (SRC_CONST << 6) {
             break;
         }
-        let packed = uv_ops.get(used).copied().unwrap_or(0);
-        let u = apply_scalar_offset(u_base, packed & 0x0f, &deltas.scalar);
-        let v = apply_scalar_offset(v_base, packed >> 4, &deltas.scalar);
+        let u = apply_scalar_offset(u_base, packed & 0x0f, scalar);
+        let v = apply_scalar_offset(v_base, packed >> 4, scalar);
         unit.sample_into(&u, &v, active, scratch_arr);
         let w = Lane16::splat_f32(consts[(op.c as usize) & (MAX_TAPE_CONSTS - 1)]);
         fold_channel_lane(&mut acc[0], &scratch_arr[0], &w);
@@ -4650,17 +4652,14 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
 ) -> bool {
     let consts = &tape.consts;
     // Every temporary lane is written before it is read, so the shared file needs no zeroing.
-    let regs = &mut tape_regs[..N];
-    let mut uv_deltas = UvDeltas::none();
+    let mut run_ctx =
+        RunCtx { deltas: UvDeltas::none(), inputs, consts, active, fast_unit: None };
     if FUSED && tape.uv_delta_count != 0 {
-        uv_deltas.resolve_into(tape, uniforms);
+        run_ctx.deltas.resolve_into(tape, uniforms);
     }
     let mut uv_i = 0usize;
     let mut op_pos = 0usize;
     let mut skip_ops = 0u32;
-    // A fused sample op resolves its unit once per run of taps that share it, so a 9-tap blur
-    // reuses one level, filter and wrap resolution instead of repeating it per tap.
-    let mut fast_unit: Option<(u8, Option<Fast2DUnit<'_>>)> = None;
     for op in ops {
         if FUSED && skip_ops > 0 {
             skip_ops -= 1;
@@ -4673,23 +4672,31 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         }
         let kind = op.kind & 0x1f;
         if FUSED && kind.wrapping_sub(K_SAMPLE2D_MULS) < 2 {
+            // A fused sample op resolves its unit once per run of taps that share it, so a
+            // 9-tap blur reuses one level, filter and wrap resolution instead of per tap.
             let sampler = fused_sampler(op);
-            if fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
-                fast_unit = Some((sampler, samplers.fast_2d_unit(sampler)));
+            if run_ctx.fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
+                run_ctx.fast_unit = Some((sampler, samplers.fast_2d_unit(sampler)));
             }
-            let unit = fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
+            let unit = run_ctx.fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
             if kind == K_SAMPLE2D_MADD {
                 if op.kind & 0x80 != 0 {
-                    let used = tape_sample2d_madd_uv_run(
-                        regs,
-                        ops.get(cur_pos..).unwrap_or(&[]),
-                        tape.uv_ops.get(uv_i..).unwrap_or(&[]),
-                        inputs,
-                        consts,
-                        active,
-                        &uv_deltas,
-                        unit,
-                    );
+                    let regs = &mut tape_regs[..N];
+                    let run_ok = unit.is_some()
+                        && run_ctx.deltas.all_scalar
+                        && op.a >> 6 == SRC_INPUT
+                        && op.b >> 6 == SRC_INPUT
+                        && op.c >= (SRC_CONST << 6);
+                    let used = if run_ok {
+                        tape_sample2d_madd_uv_run(
+                            regs,
+                            ops.get(cur_pos..).unwrap_or(&[]),
+                            tape.uv_ops.get(uv_i..).unwrap_or(&[]),
+                            &run_ctx,
+                        )
+                    } else {
+                        0
+                    };
                     if used != 0 {
                         uv_i += used;
                         skip_ops = used as u32 - 1;
@@ -4706,15 +4713,17 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         samplers,
                         active,
                         tape,
-                        &uv_deltas,
+                        &run_ctx.deltas,
                         unit,
                     );
                 } else {
+                    let regs = &mut tape_regs[..N];
                     tape_sample2d_madd(
                         regs, op, inputs, uniforms, consts, samplers, active, unit,
                     );
                 }
             } else if op.kind & 0x80 != 0 {
+                let regs = &mut tape_regs[..N];
                 let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
                 uv_i += 1;
                 tape_sample2d_muls_uv(
@@ -4726,16 +4735,18 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                     samplers,
                     active,
                     tape,
-                    &uv_deltas,
+                    &run_ctx.deltas,
                     unit,
                 );
             } else {
+                let regs = &mut tape_regs[..N];
                 tape_sample2d_muls(
                     regs, op, inputs, uniforms, consts, samplers, active, unit,
                 );
             }
             continue;
         }
+        let regs = &mut tape_regs[..N];
         match kind {
             K_SAMPLE2D => {
                 tape_sample2d(regs, op, inputs, uniforms, consts, samplers, active);
@@ -4849,6 +4860,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     }
     let Some(out) = outs.first_mut() else { return false };
     let out_src = u32::from_le_bytes(tape.out);
+    let regs = &tape_regs[..N];
     for (ch, slot) in out.iter_mut().enumerate() {
         let src = (out_src >> (ch * 8)) as u8;
         match lane_src(src, 0, &*regs, N - 1, inputs, uniforms, consts) {
