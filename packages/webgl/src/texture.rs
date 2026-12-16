@@ -8322,6 +8322,41 @@ fn f16_to_f32_x4_bits(raw: v128) -> v128 {
     }
 }
 
+/// Packs four half-float channels into u32-extended lanes for the SIMD decoders.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_extended_raw(h: [u16; 4]) -> v128 {
+    let raw = u64::from(h[0])
+        | (u64::from(h[1]) << 16)
+        | (u64::from(h[2]) << 32)
+        | (u64::from(h[3]) << 48);
+    u32x4_extend_low_u16x8(i64x2(raw as i64, 0))
+}
+
+/// Fast half-float decode of one texel, or `None` when a lane needs the slow decode.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_fast_texel(h: [u16; 4]) -> Option<Lane4> {
+    let raw = f16_extended_raw(h);
+    let abs = v128_and(raw, i32x4_splat(0x7fff));
+    let exp = u32x4_shr(abs, 10);
+    let zero = i32x4_splat(0);
+    let is_zero = i32x4_eq(abs, zero);
+    let valid = v128_or(
+        v128_and(i32x4_ne(exp, zero), i32x4_lt(exp, i32x4_splat(31))),
+        is_zero,
+    );
+    if i8x16_bitmask(valid) != 0xffff {
+        return None;
+    }
+    let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
+    let normal = v128_or(
+        sign,
+        i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000)),
+    );
+    Some(Lane4(lane_select_i32(sign, normal, is_zero)))
+}
+
 /// Decodes four half-float channels to f32 lanes; bit-identical to `f16_to_f32`.
 #[inline(always)]
 fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
@@ -11701,10 +11736,21 @@ fn f16_lane_at(pixels: &[[u16; 4]], index: usize, last: usize) -> Lane4 {
     }
 }
 
-/// One RGBA16F linear lane: decode four corner texels and bilerp them in `Lane4`.
+/// Reads one RGBA16F texel for the plain fast path, or `None` when a lane is slow.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_lane_at_fast(pixels: &[[u16; 4]], index: usize, last: usize) -> Option<Lane4> {
+    match pixels.get(index.min(last)) {
+        Some(px) => f16_fast_texel(*px),
+        None => Some(Lane4::zero()),
+    }
+}
+
+/// One RGBA16F linear lane through the fast decode, or `None` when a corner is slow.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn sample_f16_linear_lane(
+fn sample_f16_linear_lane_fast(
     pixels: &[[u16; 4]],
     p00: usize,
     p10: usize,
@@ -11713,18 +11759,49 @@ fn sample_f16_linear_lane(
     fx: f32,
     fy: f32,
     last: usize,
-) -> Lane4 {
+) -> Option<Lane4> {
     if last >= pixels.len() {
-        return Lane4::zero();
+        return Some(Lane4::zero());
     }
-    let texel = |index: usize| f16_lane_at(pixels, index, last);
-    let c00 = texel(p00);
-    let c10 = texel(p10);
+    let c00 = f16_lane_at_fast(pixels, p00, last)?;
+    let c10 = f16_lane_at_fast(pixels, p10, last)?;
     let top = c00.add(c10.sub(c00).mul(Lane4::splat_f32(fx)));
-    let c01 = texel(p01);
-    let c11 = texel(p11);
+    let c01 = f16_lane_at_fast(pixels, p01, last)?;
+    let c11 = f16_lane_at_fast(pixels, p11, last)?;
     let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fx)));
-    top.add(bot.sub(top).mul(Lane4::splat_f32(fy)))
+    Some(top.add(bot.sub(top).mul(Lane4::splat_f32(fy))))
+}
+
+/// Writes one linear RGBA16F quad into `out[q]` on the plain fast path; false when any
+/// lane needs the general decode.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_linear_plain_quad(
+    pixels: &[[u16; 4]],
+    p00: Tap4,
+    p10: Tap4,
+    p01: Tap4,
+    p11: Tap4,
+    fx: Lane4,
+    fy: Lane4,
+    last: usize,
+    out: &mut [Lane16; 4],
+    q: usize,
+) -> bool {
+    let (a, b, c, d) = (tap_array(p00), tap_array(p10), tap_array(p01), tap_array(p11));
+    let (fxs, fys) = (fx.to_f32s(), fy.to_f32s());
+    let mut lanes = [Lane4::zero(); 4];
+    for l in 0..4 {
+        let Some(lane) = sample_f16_linear_lane_fast(
+            pixels, a[l], b[l], c[l], d[l], fxs[l], fys[l], last,
+        ) else {
+            return false;
+        };
+        lanes[l] = lane;
+    }
+    write_quad_into(out, q, Lane4::transpose4(lanes));
+    true
 }
 
 /// Texel offsets of one RGBA16F quad, kept in the target's tap vector form.
@@ -11768,6 +11845,32 @@ fn sample_f16_nearest_quad_into(
     out[1].0[q] = quad[1];
     out[2].0[q] = quad[2];
     out[3].0[q] = quad[3];
+}
+
+/// One RGBA16F linear lane: decode four corner texels and bilerp them in `Lane4`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f16_linear_lane(
+    pixels: &[[u16; 4]],
+    p00: usize,
+    p10: usize,
+    p01: usize,
+    p11: usize,
+    fx: f32,
+    fy: f32,
+    last: usize,
+) -> Lane4 {
+    if last >= pixels.len() {
+        return Lane4::zero();
+    }
+    let texel = |index: usize| f16_lane_at(pixels, index, last);
+    let c00 = texel(p00);
+    let c10 = texel(p10);
+    let top = c00.add(c10.sub(c00).mul(Lane4::splat_f32(fx)));
+    let c01 = texel(p01);
+    let c11 = texel(p11);
+    let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fx)));
+    top.add(bot.sub(top).mul(Lane4::splat_f32(fy)))
 }
 
 /// Writes one linear RGBA16F quad transposed into `out`, from tap offsets in vector form.
@@ -11819,7 +11922,8 @@ fn sample_f16_linear_quad_into(
 }
 
 /// Linear Rgba16F batch for plain POT repeat or clamp wraps, with both wrap kinds fixed at
-/// compile time so the quad loop carries no tap-rule dispatch.
+/// compile time so the quad loop carries no tap-rule dispatch; false lets the caller retry
+/// with the general decode when a sampled texel is subnormal, infinity, or NaN.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -11869,7 +11973,11 @@ fn sample_f16_linear_plain_4quads<const XR: bool, const YR: bool>(
         };
         let (p00, p10) = (offsets(x.0, y.0), offsets(x.1, y.0));
         let (p01, p11) = (offsets(x.0, y.1), offsets(x.1, y.1));
-        sample_f16_linear_quad_lanes(pixels, p00, p10, p01, p11, x.2, y.2, last, out, q);
+        if !sample_f16_linear_plain_quad(
+            pixels, p00, p10, p01, p11, x.2, y.2, last, out, q,
+        ) {
+            return false;
+        }
     }
     true
 }
@@ -11900,7 +12008,7 @@ fn sample_f16_level_4quads(
             (plain_axis_wrap(level.ws), plain_axis_wrap(level.wt))
         {
             let h = level.h as usize;
-            return match (xr, yr) {
+            let done = match (xr, yr) {
                 (true, true) => sample_f16_linear_plain_4quads::<true, true>(
                     pixels, w, h, xb, yb, u, v, qm, out,
                 ),
@@ -11914,6 +12022,9 @@ fn sample_f16_level_4quads(
                     pixels, w, h, xb, yb, u, v, qm, out,
                 ),
             };
+            if done {
+                return true;
+            }
         }
     }
     let shift = level.w.trailing_zeros();
@@ -13496,9 +13607,9 @@ fn srgb_linear_pot_two_columns(
     ])
 }
 
-/// General 4-lane POT sRGB decode; one lane at a time keeps the live set to a single
-/// corner set, so inlining stays spill-free.
-#[inline(always)]
+/// General 4-lane POT sRGB decode, kept out of line so the plain batch keeps its fast
+/// path compact; one lane at a time keeps this body spill-free.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn srgb_linear_pot_general(
     pixels: &[[u8; 4]],
