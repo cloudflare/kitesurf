@@ -8619,6 +8619,7 @@ impl GlContext {
     }
 
     /// Copies `group` instances of a dense deduped vertex list at a fixed clip stride.
+    #[cfg(test)]
     fn expand_dense_stride<const STRIDE: usize>(
         clip_verts: &mut ClipVerts,
         unique_verts: &ClipVerts,
@@ -8648,6 +8649,7 @@ impl GlContext {
     }
 
     /// Dense unique-vertex slot for one index.
+    #[cfg(test)]
     #[inline]
     fn dense_vertex_slot(index: u32, min_idx: u32, last_slot: usize, remap: &[u32]) -> usize {
         let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
@@ -8655,6 +8657,7 @@ impl GlContext {
     }
 
     /// Copies `group` instances of the dense deduped list, dropping rejected triangles.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn expand_dense_stride_culled<const STRIDE: usize>(
         clip_verts: &mut ClipVerts,
@@ -8712,6 +8715,7 @@ impl GlContext {
     }
 
     /// Copies `group` instances of the deduped vertex list into `clip_verts`, following `slots`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn expand_dense_vertices(
@@ -9656,15 +9660,57 @@ impl GlContext {
             Some(variant) => (&*variant.program, variant.fast_kernel.as_deref()),
             None => (compiled, program.fast_kernel.as_deref()),
         };
-        let mut done = 0u32;
         let mut draw_oom = false;
+        let is_default = draw_fbo == 0;
         let state = &self.draw_state;
-        while done < instance_count {
-            let group = group_instances.min(instance_count - done);
-            let first_instance = base_instance.wrapping_add(done);
-            if cache_hit {
-                // The lookup above reused the cached stream, borrowed or copied.
+        if cache_hit {
+            // A clip-cache hit replays one static instance from the stored stream.
+            let target: &mut RenderTarget = if is_default {
+                &mut self.default_target
             } else {
+                match self.framebuffers.get_mut(&draw_fbo) {
+                    Some(fbo) => &mut fbo.target,
+                    None => return,
+                }
+            };
+            let (vertices, stride) = match cached_stream {
+                Some((index, stream)) => match self.clip_cache.entries.get(index) {
+                    Some(entry) => {
+                        let vertices = match stream {
+                            CachedClipStream::Raw => entry.clip.as_slice(),
+                            CachedClipStream::Culled => {
+                                entry.culled.as_deref().unwrap_or(entry.clip.as_slice())
+                            }
+                        };
+                        (vertices, entry.stride)
+                    }
+                    None => (self.clip_verts.flat(), self.clip_verts.stride()),
+                },
+                None => (self.clip_verts.flat(), self.clip_verts.stride()),
+            };
+            self.rasterizer.draw_primitives_cached(
+                primitive,
+                vertices,
+                stride,
+                draw_program,
+                &program.fs_uniforms,
+                fs_sampler_set,
+                state,
+                target,
+                &mut self.fs_vm,
+                draw_kernel,
+            );
+            if self.rasterizer.last_draw_oom() {
+                draw_oom = true;
+            }
+            if is_default {
+                self.dirty = true;
+            }
+        } else {
+            let mut done = 0u32;
+            while done < instance_count {
+                let group = group_instances.min(instance_count - done);
+                let first_instance = base_instance.wrapping_add(done);
                 self.clip_verts.begin(varying_slots);
                 let cull = if fuse_cull {
                     TriangleCull::for_draw(&state, draw_height, self.clip_verts.stride())
@@ -9678,8 +9724,9 @@ impl GlContext {
                     let collect_outcodes = matches!(cull, TriangleCull::Test { .. });
                     if collect_outcodes {
                         let needed = (group as usize).saturating_mul(self.used_verts.len());
-                        self.unique_outcodes.clear();
-                        self.unique_outcodes.resize(needed, 0);
+                        if self.unique_outcodes.len() < needed {
+                            self.unique_outcodes.resize(needed, 0);
+                        }
                     }
                     let outcodes = if collect_outcodes {
                         Some(self.unique_outcodes.as_mut_slice())
@@ -9711,8 +9758,8 @@ impl GlContext {
                     let precomputed =
                         if collect_outcodes { Some(self.unique_outcodes.as_slice()) } else { None };
                     match dedup {
-                        Dedup::Dense(min_idx) if group > 1 => {
-                            // Resolve the remap once for every packed instance in this group.
+                        Dedup::Dense(min_idx) => {
+                            // Resolve the remap once for every index occurrence in this group.
                             let remap = &self.remap;
                             let last_slot = remap.len().saturating_sub(1);
                             self.dedup_remapped.clear();
@@ -9729,20 +9776,6 @@ impl GlContext {
                                 unique_len,
                                 group as usize,
                                 &self.dedup_remapped,
-                                cull,
-                                precomputed,
-                            );
-                        }
-                        Dedup::Dense(min_idx) => {
-                            Self::expand_dense_vertices(
-                                &mut self.clip_verts,
-                                &self.unique_verts,
-                                stride,
-                                unique_len,
-                                group as usize,
-                                indices,
-                                &self.remap,
-                                min_idx,
                                 cull,
                                 precomputed,
                             );
@@ -9799,55 +9832,40 @@ impl GlContext {
                         indices,
                     );
                 }
-            }
-            let is_default = draw_fbo == 0;
-            if primitive == PrimitiveMode::Triangles && !fuse_cull && cached_stream.is_none() {
-                // Rejecting here skips the clip, varying and bin work a culled triangle would
-                // only pay for before the rasterizer dropped it anyway.
-                Self::reject_triangle_verts(&mut self.clip_verts, &state, draw_height);
-            }
-            let target: &mut RenderTarget = if is_default {
-                &mut self.default_target
-            } else {
-                match self.framebuffers.get_mut(&draw_fbo) {
-                    Some(fbo) => &mut fbo.target,
-                    None => return,
+                if primitive == PrimitiveMode::Triangles && !fuse_cull {
+                    // Rejecting here skips the clip, varying and bin work a culled triangle would
+                    // only pay for before the rasterizer dropped it anyway.
+                    Self::reject_triangle_verts(&mut self.clip_verts, &state, draw_height);
                 }
-            };
-            let (vertices, stride) = match cached_stream {
-                Some((index, stream)) => match self.clip_cache.entries.get(index) {
-                    Some(entry) => {
-                        let vertices = match stream {
-                            CachedClipStream::Raw => entry.clip.as_slice(),
-                            CachedClipStream::Culled => {
-                                entry.culled.as_deref().unwrap_or(entry.clip.as_slice())
-                            }
-                        };
-                        (vertices, entry.stride)
+                let target: &mut RenderTarget = if is_default {
+                    &mut self.default_target
+                } else {
+                    match self.framebuffers.get_mut(&draw_fbo) {
+                        Some(fbo) => &mut fbo.target,
+                        None => return,
                     }
-                    None => (self.clip_verts.flat(), self.clip_verts.stride()),
-                },
-                None => (self.clip_verts.flat(), self.clip_verts.stride()),
-            };
-            self.rasterizer.draw_primitives_cached(
-                primitive,
-                vertices,
-                stride,
-                draw_program,
-                &program.fs_uniforms,
-                fs_sampler_set,
-                state,
-                target,
-                &mut self.fs_vm,
-                draw_kernel,
-            );
-            if self.rasterizer.last_draw_oom() {
-                draw_oom = true;
+                };
+                let (vertices, stride) = (self.clip_verts.flat(), self.clip_verts.stride());
+                self.rasterizer.draw_primitives_cached(
+                    primitive,
+                    vertices,
+                    stride,
+                    draw_program,
+                    &program.fs_uniforms,
+                    fs_sampler_set,
+                    state,
+                    target,
+                    &mut self.fs_vm,
+                    draw_kernel,
+                );
+                if self.rasterizer.last_draw_oom() {
+                    draw_oom = true;
+                }
+                if is_default {
+                    self.dirty = true;
+                }
+                done += group;
             }
-            if is_default {
-                self.dirty = true;
-            }
-            done += group;
         }
         if draw_oom {
             self.set_error(constants::OUT_OF_MEMORY);
