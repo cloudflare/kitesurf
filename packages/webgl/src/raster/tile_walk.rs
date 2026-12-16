@@ -36,6 +36,16 @@ pub(super) fn interp_varying(
 /// linearly interpolated attribute, so a quad only needs two mul/add pairs.
 pub(super) type Triple = [Lane4; 3];
 
+/// Per-draw predicates `quad` branches on, loaded once per triangle instead of per quad.
+const QUAD_PATH_A: u32 = 1 << 0;
+const QUAD_GENERIC: u32 = 1 << 1;
+const QUAD_NEEDS_Z: u32 = 1 << 2;
+const QUAD_SKIP_WEIGHTS: u32 = 1 << 3;
+const QUAD_USES_DISCARD: u32 = 1 << 4;
+const QUAD_HAS_PIXEL_TEST: u32 = 1 << 5;
+const QUAD_VRS: u32 = 1 << 6;
+const QUAD_PENDING_PLANES: u32 = 1 << 7;
+
 /// Splats the two-weight form of a per-vertex triple once per triangle, not per quad.
 #[inline(always)]
 pub(super) fn tri_lane(v: [f32; 3]) -> Triple {
@@ -95,23 +105,6 @@ impl Default for ZlessTri {
             sink: 0,
         }
     }
-}
-
-/// Refreshes the per-row edge term `b*y + c` in place, keeping the row constants out
-/// of the caller's vector live ranges.
-#[inline(never)]
-pub(super) fn compute_zless_ey(zless: &mut ZlessTri, qy: i32) {
-    let ys = Lane4::from_f32s(
-        qy as f32 + 0.5,
-        qy as f32 + 0.5,
-        qy as f32 + 1.5,
-        qy as f32 + 1.5,
-    );
-    zless.ey = [
-        zless.eb[0].mul(ys).add(zless.ec[0]),
-        zless.eb[1].mul(ys).add(zless.ec[1]),
-        zless.eb[2].mul(ys).add(zless.ec[2]),
-    ];
 }
 
 /// Sample x coordinates of the 2x2 quad whose top-left pixel is `qx`, from lane offsets.
@@ -274,6 +267,7 @@ impl<'a> Raster<'a> {
                 .iter()
                 .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite());
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+        let vrs = self.vrs;
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
@@ -373,7 +367,7 @@ impl<'a> Raster<'a> {
                     {
                         self.read_only_zless_quads += 1;
                     }
-                    if self.vrs {
+                    if vrs {
                         self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
                     } else {
                         self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
@@ -542,7 +536,11 @@ impl<'a> Raster<'a> {
         let w1 = e2.mul(inv_area);
         let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
         let zl = sanitize_depth_lane(z);
-        let cur = self.load_depth_quad(qx, qy);
+        let cur = if interior && self.cache.is_some() {
+            self.load_depth_quad_cache_interior(qx, qy)
+        } else {
+            self.load_depth_quad(qx, qy)
+        };
         let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
         let ok_bits = cov_bits & pass.bitmask();
         if ok_bits == 0 {
@@ -598,6 +596,38 @@ impl<'a> Raster<'a> {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let ctx = self.ctx;
+        let needs_z = self.needs_z;
+        let skip_weights = self.quad_skip_weights;
+        let vrs = self.vrs;
+        let pending_planes = ctx.uses_discard
+            || (ctx.needs_depth && ctx.state.depth.write_mask)
+            || (ctx.state.stencil.enabled && ctx.has_stencil && stencil_ops_write(ctx.state));
+        let mut flags = 0u32;
+        if self.quad_path_a {
+            flags |= QUAD_PATH_A;
+        }
+        if self.quad_generic {
+            flags |= QUAD_GENERIC;
+        }
+        if needs_z {
+            flags |= QUAD_NEEDS_Z;
+        }
+        if skip_weights {
+            flags |= QUAD_SKIP_WEIGHTS;
+        }
+        if ctx.uses_discard {
+            flags |= QUAD_USES_DISCARD;
+        }
+        if ctx.has_pixel_test {
+            flags |= QUAD_HAS_PIXEL_TEST;
+        }
+        if vrs {
+            flags |= QUAD_VRS;
+        }
+        if pending_planes {
+            flags |= QUAD_PENDING_PLANES;
+        }
         let edges = tri.edges();
         self.zless.ea = [
             Lane4::splat_f32(edges[0].a),
@@ -615,7 +645,7 @@ impl<'a> Raster<'a> {
             Lane4::splat_f32(edges[2].c),
         ];
         self.zless.eth = edge_thresholds(&edges);
-        if self.needs_z {
+        if needs_z {
             self.zless.zc = tri_lane(tri.z);
         }
         let const_inv_inv_w = tri_const_inv_inv_w(tri.inv_w);
@@ -625,38 +655,57 @@ impl<'a> Raster<'a> {
         } else {
             self.zless.iwc = tri_lane(tri.inv_w);
         }
-        if !self.quad_skip_weights {
+        if !skip_weights {
             self.zless.inv_area = Lane4::splat_f32(tri.inv_area);
         }
         self.zless.x0 = x0;
         self.zless.y0 = y0;
         self.zless.x1 = x1;
         self.zless.y1 = y1;
-        // Sample points are half-integers, so building them from the scalar origin is
-        // exact and keeps no vector live across the per-quad call or loop stack checks.
-        let stride = self.ctx.vary_stride;
+        // Sample points are half-integers, so stepping `xs` by 2.0 from the row origin is exact.
+        let stride = ctx.vary_stride;
         let vary = self.vary;
         let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
             return;
         };
+        let ea = self.zless.ea;
+        let eth = self.zless.eth;
+        let eb = self.zless.eb;
+        let ec = self.zless.ec;
+        let inv_area = self.zless.inv_area;
+        let zc = self.zless.zc;
+        let bias = tri.depth_bias;
+        let two = self.zless.two;
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
         let mut qy = y0 & !1;
         while qy < y1 {
-            // Hoist `b*y + c` once per scanline; `a*x + ey` stays bit-exact per quad.
-            compute_zless_ey(&mut self.zless, qy);
+            let ys = Lane4::from_f32s(
+                qy as f32 + 0.5,
+                qy as f32 + 0.5,
+                qy as f32 + 1.5,
+                qy as f32 + 1.5,
+            );
+            let ey = [
+                eb[0].mul(ys).add(ec[0]),
+                eb[1].mul(ys).add(ec[1]),
+                eb[2].mul(ys).add(ec[2]),
+            ];
             let row_interior = qy >= y0 && qy + 1 < y1;
             let mut qx = x_start;
+            let mut xs = Lane4::from_f32s(
+                x_start as f32 + 0.5,
+                x_start as f32 + 1.5,
+                x_start as f32 + 0.5,
+                x_start as f32 + 1.5,
+            );
             while qx < x1 {
-                let xs = Lane4::from_f32s(
-                    qx as f32 + 0.5,
-                    qx as f32 + 1.5,
-                    qx as f32 + 0.5,
-                    qx as f32 + 1.5,
-                );
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                self.quad(tri, qx, qy, xs, src, interior);
+                self.quad(
+                    ctx, tri, qx, qy, xs, src, interior, flags, ea, eth, ey, inv_area, zc, bias,
+                );
+                xs = xs.add(two);
                 qx += 2;
             }
             qy += 2;
@@ -664,23 +713,31 @@ impl<'a> Raster<'a> {
         self.finish_staged_vrs(tri);
     }
 
-    #[inline(never)]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn quad(
         &mut self,
+        ctx: &DrawCtx<'_>,
         tri: &PreparedTri,
         qx: i32,
         qy: i32,
         xs: Lane4,
         src: &[f32],
         interior: bool,
+        flags: u32,
+        ea: [Lane4; 3],
+        eth: [Lane4; 3],
+        ey: [Lane4; 3],
+        inv_area: Lane4,
+        zc: Triple,
+        bias: f32,
     ) {
-        let ctx = self.ctx;
-        let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-        let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
-        let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
-        let c0 = e0.ge(self.zless.eth[0]);
-        let c1 = e1.ge(self.zless.eth[1]);
-        let c2 = e2.ge(self.zless.eth[2]);
+        let e0 = xs.mul(ea[0]).add(ey[0]);
+        let e1 = xs.mul(ea[1]).add(ey[1]);
+        let e2 = xs.mul(ea[2]).add(ey[2]);
+        let c0 = e0.ge(eth[0]);
+        let c1 = e1.ge(eth[1]);
+        let c2 = e2.ge(eth[2]);
         let cov = c0.and(c1).and(c2);
         let mut cov_bits = cov.bitmask();
         if cov_bits == 0 {
@@ -707,33 +764,36 @@ impl<'a> Raster<'a> {
                 return;
             }
         }
-        let path_a = self.quad_path_a;
-        let generic = self.quad_generic;
-        let needs_z = self.needs_z;
-        let skip_weights = self.quad_skip_weights;
-        let (w1, w2, z) = if skip_weights {
+        let (w1, w2, z) = if flags & QUAD_SKIP_WEIGHTS != 0 {
             (Lane4::zero(), Lane4::zero(), Lane4::zero())
         } else {
-            let inv_area = self.zless.inv_area;
             // `e[i]` is the edge opposite vertex `i + 2`, so rotate to per-vertex weights.
             let w1 = e2.mul(inv_area);
             let w2 = e0.mul(inv_area);
-            let z = if needs_z {
-                interp_depth_lane(&self.zless.zc, w1, w2, tri.depth_bias)
+            let z = if flags & QUAD_NEEDS_Z != 0 {
+                interp_depth_lane(&zc, w1, w2, bias)
             } else {
                 Lane4::zero()
             };
             (w1, w2, z)
         };
         // Flush before testing so a queued triangle's deferred writes land first.
-        let pending_planes = ctx.uses_discard
-            || (ctx.needs_depth && ctx.state.depth.write_mask)
-            || (ctx.state.stencil.enabled && ctx.has_stencil && stencil_ops_write(ctx.state));
-        if generic
-            && (self.pending_full()
-                || (self.pending_len() > 0
+        let vrs = flags & QUAD_VRS != 0;
+        let queued = if vrs {
+            self.batch.vrs_quads
+        } else {
+            self.batch.quads
+        };
+        let full = if vrs {
+            queued == VRS_QUADS
+        } else {
+            queued == QUADS_PER_BATCH
+        };
+        if flags & QUAD_GENERIC != 0
+            && (full
+                || (queued > 0
                     && (tri.front_facing != self.batch.front
-                        || (pending_planes
+                        || (flags & QUAD_PENDING_PLANES != 0
                             && self.batch.multi_tri
                             && self.pending_has_quad(qx, qy)))))
         {
@@ -741,8 +801,8 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         let mut ok_bits = 0u32;
-        if !ctx.uses_discard {
-            if ctx.has_pixel_test {
+        if flags & QUAD_USES_DISCARD == 0 {
+            if flags & QUAD_HAS_PIXEL_TEST != 0 {
                 let front = tri.front_facing;
                 let stencil_on = ctx.state.stencil.enabled && ctx.has_stencil;
                 let depth_on = ctx.needs_depth;
@@ -827,7 +887,7 @@ impl<'a> Raster<'a> {
                 ok_bits = cov_bits;
             }
         }
-        if path_a {
+        if flags & QUAD_PATH_A != 0 {
             let zs = z.to_f32s();
             let px = [qx, qx + 1, qx, qx + 1];
             let py = [qy, qy, qy + 1, qy + 1];
@@ -850,7 +910,7 @@ impl<'a> Raster<'a> {
                 return;
             }
         }
-        if self.vrs {
+        if vrs {
             self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
         } else {
             self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
@@ -872,7 +932,6 @@ impl<'a> Raster<'a> {
         z: Lane4,
         src: &[f32],
     ) {
-        let const_inv_inv_w = self.zless.const_inv_inv_w;
         let q = self.batch.quads;
         debug_assert_eq!(
             self.batch.vrs_quads, 0,
@@ -883,19 +942,7 @@ impl<'a> Raster<'a> {
         }
         // `quads` is always below `QUADS_PER_BATCH` here, so the mask keeps the index in range.
         let ql = q & QUAD_MASK;
-        if !self.queue_quad_slot(
-            tri,
-            qx,
-            qy,
-            cov_bits,
-            ok_bits,
-            w1,
-            w2,
-            z,
-            ql,
-            const_inv_inv_w,
-            src,
-        ) {
+        if !self.queue_quad_slot(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, ql, src) {
             return;
         }
         if self.hiz_track && ok_bits != 0 {
@@ -909,7 +956,7 @@ impl<'a> Raster<'a> {
     }
 
     /// Records the pixels of the quad at `(qx, qy)` that `ok_bits` says this triangle wrote.
-    #[inline(never)]
+    #[inline(always)]
     pub(super) fn note_hiz_written(&mut self, qx: i32, qy: i32, ok_bits: u32) {
         let lx = qx - self.tile.x;
         let ly = qy - self.tile.y;
@@ -980,16 +1027,6 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// True when the current batch cannot take another quad.
-    #[inline(always)]
-    pub(super) fn pending_full(&self) -> bool {
-        if self.vrs {
-            self.batch.vrs_quads == VRS_QUADS
-        } else {
-            self.batch.quads == QUADS_PER_BATCH
-        }
-    }
-
     /// True when a queued quad already starts at `(qx, qy)`, so a same-quad write must flush.
     #[inline(always)]
     pub(super) fn pending_has_quad(&self, qx: i32, qy: i32) -> bool {
@@ -1001,8 +1038,7 @@ impl<'a> Raster<'a> {
     }
 
     /// Writes one quad into batch slot `ql`; the caller owns the batch count and flush.
-    /// `const_inv_inv_w` is `1 / gl_FragCoord.w` when all three vertices share one
-    /// reciprocal `w`, so the per-quad sum and divide are skipped exactly.
+    /// A constant per-vertex reciprocal `w` skips the per-quad sum and divide exactly.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn queue_quad_slot(
@@ -1016,11 +1052,14 @@ impl<'a> Raster<'a> {
         w2: Lane4,
         z: Lane4,
         ql: usize,
-        const_inv_inv_w: Option<Lane4>,
         src: &[f32],
     ) -> bool {
         let ctx = self.ctx;
         let stride = ctx.vary_stride;
+        if self.batch.fs_in.len() < stride {
+            return false;
+        }
+        let const_inv_inv_w = self.zless.const_inv_inv_w;
         let need_inv_w = self.need_inv_w;
         let (inv_w, inv_inv_w) = if !need_inv_w {
             (self.zless.zero, self.zless.zero)
@@ -1044,9 +1083,6 @@ impl<'a> Raster<'a> {
         } else {
             (w1.mul(inv_inv_w), w2.mul(inv_inv_w))
         };
-        if self.batch.fs_in.len() < stride {
-            return false;
-        }
         let Some(src) = src.get(..stride * 3) else {
             return false;
         };
