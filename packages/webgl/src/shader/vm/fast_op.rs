@@ -864,6 +864,10 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 && b.b() == a.e()
                 && b.d() == a.e() =>
         {
+            // Bit 7 of the high immediate byte marks a hash step whose intermediate writes
+            // cannot alias `b.c()`, so the hot arm runs it without per-op alias checks.
+            let safe = b.c() != a.a() && b.c() != a.e() && a.e() != a.a();
+            let code = (a.imm() >> 8) as u8 | if safe { 0x80 } else { 0 };
             Some(FastOp::new(
                 Tag::MulAddUnaryMulFract,
                 a.a(),
@@ -871,7 +875,7 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 a.c(),
                 a.d(),
                 a.e(),
-                pair_imm(b.c(), (a.imm() >> 8) as u8),
+                pair_imm(b.c(), code),
             ))
         }
         // Two masked moves stay independent only when they write different slots: the fused body
@@ -2465,7 +2469,11 @@ fn exec_transcendental_fast(
         return;
     }
     match op.tag() {
-        Tag::UnaryMath => exec_unary_transcendental(&mut regs, op.c(), op.ra(), op.rb(), active),
+        Tag::UnaryMath => match op.c() {
+            0 => super::exec_unary_sin(&mut regs, op.ra(), op.rb(), active),
+            1 => super::exec_unary_cos(&mut regs, op.ra(), op.rb(), active),
+            code => exec_unary_transcendental(&mut regs, code, op.ra(), op.rb(), active),
+        },
         Tag::SinCos => exec_sincos(&mut regs, op.ra(), op.rb(), op.rc(), active),
         _ => {}
     }
@@ -2570,13 +2578,14 @@ fn exec_mul_add_unary_mul_fract_other_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     active: &Lane16,
     op: FastOp,
+    code: u8,
 ) {
     let mut regs = FastRegs(regs);
     let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
     regs.wr(op.ra(), v);
     exec_unary_transcendental(
         &mut regs,
-        (op.imm() >> 8) as u8,
+        code,
         u16::from(op.e()),
         u16::from(op.a()),
         active,
@@ -2586,9 +2595,9 @@ fn exec_mul_add_unary_mul_fract_other_fast(
     regs.wr(op.re(), m.fract());
 }
 
-/// The `sin_fast_v128` polynomial on one quad: constants are shared across the caller's quad
-/// loop, and only call it when every lane is inside `+-65_536`.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// Test reference for `sin_fast_v128`'s polynomial: `Lane4::sin` already picks that arm under the
+/// same `+-65_536` bound, so the VM calls `Lane4::sin` directly.
+#[cfg(test)]
 #[inline(always)]
 fn sin_fast_lane4(x: Lane4) -> Lane4 {
     const FRAC_1_PI: f32 = core::f32::consts::FRAC_1_PI;
@@ -2623,22 +2632,6 @@ fn sin_fast_lane4(x: Lane4) -> Lane4 {
     Lane4::select(odd, y.neg(), y)
 }
 
-/// `sin` on one quad: the shared polynomial when all four lanes are in range, else exact.
-#[inline(always)]
-fn fast_sin_quad(x: Lane4) -> Lane4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        if x.abs().le(Lane4::splat_f32(65_536.0)).mask_all() {
-            return sin_fast_lane4(x);
-        }
-        return x.sin();
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        x.sin()
-    }
-}
-
 /// One all-active `MulAddUnaryMulFract` hash step, quad by quad so the polynomial keeps one
 /// quad's values live instead of all four quads at once.
 #[inline(always)]
@@ -2651,7 +2644,7 @@ fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let k = usize::from(op.imm() as u8);
     for q in 0..4 {
         let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
-        let s = fast_sin_quad(v);
+        let s = v.sin();
         let m = s.mul(regs[k].0[q]);
         regs[a].0[q] = m;
         regs[e].0[q] = m.fract();
@@ -2674,7 +2667,7 @@ fn exec_sin_mul_fract_masked_fast(
     let k = usize::from(op.imm() as u8);
     for q in 0..4 {
         let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
-        let s = if active.0[q].mask_any() { fast_sin_quad(v) } else { regs[e].0[q] };
+        let s = if active.0[q].mask_any() { v.sin() } else { regs[e].0[q] };
         let m = s.mul(regs[k].0[q]);
         regs[a].0[q] = m;
         regs[e].0[q] = m.fract();
@@ -2699,7 +2692,7 @@ fn exec_sin_mul_fract_alias_fast(
         for q in 0..4 {
             let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
             regs[a].0[q] = v;
-            let s = fast_sin_quad(v);
+            let s = v.sin();
             regs[e].0[q] = s;
             let m = s.mul(regs[k].0[q]);
             regs[a].0[q] = m;
@@ -2711,7 +2704,7 @@ fn exec_sin_mul_fract_alias_fast(
         let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
         regs[a].0[q] = v;
         let s = if active.0[q].mask_any() {
-            let s = fast_sin_quad(v);
+            let s = v.sin();
             regs[e].0[q] = s;
             s
         } else {
@@ -2720,6 +2713,37 @@ fn exec_sin_mul_fract_alias_fast(
         let m = s.mul(regs[k].0[q]);
         regs[a].0[q] = m;
         regs[e].0[q] = m.fract();
+    }
+}
+
+/// `MulAdd` followed by `Sin` of its result: one pass over live quads keeps the multiply-add
+/// value in a register instead of storing and reloading the destination.
+#[inline(never)]
+fn exec_mul_add_unary_sin_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    all_active: bool,
+    op: FastOp,
+) {
+    let a = usize::from(op.a());
+    let b = usize::from(op.b());
+    let c = usize::from(op.c());
+    let d = usize::from(op.d());
+    let e = usize::from(op.e());
+    if all_active {
+        for q in 0..4 {
+            let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
+            regs[a].0[q] = v;
+            regs[e].0[q] = v.sin();
+        }
+        return;
+    }
+    for q in 0..4 {
+        let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
+        regs[a].0[q] = v;
+        if active.0[q].mask_any() {
+            regs[e].0[q] = v.sin();
+        }
     }
 }
 
@@ -3113,8 +3137,8 @@ fn exec_vec_un_fast(
     }
 }
 
-/// `MaskedMov`/`MaskedAdd`/`MaskedSub`/`MaskedMul`/`MaskedMulAdd`/`MaskedClearIf` and `Step`,
-/// outlined so the hot dispatch loop carries no masked read-modify-write body or extra live lanes.
+/// `MaskedMov`/`MaskedSub`/`MaskedMul`/`MaskedMulAdd`/`MaskedClearIf` and `Step`, outlined so the
+/// hot dispatch loop carries no masked read-modify-write body or extra live lanes.
 #[inline(never)]
 fn exec_masked_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -3143,24 +3167,6 @@ fn exec_masked_fast(
             regs.wr(op.ra(), o1);
             regs.wr(op.rc(), o2);
         }
-        Tag::MaskedAdd => {
-            let b = regs.rd(op.rb());
-            let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
-            let v = b.add(c);
-            let out = if all_active {
-                v
-            } else {
-                let old = if op.ra() == op.rb() {
-                    b
-                } else if op.ra() == op.rc() {
-                    c
-                } else {
-                    regs.rd(op.ra())
-                };
-                Lane16::select(*active, v, old)
-            };
-            regs.wr(op.ra(), out);
-        }
         Tag::MaskedSub => {
             let v = regs.rd(op.rb()).sub(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
@@ -3183,6 +3189,19 @@ fn exec_masked_fast(
         }
         _ => {}
     }
+}
+
+/// `DfDx`, `DfDy` and `Fwidth`: one derivative op on the fixed register file, outlined so `run`
+/// carries no derivative body while skipping the cold tag switch.
+#[inline(never)]
+fn exec_deriv_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp, deriv_scale: f32) {
+    let src = regs[usize::from(op.b())];
+    let v = match op.c() {
+        0 => src.dfdx(),
+        1 => src.dfdy(),
+        _ => src.fwidth(),
+    };
+    regs[usize::from(op.a())] = scale_deriv(v, deriv_scale);
 }
 
 /// `Cross3`, `Reflect3` and `Smoothstep`: the three-lane vector ops, outlined so `run` carries
@@ -3536,15 +3555,6 @@ fn exec_cold_fast(
             exec_sampler_other_fast(regs, ctx, active, all_active, op);
         }
         Tag::RareMath | Tag::BitBin => exec_math_fast(regs, ctx, slow_ops, op),
-        Tag::Deriv => {
-            let src = regs[usize::from(op.b())];
-            let v = match op.c() {
-                0 => src.dfdx(),
-                1 => src.dfdy(),
-                _ => src.fwidth(),
-            };
-            regs[usize::from(op.a())] = scale_deriv(v, ctx.deriv_scale);
-        }
         Tag::LoadUniformIndexed => exec_load_uniform_indexed(
             regs, ctx.uniforms, op.a(), op.b(), op.imm(), op.c(), op.d(),
         ),
@@ -3555,17 +3565,15 @@ fn exec_cold_fast(
         Tag::ArgDot3VecFmsub2 => exec_arg_dot3_vec_fmsub2_fast(regs, active, all_active, op),
         Tag::ReduceDot3 => exec_reduce_dot3_fast(regs, active, all_active, op),
         Tag::MulAddUnaryMulFract => {
-            if (op.imm() >> 8) as u8 == 0 {
-                let a = op.a();
-                let e = op.e();
-                let k = op.imm() as u8;
-                if k == a || k == e || e == a {
-                    exec_sin_mul_fract_alias_fast(regs, active, op);
-                } else {
+            let code = ((op.imm() >> 8) as u8) & 0x7F;
+            if code == 0 {
+                if (op.imm() >> 8) as u8 & 0x80 != 0 {
                     exec_sin_mul_fract_masked_fast(regs, active, op);
+                } else {
+                    exec_sin_mul_fract_alias_fast(regs, active, op);
                 }
             } else {
-                exec_mul_add_unary_mul_fract_other_fast(regs, active, op);
+                exec_mul_add_unary_mul_fract_other_fast(regs, active, op, code);
             }
         }
         Tag::VecFmaddFloorFract => exec_vec_fmadd_floor_fract_fast(regs, op),
@@ -3638,7 +3646,7 @@ pub(super) fn run(
                     // takes this arm, and `wasm-opt -O3` needs two callers to keep it outlined.
                     if let Op::UniformSpan { len } = slow {
                         let len = usize::from(len);
-                        if masks.active.mask_all() {
+                        if all_active {
                             if let Some(span) = fast_ops.get(pc + 1..pc + 1 + len) {
                                 exec_uniform_span(span, ctx.const_pool, &mut *regs.0);
                                 pc += 1 + len;
@@ -3662,7 +3670,7 @@ pub(super) fn run(
                 let len = usize::from(op.imm());
                 // The scalar path is only sound on a full batch: a partial mask lets earlier
                 // masked writes split the lanes, and the final splat would then overwrite them.
-                if masks.active.mask_all() {
+                if all_active {
                     if let Some(span) = fast_ops.get(pc + 1..pc + 1 + len) {
                         exec_uniform_span(span, ctx.const_pool, &mut *regs.0);
                         pc += 1 + len;
@@ -3674,7 +3682,6 @@ pub(super) fn run(
             | Tag::Sample2DLod
             | Tag::TexelFetch2D
             | Tag::RareMath
-            | Tag::Deriv
             | Tag::BitBin
             | Tag::LoadUniformIndexed
             | Tag::LoadRegIndexed
@@ -3707,6 +3714,9 @@ pub(super) fn run(
             }
             Tag::BinaryMath => {
                 exec_transcendental_fast(&mut *regs.0, &masks.active, op, true);
+            }
+            Tag::Deriv => {
+                exec_deriv_fast(&mut *regs.0, op, ctx.deriv_scale);
             }
             Tag::VecLoadInput => {
                 exec_vec_load(&mut *regs.0, ctx.inputs, op.ra(), usize::from(op.imm()), op.b());
@@ -4037,9 +4047,26 @@ pub(super) fn run(
                 let v = Lane16::select(regs.rd(op.rb()), regs.rd(op.rc()), regs.rd(op.rd()));
                 regs.wr(op.ra(), v);
             }
+            Tag::MaskedAdd => {
+                let b = regs.rd(op.rb());
+                let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
+                let v = b.add(c);
+                let out = if all_active {
+                    v
+                } else {
+                    let old = if op.ra() == op.rb() {
+                        b
+                    } else if op.ra() == op.rc() {
+                        c
+                    } else {
+                        regs.rd(op.ra())
+                    };
+                    Lane16::select(masks.active, v, old)
+                };
+                regs.wr(op.ra(), out);
+            }
             Tag::MaskedMov
             | Tag::MaskedMov2
-            | Tag::MaskedAdd
             | Tag::MaskedSub
             | Tag::MaskedMul
             | Tag::MaskedMulAdd
@@ -4344,6 +4371,10 @@ pub(super) fn run(
                     }
                     break;
                 }
+                if fragment && sp == 0 && all_alive {
+                    merge_frag_return(outs, &regs.0[..], src, &masks.active);
+                    break;
+                }
                 let state = exec_return_vec4_slow(
                     &mut *regs.0,
                     ctx,
@@ -4410,26 +4441,22 @@ pub(super) fn run(
                 regs.wr(op.rd(), v);
             }
             Tag::MulAddUnary => {
-                let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
-                regs.wr(op.ra(), v);
-                exec_unary_transcendental(
-                    &mut regs,
-                    (op.imm() >> 8) as u8,
-                    u16::from(op.e()),
-                    u16::from(op.imm() as u8),
-                    &masks.active,
-                );
+                if (op.imm() >> 8) as u8 == 0 && op.imm() as u8 == op.a() {
+                    exec_mul_add_unary_sin_fast(&mut *regs.0, &masks.active, all_active, op);
+                } else {
+                    let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
+                    regs.wr(op.ra(), v);
+                    exec_unary_transcendental(
+                        &mut regs,
+                        (op.imm() >> 8) as u8,
+                        u16::from(op.e()),
+                        u16::from(op.imm() as u8),
+                        &masks.active,
+                    );
+                }
             }
             Tag::MulAddUnaryMulFract => {
-                let a = op.a();
-                let e = op.e();
-                let k = op.imm() as u8;
-                if (op.imm() >> 8) as u8 == 0
-                    && k != a
-                    && k != e
-                    && e != a
-                    && masks.active.mask_all()
-                {
+                if (op.imm() >> 8) as u8 == 0x80 && all_active {
                     exec_sin_mul_fract_active(&mut *regs.0, op);
                 } else {
                     exec_cold_fast(
