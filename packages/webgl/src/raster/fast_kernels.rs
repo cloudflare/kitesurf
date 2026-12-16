@@ -1035,6 +1035,12 @@ pub(crate) struct MicroOp {
 
 impl MicroOp {
     const NONE: Self = Self { kind: 0, dst: 0, a: 0, b: 0, c: 0 };
+
+    /// Packs the opcode, destination and UV operands so a run scan compares one word.
+    #[inline(always)]
+    fn head_key(&self) -> u32 {
+        u32::from_le_bytes([self.kind, self.dst, self.a, self.b])
+    }
 }
 
 /// A whole recognized fragment body as straight-line SIMD micro-ops.
@@ -3414,6 +3420,79 @@ fn tape_sample2d_madd_uv(
     );
 }
 
+/// Folds one sampled lane into an accumulator lane with fused multiply-add.
+#[inline(always)]
+fn fold_channel_lane(acc: &mut Lane16, sample: &Lane16, w: &Lane16) {
+    for q in 0..4 {
+        acc.0[q] = sample.0[q].mul_add(w.0[q], acc.0[q]);
+    }
+}
+
+/// Evaluates a run of shifted madd taps sharing one sampler, destination and base UV inputs,
+/// hoisting the base coordinates and folding through disjoint accumulator and scratch slices.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sample2d_madd_uv_run(
+    regs: &mut [Lane16],
+    ops: &[MicroOp],
+    uv_ops: &[u8],
+    inputs: &[Lane16],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    active: &Lane16,
+    deltas: &UvDeltas,
+    unit: Option<&Fast2DUnit<'_>>,
+) -> usize {
+    let Some(first) = ops.first() else { return 0 };
+    let Some(unit) = unit else { return 0 };
+    if !deltas.all_scalar
+        || first.a >> 6 != SRC_INPUT
+        || first.b >> 6 != SRC_INPUT
+        || first.c < (SRC_CONST << 6)
+    {
+        return 0;
+    }
+    let kind = first.kind;
+    let width = usize::from((kind >> 5) & 3) + 1;
+    let mask = regs.len() - 1;
+    let scratch = regs.len() - 4;
+    let dst = (first.dst as usize & 31) & mask;
+    let (head, tail) = regs.split_at_mut(scratch);
+    let Ok(scratch_arr) = <&mut [Lane16; 4]>::try_from(tail) else { return 0 };
+    let Some(acc) = head.get_mut(dst..dst + width) else { return 0 };
+    let u_base = inputs
+        .get((first.a & 63) as usize)
+        .copied()
+        .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.a))));
+    let v_base = inputs
+        .get((first.b & 63) as usize)
+        .copied()
+        .unwrap_or_else(|| Lane16::splat_f32(f32::from_bits(u32::from(first.b))));
+    let first_key = first.head_key();
+    let mut used = 0usize;
+    for op in ops {
+        if op.head_key() != first_key || op.c < (SRC_CONST << 6) {
+            break;
+        }
+        let packed = uv_ops.get(used).copied().unwrap_or(0);
+        let u = apply_scalar_offset(u_base, packed & 0x0f, &deltas.scalar);
+        let v = apply_scalar_offset(v_base, packed >> 4, &deltas.scalar);
+        unit.sample_into(&u, &v, active, scratch_arr);
+        let w = Lane16::splat_f32(consts[(op.c as usize) & (MAX_TAPE_CONSTS - 1)]);
+        fold_channel_lane(&mut acc[0], &scratch_arr[0], &w);
+        if width > 1 {
+            fold_channel_lane(&mut acc[1], &scratch_arr[1], &w);
+        }
+        if width > 2 {
+            fold_channel_lane(&mut acc[2], &scratch_arr[2], &w);
+        }
+        if width > 3 {
+            fold_channel_lane(&mut acc[3], &scratch_arr[3], &w);
+        }
+        used += 1;
+    }
+    used
+}
+
 /// Masks one comparison quad by the active lanes and returns its 4-bit lane mask.
 #[inline(always)]
 fn discard_bits(cond: Lane4, active: Lane4, all: bool) -> u16 {
@@ -3900,10 +3979,21 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         uv_deltas.resolve_into(tape, uniforms);
     }
     let mut uv_i = 0usize;
+    let mut op_pos = 0usize;
+    let mut skip_ops = 0u32;
     // A fused sample op resolves its unit once per run of taps that share it, so a 9-tap blur
     // reuses one level, filter and wrap resolution instead of repeating it per tap.
     let mut fast_unit: Option<(u8, Option<Fast2DUnit<'_>>)> = None;
     for op in ops {
+        if FUSED && skip_ops > 0 {
+            skip_ops -= 1;
+            op_pos += 1;
+            continue;
+        }
+        let cur_pos = op_pos;
+        if FUSED {
+            op_pos += 1;
+        }
         let kind = op.kind & 0x1f;
         if FUSED && kind.wrapping_sub(K_SAMPLE2D_MULS) < 2 {
             let sampler = fused_sampler(op);
@@ -3913,6 +4003,21 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             let unit = fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref());
             if kind == K_SAMPLE2D_MADD {
                 if op.kind & 0x80 != 0 {
+                    let used = tape_sample2d_madd_uv_run(
+                        regs,
+                        ops.get(cur_pos..).unwrap_or(&[]),
+                        tape.uv_ops.get(uv_i..).unwrap_or(&[]),
+                        inputs,
+                        consts,
+                        active,
+                        &uv_deltas,
+                        unit,
+                    );
+                    if used != 0 {
+                        uv_i += used;
+                        skip_ops = used as u32 - 1;
+                        continue;
+                    }
                     let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
                     uv_i += 1;
                     tape_sample2d_madd_uv(
