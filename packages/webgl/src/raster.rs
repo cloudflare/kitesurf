@@ -12,6 +12,8 @@ use crate::draw_state::{
     MAX_CLIP_VERTS, MAX_VERTEX_FLOATS,
 };
 use crate::math::{Lane16, Lane4};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use crate::math::trunc_i32_bounded_v128;
 use crate::shader::ir::{
     builtin_id, frag_out, TextureSampler, TrivialFragment, MAX_MRT_OUTPUTS, MAX_OUTS,
     MAX_VARYING_SLOTS,
@@ -26,8 +28,16 @@ use crate::texture::{CoarseLodSampler, Fast2DUnit};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    i16x8_narrow_i32x4, i32x4_extract_lane, i8x16_shuffle, u8x16_narrow_i16x8, v128,
+    i32x4_extract_lane, i32x4_min, i32x4_shl, i32x4_splat, i8x16_shuffle, u32x4_le, u32x4_max,
+    v128, v128_or,
 };
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(target_feature = "relaxed-simd")
+))]
+use core::arch::wasm32::{i16x8_narrow_i32x4, u8x16_narrow_i16x8};
 
 mod fast_kernels;
 
@@ -383,9 +393,19 @@ fn pack_u8_lanes(v: Lane4) -> v128 {
 #[inline(always)]
 fn pack_u8x4(c: [f32; 4]) -> [u8; 4] {
     let i32s = pack_u8_lanes(Lane4::from_f32s(c[0], c[1], c[2], c[3]));
-    let i16s = i16x8_narrow_i32x4(i32s, i32s);
-    let u8s = u8x16_narrow_i16x8(i16s, i16s);
-    (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(
+            i32s, i32s,
+        );
+        (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes()
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    {
+        let i16s = i16x8_narrow_i32x4(i32s, i32s);
+        let u8s = u8x16_narrow_i16x8(i16s, i16s);
+        (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+    }
 }
 
 /// One RGBA pixel from four channels; `pack_u8` on the host, one bounded trunc on wasm.
@@ -400,9 +420,19 @@ fn pack_u8x4(c: [f32; 4]) -> [u8; 4] {
 #[inline(always)]
 fn pack_u8x4_scalar(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
     let i32s = pack_u8_lanes(Lane4::from_f32s(r, g, b, a));
-    let i16s = i16x8_narrow_i32x4(i32s, i32s);
-    let u8s = u8x16_narrow_i16x8(i16s, i16s);
-    (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        let bytes = i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12, 0, 4, 8, 12>(
+            i32s, i32s,
+        );
+        (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes()
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    {
+        let i16s = i16x8_narrow_i32x4(i32s, i32s);
+        let u8s = u8x16_narrow_i16x8(i16s, i16s);
+        (i32x4_extract_lane::<0>(u8s) as u32).to_le_bytes()
+    }
 }
 
 /// Scalar-channel variant of `pack_u8x4`, with no array argument at the call site.
@@ -418,10 +448,18 @@ fn pack_u8x4_scalar(r: f32, g: f32, b: f32, a: f32) -> [u8; 4] {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn pack_rgba8_quad(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
-    let rg = i16x8_narrow_i32x4(pack_u8_lanes(r), pack_u8_lanes(g));
-    let ba = i16x8_narrow_i32x4(pack_u8_lanes(b), pack_u8_lanes(a));
-    let planar = u8x16_narrow_i16x8(rg, ba);
-    let px = i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(planar, planar);
+    #[cfg(target_feature = "relaxed-simd")]
+    let px = v128_or(
+        v128_or(pack_u8_lanes(r), i32x4_shl(pack_u8_lanes(g), 8)),
+        v128_or(i32x4_shl(pack_u8_lanes(b), 16), i32x4_shl(pack_u8_lanes(a), 24)),
+    );
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    let px = {
+        let rg = i16x8_narrow_i32x4(pack_u8_lanes(r), pack_u8_lanes(g));
+        let ba = i16x8_narrow_i32x4(pack_u8_lanes(b), pack_u8_lanes(a));
+        let planar = u8x16_narrow_i16x8(rg, ba);
+        i8x16_shuffle::<0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15>(planar, planar)
+    };
     [
         (i32x4_extract_lane::<0>(px) as u32).to_le_bytes(),
         (i32x4_extract_lane::<1>(px) as u32).to_le_bytes(),
@@ -1321,6 +1359,139 @@ fn blend_fast_vrs_coeffs(
         BlendFastKind::Max => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 2),
         BlendFastKind::None => (Lane4::from_f32s(r, g, b, a), Lane4::zero(), Lane4::zero(), 0),
     }
+}
+
+/// True when every channel lies in `0..=1`; NaN and infinities fail the comparisons.
+#[inline(always)]
+fn src_in_unit(src: [f32; 4]) -> bool {
+    src.iter().all(|&v| v >= 0.0 && v <= 1.0)
+}
+
+/// Component-wise min or max of two packed RGBA8 pixels.
+#[inline(always)]
+fn blend_minmax_px(dst: [u8; 4], src: [u8; 4], max: bool) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        out[c] = if max { dst[c].max(src[c]) } else { dst[c].min(src[c]) };
+    }
+    out
+}
+
+/// True when every lane of four source channel quads lies in `0..=1`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn src_lanes_in_unit(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> bool {
+    let m = u32x4_max(u32x4_max(sr.0, sg.0), u32x4_max(sb.0, sa.0));
+    Lane4(u32x4_le(m, i32x4_splat(0x3f80_0000))).mask_all()
+}
+
+/// True when every lane of four source channel quads lies in `0..=1`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn src_lanes_in_unit(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> bool {
+    let rs = sr.to_f32s();
+    let gs = sg.to_f32s();
+    let bs = sb.to_f32s();
+    let as_ = sa.to_f32s();
+    (0..4).all(|i| src_in_unit([rs[i], gs[i], bs[i], as_[i]]))
+}
+
+/// Packs four finite channel quads (each lane in `0..=2`) into RGBA8 pixels.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pack_rgba8_quad_finite(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
+    let clamp_lane = |v: Lane4| -> v128 {
+        let scaled = v.mul(Lane4::splat_f32(255.0)).add(Lane4::splat_f32(0.5));
+        let i = trunc_i32_bounded_v128(scaled.0);
+        i32x4_min(i, i32x4_splat(255))
+    };
+    let ri = clamp_lane(r);
+    let gi = clamp_lane(g);
+    let bi = clamp_lane(b);
+    let ai = clamp_lane(a);
+    let rgba = v128_or(
+        v128_or(ri, i32x4_shl(gi, 8)),
+        v128_or(i32x4_shl(bi, 16), i32x4_shl(ai, 24)),
+    );
+    [
+        (i32x4_extract_lane::<0>(rgba) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<1>(rgba) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<2>(rgba) as u32).to_le_bytes(),
+        (i32x4_extract_lane::<3>(rgba) as u32).to_le_bytes(),
+    ]
+}
+
+/// Packs four finite channel quads (each lane in `0..=2`) into RGBA8 pixels.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn pack_rgba8_quad_finite(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
+    pack_rgba8_quad(r, g, b, a)
+}
+
+/// Min/max blend of four pixels against four packed source pixels.
+#[inline(never)]
+fn minmax_cached_quad(
+    kind: BlendFastKind,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [[u8; 4]; 4],
+) -> [[u8; 4]; 4] {
+    let s = pack_rgba8_quad_finite(sr, sg, sb, sa);
+    let max = kind == BlendFastKind::Max;
+    core::array::from_fn(|i| blend_minmax_px(dst[i], s[i], max))
+}
+
+/// Exact cached blend for a quad whose source channels all lie in `0..=1`.
+#[inline(always)]
+fn blend_cached_fast_quad(
+    kind: BlendFastKind,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [[u8; 4]; 4],
+) -> Option<[[u8; 4]; 4]> {
+    if matches!(
+        kind,
+        BlendFastKind::None | BlendFastKind::SrcAlphaAlphaReverse
+    ) || !src_lanes_in_unit(sr, sg, sb, sa)
+    {
+        return None;
+    }
+    if matches!(kind, BlendFastKind::Min | BlendFastKind::Max) {
+        return Some(minmax_cached_quad(kind, sr, sg, sb, sa, dst));
+    }
+    let [dr, dg, db, da] = Lane4::transpose4([
+        Lane4::from_u8x4(dst[0]),
+        Lane4::from_u8x4(dst[1]),
+        Lane4::from_u8x4(dst[2]),
+        Lane4::from_u8x4(dst[3]),
+    ]);
+    let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
+    Some(pack_rgba8_quad_finite(or_, og, ob, oa))
+}
+
+/// Float fallback for cached blend quads whose source is outside the in-range fast set.
+#[cold]
+#[inline(never)]
+fn blend_cached_float_quad(
+    kind: BlendFastKind,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [[u8; 4]; 4],
+) -> [[u8; 4]; 4] {
+    let [dr, dg, db, da] = Lane4::transpose4([
+        Lane4::from_u8x4(dst[0]),
+        Lane4::from_u8x4(dst[1]),
+        Lane4::from_u8x4(dst[2]),
+        Lane4::from_u8x4(dst[3]),
+    ]);
+    let (or_, og, ob, oa) = blend_fast_color(kind, sr, sg, sb, sa, dr, dg, db, da);
+    pack_rgba8_quad(or_, og, ob, oa)
 }
 
 /// Fast-blend commit of one VRS quad centre, outlined so the flush loop keeps no vectors.
@@ -3400,6 +3571,15 @@ fn solid_or_stencil_quad_slow(
     // modifying it and reloads the per-triangle vectors instead of spilling them.
     zless.sink = qx as u32;
     let face = stencil_face(state, front);
+    let func = face.func;
+    let ref_val = face.ref_val;
+    let read_mask = face.read_mask;
+    let write_mask = face.write_mask;
+    let fail = face.fail;
+    let zpass = face.zpass;
+    let ref_masked = ref_val & read_mask;
+    let mut dirty_stencil = 0u32;
+    let mut dirty_color = 0u32;
     let mut m = cov_bits;
     while m != 0 {
         let i = m.trailing_zeros() as usize;
@@ -3409,29 +3589,24 @@ fn solid_or_stencil_quad_slow(
         let idx = ((py - tile.y) as usize * TILE_STRIDE + (px - tile.x) as usize) & TILE_MASK;
         if stencil_on {
             let cur = cache.stencil[idx];
-            if !stencil_test(face, cur) {
-                cache.stencil[idx] = stencil_write(
-                    cur,
-                    face.fail.apply(cur, face.ref_val),
-                    face.write_mask,
-                );
-                cache.mark_stencil(idx);
+            let pass = func.test_u8(ref_masked, cur & read_mask);
+            let op = if pass { zpass } else { fail };
+            let next = op.apply(cur, ref_val);
+            cache.stencil[idx] = (cur & !write_mask) | (next & write_mask);
+            dirty_stencil |= row_mask(idx);
+            if !pass {
                 continue;
             }
-            cache.stencil[idx] = stencil_write(
-                cur,
-                face.zpass.apply(cur, face.ref_val),
-                face.write_mask,
-            );
-            cache.mark_stencil(idx);
         }
         if write_color {
             if let Some(packed) = packed {
                 cache.color[idx] = packed;
-                cache.mark_color(idx);
+                dirty_color |= row_mask(idx);
             }
         }
     }
+    cache.dirty_stencil |= dirty_stencil;
+    cache.dirty_color |= dirty_color;
 }
 
 /// Fills one clipped row segment with a constant color and depth in the tile cache.
@@ -8823,24 +8998,14 @@ impl<'a> Raster<'a> {
                 let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
                     + (px0 - tile.x) as usize)
                     & TILE_MASK;
-                let full = m == 0xF && at0 + TILE_STRIDE + 1 < TILE_PIXELS;
-                let (at1, at2, at3) = if full {
-                    (at0 + 1, at0 + TILE_STRIDE, at0 + TILE_STRIDE + 1)
-                } else {
-                    (
-                        (at0 + 1) & TILE_MASK,
-                        (at0 + TILE_STRIDE) & TILE_MASK,
-                        (at0 + TILE_STRIDE + 1) & TILE_MASK,
-                    )
-                };
+                let at1 = (at0 + 1) & TILE_MASK;
+                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
+                let at3 = (at2 + 1) & TILE_MASK;
                 if write_depth {
                     let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
                     let zs = zl.to_f32s();
                     let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
-                    if full {
-                        cache.depth[at0..at0 + 2].copy_from_slice(&[z0, z1]);
-                        cache.depth[at2..at2 + 2].copy_from_slice(&[z2, z3]);
-                    } else if m == 0xF {
+                    if m == 0xF {
                         cache.depth[at0] = z0;
                         cache.depth[at1] = z1;
                         cache.depth[at2] = z2;
@@ -8899,10 +9064,7 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let px = packed[lane];
-                if full {
-                    cache.color[at0..at0 + 2].copy_from_slice(&[px, px]);
-                    cache.color[at2..at2 + 2].copy_from_slice(&[px, px]);
-                } else if m == 0xF {
+                if m == 0xF {
                     cache.color[at0] = px;
                     cache.color[at1] = px;
                     cache.color[at2] = px;
@@ -9173,31 +9335,18 @@ impl<'a> Raster<'a> {
                 let idx = ((py0 - tile.y) as usize * TILE_STRIDE
                     + (px0 - tile.x) as usize)
                     & TILE_MASK;
-                let rows = row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
-                if idx + TILE_STRIDE + 1 < TILE_PIXELS {
-                    let at2 = idx + TILE_STRIDE;
-                    if write_depth {
-                        depth[idx..idx + 2].copy_from_slice(&[z0, z1]);
-                        depth[at2..at2 + 2].copy_from_slice(&[z2, z3]);
-                    }
-                    color[idx..idx + 2].copy_from_slice(&[p0, p1]);
-                    color[at2..at2 + 2].copy_from_slice(&[p2, p3]);
-                } else {
-                    if write_depth {
-                        depth[idx] = z0;
-                        depth[(idx + 1) & TILE_MASK] = z1;
-                        depth[(idx + TILE_STRIDE) & TILE_MASK] = z2;
-                        depth[(idx + TILE_STRIDE + 1) & TILE_MASK] = z3;
-                    }
-                    color[idx] = p0;
-                    color[(idx + 1) & TILE_MASK] = p1;
-                    color[(idx + TILE_STRIDE) & TILE_MASK] = p2;
-                    color[(idx + TILE_STRIDE + 1) & TILE_MASK] = p3;
-                }
                 if write_depth {
-                    dirty_d |= rows;
+                    depth[idx] = z0;
+                    depth[(idx + 1) & TILE_MASK] = z1;
+                    depth[(idx + TILE_STRIDE) & TILE_MASK] = z2;
+                    depth[(idx + TILE_STRIDE + 1) & TILE_MASK] = z3;
+                    dirty_d |= row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
                 }
-                dirty_c |= rows;
+                color[idx] = p0;
+                color[(idx + 1) & TILE_MASK] = p1;
+                color[(idx + TILE_STRIDE) & TILE_MASK] = p2;
+                color[(idx + TILE_STRIDE + 1) & TILE_MASK] = p3;
+                dirty_c |= row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
                 continue;
             }
             let row0 = (py0 - tile.y) as usize * TILE_STRIDE;
@@ -9340,24 +9489,15 @@ impl<'a> Raster<'a> {
                     }
                 }
             }
-            let [dr, dg, db, da] = Lane4::transpose4([
-                Lane4::from_u8x4(cache.color[at0]),
-                Lane4::from_u8x4(cache.color[at1]),
-                Lane4::from_u8x4(cache.color[at2]),
-                Lane4::from_u8x4(cache.color[at3]),
-            ]);
-            let (or_, og, ob, oa) = blend_fast_color(
-                kind,
-                batch.outs[0][0].0[ql],
-                batch.outs[0][1].0[ql],
-                batch.outs[0][2].0[ql],
-                batch.outs[0][3].0[ql],
-                dr,
-                dg,
-                db,
-                da,
-            );
-            let [p0, p1, p2, p3] = pack_rgba8_quad(or_, og, ob, oa);
+            let dst = [cache.color[at0], cache.color[at1], cache.color[at2], cache.color[at3]];
+            let sr = batch.outs[0][0].0[ql];
+            let sg = batch.outs[0][1].0[ql];
+            let sb = batch.outs[0][2].0[ql];
+            let sa = batch.outs[0][3].0[ql];
+            let [p0, p1, p2, p3] = match blend_cached_fast_quad(kind, sr, sg, sb, sa, dst) {
+                Some(px) => px,
+                None => blend_cached_float_quad(kind, sr, sg, sb, sa, dst),
+            };
             let p0 = or_packed_px(p0, alpha_or);
             let p1 = or_packed_px(p1, alpha_or);
             let p2 = or_packed_px(p2, alpha_or);
@@ -10688,6 +10828,173 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
             let got = div_255(x).to_f32s();
             assert_eq!(got, [want; 4], "byte {b}");
             assert_eq!(div_255_scalar(b as f32), want, "scalar byte {b}");
+        }
+    }
+
+    /// Finite pack must match `pack_u8` on every lane of the `-1..=2` fast-blend range.
+    #[test]
+    fn finite_pack_matches_pack_u8_on_bounded_values() {
+        let values = [
+            -1.0f32, -0.5, -0.0, 0.0, 1.0 / 255.0, 0.5, 0.75, 1.0, 1.5, 2.0, 0.1, 0.9,
+            0.333_333_34, 1.999_999_9,
+        ];
+        for &v in &values {
+            if v < 0.0 {
+                continue;
+            }
+            let l = Lane4::splat_f32(v);
+            let got = pack_rgba8_quad_finite(l, l, l, l);
+            assert_eq!(got, [[pack_u8(v); 4]; 4], "v={v}");
+        }
+        let quads = [
+            (0.0f32, 0.25, 0.5, 1.0),
+            (1.0, 1.0, 1.0, 1.0),
+            (1.5, 2.0, 0.5, 0.1),
+        ];
+        for (r, g, b, a) in quads {
+            let scale = |v: f32| Lane4::from_f32s(v, v * 0.75, v * 0.5, v * 0.25);
+            let (lr, lg, lb, la) = (scale(r), scale(g), scale(b), scale(a));
+            let got = pack_rgba8_quad_finite(lr, lg, lb, la);
+            let (rs, gs, bs, as_) = (lr.to_f32s(), lg.to_f32s(), lb.to_f32s(), la.to_f32s());
+            for i in 0..4 {
+                let want = [pack_u8(rs[i]), pack_u8(gs[i]), pack_u8(bs[i]), pack_u8(as_[i])];
+                assert_eq!(got[i], want, "quad {:?} lane {i}", (r, g, b, a));
+            }
+        }
+    }
+
+    fn fast_blend_kinds() -> [BlendFastKind; 12] {
+        [
+            BlendFastKind::SrcAlpha { alpha_one: false },
+            BlendFastKind::SrcAlpha { alpha_one: true },
+            BlendFastKind::SrcAlphaKeepAlpha,
+            BlendFastKind::SrcAlphaAlphaReverse,
+            BlendFastKind::Premult,
+            BlendFastKind::OneOne,
+            BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::SrcAlpha },
+            BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::One },
+            BlendFastKind::SrcAlphaOne { alpha: SrcAlphaOneAlpha::Keep },
+            BlendFastKind::Multiply,
+            BlendFastKind::Min,
+            BlendFastKind::Max,
+        ]
+    }
+
+    /// Cached fast blend must equal the float fallback for every kind and edge alpha.
+    #[test]
+    fn cached_fast_blend_matches_float_reference_across_kinds_and_edge_alphas() {
+        let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
+        let colors = [[0.8f32, 0.1, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 1.0], [0.3, 0.6, 0.9]];
+        let dst_sets = [
+            [[0u8, 0, 0, 0], [1, 2, 3, 4], [127, 128, 129, 130], [255, 254, 253, 252]],
+            [[13, 38, 64, 255], [143, 46, 41, 194], [84, 125, 46, 161], [80, 188, 141, 156]],
+        ];
+        for kind in fast_blend_kinds() {
+            for alpha in alphas {
+                for [r, g, b] in colors {
+                    let scale = |v: f32| Lane4::from_f32s(v, v * 0.75, v * 0.5, v * 0.25);
+                    let (sr, sg, sb) = (scale(r), scale(g), scale(b));
+                    let sa = Lane4::from_f32s(alpha, alpha * 0.75, alpha * 0.5, alpha * 0.25);
+                    for dst in dst_sets {
+                        let fast = blend_cached_fast_quad(kind, sr, sg, sb, sa, dst);
+                        let reference = blend_cached_float_quad(kind, sr, sg, sb, sa, dst);
+                        let Some(fast) = fast else {
+                            assert_eq!(kind, BlendFastKind::SrcAlphaAlphaReverse);
+                            continue;
+                        };
+                        assert_eq!(
+                            fast, reference,
+                            "{kind:?} alpha={alpha} color={:?}",
+                            (r, g, b)
+                        );
+                        for force in [false, true] {
+                            let alpha_or = if force { 0xFF00_0000 } else { 0 };
+                            for i in 0..4 {
+                                let f = or_packed_px(fast[i], alpha_or);
+                                let r = or_packed_px(reference[i], alpha_or);
+                                assert_eq!(f, r);
+                                if force {
+                                    assert_eq!(f[3], 255);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let dst = dst_sets[0];
+        let one = Lane4::splat_f32(0.5);
+        let bad = Lane4::from_f32s(1.5, 0.2, 0.3, 0.5);
+        assert!(
+            blend_cached_fast_quad(BlendFastKind::SrcAlpha { alpha_one: false }, bad, one, one, one, dst)
+                .is_none()
+        );
+        let bad_alpha = Lane4::from_f32s(1.3, 0.5, 0.5, 0.5);
+        assert!(
+            blend_cached_fast_quad(BlendFastKind::SrcAlpha { alpha_one: false }, one, one, one, bad_alpha, dst)
+                .is_none()
+        );
+    }
+
+    /// VRS partial masks must touch only their covered lanes and honor forced alpha.
+    #[test]
+    fn vrs_fast_blend_respects_partial_masks_and_force_alpha() {
+        let make_cache = || {
+            let mut cache = TileCache::default();
+            cache.color = core::array::from_fn(|i| {
+                [
+                    (i as u8).wrapping_mul(7),
+                    (i as u8).wrapping_mul(13),
+                    (i as u8).wrapping_mul(29),
+                    (i as u8).wrapping_add(64),
+                ]
+            });
+            cache
+        };
+        let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
+        let colors = [[0.8f32, 0.1, 0.2], [0.0, 1.0, 0.5], [1.0, 1.0, 1.0], [0.3, 0.6, 0.9]];
+        let at_sets = [[160usize, 161, 192, 193], [1023, 0, 31, 32]];
+        let masks = [0xFu32, 0x5, 0xA, 0x1, 0x8, 0x3, 0xC];
+        for kind in fast_blend_kinds() {
+            for alpha in alphas {
+                for [r, g, b] in colors {
+                    for at in at_sets {
+                        for force in [false, true] {
+                            let alpha_or = if force { 0xFF00_0000 } else { 0 };
+                            let base = make_cache();
+                            let mut full = make_cache();
+                            blend_fast_vrs_quad(
+                                &mut full, kind, at[0], at[1], at[2], at[3], alpha_or, r,
+                                g, b, alpha, 0xF,
+                            );
+                            for qm in masks {
+                                let mut partial = make_cache();
+                                blend_fast_vrs_quad(
+                                    &mut partial, kind, at[0], at[1], at[2], at[3],
+                                    alpha_or, r, g, b, alpha, qm,
+                                );
+                                for i in 0..4 {
+                                    let idx = at[i] & TILE_MASK;
+                                    let want = if qm & (1 << i) != 0 {
+                                        full.color[idx]
+                                    } else {
+                                        base.color[idx]
+                                    };
+                                    assert_eq!(
+                                        partial.color[idx], want,
+                                        "{kind:?} alpha={alpha} color={:?} at={at:?} \
+                                         qm={qm:#x} force={force} lane {i}",
+                                        (r, g, b)
+                                    );
+                                    if force && qm & (1 << i) != 0 {
+                                        assert_eq!(partial.color[idx][3], 255);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
