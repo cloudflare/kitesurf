@@ -104,7 +104,10 @@ pub const MAX_LIVE_OBJECTS: usize = 65_536;
 const MAX_TEXTURE_MIP_LEVELS: usize = 32;
 
 /// Bytes charged for one texture's zero-level mask side entry.
-const TEXTURE_ZERO_ENTRY_BYTES: usize = size_of::<(u32, u32)>();
+const TEXTURE_ZERO_ENTRY_BYTES: usize = size_of::<(u32, u64)>();
+
+/// High bit of a texture's zero-level mask marking `texStorage` immutable storage.
+const TEXTURE_IMMUTABLE_BIT: u64 = 1 << 32;
 
 /// Maximum vertex attribute locations (`MAX_VERTEX_ATTRIBS`).
 pub const MAX_VERTEX_ATTRIBS: usize = 16;
@@ -421,8 +424,6 @@ impl Default for ResolvedAttrib {
     }
 }
 
-
-
 #[derive(Clone, Debug)]
 struct ShaderObject {
     stage: u32,
@@ -477,7 +478,10 @@ fn bool_lane(value: f32) -> f32 {
 }
 
 fn is_bool_type(ty: GlType) -> bool {
-    matches!(ty, GlType::Bool | GlType::BVec2 | GlType::BVec3 | GlType::BVec4)
+    matches!(
+        ty,
+        GlType::Bool | GlType::BVec2 | GlType::BVec3 | GlType::BVec4
+    )
 }
 
 /// True for the integer uniform types, which `getUniform` reports as `Int`/`Ints`.
@@ -498,9 +502,13 @@ fn is_integer_type(ty: GlType) -> bool {
 /// Texture target a linked sampler uniform binds, so draws read the matching unit slot.
 fn sampler_texture_target(ty: GlType) -> TextureTarget {
     match ty {
-        GlType::SamplerCube | GlType::SamplerCubeShadow | GlType::ISamplerCube
+        GlType::SamplerCube
+        | GlType::SamplerCubeShadow
+        | GlType::ISamplerCube
         | GlType::USamplerCube => TextureTarget::CubeMap,
-        GlType::Sampler2DArray | GlType::Sampler2DArrayShadow | GlType::ISampler2DArray
+        GlType::Sampler2DArray
+        | GlType::Sampler2DArrayShadow
+        | GlType::ISampler2DArray
         | GlType::USampler2DArray => TextureTarget::Tex2DArray,
         GlType::Sampler3D | GlType::ISampler3D | GlType::USampler3D => TextureTarget::Tex3D,
         _ => TextureTarget::Tex2D,
@@ -594,7 +602,10 @@ fn update_vs_plan(
     vs_scratch.recycle(previous);
     *vs_plan = kernel
         .prepare_with_scratch(vs_scratch, uniforms, inst_attr_mask)
-        .map(|plan| VsPlanCache { key: plan_key, plan });
+        .map(|plan| VsPlanCache {
+            key: plan_key,
+            plan,
+        });
 }
 
 #[derive(Clone, Debug)]
@@ -736,7 +747,9 @@ fn take_stage_raws(
     let mut fs = None;
     let mut over_budget = false;
     for &sid in attached {
-        let Some(shader) = shaders.get_mut(&sid) else { continue };
+        let Some(shader) = shaders.get_mut(&sid) else {
+            continue;
+        };
         if !shader.compiled {
             continue;
         }
@@ -830,8 +843,11 @@ fn build_linked_stages(
     // The post-varying-remap fragment IR is the one specialization must start from, and the
     // optimizer consumes it, so keep a copy only when a gate makes one worth keeping.
     let fs_branch_slots = fs_spec_slots(&linked.fs, &linked.uniforms, linked.fs_uniform_f32s);
-    let fs_spec_source =
-        if fs_branch_slots.is_empty() { None } else { Some(boxed_raw_clone(&linked.fs)) };
+    let fs_spec_source = if fs_branch_slots.is_empty() {
+        None
+    } else {
+        Some(boxed_raw_clone(&linked.fs))
+    };
     let mut compiled = build_compiled_program(linked)?;
     let vs_setup_stable = setup_state_stable(&compiled.vs);
     // Recognize before compaction empties the wide op stream this walks; discard tapes cache.
@@ -883,12 +899,13 @@ fn build_stage_targets(
 
 /// Reads the previous program's byte size, uniform generation, and deletion flag.
 #[inline(never)]
-fn previous_program_state(
-    programs: &IdMap<Box<ProgramObject>>,
-    prog: u32,
-) -> (usize, u64, bool) {
+fn previous_program_state(programs: &IdMap<Box<ProgramObject>>, prog: u32) -> (usize, u64, bool) {
     let previous = programs.get(&prog).expect("program");
-    (program_bytes(previous), previous.uniform_gen, previous.deleted)
+    (
+        program_bytes(previous),
+        previous.uniform_gen,
+        previous.deleted,
+    )
 }
 
 /// Replaces one program object and returns its committed byte size.
@@ -901,7 +918,9 @@ fn commit_program(
     if let Some(program) = programs.get_mut(&prog) {
         *program = candidate;
     }
-    programs.get(&prog).map_or(0, |program| program_bytes(program))
+    programs
+        .get(&prog)
+        .map_or(0, |program| program_bytes(program))
 }
 
 /// Builds, prices and commits a linked `ProgramObject` without holding it on `link_program`.
@@ -978,13 +997,21 @@ fn build_and_commit_program(
         deleted,
     });
     let mut new_total = program_bytes(&candidate);
-    if memory_bytes.saturating_sub(old_total).saturating_add(new_total) > max_memory_bytes {
+    if memory_bytes
+        .saturating_sub(old_total)
+        .saturating_add(new_total)
+        > max_memory_bytes
+    {
         // The specialization IR is optional: drop it before refusing a link that fit before.
         candidate.fs_branch_slots = Box::new([]);
         candidate.fs_spec_source = None;
         new_total = program_bytes(&candidate);
     }
-    if memory_bytes.saturating_sub(old_total).saturating_add(new_total) > max_memory_bytes {
+    if memory_bytes
+        .saturating_sub(old_total)
+        .saturating_add(new_total)
+        > max_memory_bytes
+    {
         return Err(PROGRAM_OOM_LOG.to_string());
     }
     let actual = commit_program(programs, prog, candidate);
@@ -1010,8 +1037,15 @@ struct RenderbufferObject {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attachment {
     /// `layer` is `0` for a 2D/cube attachment and the image index for an array/3D one.
-    Texture { id: u32, level: i32, face: usize, layer: usize },
-    Renderbuffer { id: u32 },
+    Texture {
+        id: u32,
+        level: i32,
+        face: usize,
+        layer: usize,
+    },
+    Renderbuffer {
+        id: u32,
+    },
 }
 
 /// `READ_BUFFER` selection. `Default` is distinct from `None`, because `readBuffer(NONE)`
@@ -1110,12 +1144,22 @@ fn empty_target() -> RenderTarget {
     RenderTarget::empty()
 }
 
+/// Resets one color plane to the zeroed storage a fresh target allocates.
+fn zero_color_plane(plane: &mut ColorPlane) {
+    match plane {
+        ColorPlane::Rgba8(buf) => buf.bytes.fill(0),
+        ColorPlane::Rgba32F(buf) => buf.fill(0.0),
+    }
+}
+
 fn target_byte_estimate(width: u32, height: u32, depth: bool, stencil: bool) -> usize {
     let pixels = (width as usize).saturating_mul(height as usize);
     let color = pixels.saturating_mul(4);
     let depth_bytes = if depth { pixels.saturating_mul(4) } else { 0 };
     let stencil_bytes = if stencil { pixels } else { 0 };
-    color.saturating_add(depth_bytes).saturating_add(stencil_bytes)
+    color
+        .saturating_add(depth_bytes)
+        .saturating_add(stencil_bytes)
 }
 
 /// Repeatedly 2x2 box-filters a straight RGBA8 buffer until both edges are at most 512,
@@ -1173,9 +1217,7 @@ fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool, usize)> {
     );
     let is_stencil = matches!(
         internal_fmt,
-        constants::STENCIL_INDEX8
-            | constants::DEPTH24_STENCIL8
-            | constants::DEPTH32F_STENCIL8
+        constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
     );
     let is_float = matches!(
         internal_fmt,
@@ -1241,18 +1283,29 @@ fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool, usize)> {
 /// Heap bytes retained by one stage's reflection tables, including every owned name.
 fn reflection_bytes(reflection: &ShaderReflection) -> usize {
     let attributes = reflection.attributes.capacity() * size_of::<AttribDesc>()
-        + reflection.attributes.iter().map(|attrib| attrib.name.len()).sum::<usize>();
+        + reflection
+            .attributes
+            .iter()
+            .map(|attrib| attrib.name.len())
+            .sum::<usize>();
     let uniforms = reflection.uniforms.capacity() * size_of::<UniformDesc>()
         + reflection
             .uniforms
             .iter()
             .map(|uniform| {
                 uniform.name.len()
-                    + uniform.block_name.as_ref().map_or(0, |name| name.len() + size_of::<String>())
+                    + uniform
+                        .block_name
+                        .as_ref()
+                        .map_or(0, |name| name.len() + size_of::<String>())
             })
             .sum::<usize>();
     let varyings = reflection.varyings.capacity() * size_of::<VaryingDesc>()
-        + reflection.varyings.iter().map(|varying| varying.name.len()).sum::<usize>();
+        + reflection
+            .varyings
+            .iter()
+            .map(|varying| varying.name.len())
+            .sum::<usize>();
     attributes + uniforms + varyings
 }
 
@@ -1290,7 +1343,11 @@ fn fs_spec_slots(
     uniforms: &[link::LinkedUniform],
     uniform_f32s: u16,
 ) -> Box<[u32]> {
-    if !fs.ops.iter().any(|op| is_branch_gate(op) || matches!(op, crate::shader::ir::Op::Pow { .. })) {
+    if !fs
+        .ops
+        .iter()
+        .any(|op| is_branch_gate(op) || matches!(op, crate::shader::ir::Op::Pow { .. }))
+    {
         return Box::new([]);
     }
     let mut out = Vec::new();
@@ -1325,17 +1382,23 @@ fn compiled_shader_bytes(shader: &CompiledShader) -> usize {
 /// Heap bytes retained by one linked program's bytecode and link tables, names included.
 fn compiled_program_bytes(program: &CompiledProgram) -> usize {
     let attributes = program.attributes.capacity() * size_of::<link::LinkedAttrib>()
-        + program.attributes.iter().map(|attrib| attrib.name.len()).sum::<usize>();
+        + program
+            .attributes
+            .iter()
+            .map(|attrib| attrib.name.len())
+            .sum::<usize>();
     let uniforms = program.uniforms.capacity() * size_of::<link::LinkedUniform>()
         + program
             .uniforms
             .iter()
-            .map(|uniform| {
-                uniform.name.len() + uniform.block_name.as_ref().map_or(0, String::len)
-            })
+            .map(|uniform| uniform.name.len() + uniform.block_name.as_ref().map_or(0, String::len))
             .sum::<usize>();
     let varyings = program.varyings.capacity() * size_of::<link::LinkedVarying>()
-        + program.varyings.iter().map(|varying| varying.name.len()).sum::<usize>();
+        + program
+            .varyings
+            .iter()
+            .map(|varying| varying.name.len())
+            .sum::<usize>();
     compiled_shader_bytes(&program.vs)
         + compiled_shader_bytes(&program.fs)
         + attributes
@@ -1408,10 +1471,9 @@ fn program_object_bytes() -> usize {
 /// Heap bytes retained by one program object, including its linked bytecode and tables.
 fn program_bytes(program: &ProgramObject) -> usize {
     let uniforms = (program.vs_uniforms.len() + program.fs_uniforms.len()) * size_of::<f32>();
-    let compiled = program
-        .compiled
-        .as_ref()
-        .map_or(0, |compiled| size_of::<CompiledProgram>() + compiled_program_bytes(compiled));
+    let compiled = program.compiled.as_ref().map_or(0, |compiled| {
+        size_of::<CompiledProgram>() + compiled_program_bytes(compiled)
+    });
     let kernel = program
         .fast_kernel
         .as_ref()
@@ -1425,7 +1487,10 @@ fn program_bytes(program: &ProgramObject) -> usize {
         .map(|(name, _)| name.len() + size_of::<u32>())
         .sum::<usize>();
     let spec = program.fs_branch_slots.len() * size_of::<u32>()
-        + program.fs_spec_source.as_ref().map_or(0, |raw| raw_shader_bytes(raw))
+        + program
+            .fs_spec_source
+            .as_ref()
+            .map_or(0, |raw| raw_shader_bytes(raw))
         + program.fs_spec_cache.capacity() * size_of::<FsSpecVariant>()
         + program
             .fs_spec_cache
@@ -1434,7 +1499,10 @@ fn program_bytes(program: &ProgramObject) -> usize {
                 variant.key.len() * size_of::<u32>()
                     + size_of::<CompiledProgram>()
                     + compiled_program_bytes(&variant.program)
-                    + variant.fast_kernel.as_ref().map_or(0, |_| size_of::<NativeFragKernel>())
+                    + variant
+                        .fast_kernel
+                        .as_ref()
+                        .map_or(0, |_| size_of::<NativeFragKernel>())
             })
             .sum::<usize>();
     program_object_bytes()
@@ -1451,7 +1519,10 @@ fn program_bytes(program: &ProgramObject) -> usize {
         + attached
         + bound
         + spec
-        + program.vs_fast.as_ref().map_or(0, |kernel| kernel.heap_bytes())
+        + program
+            .vs_fast
+            .as_ref()
+            .map_or(0, |kernel| kernel.heap_bytes())
         + program.log.len()
 }
 
@@ -1504,7 +1575,11 @@ fn apply_sampler_param(state: &mut SamplerState, pname: u32, param: i32) -> Resu
         }
         _ => false,
     };
-    if applied { Ok(()) } else { Err(constants::INVALID_ENUM) }
+    if applied {
+        Ok(())
+    } else {
+        Err(constants::INVALID_ENUM)
+    }
 }
 
 /// Stores a `TEXTURE_MAX_ANISOTROPY_EXT` level, clamped to the advertised capability.
@@ -1618,10 +1693,9 @@ impl ClipCacheEntry {
     fn bytes(&self) -> usize {
         self.clip.capacity().saturating_mul(size_of::<f32>())
             + self.indices.capacity().saturating_mul(size_of::<u32>())
-            + self
-                .culled
-                .as_ref()
-                .map_or(0, |culled| culled.capacity().saturating_mul(size_of::<f32>()))
+            + self.culled.as_ref().map_or(0, |culled| {
+                culled.capacity().saturating_mul(size_of::<f32>())
+            })
     }
 }
 
@@ -1695,7 +1769,10 @@ impl StaticClipCache {
         entry.culled_key = Some(reject);
         let new_bytes = entry.bytes();
         let key = entry.key;
-        self.bytes = self.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        self.bytes = self
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         while self.bytes > CLIP_CACHE_MAX_BYTES && self.entries.len() > 1 {
             let Some(position) = self.entries.iter().position(|old| old.key != key) else {
                 break;
@@ -1703,7 +1780,11 @@ impl StaticClipCache {
             let evicted = self.entries.remove(position);
             self.bytes = self.bytes.saturating_sub(evicted.bytes());
         }
-        let index = self.entries.iter().position(|old| old.key == key).unwrap_or(0);
+        let index = self
+            .entries
+            .iter()
+            .position(|old| old.key == key)
+            .unwrap_or(0);
         let stream = if self.entries[index].culled.is_some() {
             CachedClipStream::Culled
         } else {
@@ -1742,7 +1823,10 @@ struct ClipKey {
 
 impl ClipKey {
     fn new() -> Self {
-        Self { lo: FNV_OFFSET_BASIS, hi: FNV_OFFSET_BASIS ^ 0x9e37_79b9_7f4a_7c15 }
+        Self {
+            lo: FNV_OFFSET_BASIS,
+            hi: FNV_OFFSET_BASIS ^ 0x9e37_79b9_7f4a_7c15,
+        }
     }
 
     fn write_u64(&mut self, value: u64) {
@@ -1811,8 +1895,8 @@ pub struct GlContext {
     samplers: IdMap<SamplerState>,
     renderbuffers: IdMap<RenderbufferObject>,
     framebuffers: IdMap<FramebufferObject>,
-    /// Per-texture bitmask of mip levels whose whole image is still all zero bytes.
-    texture_zero_levels: IdMap<u32>,
+    /// Per-texture mask of zeroed mip levels, plus the `texStorage` immutable bit.
+    texture_zero_levels: IdMap<u64>,
     /// FBOs with a nonzero `fbo_dirty_mask`, so a draw syncs only sampled attachments.
     dirty_fbos: Vec<u32>,
     vaos: IdMap<VertexArray>,
@@ -2170,7 +2254,11 @@ impl GlContext {
 
     /// Bumps the UBO generation only when `id` can feed a uniform block.
     fn note_buffer_mutation(&mut self, id: u32, target: u32) {
-        let bound_ubo = self.ubo_bindings.iter().flatten().any(|binding| binding.id == id);
+        let bound_ubo = self
+            .ubo_bindings
+            .iter()
+            .flatten()
+            .any(|binding| binding.id == id);
         if target == constants::UNIFORM_BUFFER || bound_ubo {
             self.bump_ubo_generation();
         }
@@ -2184,9 +2272,9 @@ impl GlContext {
         }
         if let Some(slot) = self.texture_zero_levels.get_mut(&id) {
             if zero {
-                *slot |= 1u32 << level;
+                *slot |= 1u64 << level;
             } else {
-                *slot &= !(1u32 << level);
+                *slot &= !(1u64 << level);
             }
         }
     }
@@ -2194,18 +2282,31 @@ impl GlContext {
     /// Replaces the whole zero-level mask of `id` after a storage or mipmap change.
     #[inline(never)]
     fn set_texture_zero_levels(&mut self, id: u32, levels: usize, zero: bool) {
-        let mask = if !zero {
+        let mask: u64 = if !zero {
             0
         } else if levels >= MAX_TEXTURE_MIP_LEVELS {
-            u32::MAX
+            (1u64 << MAX_TEXTURE_MIP_LEVELS) - 1
         } else if levels == 0 {
             0
         } else {
-            (1u32 << levels) - 1
+            (1u64 << levels) - 1
         };
         if let Some(slot) = self.texture_zero_levels.get_mut(&id) {
-            *slot = mask;
+            *slot = (*slot & TEXTURE_IMMUTABLE_BIT) | mask;
         }
+    }
+
+    /// Marks `id` as `texStorage` immutable storage, which a level replacement must keep.
+    fn mark_texture_immutable(&mut self, id: u32) {
+        if let Some(slot) = self.texture_zero_levels.get_mut(&id) {
+            *slot |= TEXTURE_IMMUTABLE_BIT;
+        }
+    }
+
+    fn texture_is_immutable(&self, id: u32) -> bool {
+        self.texture_zero_levels
+            .get(&id)
+            .is_some_and(|mask| mask & TEXTURE_IMMUTABLE_BIT != 0)
     }
 
     fn texture_level_is_zero(&self, id: u32, level: usize) -> bool {
@@ -2213,7 +2314,7 @@ impl GlContext {
             && self
                 .texture_zero_levels
                 .get(&id)
-                .is_some_and(|mask| mask & (1u32 << level) != 0)
+                .is_some_and(|mask| mask & (1u64 << level) != 0)
     }
 
     /// True when an attachment's stored image is known to be all zero bytes.
@@ -2241,7 +2342,11 @@ impl GlContext {
         }
         self.default_target_resize(bw, bh)?;
         // Canvas dimension assignment resets the drawing buffer even when the size is unchanged.
-        let color = if self.alpha { [0.0, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, 1.0] };
+        let color = if self.alpha {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
         self.default_target.clear_color(color, [true; 4], None);
         self.default_target.clear_depth(1.0, true, None);
         self.default_target.clear_stencil(0, 0xFF, None);
@@ -2258,7 +2363,11 @@ impl GlContext {
     /// no more backing pixels than the box can show. `0` in either axis clears the cap.
     pub fn set_display_size(&mut self, width: u32, height: u32) {
         let previous = self.display_size;
-        self.display_size = if width > 0 && height > 0 { Some((width, height)) } else { None };
+        self.display_size = if width > 0 && height > 0 {
+            Some((width, height))
+        } else {
+            None
+        };
         let (bw, bh) = self.backing_dimensions();
         if (bw, bh) == (self.default_target.width, self.default_target.height) {
             return;
@@ -2293,7 +2402,9 @@ impl GlContext {
             self.default_target.depth.is_some(),
             self.default_target.stencil.is_some(),
         );
-        self.memory_used_bytes().saturating_sub(old).saturating_add(new)
+        self.memory_used_bytes()
+            .saturating_sub(old)
+            .saturating_add(new)
             <= self.max_memory_bytes
     }
 
@@ -2343,7 +2454,9 @@ impl GlContext {
         let mut side = 1u32;
         while side < MAX_TEXTURE_DIM {
             let next = side * 2;
-            let bytes = (next as usize).saturating_mul(next as usize).saturating_mul(4);
+            let bytes = (next as usize)
+                .saturating_mul(next as usize)
+                .saturating_mul(4);
             if bytes > budget {
                 break;
             }
@@ -2358,8 +2471,10 @@ impl GlContext {
         let mut side = 1u32;
         while side < MAX_TEXTURE_DIM {
             let next = side * 2;
-            let bytes =
-                (next as usize).saturating_mul(next as usize).saturating_mul(4).saturating_mul(6);
+            let bytes = (next as usize)
+                .saturating_mul(next as usize)
+                .saturating_mul(4)
+                .saturating_mul(6);
             if bytes > budget {
                 break;
             }
@@ -2427,9 +2542,7 @@ impl GlContext {
             constants::MAX_FRAGMENT_UNIFORM_VECTORS => {
                 ParameterValue::Int(MAX_FRAGMENT_UNIFORM_VECTORS as i32)
             }
-            constants::MAX_VARYING_VECTORS => {
-                ParameterValue::Int((MAX_VARYING_SLOTS / 4) as i32)
-            }
+            constants::MAX_VARYING_VECTORS => ParameterValue::Int((MAX_VARYING_SLOTS / 4) as i32),
             constants::MAX_TEXTURE_IMAGE_UNITS
             | constants::MAX_VERTEX_TEXTURE_IMAGE_UNITS
             | constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS => {
@@ -2438,9 +2551,7 @@ impl GlContext {
             constants::MAX_DRAW_BUFFERS | constants::MAX_COLOR_ATTACHMENTS => {
                 ParameterValue::Int(MAX_MRT_OUTPUTS as i32)
             }
-            constants::MAX_UNIFORM_BUFFER_BINDINGS => {
-                ParameterValue::Int(MAX_UBO_BINDINGS as i32)
-            }
+            constants::MAX_UNIFORM_BUFFER_BINDINGS => ParameterValue::Int(MAX_UBO_BINDINGS as i32),
             constants::MAX_3D_TEXTURE_SIZE => {
                 ParameterValue::Int(self.max_allocatable_3d_side() as i32)
             }
@@ -2458,17 +2569,13 @@ impl GlContext {
                 ParameterValue::Int(MAX_ELEMENTS)
             }
             constants::MAX_TEXTURE_LOD_BIAS => ParameterValue::Float(MAX_TEXTURE_LOD_BIAS),
-            constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT => {
-                ParameterValue::Float(MAX_ANISOTROPY)
-            }
+            constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(MAX_ANISOTROPY),
             constants::UNIFORM_BUFFER_OFFSET_ALIGNMENT => {
                 ParameterValue::Int(UNIFORM_BUFFER_OFFSET_ALIGNMENT)
             }
             constants::VIEWPORT => ParameterValue::Ints(self.viewport.to_vec()),
             constants::SCISSOR_BOX => ParameterValue::Ints(self.scissor_box.to_vec()),
-            constants::COLOR_CLEAR_VALUE => {
-                ParameterValue::Floats(self.clear_color_value.to_vec())
-            }
+            constants::COLOR_CLEAR_VALUE => ParameterValue::Floats(self.clear_color_value.to_vec()),
             constants::BLEND_COLOR => {
                 ParameterValue::Floats(self.blend_state.constant_color.to_vec())
             }
@@ -2484,17 +2591,15 @@ impl GlContext {
             | constants::POLYGON_OFFSET_FILL => ParameterValue::Bool(self.is_enabled(pname)),
             constants::DEPTH_WRITEMASK => ParameterValue::Bool(self.depth_mask),
             constants::COLOR_WRITEMASK => ParameterValue::BoolArray(self.color_mask.to_vec()),
-            constants::ARRAY_BUFFER_BINDING => {
-                ParameterValue::Int(self.bound_array_buffer as i32)
-            }
+            constants::ARRAY_BUFFER_BINDING => ParameterValue::Int(self.bound_array_buffer as i32),
             constants::ELEMENT_ARRAY_BUFFER_BINDING => ParameterValue::Int(
-                self.vaos.get(&self.bound_vao).map_or(0, |v| v.element_buffer) as i32,
+                self.vaos
+                    .get(&self.bound_vao)
+                    .map_or(0, |v| v.element_buffer) as i32,
             ),
             // `VERTEX_ARRAY_BINDING` (0x85B5) is the default VAO id 0 when none is bound.
             0x85B5 => ParameterValue::Int(self.bound_vao as i32),
-            constants::RENDERBUFFER_BINDING => {
-                ParameterValue::Int(self.bound_renderbuffer as i32)
-            }
+            constants::RENDERBUFFER_BINDING => ParameterValue::Int(self.bound_renderbuffer as i32),
             constants::ACTIVE_TEXTURE => ParameterValue::Int(self.active_texture as i32),
             constants::TEXTURE_BINDING_2D => {
                 ParameterValue::Int(self.texture_binding(TextureTarget::Tex2D) as i32)
@@ -2537,11 +2642,17 @@ impl GlContext {
             constants::RENDERER => ParameterValue::String("kitesurf-webgl".to_string()),
             constants::VENDOR => ParameterValue::String("Cloudflare".to_string()),
             constants::ALPHA_BITS => ParameterValue::Int(if self.alpha { 8 } else { 0 }),
-            constants::DEPTH_BITS => {
-                ParameterValue::Int(if self.default_target.depth.is_some() { 24 } else { 0 })
-            }
+            constants::DEPTH_BITS => ParameterValue::Int(if self.default_target.depth.is_some() {
+                24
+            } else {
+                0
+            }),
             constants::STENCIL_BITS => {
-                ParameterValue::Int(if self.default_target.stencil.is_some() { 8 } else { 0 })
+                ParameterValue::Int(if self.default_target.stencil.is_some() {
+                    8
+                } else {
+                    0
+                })
             }
             _ => {
                 // An unknown pname is `INVALID_ENUM` in WebGL, so the shim never invents a value.
@@ -2573,9 +2684,7 @@ impl GlContext {
         };
         let state = tex.sampler;
         match pname {
-            constants::TEXTURE_MIN_FILTER => {
-                ParameterValue::Int(min_filter_gl(&state) as i32)
-            }
+            constants::TEXTURE_MIN_FILTER => ParameterValue::Int(min_filter_gl(&state) as i32),
             constants::TEXTURE_MAG_FILTER => {
                 ParameterValue::Int(filter_gl(state.mag_filter) as i32)
             }
@@ -2588,9 +2697,7 @@ impl GlContext {
             constants::TEXTURE_MAX_LOD => ParameterValue::Float(state.max_lod),
             constants::TEXTURE_COMPARE_MODE => ParameterValue::Int(state.compare_mode as i32),
             constants::TEXTURE_COMPARE_FUNC => ParameterValue::Int(state.compare_func as i32),
-            constants::TEXTURE_MAX_ANISOTROPY_EXT => {
-                ParameterValue::Float(state.max_anisotropy)
-            }
+            constants::TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(state.max_anisotropy),
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 ParameterValue::Unsupported
@@ -2627,11 +2734,7 @@ impl GlContext {
     }
 
     /// `glGetRenderbufferParameter` for the bound renderbuffer.
-    pub fn get_renderbuffer_parameter(
-        &mut self,
-        target_gl: u32,
-        pname: u32,
-    ) -> ParameterValue {
+    pub fn get_renderbuffer_parameter(&mut self, target_gl: u32, pname: u32) -> ParameterValue {
         if target_gl != constants::RENDERBUFFER {
             self.set_error(constants::INVALID_ENUM);
             return ParameterValue::Unsupported;
@@ -2648,9 +2751,7 @@ impl GlContext {
         match pname {
             constants::RENDERBUFFER_WIDTH => ParameterValue::Int(rb.width as i32),
             constants::RENDERBUFFER_HEIGHT => ParameterValue::Int(rb.height as i32),
-            constants::RENDERBUFFER_INTERNAL_FORMAT => {
-                ParameterValue::Int(rb.internal_fmt as i32)
-            }
+            constants::RENDERBUFFER_INTERNAL_FORMAT => ParameterValue::Int(rb.internal_fmt as i32),
             constants::RENDERBUFFER_SAMPLES => ParameterValue::Int(rb.samples as i32),
             _ => {
                 self.set_error(constants::INVALID_ENUM);
@@ -2745,18 +2846,26 @@ impl GlContext {
             },
             constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING => {
                 let srgb = match slot {
-                    Attachment::Texture { id, level, face, .. } => self
+                    Attachment::Texture {
+                        id, level, face, ..
+                    } => self
                         .textures
                         .get(&id)
                         .and_then(|t| t.level_format(face, level.max(0) as usize))
                         .is_some_and(TexFormat::is_srgb),
                     Attachment::Renderbuffer { .. } => false,
                 };
-                ParameterValue::Int(if srgb { constants::SRGB } else { constants::LINEAR } as i32)
+                ParameterValue::Int(if srgb {
+                    constants::SRGB
+                } else {
+                    constants::LINEAR
+                } as i32)
             }
             constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE => {
                 let is_float = match slot {
-                    Attachment::Texture { id, level, face, .. } => self
+                    Attachment::Texture {
+                        id, level, face, ..
+                    } => self
                         .textures
                         .get(&id)
                         .and_then(|t| t.level_format(face, level.max(0) as usize))
@@ -2765,7 +2874,11 @@ impl GlContext {
                         self.renderbuffers.get(&id).is_some_and(|r| r.is_float)
                     }
                 };
-                let ty = if is_float { constants::FLOAT } else { constants::UNSIGNED_NORMALIZED };
+                let ty = if is_float {
+                    constants::FLOAT
+                } else {
+                    constants::UNSIGNED_NORMALIZED
+                };
                 ParameterValue::Int(ty as i32)
             }
             _ => {
@@ -2808,7 +2921,10 @@ impl GlContext {
         shader_type: u32,
         precision_type: u32,
     ) -> Option<(i32, i32, i32)> {
-        if !matches!(shader_type, constants::VERTEX_SHADER | constants::FRAGMENT_SHADER) {
+        if !matches!(
+            shader_type,
+            constants::VERTEX_SHADER | constants::FRAGMENT_SHADER
+        ) {
             self.set_error(constants::INVALID_ENUM);
             return None;
         }
@@ -2848,7 +2964,11 @@ impl GlContext {
         if self.preserve_drawing_buffer {
             return;
         }
-        let color = if self.alpha { [0.0, 0.0, 0.0, 0.0] } else { [0.0, 0.0, 0.0, 1.0] };
+        let color = if self.alpha {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
         self.default_target.clear_color(color, [true; 4], None);
         self.default_target.clear_depth(1.0, true, None);
         self.default_target.clear_stencil(0, 0xFF, None);
@@ -2903,9 +3023,10 @@ impl GlContext {
     fn buffer_for_target(&self, target: u32) -> u32 {
         match target {
             constants::ARRAY_BUFFER => self.bound_array_buffer,
-            constants::ELEMENT_ARRAY_BUFFER => {
-                self.vaos.get(&self.bound_vao).map_or(0, |v| v.element_buffer)
-            }
+            constants::ELEMENT_ARRAY_BUFFER => self
+                .vaos
+                .get(&self.bound_vao)
+                .map_or(0, |v| v.element_buffer),
             constants::UNIFORM_BUFFER => self.bound_uniform_buffer,
             constants::COPY_READ_BUFFER => self.bound_copy_read_buffer,
             constants::COPY_WRITE_BUFFER => self.bound_copy_write_buffer,
@@ -3193,8 +3314,9 @@ impl GlContext {
             while copied < size {
                 let n = (size - copied).min(CHUNK);
                 if let Some(buffer) = self.buffers.get(&read_id) {
-                    scratch[..n]
-                        .copy_from_slice(&buffer.data[read_offset + copied..read_offset + copied + n]);
+                    scratch[..n].copy_from_slice(
+                        &buffer.data[read_offset + copied..read_offset + copied + n],
+                    );
                 }
                 if let Some(buffer) = self.buffers.get_mut(&write_id) {
                     buffer.data[write_offset + copied..write_offset + copied + n]
@@ -3226,7 +3348,11 @@ impl GlContext {
             return;
         }
         // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
-        self.ubo_bindings[index as usize] = Some(UboBinding { id, offset: 0, size: None });
+        self.ubo_bindings[index as usize] = Some(UboBinding {
+            id,
+            offset: 0,
+            size: None,
+        });
         self.bump_ubo_generation();
     }
 
@@ -3259,7 +3385,11 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        self.ubo_bindings[index as usize] = Some(UboBinding { id, offset, size: Some(size) });
+        self.ubo_bindings[index as usize] = Some(UboBinding {
+            id,
+            offset,
+            size: Some(size),
+        });
         self.bump_ubo_generation();
     }
 
@@ -3325,7 +3455,15 @@ impl GlContext {
         stride: i32,
         offset: usize,
     ) {
-        self.write_attrib_pointer(loc, size, ty, normalized, stride, offset, AttribPointer::Float);
+        self.write_attrib_pointer(
+            loc,
+            size,
+            ty,
+            normalized,
+            stride,
+            offset,
+            AttribPointer::Float,
+        );
     }
 
     pub fn vertex_attrib_i_pointer(
@@ -3437,7 +3575,9 @@ impl GlContext {
 
     /// Flags a shader for deletion; it is reaped now when no program still attaches it.
     pub fn delete_shader(&mut self, id: u32) {
-        let Some(shader) = self.shaders.get(&id) else { return };
+        let Some(shader) = self.shaders.get(&id) else {
+            return;
+        };
         if shader.attach_count > 0 {
             if let Some(shader) = self.shaders.get_mut(&id) {
                 shader.deleted = true;
@@ -3450,7 +3590,9 @@ impl GlContext {
 
     /// Drops one attachment from `shader`, reaping it when it was already deleted.
     fn release_attachment(&mut self, shader: u32) {
-        let Some(entry) = self.shaders.get_mut(&shader) else { return };
+        let Some(entry) = self.shaders.get_mut(&shader) else {
+            return;
+        };
         entry.attach_count = entry.attach_count.saturating_sub(1);
         if entry.attach_count > 0 || !entry.deleted {
             return;
@@ -3520,7 +3662,10 @@ impl GlContext {
             .saturating_add(source_bytes)
             .saturating_add(log.len())
             .saturating_add(raw_bytes);
-        if self.memory_used_bytes().saturating_sub(old).saturating_add(projected)
+        if self
+            .memory_used_bytes()
+            .saturating_sub(old)
+            .saturating_add(projected)
             > self.max_memory_bytes
         {
             // Refuse the compile and drop the unpriced log so the counter never passes the cap.
@@ -3534,7 +3679,10 @@ impl GlContext {
                 .saturating_add(source_bytes)
                 .saturating_add(SHADER_OOM_LOG.len());
             if refused_ir
-                && self.memory_used_bytes().saturating_sub(old).saturating_add(short)
+                && self
+                    .memory_used_bytes()
+                    .saturating_sub(old)
+                    .saturating_add(short)
                     <= self.max_memory_bytes
             {
                 log = SHADER_OOM_LOG.to_string();
@@ -3593,7 +3741,9 @@ impl GlContext {
 
     /// Drops one program that is not current, releasing its bytes and its shader references.
     fn reap_program(&mut self, id: u32) {
-        let Some(program) = self.programs.remove(&id) else { return };
+        let Some(program) = self.programs.remove(&id) else {
+            return;
+        };
         let removed = program_bytes(&program);
         let attached = program.attached;
         self.adjust_memory(removed, 0);
@@ -3637,8 +3787,7 @@ impl GlContext {
                 if dropped == 0 {
                     return;
                 }
-                self.memory_bytes =
-                    self.memory_bytes.saturating_sub(dropped * size_of::<u32>());
+                self.memory_bytes = self.memory_bytes.saturating_sub(dropped * size_of::<u32>());
                 self.release_attachment(shader);
             }
             None => self.set_error(constants::INVALID_VALUE),
@@ -3660,7 +3809,10 @@ impl GlContext {
                     .sum::<usize>();
                 let after = name.len() + size_of::<u32>();
                 // Price the replacement before mutating, so a refused bind keeps the counter.
-                if self.memory_bytes.saturating_sub(before).saturating_add(after)
+                if self
+                    .memory_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after)
                     > self.max_memory_bytes
                 {
                     self.set_error(constants::OUT_OF_MEMORY);
@@ -3678,7 +3830,10 @@ impl GlContext {
 
     fn fail_link(&mut self, prog: u32, message: String) -> bool {
         let message = truncate_info_log(message);
-        let old = self.programs.get(&prog).map_or(0, |program| program_bytes(program));
+        let old = self
+            .programs
+            .get(&prog)
+            .map_or(0, |program| program_bytes(program));
         if let Some(program) = self.programs.get_mut(&prog) {
             program.linked = false;
             program.compiled = None;
@@ -3691,7 +3846,10 @@ impl GlContext {
             program.log = String::new();
         }
         // Price the log against the failure state: a message that does not fit is dropped.
-        let base = self.programs.get(&prog).map_or(0, |program| program_bytes(program));
+        let base = self
+            .programs
+            .get(&prog)
+            .map_or(0, |program| program_bytes(program));
         let fits = self
             .memory_used_bytes()
             .saturating_sub(old)
@@ -3701,7 +3859,10 @@ impl GlContext {
         if let Some(program) = self.programs.get_mut(&prog) {
             program.log = if fits { message } else { String::new() };
         }
-        let new = self.programs.get(&prog).map_or(0, |program| program_bytes(program));
+        let new = self
+            .programs
+            .get(&prog)
+            .map_or(0, |program| program_bytes(program));
         self.adjust_memory(old, new);
         false
     }
@@ -3766,7 +3927,11 @@ impl GlContext {
 
     /// Retained bytes of the shaders in one attachment list, for re-pricing after a link.
     fn attached_shader_bytes(&self, attached: &[u32]) -> usize {
-        attached.iter().filter_map(|id| self.shaders.get(id)).map(shader_bytes).sum()
+        attached
+            .iter()
+            .filter_map(|id| self.shaders.get(id))
+            .map(shader_bytes)
+            .sum()
     }
 
     pub fn get_program_info_log(&self, prog: u32) -> &str {
@@ -3817,7 +3982,11 @@ impl GlContext {
 
     /// Reaps a program that was deleted while current, now that the binding moved off it.
     fn reap_if_deleted(&mut self, id: u32) {
-        if self.programs.get(&id).is_some_and(|program| program.deleted) {
+        if self
+            .programs
+            .get(&id)
+            .is_some_and(|program| program.deleted)
+        {
             self.reap_program(id);
         }
     }
@@ -3826,11 +3995,17 @@ impl GlContext {
         let Some(compiled) = self.programs.get(&prog).and_then(|p| p.compiled.as_ref()) else {
             return -1;
         };
-        compiled.attributes.iter().find(|a| a.name == name).map_or(-1, |a| a.location as i32)
+        compiled
+            .attributes
+            .iter()
+            .find(|a| a.name == name)
+            .map_or(-1, |a| a.location as i32)
     }
 
     pub fn get_uniform_location(&self, prog: u32, name: &str) -> i32 {
-        let Some(program) = self.programs.get(&prog) else { return -1 };
+        let Some(program) = self.programs.get(&prog) else {
+            return -1;
+        };
         program.slab.location(name)
     }
 
@@ -4002,9 +4177,15 @@ impl GlContext {
         if location < 0 {
             return;
         }
-        let Some(pid) = self.current_program else { return };
-        let Some(program) = self.programs.get_mut(&pid) else { return };
-        let Some(entry) = program.locations.get(location as usize) else { return };
+        let Some(pid) = self.current_program else {
+            return;
+        };
+        let Some(program) = self.programs.get_mut(&pid) else {
+            return;
+        };
+        let Some(entry) = program.locations.get(location as usize) else {
+            return;
+        };
         let vs_offset = entry.vs_offset;
         let fs_offset = entry.fs_offset;
         let remaining = entry.remaining;
@@ -4043,18 +4224,30 @@ impl GlContext {
         if location < 0 {
             return;
         }
-        let Some(pid) = self.current_program else { return };
+        let Some(pid) = self.current_program else {
+            return;
+        };
         let sampler = {
-            let Some(program) = self.programs.get(&pid) else { return };
-            let Some(entry) = program.locations.get(location as usize) else { return };
+            let Some(program) = self.programs.get(&pid) else {
+                return;
+            };
+            let Some(entry) = program.locations.get(location as usize) else {
+                return;
+            };
             if entry.is_sampler {
-                Some((entry.vs_sampler_slot, entry.fs_sampler_slot, entry.remaining))
+                Some((
+                    entry.vs_sampler_slot,
+                    entry.fs_sampler_slot,
+                    entry.remaining,
+                ))
             } else {
                 None
             }
         };
         if let Some((vs_slot, fs_slot, remaining)) = sampler {
-            let Some(program) = self.programs.get_mut(&pid) else { return };
+            let Some(program) = self.programs.get_mut(&pid) else {
+                return;
+            };
             for (i, &value) in values.iter().take(remaining).enumerate() {
                 let unit = u32::try_from(value).unwrap_or(0);
                 // A sampler declared in both stages owns one slot per stage, so both update.
@@ -4297,7 +4490,7 @@ impl GlContext {
         }
         let id = self.alloc_id();
         self.textures.insert(id, Texture::new(TextureTarget::Tex2D));
-        self.texture_zero_levels.insert(id, 0);
+        self.texture_zero_levels.insert(id, 0u64);
         id
     }
 
@@ -4402,7 +4595,10 @@ impl GlContext {
         }
         // `TEXTURE_WRAP_R` only exists on the volumetric and array targets.
         if pname == constants::TEXTURE_WRAP_R
-            && !matches!(target_gl, constants::TEXTURE_3D | constants::TEXTURE_2D_ARRAY)
+            && !matches!(
+                target_gl,
+                constants::TEXTURE_3D | constants::TEXTURE_2D_ARRAY
+            )
         {
             self.set_error(constants::INVALID_ENUM);
             return;
@@ -4642,7 +4838,9 @@ impl GlContext {
         let unpack = self.unpack;
         // The client `format` owns the channel count, so a `RED` upload expands alpha to one.
         let uploaded = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
             tex.upload_2d_src(
                 face,
                 level as usize,
@@ -4704,7 +4902,9 @@ impl GlContext {
             return None;
         }
         let src = data?;
-        let needed = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        let needed = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
         if width == 0 || height == 0 || src.len() < needed {
             return None;
         }
@@ -4757,7 +4957,9 @@ impl GlContext {
             return;
         }
         // The decoded sub-image is transient; charge the decoder's real 16 B/texel rate.
-        let internal = target.level_format(face, level as usize).unwrap_or(TexFormat::Rgba8);
+        let internal = target
+            .level_format(face, level as usize)
+            .unwrap_or(TexFormat::Rgba8);
         let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
         let transient = (width as usize)
             .saturating_mul(height as usize)
@@ -4773,30 +4975,79 @@ impl GlContext {
         // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
         // before it allocates and charge the retained delta after it lands.
         let (old_total, extra) = {
-            let Some(tex) = self.textures.get(&id) else { return };
-            (tex.byte_size(), tex.level_writable_extra_bytes(face, level as usize))
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(face, level as usize),
+            )
         };
         if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
         let unpack = self.unpack;
+        let level_index = level as usize;
+        let width_u = width as u32;
+        let height_u = height as u32;
+        let row_bytes = (width as usize).saturating_mul(4);
+        let needed = row_bytes.saturating_mul(height as usize);
+        let plain_rgba8 = x == 0
+            && y == 0
+            && format == constants::RGBA
+            && dtype == TexDataType::UnsignedByte
+            && !unpack.premultiply_alpha
+            && unpack.row_length == 0
+            && unpack.skip_pixels == 0
+            && unpack.skip_rows == 0
+            && row_bytes % unpack.alignment.max(1) == 0
+            && data.len() >= needed;
+        let level_replaceable = plain_rgba8
+            && self.textures.get(&id).is_some_and(|tex| {
+                tex.level_dims(face, level_index) == Some((width_u, height_u))
+                    && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
+                    && !tex.is_float
+                    && tex.level_bytes(face, level_index)
+                        == (width_u as usize)
+                            .saturating_mul(height_u as usize)
+                            .saturating_mul(4)
+            });
+        let replace_storage = level_replaceable
+            && !unpack.flip_y
+            && !self.texture_is_immutable(id)
+            && self.textures.get(&id).is_some_and(|tex| {
+                tex.target == TextureTarget::Tex2D
+                    && face == 0
+                    && level_index == 0
+                    && tex.mip_count() == 1
+            });
         let written = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
-            // `sub_image_2d_src` fails only before its first write, so a rejected update leaves
-            // the texture untouched and the old copy-then-swap rollback is unnecessary.
-            tex.sub_image_2d_src(
-                face,
-                level as usize,
-                x as u32,
-                y as u32,
-                width as u32,
-                height as u32,
-                format,
-                dtype,
-                data,
-                unpack,
-            )
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            if replace_storage {
+                tex.set_from_rgba8(width_u, height_u, data[..needed].to_vec());
+                Ok(())
+            } else if level_replaceable && unpack.flip_y {
+                tex.upload_2d_flipped(face, level_index, width_u, height_u, &data[..needed]);
+                Ok(())
+            } else {
+                // `sub_image_2d_src` fails only before its first write, so a rejected update
+                // leaves the texture untouched and the old copy-then-swap rollback is unneeded.
+                tex.sub_image_2d_src(
+                    face,
+                    level_index,
+                    x as u32,
+                    y as u32,
+                    width_u,
+                    height_u,
+                    format,
+                    dtype,
+                    data,
+                    unpack,
+                )
+            }
         };
         if let Err(code) = written {
             self.set_error(code);
@@ -4882,7 +5133,9 @@ impl GlContext {
             return;
         }
         let allocated = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
             tex.allocate_storage_fmt(levels as u32, width, height, fmt)
         };
         if let Err(code) = allocated {
@@ -4892,6 +5145,7 @@ impl GlContext {
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old, new_total);
         self.set_texture_zero_levels(id, levels as usize, true);
+        self.mark_texture_immutable(id);
         // Rebuild any FBO attached to the reallocated texture from its new levels.
         self.refresh_framebuffers_using_texture(id);
     }
@@ -4949,7 +5203,9 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(id) = self.volume_target(target_gl) else { return };
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
         // A 2D array caps its layer count; a 3D texture is bounded by `MAX_TEXTURE_DIM`.
         let is_array = self
             .textures
@@ -4973,7 +5229,9 @@ impl GlContext {
             }
         };
         let (w, h, d) = (width as u32, height as u32, depth as u32);
-        let Some(tex) = self.textures.get(&id) else { return };
+        let Some(tex) = self.textures.get(&id) else {
+            return;
+        };
         let old = tex.level_bytes(0, level as usize);
         let old_total = tex.byte_size();
         // Charge the packed stored size, which is 4 B/texel for depth and narrow formats.
@@ -4987,7 +5245,9 @@ impl GlContext {
         }
         let unpack = self.unpack;
         let uploaded = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
             tex.upload_3d(level as usize, w, h, d, fmt, format, dtype, data, unpack)
         };
         if let Err(code) = uploaded {
@@ -5023,16 +5283,21 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(id) = self.volume_target(target_gl) else { return };
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
         let Some(dtype) = TexDataType::from_gl(ty) else {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let Some(tex) = self.textures.get(&id) else { return };
-        let internal = tex.level_format(0, level as usize).unwrap_or(TexFormat::Rgba8);
+        let Some(tex) = self.textures.get(&id) else {
+            return;
+        };
+        let internal = tex
+            .level_format(0, level as usize)
+            .unwrap_or(TexFormat::Rgba8);
         let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
-        let transient =
-            Self::volume_bytes(width as u32, height as u32, depth as u32, per_texel);
+        let transient = Self::volume_bytes(width as u32, height as u32, depth as u32, per_texel);
         if transient > self.max_memory_bytes {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
@@ -5043,8 +5308,13 @@ impl GlContext {
         // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
         // before it allocates and charge the retained delta after it lands.
         let (old_total, extra) = {
-            let Some(tex) = self.textures.get(&id) else { return };
-            (tex.byte_size(), tex.level_writable_extra_bytes(0, level as usize))
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(0, level as usize),
+            )
         };
         if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -5052,7 +5322,9 @@ impl GlContext {
         }
         let unpack = self.unpack;
         let written = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
             tex.sub_image_3d(
                 level as usize,
                 x as u32,
@@ -5110,9 +5382,13 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(id) = self.volume_target(target_gl) else { return };
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
         let fmt = internal_tex_format(internal_fmt, constants::RGBA);
-        let Some(tex) = self.textures.get(&id) else { return };
+        let Some(tex) = self.textures.get(&id) else {
+            return;
+        };
         let mut new = 0usize;
         let (mut lw, mut lh, mut ld) = (w, h, d);
         for _ in 0..levels {
@@ -5134,7 +5410,9 @@ impl GlContext {
             self.sync_framebuffer(fbo_id);
         }
         let allocated = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
             tex.storage_3d(levels as u32, fmt, w, h, d)
         };
         if let Err(code) = allocated {
@@ -5144,6 +5422,7 @@ impl GlContext {
         let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
         self.adjust_memory(old, new_total);
         self.set_texture_zero_levels(id, levels as usize, true);
+        self.mark_texture_immutable(id);
         self.refresh_framebuffers_using_texture(id);
     }
 
@@ -5164,17 +5443,13 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        if level < 0
-            || xoffset < 0
-            || yoffset < 0
-            || zoffset < 0
-            || width < 0
-            || height < 0
-        {
+        if level < 0 || xoffset < 0 || yoffset < 0 || zoffset < 0 || width < 0 || height < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let Some(id) = self.volume_target(target_gl) else { return };
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
         }
@@ -5185,7 +5460,9 @@ impl GlContext {
             return;
         }
         let read_id = self.bound_read_fbo;
-        let Some(read_plane) = self.require_read_plane(read_id) else { return };
+        let Some(read_plane) = self.require_read_plane(read_id) else {
+            return;
+        };
         // The decoder allocates 8 B/texel for RGBA16F and 16 B/texel for float/integer levels.
         let per_texel = self
             .textures
@@ -5196,17 +5473,20 @@ impl GlContext {
                 f if f.is_float() || f.is_integer() => 16,
                 _ => 4,
             });
-        if Self::volume_bytes(width as u32, height as u32, 1, per_texel)
-            > self.max_memory_bytes
-        {
+        if Self::volume_bytes(width as u32, height as u32, 1, per_texel) > self.max_memory_bytes {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
         // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
         // before it allocates and charge the retained delta after it lands.
         let (old_total, extra) = {
-            let Some(tex) = self.textures.get(&id) else { return };
-            (tex.byte_size(), tex.level_writable_extra_bytes(0, level as usize))
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(0, level as usize),
+            )
         };
         if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -5218,7 +5498,9 @@ impl GlContext {
         self.sync_framebuffer(read_id);
         let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
         let written = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
             tex.sub_image_3d(
                 level as usize,
                 xoffset as u32,
@@ -5275,8 +5557,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let is_2d_or_cube =
-            matches!(tex.target, TextureTarget::Tex2D | TextureTarget::CubeMap);
+        let is_2d_or_cube = matches!(tex.target, TextureTarget::Tex2D | TextureTarget::CubeMap);
         // WebGL 1 rejects mip generation for a non-power-of-two texture.
         if self.api == GlApi::WebGl1
             && is_2d_or_cube
@@ -5297,7 +5578,9 @@ impl GlContext {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         }
-        let Some(tex) = self.textures.get_mut(&id) else { return };
+        let Some(tex) = self.textures.get_mut(&id) else {
+            return;
+        };
         tex.generate_mipmaps();
         if self.quality.rgb565_diffuse {
             tex.pack_rgb565_diffuse();
@@ -5314,7 +5597,10 @@ impl GlContext {
     fn backing_read(&self, x: i32, y: i32, width: i32, height: i32) -> BackingRead {
         let logical = [x, y, width, height];
         if !self.display_capped() {
-            return BackingRead { logical, backing: logical };
+            return BackingRead {
+                logical,
+                backing: logical,
+            };
         }
         let (lw, lh) = (self.logical_width, self.logical_height);
         let (bw, bh) = (self.default_target.width, self.default_target.height);
@@ -5387,17 +5673,20 @@ impl GlContext {
     ) -> Vec<u8> {
         if fbo_id == 0 {
             if !self.display_capped() {
-                return self.default_target.read_pixels_rgba8_aligned(
-                    plane, x, y, width, height, 4,
-                );
+                return self
+                    .default_target
+                    .read_pixels_rgba8_aligned(plane, x, y, width, height, 4);
             }
             let read = self.backing_read(x, y, width, height);
             let [bx, by, bw, bh] = read.backing;
-            let src = self.default_target.read_pixels_rgba8_aligned(plane, bx, by, bw, bh, 4);
+            let src = self
+                .default_target
+                .read_pixels_rgba8_aligned(plane, bx, by, bw, bh, 4);
             self.resample_backing_texels(&src, read, 4)
         } else {
             self.framebuffers.get(&fbo_id).map_or_else(Vec::new, |fbo| {
-                fbo.target.read_pixels_rgba8_aligned(plane, x, y, width, height, 4)
+                fbo.target
+                    .read_pixels_rgba8_aligned(plane, x, y, width, height, 4)
             })
         }
     }
@@ -5414,15 +5703,20 @@ impl GlContext {
     ) -> Vec<f32> {
         if fbo_id == 0 {
             if !self.display_capped() {
-                return self.default_target.read_pixels_rgba32f(plane, x, y, width, height, 4);
+                return self
+                    .default_target
+                    .read_pixels_rgba32f(plane, x, y, width, height, 4);
             }
             let read = self.backing_read(x, y, width, height);
             let [bx, by, bw, bh] = read.backing;
-            let src = self.default_target.read_pixels_rgba32f(plane, bx, by, bw, bh, 4);
+            let src = self
+                .default_target
+                .read_pixels_rgba32f(plane, bx, by, bw, bh, 4);
             self.resample_backing_texels(&src, read, 4)
         } else {
             self.framebuffers.get(&fbo_id).map_or_else(Vec::new, |fbo| {
-                fbo.target.read_pixels_rgba32f(plane, x, y, width, height, 4)
+                fbo.target
+                    .read_pixels_rgba32f(plane, x, y, width, height, 4)
             })
         }
     }
@@ -5476,7 +5770,9 @@ impl GlContext {
             return;
         }
         let read_id = self.bound_read_fbo;
-        let Some(read_plane) = self.require_read_plane(read_id) else { return };
+        let Some(read_plane) = self.require_read_plane(read_id) else {
+            return;
+        };
         // Flush pending draws into this texture before its level is replaced.
         for fbo_id in self.framebuffers_using_texture(id) {
             self.sync_framebuffer(fbo_id);
@@ -5531,13 +5827,7 @@ impl GlContext {
             let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
             if let Some(tex) = self.textures.get_mut(&id) {
                 if tex
-                    .upload_rgba32f(
-                        face,
-                        level as usize,
-                        width as u32,
-                        height as u32,
-                        &floats,
-                    )
+                    .upload_rgba32f(face, level as usize, width as u32, height as u32, &floats)
                     .is_err()
                 {
                     self.set_error(constants::INVALID_VALUE);
@@ -5619,7 +5909,9 @@ impl GlContext {
             return;
         }
         let read_id = self.bound_read_fbo;
-        let Some(read_plane) = self.require_read_plane(read_id) else { return };
+        let Some(read_plane) = self.require_read_plane(read_id) else {
+            return;
+        };
         // The decoder allocates 8 B/texel for RGBA16F and 16 B/texel for float/integer levels.
         let per_texel = self
             .textures
@@ -5640,8 +5932,13 @@ impl GlContext {
         // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
         // before it allocates and charge the retained delta after it lands.
         let (old_total, extra) = {
-            let Some(tex) = self.textures.get(&id) else { return };
-            (tex.byte_size(), tex.level_writable_extra_bytes(face, level as usize))
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(face, level as usize),
+            )
         };
         if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -5652,20 +5949,49 @@ impl GlContext {
         self.ensure_fbo_hydrated(read_id);
         self.sync_framebuffer(read_id);
         let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        let level_index = level as usize;
+        let width_u = width as u32;
+        let height_u = height as u32;
+        let needed = (width_u as usize)
+            .saturating_mul(height_u as usize)
+            .saturating_mul(4);
+        let replace_storage = xoffset == 0
+            && yoffset == 0
+            && width > 0
+            && height > 0
+            && bytes.len() == needed
+            && !self.texture_is_immutable(id)
+            && self.textures.get(&id).is_some_and(|tex| {
+                tex.target == TextureTarget::Tex2D
+                    && face == 0
+                    && level_index == 0
+                    && tex.mip_count() == 1
+                    && !tex.is_float
+                    && tex.level_dims(face, level_index) == Some((width_u, height_u))
+                    && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
+                    && tex.level_bytes(face, level_index) == needed
+            });
         let written = {
-            let Some(tex) = self.textures.get_mut(&id) else { return };
-            tex.sub_image_2d(
-                face,
-                level as usize,
-                xoffset as u32,
-                yoffset as u32,
-                width as u32,
-                height as u32,
-                TexFormat::Rgba8,
-                TexDataType::UnsignedByte,
-                &bytes,
-                UnpackParams::default(),
-            )
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            if replace_storage {
+                tex.set_from_rgba8(width_u, height_u, bytes);
+                Ok(())
+            } else {
+                tex.sub_image_2d(
+                    face,
+                    level_index,
+                    xoffset as u32,
+                    yoffset as u32,
+                    width_u,
+                    height_u,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    &bytes,
+                    UnpackParams::default(),
+                )
+            }
         };
         match written {
             Ok(()) => {
@@ -5744,7 +6070,10 @@ impl GlContext {
     pub fn delete_framebuffer(&mut self, id: u32) {
         self.sync_framebuffer(id);
         self.forget_dirty_fbo(id);
-        let removed = self.framebuffers.remove(&id).map_or(0, |f| framebuffer_bytes(&f));
+        let removed = self
+            .framebuffers
+            .remove(&id)
+            .map_or(0, |f| framebuffer_bytes(&f));
         self.adjust_memory(removed, 0);
         if self.bound_read_fbo == id {
             self.bound_read_fbo = 0;
@@ -5841,7 +6170,11 @@ impl GlContext {
             } else {
                 TextureTarget::CubeMap
             };
-            if self.textures.get(&tex_id).is_some_and(|t| t.target != expected) {
+            if self
+                .textures
+                .get(&tex_id)
+                .is_some_and(|t| t.target != expected)
+            {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
             }
@@ -5849,15 +6182,23 @@ impl GlContext {
         let attachment_value = if tex_id == 0 {
             None
         } else {
-            Some(Attachment::Texture { id: tex_id, level, face, layer: 0 })
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face,
+                layer: 0,
+            })
         };
-        let unchanged = self.framebuffers.get(&fbo_id).is_some_and(|fbo| match color_index {
-            Some(index) => fbo.colors[index] == attachment_value,
-            None => {
-                (!is_depth || fbo.depth == attachment_value)
-                    && (!is_stencil || fbo.stencil == attachment_value)
-            }
-        });
+        let unchanged = self
+            .framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match color_index {
+                Some(index) => fbo.colors[index] == attachment_value,
+                None => {
+                    (!is_depth || fbo.depth == attachment_value)
+                        && (!is_stencil || fbo.stencil == attachment_value)
+                }
+            });
         self.sync_framebuffer(fbo_id);
         if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
             if let Some(index) = color_index {
@@ -5927,7 +6268,9 @@ impl GlContext {
         let attachment_value = if tex_id == 0 {
             None
         } else {
-            let Some(tex) = self.textures.get(&tex_id) else { return };
+            let Some(tex) = self.textures.get(&tex_id) else {
+                return;
+            };
             if !matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D) {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
@@ -5937,15 +6280,23 @@ impl GlContext {
                 self.set_error(constants::INVALID_VALUE);
                 return;
             }
-            Some(Attachment::Texture { id: tex_id, level, face: 0, layer: layer as usize })
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face: 0,
+                layer: layer as usize,
+            })
         };
-        let unchanged = self.framebuffers.get(&fbo_id).is_some_and(|fbo| match color_index {
-            Some(index) => fbo.colors[index] == attachment_value,
-            None => {
-                (!is_depth || fbo.depth == attachment_value)
-                    && (!is_stencil || fbo.stencil == attachment_value)
-            }
-        });
+        let unchanged = self
+            .framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match color_index {
+                Some(index) => fbo.colors[index] == attachment_value,
+                None => {
+                    (!is_depth || fbo.depth == attachment_value)
+                        && (!is_stencil || fbo.stencil == attachment_value)
+                }
+            });
         self.sync_framebuffer(fbo_id);
         if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
             if let Some(index) = color_index {
@@ -6007,15 +6358,21 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        let attachment_value =
-            if rb_id == 0 { None } else { Some(Attachment::Renderbuffer { id: rb_id }) };
-        let unchanged = self.framebuffers.get(&fbo_id).is_some_and(|fbo| match color_index {
-            Some(index) => fbo.colors[index] == attachment_value,
-            None => {
-                (!is_depth || fbo.depth == attachment_value)
-                    && (!is_stencil || fbo.stencil == attachment_value)
-            }
-        });
+        let attachment_value = if rb_id == 0 {
+            None
+        } else {
+            Some(Attachment::Renderbuffer { id: rb_id })
+        };
+        let unchanged = self
+            .framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match color_index {
+                Some(index) => fbo.colors[index] == attachment_value,
+                None => {
+                    (!is_depth || fbo.depth == attachment_value)
+                        && (!is_stencil || fbo.stencil == attachment_value)
+                }
+            });
         self.sync_framebuffer(fbo_id);
         if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
             if let Some(index) = color_index {
@@ -6037,7 +6394,9 @@ impl GlContext {
 
     fn attachment_dims(&self, attachment: &Attachment) -> Option<(u32, u32)> {
         match *attachment {
-            Attachment::Texture { id, level, face, .. } => {
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
                 // Stored level dims are authoritative: `base_dims >> level` invents a size for
                 // a level-only upload and truncates any chain that does not halve exactly.
                 let tex = self.textures.get(&id)?;
@@ -6052,9 +6411,15 @@ impl GlContext {
     /// Storage format of one color attachment: float, sRGB, or normalized 8-bit.
     fn attachment_color_format(&self, attachment: &Attachment) -> ColorFormat {
         match *attachment {
-            Attachment::Texture { id, level, face, .. } => {
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
                 let level = level.max(0) as usize;
-                match self.textures.get(&id).and_then(|t| t.level_format(face, level)) {
+                match self
+                    .textures
+                    .get(&id)
+                    .and_then(|t| t.level_format(face, level))
+                {
                     Some(fmt) if fmt.is_float() => ColorFormat::Rgba32F,
                     Some(fmt) if fmt.is_srgb() => ColorFormat::Srgb8Alpha8,
                     _ => ColorFormat::Rgba8,
@@ -6072,7 +6437,9 @@ impl GlContext {
 
     fn attachment_exists(&self, attachment: &Attachment) -> bool {
         match *attachment {
-            Attachment::Texture { id, level, face, .. } => self
+            Attachment::Texture {
+                id, level, face, ..
+            } => self
                 .textures
                 .get(&id)
                 .is_some_and(|t| t.has_level(face, level.max(0) as usize)),
@@ -6083,7 +6450,9 @@ impl GlContext {
     /// True when a depth attachment carries float depth storage or a depth renderbuffer.
     fn depth_attachment_valid(&self, attachment: &Attachment) -> bool {
         match *attachment {
-            Attachment::Texture { id, level, face, .. } => {
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
                 let level = level.max(0) as usize;
                 self.textures
                     .get(&id)
@@ -6098,7 +6467,9 @@ impl GlContext {
     /// True when a stencil attachment is a depth-stencil renderbuffer or a depth texture.
     fn stencil_attachment_valid(&self, attachment: &Attachment) -> bool {
         match *attachment {
-            Attachment::Texture { id, level, face, .. } => self
+            Attachment::Texture {
+                id, level, face, ..
+            } => self
                 .textures
                 .get(&id)
                 .is_some_and(|t| t.has_level(face, level.max(0) as usize)),
@@ -6116,34 +6487,17 @@ impl GlContext {
 
     /// Rebuilds an FBO target, leaving the planes in `skip_hydrate` at their fresh allocation.
     fn refresh_framebuffer_skip(&mut self, id: u32, skip_hydrate: u8) {
-        let Some(fbo) = self.framebuffers.get(&id) else { return };
+        let Some((width, height, formats, plane_count, has_depth, has_stencil)) =
+            self.framebuffer_shape(id)
+        else {
+            return;
+        };
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return;
+        };
         let colors = fbo.colors;
         let depth = fbo.depth;
         let stencil = fbo.stencil;
-        let has_depth = depth.is_some();
-        let has_stencil = stencil.is_some();
-        let mut dims: Option<(u32, u32)> = None;
-        let mut plane_count = 0usize;
-        for (index, attachment) in colors.iter().enumerate() {
-            if attachment.is_some() {
-                plane_count = index + 1;
-                if dims.is_none() {
-                    dims = self.attachment_dims(attachment.as_ref().unwrap());
-                }
-            }
-        }
-        if dims.is_none() {
-            if let Some(attachment) = depth.as_ref().or(stencil.as_ref()) {
-                dims = self.attachment_dims(attachment);
-            }
-        }
-        let (width, height) = dims.unwrap_or((0, 0));
-        let mut formats = [ColorFormat::Rgba8; MAX_MRT_OUTPUTS];
-        for (index, attachment) in colors.iter().enumerate() {
-            if let Some(attachment) = attachment {
-                formats[index] = self.attachment_color_format(attachment);
-            }
-        }
         // Estimate the exact target size before allocating so an oversized FBO fails cleanly.
         let pixels = (width as usize).saturating_mul(height as usize);
         let mut new = 0usize;
@@ -6169,71 +6523,124 @@ impl GlContext {
             self.adjust_memory(old, 0);
             return;
         }
-        type BuildTarget = fn(
-            u32,
-            u32,
-            &[ColorFormat],
-            bool,
-            bool,
-        ) -> Result<RenderTarget, &'static str>;
-        let build: BuildTarget = core::hint::black_box(RenderTarget::with_colors);
-        let Ok(mut target) =
-            build(width, height, &formats[..plane_count], has_depth, has_stencil)
-        else {
-            self.set_error(constants::INVALID_VALUE);
-            return;
+        let reuse = self.framebuffers.get(&id).is_some_and(|fbo| {
+            Self::target_matches_shape(
+                &fbo.target,
+                width,
+                height,
+                &formats,
+                plane_count,
+                has_depth,
+                has_stencil,
+            )
+        });
+        let mut target = if reuse {
+            let Some(fbo) = self.framebuffers.get_mut(&id) else {
+                return;
+            };
+            let mut target = core::mem::replace(&mut fbo.target, empty_target());
+            target.clean = Default::default();
+            target
+        } else {
+            type BuildTarget =
+                fn(u32, u32, &[ColorFormat], bool, bool) -> Result<RenderTarget, &'static str>;
+            let build: BuildTarget = core::hint::black_box(RenderTarget::with_colors);
+            let Ok(target) = build(
+                width,
+                height,
+                &formats[..plane_count],
+                has_depth,
+                has_stencil,
+            ) else {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            };
+            target
         };
         for (index, attachment) in colors.iter().enumerate() {
-            let Some(attachment) = attachment else { continue };
-            if skip_hydrate & (1u8 << index) != 0 || self.attachment_is_zero(*attachment) {
+            let Some(attachment) = attachment else {
+                continue;
+            };
+            if skip_hydrate & (1u8 << index) != 0 {
                 continue;
             }
-            let Some(Some(plane)) = target.colors.get_mut(index) else { continue };
+            let zeroed = self.attachment_is_zero(*attachment);
+            let Some(Some(plane)) = target.colors.get_mut(index) else {
+                continue;
+            };
+            if zeroed {
+                if reuse {
+                    zero_color_plane(plane);
+                }
+                continue;
+            }
             #[cfg(test)]
             {
                 self.fbo_hydrate_copies += 1;
             }
+            let mut hydrated = false;
             match *attachment {
-                Attachment::Texture { id: tex_id, level, face, layer } => {
-                    let Some(tex) = self.textures.get(&tex_id) else { continue };
-                    let level = level.max(0) as usize;
-                    let layered = layer > 0
-                        || matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
-                    match plane {
-                        ColorPlane::Rgba8(buf) => {
-                            if layered {
-                                let _ = tex.copy_layer_rgba8_flipped(level, layer, buf);
-                            } else {
-                                let _ = tex.copy_level_rgba8_flipped(face, level, buf);
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                } => {
+                    if let Some(tex) = self.textures.get(&tex_id) {
+                        let level = level.max(0) as usize;
+                        let layered = layer > 0
+                            || matches!(
+                                tex.target,
+                                TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                            );
+                        hydrated = match plane {
+                            ColorPlane::Rgba8(buf) => {
+                                if layered {
+                                    tex.copy_layer_rgba8_flipped(level, layer, buf)
+                                } else {
+                                    tex.copy_level_rgba8_flipped(face, level, buf)
+                                }
                             }
-                        }
-                        ColorPlane::Rgba32F(buf) => {
-                            if layered {
-                                let _ = tex.copy_layer_rgba32f_flipped(level, layer, buf);
-                            } else {
-                                let _ = tex.copy_level_rgba32f_flipped(face, level, buf);
+                            ColorPlane::Rgba32F(buf) => {
+                                if layered {
+                                    tex.copy_layer_rgba32f_flipped(level, layer, buf)
+                                } else {
+                                    tex.copy_level_rgba32f_flipped(face, level, buf)
+                                }
                             }
-                        }
+                        };
                     }
                 }
                 Attachment::Renderbuffer { id: rb_id } => {
-                    let Some(rb) = self.renderbuffers.get(&rb_id) else { continue };
-                    match plane {
-                        ColorPlane::Rgba8(buf) => {
-                            let count = buf.len().min(rb.data.len());
-                            buf[..count].copy_from_slice(&rb.data[..count]);
-                        }
-                        ColorPlane::Rgba32F(buf) => {
-                            let count = buf.len().min(rb.data.len() / 4);
-                            for (slot, bytes) in
-                                buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
-                            {
-                                *slot =
-                                    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                        match plane {
+                            ColorPlane::Rgba8(buf) => {
+                                let count = buf.bytes.len().min(rb.data.len());
+                                buf.bytes[..count].copy_from_slice(&rb.data[..count]);
+                                if reuse && count < buf.bytes.len() {
+                                    buf.bytes[count..].fill(0);
+                                }
+                            }
+                            ColorPlane::Rgba32F(buf) => {
+                                let count = buf.len().min(rb.data.len() / 4);
+                                for (slot, bytes) in
+                                    buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
+                                {
+                                    *slot = f32::from_le_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ]);
+                                }
+                                if reuse && count < buf.len() {
+                                    buf[count..].fill(0.0);
+                                }
                             }
                         }
+                        hydrated = true;
                     }
                 }
+            }
+            if reuse && !hydrated {
+                zero_color_plane(plane);
             }
         }
         if let Some(depth_buf) = target.depth.as_mut() {
@@ -6247,8 +6654,14 @@ impl GlContext {
                 {
                     self.fbo_hydrate_copies += 1;
                 }
+                let mut hydrated = false;
                 match depth {
-                    Some(Attachment::Texture { id: tex_id, level, face, layer }) => {
+                    Some(Attachment::Texture {
+                        id: tex_id,
+                        level,
+                        face,
+                        layer,
+                    }) => {
                         if let Some(tex) = self.textures.get(&tex_id) {
                             let level = level.max(0) as usize;
                             let layered = layer > 0
@@ -6256,34 +6669,46 @@ impl GlContext {
                                     tex.target,
                                     TextureTarget::Tex2DArray | TextureTarget::Tex3D
                                 );
-                            if layered {
-                                let _ = tex.copy_layer_depth_f32_flipped(level, layer, depth_buf);
+                            hydrated = if layered {
+                                tex.copy_layer_depth_f32_flipped(level, layer, depth_buf)
                             } else {
-                                let _ = tex.copy_level_depth_f32_flipped(face, level, depth_buf);
-                            }
+                                tex.copy_level_depth_f32_flipped(face, level, depth_buf)
+                            };
                         }
                     }
                     Some(Attachment::Renderbuffer { id: rb_id }) => {
                         if let Some(rb) = self.renderbuffers.get(&rb_id) {
                             let count = depth_buf.len().min(rb.data.len() / 4);
-                            for (slot, bytes) in
-                                depth_buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
+                            for (slot, bytes) in depth_buf
+                                .iter_mut()
+                                .take(count)
+                                .zip(rb.data.chunks_exact(4))
                             {
-                                *slot = f32::from_le_bytes([
-                                    bytes[0], bytes[1], bytes[2], bytes[3],
-                                ]);
+                                *slot =
+                                    f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
                             }
+                            if reuse && count < depth_buf.len() {
+                                depth_buf[count..].fill(1.0);
+                            }
+                            hydrated = true;
                         }
                     }
                     None => {}
+                }
+                if reuse && !hydrated {
+                    depth_buf.fill(1.0);
                 }
             }
         }
         if let Some(stencil_buf) = target.stencil.as_mut() {
             let skipped = skip_hydrate & FBO_STENCIL_DIRTY_BIT != 0;
             let zeroed = stencil.is_some_and(|attachment| self.attachment_is_zero(attachment));
-            if !skipped && !zeroed {
-                if let Some(Attachment::Renderbuffer { id: rb_id }) = stencil {
+            if !skipped {
+                if zeroed {
+                    if reuse {
+                        stencil_buf.fill(0);
+                    }
+                } else if let Some(Attachment::Renderbuffer { id: rb_id }) = stencil {
                     #[cfg(test)]
                     {
                         self.fbo_hydrate_copies += 1;
@@ -6291,14 +6716,20 @@ impl GlContext {
                     if let Some(rb) = self.renderbuffers.get(&rb_id) {
                         let count = stencil_buf.len().min(rb.data.len());
                         stencil_buf[..count].copy_from_slice(&rb.data[..count]);
+                        if reuse && count < stencil_buf.len() {
+                            stencil_buf[count..].fill(0);
+                        }
+                    } else if reuse {
+                        stencil_buf.fill(0);
                     }
+                } else if reuse {
+                    stencil_buf.fill(0);
                 }
             }
         }
         // Hydrated planes hold texture/renderbuffer bytes, not the allocation's clear value.
         type InvalidateClean = fn(&mut RenderTarget);
-        let invalidate: InvalidateClean =
-            core::hint::black_box(RenderTarget::invalidate_all_clean);
+        let invalidate: InvalidateClean = core::hint::black_box(RenderTarget::invalidate_all_clean);
         invalidate(&mut target);
         let new_bytes = target.byte_size();
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
@@ -6306,7 +6737,11 @@ impl GlContext {
             // Keep an explicit `drawBuffers`/`readBuffer` mapping; only seed defaults once.
             if !fbo.draw_buffers_explicit {
                 for (index, slot) in fbo.draw_buffers.iter_mut().enumerate() {
-                    *slot = if colors[index].is_some() { Some(index) } else { None };
+                    *slot = if colors[index].is_some() {
+                        Some(index)
+                    } else {
+                        None
+                    };
                 }
             }
             fbo.fbo_dirty_mask = 0;
@@ -6362,11 +6797,17 @@ impl GlContext {
             .collect();
         for id in evictable {
             // A stale target no longer matches its attachments, so only live pixels are flushed.
-            let stale = self.framebuffers.get(&id).is_some_and(|fbo| fbo.attachments_stale);
+            let stale = self
+                .framebuffers
+                .get(&id)
+                .is_some_and(|fbo| fbo.attachments_stale);
             if !stale {
                 self.sync_framebuffer(id);
             }
-            let old = self.framebuffers.get(&id).map_or(0, |fbo| fbo.target.byte_size());
+            let old = self
+                .framebuffers
+                .get(&id)
+                .map_or(0, |fbo| fbo.target.byte_size());
             if old == 0 {
                 continue;
             }
@@ -6386,10 +6827,7 @@ impl GlContext {
             .iter()
             .filter_map(|(id, fbo)| {
                 let bytes = fbo.target.byte_size();
-                if *id != self.bound_draw_fbo
-                    && *id != self.bound_read_fbo
-                    && bytes > 0
-                {
+                if *id != self.bound_draw_fbo && *id != self.bound_read_fbo && bytes > 0 {
                     Some((*id, bytes))
                 } else {
                     None
@@ -6406,11 +6844,17 @@ impl GlContext {
                 break;
             }
             // A stale target no longer matches its attachments, so only live pixels are flushed.
-            let stale = self.framebuffers.get(&id).is_some_and(|fbo| fbo.attachments_stale);
+            let stale = self
+                .framebuffers
+                .get(&id)
+                .is_some_and(|fbo| fbo.attachments_stale);
             if !stale {
                 self.sync_framebuffer(id);
             }
-            let old = self.framebuffers.get(&id).map_or(0, |fbo| fbo.target.byte_size());
+            let old = self
+                .framebuffers
+                .get(&id)
+                .map_or(0, |fbo| fbo.target.byte_size());
             if old == 0 {
                 continue;
             }
@@ -6427,7 +6871,10 @@ impl GlContext {
     /// Frees an inactive FBO's target after a detached attachment made it incomplete.
     fn drop_framebuffer_target(&mut self, id: u32) {
         self.forget_dirty_fbo(id);
-        let old = self.framebuffers.get(&id).map_or(0, |fbo| fbo.target.byte_size());
+        let old = self
+            .framebuffers
+            .get(&id)
+            .map_or(0, |fbo| fbo.target.byte_size());
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
             fbo.fbo_dirty_mask = 0;
             fbo.dirty_listed = false;
@@ -6450,6 +6897,101 @@ impl GlContext {
         })
     }
 
+    /// Shape an FBO target must have for its current attachments.
+    #[allow(clippy::type_complexity)]
+    fn framebuffer_shape(
+        &self,
+        id: u32,
+    ) -> Option<(u32, u32, [ColorFormat; MAX_MRT_OUTPUTS], usize, bool, bool)> {
+        let fbo = self.framebuffers.get(&id)?;
+        let colors = fbo.colors;
+        let depth = fbo.depth;
+        let stencil = fbo.stencil;
+        let mut dims: Option<(u32, u32)> = None;
+        let mut plane_count = 0usize;
+        for (index, attachment) in colors.iter().enumerate() {
+            if let Some(attachment) = attachment {
+                plane_count = index + 1;
+                if dims.is_none() {
+                    dims = self.attachment_dims(attachment);
+                }
+            }
+        }
+        if dims.is_none() {
+            if let Some(attachment) = depth.as_ref().or(stencil.as_ref()) {
+                dims = self.attachment_dims(attachment);
+            }
+        }
+        let (width, height) = dims.unwrap_or((0, 0));
+        let mut formats = [ColorFormat::Rgba8; MAX_MRT_OUTPUTS];
+        for (index, attachment) in colors.iter().enumerate() {
+            if let Some(attachment) = attachment {
+                formats[index] = self.attachment_color_format(attachment);
+            }
+        }
+        Some((
+            width,
+            height,
+            formats,
+            plane_count,
+            depth.is_some(),
+            stencil.is_some(),
+        ))
+    }
+
+    /// True when `target` already has the exact planes and size `formats` requires.
+    fn target_matches_shape(
+        target: &RenderTarget,
+        width: u32,
+        height: u32,
+        formats: &[ColorFormat; MAX_MRT_OUTPUTS],
+        plane_count: usize,
+        has_depth: bool,
+        has_stencil: bool,
+    ) -> bool {
+        if target.width != width
+            || target.height != height
+            || target.depth.is_some() != has_depth
+            || target.stencil.is_some() != has_stencil
+        {
+            return false;
+        }
+        for index in 0..MAX_MRT_OUTPUTS {
+            let expected = if index < plane_count {
+                Some(formats[index])
+            } else {
+                None
+            };
+            let actual = target.colors[index].as_ref().map(ColorPlane::format);
+            if actual != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True when the live target can be rehydrated in place for the current attachments.
+    fn framebuffer_target_matches_attachments(&self, id: u32) -> bool {
+        let Some((width, height, formats, plane_count, has_depth, has_stencil)) =
+            self.framebuffer_shape(id)
+        else {
+            return false;
+        };
+        self.framebuffers.get(&id).is_some_and(|fbo| {
+            !fbo.target_evicted
+                && fbo.target.byte_size() > 0
+                && Self::target_matches_shape(
+                    &fbo.target,
+                    width,
+                    height,
+                    &formats,
+                    plane_count,
+                    has_depth,
+                    has_stencil,
+                )
+        })
+    }
+
     /// Rebuilds an FBO target, or drops it when an inactive FBO became incomplete.
     fn refresh_after_attachment_change(&mut self, id: u32) {
         if id != self.bound_draw_fbo
@@ -6457,6 +6999,12 @@ impl GlContext {
             && self.framebuffer_status_for_id(id) != constants::FRAMEBUFFER_COMPLETE
         {
             self.drop_framebuffer_target(id);
+            return;
+        }
+        if self.framebuffer_target_matches_attachments(id) {
+            if let Some(fbo) = self.framebuffers.get_mut(&id) {
+                fbo.attachments_stale = true;
+            }
             return;
         }
         self.refresh_framebuffer(id);
@@ -6474,7 +7022,9 @@ impl GlContext {
             return true;
         }
         self.evict_inactive_fbo_targets(protect_fbo);
-        self.memory_used_bytes().saturating_sub(old).saturating_add(new)
+        self.memory_used_bytes()
+            .saturating_sub(old)
+            .saturating_add(new)
             <= self.max_memory_bytes
     }
 
@@ -6482,9 +7032,7 @@ impl GlContext {
     fn attachment_texture_complete(&self, attachment: &Attachment) -> bool {
         match *attachment {
             Attachment::Texture { id, .. } => match self.textures.get(&id) {
-                Some(tex) => {
-                    tex.target != TextureTarget::CubeMap || tex.is_cube_complete()
-                }
+                Some(tex) => tex.target != TextureTarget::CubeMap || tex.is_cube_complete(),
                 None => false,
             },
             Attachment::Renderbuffer { .. } => true,
@@ -6639,7 +7187,9 @@ impl GlContext {
         let selection = if fbo_id == 0 {
             self.default_read_buffer
         } else {
-            self.framebuffers.get(&fbo_id).map_or(ReadBuffer::Default, |fbo| fbo.read_buffer)
+            self.framebuffers
+                .get(&fbo_id)
+                .map_or(ReadBuffer::Default, |fbo| fbo.read_buffer)
         };
         match selection {
             ReadBuffer::Default => Some(0),
@@ -6708,10 +7258,11 @@ impl GlContext {
     fn is_attachment_enum(attachment: u32) -> bool {
         matches!(
             attachment,
-            constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3
-                | constants::DEPTH
-                | constants::STENCIL
-                | constants::DEPTH_STENCIL_ATTACHMENT
+            constants::COLOR_ATTACHMENT0
+                ..=constants::COLOR_ATTACHMENT3
+                    | constants::DEPTH
+                    | constants::STENCIL
+                    | constants::DEPTH_STENCIL_ATTACHMENT
         )
     }
 
@@ -6747,7 +7298,10 @@ impl GlContext {
         for &fbo_id in &affected {
             self.sync_framebuffer(fbo_id);
         }
-        let removed = self.renderbuffers.remove(&id).map_or(0, |r| renderbuffer_bytes(&r));
+        let removed = self
+            .renderbuffers
+            .remove(&id)
+            .map_or(0, |r| renderbuffer_bytes(&r));
         self.adjust_memory(removed, 0);
         if self.bound_renderbuffer == id {
             self.bound_renderbuffer = 0;
@@ -6816,9 +7370,7 @@ impl GlContext {
         );
         let is_stencil = matches!(
             internal_fmt,
-            constants::STENCIL_INDEX8
-                | constants::DEPTH24_STENCIL8
-                | constants::DEPTH32F_STENCIL8
+            constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
         );
         let is_float = is_depth
             || matches!(
@@ -6906,7 +7458,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(bpp);
+        let bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(bpp);
         let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
         if !self.fits_after_eviction(old, bytes, None) {
             self.set_error(constants::OUT_OF_MEMORY);
@@ -6965,7 +7519,12 @@ impl GlContext {
         } else {
             self.scissor_box
         };
-        Rect { x: rect[0], y: rect[1], w: rect[2], h: rect[3] }
+        Rect {
+            x: rect[0],
+            y: rect[1],
+            w: rect[2],
+            h: rect[3],
+        }
     }
 
     /// Uploads every dirty color plane and depth/stencil attachment of one FBO.
@@ -7013,14 +7572,12 @@ impl GlContext {
     fn dirty_texture_mask(fbo: &FramebufferObject, mask: u8) -> u8 {
         let mut out = 0u8;
         for (index, attachment) in fbo.colors.iter().enumerate() {
-            if mask & (1u8 << index) != 0
-                && matches!(attachment, Some(Attachment::Texture { .. }))
+            if mask & (1u8 << index) != 0 && matches!(attachment, Some(Attachment::Texture { .. }))
             {
                 out |= 1u8 << index;
             }
         }
-        if mask & FBO_DEPTH_DIRTY_BIT != 0
-            && matches!(fbo.depth, Some(Attachment::Texture { .. }))
+        if mask & FBO_DEPTH_DIRTY_BIT != 0 && matches!(fbo.depth, Some(Attachment::Texture { .. }))
         {
             out |= FBO_DEPTH_DIRTY_BIT;
         }
@@ -7083,7 +7640,9 @@ impl GlContext {
                 if sync_mask & (1u8 << index) == 0 {
                     continue;
                 }
-                let Some(attachment) = colors[index] else { continue };
+                let Some(attachment) = colors[index] else {
+                    continue;
+                };
                 let Some(plane) = fbo.target.colors.get(index).and_then(Option::as_ref) else {
                     continue;
                 };
@@ -7135,11 +7694,17 @@ impl GlContext {
         if clean {
             self.forget_dirty_fbo(id);
         }
+        let multi_fbo = self.framebuffers.len() > 1;
         for attachment in written.into_iter().flatten() {
-            if let Attachment::Texture { id: tex_id, level, .. } = attachment {
+            if let Attachment::Texture {
+                id: tex_id, level, ..
+            } = attachment
+            {
                 self.set_texture_level_zero(tex_id, level.max(0) as usize, false);
             }
-            self.invalidate_other_fbo_targets(id, attachment);
+            if multi_fbo {
+                self.invalidate_other_fbo_targets(id, attachment);
+            }
         }
     }
 
@@ -7155,34 +7720,76 @@ impl GlContext {
         memory_bytes: &mut usize,
     ) {
         match (attachment, plane) {
-            (Attachment::Texture { id: tex_id, level, face, layer }, ColorPlane::Rgba8(buf)) => {
-                let Some(texture) = textures.get_mut(&tex_id) else { return };
+            (
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                },
+                ColorPlane::Rgba8(buf),
+            ) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
                 let level = level.max(0) as usize;
                 // Skip a stale-size writeback so resizing an attachment never shrinks it back.
                 if texture.level_dims(face, level) != Some((width, height)) {
                     return;
                 }
                 let layered = layer > 0
-                    || matches!(texture.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
-                let old_bytes = texture.byte_size();
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
+                let texels = (width as usize).saturating_mul(height as usize);
+                let format = texture.level_format(face, level);
+                let reuse = !layered
+                    && (format == Some(TexFormat::Rgba8) || format.is_some_and(TexFormat::is_srgb))
+                    && texture.level_bytes(face, level) == texels.saturating_mul(4);
+                let old_bytes = if reuse { 0 } else { texture.byte_size() };
                 if layered {
                     texture.upload_layer_rgba8_flipped(level, layer, width, height, buf);
                 } else {
                     texture.upload_2d_flipped(face, level, width, height, buf);
                 }
-                let new_bytes = texture.byte_size();
-                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                if !reuse {
+                    let new_bytes = texture.byte_size();
+                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                }
             }
-            (Attachment::Texture { id: tex_id, level, face, layer }, ColorPlane::Rgba32F(buf)) => {
-                let Some(texture) = textures.get_mut(&tex_id) else { return };
+            (
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                },
+                ColorPlane::Rgba32F(buf),
+            ) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
                 let level = level.max(0) as usize;
                 if texture.level_dims(face, level) != Some((width, height)) {
                     return;
                 }
                 let layered = layer > 0
-                    || matches!(texture.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
-                let is_f16 = texture.level_format(face, level) == Some(TexFormat::Rgba16F);
-                let old_bytes = texture.byte_size();
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
+                let format = texture.level_format(face, level);
+                let is_f16 = format == Some(TexFormat::Rgba16F);
+                let texels = (width as usize).saturating_mul(height as usize);
+                let reuse = !layered
+                    && if is_f16 {
+                        texture.level_bytes(face, level) == texels.saturating_mul(8)
+                    } else {
+                        format == Some(TexFormat::Rgba32F)
+                            && texture.level_bytes(face, level) == texels.saturating_mul(16)
+                    };
+                let old_bytes = if reuse { 0 } else { texture.byte_size() };
                 if layered {
                     if is_f16 {
                         texture.upload_layer_rgba16f_flipped(level, layer, width, height, buf);
@@ -7194,8 +7801,10 @@ impl GlContext {
                 } else {
                     texture.upload_rgba32f_flipped(face, level, width, height, buf);
                 }
-                let new_bytes = texture.byte_size();
-                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                if !reuse {
+                    let new_bytes = texture.byte_size();
+                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                }
             }
             (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba8(buf)) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
@@ -7228,15 +7837,25 @@ impl GlContext {
         memory_bytes: &mut usize,
     ) {
         match depth {
-            Some(Attachment::Texture { id: tex_id, level, face, layer }) => {
-                let Some(texture) = textures.get_mut(&tex_id) else { return };
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face,
+                layer,
+            }) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
                 let level = level.max(0) as usize;
                 // Stale-size depth writeback would shrink the texture; skip it.
                 if texture.level_dims(face, level) != Some((width, height)) {
                     return;
                 }
                 let layered = layer > 0
-                    || matches!(texture.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D);
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
                 let old_bytes = texture.byte_size();
                 if layered {
                     texture.upload_layer_depth_f32_flipped(level, layer, width, height, depth_buf);
@@ -7249,8 +7868,11 @@ impl GlContext {
             Some(Attachment::Renderbuffer { id: rb_id }) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
                     let count = depth_buf.len().min(rb.data.len() / 4);
-                    for (bytes, value) in
-                        rb.data.chunks_exact_mut(4).take(count).zip(depth_buf.iter())
+                    for (bytes, value) in rb
+                        .data
+                        .chunks_exact_mut(4)
+                        .take(count)
+                        .zip(depth_buf.iter())
                     {
                         bytes.copy_from_slice(&value.to_le_bytes());
                     }
@@ -7309,7 +7931,9 @@ impl GlContext {
 
     /// True when `tex_id` is attached to any plane of `fbo_id`.
     fn fbo_uses_texture(&self, fbo_id: u32, tex_id: u32) -> bool {
-        let Some(fbo) = self.framebuffers.get(&fbo_id) else { return false };
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return false;
+        };
         let color_hit = fbo
             .colors
             .iter()
@@ -7323,14 +7947,15 @@ impl GlContext {
 
     /// True when `rb_id` is attached to any plane of `fbo_id`.
     fn fbo_uses_renderbuffer(&self, fbo_id: u32, rb_id: u32) -> bool {
-        let Some(fbo) = self.framebuffers.get(&fbo_id) else { return false };
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return false;
+        };
         let color_hit = fbo
             .colors
             .iter()
             .flatten()
             .any(|a| matches!(a, Attachment::Renderbuffer { id } if *id == rb_id));
-        let depth_hit =
-            matches!(fbo.depth, Some(Attachment::Renderbuffer { id }) if id == rb_id);
+        let depth_hit = matches!(fbo.depth, Some(Attachment::Renderbuffer { id }) if id == rb_id);
         let stencil_hit =
             matches!(fbo.stencil, Some(Attachment::Renderbuffer { id }) if id == rb_id);
         color_hit || depth_hit || stencil_hit
@@ -7338,6 +7963,9 @@ impl GlContext {
 
     /// FBOs whose attachments reference `tex_id`.
     fn framebuffers_using_texture(&self, tex_id: u32) -> Vec<u32> {
+        if self.framebuffers.is_empty() {
+            return Vec::new();
+        }
         self.framebuffers
             .keys()
             .copied()
@@ -7363,7 +7991,12 @@ impl GlContext {
         layer: usize,
     ) -> bool {
         match attachment {
-            Attachment::Texture { id, level: l, face: f, layer: lay } => {
+            Attachment::Texture {
+                id,
+                level: l,
+                face: f,
+                layer: lay,
+            } => {
                 id == tex_id
                     && (level == usize::MAX || l.max(0) as usize == level)
                     && (face == usize::MAX || f == face)
@@ -7377,7 +8010,12 @@ impl GlContext {
     fn same_attachment_image(a: Attachment, b: Attachment) -> bool {
         match (a, b) {
             (
-                Attachment::Texture { id, level, face, layer },
+                Attachment::Texture {
+                    id,
+                    level,
+                    face,
+                    layer,
+                },
                 Attachment::Texture {
                     id: other_id,
                     level: other_level,
@@ -7390,10 +8028,9 @@ impl GlContext {
                     && face == other_face
                     && layer == other_layer
             }
-            (
-                Attachment::Renderbuffer { id },
-                Attachment::Renderbuffer { id: other_id },
-            ) => id == other_id,
+            (Attachment::Renderbuffer { id }, Attachment::Renderbuffer { id: other_id }) => {
+                id == other_id
+            }
             _ => false,
         }
     }
@@ -7406,6 +8043,9 @@ impl GlContext {
         level: usize,
         layer: usize,
     ) {
+        if self.framebuffers.is_empty() {
+            return;
+        }
         let affected: Vec<u32> = self
             .framebuffers
             .iter()
@@ -7413,9 +8053,8 @@ impl GlContext {
                 if fbo.target_evicted {
                     return false;
                 }
-                let hit = |a: Attachment| {
-                    Self::attachment_matches_image(a, tex_id, face, level, layer)
-                };
+                let hit =
+                    |a: Attachment| Self::attachment_matches_image(a, tex_id, face, level, layer);
                 fbo.colors.iter().flatten().any(|a| hit(*a))
                     || fbo.depth.is_some_and(hit)
                     || fbo.stencil.is_some_and(hit)
@@ -7429,12 +8068,7 @@ impl GlContext {
 
     /// Rebuilds every FBO attached to `tex_id` from the texture's current levels.
     fn refresh_framebuffers_using_texture(&mut self, tex_id: u32) {
-        self.refresh_framebuffers_using_texture_image(
-            tex_id,
-            usize::MAX,
-            usize::MAX,
-            usize::MAX,
-        );
+        self.refresh_framebuffers_using_texture_image(tex_id, usize::MAX, usize::MAX, usize::MAX);
     }
 
     /// Marks every other FBO that shares the written attachment image as stale.
@@ -7535,8 +8169,16 @@ impl GlContext {
             return;
         }
         // A capped default buffer takes and gives pixels in backing coordinates.
-        let src_rect = if src_id == 0 { self.backing_rect(src_rect) } else { src_rect };
-        let dst_rect = if dst_id == 0 { self.backing_rect(dst_rect) } else { dst_rect };
+        let src_rect = if src_id == 0 {
+            self.backing_rect(src_rect)
+        } else {
+            src_rect
+        };
+        let dst_rect = if dst_id == 0 {
+            self.backing_rect(dst_rect)
+        } else {
+            dst_rect
+        };
         let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
             Some(self.scissor_rect())
         } else {
@@ -7586,8 +8228,9 @@ impl GlContext {
         match (src_id, dst_id) {
             (0, 0) => {
                 if wants_color {
-                    if let Some(bytes) =
-                        self.default_target.snapshot_byte_size(src_attachment, src_rect)
+                    if let Some(bytes) = self
+                        .default_target
+                        .snapshot_byte_size(src_attachment, src_rect)
                     {
                         if bytes > self.max_memory_bytes {
                             self.set_error(constants::OUT_OF_MEMORY);
@@ -7672,7 +8315,11 @@ impl GlContext {
             if let Some(fbo) = self.framebuffers.get(&dst_id) {
                 if wants_color
                     && dst_attachment < MAX_MRT_OUTPUTS
-                    && fbo.target.colors.get(dst_attachment).is_some_and(Option::is_some)
+                    && fbo
+                        .target
+                        .colors
+                        .get(dst_attachment)
+                        .is_some_and(Option::is_some)
                 {
                     mask |= 1u8 << dst_attachment;
                 }
@@ -7781,13 +8428,13 @@ impl GlContext {
         if fbo_id == 0 || self.is_enabled(constants::SCISSOR_TEST) {
             return 0;
         }
-        let Some(fbo) = self.framebuffers.get(&fbo_id) else { return 0 };
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return 0;
+        };
         let mut skip = 0u8;
         if mask & constants::COLOR_BUFFER_BIT != 0 && self.color_mask == [true; 4] {
             for index in fbo.draw_buffers.iter().flatten() {
-                if *index < MAX_MRT_OUTPUTS
-                    && fbo.colors.get(*index).is_some_and(Option::is_some)
-                {
+                if *index < MAX_MRT_OUTPUTS && fbo.colors.get(*index).is_some_and(Option::is_some) {
                     skip |= 1u8 << *index;
                 }
             }
@@ -7868,7 +8515,8 @@ impl GlContext {
                 if mask & constants::COLOR_BUFFER_BIT != 0 {
                     for index in draw_buffers.into_iter().flatten() {
                         if fbo.target.colors.get(index).is_some_and(Option::is_some) {
-                            fbo.target.clear_color_attachment(index, color, color_mask, scissor);
+                            fbo.target
+                                .clear_color_attachment(index, color, color_mask, scissor);
                             if index < MAX_MRT_OUTPUTS {
                                 dirty_mask |= 1u8 << index;
                             }
@@ -7882,7 +8530,8 @@ impl GlContext {
                     }
                 }
                 if mask & constants::STENCIL_BUFFER_BIT != 0 {
-                    fbo.target.clear_stencil(stencil_value, stencil_mask, scissor);
+                    fbo.target
+                        .clear_stencil(stencil_value, stencil_mask, scissor);
                     if fbo.target.stencil.is_some() {
                         dirty_mask |= FBO_STENCIL_DIRTY_BIT;
                     }
@@ -7928,18 +8577,26 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
-                let Some(index) = self.draw_buffer_plane(draw_fbo, slot) else { return };
+                let Some(index) = self.draw_buffer_plane(draw_fbo, slot) else {
+                    return;
+                };
                 let mask = self.color_mask;
-                let plane_bit = if index < MAX_MRT_OUTPUTS { 1u8 << index } else { 0 };
-                let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::COLOR_BUFFER_BIT)
-                    & plane_bit;
+                let plane_bit = if index < MAX_MRT_OUTPUTS {
+                    1u8 << index
+                } else {
+                    0
+                };
+                let skip =
+                    self.clear_skip_hydrate_mask(draw_fbo, constants::COLOR_BUFFER_BIT) & plane_bit;
                 self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
                 if draw_fbo == 0 {
-                    self.default_target.clear_color_attachment(index, rgba, mask, scissor);
+                    self.default_target
+                        .clear_color_attachment(index, rgba, mask, scissor);
                     self.dirty = true;
                 } else {
                     let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                        fbo.target.clear_color_attachment(index, rgba, mask, scissor);
+                        fbo.target
+                            .clear_color_attachment(index, rgba, mask, scissor);
                         if index < MAX_MRT_OUTPUTS
                             && fbo.target.colors.get(index).is_some_and(Option::is_some)
                         {
@@ -7972,7 +8629,11 @@ impl GlContext {
                 } else {
                     let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
                         fbo.target.clear_depth(depth, mask, scissor);
-                        if fbo.target.depth.is_some() { FBO_DEPTH_DIRTY_BIT } else { 0 }
+                        if fbo.target.depth.is_some() {
+                            FBO_DEPTH_DIRTY_BIT
+                        } else {
+                            0
+                        }
                     } else {
                         0
                     };
@@ -8018,7 +8679,8 @@ impl GlContext {
         let stencil = (stencil & 0xFF) as u8;
         if draw_fbo == 0 {
             self.default_target.clear_depth(depth, depth_mask, scissor);
-            self.default_target.clear_stencil(stencil, stencil_mask, scissor);
+            self.default_target
+                .clear_stencil(stencil, stencil_mask, scissor);
             self.dirty = true;
         } else {
             let mut dirty = 0u8;
@@ -8102,8 +8764,12 @@ impl GlContext {
     }
 
     pub fn blend_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
-        self.blend_state.constant_color =
-            [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), a.clamp(0.0, 1.0)];
+        self.blend_state.constant_color = [
+            r.clamp(0.0, 1.0),
+            g.clamp(0.0, 1.0),
+            b.clamp(0.0, 1.0),
+            a.clamp(0.0, 1.0),
+        ];
     }
 
     fn face_pair(&self, face: u32) -> Option<([bool; 2], bool)> {
@@ -8120,8 +8786,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        let compare = crate::target::CompareFunc::from_gl(func)
-            .unwrap_or(crate::target::CompareFunc::Always);
+        let compare =
+            crate::target::CompareFunc::from_gl(func).unwrap_or(crate::target::CompareFunc::Always);
         for face in [&mut self.stencil_state.front, &mut self.stencil_state.back] {
             face.func = compare;
             face.ref_val = (ref_val & 0xFF) as u8;
@@ -8138,8 +8804,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let compare = crate::target::CompareFunc::from_gl(func)
-            .unwrap_or(crate::target::CompareFunc::Always);
+        let compare =
+            crate::target::CompareFunc::from_gl(func).unwrap_or(crate::target::CompareFunc::Always);
         if faces[0] {
             self.stencil_state.front.func = compare;
             self.stencil_state.front.ref_val = (ref_val & 0xFF) as u8;
@@ -8267,7 +8933,12 @@ impl GlContext {
             self.viewport
         };
         DrawState {
-            viewport: Rect { x: viewport[0], y: viewport[1], w: viewport[2], h: viewport[3] },
+            viewport: Rect {
+                x: viewport[0],
+                y: viewport[1],
+                w: viewport[2],
+                h: viewport[3],
+            },
             scissor: if self.is_enabled(constants::SCISSOR_TEST) {
                 Some(self.scissor_rect())
             } else {
@@ -8291,7 +8962,10 @@ impl GlContext {
                 enabled: self.is_enabled(constants::STENCIL_TEST),
                 ..self.stencil_state
             },
-            blend: BlendState { enabled: self.is_enabled(constants::BLEND), ..self.blend_state },
+            blend: BlendState {
+                enabled: self.is_enabled(constants::BLEND),
+                ..self.blend_state
+            },
             color_mask: self.color_mask,
             polygon_offset_enabled: self.is_enabled(constants::POLYGON_OFFSET_FILL),
             polygon_offset_factor: self.polygon_offset_factor,
@@ -8309,7 +8983,9 @@ impl GlContext {
         let fbo_buffers = if self.bound_draw_fbo == 0 {
             None
         } else {
-            self.framebuffers.get(&self.bound_draw_fbo).map(|f| f.draw_buffers)
+            self.framebuffers
+                .get(&self.bound_draw_fbo)
+                .map(|f| f.draw_buffers)
         };
         let cull_mode = if caps & CAP_CULL_FACE == 0 {
             CullMode::None
@@ -8347,7 +9023,10 @@ impl GlContext {
             enabled: caps & CAP_STENCIL_TEST != 0,
             ..self.stencil_state
         };
-        let blend = BlendState { enabled: caps & CAP_BLEND != 0, ..self.blend_state };
+        let blend = BlendState {
+            enabled: caps & CAP_BLEND != 0,
+            ..self.blend_state
+        };
         let color_mask = self.color_mask;
         let polygon_offset_enabled = caps & CAP_POLYGON_OFFSET_FILL != 0;
         let polygon_offset_factor = self.polygon_offset_factor;
@@ -8355,7 +9034,12 @@ impl GlContext {
         let line_width = self.line_width;
         let force_opaque_alpha = self.bound_draw_fbo == 0 && !self.alpha;
         let state = &mut self.draw_state;
-        state.viewport = Rect { x: viewport[0], y: viewport[1], w: viewport[2], h: viewport[3] };
+        state.viewport = Rect {
+            x: viewport[0],
+            y: viewport[1],
+            w: viewport[2],
+            h: viewport[3],
+        };
         state.scissor = scissor;
         state.cull_mode = cull_mode;
         state.front_face = front_face;
@@ -8395,7 +9079,9 @@ impl GlContext {
             if loc >= MAX_VERTEX_ATTRIBS || total >= MAX_VERTEX_ATTRIBS {
                 continue;
             }
-            let Some(attrib) = vao.attribs.get(loc).copied() else { continue };
+            let Some(attrib) = vao.attribs.get(loc).copied() else {
+                continue;
+            };
             let data: &'a [u8] = match buffers.get(&attrib.buffer) {
                 Some(buffer) => buffer.data.as_slice(),
                 None if attrib.enabled => return None,
@@ -8469,10 +9155,7 @@ impl GlContext {
     }
 
     /// Splats disabled attributes once per draw call, since they never change between batches.
-    fn splat_generic_attribs(
-        attribs: &[ResolvedAttrib],
-        inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
-    ) {
+    fn splat_generic_attribs(attribs: &[ResolvedAttrib], inputs: &mut [Lane16; MAX_ATTRIB_SLOTS]) {
         for attrib in attribs {
             if attrib.enabled {
                 continue;
@@ -8561,7 +9244,10 @@ impl GlContext {
     /// Reads `count` element indices into the shared scratch, reusing its capacity and skipping
     /// the decode when the same element-buffer range is still staged.
     fn read_indices(&mut self, ty: u32, offset: usize, count: usize) -> bool {
-        let id = self.vaos.get(&self.bound_vao).map_or(0, |v| v.element_buffer);
+        let id = self
+            .vaos
+            .get(&self.bound_vao)
+            .map_or(0, |v| v.element_buffer);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return false;
@@ -8898,8 +9584,10 @@ impl GlContext {
         }
         // Stream one chunk of sequential indices at a time, so a huge `drawArrays` never
         // stages its whole index list. A fan or loop cannot stream, so it is bounded first.
-        if matches!(primitive, PrimitiveMode::TriangleFan | PrimitiveMode::LineLoop)
-            && !self.draw_whole_within_budget(count)
+        if matches!(
+            primitive,
+            PrimitiveMode::TriangleFan | PrimitiveMode::LineLoop
+        ) && !self.draw_whole_within_budget(count)
         {
             return;
         }
@@ -9114,14 +9802,20 @@ impl GlContext {
             for &index in indices {
                 // `min_idx` and `max_idx` bound every slot in `0..span`.
                 let slot = ((index.wrapping_sub(min_idx)) as usize).min(max_slot);
-                let Some(stamp) = stamps.get_mut(slot) else { return None };
+                let Some(stamp) = stamps.get_mut(slot) else {
+                    return None;
+                };
                 if *stamp != gen {
                     *stamp = gen;
-                    let Some(dst) = remap.get_mut(slot) else { return None };
+                    let Some(dst) = remap.get_mut(slot) else {
+                        return None;
+                    };
                     *dst = used.len() as u32;
                     used.push(index);
                 }
-                let Some(&mapped) = remap.get(slot) else { return None };
+                let Some(&mapped) = remap.get(slot) else {
+                    return None;
+                };
                 remapped.push(mapped);
             }
             if indices.len() <= MAX_DEDUP_CACHE_INDICES {
@@ -9271,18 +9965,28 @@ impl GlContext {
         for instance in 0..group {
             let base = instance * unique_len;
             for tri in tri_indices.chunks_exact(3) {
-                let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else { continue };
+                let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
+                    continue;
+                };
                 let s0 = base + Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
                 let s1 = base + Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
                 let s2 = base + Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
-                let (Some(v0), Some(v1), Some(v2)) =
-                    (rows.get(s0), rows.get(s1), rows.get(s2))
+                let (Some(v0), Some(v1), Some(v2)) = (rows.get(s0), rows.get(s1), rows.get(s2))
                 else {
                     continue;
                 };
-                let c0 = codes.get(s0).copied().unwrap_or_else(|| clip_outcode_row(v0));
-                let c1 = codes.get(s1).copied().unwrap_or_else(|| clip_outcode_row(v1));
-                let c2 = codes.get(s2).copied().unwrap_or_else(|| clip_outcode_row(v2));
+                let c0 = codes
+                    .get(s0)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v0));
+                let c1 = codes
+                    .get(s1)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v1));
+                let c2 = codes
+                    .get(s2)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v2));
                 if triangle_rejected_codes(
                     state,
                     height,
@@ -9367,19 +10071,36 @@ impl GlContext {
             for instance in 0..group {
                 let base = instance * unique_len;
                 for tri in tri_indices.chunks_exact(3) {
-                    let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else { continue };
+                    let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
+                        continue;
+                    };
                     let m0 = Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
                     let m1 = Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
                     let m2 = Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
                     let s0 = (base + m0) * stride;
                     let s1 = (base + m1) * stride;
                     let s2 = (base + m2) * stride;
-                    let Some(v0) = flat.get(s0..s0 + stride) else { continue };
-                    let Some(v1) = flat.get(s1..s1 + stride) else { continue };
-                    let Some(v2) = flat.get(s2..s2 + stride) else { continue };
-                    let c0 = codes.get(base + m0).copied().unwrap_or_else(|| clip_outcode_at(flat, s0));
-                    let c1 = codes.get(base + m1).copied().unwrap_or_else(|| clip_outcode_at(flat, s1));
-                    let c2 = codes.get(base + m2).copied().unwrap_or_else(|| clip_outcode_at(flat, s2));
+                    let Some(v0) = flat.get(s0..s0 + stride) else {
+                        continue;
+                    };
+                    let Some(v1) = flat.get(s1..s1 + stride) else {
+                        continue;
+                    };
+                    let Some(v2) = flat.get(s2..s2 + stride) else {
+                        continue;
+                    };
+                    let c0 = codes
+                        .get(base + m0)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, s0));
+                    let c1 = codes
+                        .get(base + m1)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, s1));
+                    let c2 = codes
+                        .get(base + m2)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, s2));
                     if triangle_rejected_codes(state, height, flat, s0, s1, s2, c0, c1, c2) {
                         continue;
                     }
@@ -9466,18 +10187,28 @@ impl GlContext {
         for instance in 0..group {
             let base = instance * unique_len;
             for tri in tri_slots.chunks_exact(3) {
-                let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else { continue };
+                let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else {
+                    continue;
+                };
                 let at0 = base + s0 as usize;
                 let at1 = base + s1 as usize;
                 let at2 = base + s2 as usize;
-                let (Some(v0), Some(v1), Some(v2)) =
-                    (rows.get(at0), rows.get(at1), rows.get(at2))
+                let (Some(v0), Some(v1), Some(v2)) = (rows.get(at0), rows.get(at1), rows.get(at2))
                 else {
                     continue;
                 };
-                let c0 = codes.get(at0).copied().unwrap_or_else(|| clip_outcode_row(v0));
-                let c1 = codes.get(at1).copied().unwrap_or_else(|| clip_outcode_row(v1));
-                let c2 = codes.get(at2).copied().unwrap_or_else(|| clip_outcode_row(v2));
+                let c0 = codes
+                    .get(at0)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v0));
+                let c1 = codes
+                    .get(at1)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v1));
+                let c2 = codes
+                    .get(at2)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v2));
                 if triangle_rejected_codes(
                     state,
                     height,
@@ -9557,13 +10288,21 @@ impl GlContext {
             for instance in 0..group {
                 let base = instance * unique_len;
                 for tri in tri_slots.chunks_exact(3) {
-                    let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else { continue };
+                    let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else {
+                        continue;
+                    };
                     let at0 = (base + s0 as usize) * stride;
                     let at1 = (base + s1 as usize) * stride;
                     let at2 = (base + s2 as usize) * stride;
-                    let Some(v0) = flat.get(at0..at0 + stride) else { continue };
-                    let Some(v1) = flat.get(at1..at1 + stride) else { continue };
-                    let Some(v2) = flat.get(at2..at2 + stride) else { continue };
+                    let Some(v0) = flat.get(at0..at0 + stride) else {
+                        continue;
+                    };
+                    let Some(v1) = flat.get(at1..at1 + stride) else {
+                        continue;
+                    };
+                    let Some(v2) = flat.get(at2..at2 + stride) else {
+                        continue;
+                    };
                     let c0 = codes
                         .get(base + s0 as usize)
                         .copied()
@@ -9648,7 +10387,9 @@ impl GlContext {
         let element_version = if vao.element_buffer == 0 {
             0
         } else {
-            buffers.get(&vao.element_buffer).map_or(0, |buffer| buffer.version)
+            buffers
+                .get(&vao.element_buffer)
+                .map_or(0, |buffer| buffer.version)
         };
         sig = (sig ^ element_version).wrapping_mul(FNV_PRIME);
         for attrib in &vao.attribs {
@@ -9658,7 +10399,9 @@ impl GlContext {
             let version = if attrib.buffer == 0 {
                 0
             } else {
-                buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version)
+                buffers
+                    .get(&attrib.buffer)
+                    .map_or(0, |buffer| buffer.version)
             };
             sig = (sig ^ version).wrapping_mul(FNV_PRIME);
         }
@@ -9685,8 +10428,10 @@ impl GlContext {
             return None;
         }
         let stride = CLIP_HEADER_FLOATS + varying_slots.min(MAX_VARYING_SLOTS);
-        let clip_bytes =
-            indices.len().saturating_mul(stride).saturating_mul(size_of::<f32>());
+        let clip_bytes = indices
+            .len()
+            .saturating_mul(stride)
+            .saturating_mul(size_of::<f32>());
         if clip_bytes > CLIP_CACHE_MAX_ENTRY_BYTES {
             return None;
         }
@@ -9776,13 +10521,14 @@ impl GlContext {
                     | ((attrib.stride as u32 as u64) << 32);
                 key.write_u64(flags_stride);
                 key.write_u64(attrib.offset as u64);
-                let divisor_buffer =
-                    attrib.divisor as u64 | ((attrib.buffer as u64) << 32);
+                let divisor_buffer = attrib.divisor as u64 | ((attrib.buffer as u64) << 32);
                 key.write_u64(divisor_buffer);
                 let version = if attrib.buffer == 0 {
                     0
                 } else {
-                    self.buffers.get(&attrib.buffer).map_or(0, |buffer| buffer.version)
+                    self.buffers
+                        .get(&attrib.buffer)
+                        .map_or(0, |buffer| buffer.version)
                 };
                 key.write_u64(version);
             } else {
@@ -9799,7 +10545,9 @@ impl GlContext {
         let element_version = if vao.element_buffer == 0 {
             0
         } else {
-            self.buffers.get(&vao.element_buffer).map_or(0, |b| b.version)
+            self.buffers
+                .get(&vao.element_buffer)
+                .map_or(0, |b| b.version)
         };
         key.write_u64(element_version);
         let key = key.finish();
@@ -9832,11 +10580,19 @@ impl GlContext {
         }
         let mut key = [0u32; MAX_FS_SPEC_SLOTS];
         for (entry, &slot) in key.iter_mut().zip(program.fs_branch_slots.iter()) {
-            *entry =
-                program.fs_uniforms.get(slot as usize).copied().unwrap_or(0.0).to_bits();
+            *entry = program
+                .fs_uniforms
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(0.0)
+                .to_bits();
         }
         let key = &key[..program.fs_branch_slots.len()];
-        if let Some(index) = program.fs_spec_cache.iter().position(|v| v.key.as_ref() == key) {
+        if let Some(index) = program
+            .fs_spec_cache
+            .iter()
+            .position(|v| v.key.as_ref() == key)
+        {
             return Some(index);
         }
         if program.fs_spec_cache.len() >= MAX_FS_SPEC_VARIANTS {
@@ -9850,8 +10606,7 @@ impl GlContext {
             .zip(key)
             .map(|(&slot, &bits)| (slot, f32::from_bits(bits)))
             .collect();
-        let (specialized, fast_kernel) =
-            Self::build_specialized_variant(source, &known, base)?;
+        let (specialized, fast_kernel) = Self::build_specialized_variant(source, &known, base)?;
         let variant = FsSpecVariant {
             key: key.to_vec().into_boxed_slice(),
             program: specialized,
@@ -9864,8 +10619,7 @@ impl GlContext {
             let new = program_bytes(program);
             // Price the variant against the live budget; a context that cannot afford it keeps
             // the unspecialized stage rather than overshooting `max_memory_bytes`.
-            if self.memory_bytes.saturating_sub(old).saturating_add(new) > self.max_memory_bytes
-            {
+            if self.memory_bytes.saturating_sub(old).saturating_add(new) > self.max_memory_bytes {
                 program.fs_spec_cache.pop();
                 return None;
             }
@@ -9918,11 +10672,15 @@ impl GlContext {
 
     /// Dirty bits of `fbo_id` whose attached textures the program's samplers read.
     fn dirty_sampler_mask_for_fbo(&self, fbo_id: u32, pid: u32) -> u8 {
-        let Some(fbo) = self.framebuffers.get(&fbo_id) else { return 0 };
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return 0;
+        };
         if fbo.fbo_dirty_mask == 0 {
             return 0;
         }
-        let Some(program) = self.programs.get(&pid) else { return 0 };
+        let Some(program) = self.programs.get(&pid) else {
+            return 0;
+        };
         if program.vs_sampler_slots.is_empty() && program.fs_sampler_slots.is_empty() {
             return 0;
         }
@@ -9938,11 +10696,21 @@ impl GlContext {
         };
         let mut mask = 0u8;
         for (slots, targets, units) in [
-            (&program.vs_sampler_slots, &program.vs_sampler_targets, &program.vs_sampler_units),
-            (&program.fs_sampler_slots, &program.fs_sampler_targets, &program.fs_sampler_units),
+            (
+                &program.vs_sampler_slots,
+                &program.vs_sampler_targets,
+                &program.vs_sampler_units,
+            ),
+            (
+                &program.fs_sampler_slots,
+                &program.fs_sampler_targets,
+                &program.fs_sampler_units,
+            ),
         ] {
             for (index, &slot) in slots.iter().enumerate() {
-                let Some(&unit_value) = units.get(slot as usize) else { continue };
+                let Some(&unit_value) = units.get(slot as usize) else {
+                    continue;
+                };
                 let unit = unit_value as usize;
                 if unit >= MAX_SAMPLERS {
                     continue;
@@ -10063,11 +10831,17 @@ impl GlContext {
         let draw_height = if draw_fbo == 0 {
             self.default_target.height
         } else {
-            self.framebuffers.get(&draw_fbo).map_or(0, |fbo| fbo.target.height)
+            self.framebuffers
+                .get(&draw_fbo)
+                .map_or(0, |fbo| fbo.target.height)
         };
         let (varying_slots, uniform_gen, cache_stable) = {
-            let Some(program) = self.programs.get(&pid) else { return };
-            let Some(compiled) = program.compiled.as_deref() else { return };
+            let Some(program) = self.programs.get(&pid) else {
+                return;
+            };
+            let Some(compiled) = program.compiled.as_deref() else {
+                return;
+            };
             let uniform_gen = program.uniform_gen;
             (
                 compiled.total_varying_slots as usize,
@@ -10109,7 +10883,8 @@ impl GlContext {
                     cached_stream = Some((index, CachedClipStream::Raw));
                 } else {
                     let (index, stream, changed) =
-                        self.clip_cache.prepare_culled(index, &self.draw_state, draw_height);
+                        self.clip_cache
+                            .prepare_culled(index, &self.draw_state, draw_height);
                     if changed {
                         mirror_culled_scratch(
                             &mut self.clip_verts,
@@ -10127,8 +10902,12 @@ impl GlContext {
         if cache_hit {
             self.clip_cache_hits += 1;
         }
-        let Some(program) = self.programs.get(&pid) else { return };
-        let Some(compiled) = program.compiled.as_deref() else { return };
+        let Some(program) = self.programs.get(&pid) else {
+            return;
+        };
+        let Some(compiled) = program.compiled.as_deref() else {
+            return;
+        };
         // Each stage reads its own slots, so a vertex and a fragment sampler on slot 0 stay
         // separate bindings instead of overwriting one shared slot.
         let sources = SamplerSources {
@@ -10215,7 +10994,8 @@ impl GlContext {
             // draws of one program with unchanged uniforms can reuse its register file.
             let draw_key = (pid, program.uniform_gen);
             if !program.vs_setup_stable || self.last_vs_draw != draw_key {
-                self.vs_vm.init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
+                self.vs_vm
+                    .init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
                 self.last_vs_draw = draw_key;
             }
             // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan,
@@ -10236,7 +11016,10 @@ impl GlContext {
         // Triangles, Lines and Points batch whole instances into one raster pass; connected
         // primitives draw per instance so separate instances never join up.
         let group_instances = if batched {
-            self.instanced_batch_verts().checked_div(valid_len).unwrap_or(1).max(1) as u32
+            self.instanced_batch_verts()
+                .checked_div(valid_len)
+                .unwrap_or(1)
+                .max(1) as u32
         } else {
             1
         };
@@ -10266,7 +11049,10 @@ impl GlContext {
             counts
         };
         let per_vertex = self.per_vertex_attribs.get(..vertex_count).unwrap_or(&[]);
-        let per_instance = self.per_instance_attribs.get(..instance_attrib_count).unwrap_or(&[]);
+        let per_instance = self
+            .per_instance_attribs
+            .get(..instance_attrib_count)
+            .unwrap_or(&[]);
         let inputs: &mut [Lane16; MAX_ATTRIB_SLOTS] = match self.attrib_inputs.as_mut().try_into() {
             Ok(inputs) => inputs,
             Err(_) => return,
@@ -10277,11 +11063,11 @@ impl GlContext {
         }
         // Cache entries store the raw pre-cull stream, so only uncached draws fuse culling.
         let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none();
-        let (draw_program, draw_kernel) = match fs_variant.and_then(|i| program.fs_spec_cache.get(i))
-        {
-            Some(variant) => (&*variant.program, variant.fast_kernel.as_deref()),
-            None => (compiled, program.fast_kernel.as_deref()),
-        };
+        let (draw_program, draw_kernel) =
+            match fs_variant.and_then(|i| program.fs_spec_cache.get(i)) {
+                Some(variant) => (&*variant.program, variant.fast_kernel.as_deref()),
+                None => (compiled, program.fast_kernel.as_deref()),
+            };
         let mut draw_oom = false;
         let is_default = draw_fbo == 0;
         let state = &self.draw_state;
@@ -10377,8 +11163,11 @@ impl GlContext {
                     self.last_vertex_batches = self.last_vertex_batches.wrapping_add(batches);
                     let unique_len = self.used_verts.len();
                     let stride = self.unique_verts.stride();
-                    let precomputed =
-                        if collect_outcodes { Some(self.unique_outcodes.as_slice()) } else { None };
+                    let precomputed = if collect_outcodes {
+                        Some(self.unique_outcodes.as_slice())
+                    } else {
+                        None
+                    };
                     // Both dedup builders leave the per-index slot list in `dedup_remapped`.
                     Self::expand_sparse_vertices(
                         &mut self.clip_verts,
@@ -10422,12 +11211,7 @@ impl GlContext {
                 // Store the raw vertex output before `reject_triangle_verts` trims it, so a hit
                 // replays the same pre-cull stream the miss produced.
                 if let Some(key) = cache_key {
-                    store_clip_cache_entry(
-                        &self.clip_verts,
-                        &mut self.clip_cache,
-                        key,
-                        indices,
-                    );
+                    store_clip_cache_entry(&self.clip_verts, &mut self.clip_cache, key, indices);
                 }
                 if primitive == PrimitiveMode::Triangles && !fuse_cull {
                     // Rejecting here skips the clip, varying and bin work a culled triangle would
@@ -10497,7 +11281,10 @@ impl GlContext {
         if self.remap.capacity().saturating_mul(size_of::<u32>()) > MAX_RETAINED_SCRATCH_BYTES
             || self.used_verts.capacity().saturating_mul(size_of::<u32>())
                 > MAX_RETAINED_SCRATCH_BYTES
-            || self.dedup_remapped.capacity().saturating_mul(size_of::<u32>())
+            || self
+                .dedup_remapped
+                .capacity()
+                .saturating_mul(size_of::<u32>())
                 > MAX_RETAINED_SCRATCH_BYTES
         {
             self.dedup_cache_valid = false;
@@ -10622,20 +11409,7 @@ impl GlContext {
         // the packed result are both priced against the budget before either allocates.
         let texel = self
             .default_target
-            .read_pixels_typed_capped(
-                0,
-                0,
-                0,
-                1,
-                1,
-                format,
-                ty,
-                4,
-                0,
-                0,
-                0,
-                self.max_memory_bytes,
-            )?
+            .read_pixels_typed_capped(0, 0, 0, 1, 1, format, ty, 4, 0, 0, 0, self.max_memory_bytes)?
             .len();
         let layout = self.pack_layout(width, height, texel)?;
         let logical = (width.max(0) as u64)
@@ -10669,16 +11443,30 @@ impl GlContext {
     fn pack_layout(&self, width: i32, height: i32, texel: usize) -> Result<PackLayout, u32> {
         let (w, h) = (width.max(0) as usize, height.max(0) as usize);
         let budget = self.max_memory_bytes as u64;
-        let texels = (w as u64).checked_mul(h as u64).ok_or(constants::OUT_OF_MEMORY)?;
-        if texels.checked_mul(texel as u64).ok_or(constants::OUT_OF_MEMORY)? > budget {
+        let texels = (w as u64)
+            .checked_mul(h as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        if texels
+            .checked_mul(texel as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?
+            > budget
+        {
             return Err(constants::OUT_OF_MEMORY);
         }
         let align = (self.pack_alignment as u64).max(1);
-        let row_texels =
-            if self.pack_row_length > 0 { self.pack_row_length as u64 } else { w as u64 };
-        let row_bytes = row_texels.checked_mul(texel as u64).ok_or(constants::OUT_OF_MEMORY)?;
-        let stride =
-            row_bytes.checked_add(align - 1).ok_or(constants::OUT_OF_MEMORY)? / align * align;
+        let row_texels = if self.pack_row_length > 0 {
+            self.pack_row_length as u64
+        } else {
+            w as u64
+        };
+        let row_bytes = row_texels
+            .checked_mul(texel as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        let stride = row_bytes
+            .checked_add(align - 1)
+            .ok_or(constants::OUT_OF_MEMORY)?
+            / align
+            * align;
         let rows = (self.pack_skip_rows as u64)
             .checked_add(h as u64)
             .ok_or(constants::OUT_OF_MEMORY)?;
@@ -10690,7 +11478,9 @@ impl GlContext {
             .checked_sub(1)
             .and_then(|last| last.checked_mul(stride))
             .and_then(|base| {
-                last_col.checked_mul(texel as u64).and_then(|end| base.checked_add(end))
+                last_col
+                    .checked_mul(texel as u64)
+                    .and_then(|end| base.checked_add(end))
             })
             .ok_or(constants::OUT_OF_MEMORY)?;
         if total > budget {
@@ -10723,7 +11513,9 @@ impl GlContext {
         for row in 0..layout.h {
             let from = row * layout.row_len;
             let to = (layout.skip_rows + row) * layout.stride + layout.skip_pixels * texel;
-            let Some(sample) = tight.get(from..from + layout.row_len) else { continue };
+            let Some(sample) = tight.get(from..from + layout.row_len) else {
+                continue;
+            };
             if let Some(slot) = out.get_mut(to..to + layout.row_len) {
                 slot.copy_from_slice(sample);
             }
@@ -10734,18 +11526,24 @@ impl GlContext {
     #[inline(never)]
     fn sync_uniform_blocks(&mut self, pid: u32) {
         let generation = self.ubo_generation;
-        let Some(program) = self.programs.get(&pid) else { return };
+        let Some(program) = self.programs.get(&pid) else {
+            return;
+        };
         if program.slab.block_count() == 0 || program.ubo_sync_generation == generation {
             return;
         }
-        let Some(compiled) = program.compiled.as_ref() else { return };
+        let Some(compiled) = program.compiled.as_ref() else {
+            return;
+        };
         let block_count = program.slab.block_count();
         self.vs_block_bases.clear();
         self.vs_block_bases.resize(block_count, u16::MAX);
         self.fs_block_bases.clear();
         self.fs_block_bases.resize(block_count, u16::MAX);
         for uniform in &compiled.uniforms {
-            let Some(block) = &uniform.block_name else { continue };
+            let Some(block) = &uniform.block_name else {
+                continue;
+            };
             let block_index = program.slab.block_index(block);
             if block_index == constants::INVALID_INDEX {
                 continue;
@@ -10764,7 +11562,9 @@ impl GlContext {
         }
         self.ubo_copies.clear();
         for uniform in &compiled.uniforms {
-            let Some(block) = &uniform.block_name else { continue };
+            let Some(block) = &uniform.block_name else {
+                continue;
+            };
             let block_index = program.slab.block_index(block);
             if block_index == constants::INVALID_INDEX {
                 continue;
@@ -10776,8 +11576,10 @@ impl GlContext {
             if binding_point == u32::MAX {
                 continue;
             }
-            let Some(binding) =
-                self.ubo_bindings.get(binding_point as usize).and_then(|b| *b)
+            let Some(binding) = self
+                .ubo_bindings
+                .get(binding_point as usize)
+                .and_then(|b| *b)
             else {
                 continue;
             };
@@ -10823,9 +11625,15 @@ impl GlContext {
         }
         let mut changed = false;
         for index in 0..self.ubo_copies.len() {
-            let Some(copy) = self.ubo_copies.get(index).copied() else { continue };
-            let Some(buffer) = self.buffers.get(&copy.buffer_id) else { continue };
-            let Some(program) = self.programs.get_mut(&pid) else { return };
+            let Some(copy) = self.ubo_copies.get(index).copied() else {
+                continue;
+            };
+            let Some(buffer) = self.buffers.get(&copy.buffer_id) else {
+                continue;
+            };
+            let Some(program) = self.programs.get_mut(&pid) else {
+                return;
+            };
             let uniforms = if copy.is_vs {
                 &mut program.vs_uniforms
             } else {
@@ -10852,7 +11660,6 @@ impl GlContext {
             program.ubo_sync_generation = generation;
         }
     }
-
 }
 
 fn type_size(ty: u32) -> Option<usize> {
@@ -10961,10 +11768,8 @@ fn f32_to_f16_slice(src: &[f32], out: &mut [u8]) {
             if i8x16_bitmask(valid) == 0xffff {
                 let sign = i32x4_shl(u32x4_shr(bits, 31), 15);
                 let round_bit = u32x4_shr(i32x4_shl(abs, 18), 31);
-                let rounded = i32x4_add(
-                    i32x4_add(abs, i32x4_splat(F16_FAST_ROUND_BIAS)),
-                    round_bit,
-                );
+                let rounded =
+                    i32x4_add(i32x4_add(abs, i32x4_splat(F16_FAST_ROUND_BIAS)), round_bit);
                 let half = v128_or(sign, v128_and(u32x4_shr(rounded, 13), normal));
                 let packed = u16x8_narrow_i32x4(half, half);
                 let lo = i64x2_extract_lane::<0>(packed) as u64;
@@ -11082,13 +11887,23 @@ fn read_packed_attrib_component(
     comp: usize,
     normalized: bool,
 ) -> f32 {
-    let Some(word) = read_u32(data, base) else { return 0.0 };
+    let Some(word) = read_u32(data, base) else {
+        return 0.0;
+    };
     if ty == constants::INT_2_10_10_10_REV {
-        let (bits, shift) = if comp == 3 { (2u32, 30u32) } else { (10, 10 * comp as u32) };
+        let (bits, shift) = if comp == 3 {
+            (2u32, 30u32)
+        } else {
+            (10, 10 * comp as u32)
+        };
         let mask = (1u32 << bits) - 1;
         let raw = (word >> shift) & mask;
         let sign_bit = 1u32 << (bits - 1);
-        let value = if raw & sign_bit != 0 { raw as i32 - (1i32 << bits) } else { raw as i32 };
+        let value = if raw & sign_bit != 0 {
+            raw as i32 - (1i32 << bits)
+        } else {
+            raw as i32
+        };
         if normalized {
             let denom = if bits == 2 { 1.0 } else { 511.0 };
             (value as f32 / denom).clamp(-1.0, 1.0)
@@ -11096,7 +11911,11 @@ fn read_packed_attrib_component(
             value as f32
         }
     } else {
-        let (bits, shift) = if comp == 3 { (2u32, 30u32) } else { (10, 10 * comp as u32) };
+        let (bits, shift) = if comp == 3 {
+            (2u32, 30u32)
+        } else {
+            (10, 10 * comp as u32)
+        };
         let raw = (word >> shift) & ((1u32 << bits) - 1);
         if normalized {
             let denom = if bits == 2 { 3.0 } else { 1023.0 };
@@ -11163,7 +11982,10 @@ fn input_quad_mut(
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
     slot: usize,
 ) -> Option<&mut [Lane16; 4]> {
-    inputs.get_mut(slot..slot.saturating_add(4))?.try_into().ok()
+    inputs
+        .get_mut(slot..slot.saturating_add(4))?
+        .try_into()
+        .ok()
 }
 
 /// Reads one float element as four components, filling WebGL defaults for missing components.
@@ -11198,22 +12020,37 @@ fn read_float_element_aligned(
     }
     let size = attrib.size.clamp(1, 4);
     let start = base >> 2;
-    let Some(chunk) = floats.get(start..start + size) else { return None };
+    let Some(chunk) = floats.get(start..start + size) else {
+        return None;
+    };
     match size {
         1 => {
-            let Some(&[a]) = chunk.first_chunk::<1>() else { return None };
+            let Some(&[a]) = chunk.first_chunk::<1>() else {
+                return None;
+            };
             Some((f32::from_le_bytes(a), 0.0, 0.0, 1.0))
         }
         2 => {
-            let Some(&[a, b]) = chunk.first_chunk::<2>() else { return None };
+            let Some(&[a, b]) = chunk.first_chunk::<2>() else {
+                return None;
+            };
             Some((f32::from_le_bytes(a), f32::from_le_bytes(b), 0.0, 1.0))
         }
         3 => {
-            let Some(&[a, b, c]) = chunk.first_chunk::<3>() else { return None };
-            Some((f32::from_le_bytes(a), f32::from_le_bytes(b), f32::from_le_bytes(c), 1.0))
+            let Some(&[a, b, c]) = chunk.first_chunk::<3>() else {
+                return None;
+            };
+            Some((
+                f32::from_le_bytes(a),
+                f32::from_le_bytes(b),
+                f32::from_le_bytes(c),
+                1.0,
+            ))
         }
         _ => {
-            let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else { return None };
+            let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else {
+                return None;
+            };
             Some((
                 f32::from_le_bytes(a),
                 f32::from_le_bytes(b),
@@ -11282,31 +12119,49 @@ fn write_float_element(
 /// Reads one 1-component element, zero-filling when the slice is short.
 #[inline(always)]
 fn read_elem1(words: &[[u8; 4]], at: usize) -> (f32,) {
-    let Some(chunk) = words.get(at..at + 1) else { return (0.0,) };
-    let Some(&[a]) = chunk.first_chunk::<1>() else { return (0.0,) };
+    let Some(chunk) = words.get(at..at + 1) else {
+        return (0.0,);
+    };
+    let Some(&[a]) = chunk.first_chunk::<1>() else {
+        return (0.0,);
+    };
     (f32::from_le_bytes(a),)
 }
 
 /// Reads one 2-component element, zero-filling when the slice is short.
 #[inline(always)]
 fn read_elem2(words: &[[u8; 4]], at: usize) -> (f32, f32) {
-    let Some(chunk) = words.get(at..at + 2) else { return (0.0, 0.0) };
-    let Some(&[a, b]) = chunk.first_chunk::<2>() else { return (0.0, 0.0) };
+    let Some(chunk) = words.get(at..at + 2) else {
+        return (0.0, 0.0);
+    };
+    let Some(&[a, b]) = chunk.first_chunk::<2>() else {
+        return (0.0, 0.0);
+    };
     (f32::from_le_bytes(a), f32::from_le_bytes(b))
 }
 
 /// Reads one 3-component element, zero-filling when the slice is short.
 #[inline(always)]
 fn read_elem3(words: &[[u8; 4]], at: usize) -> (f32, f32, f32) {
-    let Some(chunk) = words.get(at..at + 3) else { return (0.0, 0.0, 0.0) };
-    let Some(&[a, b, c]) = chunk.first_chunk::<3>() else { return (0.0, 0.0, 0.0) };
-    (f32::from_le_bytes(a), f32::from_le_bytes(b), f32::from_le_bytes(c))
+    let Some(chunk) = words.get(at..at + 3) else {
+        return (0.0, 0.0, 0.0);
+    };
+    let Some(&[a, b, c]) = chunk.first_chunk::<3>() else {
+        return (0.0, 0.0, 0.0);
+    };
+    (
+        f32::from_le_bytes(a),
+        f32::from_le_bytes(b),
+        f32::from_le_bytes(c),
+    )
 }
 
 /// Reads one 4-component element, zero-filling when the slice is short.
 #[inline(always)]
 fn read_elem4(words: &[[u8; 4]], at: usize) -> (f32, f32, f32, f32) {
-    let Some(chunk) = words.get(at..at + 4) else { return (0.0, 0.0, 0.0, 0.0) };
+    let Some(chunk) = words.get(at..at + 4) else {
+        return (0.0, 0.0, 0.0, 0.0);
+    };
     let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else {
         return (0.0, 0.0, 0.0, 0.0);
     };
@@ -11326,7 +12181,9 @@ fn fill_lane_quads_1(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16;
         let lane = q * 4;
         let mut values = [0.0f32; 4];
         for (offset, value) in values.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else { return };
+            let Some(&at) = bases.get(lane + offset) else {
+                return;
+            };
             let Some(&word) = words.get(at) else { return };
             *value = f32::from_le_bytes(word);
         }
@@ -11343,9 +12200,15 @@ fn fill_lane_quads_2(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16;
         let lane = q * 4;
         let mut rows = [Lane4::zero(); 4];
         for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else { return };
-            let Some(chunk) = words.get(at..at + 2) else { return };
-            let Some(&[a, b]) = chunk.first_chunk::<2>() else { return };
+            let Some(&at) = bases.get(lane + offset) else {
+                return;
+            };
+            let Some(chunk) = words.get(at..at + 2) else {
+                return;
+            };
+            let Some(&[a, b]) = chunk.first_chunk::<2>() else {
+                return;
+            };
             *row = Lane4::from_f32s(
                 f32::from_le_bytes(a),
                 f32::from_le_bytes(b),
@@ -11368,9 +12231,15 @@ fn fill_lane_quads_3(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16;
         let lane = q * 4;
         let mut rows = [Lane4::zero(); 4];
         for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else { return };
-            let Some(chunk) = words.get(at..at + 3) else { return };
-            let Some(&[a, b, c]) = chunk.first_chunk::<3>() else { return };
+            let Some(&at) = bases.get(lane + offset) else {
+                return;
+            };
+            let Some(chunk) = words.get(at..at + 3) else {
+                return;
+            };
+            let Some(&[a, b, c]) = chunk.first_chunk::<3>() else {
+                return;
+            };
             let a = f32::from_le_bytes(a);
             *row = Lane4::from_f32s(a, f32::from_le_bytes(b), f32::from_le_bytes(c), a);
         }
@@ -11390,9 +12259,15 @@ fn fill_lane_quads_4(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16;
         let lane = q * 4;
         let mut rows = [Lane4::zero(); 4];
         for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else { return };
-            let Some(chunk) = words.get(at..at + 4) else { return };
-            let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else { return };
+            let Some(&at) = bases.get(lane + offset) else {
+                return;
+            };
+            let Some(chunk) = words.get(at..at + 4) else {
+                return;
+            };
+            let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else {
+                return;
+            };
             *row = Lane4::from_f32s(
                 f32::from_le_bytes(a),
                 f32::from_le_bytes(b),
@@ -11417,9 +12292,13 @@ fn fill_sequential_const<const STEP: usize, const SIZE: usize, const LEN: usize>
     start: usize,
     quad: &mut [Lane16; 4],
 ) -> bool {
-    let Some(span) = floats.get(start..start + LEN) else { return false };
+    let Some(span) = floats.get(start..start + LEN) else {
+        return false;
+    };
     let (chunks, _) = span.as_chunks::<LEN>();
-    let Some(window) = chunks.first() else { return false };
+    let Some(window) = chunks.first() else {
+        return false;
+    };
     macro_rules! lane_val {
         ($q:literal, $j:literal, $comp:literal) => {
             f32::from_le_bytes(window[($q * 4 + $j) * STEP + $comp])
@@ -11481,12 +12360,20 @@ fn fill_sequential_halves_const<const STEP: usize, const SIZE: usize, const LEN:
     start1: usize,
     quad: &mut [Lane16; 4],
 ) -> bool {
-    let Some(span0) = floats.get(start0..start0 + LEN) else { return false };
-    let Some(span1) = floats.get(start1..start1 + LEN) else { return false };
+    let Some(span0) = floats.get(start0..start0 + LEN) else {
+        return false;
+    };
+    let Some(span1) = floats.get(start1..start1 + LEN) else {
+        return false;
+    };
     let (chunks0, _) = span0.as_chunks::<LEN>();
     let (chunks1, _) = span1.as_chunks::<LEN>();
-    let Some(w0) = chunks0.first() else { return false };
-    let Some(w1) = chunks1.first() else { return false };
+    let Some(w0) = chunks0.first() else {
+        return false;
+    };
+    let Some(w1) = chunks1.first() else {
+        return false;
+    };
     macro_rules! lane_val {
         ($w:ident, $q:literal, $j:literal, $comp:literal) => {
             f32::from_le_bytes($w[($q * 4 + $j) * STEP + $comp])
@@ -11596,7 +12483,9 @@ fn write_float_lanes_contiguous(
     if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
         return false;
     }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else { return false };
+    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+        return false;
+    };
     let size = match attrib.size {
         0 | 1 => 1,
         2 => 2,
@@ -11724,14 +12613,18 @@ fn write_float_lanes_sequential(
     if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
         return false;
     }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else { return false };
+    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+        return false;
+    };
     let size = match attrib.size {
         0 | 1 => 1,
         2 => 2,
         3 => 3,
         _ => 4,
     };
-    let Some(last_index) = first_index.checked_add(15) else { return false };
+    let Some(last_index) = first_index.checked_add(15) else {
+        return false;
+    };
     let stride = attrib.stride;
     let Some(first_base) = (first_index as usize)
         .checked_mul(stride)
@@ -11821,7 +12714,9 @@ fn write_float_lanes_halves(
     if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
         return false;
     }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else { return false };
+    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+        return false;
+    };
     let size = match attrib.size {
         0 | 1 => 1,
         2 => 2,
@@ -11854,11 +12749,18 @@ fn write_float_lanes_halves(
     let (floats, _) = data.as_chunks::<4>();
     let start0 = first_base >> 2;
     let start1 = second_base >> 2;
-    let Some(span) = step.checked_mul(7).and_then(|value| value.checked_add(size)) else {
+    let Some(span) = step
+        .checked_mul(7)
+        .and_then(|value| value.checked_add(size))
+    else {
         return false;
     };
-    let Some(end0) = start0.checked_add(span) else { return false };
-    let Some(end1) = start1.checked_add(span) else { return false };
+    let Some(end0) = start0.checked_add(span) else {
+        return false;
+    };
+    let Some(end1) = start1.checked_add(span) else {
+        return false;
+    };
     if end0 > floats.len() || end1 > floats.len() {
         return false;
     }
@@ -11915,7 +12817,9 @@ fn write_float_lanes_slow(
     bases: &[usize; 16],
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) {
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else { return };
+    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+        return;
+    };
     let read = |base: usize, comp: usize| read_float_component(data, base, comp);
     match attrib.size {
         1 => {
@@ -11933,12 +12837,7 @@ fn write_float_lanes_slow(
                 ) else {
                     break;
                 };
-                quad[0].0[q] = Lane4::from_f32s(
-                    read(b0, 0),
-                    read(b1, 0),
-                    read(b2, 0),
-                    read(b3, 0),
-                );
+                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
                 q += 1;
             }
         }
@@ -11956,10 +12855,8 @@ fn write_float_lanes_slow(
                 ) else {
                     break;
                 };
-                quad[0].0[q] =
-                    Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                quad[1].0[q] =
-                    Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
+                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
+                quad[1].0[q] = Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
                 q += 1;
             }
         }
@@ -11976,12 +12873,9 @@ fn write_float_lanes_slow(
                 ) else {
                     break;
                 };
-                quad[0].0[q] =
-                    Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                quad[1].0[q] =
-                    Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
-                quad[2].0[q] =
-                    Lane4::from_f32s(read(b0, 2), read(b1, 2), read(b2, 2), read(b3, 2));
+                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
+                quad[1].0[q] = Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
+                quad[2].0[q] = Lane4::from_f32s(read(b0, 2), read(b1, 2), read(b2, 2), read(b3, 2));
                 q += 1;
             }
         }
@@ -11997,14 +12891,10 @@ fn write_float_lanes_slow(
                 ) else {
                     break;
                 };
-                quad[0].0[q] =
-                    Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                quad[1].0[q] =
-                    Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
-                quad[2].0[q] =
-                    Lane4::from_f32s(read(b0, 2), read(b1, 2), read(b2, 2), read(b3, 2));
-                quad[3].0[q] =
-                    Lane4::from_f32s(read(b0, 3), read(b1, 3), read(b2, 3), read(b3, 3));
+                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
+                quad[1].0[q] = Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
+                quad[2].0[q] = Lane4::from_f32s(read(b0, 2), read(b1, 2), read(b2, 2), read(b3, 2));
+                quad[3].0[q] = Lane4::from_f32s(read(b0, 3), read(b1, 3), read(b2, 3), read(b3, 3));
                 q += 1;
             }
         }
@@ -12018,7 +12908,9 @@ fn instance_base(attrib: &ResolvedAttrib, instance: u32) -> usize {
         1 => instance,
         divisor => instance / divisor,
     };
-    (element as usize).saturating_mul(attrib.stride).saturating_add(attrib.offset)
+    (element as usize)
+        .saturating_mul(attrib.stride)
+        .saturating_add(attrib.offset)
 }
 
 /// Which lanes of a 16-lane batch share one instance, classified once per batch.
@@ -12069,7 +12961,10 @@ struct LaneRuns {
 
 impl LaneRuns {
     /// A batch that follows neither run shape, which the general fetch path handles.
-    const GENERAL: Self = Self { sequential: false, halves: false };
+    const GENERAL: Self = Self {
+        sequential: false,
+        halves: false,
+    };
 
     /// Classifies `indices`; every test is branchless so a mixed batch costs no mispredict.
     fn classify(indices: &[u32; 16]) -> Self {
@@ -12079,7 +12974,10 @@ impl LaneRuns {
             sequential &= indices[lane] == first_index.wrapping_add(lane as u32);
         }
         if sequential {
-            return Self { sequential, halves: false };
+            return Self {
+                sequential,
+                halves: false,
+            };
         }
         let second_index = indices[8];
         let mut left = true;
@@ -12090,7 +12988,10 @@ impl LaneRuns {
         for lane in 9..16 {
             right &= indices[lane] == second_index.wrapping_add((lane - 8) as u32);
         }
-        Self { sequential, halves: left && right }
+        Self {
+            sequential,
+            halves: left && right,
+        }
     }
 }
 
@@ -12207,7 +13108,9 @@ fn fetch_float_instance_runs(
     instances: &[u32; 16],
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) {
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else { return };
+    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+        return;
+    };
     for comp in 0..4 {
         for q in 0..4 {
             let lane = q * 4;
@@ -12276,7 +13179,9 @@ fn fetch_generic_instance(
     instances: &[u32; 16],
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) {
-    let Some(&first) = instances.first() else { return };
+    let Some(&first) = instances.first() else {
+        return;
+    };
     if instances.iter().all(|&instance| instance == first) {
         let base = instance_base(attrib, first);
         let mut values = [0.0f32; 4];
@@ -12291,7 +13196,9 @@ fn fetch_generic_instance(
         }
         return;
     }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else { return };
+    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+        return;
+    };
     let mut values = [0.0f32; 16];
     for comp in 0..4 {
         for (lane, value) in values.iter_mut().enumerate() {
@@ -12336,13 +13243,7 @@ fn generic_component(attrib: &ResolvedAttrib, data: &[u8], base: usize, comp: us
             attrib.ty,
             constants::INT_2_10_10_10_REV | constants::UNSIGNED_INT_2_10_10_10_REV
         ) {
-            return read_packed_attrib_component(
-                data,
-                base,
-                attrib.ty,
-                comp,
-                attrib.normalized,
-            );
+            return read_packed_attrib_component(data, base, attrib.ty, comp, attrib.normalized);
         }
         read_attrib_component(
             data,
@@ -12358,7 +13259,9 @@ fn generic_component(attrib: &ResolvedAttrib, data: &[u8], base: usize, comp: us
 }
 
 /// Empty sampler set for a vertex stage that declares no samplers, so a draw builds none.
-static NO_SAMPLERS: BoundSamplers<'static> = BoundSamplers { units: [None; MAX_SAMPLERS] };
+static NO_SAMPLERS: BoundSamplers<'static> = BoundSamplers {
+    units: [None; MAX_SAMPLERS],
+};
 
 /// Runtime-indexed uniform-block sync dispatch, keeping `sync_uniform_blocks` outlined.
 type SyncUniformBlocksFn = fn(&mut GlContext, u32);
@@ -12406,8 +13309,7 @@ fn clip_cache_key_skip(
     None
 }
 
-const CLIP_CACHE_KEY: [ClipCacheKeyFn; 2] =
-    [clip_cache_key_skip, GlContext::clip_cache_key];
+const CLIP_CACHE_KEY: [ClipCacheKeyFn; 2] = [clip_cache_key_skip, GlContext::clip_cache_key];
 
 /// Immutable sampler sources one draw resolves a stage's linked sampler slots against.
 struct SamplerSources<'a> {
@@ -12440,7 +13342,9 @@ impl<'a> SamplerSources<'a> {
         out: &mut BoundSamplers<'a>,
     ) {
         for (index, &slot) in slots.iter().enumerate() {
-            let Some(&unit_value) = units.get(slot as usize) else { continue };
+            let Some(&unit_value) = units.get(slot as usize) else {
+                continue;
+            };
             let unit = unit_value as usize;
             if unit >= MAX_SAMPLERS {
                 continue;
@@ -12450,10 +13354,15 @@ impl<'a> SamplerSources<'a> {
             if texture_id == 0 {
                 continue;
             }
-            let Some(texture) = self.textures.get(&texture_id) else { continue };
+            let Some(texture) = self.textures.get(&texture_id) else {
+                continue;
+            };
             let sampler_id = self.bound_sampler[unit];
             let mut effective = if sampler_id != 0 {
-                self.samplers.get(&sampler_id).copied().unwrap_or(texture.sampler)
+                self.samplers
+                    .get(&sampler_id)
+                    .copied()
+                    .unwrap_or(texture.sampler)
             } else {
                 texture.sampler
             };
@@ -12507,17 +13416,18 @@ fn clip_outcode_quad(clip: [Lane4; 4]) -> [u8; 4] {
 
 /// Writes outcodes for a short outcode slice, stopping when either side runs out.
 #[inline(never)]
-fn write_clip_outcodes_fallback(
-    data: &[f32],
-    stride: usize,
-    codes: &mut [u8],
-    written: usize,
-) {
+fn write_clip_outcodes_fallback(data: &[f32], stride: usize, codes: &mut [u8], written: usize) {
     for row_index in 0..written {
-        let Some(dst) = codes.get_mut(row_index) else { break };
+        let Some(dst) = codes.get_mut(row_index) else {
+            break;
+        };
         let base = row_index.saturating_mul(stride);
-        let Some(row) = data.get(base..base.saturating_add(stride)) else { break };
-        let Some(&[x, y, z, w]) = row.get(..4) else { break };
+        let Some(row) = data.get(base..base.saturating_add(stride)) else {
+            break;
+        };
+        let Some(&[x, y, z, w]) = row.get(..4) else {
+            break;
+        };
         *dst = clip_outcode(x, y, z, w);
     }
 }
@@ -12535,10 +13445,16 @@ fn append_clip_vertices_stride(
     let out_vec = out.flat_mut();
     let start = out_vec.len();
     out_vec.resize(start + batch_len * stride, 0.0);
-    let Some(vertices) = out_vec.get_mut(start..) else { return };
-    let Some(slots) = outputs.get(..stride) else { return };
+    let Some(vertices) = out_vec.get_mut(start..) else {
+        return;
+    };
+    let Some(slots) = outputs.get(..stride) else {
+        return;
+    };
     let (column_groups, column_tail) = slots.as_chunks::<4>();
-    let Some((first_group, rest_groups)) = column_groups.split_first() else { return };
+    let Some((first_group, rest_groups)) = column_groups.split_first() else {
+        return;
+    };
     let full_quads = (written >> 2).min(4);
     let mut exact: Option<&mut [u8]> = None;
     let mut fallback: Option<&mut [u8]> = None;
@@ -12632,7 +13548,9 @@ fn append_clip_vertices_stride(
             }
         }
         if let Some(code) = code_tail.get_mut(lane) {
-            let Some(&[x, y, z, w]) = row.get(..4) else { continue };
+            let Some(&[x, y, z, w]) = row.get(..4) else {
+                continue;
+            };
             *code = clip_outcode(x, y, z, w);
         }
     }
@@ -12655,7 +13573,9 @@ fn append_clip_vertices_runtime(
     let out_vec = out.flat_mut();
     let start = out_vec.len();
     out_vec.resize(start + batch_len * stride, 0.0);
-    let Some(vertices) = out_vec.get_mut(start..) else { return };
+    let Some(vertices) = out_vec.get_mut(start..) else {
+        return;
+    };
     let vary_limit = count.min(stride.saturating_sub(CLIP_HEADER_FLOATS));
     let clip_x = outputs.get(0);
     let clip_y = outputs.get(1);
@@ -12747,7 +13667,10 @@ fn build_vertex_builtins(
             instance_id: Lane16::from_array(lane_instances.map(|instance| instance as f32)),
         }
     } else {
-        VertexBuiltins { vertex_id: Lane16::zero(), instance_id: Lane16::zero() }
+        VertexBuiltins {
+            vertex_id: Lane16::zero(),
+            instance_id: Lane16::zero(),
+        }
     }
 }
 
@@ -12764,8 +13687,11 @@ fn exec_vertex_vm(
     inputs: &[Lane16; MAX_ATTRIB_SLOTS],
     outputs: &mut [Lane16],
 ) {
-    let builtins =
-        build_vertex_builtins(lane_indices, lane_instances, shader.reflection.builtin_mask != 0);
+    let builtins = build_vertex_builtins(
+        lane_indices,
+        lane_instances,
+        shader.reflection.builtin_mask != 0,
+    );
     type ExecVertex = fn(
         &mut ShaderVm,
         &CompiledShader,
@@ -12895,10 +13821,7 @@ fn reject_triangle_flat(data: &mut Vec<f32>, stride: usize, state: &DrawState, h
         return;
     }
     let count = data.len() / stride;
-    if state.cull_mode == CullMode::FrontAndBack
-        || state.viewport.w <= 0
-        || state.viewport.h <= 0
-    {
+    if state.cull_mode == CullMode::FrontAndBack || state.viewport.w <= 0 || state.viewport.h <= 0 {
         data.clear();
         return;
     }
@@ -13019,12 +13942,7 @@ fn clip_outcode_row<const STRIDE: usize>(row: &[f32; STRIDE]) -> u8 {
 
 /// Computes the outcode of every unique vertex of one instance into `codes`.
 #[inline]
-fn fill_vertex_outcodes(
-    flat: &[f32],
-    base_vertex: usize,
-    stride: usize,
-    codes: &mut [u8],
-) {
+fn fill_vertex_outcodes(flat: &[f32], base_vertex: usize, stride: usize, codes: &mut [u8]) {
     for (vertex, code) in codes.iter_mut().enumerate() {
         *code = clip_outcode_at(flat, (base_vertex + vertex) * stride);
     }
@@ -13068,7 +13986,9 @@ fn triangle_culled_at(
             1 => at1,
             _ => at2,
         };
-        let Some(&[px, py, _, pw]) = data.get(at..at + 4) else { return false };
+        let Some(&[px, py, _, pw]) = data.get(at..at + 4) else {
+            return false;
+        };
         // A vertex at or behind the eye has no meaningful projected winding.
         if !(pw > 0.0) {
             return false;
@@ -13082,8 +14002,7 @@ fn triangle_culled_at(
     // f64 differences, as in the rasterizer: near-eye `w` overflows f32 products.
     let area = (screen[1][0] as f64 - screen[0][0] as f64)
         * (screen[2][1] as f64 - screen[0][1] as f64)
-        - (screen[1][1] as f64 - screen[0][1] as f64)
-            * (screen[2][0] as f64 - screen[0][0] as f64);
+        - (screen[1][1] as f64 - screen[0][1] as f64) * (screen[2][0] as f64 - screen[0][0] as f64);
     if !area.is_finite() || area == 0.0 {
         // The rasterizer drops a zero-area triangle for every winding, so rejecting here
         // would only change which stage drops it. Leave it, keeping the tests' vertex
@@ -13125,7 +14044,10 @@ impl<'a> TriangleCull<'a> {
         {
             return Self::RejectAll;
         }
-        Self::Test { state, height: height as f32 }
+        Self::Test {
+            state,
+            height: height as f32,
+        }
     }
 }
 
@@ -13180,7 +14102,9 @@ fn next_draw_chunk(
             (start + (chunk / stride).max(1) * stride).min(valid)
         }
         // An even advance keeps every chunk's first triangle on the original parity.
-        PrimitiveMode::TriangleStrip => (start + (chunk.saturating_sub(2) & !1).max(2) + 2).min(len),
+        PrimitiveMode::TriangleStrip => {
+            (start + (chunk.saturating_sub(2) & !1).max(2) + 2).min(len)
+        }
         PrimitiveMode::LineStrip => (start + chunk.saturating_sub(1).max(1) + 1).min(len),
         PrimitiveMode::TriangleFan | PrimitiveMode::LineLoop => len,
     };
@@ -13199,7 +14123,9 @@ fn next_draw_chunk(
 /// Compacts the raw vertices appended since `finalized`, dropping rejected triangles and
 /// leaving at most two trailing vertices for the next batch.
 fn cull_triangle_batch(out: &mut ClipVerts, cull: TriangleCull<'_>, finalized: &mut usize) {
-    let TriangleCull::Test { state, height } = cull else { return };
+    let TriangleCull::Test { state, height } = cull else {
+        return;
+    };
     let stride = out.stride();
     if stride < CLIP_HEADER_FLOATS {
         return;
@@ -13273,7 +14199,11 @@ impl LanePattern {
         } else {
             0
         };
-        Self { period, seen: 0, runs: [LaneRuns::GENERAL; MAX_LANE_PATTERNS] }
+        Self {
+            period,
+            seen: 0,
+            runs: [LaneRuns::GENERAL; MAX_LANE_PATTERNS],
+        }
     }
 
     /// Runs of the next full batch, classified the first time its pattern comes round.
@@ -13288,7 +14218,10 @@ impl LanePattern {
             }
         }
         self.seen = self.seen.saturating_add(1);
-        self.runs.get(slot).copied().unwrap_or_else(|| LaneRuns::classify(indices))
+        self.runs
+            .get(slot)
+            .copied()
+            .unwrap_or_else(|| LaneRuns::classify(indices))
     }
 }
 
@@ -13323,12 +14256,16 @@ fn shade_packed_instances(
         let mut offset = 0;
         while offset < vertices.len() {
             let take = (16 - filled).min(vertices.len() - offset);
-            let slice = vertices.get(offset..offset.saturating_add(take)).unwrap_or(&[]);
+            let slice = vertices
+                .get(offset..offset.saturating_add(take))
+                .unwrap_or(&[]);
             let end = filled + slice.len();
             if let Some(lane_idx) = lane_indices.get_mut(filled..end) {
                 if let Some(lane_ins) = lane_instances.get_mut(filled..end) {
-                    for ((idx, inst), &index) in
-                        lane_idx.iter_mut().zip(lane_ins.iter_mut()).zip(slice.iter())
+                    for ((idx, inst), &index) in lane_idx
+                        .iter_mut()
+                        .zip(lane_ins.iter_mut())
+                        .zip(slice.iter())
                     {
                         *idx = index;
                         *inst = instance_id;
@@ -13468,12 +14405,16 @@ fn build_locations(compiled: &CompiledProgram) -> (Vec<UniformLocationEntry>, St
                 is_bool,
                 ty: uniform.ty,
                 vs_sampler_slot: if is_sampler {
-                    uniform.vs_sampler.map(|slot| slot.wrapping_add(index as u8))
+                    uniform
+                        .vs_sampler
+                        .map(|slot| slot.wrapping_add(index as u8))
                 } else {
                     None
                 },
                 fs_sampler_slot: if is_sampler {
-                    uniform.fs_sampler.map(|slot| slot.wrapping_add(index as u8))
+                    uniform
+                        .fs_sampler
+                        .map(|slot| slot.wrapping_add(index as u8))
                 } else {
                     None
                 },
@@ -13509,7 +14450,12 @@ fn collect_stage_slots(
             continue;
         }
         slots.push(slot);
-        resolved.push(targets.get(slot as usize).copied().unwrap_or(TextureTarget::Tex2D));
+        resolved.push(
+            targets
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(TextureTarget::Tex2D),
+        );
     }
     (slots, resolved)
 }
@@ -13562,10 +14508,22 @@ mod tests {
         total += ctx.buffers.values().map(buffer_bytes).sum::<usize>();
         total += ctx.textures.values().map(texture_bytes).sum::<usize>();
         total += ctx.texture_zero_levels.len() * TEXTURE_ZERO_ENTRY_BYTES;
-        total += ctx.renderbuffers.values().map(renderbuffer_bytes).sum::<usize>();
-        total += ctx.framebuffers.values().map(framebuffer_bytes).sum::<usize>();
+        total += ctx
+            .renderbuffers
+            .values()
+            .map(renderbuffer_bytes)
+            .sum::<usize>();
+        total += ctx
+            .framebuffers
+            .values()
+            .map(framebuffer_bytes)
+            .sum::<usize>();
         total += ctx.shaders.values().map(shader_bytes).sum::<usize>();
-        total += ctx.programs.values().map(|program| program_bytes(program)).sum::<usize>();
+        total += ctx
+            .programs
+            .values()
+            .map(|program| program_bytes(program))
+            .sum::<usize>();
         total += ctx.vaos.len() * size_of::<VertexArray>();
         total += ctx.samplers.len() * size_of::<SamplerState>();
         total
@@ -13590,7 +14548,10 @@ mod tests {
         "#;
         let mut ctx = context(GlApi::WebGl2);
         let prog = link(&mut ctx, VS_TEX, FS_TEX);
-        let cached = ctx.programs.get(&prog).and_then(|p| p.fast_kernel.as_deref().copied());
+        let cached = ctx
+            .programs
+            .get(&prog)
+            .and_then(|p| p.fast_kernel.as_deref().copied());
         assert!(
             matches!(cached, Some(NativeFragKernel::TexturedModulated { .. })),
             "cached kernel: {cached:?}"
@@ -13602,8 +14563,10 @@ mod tests {
         void main() { if (v_uv.x < 0.5) discard; gl_FragColor = vec4(v_uv, 0.0, 1.0); }
         "#;
         let discard = link(&mut ctx, VS_TEX, FS_DISCARD);
-        let discard_kernel =
-            ctx.programs.get(&discard).and_then(|p| p.fast_kernel.as_deref().copied());
+        let discard_kernel = ctx
+            .programs
+            .get(&discard)
+            .and_then(|p| p.fast_kernel.as_deref().copied());
         assert!(
             matches!(discard_kernel, Some(NativeFragKernel::Micro(_)))
                 && discard_kernel.is_some_and(|k| k.uses_discard()),
@@ -13616,7 +14579,9 @@ mod tests {
         "#;
         let builtin_discard = link(&mut ctx, VS_TEX, FS_BUILTIN_DISCARD);
         assert_eq!(
-            ctx.programs.get(&builtin_discard).and_then(|p| p.fast_kernel.as_deref().copied()),
+            ctx.programs
+                .get(&builtin_discard)
+                .and_then(|p| p.fast_kernel.as_deref().copied()),
             None
         );
     }
@@ -13656,9 +14621,18 @@ void main() {
 
     /// Draws with the unspecialized fragment stage, proving a variant is bit-exact.
     fn draw_fog_base(ctx: &mut GlContext, prog: u32, use_fog: f32) -> [u8; 4] {
-        let saved = std::mem::take(&mut ctx.programs.get_mut(&prog).expect("program").fs_branch_slots);
+        let saved = std::mem::take(
+            &mut ctx
+                .programs
+                .get_mut(&prog)
+                .expect("program")
+                .fs_branch_slots,
+        );
         let pixel = draw_fog(ctx, prog, use_fog);
-        ctx.programs.get_mut(&prog).expect("program").fs_branch_slots = saved;
+        ctx.programs
+            .get_mut(&prog)
+            .expect("program")
+            .fs_branch_slots = saved;
         pixel
     }
 
@@ -13667,25 +14641,57 @@ void main() {
         let mut ctx = context(GlApi::WebGl2);
         let prog = link(&mut ctx, FOG_VS, FOG_FS);
         let program = ctx.programs.get(&prog).expect("program");
-        assert_eq!(program.fs_branch_slots.len(), 1, "the `if` gate is the one slot");
-        assert!(program.fs_spec_source.is_some(), "the gate keeps the post-link fragment IR");
-        assert!(program.fs_spec_cache.is_empty(), "linking compiles no variant");
+        assert_eq!(
+            program.fs_branch_slots.len(),
+            1,
+            "the `if` gate is the one slot"
+        );
+        assert!(
+            program.fs_spec_source.is_some(),
+            "the gate keeps the post-link fragment IR"
+        );
+        assert!(
+            program.fs_spec_cache.is_empty(),
+            "linking compiles no variant"
+        );
         let base_ops = program.compiled.as_ref().expect("compiled").fs.op_count();
 
         covering_triangle(&mut ctx);
         ctx.use_program(prog);
         let fog_off = draw_fog(&mut ctx, prog, 0.0);
         let program = ctx.programs.get(&prog).expect("program");
-        assert_eq!(program.fs_spec_cache.len(), 1, "the off gate compiles one variant");
+        assert_eq!(
+            program.fs_spec_cache.len(),
+            1,
+            "the off gate compiles one variant"
+        );
         let off_ops = program.fs_spec_cache[0].program.fs.op_count();
-        assert!(off_ops < base_ops, "fog off keeps {off_ops} ops of {base_ops}");
-        assert_eq!(fog_off, draw_fog_base(&mut ctx, prog, 0.0), "fog off is bit-exact");
+        assert!(
+            off_ops < base_ops,
+            "fog off keeps {off_ops} ops of {base_ops}"
+        );
+        assert_eq!(
+            fog_off,
+            draw_fog_base(&mut ctx, prog, 0.0),
+            "fog off is bit-exact"
+        );
 
         let fog_on = draw_fog(&mut ctx, prog, 1.0);
         let program = ctx.programs.get(&prog).expect("program");
-        assert_eq!(program.fs_spec_cache.len(), 2, "the on gate compiles a second variant");
-        assert_ne!(fog_on, fog_off, "the fogged color differs from the plain color");
-        assert_eq!(fog_on, draw_fog_base(&mut ctx, prog, 1.0), "fog on is bit-exact");
+        assert_eq!(
+            program.fs_spec_cache.len(),
+            2,
+            "the on gate compiles a second variant"
+        );
+        assert_ne!(
+            fog_on, fog_off,
+            "the fogged color differs from the plain color"
+        );
+        assert_eq!(
+            fog_on,
+            draw_fog_base(&mut ctx, prog, 1.0),
+            "fog on is bit-exact"
+        );
 
         // Negative control: a uniform that takes many values fills the cache once, then the
         // draw falls back to the base stage instead of recompiling on every value.
@@ -13693,11 +14699,20 @@ void main() {
             let want = draw_fog_base(&mut ctx, prog, value);
             let got = draw_fog(&mut ctx, prog, value);
             assert_eq!(got, want, "u_useFog={value} is bit-exact");
-            let cached = ctx.programs.get(&prog).expect("program").fs_spec_cache.len();
+            let cached = ctx
+                .programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len();
             assert!(cached <= MAX_FS_SPEC_VARIANTS, "cache grew to {cached}");
         }
         assert_eq!(
-            ctx.programs.get(&prog).expect("program").fs_spec_cache.len(),
+            ctx.programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len(),
             MAX_FS_SPEC_VARIANTS,
             "six values fill the four-entry cache and stop there"
         );
@@ -13707,8 +14722,12 @@ void main() {
             "each cached variant is priced into the budget"
         );
         // A uniform that never gates control flow retains no IR, so its draw pays nothing.
-        let plain = link(&mut ctx, FOG_VS, "#version 300 es\nprecision highp float;\nin vec3 v_world;\n\
-             out vec4 fragColor;\nvoid main(){fragColor=vec4(v_world*0.0,1.0);}");
+        let plain = link(
+            &mut ctx,
+            FOG_VS,
+            "#version 300 es\nprecision highp float;\nin vec3 v_world;\n\
+             out vec4 fragColor;\nvoid main(){fragColor=vec4(v_world*0.0,1.0);}",
+        );
         let plain_program = ctx.programs.get(&plain).expect("program");
         assert!(plain_program.fs_branch_slots.is_empty());
         assert!(plain_program.fs_spec_source.is_none());
@@ -13722,7 +14741,10 @@ void main() {
              void main(){vec3 c=vec3(0.25);if(u_useFog>0.5){c=vec3(0.9);}fragColor=vec4(c,1.0);}",
         );
         let blocked_program = ctx.programs.get(&blocked).expect("program");
-        assert!(blocked_program.fs_branch_slots.is_empty(), "a UBO member is copied per draw");
+        assert!(
+            blocked_program.fs_branch_slots.is_empty(),
+            "a UBO member is copied per draw"
+        );
         assert!(blocked_program.fs_spec_source.is_none());
     }
 
@@ -13754,10 +14776,25 @@ void main() { fragColor = vec4(v_uv, v_color.x, v_world.w) + v_world * 0.0; }
         let mut ctx = context(GlApi::WebGl2);
         let depth_only = link(&mut ctx, VS_MANY, FS_DEPTH_ONLY);
         let reads_all = link(&mut ctx, VS_MANY, FS_READS_ALL);
-        let pruned = ctx.programs.get(&depth_only).expect("program").compiled.clone().expect("compiled");
-        assert_eq!(pruned.total_varying_slots, 0, "no fragment load reads a varying");
+        let pruned = ctx
+            .programs
+            .get(&depth_only)
+            .expect("program")
+            .compiled
+            .clone()
+            .expect("compiled");
+        assert_eq!(
+            pruned.total_varying_slots, 0,
+            "no fragment load reads a varying"
+        );
         assert!(pruned.varyings.is_empty(), "unread varyings are dropped");
-        let kept = ctx.programs.get(&reads_all).expect("program").compiled.clone().expect("compiled");
+        let kept = ctx
+            .programs
+            .get(&reads_all)
+            .expect("program")
+            .compiled
+            .clone()
+            .expect("compiled");
         assert!(kept.total_varying_slots > 0, "a read varying survives");
 
         let depth = depth_texture(&mut ctx);
@@ -13814,14 +14851,26 @@ void main() { fragColor = vec4(v_uv, v_color.x, v_world.w) + v_world * 0.0; }
     fn link(ctx: &mut GlContext, vs_src: &str, fs_src: &str) -> u32 {
         let vs = ctx.create_shader(constants::VERTEX_SHADER);
         ctx.shader_source(vs, vs_src);
-        assert!(ctx.compile_shader(vs), "vertex log: {}", ctx.get_shader_info_log(vs));
+        assert!(
+            ctx.compile_shader(vs),
+            "vertex log: {}",
+            ctx.get_shader_info_log(vs)
+        );
         let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
         ctx.shader_source(fs, fs_src);
-        assert!(ctx.compile_shader(fs), "fragment log: {}", ctx.get_shader_info_log(fs));
+        assert!(
+            ctx.compile_shader(fs),
+            "fragment log: {}",
+            ctx.get_shader_info_log(fs)
+        );
         let prog = ctx.create_program();
         ctx.attach_shader(prog, vs);
         ctx.attach_shader(prog, fs);
-        assert!(ctx.link_program(prog), "link log: {}", ctx.get_program_info_log(prog));
+        assert!(
+            ctx.link_program(prog),
+            "link log: {}",
+            ctx.get_program_info_log(prog)
+        );
         prog
     }
 
@@ -13833,7 +14882,11 @@ void main() { fragColor = vec4(v_uv, v_color.x, v_world.w) + v_world * 0.0; }
         ctx: &'a GlContext,
         vao: &VertexArray,
         active: &[(u32, u32)],
-    ) -> (Vec<ResolvedAttrib>, Vec<ResolvedAttrib>, [&'a [u8]; MAX_VERTEX_ATTRIBS]) {
+    ) -> (
+        Vec<ResolvedAttrib>,
+        Vec<ResolvedAttrib>,
+        [&'a [u8]; MAX_VERTEX_ATTRIBS],
+    ) {
         let mut per_vertex = vec![ResolvedAttrib::default(); MAX_VERTEX_ATTRIBS];
         let mut per_instance = vec![ResolvedAttrib::default(); MAX_VERTEX_ATTRIBS];
         let mut data_slices: [&'a [u8]; MAX_VERTEX_ATTRIBS] = [&[]; MAX_VERTEX_ATTRIBS];
@@ -13885,16 +14938,26 @@ void main() { fragColor = vec4(v_uv, v_color.x, v_world.w) + v_world * 0.0; }
         assert_eq!(ctx.get_uniform_location(prog, "nope"), -1);
 
         let attribs = ctx.get_active_attribs(prog);
-        assert!(attribs.iter().any(|(name, size, ty)| name == "a_pos"
-            && *size == 1
-            && *ty == 0x8B51));
+        assert!(attribs
+            .iter()
+            .any(|(name, size, ty)| name == "a_pos" && *size == 1 && *ty == 0x8B51));
         let uniforms = ctx.get_active_uniforms(prog);
-        assert!(uniforms.iter().any(|(name, _, ty)| name == "u_tint" && *ty == 0x8B52));
-        assert!(uniforms.iter().any(|(name, size, _)| name == "u_weights[0]" && *size == 4));
+        assert!(uniforms
+            .iter()
+            .any(|(name, _, ty)| name == "u_tint" && *ty == 0x8B52));
+        assert!(uniforms
+            .iter()
+            .any(|(name, size, _)| name == "u_weights[0]" && *size == 4));
 
         // Uniform setters write into the flat stage buffers.
         ctx.use_program(prog);
-        ctx.uniform4f(ctx.get_uniform_location(prog, "u_tint"), 1.0, 0.5, 0.25, 1.0);
+        ctx.uniform4f(
+            ctx.get_uniform_location(prog, "u_tint"),
+            1.0,
+            0.5,
+            0.25,
+            1.0,
+        );
         ctx.uniform_matrix4fv(mvp, false, &[1.0; 16]);
         let program = ctx.programs.get(&prog).expect("program");
         let tint = program
@@ -13906,7 +14969,10 @@ void main() { fragColor = vec4(v_uv, v_color.x, v_world.w) + v_world * 0.0; }
             .find(|u| u.name == "u_tint")
             .expect("u_tint");
         let offset = tint.fs_offset.expect("fs offset") as usize;
-        assert_eq!(&program.fs_uniforms[offset..offset + 4], &[1.0, 0.5, 0.25, 1.0]);
+        assert_eq!(
+            &program.fs_uniforms[offset..offset + 4],
+            &[1.0, 0.5, 0.25, 1.0]
+        );
 
         // Invalid enum, missing program, and compile/link failures.
         assert_eq!(ctx.create_shader(0x1234), 0);
@@ -13957,11 +15023,23 @@ void main(){
         let uniforms = ctx.get_active_uniforms(prog);
         let active = |name: &str| uniforms.iter().find(|(n, _, _)| n == name);
         assert_eq!(active("spotLightMap[0]").map(|(_, size, _)| *size), Some(1));
-        assert_eq!(active("spotLightMatrix[0]").map(|(_, size, _)| *size), Some(1));
+        assert_eq!(
+            active("spotLightMatrix[0]").map(|(_, size, _)| *size),
+            Some(1)
+        );
         assert_eq!(active("arr[0]").map(|(_, size, _)| *size), Some(3));
-        assert!(active("plain").is_some(), "a scalar keeps its bare name: {uniforms:?}");
-        assert!(active("plain[0]").is_none(), "a scalar is never reported as an array");
-        assert!(active("spotLightMap").is_none(), "an array is reported as `name[0]`");
+        assert!(
+            active("plain").is_some(),
+            "a scalar keeps its bare name: {uniforms:?}"
+        );
+        assert!(
+            active("plain[0]").is_none(),
+            "a scalar is never reported as an array"
+        );
+        assert!(
+            active("spotLightMap").is_none(),
+            "an array is reported as `name[0]`"
+        );
 
         let map = ctx.get_uniform_location(prog, "spotLightMap");
         assert!(map >= 0);
@@ -13970,7 +15048,11 @@ void main(){
         assert!(matrix >= 0);
         assert_eq!(ctx.get_uniform_location(prog, "spotLightMatrix"), matrix);
         assert!(ctx.get_uniform_location(prog, "plain") >= 0);
-        assert_eq!(ctx.get_uniform_location(prog, "plain[0]"), -1, "scalar[0] is not a name");
+        assert_eq!(
+            ctx.get_uniform_location(prog, "plain[0]"),
+            -1,
+            "scalar[0] is not a name"
+        );
         let arr = ctx.get_uniform_location(prog, "arr");
         assert!(arr >= 0);
         assert_eq!(ctx.get_uniform_location(prog, "arr[0]"), arr);
@@ -13980,7 +15062,11 @@ void main(){
 
         ctx.use_program(prog);
         ctx.uniform_matrix4fv(matrix, false, &[1.0; 16]);
-        assert_eq!(ctx.get_error(), constants::NO_ERROR, "a 16-float matrix upload is clean");
+        assert_eq!(
+            ctx.get_error(),
+            constants::NO_ERROR,
+            "a 16-float matrix upload is clean"
+        );
     }
 
     #[test]
@@ -14002,13 +15088,17 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let uniforms = ctx.get_active_uniforms(prog);
         for want in ["spotLights[0].color", "spotLights[0].direction"] {
             assert!(
-                uniforms.iter().any(|(name, size, _)| name == want && *size == 1),
+                uniforms
+                    .iter()
+                    .any(|(name, size, _)| name == want && *size == 1),
                 "missing {want}: {uniforms:?}"
             );
             assert!(ctx.get_uniform_location(prog, want) >= 0, "{want}");
         }
         assert!(
-            uniforms.iter().all(|(name, _, _)| !name.contains("[0][0]") && !name.contains("color[0]")),
+            uniforms
+                .iter()
+                .all(|(name, _, _)| !name.contains("[0][0]") && !name.contains("color[0]")),
             "a struct field must not get a second `[0]`: {uniforms:?}"
         );
     }
@@ -14118,8 +15208,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         instances: &[u32; 16],
     ) -> [Lane16; MAX_ATTRIB_SLOTS] {
         let vao = ctx.vaos.get(&vao).expect("vao").clone();
-        let active: Vec<(u32, u32)> =
-            active_locs.iter().map(|&loc| (loc, loc * 4)).collect();
+        let active: Vec<(u32, u32)> = active_locs.iter().map(|&loc| (loc, loc * 4)).collect();
         let (per_vertex, per_instance, data_slices) = resolve_for_test(ctx, &vao, &active);
         let mut inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
         GlContext::splat_generic_attribs(&per_vertex, &mut inputs);
@@ -14149,7 +15238,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             inputs[slot + 3].to_array()[lane],
         ];
         for (got, want) in actual.iter().zip(expected.iter()) {
-            assert!(close(*got, *want), "slot {slot} lane {lane}: {got} != {want}");
+            assert!(
+                close(*got, *want),
+                "slot {slot} lane {lane}: {got} != {want}"
+            );
         }
     }
 
@@ -14230,11 +15322,26 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let inputs = fetch_attribs(&ctx, vao, &[0, 1], &indices, &[0u32; 16]);
 
         assert_lane(&inputs, 0, 0, [0.0, 128.0 / 255.0, 255.0 / 255.0, 1.0]);
-        assert_lane(&inputs, 0, 1, [51.0 / 255.0, 102.0 / 255.0, 204.0 / 255.0, 1.0]);
+        assert_lane(
+            &inputs,
+            0,
+            1,
+            [51.0 / 255.0, 102.0 / 255.0, 204.0 / 255.0, 1.0],
+        );
         assert_lane(&inputs, 0, 2, [1.0 / 255.0, 2.0 / 255.0, 3.0 / 255.0, 1.0]);
         assert_lane(&inputs, 4, 0, [-1.0, -1.0 / 32767.0, 1.0, 1.0]);
-        assert_lane(&inputs, 4, 1, [0.0, 16384.0 / 32767.0, -16384.0 / 32767.0, 1.0]);
-        assert_lane(&inputs, 4, 2, [100.0 / 32767.0, -100.0 / 32767.0, 1.0 / 32767.0, 1.0]);
+        assert_lane(
+            &inputs,
+            4,
+            1,
+            [0.0, 16384.0 / 32767.0, -16384.0 / 32767.0, 1.0],
+        );
+        assert_lane(
+            &inputs,
+            4,
+            2,
+            [100.0 / 32767.0, -100.0 / 32767.0, 1.0 / 32767.0, 1.0],
+        );
     }
 
     #[test]
@@ -14335,11 +15442,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
         let vao_copy = ctx.vaos.get(&vao).expect("vao").clone();
         let active = [(0u32, 0u32), (1, 4), (2, 8)];
-        let (per_vertex, per_instance, data_slices) =
-            resolve_for_test(&ctx, &vao_copy, &active);
+        let (per_vertex, per_instance, data_slices) = resolve_for_test(&ctx, &vao_copy, &active);
 
-        let pairs: Vec<(u32, u32)> =
-            (0..7u32).flat_map(|instance| (0..5u32).map(move |vertex| (vertex, instance))).collect();
+        let pairs: Vec<(u32, u32)> = (0..7u32)
+            .flat_map(|instance| (0..5u32).map(move |vertex| (vertex, instance)))
+            .collect();
         assert_eq!(pairs.len(), 35);
         assert_eq!(pairs.chunks(16).count(), 3);
         for batch in pairs.chunks(16) {
@@ -14369,18 +15476,30 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
                 let instance = instances[lane];
                 let element = (instance / 2) as f32;
                 assert_eq!(inputs[0].to_array()[lane].to_bits(), vertex.to_bits());
-                assert_eq!(inputs[1].to_array()[lane].to_bits(), (vertex * 2.0).to_bits());
+                assert_eq!(
+                    inputs[1].to_array()[lane].to_bits(),
+                    (vertex * 2.0).to_bits()
+                );
                 assert_eq!(inputs[2].to_array()[lane].to_bits(), 0.0f32.to_bits());
                 assert_eq!(inputs[3].to_array()[lane].to_bits(), 1.0f32.to_bits());
-                assert_eq!(inputs[4].to_array()[lane].to_bits(), (instance as f32 * 10.0).to_bits());
+                assert_eq!(
+                    inputs[4].to_array()[lane].to_bits(),
+                    (instance as f32 * 10.0).to_bits()
+                );
                 assert_eq!(
                     inputs[5].to_array()[lane].to_bits(),
                     (instance as f32 * 10.0 + 1.0).to_bits()
                 );
                 assert_eq!(inputs[6].to_array()[lane].to_bits(), 0.0f32.to_bits());
                 assert_eq!(inputs[7].to_array()[lane].to_bits(), 1.0f32.to_bits());
-                assert_eq!(inputs[8].to_array()[lane].to_bits(), (element * 100.0).to_bits());
-                assert_eq!(inputs[9].to_array()[lane].to_bits(), (element * 100.0 + 1.0).to_bits());
+                assert_eq!(
+                    inputs[8].to_array()[lane].to_bits(),
+                    (element * 100.0).to_bits()
+                );
+                assert_eq!(
+                    inputs[9].to_array()[lane].to_bits(),
+                    (element * 100.0 + 1.0).to_bits()
+                );
                 assert_eq!(
                     inputs[10].to_array()[lane].to_bits(),
                     (element * 100.0 + 2.0).to_bits()
@@ -14562,7 +15681,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.uniform4f(color, 0.0, 1.0, 0.0, 1.0);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 255, 0, 255], "uniform mutation was cached");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 255, 0, 255],
+            "uniform mutation was cached"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -14599,7 +15722,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.use_program(red);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255], "program uniforms were shared");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [255, 0, 0, 255],
+            "program uniforms were shared"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -14643,24 +15770,40 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
         // `buffer_sub_data` on the bound UBO must invalidate the cached copy.
         ctx.bind_buffer(constants::UNIFORM_BUFFER, red);
-        ctx.buffer_sub_data(constants::UNIFORM_BUFFER, 0, &rgba_bytes([0.0, 1.0, 0.0, 1.0]));
+        ctx.buffer_sub_data(
+            constants::UNIFORM_BUFFER,
+            0,
+            &rgba_bytes([0.0, 1.0, 0.0, 1.0]),
+        );
         assert_ne!(ubo_sync_generation(&ctx, prog), ctx.ubo_generation);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 255, 0, 255], "UBO update was cached");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 255, 0, 255],
+            "UBO update was cached"
+        );
         assert_eq!(ubo_sync_generation(&ctx, prog), ctx.ubo_generation);
 
         // Rebinding the block's binding point to another UBO must invalidate the copy too.
         ctx.bind_buffer_base(constants::UNIFORM_BUFFER, 0, blue);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 0, 255, 255], "UBO binding switch was cached");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 0, 255, 255],
+            "UBO binding switch was cached"
+        );
 
         // Moving the program's block to a second binding point must invalidate as well.
         ctx.uniform_block_binding(prog, block, 1);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [255, 255, 255, 255], "block binding change was cached");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [255, 255, 255, 255],
+            "block binding change was cached"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -14717,11 +15860,17 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
     }
 
     fn rgba_bytes(values: [f32; 4]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     }
 
     fn ubo_sync_generation(ctx: &GlContext, prog: u32) -> u64 {
-        ctx.programs.get(&prog).expect("program").ubo_sync_generation
+        ctx.programs
+            .get(&prog)
+            .expect("program")
+            .ubo_sync_generation
     }
 
     #[test]
@@ -14734,7 +15883,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         );
         let block = ctx.get_uniform_block_index(prog, "Block");
         assert_ne!(block, constants::INVALID_INDEX);
-        assert_eq!(ctx.get_uniform_block_index(prog, "Missing"), constants::INVALID_INDEX);
+        assert_eq!(
+            ctx.get_uniform_block_index(prog, "Missing"),
+            constants::INVALID_INDEX
+        );
 
         let ubo = ctx.create_buffer();
         ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
@@ -14757,7 +15909,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             .find(|uniform| uniform.name == "Block.tint")
             .expect("Block.tint");
         let offset = tint.fs_offset.expect("fs offset") as usize;
-        assert_eq!(&program.fs_uniforms[offset..offset + 4], &[1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            &program.fs_uniforms[offset..offset + 4],
+            &[1.0, 0.0, 0.0, 1.0]
+        );
     }
 
     #[test]
@@ -14881,7 +16036,13 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
              void main(){gl_FragColor=u_tint*(0.5+0.5*v_uv.x);}",
         );
         ctx.use_program(prog);
-        ctx.uniform4f(ctx.get_uniform_location(prog, "u_shift"), 0.0, 0.0, 0.0, 0.0);
+        ctx.uniform4f(
+            ctx.get_uniform_location(prog, "u_shift"),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
         ctx.uniform4f(ctx.get_uniform_location(prog, "u_tint"), 2.0, 2.0, 2.0, 2.0);
 
         let vao = ctx.create_vertex_array();
@@ -14963,7 +16124,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.last_vertex_batches = 0;
         ctx.draw_arrays_instanced(constants::TRIANGLES, 0, 7, 2);
-        assert_eq!(ctx.last_vertex_batches, 1, "12 vertices fit one packed batch");
+        assert_eq!(
+            ctx.last_vertex_batches, 1,
+            "12 vertices fit one packed batch"
+        );
         let batched = ctx.read_pixels(0, 0, 8, 8);
 
         // Reference: the same two instances drawn one at a time, without the trailing vertex.
@@ -15015,8 +16179,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let pos_buffer = ctx.create_buffer();
         ctx.bind_buffer(constants::ARRAY_BUFFER, pos_buffer);
         let mut pos = Vec::new();
-        for value in [-0.12f32, -0.12, 0.12, -0.12, -0.12, 0.12, -0.12, 0.12, 0.12, -0.12, 0.12, 0.12]
-        {
+        for value in [
+            -0.12f32, -0.12, 0.12, -0.12, -0.12, 0.12, -0.12, 0.12, 0.12, -0.12, 0.12, 0.12,
+        ] {
             pos.extend_from_slice(&value.to_le_bytes());
         }
         ctx.buffer_data(constants::ARRAY_BUFFER, &pos);
@@ -15042,7 +16207,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.last_vertex_batches = 0;
         ctx.draw_arrays_instanced(constants::TRIANGLES, 0, 6, 16);
-        assert_eq!(ctx.last_vertex_batches, 6, "96 vertices pack into six 16-lane batches");
+        assert_eq!(
+            ctx.last_vertex_batches, 6,
+            "96 vertices pack into six 16-lane batches"
+        );
 
         let pixels = ctx.read_pixels(0, 0, 16, 16);
         for instance in 0..16u32 {
@@ -15091,8 +16259,13 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let pos_buffer = ctx.create_buffer();
         ctx.bind_buffer(constants::ARRAY_BUFFER, pos_buffer);
         let mut pos = Vec::new();
-        for (x, y) in [(-0.04f32, -0.04f32), (0.04, -0.04), (-0.04, 0.04), (0.04, 0.04), (0.0, 0.0)]
-        {
+        for (x, y) in [
+            (-0.04f32, -0.04f32),
+            (0.04, -0.04),
+            (-0.04, 0.04),
+            (0.04, 0.04),
+            (0.0, 0.0),
+        ] {
             pos.extend_from_slice(&x.to_le_bytes());
             pos.extend_from_slice(&y.to_le_bytes());
         }
@@ -15117,7 +16290,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.last_vertex_batches = 0;
         ctx.draw_arrays_instanced(constants::POINTS, 0, 5, 7);
-        assert_eq!(ctx.last_vertex_batches, 3, "35 vertices pack into three batches");
+        assert_eq!(
+            ctx.last_vertex_batches, 3,
+            "35 vertices pack into three batches"
+        );
         let batched = ctx.read_pixels(0, 0, 16, 16);
 
         ctx.clear(constants::COLOR_BUFFER_BIT);
@@ -15128,7 +16304,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             ctx.draw_arrays_instanced(constants::POINTS, 0, 5, 1);
         }
         assert_eq!(ctx.last_vertex_batches, 7);
-        assert_eq!(batched, ctx.read_pixels(0, 0, 16, 16), "packed instances differ");
+        assert_eq!(
+            batched,
+            ctx.read_pixels(0, 0, 16, 16),
+            "packed instances differ"
+        );
         assert!(batched.chunks_exact(4).any(|pixel| pixel[0] > 200));
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
@@ -15235,8 +16415,14 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             draw_instances_separately(&mut ctx, base, 10, divisor);
             let reference = ctx.read_pixels(0, 0, 64, 64);
 
-            assert_eq!(batched, reference, "divisor {divisor}: batched pixels differ");
-            let lit = batched.chunks_exact(4).filter(|px| px[1] > 0 || px[2] > 0).count();
+            assert_eq!(
+                batched, reference,
+                "divisor {divisor}: batched pixels differ"
+            );
+            let lit = batched
+                .chunks_exact(4)
+                .filter(|px| px[1] > 0 || px[2] > 0)
+                .count();
             assert!(lit > 100, "divisor {divisor}: only {lit} lit pixels");
             assert_eq!(ctx.get_error(), constants::NO_ERROR);
         }
@@ -15297,7 +16483,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.last_vertex_batches = 0;
         ctx.draw_elements(constants::TRIANGLES, 96, constants::UNSIGNED_SHORT, 0);
-        assert_eq!(ctx.last_vertex_batches, 1, "three unique vertices need one batch");
+        assert_eq!(
+            ctx.last_vertex_batches, 1,
+            "three unique vertices need one batch"
+        );
         let indexed_pixels = ctx.read_pixels(0, 0, 8, 8);
         assert!(indexed_pixels[(4 * 8 + 4) * 4] > 200);
 
@@ -15344,7 +16533,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
         ctx.last_vertex_batches = 0;
         ctx.draw_elements(constants::TRIANGLES, 6144, constants::UNSIGNED_SHORT, 0);
-        assert_eq!(ctx.last_vertex_batches, 69, "1089 unique vertices in 16-lane batches");
+        assert_eq!(
+            ctx.last_vertex_batches, 69,
+            "1089 unique vertices in 16-lane batches"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -15391,11 +16583,19 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let red_at = |pixels: &[u8], x: usize, y: usize| pixels[(y * 8 + x) * 4];
         assert!(red_at(&both, 1, 1) > 200 && red_at(&both, 6, 6) > 200);
         assert!(red_at(&first_only, 1, 1) > 200, "first triangle missing");
-        assert_eq!(red_at(&first_only, 6, 6), 0, "stale index drew the second triangle");
+        assert_eq!(
+            red_at(&first_only, 6, 6),
+            0,
+            "stale index drew the second triangle"
+        );
 
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_elements(constants::TRIANGLES, 6, constants::UNSIGNED_SHORT, 0);
-        assert_eq!(both, ctx.read_pixels(0, 0, 8, 8), "scratch reuse changed the draw");
+        assert_eq!(
+            both,
+            ctx.read_pixels(0, 0, 8, 8),
+            "scratch reuse changed the draw"
+        );
     }
 
     #[test]
@@ -15510,7 +16710,18 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
         ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, 0);
         ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, fbo_a);
-        ctx.blit_framebuffer(0, 0, 8, 8, 0, 0, 8, 8, constants::COLOR_BUFFER_BIT, constants::NEAREST);
+        ctx.blit_framebuffer(
+            0,
+            0,
+            8,
+            8,
+            0,
+            0,
+            8,
+            8,
+            constants::COLOR_BUFFER_BIT,
+            constants::NEAREST,
+        );
         ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo_a);
         assert_eq!(&ctx.read_pixels(0, 0, 8, 8)[0..4], &expected);
 
@@ -15518,18 +16729,51 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo_a);
-        ctx.blit_framebuffer(0, 0, 8, 8, 0, 0, 8, 8, constants::COLOR_BUFFER_BIT, constants::NEAREST);
+        ctx.blit_framebuffer(
+            0,
+            0,
+            8,
+            8,
+            0,
+            0,
+            8,
+            8,
+            constants::COLOR_BUFFER_BIT,
+            constants::NEAREST,
+        );
         ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, 0);
         assert_eq!(&ctx.read_pixels(0, 0, 8, 8)[0..4], &expected);
 
         ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo_a);
         ctx.bind_framebuffer(constants::DRAW_FRAMEBUFFER, fbo_b);
-        ctx.blit_framebuffer(0, 0, 8, 8, 0, 0, 8, 8, constants::COLOR_BUFFER_BIT, constants::NEAREST);
+        ctx.blit_framebuffer(
+            0,
+            0,
+            8,
+            8,
+            0,
+            0,
+            8,
+            8,
+            constants::COLOR_BUFFER_BIT,
+            constants::NEAREST,
+        );
         ctx.bind_framebuffer(constants::READ_FRAMEBUFFER, fbo_b);
         assert_eq!(&ctx.read_pixels(0, 0, 8, 8)[0..4], &expected);
 
         ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo_a);
-        ctx.blit_framebuffer(0, 0, 8, 8, 0, 0, 8, 8, constants::COLOR_BUFFER_BIT, constants::NEAREST);
+        ctx.blit_framebuffer(
+            0,
+            0,
+            8,
+            8,
+            0,
+            0,
+            8,
+            8,
+            constants::COLOR_BUFFER_BIT,
+            constants::NEAREST,
+        );
         assert_eq!(&ctx.read_pixels(0, 0, 8, 8)[0..4], &expected);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
@@ -15571,18 +16815,37 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             "precision mediump float;\nvarying vec2 v_uv;\n\
              void main(){gl_FragColor=vec4(v_uv,0.0,1.0);}",
         );
-        assert!(ctx.programs.get(&affine).expect("program").vs_fast.is_some(), "no vertex kernel");
+        assert!(
+            ctx.programs
+                .get(&affine)
+                .expect("program")
+                .vs_fast
+                .is_some(),
+            "no vertex kernel"
+        );
         ctx.use_program(affine);
         covering_triangle(&mut ctx);
         let mvp = ctx.get_uniform_location(affine, "u_mvp");
-        ctx.uniform_matrix4fv(mvp, false, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        ctx.uniform_matrix4fv(
+            mvp,
+            false,
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        );
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let key = (affine, uniform_gen(&ctx, affine), 0);
         assert_eq!(ctx.vs_plan.as_ref().map(|cache| cache.key), Some(key));
 
         // A uniform change re-folds the plan; an unchanged draw keeps it.
-        ctx.uniform_matrix4fv(mvp, false, &[2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+        ctx.uniform_matrix4fv(
+            mvp,
+            false,
+            &[
+                2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        );
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let next = (affine, uniform_gen(&ctx, affine), 0);
         assert_ne!(next, key);
@@ -15601,7 +16864,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.use_program(bent);
         covering_triangle(&mut ctx);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert!(ctx.vs_plan.is_none(), "a stage with no kernel cached a plan");
+        assert!(
+            ctx.vs_plan.is_none(),
+            "a stage with no kernel cached a plan"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -15686,7 +16952,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_mvp"),
             false,
-            &[0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[
+                0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
         );
         ctx.uniform_matrix3fv(
             ctx.get_uniform_location(prog, "u_normal_mat"),
@@ -15724,15 +16992,27 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let mut off = Vec::new();
         for round in 0..2 {
             // A B B A: the outer rounds cancel any drift between the two arms.
-            let arms = if round == 0 { [true, false, false, true] } else { [false, true, true, false] };
+            let arms = if round == 0 {
+                [true, false, false, true]
+            } else {
+                [false, true, true, false]
+            };
             for arm in arms {
                 if let Some(program) = ctx.programs.get_mut(&prog) {
                     program.vs_fast = if arm { kernel.clone() } else { None };
                 }
                 ctx.vs_plan = None;
                 let ms = time(&mut ctx);
-                assert_eq!(ctx.vs_plan.is_some(), arm, "the plan was not the arm under test");
-                if arm { on.push(ms) } else { off.push(ms) };
+                assert_eq!(
+                    ctx.vs_plan.is_some(),
+                    arm,
+                    "the plan was not the arm under test"
+                );
+                if arm {
+                    on.push(ms)
+                } else {
+                    off.push(ms)
+                };
             }
         }
         let best = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -15744,7 +17024,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             .chunks_exact(4)
             .filter(|pixel| pixel[0] != 10 && pixel[1] != 12)
             .count();
-        assert!(covered > 100, "the timed draw covered {covered} pixels, err {}", ctx.get_error());
+        assert!(
+            covered > 100,
+            "the timed draw covered {covered} pixels, err {}",
+            ctx.get_error()
+        );
         assert!(on > 0.0 && off > 0.0, "timed draw was empty: {on} {off}");
         println!(
             "torus {major}x{minor}, {count} verts, {width}x{height}, {covered} covered: kernel \
@@ -15789,7 +17073,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
     /// Packs `f32` values as little-endian bytes for `bufferData`.
     fn as_bytes(values: &[f32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     }
 
     const INSTANCED_BOX_VS: &str = r#"precision highp float;
@@ -15808,11 +17095,7 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         void main() { gl_FragColor = vec4(normalize(v_normal) * 0.5 + 0.5, 1.0); }"#;
 
     /// Binds the box, its indices and `instances`' matrices at `divisor`, and returns the program.
-    fn instanced_box_program(
-        ctx: &mut GlContext,
-        instances: &[[f32; 16]],
-        divisor: u32,
-    ) -> u32 {
+    fn instanced_box_program(ctx: &mut GlContext, instances: &[[f32; 16]], divisor: u32) -> u32 {
         let prog = link(ctx, INSTANCED_BOX_VS, INSTANCED_BOX_FS);
         ctx.use_program(prog);
         let vao = ctx.create_vertex_array();
@@ -15832,7 +17115,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             index_bytes.extend_from_slice(&index.to_le_bytes());
         }
         ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &index_bytes);
-        let flat: Vec<f32> = instances.iter().flat_map(|matrix| matrix.iter().copied()).collect();
+        let flat: Vec<f32> = instances
+            .iter()
+            .flat_map(|matrix| matrix.iter().copied())
+            .collect();
         let instance_vbo = ctx.create_buffer();
         ctx.bind_buffer(constants::ARRAY_BUFFER, instance_vbo);
         ctx.buffer_data(constants::ARRAY_BUFFER, &as_bytes(&flat));
@@ -15845,7 +17131,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_proj"),
             false,
-            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
         );
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
         prog
@@ -15853,7 +17141,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
     /// A `scale`-sized box translated to `(x, y)`, in column-major order.
     fn box_instance(x: f32, y: f32, scale: f32) -> [f32; 16] {
-        [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, x, y, 0.0, 1.0]
+        [
+            scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, x, y, 0.0, 1.0,
+        ]
     }
 
     /// Renders `instances` boxes from `base_instance` and returns the pixels, with the vertex
@@ -15903,7 +17193,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let got = render_instanced_boxes(&mut ctx, prog, 0, instances.len() as u32, true);
         assert!(ctx.vs_plan.is_some(), "the kernel arm must build a plan");
         let lit = want.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
-        assert!(lit > 20, "the draw covered {lit} pixels, err {}", ctx.get_error());
+        assert!(
+            lit > 20,
+            "the draw covered {lit} pixels, err {}",
+            ctx.get_error()
+        );
         assert_eq!(got, want, "the instanced kernel changed a pixel");
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
@@ -15924,7 +17218,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let got = render_instanced_boxes(&mut ctx, prog, 2, 2, true);
         assert!(ctx.vs_plan.is_some(), "the kernel arm must build a plan");
         let lit = want.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
-        assert!(lit > 8, "the draw covered {lit} pixels, err {}", ctx.get_error());
+        assert!(
+            lit > 8,
+            "the draw covered {lit} pixels, err {}",
+            ctx.get_error()
+        );
         assert_eq!(got, want, "a chunked instanced draw changed a pixel");
         // Instances 0 and 1 sit at different places, so ignoring the base instance shows up.
         let all = render_instanced_boxes(&mut ctx, prog, 0, 4, true);
@@ -15936,13 +17234,20 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         // Negative control: `divisor = 2` gives two instances the same matrix, so both halves
         // must read element `instance / 2` exactly as the VM does.
         let mut ctx = context(GlApi::WebGl1);
-        let instances = [box_instance(-0.45, 0.0, 0.45), box_instance(0.45, 0.0, 0.45)];
+        let instances = [
+            box_instance(-0.45, 0.0, 0.45),
+            box_instance(0.45, 0.0, 0.45),
+        ];
         let prog = instanced_box_program(&mut ctx, &instances, 2);
         let want = render_instanced_boxes(&mut ctx, prog, 0, 4, false);
         let got = render_instanced_boxes(&mut ctx, prog, 0, 4, true);
         assert!(ctx.vs_plan.is_some(), "the kernel arm must build a plan");
         let lit = want.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
-        assert!(lit > 20, "the draw covered {lit} pixels, err {}", ctx.get_error());
+        assert!(
+            lit > 20,
+            "the draw covered {lit} pixels, err {}",
+            ctx.get_error()
+        );
         assert_eq!(got, want, "a shared instance matrix changed a pixel");
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
@@ -15954,9 +17259,15 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let mut ctx = context(GlApi::WebGl1);
         let instances = [box_instance(-0.5, 0.0, 0.3), box_instance(0.5, 0.0, 0.3)];
         let prog = instanced_box_program(&mut ctx, &instances, 0);
-        assert!(ctx.programs.get(&prog).expect("program").vs_fast.is_some(), "no kernel");
+        assert!(
+            ctx.programs.get(&prog).expect("program").vs_fast.is_some(),
+            "no kernel"
+        );
         render_instanced_boxes(&mut ctx, prog, 0, 2, true);
-        assert!(ctx.vs_plan.is_none(), "a per-vertex matrix must not bind per instance");
+        assert!(
+            ctx.vs_plan.is_none(),
+            "a per-vertex matrix must not bind per instance"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -16024,7 +17335,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         for index in 0..INSTANCES {
             let (cell_x, cell_y) = ((index % GRID) as f32, (index / GRID) as f32);
             let scale = 0.6 / GRID as f32;
-            let (tx, ty) = (cell_x / GRID as f32 * 2.0 - 1.0, cell_y / GRID as f32 * 2.0 - 1.0);
+            let (tx, ty) = (
+                cell_x / GRID as f32 * 2.0 - 1.0,
+                cell_y / GRID as f32 * 2.0 - 1.0,
+            );
             matrices.extend_from_slice(&[
                 scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, tx, ty, 0.0, 1.0,
             ]);
@@ -16041,12 +17355,16 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_proj"),
             false,
-            &[1.6, 0.0, 0.0, 0.0, 0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[
+                1.6, 0.0, 0.0, 0.0, 0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
         );
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_view"),
             false,
-            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
         );
         let base = ctx.get_uniform_location(prog, "u_base");
         ctx.uniform3f(base, 0.35, 0.45, 0.85);
@@ -16078,21 +17396,35 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             best
         };
         let kernel = ctx.programs.get_mut(&prog).expect("program").vs_fast.take();
-        assert!(kernel.is_some(), "the instanced box stage must match the kernel");
+        assert!(
+            kernel.is_some(),
+            "the instanced box stage must match the kernel"
+        );
         let mut on = Vec::new();
         let mut off = Vec::new();
         for round in 0..2 {
             // A B B A: the outer rounds cancel any drift between the two arms.
-            let arms =
-                if round == 0 { [true, false, false, true] } else { [false, true, true, false] };
+            let arms = if round == 0 {
+                [true, false, false, true]
+            } else {
+                [false, true, true, false]
+            };
             for arm in arms {
                 if let Some(program) = ctx.programs.get_mut(&prog) {
                     program.vs_fast = if arm { kernel.clone() } else { None };
                 }
                 ctx.vs_plan = None;
                 let ms = time(&mut ctx);
-                assert_eq!(ctx.vs_plan.is_some(), arm, "the plan was not the arm under test");
-                if arm { on.push(ms) } else { off.push(ms) };
+                assert_eq!(
+                    ctx.vs_plan.is_some(),
+                    arm,
+                    "the plan was not the arm under test"
+                );
+                if arm {
+                    on.push(ms)
+                } else {
+                    off.push(ms)
+                };
             }
         }
         let best = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -16103,7 +17435,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             .chunks_exact(4)
             .filter(|pixel| pixel[0] != 10 || pixel[1] != 12)
             .count();
-        assert!(covered > 100, "the timed draw covered {covered} pixels, err {}", ctx.get_error());
+        assert!(
+            covered > 100,
+            "the timed draw covered {covered} pixels, err {}",
+            ctx.get_error()
+        );
         assert!(on > 0.0 && off > 0.0, "timed draw was empty: {on} {off}");
         println!(
             "three_inst {INSTANCES} boxes x {} verts, {width}x{height}, {covered} covered, \
@@ -16193,7 +17529,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_mvp"),
             false,
-            &[0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[
+                0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
         );
         ctx.uniform_matrix3fv(
             ctx.get_uniform_location(prog, "u_model"),
@@ -16224,21 +17562,35 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             best
         };
         let kernel = ctx.programs.get_mut(&prog).expect("program").vs_fast.take();
-        assert!(kernel.is_some(), "the lit sphere stage must match the kernel");
+        assert!(
+            kernel.is_some(),
+            "the lit sphere stage must match the kernel"
+        );
         let op_count = kernel.as_ref().map_or(0, VsFastKernel::op_count);
         let mut on = Vec::new();
         let mut off = Vec::new();
         for round in 0..2 {
-            let arms =
-                if round == 0 { [true, false, false, true] } else { [false, true, true, false] };
+            let arms = if round == 0 {
+                [true, false, false, true]
+            } else {
+                [false, true, true, false]
+            };
             for arm in arms {
                 if let Some(program) = ctx.programs.get_mut(&prog) {
                     program.vs_fast = if arm { kernel.clone() } else { None };
                 }
                 ctx.vs_plan = None;
                 let ms = time(&mut ctx);
-                assert_eq!(ctx.vs_plan.is_some(), arm, "the plan was not the arm under test");
-                if arm { on.push(ms) } else { off.push(ms) };
+                assert_eq!(
+                    ctx.vs_plan.is_some(),
+                    arm,
+                    "the plan was not the arm under test"
+                );
+                if arm {
+                    on.push(ms)
+                } else {
+                    off.push(ms)
+                };
             }
         }
         let best = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
@@ -16249,7 +17601,11 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             .chunks_exact(4)
             .filter(|pixel| pixel[0] != 10 || pixel[1] != 12)
             .count();
-        assert!(covered > 100, "the timed draw covered {covered} pixels, err {}", ctx.get_error());
+        assert!(
+            covered > 100,
+            "the timed draw covered {covered} pixels, err {}",
+            ctx.get_error()
+        );
         assert!(on > 0.0 && off > 0.0, "timed draw was empty: {on} {off}");
         println!(
             "lit_sphere_3d {SEGMENTS}x{RINGS}, {} tris, {width}x{height}, {covered} covered, \
@@ -16275,7 +17631,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             "precision mediump float;\nvarying vec3 v_normal;\n\
              void main(){gl_FragColor=vec4(normalize(v_normal)*0.5+0.5,1.0);}",
         );
-        assert!(ctx.programs.get(&prog).expect("program").vs_fast.is_some(), "no vertex kernel");
+        assert!(
+            ctx.programs.get(&prog).expect("program").vs_fast.is_some(),
+            "no vertex kernel"
+        );
         ctx.use_program(prog);
         let vao = ctx.create_vertex_array();
         ctx.bind_vertex_array(vao);
@@ -16296,12 +17655,16 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_proj"),
             false,
-            &[1.2, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, -0.2, 0.0, 1.0],
+            &[
+                1.2, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, -0.2, 0.0, 1.0,
+            ],
         );
         ctx.uniform_matrix4fv(
             ctx.get_uniform_location(prog, "u_model"),
             false,
-            &[0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.05, 0.1, 0.0, 1.0],
+            &[
+                0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.05, 0.1, 0.0, 1.0,
+            ],
         );
         ctx.uniform_matrix3fv(
             ctx.get_uniform_location(prog, "u_normal_mat"),
@@ -16321,7 +17684,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let vm = ctx.read_pixels(0, 0, 8, 8);
         assert_eq!(kernel, vm, "the folded plan and the VM disagree");
-        assert!(kernel.chunks_exact(4).any(|pixel| pixel[0] != 0 || pixel[1] != 0));
+        assert!(kernel
+            .chunks_exact(4)
+            .any(|pixel| pixel[0] != 0 || pixel[1] != 0));
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -16350,12 +17715,20 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
-        assert_eq!(ctx.last_vs_draw, (prog, gen), "an unchanged program re-ran init_draw");
+        assert_eq!(
+            ctx.last_vs_draw,
+            (prog, gen),
+            "an unchanged program re-ran init_draw"
+        );
 
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.uniform4f(color, 0.0, 1.0, 0.0, 1.0);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 255, 0, 255], "uniform change reused stale setup");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 255, 0, 255],
+            "uniform change reused stale setup"
+        );
         assert_ne!(uniform_gen(&ctx, prog), gen);
         assert_eq!(ctx.last_vs_draw, (prog, uniform_gen(&ctx, prog)));
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -16389,17 +17762,28 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         assert!(ctx.compile_shader(vs));
         ctx.attach_shader(prog, vs);
         assert!(ctx.link_program(prog));
-        assert_ne!(uniform_gen(&ctx, prog), gen, "relink must invalidate the cached setup");
+        assert_ne!(
+            uniform_gen(&ctx, prog),
+            gen,
+            "relink must invalidate the cached setup"
+        );
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 0, 0, 255], "stale setup from the previous link");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 0, 0, 255],
+            "stale setup from the previous link"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
     #[test]
     fn contiguous_float_fetch_handles_aligned_layouts_and_short_buffers() {
         let floats: Vec<f32> = (0..12).map(|i| i as f32 + 0.5).collect();
-        let data: Vec<u8> = floats.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let data: Vec<u8> = floats
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let attrib = ResolvedAttrib {
             slot: 0,
             enabled: true,
@@ -16419,19 +17803,36 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             *base = lane * 12;
         }
         let mut inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
-        assert!(write_float_lanes_contiguous(&attrib, &data, &bases, &mut inputs));
+        assert!(write_float_lanes_contiguous(
+            &attrib,
+            &data,
+            &bases,
+            &mut inputs
+        ));
         for lane in 0..4 {
             let base = lane as f32 * 3.0;
             assert_lane(&inputs, 0, lane, [base + 0.5, base + 1.5, base + 2.5, 1.0]);
         }
 
         // An unaligned offset must fall back to the byte-wise reader.
-        let unaligned = ResolvedAttrib { offset: 2, ..attrib };
-        assert!(!write_float_lanes_contiguous(&unaligned, &data, &bases, &mut inputs));
+        let unaligned = ResolvedAttrib {
+            offset: 2,
+            ..attrib
+        };
+        assert!(!write_float_lanes_contiguous(
+            &unaligned,
+            &data,
+            &bases,
+            &mut inputs
+        ));
 
         // A lane past the buffer end falls back, and the slow path still zero-fills it.
         let short = 1.0f32.to_le_bytes();
-        let short_attrib = ResolvedAttrib { size: 2, stride: 0, ..attrib };
+        let short_attrib = ResolvedAttrib {
+            size: 2,
+            stride: 0,
+            ..attrib
+        };
         let mut short_inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
         assert!(!write_float_lanes_contiguous(
             &short_attrib,
@@ -16446,7 +17847,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
     #[test]
     fn contiguous_float_fast_paths_match_slow_bit_for_bit() {
         let floats: Vec<f32> = (0..256).map(|i| i as f32 * 0.5 - 3.0).collect();
-        let data: Vec<u8> = floats.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let data: Vec<u8> = floats
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let stride = 32usize;
         let offset = 4usize;
         let mut sequential = [0usize; 16];
@@ -16517,7 +17921,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
     #[test]
     fn sequential_float_fetch_matches_slow_bit_for_bit() {
         let floats: Vec<f32> = (0..512).map(|i| i as f32 * 0.25 - 2.0).collect();
-        let data: Vec<u8> = floats.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let data: Vec<u8> = floats
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         for size in 1..=4usize {
             for stride in [8usize, 12, 24, 28, 32, 36] {
                 let offset = 4usize;
@@ -16545,14 +17952,9 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
                             .saturating_add(offset);
                     }
                     write_float_lanes_slow(&attrib, &data, &bases, &mut slow);
-                    let ok = write_float_lanes_sequential(
-                        &attrib,
-                        &data,
-                        first_index,
-                        &mut fast,
-                    );
-                    let in_range = (first_index as usize + 15) * stride + offset + size * 4
-                        <= data.len();
+                    let ok = write_float_lanes_sequential(&attrib, &data, first_index, &mut fast);
+                    let in_range =
+                        (first_index as usize + 15) * stride + offset + size * 4 <= data.len();
                     let expected_ok = in_range && stride / 4 >= size;
                     assert_eq!(
                         ok, expected_ok,
@@ -16588,9 +17990,22 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             is_float: true,
         };
         let mut inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
-        assert!(!write_float_lanes_sequential(&attrib, &data, u32::MAX, &mut inputs));
-        let unaligned = ResolvedAttrib { offset: 2, ..attrib };
-        assert!(!write_float_lanes_sequential(&unaligned, &data, 0, &mut inputs));
+        assert!(!write_float_lanes_sequential(
+            &attrib,
+            &data,
+            u32::MAX,
+            &mut inputs
+        ));
+        let unaligned = ResolvedAttrib {
+            offset: 2,
+            ..attrib
+        };
+        assert!(!write_float_lanes_sequential(
+            &unaligned,
+            &data,
+            0,
+            &mut inputs
+        ));
     }
 
     #[test]
@@ -16608,8 +18023,15 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
     #[test]
     fn lane_pattern_matches_per_batch_classification() {
-        for (len, group) in [(24usize, 10u32), (36, 7), (10, 10), (16, 3), (48, 2), (5, 5), (37, 4)]
-        {
+        for (len, group) in [
+            (24usize, 10u32),
+            (36, 7),
+            (10, 10),
+            (16, 3),
+            (48, 2),
+            (5, 5),
+            (37, 4),
+        ] {
             let vertices: Vec<u32> = (0..len as u32).collect();
             let mut pattern = LanePattern::new(vertices.len(), group);
             let mut lane_indices = [0u32; 16];
@@ -16642,7 +18064,10 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
     #[test]
     fn halves_float_fetch_matches_slow_bit_for_bit() {
         let floats: Vec<f32> = (0..512).map(|i| i as f32 * 0.25 - 2.0).collect();
-        let data: Vec<u8> = floats.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let data: Vec<u8> = floats
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         for size in 1..=4usize {
             for stride in [4usize, 8, 12, 16, 20, 24, 28, 32, 36] {
                 let offset = 4usize;
@@ -16735,9 +18160,24 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
             is_float: true,
         };
         let mut inputs = [Lane16::zero(); MAX_ATTRIB_SLOTS];
-        assert!(!write_float_lanes_halves(&attrib, &data, u32::MAX, 0, &mut inputs));
-        let unaligned = ResolvedAttrib { offset: 2, ..attrib };
-        assert!(!write_float_lanes_halves(&unaligned, &data, 0, 1, &mut inputs));
+        assert!(!write_float_lanes_halves(
+            &attrib,
+            &data,
+            u32::MAX,
+            0,
+            &mut inputs
+        ));
+        let unaligned = ResolvedAttrib {
+            offset: 2,
+            ..attrib
+        };
+        assert!(!write_float_lanes_halves(
+            &unaligned,
+            &data,
+            0,
+            1,
+            &mut inputs
+        ));
     }
 
     #[test]
@@ -16812,7 +18252,12 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let inputs = fetch_attribs(&ctx, vao, &[0], &indices, &[0u32; 16]);
         for lane in 0..4 {
             let vertex = lane as f32;
-            assert_lane(&inputs, 0, lane, [vertex + 0.5, vertex * 2.0 + 0.25, 0.0, 1.0]);
+            assert_lane(
+                &inputs,
+                0,
+                lane,
+                [vertex + 0.5, vertex * 2.0 + 0.25, 0.0, 1.0],
+            );
         }
         assert_lane(&inputs, 0, 4, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -17169,11 +18614,8 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
         let sample = texture.sample_2d(&state, Lane4::splat_f32(0.5), Lane4::splat_f32(0.5));
         assert_eq!(sample[0].to_f32s()[0], 1.75);
         assert_eq!(sample[3].to_f32s()[0], 1.0);
-        let fetch = texture.texel_fetch_2d(
-            Lane4::splat_f32(1.0),
-            Lane4::splat_f32(0.0),
-            Lane4::zero(),
-        );
+        let fetch =
+            texture.texel_fetch_2d(Lane4::splat_f32(1.0), Lane4::splat_f32(0.0), Lane4::zero());
         assert_eq!(fetch[0].to_f32s()[0], 1.0);
         assert_eq!(fetch[3].to_f32s()[0], 1.0);
     }
@@ -17231,17 +18673,24 @@ void main(){ fragColor = vec4(spotLights[0].color * spotLights[0].direction.x, 1
 
         ctx.evict_inactive_fbo_targets(None);
         assert!(ctx.framebuffers.get(&fbo).expect("fbo").target_evicted);
-        assert_eq!(ctx.framebuffers.get(&fbo).expect("fbo").target.byte_size(), 0);
+        assert_eq!(
+            ctx.framebuffers.get(&fbo).expect("fbo").target.byte_size(),
+            0
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
 
         ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
         let bytes = ctx.read_pixels_typed(0, 0, 1, 1, constants::RGBA, constants::FLOAT);
-        let got: [f32; 4] =
-            core::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+        let got: [f32; 4] = core::array::from_fn(|i| {
+            f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        });
         assert_eq!(got, [1.25, 0.5, -0.75, 1.0]);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
-        assert_eq!(ctx.textures.get(&tex).expect("texture").level_bytes(0, 0), 32);
+        assert_eq!(
+            ctx.textures.get(&tex).expect("texture").level_bytes(0, 0),
+            32
+        );
 
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
         ctx.sync_framebuffer(fbo);
@@ -17464,7 +18913,11 @@ void main(){
                 .get(texture)
                 .and_then(|texture| texture.copy_rgba8(0, 0))
                 .expect("color readback");
-            assert_eq!(&bytes[center..center + 4], &want[index], "attachment {index}");
+            assert_eq!(
+                &bytes[center..center + 4],
+                &want[index],
+                "attachment {index}"
+            );
         }
     }
 
@@ -17596,7 +19049,10 @@ void main(){
             None,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_eq!(ctx.textures.get(&texture).expect("texture").byte_size(), 8 * 8 * 4);
+        assert_eq!(
+            ctx.textures.get(&texture).expect("texture").byte_size(),
+            8 * 8 * 4
+        );
 
         assert!(ctx.resize(64, 64).is_err());
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
@@ -17629,7 +19085,12 @@ void main(){
         ctx.programs
             .get(&prog)
             .and_then(|program| program.compiled.as_ref())
-            .and_then(|compiled| compiled.uniforms.iter().find(|uniform| uniform.name == name))
+            .and_then(|compiled| {
+                compiled
+                    .uniforms
+                    .iter()
+                    .find(|uniform| uniform.name == name)
+            })
             .and_then(|uniform| uniform.fs_offset)
             .expect("fs uniform offset") as usize
     }
@@ -17699,7 +19160,11 @@ void main(){
             constants::NEAREST,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_eq!(ctx.memory_used_bytes(), before, "snapshot clamps to the 1x1 source");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            before,
+            "snapshot clamps to the 1x1 source"
+        );
     }
 
     #[test]
@@ -17767,7 +19232,9 @@ void main(){
         );
         covering_triangle(&mut ctx);
         ctx.use_program(prog);
-        let data = [0.25f32, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.75, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let data = [
+            0.25f32, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.75, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ];
         bind_block(&mut ctx, prog, 2, &data);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let off = fs_offset_of(&ctx, prog, "Block.w");
@@ -17795,7 +19262,11 @@ void main(){
         let off = fs_offset_of(&ctx, prog, "Block.v");
         let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
         assert_eq!(&fs[off..off + 3], &[1.0, 2.0, 3.0]);
-        assert_eq!(&fs[off + 4..off + 7], &[4.0, 5.0, 6.0], "v[1] at the padded stride");
+        assert_eq!(
+            &fs[off + 4..off + 7],
+            &[4.0, 5.0, 6.0],
+            "v[1] at the padded stride"
+        );
     }
 
     #[test]
@@ -17810,14 +19281,24 @@ void main(){
         covering_triangle(&mut ctx);
         ctx.use_program(prog);
         // Each std140 matrix column is padded to four floats.
-        let data = [1.0f32, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0, 7.0, 8.0, 9.0, 0.0];
+        let data = [
+            1.0f32, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0, 7.0, 8.0, 9.0, 0.0,
+        ];
         bind_block(&mut ctx, prog, 2, &data);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let off = fs_offset_of(&ctx, prog, "Block.m");
         let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
         assert_eq!(&fs[off..off + 3], &[1.0, 2.0, 3.0]);
-        assert_eq!(&fs[off + 4..off + 7], &[4.0, 5.0, 6.0], "column 1 is padded to 4");
-        assert_eq!(&fs[off + 8..off + 11], &[7.0, 8.0, 9.0], "column 2 is padded to 4");
+        assert_eq!(
+            &fs[off + 4..off + 7],
+            &[4.0, 5.0, 6.0],
+            "column 1 is padded to 4"
+        );
+        assert_eq!(
+            &fs[off + 8..off + 11],
+            &[7.0, 8.0, 9.0],
+            "column 2 is padded to 4"
+        );
     }
 
     #[test]
@@ -17880,7 +19361,10 @@ void main(){
             tex,
             0,
         );
-        assert_eq!(ctx.check_framebuffer_status(constants::FRAMEBUFFER), constants::FRAMEBUFFER_COMPLETE);
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_COMPLETE
+        );
         // Reallocate the attached level to 8x8; the FBO must follow.
         ctx.tex_image_2d(
             constants::TEXTURE_2D,
@@ -17892,12 +19376,18 @@ void main(){
             constants::UNSIGNED_BYTE,
             None,
         );
-        assert_eq!(ctx.check_framebuffer_status(constants::FRAMEBUFFER), constants::FRAMEBUFFER_COMPLETE);
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_COMPLETE
+        );
         ctx.viewport(0, 0, 8, 8);
         ctx.clear_color(1.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         let pixels = ctx.read_pixels(0, 0, 8, 8);
-        let red = pixels.chunks_exact(4).filter(|px| px == &[255, 0, 0, 255]).count();
+        let red = pixels
+            .chunks_exact(4)
+            .filter(|px| px == &[255, 0, 0, 255])
+            .count();
         assert_eq!(red, 64, "the whole 8x8 attachment must render");
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
         assert_eq!(ctx.textures.get(&tex).expect("texture").base_dims(), (8, 8));
@@ -17948,7 +19438,14 @@ void main(){
             "precision mediump float;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}",
         );
         let mut verts = Vec::new();
-        let quad = [(0.0f32, -1.0f32), (1.0, -1.0), (0.0, 1.0), (0.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let quad = [
+            (0.0f32, -1.0f32),
+            (1.0, -1.0),
+            (0.0, 1.0),
+            (0.0, 1.0),
+            (1.0, -1.0),
+            (1.0, 1.0),
+        ];
         for (x, y) in quad {
             verts.extend_from_slice(&x.to_le_bytes());
             verts.extend_from_slice(&y.to_le_bytes());
@@ -17979,7 +19476,10 @@ void main(){
             preserve_drawing_buffer: false,
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
         });
-        assert!(err.is_err(), "4096x4096 RGBA8 + depth is 134 MiB, over the 32 MiB budget");
+        assert!(
+            err.is_err(),
+            "4096x4096 RGBA8 + depth is 134 MiB, over the 32 MiB budget"
+        );
     }
 
     #[test]
@@ -17987,7 +19487,13 @@ void main(){
         let mut ctx = context(GlApi::WebGl2);
         let tex = ctx.create_texture();
         ctx.bind_texture(constants::TEXTURE_CUBE_MAP, tex);
-        ctx.tex_storage_2d(constants::TEXTURE_CUBE_MAP, 12, constants::RGBA8, 2048, 2048);
+        ctx.tex_storage_2d(
+            constants::TEXTURE_CUBE_MAP,
+            12,
+            constants::RGBA8,
+            2048,
+            2048,
+        );
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
     }
 
@@ -18151,7 +19657,11 @@ void main(){
         let loc = ctx.get_uniform_location(prog, "u_tex");
         ctx.uniform1i(loc, 0);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 0, 0, 255], "incomplete samples black");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 0, 0, 255],
+            "incomplete samples black"
+        );
         // Negative control: a complete filter binds the texture and samples red.
         ctx.tex_parameteri(
             constants::TEXTURE_2D,
@@ -18164,12 +19674,15 @@ void main(){
 
     #[test]
     fn alpha_false_drawing_buffer_is_opaque() {
-        let mut opaque =
-            make_context(4, 4, GlApi::WebGl1, false, false, DEFAULT_MAX_MEMORY_BYTES);
+        let mut opaque = make_context(4, 4, GlApi::WebGl1, false, false, DEFAULT_MAX_MEMORY_BYTES);
         let mut alpha = make_context(4, 4, GlApi::WebGl1, false, true, DEFAULT_MAX_MEMORY_BYTES);
         opaque.clear(constants::COLOR_BUFFER_BIT);
         alpha.clear(constants::COLOR_BUFFER_BIT);
-        assert_eq!(opaque.framebuffer_rgba8()[3], 255, "alpha:false clears opaque");
+        assert_eq!(
+            opaque.framebuffer_rgba8()[3],
+            255,
+            "alpha:false clears opaque"
+        );
         assert_eq!(alpha.framebuffer_rgba8()[3], 0, "alpha:true keeps alpha");
         assert_ne!(opaque.framebuffer_rgba8(), alpha.framebuffer_rgba8());
     }
@@ -18221,7 +19734,10 @@ void main(){
             ctx.get_parameter(constants::UNPACK_ALIGNMENT),
             ParameterValue::Int(4)
         );
-        assert_eq!(ctx.get_parameter(constants::PACK_ALIGNMENT), ParameterValue::Int(4));
+        assert_eq!(
+            ctx.get_parameter(constants::PACK_ALIGNMENT),
+            ParameterValue::Int(4)
+        );
     }
 
     #[test]
@@ -18252,7 +19768,11 @@ void main(){
         let before = ctx.memory_used_bytes();
         ctx.draw_arrays(constants::TRIANGLE_STRIP, 0, count as i32);
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
-        assert_eq!(ctx.memory_used_bytes(), before, "rejected draw retains no scratch");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            before,
+            "rejected draw retains no scratch"
+        );
     }
 
     #[test]
@@ -18384,7 +19904,11 @@ void main(){
             .get(&tex)
             .expect("texture")
             .copy_level_rgba8(0, 0, &mut bytes));
-        assert_eq!(&bytes[0..4], &[255, 0, 0, 255], "level row 0 is not the GL bottom row");
+        assert_eq!(
+            &bytes[0..4],
+            &[255, 0, 0, 255],
+            "level row 0 is not the GL bottom row"
+        );
 
         // A second pass samples the texture: v=0.25 is red, v=0.75 is the clear color.
         let sample = link(
@@ -18405,11 +19929,19 @@ void main(){
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.uniform1f(v, 0.25);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255], "v=0.25 must sample red");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [255, 0, 0, 255],
+            "v=0.25 must sample red"
+        );
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.uniform1f(v, 0.75);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 0, 0, 255], "v=0.75 must sample the clear color");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 0, 0, 255],
+            "v=0.75 must sample the clear color"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -18455,7 +19987,11 @@ void main(){
         );
         ctx.bind_sampler(0, sampler);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [0, 0, 0, 255], "sampler object was ignored");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 0, 0, 255],
+            "sampler object was ignored"
+        );
 
         // Negative control: unbinding the sampler object falls back to the texture's filter.
         ctx.bind_sampler(0, 0);
@@ -18474,7 +20010,11 @@ void main(){
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let pixel = ctx.read_pixels(2, 2, 1, 1);
-        assert_eq!(pixel, vec![255, 0, 0, 255], "alpha:false draw left a translucent alpha");
+        assert_eq!(
+            pixel,
+            vec![255, 0, 0, 255],
+            "alpha:false draw left a translucent alpha"
+        );
     }
 
     #[test]
@@ -18713,7 +20253,11 @@ void main(){
             .get(&tex)
             .expect("texture")
             .copy_level_rgba8(0, 0, &mut bytes));
-        assert_eq!(&bytes[0..4], &[255, 0, 0, 255], "sync reverted the copied texel");
+        assert_eq!(
+            &bytes[0..4],
+            &[255, 0, 0, 255],
+            "sync reverted the copied texel"
+        );
         // The scissored clear covered GL y 1..4 and x 1..4, i.e. level row 1, column 1.
         assert_eq!(&bytes[20..24], &[0, 0, 0, 255]);
     }
@@ -18781,7 +20325,12 @@ void main(){
         // Four 512x512 RGBA16F render targets: 2 MiB of texture plus a 4 MiB RGBA32F
         // shadow each. Binding away keeps at most 8 MiB of inactive shadows.
         let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 27 * MIB);
-        let colors = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0]];
+        let colors = [
+            [1.0f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+        ];
         let mut fbos = Vec::new();
         for color in colors {
             let tex = ctx.create_texture();
@@ -18831,18 +20380,34 @@ void main(){
         let probe = ctx.create_texture();
         ctx.bind_texture(constants::TEXTURE_2D, probe);
         ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 2048, 1536);
-        assert_eq!(ctx.get_error(), constants::NO_ERROR, "eviction must free the allocation");
+        assert_eq!(
+            ctx.get_error(),
+            constants::NO_ERROR,
+            "eviction must free the allocation"
+        );
         assert!(ctx.memory_used_bytes() <= ctx.max_memory_bytes);
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
-        let evicted = ctx.framebuffers.values().filter(|fbo| fbo.target_evicted).count();
+        let evicted = ctx
+            .framebuffers
+            .values()
+            .filter(|fbo| fbo.target_evicted)
+            .count();
         assert_eq!(evicted, 4, "every inactive target must be dropped");
-        assert!(ctx.framebuffers.values().all(|fbo| fbo.target.byte_size() == 0));
+        assert!(ctx
+            .framebuffers
+            .values()
+            .all(|fbo| fbo.target.byte_size() == 0));
 
         // Freeing the probe leaves room to rebuild each target from its attachment.
         ctx.delete_texture(probe);
         for (fbo, color) in fbos.iter().zip(colors) {
             ctx.bind_framebuffer(constants::FRAMEBUFFER, *fbo);
-            let want = [color[0] as u8 * 255, color[1] as u8 * 255, color[2] as u8 * 255, 255];
+            let want = [
+                color[0] as u8 * 255,
+                color[1] as u8 * 255,
+                color[2] as u8 * 255,
+                255,
+            ];
             assert_eq!(ctx.read_pixels(0, 0, 1, 1), want.to_vec(), "fbo {fbo}");
             assert_eq!(ctx.read_pixels(511, 511, 1, 1), want.to_vec(), "fbo {fbo}");
             assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -18870,7 +20435,11 @@ void main(){
         // Empty programs must not creep past a cap this small one allocation at a time.
         assert_eq!(ctx.create_program(), 0);
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
-        assert_eq!(ctx.memory_used_bytes(), used, "a refused create drifted the counter");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            used,
+            "a refused create drifted the counter"
+        );
         assert!(ctx.memory_used_bytes() <= ctx.max_memory_bytes);
 
         // The same guard covers every registry, not just programs.
@@ -18895,10 +20464,16 @@ void main(){
         let mut created = 0usize;
         while roomy.create_program() != 0 {
             created += 1;
-            assert!(roomy.memory_used_bytes() <= roomy.max_memory_bytes, "passed the cap");
+            assert!(
+                roomy.memory_used_bytes() <= roomy.max_memory_bytes,
+                "passed the cap"
+            );
         }
         assert_eq!(roomy.get_error(), constants::OUT_OF_MEMORY);
-        assert!(created < MAX_LIVE_OBJECTS, "created {created} empty programs inside the cap");
+        assert!(
+            created < MAX_LIVE_OBJECTS,
+            "created {created} empty programs inside the cap"
+        );
         assert_eq!(roomy.memory_used_bytes(), scan_memory(&roomy));
     }
 
@@ -18910,8 +20485,17 @@ void main(){
         let before = ctx.memory_used_bytes();
         ctx.bind_attrib_location(prog, 0, &oversized);
         assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
-        assert!(ctx.programs.get(&prog).expect("program").bound_attribs.is_empty());
-        assert_eq!(ctx.memory_used_bytes(), before, "a rejected name was charged");
+        assert!(ctx
+            .programs
+            .get(&prog)
+            .expect("program")
+            .bound_attribs
+            .is_empty());
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            before,
+            "a rejected name was charged"
+        );
 
         // The longest legal identifier still has to fit the remaining budget.
         let roomy = make_context(1, 1, GlApi::WebGl1, false, false, DEFAULT_MAX_MEMORY_BYTES);
@@ -18925,13 +20509,30 @@ void main(){
         let longest = "a".repeat(MAX_PROGRAM_IDENTIFIER_BYTES);
         tight.bind_attrib_location(prog, 0, &longest);
         assert_eq!(tight.get_error(), constants::OUT_OF_MEMORY);
-        assert!(tight.programs.get(&prog).expect("program").bound_attribs.is_empty());
-        assert_eq!(tight.memory_used_bytes(), used, "a refused bind drifted the counter");
+        assert!(tight
+            .programs
+            .get(&prog)
+            .expect("program")
+            .bound_attribs
+            .is_empty());
+        assert_eq!(
+            tight.memory_used_bytes(),
+            used,
+            "a refused bind drifted the counter"
+        );
 
         // Negative control: a short name inside the headroom binds and stays inside the cap.
         tight.bind_attrib_location(prog, 0, "a_pos");
         assert_eq!(tight.get_error(), constants::NO_ERROR);
-        assert_eq!(tight.programs.get(&prog).expect("program").bound_attribs.len(), 1);
+        assert_eq!(
+            tight
+                .programs
+                .get(&prog)
+                .expect("program")
+                .bound_attribs
+                .len(),
+            1
+        );
         assert!(tight.memory_used_bytes() <= tight.max_memory_bytes);
         assert_eq!(tight.memory_used_bytes(), scan_memory(&tight));
     }
@@ -18968,7 +20569,11 @@ void main(){
         let fs = tight.create_shader(constants::FRAGMENT_SHADER);
         tight.shader_source(fs, &src);
         assert!(tight.compile_shader(fs));
-        assert_eq!(tight.memory_used_bytes(), used, "the tight context compiled differently");
+        assert_eq!(
+            tight.memory_used_bytes(),
+            used,
+            "the tight context compiled differently"
+        );
         let prog = tight.create_program();
         tight.attach_shader(prog, vs);
         tight.attach_shader(prog, fs);
@@ -18988,7 +20593,11 @@ void main(){
         let prog = fits.create_program();
         fits.attach_shader(prog, vs);
         fits.attach_shader(prog, fs);
-        assert!(fits.link_program(prog), "log {:?}", fits.get_program_info_log(prog));
+        assert!(
+            fits.link_program(prog),
+            "log {:?}",
+            fits.get_program_info_log(prog)
+        );
         assert_eq!(fits.get_error(), constants::NO_ERROR);
         assert_eq!(fits.memory_used_bytes(), linked);
         assert!(fits.memory_used_bytes() <= fits.max_memory_bytes);
@@ -19030,7 +20639,10 @@ void main(){
         );
         assert!(ctx.compile_shader(vs));
         let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
-        ctx.shader_source(fs, "precision mediump float;\nvoid main(){gl_FragColor=vec4(1.0);}");
+        ctx.shader_source(
+            fs,
+            "precision mediump float;\nvoid main(){gl_FragColor=vec4(1.0);}",
+        );
         assert!(ctx.compile_shader(fs));
         let prog = ctx.create_program();
         ctx.attach_shader(prog, vs);
@@ -19069,13 +20681,21 @@ void main(){
         // WebGL flags an attached shader for deletion instead of dropping it under the program.
         ctx.delete_shader(vs);
         ctx.delete_shader(fs);
-        assert_eq!(ctx.shaders.len(), 2, "a deleted attached shader must survive");
+        assert_eq!(
+            ctx.shaders.len(),
+            2,
+            "a deleted attached shader must survive"
+        );
         assert!(ctx.link_program(prog), "{}", ctx.get_program_info_log(prog));
         assert_eq!(ctx.shaders.len(), 2, "the link dropped a flagged shader");
         // Deleting the last referencing program reaps both flagged shaders.
         ctx.delete_program(prog);
         assert!(ctx.shaders.is_empty(), "flagged shaders leaked");
-        assert_eq!(ctx.memory_used_bytes(), baseline, "flagged shaders leaked bytes");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            baseline,
+            "flagged shaders leaked bytes"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
 
         // Negative control: a shader that was never deleted outlives the program.
@@ -19090,7 +20710,11 @@ void main(){
         ctx.attach_shader(prog, fs);
         assert!(ctx.link_program(prog));
         ctx.delete_program(prog);
-        assert_eq!(ctx.shaders.len(), 2, "an undeleted shader must outlive its program");
+        assert_eq!(
+            ctx.shaders.len(),
+            2,
+            "an undeleted shader must outlive its program"
+        );
         ctx.delete_shader(vs);
         ctx.delete_shader(fs);
         assert_eq!(ctx.memory_used_bytes(), baseline);
@@ -19115,8 +20739,14 @@ void main(){
         }
         // WebGL keeps a deleted program installed while it is the current one.
         ctx.delete_program(prog);
-        assert!(ctx.programs.contains_key(&prog), "the current program was reaped early");
-        assert_eq!(ctx.get_parameter(constants::CURRENT_PROGRAM), ParameterValue::Int(prog as i32));
+        assert!(
+            ctx.programs.contains_key(&prog),
+            "the current program was reaped early"
+        );
+        assert_eq!(
+            ctx.get_parameter(constants::CURRENT_PROGRAM),
+            ParameterValue::Int(prog as i32)
+        );
 
         // Draws, uniforms and state queries still work through the deleted program.
         let tint = ctx.get_uniform_location(prog, "u_tint");
@@ -19126,7 +20756,11 @@ void main(){
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_eq!(center_pixel(&mut ctx), [0, 255, 0, 255], "the deleted program stopped drawing");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [0, 255, 0, 255],
+            "the deleted program stopped drawing"
+        );
 
         // Binding it again is allowed; only a bind to a deleted non-current program is an error.
         ctx.use_program(prog);
@@ -19134,9 +20768,16 @@ void main(){
 
         // Unbinding reaps the program and both shaders that were deleted under it.
         ctx.use_program(0);
-        assert!(!ctx.programs.contains_key(&prog), "the deferred program leaked");
+        assert!(
+            !ctx.programs.contains_key(&prog),
+            "the deferred program leaked"
+        );
         assert!(ctx.shaders.is_empty(), "the deleted shaders leaked");
-        assert_eq!(ctx.memory_used_bytes(), baseline, "deferred delete leaked bytes");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            baseline,
+            "deferred delete leaked bytes"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
 
         // A deleted program that is not current is reaped immediately.
@@ -19148,13 +20789,20 @@ void main(){
         );
         let shaders = ctx.programs.get(&other).expect("program").attached.clone();
         ctx.delete_program(other);
-        assert!(!ctx.programs.contains_key(&other), "a non-current program survived its delete");
+        assert!(
+            !ctx.programs.contains_key(&other),
+            "a non-current program survived its delete"
+        );
         ctx.use_program(other);
         assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
         for shader in shaders {
             ctx.delete_shader(shader);
         }
-        assert_eq!(ctx.memory_used_bytes(), baseline, "the immediate delete leaked bytes");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            baseline,
+            "the immediate delete leaked bytes"
+        );
     }
 
     #[test]
@@ -19175,8 +20823,14 @@ void main(){
         ctx.attach_shader(prog, fs);
         assert!(ctx.link_program(prog), "{}", ctx.get_program_info_log(prog));
         // The first link consumed the raw IR instead of cloning it.
-        assert!(ctx.shaders.get(&vs).expect("vs").raw.is_none(), "link cloned the vertex IR");
-        assert!(ctx.shaders.get(&fs).expect("fs").raw.is_none(), "link cloned the fragment IR");
+        assert!(
+            ctx.shaders.get(&vs).expect("vs").raw.is_none(),
+            "link cloned the vertex IR"
+        );
+        assert!(
+            ctx.shaders.get(&fs).expect("fs").raw.is_none(),
+            "link cloned the fragment IR"
+        );
         let after_first_link = ctx.memory_used_bytes();
         assert!(after_first_link > 0);
 
@@ -19190,13 +20844,24 @@ void main(){
 
         // A second link re-parses the packed source and keeps the same memory footprint.
         assert!(ctx.link_program(prog), "{}", ctx.get_program_info_log(prog));
-        assert!(ctx.shaders.get(&vs).expect("vs").raw.is_none(), "relink retained vertex IR");
-        assert_eq!(ctx.memory_used_bytes(), after_first_draw, "relink changed the footprint");
+        assert!(
+            ctx.shaders.get(&vs).expect("vs").raw.is_none(),
+            "relink retained vertex IR"
+        );
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            after_first_draw,
+            "relink changed the footprint"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
         ctx.use_program(prog);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255], "relink changed the render");
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [255, 0, 0, 255],
+            "relink changed the render"
+        );
     }
 
     #[test]
@@ -19205,16 +20870,39 @@ void main(){
         let baseline = ctx.memory_used_bytes();
         let shader = ctx.create_shader(constants::FRAGMENT_SHADER);
         let source = realistic_fragment(0);
-        assert!(source.len() > 2048, "test source is only {} B", source.len());
+        assert!(
+            source.len() > 2048,
+            "test source is only {} B",
+            source.len()
+        );
         ctx.shader_source(shader, &source);
-        assert_eq!(ctx.get_shader_source(shader).as_deref(), Some(source.as_str()));
-        let packed = ctx.shaders.get(&shader).expect("shader").source.heap_bytes();
-        assert!(packed * 2 < source.len(), "{packed} B retained for {} B", source.len());
+        assert_eq!(
+            ctx.get_shader_source(shader).as_deref(),
+            Some(source.as_str())
+        );
+        let packed = ctx
+            .shaders
+            .get(&shader)
+            .expect("shader")
+            .source
+            .heap_bytes();
+        assert!(
+            packed * 2 < source.len(),
+            "{packed} B retained for {} B",
+            source.len()
+        );
         assert!(ctx.memory_used_bytes() - baseline <= packed + size_of::<ShaderObject>());
         // The source survives a compile, which only reads the packed form.
         assert!(ctx.compile_shader(shader));
-        assert_eq!(ctx.get_shader_source(shader).as_deref(), Some(source.as_str()));
-        assert_eq!(ctx.get_shader_source(0), None, "unknown shader returned a source");
+        assert_eq!(
+            ctx.get_shader_source(shader).as_deref(),
+            Some(source.as_str())
+        );
+        assert_eq!(
+            ctx.get_shader_source(0),
+            None,
+            "unknown shader returned a source"
+        );
     }
 
     /// A Three.js-shaped fragment shader: long, indented, and highly repetitive.
@@ -19242,11 +20930,11 @@ void main(){
                  }}\n"
             ));
         }
-        src.push_str(
-            "void main() {\n    vec2 uv = v_uv;\n    vec3 color = vec3(0.0);\n",
-        );
+        src.push_str("void main() {\n    vec2 uv = v_uv;\n    vec3 color = vec3(0.0);\n");
         for index in 0..5 {
-            src.push_str(&format!("    color += layer_{index}(uv) * u_layer_{index}.rgb;\n"));
+            src.push_str(&format!(
+                "    color += layer_{index}(uv) * u_layer_{index}.rgb;\n"
+            ));
         }
         src.push_str(&format!(
             "    color *= u_tint.rgb * {layer}.0;\n    gl_FragColor = vec4(color, 1.0);\n}}\n"
@@ -19283,8 +20971,16 @@ void main(){
                 shaders.push(shader);
             }
         }
-        assert_eq!(ctx.shaders.len(), shaders.len(), "flagged shaders were reaped early");
-        assert_eq!(ctx.memory_used_bytes() - baseline, linked, "flagging changed the footprint");
+        assert_eq!(
+            ctx.shaders.len(),
+            shaders.len(),
+            "flagged shaders were reaped early"
+        );
+        assert_eq!(
+            ctx.memory_used_bytes() - baseline,
+            linked,
+            "flagging changed the footprint"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
 
         // Deleting the programs reaps every flagged shader and returns to the baseline.
@@ -19318,7 +21014,11 @@ void main(){
         let mut ctx = make_context(4, 4, GlApi::WebGl2, false, false, DEFAULT_MAX_MEMORY_BYTES);
         // The WebGL 2 shape: `drawbuffer` is a draw-buffer slot, not an attachment enum.
         ctx.clear_bufferfv(constants::COLOR, 0, &[1.0, 0.0, 0.0, 0.25]);
-        assert_eq!(ctx.framebuffer_rgba8()[3], 255, "zero-copy plane kept the requested alpha");
+        assert_eq!(
+            ctx.framebuffer_rgba8()[3],
+            255,
+            "zero-copy plane kept the requested alpha"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![255, 0, 0, 255]);
 
         // Negative controls: `alpha: true` keeps 0.25, and an FBO keeps it in both modes.
@@ -19403,7 +21103,11 @@ void main(){
         ctx.clear_color(0.0, 1.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         assert_eq!(&ctx.read_pixels(0, 0, 4, 4)[0..4], &[0, 255, 0, 255]);
-        assert_eq!(&ctx.read_pixels(4, 4, 1, 1)[0..4], &[0, 255, 0, 255], "grown region");
+        assert_eq!(
+            &ctx.read_pixels(4, 4, 1, 1)[0..4],
+            &[0, 255, 0, 255],
+            "grown region"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
         // A depth-only FBO follows its renderbuffer too.
@@ -19429,7 +21133,10 @@ void main(){
         ctx.bind_renderbuffer(constants::RENDERBUFFER, spare);
         ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::RGBA8, 16, 16);
         assert_eq!(ctx.framebuffers.get(&fbo).expect("fbo").target.width, 8);
-        assert_eq!(ctx.framebuffers.get(&depth_fbo).expect("fbo").target.width, 8);
+        assert_eq!(
+            ctx.framebuffers.get(&depth_fbo).expect("fbo").target.width,
+            8
+        );
     }
 
     #[test]
@@ -19529,7 +21236,11 @@ void main(){
             constants::FRAMEBUFFER_COMPLETE
         );
         let target = &ctx.framebuffers.get(&fbo).expect("fbo").target;
-        assert_eq!((target.width, target.height), (31, 31), "level 1 dims, not base >> level");
+        assert_eq!(
+            (target.width, target.height),
+            (31, 31),
+            "level 1 dims, not base >> level"
+        );
         assert_eq!(
             ctx.memory_used_bytes(),
             uploaded + size_of::<FramebufferObject>() + 31 * 31 * 4
@@ -19542,7 +21253,9 @@ void main(){
         let pixels = ctx.read_pixels(0, 0, 31, 31);
         assert_eq!(pixels.len(), 31 * 31 * 4);
         assert!(
-            pixels.chunks_exact(4).all(|pixel| pixel == [0, 0, 255, 255]),
+            pixels
+                .chunks_exact(4)
+                .all(|pixel| pixel == [0, 0, 255, 255]),
             "every one of the 961 pixels must be cleared"
         );
         // The writeback replaced level 1 at its own size, so the counter did not move.
@@ -19556,7 +21269,11 @@ void main(){
         ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
         ctx.delete_framebuffer(fbo);
         ctx.delete_texture(tex);
-        assert_eq!(ctx.memory_used_bytes(), baseline, "counter did not return to baseline");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            baseline,
+            "counter did not return to baseline"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
     }
 
@@ -19599,7 +21316,10 @@ void main(){
         assert!(!ctx.compile_shader(shader));
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
         assert!(ctx.memory_used_bytes() <= budget, "counter passed the cap");
-        assert!(ctx.get_shader_info_log(shader).is_empty(), "the OOM path retained a log");
+        assert!(
+            ctx.get_shader_info_log(shader).is_empty(),
+            "the OOM path retained a log"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
         ctx.delete_shader(shader);
         ctx.delete_buffer(filler);
@@ -19623,10 +21343,19 @@ void main(){
         let baseline = roomy.memory_used_bytes();
         let shader = roomy.create_shader(constants::FRAGMENT_SHADER);
         roomy.shader_source(shader, &src);
-        assert!(roomy.compile_shader(shader), "log: {}", roomy.get_shader_info_log(shader));
+        assert!(
+            roomy.compile_shader(shader),
+            "log: {}",
+            roomy.get_shader_info_log(shader)
+        );
         let charge = roomy.memory_used_bytes() - baseline;
         // The reflection descriptors are charged on top of the packed source, not just the ops.
-        let packed = roomy.shaders.get(&shader).expect("shader").source.heap_bytes();
+        let packed = roomy
+            .shaders
+            .get(&shader)
+            .expect("shader")
+            .source
+            .heap_bytes();
         assert!(
             charge >= packed + count * size_of::<UniformDesc>(),
             "charge {charge} does not cover {packed} bytes of source and {count} uniforms"
@@ -19634,16 +21363,21 @@ void main(){
         assert_eq!(roomy.memory_used_bytes(), scan_memory(&roomy));
 
         // A budget one byte short of that charge rejects the compile and keeps no raw IR.
-        let mut tight =
-            make_context(4, 4, GlApi::WebGl1, false, false, baseline + charge - 1);
+        let mut tight = make_context(4, 4, GlApi::WebGl1, false, false, baseline + charge - 1);
         let shader = tight.create_shader(constants::FRAGMENT_SHADER);
         tight.shader_source(shader, &src);
         assert_eq!(tight.get_error(), constants::NO_ERROR);
         assert!(!tight.compile_shader(shader));
         assert_eq!(tight.get_error(), constants::OUT_OF_MEMORY);
         assert!(!tight.get_shader_compiled(shader));
-        assert!(tight.shaders.get(&shader).expect("shader").raw.is_none(), "raw IR retained");
-        assert!(!tight.get_shader_info_log(shader).is_empty(), "missing error log");
+        assert!(
+            tight.shaders.get(&shader).expect("shader").raw.is_none(),
+            "raw IR retained"
+        );
+        assert!(
+            !tight.get_shader_info_log(shader).is_empty(),
+            "missing error log"
+        );
         assert!(tight.memory_used_bytes() <= tight.max_memory_bytes);
         assert_eq!(tight.memory_used_bytes(), scan_memory(&tight));
 
@@ -19677,7 +21411,10 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLE_STRIP, 0, count as i32);
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
         // The rejected draw's scratch was dropped, which only a replaced `Rasterizer` can show.
-        assert!(!ctx.rasterizer.last_draw_oom(), "rejected draw kept its scratch");
+        assert!(
+            !ctx.rasterizer.last_draw_oom(),
+            "rejected draw kept its scratch"
+        );
         // The scratch was released, so the same oversized draw is still rejected rather than
         // accepted against the unlimited cap a bare `Rasterizer::new()` would leave behind.
         ctx.draw_arrays(constants::TRIANGLE_STRIP, 0, count as i32);
@@ -19782,7 +21519,10 @@ void main(){
         ctx.max_memory_bytes = 46_000 * GlContext::clip_bytes_per_vert(2);
         let chunk = ctx.draw_chunk_verts();
         assert_eq!(chunk, 46_000);
-        assert!(vertices > chunk, "the whole draw fits one chunk, so chunking is untested");
+        assert!(
+            vertices > chunk,
+            "the whole draw fits one chunk, so chunking is untested"
+        );
         assert!(vertices * size_of::<ClipVertex>() > budget);
 
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
@@ -19790,7 +21530,10 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLES, 0, vertices as i32);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let chunked = ctx.read_pixels(0, 0, 64, 64);
-        assert!(chunked.chunks_exact(4).any(|pixel| pixel[2] > 0), "nothing rendered");
+        assert!(
+            chunked.chunks_exact(4).any(|pixel| pixel[2] > 0),
+            "nothing rendered"
+        );
 
         // The same triangles in manual 3,000-triangle slices: chunk boundaries must not show.
         ctx.clear(constants::COLOR_BUFFER_BIT);
@@ -19808,7 +21551,12 @@ void main(){
         );
 
         ctx.clear(constants::COLOR_BUFFER_BIT);
-        ctx.draw_elements(constants::TRIANGLES, vertices as i32, constants::UNSIGNED_INT, 0);
+        ctx.draw_elements(
+            constants::TRIANGLES,
+            vertices as i32,
+            constants::UNSIGNED_INT,
+            0,
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         assert_pixels_eq(
             &ctx.read_pixels(0, 0, 64, 64),
@@ -19820,7 +21568,12 @@ void main(){
         let mut first = 0;
         while first < vertices {
             let len = (vertices - first).min(9_000);
-            ctx.draw_elements(constants::TRIANGLES, len as i32, constants::UNSIGNED_INT, first * 4);
+            ctx.draw_elements(
+                constants::TRIANGLES,
+                len as i32,
+                constants::UNSIGNED_INT,
+                first * 4,
+            );
             first += len;
         }
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -19887,7 +21640,10 @@ void main(){
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let instanced = ctx.read_pixels(0, 0, 64, 64);
-        assert!(instanced.chunks_exact(4).any(|pixel| pixel[2] > 0), "no instance rendered");
+        assert!(
+            instanced.chunks_exact(4).any(|pixel| pixel[2] > 0),
+            "no instance rendered"
+        );
 
         ctx.clear(constants::COLOR_BUFFER_BIT);
         for instance in 0..instances as usize {
@@ -19940,7 +21696,11 @@ void main(){
         // The same triangles emitted explicitly: winding must not depend on chunking.
         let mut triangles = Vec::new();
         for i in 0..strip - 2 {
-            let (a, b, c) = if i % 2 == 0 { (i, i + 1, i + 2) } else { (i + 1, i, i + 2) };
+            let (a, b, c) = if i % 2 == 0 {
+                (i, i + 1, i + 2)
+            } else {
+                (i + 1, i, i + 2)
+            };
             push_xy(&mut triangles, &[points[a], points[b], points[c]]);
         }
         let tri_buffer = ctx.create_buffer();
@@ -19961,10 +21721,20 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLE_STRIP, 0, strip as i32);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let chunked = ctx.read_pixels(0, 0, 64, 64);
-        assert!(chunked.chunks_exact(4).any(|pixel| pixel[0] > 200), "the strip rendered nothing");
-        let top_red = chunked[..64 * 8 * 4].chunks_exact(4).any(|pixel| pixel[0] > 200);
-        let bottom_red = chunked[64 * 56 * 4..].chunks_exact(4).any(|pixel| pixel[0] > 200);
-        assert!(top_red && bottom_red, "a chunk boundary left one half of the strip unpainted");
+        assert!(
+            chunked.chunks_exact(4).any(|pixel| pixel[0] > 200),
+            "the strip rendered nothing"
+        );
+        let top_red = chunked[..64 * 8 * 4]
+            .chunks_exact(4)
+            .any(|pixel| pixel[0] > 200);
+        let bottom_red = chunked[64 * 56 * 4..]
+            .chunks_exact(4)
+            .any(|pixel| pixel[0] > 200);
+        assert!(
+            top_red && bottom_red,
+            "a chunk boundary left one half of the strip unpainted"
+        );
 
         // The same triangles emitted explicitly: winding must not depend on chunking.
         ctx.bind_buffer(constants::ARRAY_BUFFER, tri_buffer);
@@ -20058,7 +21828,8 @@ void main(){
         let frame = |ctx: &mut GlContext| {
             ctx.clear(constants::COLOR_BUFFER_BIT);
             ctx.draw_arrays(constants::TRIANGLES, 0, vertices);
-        };        for _ in 0..2 {
+        };
+        for _ in 0..2 {
             frame(&mut ctx);
         }
         let before = ctx.rasterizer.raster_passes;
@@ -20081,7 +21852,10 @@ void main(){
         ctx.clear(constants::COLOR_BUFFER_BIT);
         assert!(ctx.take_dirty());
         ctx.end_frame();
-        assert!(!ctx.take_dirty(), "end_frame re-dirtied an already-presented buffer");
+        assert!(
+            !ctx.take_dirty(),
+            "end_frame re-dirtied an already-presented buffer"
+        );
         // A draw after the present re-arms the gate.
         ctx.clear(constants::COLOR_BUFFER_BIT);
         assert!(ctx.take_dirty());
@@ -20137,7 +21911,11 @@ void main(){
     #[test]
     fn shader_precision_format_answers_float_and_int_limits() {
         let mut ctx = context(GlApi::WebGl2);
-        for precision in [constants::LOW_FLOAT, constants::MEDIUM_FLOAT, constants::HIGH_FLOAT] {
+        for precision in [
+            constants::LOW_FLOAT,
+            constants::MEDIUM_FLOAT,
+            constants::HIGH_FLOAT,
+        ] {
             assert_eq!(
                 ctx.get_shader_precision_format(constants::FRAGMENT_SHADER, precision),
                 Some((127, 127, 23))
@@ -20147,7 +21925,11 @@ void main(){
                 Some((127, 127, 23))
             );
         }
-        for precision in [constants::LOW_INT, constants::MEDIUM_INT, constants::HIGH_INT] {
+        for precision in [
+            constants::LOW_INT,
+            constants::MEDIUM_INT,
+            constants::HIGH_INT,
+        ] {
             assert_eq!(
                 ctx.get_shader_precision_format(constants::FRAGMENT_SHADER, precision),
                 Some((31, 30, 0))
@@ -20155,7 +21937,10 @@ void main(){
         }
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         // Negative controls: an unknown precision or shader type is `INVALID_ENUM`.
-        assert_eq!(ctx.get_shader_precision_format(constants::VERTEX_SHADER, 0x1234), None);
+        assert_eq!(
+            ctx.get_shader_precision_format(constants::VERTEX_SHADER, 0x1234),
+            None
+        );
         assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
         assert_eq!(
             ctx.get_shader_precision_format(constants::TEXTURE_2D, constants::HIGH_FLOAT),
@@ -20324,7 +22109,11 @@ void main(){
             &[200],
         );
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
-        assert_eq!(ctx.memory_used_bytes(), packed, "a refused promotion must not charge");
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            packed,
+            "a refused promotion must not charge"
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
         // The level keeps its packed one-byte storage, so the write left it untouched.
         let texture = ctx.textures.get(&tex).expect("texture");
@@ -20350,15 +22139,28 @@ void main(){
         assert!(n >= 0);
         ctx.uniform1f(n, 1.0);
         let program = ctx.programs.get(&prog).expect("program");
-        assert!(!program.vs_setup_stable, "the draw stream rewrites a uniform register");
+        assert!(
+            !program.vs_setup_stable,
+            "the draw stream rewrites a uniform register"
+        );
         let compiled = program.compiled.as_ref().expect("compiled");
-        assert!(compiled.vs.ops.is_empty(), "link must fold the wide stream into fast_ops");
-        assert!(compiled.vs.fast_ops.is_some(), "link must fold the wide stream into fast_ops");
+        assert!(
+            compiled.vs.ops.is_empty(),
+            "link must fold the wide stream into fast_ops"
+        );
+        assert!(
+            compiled.vs.fast_ops.is_some(),
+            "link must fold the wide stream into fast_ops"
+        );
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let first = center_pixel(&mut ctx);
-        assert_eq!(first[1..], [0, 0, 255], "n = 2.0 leaves only the red channel");
+        assert_eq!(
+            first[1..],
+            [0, 0, 255],
+            "n = 2.0 leaves only the red channel"
+        );
         assert!(first[0] > 0, "n = 2.0 must reach the varying");
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
@@ -20421,7 +22223,9 @@ void main(){
             2,
             constants::RGBA,
             constants::UNSIGNED_BYTE,
-            Some(&[64, 128, 192, 255, 64, 128, 192, 255, 64, 128, 192, 255, 64, 128, 192, 255]),
+            Some(&[
+                64, 128, 192, 255, 64, 128, 192, 255, 64, 128, 192, 255, 64, 128, 192, 255,
+            ]),
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let fbo = ctx.create_framebuffer();
@@ -20487,10 +22291,22 @@ void main(){
         ctx.sync_framebuffer(fbo);
 
         let mut layer = vec![0u8; 2 * 2 * 4];
-        assert!(ctx.textures.get(&tex).unwrap().copy_layer_rgba8_flipped(0, 1, &mut layer));
-        assert_eq!(&layer[0..4], &[255, 0, 0, 255], "layer 1 receives the clear");
+        assert!(ctx
+            .textures
+            .get(&tex)
+            .unwrap()
+            .copy_layer_rgba8_flipped(0, 1, &mut layer));
+        assert_eq!(
+            &layer[0..4],
+            &[255, 0, 0, 255],
+            "layer 1 receives the clear"
+        );
         let mut layer0 = vec![0u8; 2 * 2 * 4];
-        assert!(ctx.textures.get(&tex).unwrap().copy_layer_rgba8_flipped(0, 0, &mut layer0));
+        assert!(ctx
+            .textures
+            .get(&tex)
+            .unwrap()
+            .copy_layer_rgba8_flipped(0, 0, &mut layer0));
         assert_eq!(&layer0[0..4], &[0, 0, 0, 0], "layer 0 stays untouched");
 
         // An out-of-range layer is INVALID_VALUE.
@@ -20602,8 +22418,19 @@ void main(){
             constants::NEAREST,
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        let depth = ctx.framebuffers.get(&dst_fbo).unwrap().target.depth.as_ref().unwrap();
-        assert!(close(depth[0], 0.25), "depth blit copies the source depth: {}", depth[0]);
+        let depth = ctx
+            .framebuffers
+            .get(&dst_fbo)
+            .unwrap()
+            .target
+            .depth
+            .as_ref()
+            .unwrap();
+        assert!(
+            close(depth[0], 0.25),
+            "depth blit copies the source depth: {}",
+            depth[0]
+        );
 
         // GLES 3.0 rejects a depth blit with LINEAR filtering.
         ctx.blit_framebuffer(
@@ -20642,7 +22469,10 @@ void main(){
     #[test]
     fn multisample_renderbuffer_storage_validates_samples_and_reports_them() {
         let mut ctx = context(GlApi::WebGl2);
-        assert_eq!(ctx.get_parameter(constants::MAX_SAMPLES), ParameterValue::Int(4));
+        assert_eq!(
+            ctx.get_parameter(constants::MAX_SAMPLES),
+            ParameterValue::Int(4)
+        );
         let rb = ctx.create_renderbuffer();
         ctx.bind_renderbuffer(constants::RENDERBUFFER, rb);
         ctx.renderbuffer_storage_multisample(constants::RENDERBUFFER, 4, constants::RGBA8, 4, 4);
@@ -20700,10 +22530,16 @@ void main(){
             &mut inputs,
         );
         let lanes: Vec<f32> = (0..4).map(|c| inputs[c].to_array()[0]).collect();
-        assert!(close(lanes[0], 1.0), "signed x=511 normalizes to 1: {lanes:?}");
+        assert!(
+            close(lanes[0], 1.0),
+            "signed x=511 normalizes to 1: {lanes:?}"
+        );
         assert!(close(lanes[1], 0.0), "y is zero: {lanes:?}");
         assert!(close(lanes[2], 0.0), "z is zero: {lanes:?}");
-        assert!(close(lanes[3], 1.0), "signed w=1 normalizes to 1: {lanes:?}");
+        assert!(
+            close(lanes[3], 1.0),
+            "signed w=1 normalizes to 1: {lanes:?}"
+        );
     }
 
     #[test]
@@ -20715,10 +22551,17 @@ void main(){
         ctx.force_context_loss();
         assert!(ctx.is_context_lost());
         assert_eq!(ctx.get_error(), constants::CONTEXT_LOST_WEBGL);
-        assert!(ctx.read_pixels(0, 0, 1, 1).is_empty(), "a lost context reads nothing");
+        assert!(
+            ctx.read_pixels(0, 0, 1, 1).is_empty(),
+            "a lost context reads nothing"
+        );
         ctx.clear_color(1.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
-        assert_eq!(&ctx.framebuffer_rgba8()[0..4], &before[..], "clear is a no-op");
+        assert_eq!(
+            &ctx.framebuffer_rgba8()[0..4],
+            &before[..],
+            "clear is a no-op"
+        );
         assert_eq!(
             ctx.get_parameter(constants::MAX_TEXTURE_SIZE),
             ParameterValue::Unsupported
@@ -20746,7 +22589,9 @@ void main(){
                 2,
                 constants::RGBA,
                 constants::UNSIGNED_BYTE,
-                Some(&[255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]),
+                Some(&[
+                    255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                ]),
             );
             ctx.tex_image_2d(
                 target,
@@ -20784,7 +22629,11 @@ void main(){
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let pixel = center_pixel(&mut ctx);
-        assert_eq!(&pixel[0..3], &[0, 255, 0], "textureCubeLodEXT must sample level 1");
+        assert_eq!(
+            &pixel[0..3],
+            &[0, 255, 0],
+            "textureCubeLodEXT must sample level 1"
+        );
     }
 
     /// Binds a red 2D texture and an array/3D texture to unit 0, then returns the sampled
@@ -21061,8 +22910,14 @@ void main(){
              void main(){fragColor=vec4(1.0);}",
         );
         // Declaration order is the block index, as `getUniformBlockIndex` reports it.
-        assert_eq!(ctx.get_active_uniform_block_name(prog, 0).as_deref(), Some("Camera"));
-        assert_eq!(ctx.get_active_uniform_block_name(prog, 1).as_deref(), Some("Light"));
+        assert_eq!(
+            ctx.get_active_uniform_block_name(prog, 0).as_deref(),
+            Some("Camera")
+        );
+        assert_eq!(
+            ctx.get_active_uniform_block_name(prog, 1).as_deref(),
+            Some("Light")
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
         assert_eq!(ctx.get_active_uniform_block_name(prog, 2), None);
@@ -21090,21 +22945,46 @@ void main(){
 
         // Every `VERTEX_ATTRIB_ARRAY_*` pname plus the generic value reads the bound VAO.
         let cases = [
-            (constants::VERTEX_ATTRIB_ARRAY_ENABLED, ParameterValue::Bool(true)),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_ENABLED,
+                ParameterValue::Bool(true),
+            ),
             (constants::VERTEX_ATTRIB_ARRAY_SIZE, ParameterValue::Int(3)),
-            (constants::VERTEX_ATTRIB_ARRAY_STRIDE, ParameterValue::Int(24)),
-            (constants::VERTEX_ATTRIB_ARRAY_TYPE, ParameterValue::Int(constants::FLOAT as i32)),
-            (constants::VERTEX_ATTRIB_ARRAY_NORMALIZED, ParameterValue::Bool(true)),
-            (constants::VERTEX_ATTRIB_ARRAY_INTEGER, ParameterValue::Bool(false)),
-            (constants::VERTEX_ATTRIB_ARRAY_DIVISOR, ParameterValue::Int(2)),
-            (constants::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, ParameterValue::Int(vbo as i32)),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_STRIDE,
+                ParameterValue::Int(24),
+            ),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_TYPE,
+                ParameterValue::Int(constants::FLOAT as i32),
+            ),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_NORMALIZED,
+                ParameterValue::Bool(true),
+            ),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_INTEGER,
+                ParameterValue::Bool(false),
+            ),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_DIVISOR,
+                ParameterValue::Int(2),
+            ),
+            (
+                constants::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,
+                ParameterValue::Int(vbo as i32),
+            ),
             (
                 constants::CURRENT_VERTEX_ATTRIB,
                 ParameterValue::Floats(vec![1.0, 2.0, 3.0, 4.0]),
             ),
         ];
         for (pname, expected) in cases {
-            assert_eq!(ctx.get_vertex_attrib(0, pname), Some(expected), "pname {pname:#x}");
+            assert_eq!(
+                ctx.get_vertex_attrib(0, pname),
+                Some(expected),
+                "pname {pname:#x}"
+            );
         }
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
@@ -21130,7 +23010,10 @@ void main(){
         );
 
         let last = MAX_VERTEX_ATTRIBS as u32;
-        assert_eq!(ctx.get_vertex_attrib(last, constants::VERTEX_ATTRIB_ARRAY_SIZE), None);
+        assert_eq!(
+            ctx.get_vertex_attrib(last, constants::VERTEX_ATTRIB_ARRAY_SIZE),
+            None
+        );
         assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
         assert_eq!(ctx.get_vertex_attrib(0, constants::CULL_FACE), None);
         assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
@@ -21142,14 +23025,23 @@ void main(){
         let vao = ctx.create_vertex_array();
         ctx.bind_vertex_array(vao);
         ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, false, 24, 12);
-        assert_eq!(ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_POINTER), 12);
+        assert_eq!(
+            ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_POINTER),
+            12
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
         // Only `VERTEX_ATTRIB_ARRAY_POINTER` is a valid pname for the offset query.
-        assert_eq!(ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_SIZE), 0);
+        assert_eq!(
+            ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_SIZE),
+            0
+        );
         assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
         let last = MAX_VERTEX_ATTRIBS as u32;
-        assert_eq!(ctx.get_vertex_attrib_offset(last, constants::VERTEX_ATTRIB_ARRAY_POINTER), 0);
+        assert_eq!(
+            ctx.get_vertex_attrib_offset(last, constants::VERTEX_ATTRIB_ARRAY_POINTER),
+            0
+        );
         assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
     }
 
@@ -21184,12 +23076,18 @@ void main(){
         ctx.uniform1i(u_b, 1);
         ctx.uniform1i(u_s, 3);
 
-        assert_eq!(ctx.get_uniform(prog, u_f), Some(ParameterValue::Float(0.25)));
+        assert_eq!(
+            ctx.get_uniform(prog, u_f),
+            Some(ParameterValue::Float(0.25))
+        );
         assert_eq!(
             ctx.get_uniform(prog, u_v),
             Some(ParameterValue::Floats(vec![0.5, 0.75, 1.0, 0.0]))
         );
-        assert_eq!(ctx.get_uniform(prog, u_m), Some(ParameterValue::Floats(matrix.clone())));
+        assert_eq!(
+            ctx.get_uniform(prog, u_m),
+            Some(ParameterValue::Floats(matrix.clone()))
+        );
         assert_eq!(ctx.get_uniform(prog, u_i), Some(ParameterValue::Int(7)));
         assert_eq!(ctx.get_uniform(prog, u_b), Some(ParameterValue::Bool(true)));
         assert_eq!(ctx.get_uniform(prog, u_s), Some(ParameterValue::Int(3)));
@@ -21417,9 +23315,17 @@ void main(){
             constants::UNSIGNED_BYTE,
             None,
         );
-        ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT, 1.0);
+        ctx.tex_parameterf(
+            constants::TEXTURE_2D,
+            constants::TEXTURE_MAX_ANISOTROPY_EXT,
+            1.0,
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        ctx.tex_parameterf(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT, 0.0);
+        ctx.tex_parameterf(
+            constants::TEXTURE_2D,
+            constants::TEXTURE_MAX_ANISOTROPY_EXT,
+            0.0,
+        );
         assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
         assert_eq!(
             ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
@@ -21427,7 +23333,11 @@ void main(){
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         // The integer entry point shares the check, and a larger request clamps to the cap.
-        ctx.tex_parameteri(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT, 16);
+        ctx.tex_parameteri(
+            constants::TEXTURE_2D,
+            constants::TEXTURE_MAX_ANISOTROPY_EXT,
+            16,
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         assert_eq!(
             ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
@@ -21546,7 +23456,10 @@ void main(){
         ctx.set_quality(GlQuality::balanced());
         assert_eq!(ctx.quality(), GlQuality::balanced());
         // The raster toggle follows the context so a later draw sees it immediately.
-        assert_eq!(GlQuality::balanced().pressure_downscale_bytes, 48 * 1024 * 1024);
+        assert_eq!(
+            GlQuality::balanced().pressure_downscale_bytes,
+            48 * 1024 * 1024
+        );
     }
 
     /// `balanced` lowers the draw-time sampler copy only, so `getTexParameter` still reports
@@ -21591,7 +23504,10 @@ void main(){
     #[test]
     fn pressure_downscale_shrinks_a_1024_upload_to_512() {
         let mut ctx = context(GlApi::WebGl2);
-        ctx.set_quality(GlQuality { pressure_downscale_bytes: 1 << 20, ..GlQuality::exact() });
+        ctx.set_quality(GlQuality {
+            pressure_downscale_bytes: 1 << 20,
+            ..GlQuality::exact()
+        });
         let tex = ctx.create_texture();
         ctx.bind_texture(constants::TEXTURE_2D, tex);
         let pixels = vec![128u8; 1024 * 1024 * 4];
@@ -21632,7 +23548,10 @@ void main(){
             Some(&pixels),
         );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
-        assert_eq!(ctx.textures.get(&tex).expect("texture").base_dims(), (1024, 1024));
+        assert_eq!(
+            ctx.textures.get(&tex).expect("texture").base_dims(),
+            (1024, 1024)
+        );
     }
 
     /// A context whose vertex shader forwards explicit clip-space positions.
@@ -21756,8 +23675,17 @@ void main(){
         }
         ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &bytes);
         ctx.last_vertex_batches = 0;
-        ctx.draw_elements(constants::TRIANGLES, indices.len() as i32, constants::UNSIGNED_INT, 0);
-        assert!(ctx.used_verts.len() < 3_000, "{} unique", ctx.used_verts.len());
+        ctx.draw_elements(
+            constants::TRIANGLES,
+            indices.len() as i32,
+            constants::UNSIGNED_INT,
+            0,
+        );
+        assert!(
+            ctx.used_verts.len() < 3_000,
+            "{} unique",
+            ctx.used_verts.len()
+        );
         assert!(
             ctx.last_vertex_batches < 200,
             "{} batches for 16,384 indices: the span exceeded the dense table",
@@ -21778,7 +23706,10 @@ void main(){
             constants::UNSIGNED_INT,
             0,
         );
-        assert_eq!(ctx.last_vertex_batches, 1024, "16,384 unshared indices need 1,024 batches");
+        assert_eq!(
+            ctx.last_vertex_batches, 1024,
+            "16,384 unshared indices need 1,024 batches"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -21801,7 +23732,10 @@ void main(){
             constants::UNSIGNED_SHORT,
             0,
         );
-        assert_eq!(ctx.last_vertex_batches, 1, "eight unique vertices fit one batch");
+        assert_eq!(
+            ctx.last_vertex_batches, 1,
+            "eight unique vertices fit one batch"
+        );
         let deduped = ctx.read_pixels(0, 0, 32, 32);
         assert!(
             deduped.chunks_exact(4).any(|pixel| pixel != [0, 0, 0, 255]),
@@ -21821,20 +23755,51 @@ void main(){
             constants::UNSIGNED_SHORT,
             0,
         );
-        assert_eq!(ctx.last_vertex_batches, 5, "72 vertices need five 16-lane batches");
-        assert_eq!(deduped, ctx.read_pixels(0, 0, 32, 32), "dedup changed the pixels");
+        assert_eq!(
+            ctx.last_vertex_batches, 5,
+            "72 vertices need five 16-lane batches"
+        );
+        assert_eq!(
+            deduped,
+            ctx.read_pixels(0, 0, 32, 32),
+            "dedup changed the pixels"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
     /// One triangle of each rejection class: winding, frustum, near plane and behind the eye.
     fn rejection_triangles() -> [[[f32; 4]; 3]; 6] {
         [
-            [[-0.9, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [-0.45, 0.0, 0.0, 1.0]],
-            [[0.9, -0.9, 0.0, 1.0], [0.1, -0.9, 0.0, 1.0], [0.5, 0.0, 0.0, 1.0]],
-            [[2.0, -0.5, 0.0, 1.0], [3.0, -0.5, 0.0, 1.0], [2.5, 0.5, 0.0, 1.0]],
-            [[-0.5, 0.4, -2.0, 1.0], [0.5, 0.4, -2.0, 1.0], [0.0, 0.9, -2.0, 1.0]],
-            [[-0.8, 0.1, 0.0, 1.0], [0.8, 0.1, 0.0, 1.0], [0.0, 0.9, 0.0, -1.0]],
-            [[0.0, 0.0, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0]],
+            [
+                [-0.9, -0.9, 0.0, 1.0],
+                [0.0, -0.9, 0.0, 1.0],
+                [-0.45, 0.0, 0.0, 1.0],
+            ],
+            [
+                [0.9, -0.9, 0.0, 1.0],
+                [0.1, -0.9, 0.0, 1.0],
+                [0.5, 0.0, 0.0, 1.0],
+            ],
+            [
+                [2.0, -0.5, 0.0, 1.0],
+                [3.0, -0.5, 0.0, 1.0],
+                [2.5, 0.5, 0.0, 1.0],
+            ],
+            [
+                [-0.5, 0.4, -2.0, 1.0],
+                [0.5, 0.4, -2.0, 1.0],
+                [0.0, 0.9, -2.0, 1.0],
+            ],
+            [
+                [-0.8, 0.1, 0.0, 1.0],
+                [0.8, 0.1, 0.0, 1.0],
+                [0.0, 0.9, 0.0, -1.0],
+            ],
+            [
+                [0.0, 0.0, 0.0, 1.0],
+                [0.5, 0.5, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+            ],
         ]
     }
 
@@ -21860,7 +23825,11 @@ void main(){
         let mut clip = build(visible);
         assert_eq!(clip.len(), 15);
         GlContext::reject_triangle_verts(&mut clip, &state, 32);
-        assert_eq!(clip.len(), 9, "front, back and the straddling triangle survive");
+        assert_eq!(
+            clip.len(),
+            9,
+            "front, back and the straddling triangle survive"
+        );
 
         // A zero-area triangle is left for the rasterizer, which drops it for every winding.
         let mut degenerate = build(&triangles[5..]);
@@ -21879,7 +23848,11 @@ void main(){
         let state = ctx.draw_state_snapshot();
         let mut clip = build(visible);
         GlContext::reject_triangle_verts(&mut clip, &state, 32);
-        assert_eq!(clip.len(), 6, "front-face culling keeps the back-facing triangle");
+        assert_eq!(
+            clip.len(),
+            6,
+            "front-face culling keeps the back-facing triangle"
+        );
 
         ctx.cull_face(constants::FRONT_AND_BACK);
         let state = ctx.draw_state_snapshot();
@@ -21893,9 +23866,7 @@ void main(){
         let triangles = rejection_triangles();
         let front = [triangles[0], triangles[4]].concat();
         let back = [triangles[1], triangles[4]].concat();
-        for (front_face, expected) in
-            [(constants::CCW, &front), (constants::CW, &back)]
-        {
+        for (front_face, expected) in [(constants::CCW, &front), (constants::CW, &back)] {
             let mut ctx = clip_position_context(32);
             let all = triangles.concat();
             upload_clip_verts(&mut ctx, &all);
@@ -21957,7 +23928,12 @@ void main(){
         let verts: Vec<[f32; 4]> = rejection_triangles().concat();
         let ctx = clip_position_context(32);
         let base_state = ctx.draw_state_snapshot();
-        let modes = [CullMode::None, CullMode::Back, CullMode::Front, CullMode::FrontAndBack];
+        let modes = [
+            CullMode::None,
+            CullMode::Back,
+            CullMode::Front,
+            CullMode::FrontAndBack,
+        ];
         for vary_slots in [0usize, 2, 8] {
             let stride = CLIP_HEADER_FLOATS + vary_slots;
             let remap: Vec<u32> = (0..verts.len() as u32).collect();
@@ -21980,14 +23956,30 @@ void main(){
                             let mut fused = ClipVerts::new();
                             fused.begin(vary_slots);
                             GlContext::expand_dense_vertices(
-                                &mut fused, &unique, stride, verts.len(), group, &idx, &remap,
-                                0, cull, None,
+                                &mut fused,
+                                &unique,
+                                stride,
+                                verts.len(),
+                                group,
+                                &idx,
+                                &remap,
+                                0,
+                                cull,
+                                None,
                             );
                             let mut raw = ClipVerts::new();
                             raw.begin(vary_slots);
                             GlContext::expand_dense_vertices(
-                                &mut raw, &unique, stride, verts.len(), group, &idx, &remap, 0,
-                                TriangleCull::None, None,
+                                &mut raw,
+                                &unique,
+                                stride,
+                                verts.len(),
+                                group,
+                                &idx,
+                                &remap,
+                                0,
+                                TriangleCull::None,
+                                None,
                             );
                             GlContext::reject_triangle_verts(&mut raw, &state, height);
                             assert_eq!(
@@ -22000,14 +23992,26 @@ void main(){
                             let mut fused_sparse = ClipVerts::new();
                             fused_sparse.begin(vary_slots);
                             GlContext::expand_sparse_vertices(
-                                &mut fused_sparse, &unique, stride, verts.len(), group, &idx, cull,
+                                &mut fused_sparse,
+                                &unique,
+                                stride,
+                                verts.len(),
+                                group,
+                                &idx,
+                                cull,
                                 None,
                             );
                             let mut raw_sparse = ClipVerts::new();
                             raw_sparse.begin(vary_slots);
                             GlContext::expand_sparse_vertices(
-                                &mut raw_sparse, &unique, stride, verts.len(), group, &idx,
-                                TriangleCull::None, None,
+                                &mut raw_sparse,
+                                &unique,
+                                stride,
+                                verts.len(),
+                                group,
+                                &idx,
+                                TriangleCull::None,
+                                None,
                             );
                             GlContext::reject_triangle_verts(&mut raw_sparse, &state, height);
                             assert_eq!(
@@ -22031,12 +24035,30 @@ void main(){
             let mut fused = ClipVerts::new();
             fused.begin(2);
             GlContext::expand_dense_vertices(
-                &mut fused, &unique, 7, verts.len(), 1, &idx, &idx, 0, cull, None,
+                &mut fused,
+                &unique,
+                7,
+                verts.len(),
+                1,
+                &idx,
+                &idx,
+                0,
+                cull,
+                None,
             );
             let mut raw = ClipVerts::new();
             raw.begin(2);
             GlContext::expand_dense_vertices(
-                &mut raw, &unique, 7, verts.len(), 1, &idx, &idx, 0, TriangleCull::None, None,
+                &mut raw,
+                &unique,
+                7,
+                verts.len(),
+                1,
+                &idx,
+                &idx,
+                0,
+                TriangleCull::None,
+                None,
             );
             GlContext::reject_triangle_verts(&mut raw, &state, 32);
             assert_eq!(fused.flat(), raw.flat(), "empty viewport {w}x{h}");
@@ -22050,7 +24072,12 @@ void main(){
         let mut fused = clip_position_context_with_budget(32, 2 * 1024 * 1024);
         upload_clip_verts(&mut reference, &verts);
         upload_clip_verts(&mut fused, &verts);
-        let modes = [None, Some(constants::BACK), Some(constants::FRONT), Some(constants::FRONT_AND_BACK)];
+        let modes = [
+            None,
+            Some(constants::BACK),
+            Some(constants::FRONT),
+            Some(constants::FRONT_AND_BACK),
+        ];
         for (index, mode) in modes.into_iter().enumerate() {
             for ctx in [&mut reference, &mut fused] {
                 match mode {
@@ -22075,7 +24102,10 @@ void main(){
                 "clip verts differ for cull mode {mode:?}"
             );
             if index > 0 {
-                assert!(reference.clip_cache_hits >= index as u64, "cache must be hit");
+                assert!(
+                    reference.clip_cache_hits >= index as u64,
+                    "cache must be hit"
+                );
             }
         }
         let stride = reference.clip_verts.stride();
@@ -22090,8 +24120,9 @@ void main(){
         );
 
         // Indexed dense dedup path: repeat the vertex list so the span is smaller than indices.
-        let dense_indices: Vec<u32> =
-            (0..verts.len() as u32 * 2).map(|i| i % verts.len() as u32).collect();
+        let dense_indices: Vec<u32> = (0..verts.len() as u32 * 2)
+            .map(|i| i % verts.len() as u32)
+            .collect();
         let dense_elements = reference.create_buffer();
         reference.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, dense_elements);
         upload_short_indices(&mut reference, &dense_indices);
@@ -22109,7 +24140,10 @@ void main(){
                 0,
             );
         }
-        assert_eq!(reference.read_pixels(0, 0, 32, 32), fused.read_pixels(0, 0, 32, 32));
+        assert_eq!(
+            reference.read_pixels(0, 0, 32, 32),
+            fused.read_pixels(0, 0, 32, 32)
+        );
         assert_eq!(reference.clip_verts.flat(), fused.clip_verts.flat());
         assert!(reference.clip_cache.entries.iter().any(|entry| {
             entry.indices.len() == dense_indices.len()
@@ -22143,7 +24177,10 @@ void main(){
                 0,
             );
         }
-        assert_eq!(reference.read_pixels(0, 0, 32, 32), fused.read_pixels(0, 0, 32, 32));
+        assert_eq!(
+            reference.read_pixels(0, 0, 32, 32),
+            fused.read_pixels(0, 0, 32, 32)
+        );
         assert_eq!(reference.clip_verts.flat(), fused.clip_verts.flat());
         assert!(reference.clip_cache.entries.iter().any(|entry| {
             entry.indices.len() == sparse_indices.len()
@@ -22235,7 +24272,9 @@ void main(){
         ctx.pixel_storei(constants::PACK_ROW_LENGTH, 512);
         let packed = ctx.read_pixels(0, 0, 400, 2);
         assert_eq!(packed.len(), 512 * 2 * 4);
-        assert!(packed[..400 * 4].chunks_exact(4).all(|pixel| pixel == painted));
+        assert!(packed[..400 * 4]
+            .chunks_exact(4)
+            .all(|pixel| pixel == painted));
         assert!(packed[400 * 4..512 * 4].iter().all(|byte| *byte == 0));
         ctx.pixel_storei(constants::PACK_ROW_LENGTH, 0);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -22295,7 +24334,11 @@ void main(){
         assert_eq!(ctx.clip_cache_hits, 0, "the first draw must shade");
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw must hit the cache");
-        assert_eq!(ctx.read_pixels(0, 0, 8, 8), first, "a hit must be bit-identical");
+        assert_eq!(
+            ctx.read_pixels(0, 0, 8, 8),
+            first,
+            "a hit must be bit-identical"
+        );
 
         // A VBO rewrite bumps the buffer version, so the key misses and the draw reshades.
         let mut moved = Vec::new();
@@ -22308,36 +24351,59 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.clip_cache_hits, 1, "a VBO write must miss the cache");
         let shifted = ctx.read_pixels(0, 0, 8, 8);
-        assert_ne!(shifted, first, "the moved triangle must paint the right half");
-        assert_eq!(&shifted[(4 * 4)..(4 * 4 + 4)], &[255, 0, 0, 255], "right half is red");
+        assert_ne!(
+            shifted, first,
+            "the moved triangle must paint the right half"
+        );
+        assert_eq!(
+            &shifted[(4 * 4)..(4 * 4 + 4)],
+            &[255, 0, 0, 255],
+            "right half is red"
+        );
         assert_eq!(&shifted[0..4], &[0, 0, 0, 0], "left half stays blank");
 
         // A VS uniform change bumps `uniform_gen`, so the key misses again.
         ctx.uniform2f(shift, -1.0, 0.0);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(ctx.clip_cache_hits, 1, "a uniform change must miss the cache");
+        assert_eq!(
+            ctx.clip_cache_hits, 1,
+            "a uniform change must miss the cache"
+        );
     }
 
     /// A cache hit with no rejected triangle borrows the cached stream instead of copying.
     #[test]
     fn clip_cache_hit_borrows_the_cached_stream_without_copying() {
         let mut ctx = clip_position_context(8);
-        let verts =
-            [[-0.9f32, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [-0.45, 0.0, 0.0, 1.0]];
+        let verts = [
+            [-0.9f32, -0.9, 0.0, 1.0],
+            [0.0, -0.9, 0.0, 1.0],
+            [-0.45, 0.0, 0.0, 1.0],
+        ];
         upload_clip_verts(&mut ctx, &verts);
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let first = ctx.read_pixels(0, 0, 8, 8);
         assert_eq!(ctx.clip_cache_hits, 0, "the first draw shades");
-        assert!(!ctx.clip_verts.flat().is_empty(), "the miss filled the scratch");
+        assert!(
+            !ctx.clip_verts.flat().is_empty(),
+            "the miss filled the scratch"
+        );
         ctx.clip_verts.begin(0);
         ctx.clear_color(0.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
-        assert!(ctx.clip_verts.flat().is_empty(), "the hit borrows the cached stream");
-        assert_eq!(ctx.read_pixels(0, 0, 8, 8), first, "the borrowed stream draws the pixels");
+        assert!(
+            ctx.clip_verts.flat().is_empty(),
+            "the hit borrows the cached stream"
+        );
+        assert_eq!(
+            ctx.read_pixels(0, 0, 8, 8),
+            first,
+            "the borrowed stream draws the pixels"
+        );
         assert_ne!(first, vec![0u8; 64], "the triangle painted pixels");
     }
 
@@ -22369,16 +24435,27 @@ void main(){
         let mut expected = entry.clip.clone();
         reject_triangle_flat(&mut expected, stride, &state, 32);
         assert_eq!(entry.culled.as_deref(), Some(expected.as_slice()));
-        assert_eq!(expected.len(), 3 * stride, "only the front triangle survives");
+        assert_eq!(
+            expected.len(),
+            3 * stride,
+            "only the front triangle survives"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 32, 32), first);
 
         ctx.clip_verts.begin(0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
         assert_eq!(ctx.clip_cache_hits, 2, "the second repeat hits the cache");
-        assert!(ctx.clip_verts.flat().is_empty(), "the hit borrows the culled stream");
+        assert!(
+            ctx.clip_verts.flat().is_empty(),
+            "the hit borrows the culled stream"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 32, 32), first);
-        assert_eq!(ctx.clip_cache.entries.len(), 1, "no new cache entry was stored");
+        assert_eq!(
+            ctx.clip_cache.entries.len(),
+            1,
+            "no new cache entry was stored"
+        );
     }
 
     /// Cull mode, front face and viewport changes rebuild a cached culled stream from raw.
@@ -22411,7 +24488,10 @@ void main(){
         draw(&mut cached);
         draw(&mut reference);
         assert_eq!(cached.clip_cache_hits, 1);
-        assert_eq!(cached.read_pixels(0, 0, 32, 32), reference.read_pixels(0, 0, 32, 32));
+        assert_eq!(
+            cached.read_pixels(0, 0, 32, 32),
+            reference.read_pixels(0, 0, 32, 32)
+        );
         let raw_clip = cached.clip_cache.entries[0].clip.clone();
         let stride = cached.clip_cache.entries[0].stride;
         assert_eq!(raw_clip.len(), verts.len() * stride);
@@ -22429,9 +24509,20 @@ void main(){
             }
             draw(&mut cached);
             draw(&mut reference);
-            assert_eq!(cached.clip_cache_hits, 2 + index as u64, "cache hit skips shading");
-            assert_eq!(cached.clip_cache.entries.len(), 1, "state changes keep one entry");
-            assert_eq!(cached.clip_cache.entries[0].clip, raw_clip, "raw stream preserved");
+            assert_eq!(
+                cached.clip_cache_hits,
+                2 + index as u64,
+                "cache hit skips shading"
+            );
+            assert_eq!(
+                cached.clip_cache.entries.len(),
+                1,
+                "state changes keep one entry"
+            );
+            assert_eq!(
+                cached.clip_cache.entries[0].clip, raw_clip,
+                "raw stream preserved"
+            );
             assert_eq!(cached.clip_verts.flat(), reference.clip_verts.flat());
             assert_eq!(
                 cached.read_pixels(0, 0, 32, 32),
@@ -22441,8 +24532,14 @@ void main(){
             assert_entry(&cached);
             let key = cached.clip_cache.entries[0].culled_key;
             let culled = cached.clip_cache.entries[0].culled.clone();
-            assert_ne!(key, previous_key, "state change must invalidate the culled key");
-            assert_ne!(culled, previous_culled, "state change must rebuild the culled stream");
+            assert_ne!(
+                key, previous_key,
+                "state change must invalidate the culled key"
+            );
+            assert_ne!(
+                culled, previous_culled,
+                "state change must rebuild the culled stream"
+            );
             previous_key = key;
             previous_culled = culled;
         }
@@ -22468,21 +24565,49 @@ void main(){
             }
             bytes
         };
-        let left = [[-0.9f32, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [-0.45, 0.0, 0.0, 1.0]];
-        let right = [[0.9f32, -0.9, 0.0, 1.0], [0.0, -0.9, 0.0, 1.0], [0.45, 0.0, 0.0, 1.0]];
-        let top = [[-0.8f32, 0.2, 0.0, 1.0], [0.0, 0.2, 0.0, 1.0], [-0.4, 0.9, 0.0, 1.0]];
+        let left = [
+            [-0.9f32, -0.9, 0.0, 1.0],
+            [0.0, -0.9, 0.0, 1.0],
+            [-0.45, 0.0, 0.0, 1.0],
+        ];
+        let right = [
+            [0.9f32, -0.9, 0.0, 1.0],
+            [0.0, -0.9, 0.0, 1.0],
+            [0.45, 0.0, 0.0, 1.0],
+        ];
+        let top = [
+            [-0.8f32, 0.2, 0.0, 1.0],
+            [0.0, 0.2, 0.0, 1.0],
+            [-0.4, 0.9, 0.0, 1.0],
+        ];
         upload_clip_verts(&mut ctx, &left);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(ctx.clip_cache.entries.len(), 1, "first draw stores one entry");
+        assert_eq!(
+            ctx.clip_cache.entries.len(),
+            1,
+            "first draw stores one entry"
+        );
         ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&right));
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(ctx.clip_cache.entries.len(), 2, "the first rewrite stores its entry");
+        assert_eq!(
+            ctx.clip_cache.entries.len(),
+            2,
+            "the first rewrite stores its entry"
+        );
         ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&top));
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(ctx.clip_cache.entries.len(), 2, "consecutive rewrites skip stores");
+        assert_eq!(
+            ctx.clip_cache.entries.len(),
+            2,
+            "consecutive rewrites skip stores"
+        );
         ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&right));
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(ctx.clip_cache.entries.len(), 2, "rewrites keep skipping stores");
+        assert_eq!(
+            ctx.clip_cache.entries.len(),
+            2,
+            "rewrites keep skipping stores"
+        );
         assert_eq!(ctx.clip_cache_hits, 0, "dynamic draws never hit");
         let painted = ctx.read_pixels(0, 0, 8, 8);
         assert_ne!(painted, vec![0u8; 64], "dynamic draws still paint");
@@ -22490,7 +24615,11 @@ void main(){
         assert_eq!(ctx.clip_cache.entries.len(), 3, "static draw stores again");
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.clip_cache_hits, 1, "static repeat hits again");
-        assert_eq!(ctx.read_pixels(0, 0, 8, 8), painted, "recovered cache matches pixels");
+        assert_eq!(
+            ctx.read_pixels(0, 0, 8, 8),
+            painted,
+            "recovered cache matches pixels"
+        );
     }
 
     /// A small tiled quad reports a dirty rect enclosing only its own 32x32 tiles, and
@@ -22544,7 +24673,11 @@ void main(){
             "the dirty rect must cover only the drawn 32x32 tile"
         );
         assert!(ctx.take_dirty(), "the draw marks the canvas dirty");
-        assert_eq!(ctx.frame_dirty_rect(), None, "take_dirty resets the frame bitset");
+        assert_eq!(
+            ctx.frame_dirty_rect(),
+            None,
+            "take_dirty resets the frame bitset"
+        );
     }
 
     /// Syncing one scalar plane leaves the other deferred and dirty until its own bit syncs.
@@ -22635,12 +24768,23 @@ void main(){
             let entry = ctx.framebuffers.get(&fbo).expect("fbo");
             assert!(!entry.target.is_depth_deferred());
             assert!(entry.target.is_stencil_deferred());
-            assert_eq!(entry.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT, FBO_STENCIL_DIRTY_BIT);
+            assert_eq!(
+                entry.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT,
+                FBO_STENCIL_DIRTY_BIT
+            );
         }
         let depth_bytes = &ctx.renderbuffers.get(&depth).expect("depth rb").data;
-        assert_eq!(f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap()), 0.25);
+        assert_eq!(
+            f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap()),
+            0.25
+        );
         assert!(
-            ctx.renderbuffers.get(&stencil).expect("stencil rb").data.iter().all(|&b| b == 0),
+            ctx.renderbuffers
+                .get(&stencil)
+                .expect("stencil rb")
+                .data
+                .iter()
+                .all(|&b| b == 0),
             "stencil was not uploaded yet"
         );
         ctx.sync_fbo_mask(fbo, FBO_STENCIL_DIRTY_BIT);
@@ -22648,11 +24792,18 @@ void main(){
             let entry = ctx.framebuffers.get(&fbo).expect("fbo");
             assert!(!entry.target.is_depth_deferred());
             assert!(!entry.target.is_stencil_deferred());
-            assert_eq!(entry.fbo_dirty_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT), 0);
+            assert_eq!(
+                entry.fbo_dirty_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT),
+                0
+            );
         }
-        assert!(
-            ctx.renderbuffers.get(&stencil).expect("stencil rb").data.iter().all(|&b| b == 7)
-        );
+        assert!(ctx
+            .renderbuffers
+            .get(&stencil)
+            .expect("stencil rb")
+            .data
+            .iter()
+            .all(|&b| b == 7));
     }
 
     /// A display-capped readback prices the logical resample buffer and the packed result
@@ -22662,15 +24813,26 @@ void main(){
         let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 1024 * 1024);
         ctx.set_quality(GlQuality::balanced());
         ctx.set_display_size(1, 1);
-        ctx.resize(4096, 4096).expect("a display-capped resize keeps a 1x1 backing");
-        assert_eq!((ctx.default_target.width, ctx.default_target.height), (1, 1));
+        ctx.resize(4096, 4096)
+            .expect("a display-capped resize keeps a 1x1 backing");
+        assert_eq!(
+            (ctx.default_target.width, ctx.default_target.height),
+            (1, 1)
+        );
         let used = ctx.memory_used_bytes();
 
         // 4096 x 4096 x 4 B = 64 MB logical against a 1 MiB budget, from a 1x1 backing read.
         let bytes = ctx.read_pixels(0, 0, 4096, 4096);
         assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
-        assert!(bytes.is_empty(), "an over-budget capped read returns nothing");
-        assert_eq!(ctx.memory_used_bytes(), used, "a rejected read retains no buffer");
+        assert!(
+            bytes.is_empty(),
+            "an over-budget capped read returns nothing"
+        );
+        assert_eq!(
+            ctx.memory_used_bytes(),
+            used,
+            "a rejected read retains no buffer"
+        );
 
         // A request whose logical size overflows `usize` must be rejected, not abort.
         let bytes = ctx.read_pixels(0, 0, i32::MAX, i32::MAX);
@@ -22752,7 +24914,11 @@ void main(){
             .get(&second)
             .and_then(|tex| tex.copy_rgba8(0, 0))
             .expect("attachment 1");
-        assert_eq!(&attached1[center..center + 4], &[0, 0, 0, 0], "slot 0 was not cleared");
+        assert_eq!(
+            &attached1[center..center + 4],
+            &[0, 0, 0, 0],
+            "slot 0 was not cleared"
+        );
 
         // A `NONE` slot clears nothing and raises no error.
         ctx.draw_buffers(&[constants::NONE, constants::COLOR_ATTACHMENT0]);
@@ -22764,7 +24930,11 @@ void main(){
             .get(&first)
             .and_then(|tex| tex.copy_rgba8(0, 0))
             .expect("attachment 0");
-        assert_eq!(&attached0[center..center + 4], &[0, 255, 0, 255], "a NONE slot is a no-op");
+        assert_eq!(
+            &attached0[center..center + 4],
+            &[0, 255, 0, 255],
+            "a NONE slot is a no-op"
+        );
 
         // Negative controls: an out-of-range slot and an indexed depth clear are INVALID_VALUE.
         ctx.clear_bufferfv(constants::COLOR, 4, &[0.0, 0.0, 1.0, 1.0]);
@@ -22876,7 +25046,9 @@ void main(){
         );
         assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
         assert!(
-            ctx.framebuffers.get(&fbo).is_some_and(|fbo| fbo.colors[0].is_none()),
+            ctx.framebuffers
+                .get(&fbo)
+                .is_some_and(|fbo| fbo.colors[0].is_none()),
             "a rejected level must not attach"
         );
 
@@ -22927,7 +25099,11 @@ void main(){
         ctx.generate_mipmap(constants::TEXTURE_2D);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let texture = ctx.textures.get(&single).expect("texture");
-        assert_eq!(texture.mip_count(), 1, "texStorage2D(levels = 1) fixes one level");
+        assert_eq!(
+            texture.mip_count(),
+            1,
+            "texStorage2D(levels = 1) fixes one level"
+        );
         assert_eq!(texture.byte_size(), base, "no sub-level was allocated");
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
 
@@ -23109,18 +25285,34 @@ void main(){
             constants::KEEP,
             constants::INCR,
         );
-        ctx.stencil_op_separate(constants::BACK, constants::KEEP, constants::KEEP, constants::DECR);
+        ctx.stencil_op_separate(
+            constants::BACK,
+            constants::KEEP,
+            constants::KEEP,
+            constants::DECR,
+        );
         ctx.draw_arrays(constants::TRIANGLES, 0, 6);
         ctx.sync_framebuffer(fbo);
-        assert_eq!(ctx.renderbuffers[&stencil].data[5], 0, "front INCR then back DECR");
+        assert_eq!(
+            ctx.renderbuffers[&stencil].data[5], 0,
+            "front INCR then back DECR"
+        );
 
         // Negative control: one shared op increments twice, proving both faces drew.
         ctx.clear_stencil(0);
         ctx.clear(constants::STENCIL_BUFFER_BIT);
-        ctx.stencil_op_separate(constants::BACK, constants::KEEP, constants::KEEP, constants::INCR);
+        ctx.stencil_op_separate(
+            constants::BACK,
+            constants::KEEP,
+            constants::KEEP,
+            constants::INCR,
+        );
         ctx.draw_arrays(constants::TRIANGLES, 0, 6);
         ctx.sync_framebuffer(fbo);
-        assert_eq!(ctx.renderbuffers[&stencil].data[5], 2, "both faces incremented");
+        assert_eq!(
+            ctx.renderbuffers[&stencil].data[5], 2,
+            "both faces incremented"
+        );
     }
 
     /// `bindBufferRange` starts the block at its byte offset and validates the range.
@@ -23147,7 +25339,11 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         let off = fs_offset_of(&ctx, prog, "Block.tint");
         let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
-        assert_eq!(&fs[off..off + 4], &[0.0, 1.0, 0.0, 1.0], "the range starts at byte 16");
+        assert_eq!(
+            &fs[off..off + 4],
+            &[0.0, 1.0, 0.0, 1.0],
+            "the range starts at byte 16"
+        );
 
         // Negative controls: a zero size and a range past the end are INVALID_VALUE.
         ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 0, 0);
@@ -23176,18 +25372,36 @@ void main(){
             "an uncompiled shader reports COMPILE_STATUS false"
         );
         let prog = ctx.create_program();
-        assert_eq!(ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS), Some(0));
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+            Some(0)
+        );
         ctx.attach_shader(prog, vs);
-        assert_eq!(ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS), Some(1));
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+            Some(1)
+        );
         ctx.attach_shader(prog, fs);
-        assert_eq!(ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS), Some(2));
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+            Some(2)
+        );
         // Negative control: attaching the same shader twice does not raise the count.
         ctx.attach_shader(prog, vs);
-        assert_eq!(ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS), Some(2));
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+            Some(2)
+        );
         ctx.detach_shader(prog, vs);
-        assert_eq!(ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS), Some(1));
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+            Some(1)
+        );
         assert_eq!(ctx.get_shader_parameter(0, constants::SHADER_TYPE), None);
-        assert_eq!(ctx.get_program_parameter(prog, constants::SHADER_TYPE), None);
+        assert_eq!(
+            ctx.get_program_parameter(prog, constants::SHADER_TYPE),
+            None
+        );
     }
 
     /// A same-size resize still clears the drawing buffer color, depth, and stencil.
@@ -23219,8 +25433,20 @@ void main(){
             "same-size resize must clear color"
         );
         ctx.default_target.materialize_all();
-        assert!(ctx.default_target.depth.as_ref().expect("depth").iter().all(|d| *d == 1.0));
-        assert!(ctx.default_target.stencil.as_ref().expect("stencil").iter().all(|s| *s == 0));
+        assert!(ctx
+            .default_target
+            .depth
+            .as_ref()
+            .expect("depth")
+            .iter()
+            .all(|d| *d == 1.0));
+        assert!(ctx
+            .default_target
+            .stencil
+            .as_ref()
+            .expect("stencil")
+            .iter()
+            .all(|s| *s == 0));
 
         // Negative control: a changed size still resets the drawing buffer.
         ctx.clear_color(0.0, 1.0, 0.0, 1.0);
@@ -23345,7 +25571,11 @@ void main(){
             let base = row * 8 * 4;
             for col in 0..8 {
                 let px = &pixels[base + col * 4..base + col * 4 + 4];
-                let want: [u8; 4] = if col < 6 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+                let want: [u8; 4] = if col < 6 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
                 assert_eq!(px, &want, "row {row} col {col}");
             }
         }
@@ -23359,26 +25589,63 @@ void main(){
         covering_triangle(&mut ctx);
         ctx.use_program(prog);
         let off = draw_fog(&mut ctx, prog, 0.0);
-        assert_eq!(ctx.programs.get(&prog).expect("program").fs_spec_cache.len(), 1);
+        assert_eq!(
+            ctx.programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len(),
+            1
+        );
         assert_eq!(draw_fog(&mut ctx, prog, 0.0), off);
         assert_eq!(
-            ctx.programs.get(&prog).expect("program").fs_spec_cache.len(),
+            ctx.programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len(),
             1,
             "repeat draws must reuse the cached variant"
         );
         let on = draw_fog(&mut ctx, prog, 1.0);
         assert_ne!(on, off, "the fog gate must change the pixel");
-        assert_eq!(ctx.programs.get(&prog).expect("program").fs_spec_cache.len(), 2);
+        assert_eq!(
+            ctx.programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len(),
+            2
+        );
         assert_eq!(draw_fog(&mut ctx, prog, 1.0), on);
-        assert_eq!(ctx.programs.get(&prog).expect("program").fs_spec_cache.len(), 2);
+        assert_eq!(
+            ctx.programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len(),
+            2
+        );
         assert_eq!(off, draw_fog_base(&mut ctx, prog, 0.0));
         assert_eq!(on, draw_fog_base(&mut ctx, prog, 1.0));
 
         // Relinking the same source drops every cached specialization.
         assert!(ctx.link_program(prog));
-        assert!(ctx.programs.get(&prog).expect("program").fs_spec_cache.is_empty());
+        assert!(ctx
+            .programs
+            .get(&prog)
+            .expect("program")
+            .fs_spec_cache
+            .is_empty());
         assert_eq!(draw_fog(&mut ctx, prog, 0.0), off);
-        assert_eq!(ctx.programs.get(&prog).expect("program").fs_spec_cache.len(), 1);
+        assert_eq!(
+            ctx.programs
+                .get(&prog)
+                .expect("program")
+                .fs_spec_cache
+                .len(),
+            1
+        );
         assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
     }
 
@@ -23513,7 +25780,10 @@ void main(){
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         assert_eq!(ctx.read_pixels(2, 2, 1, 1), vec![255, 0, 0, 255]);
-        assert!(ctx.dirty_fbos.is_empty(), "sampling must sync the attachment");
+        assert!(
+            ctx.dirty_fbos.is_empty(),
+            "sampling must sync the attachment"
+        );
     }
 
     /// Reattaching or overwriting an attachment flushes pending pixels before the refresh.
@@ -23601,17 +25871,35 @@ void main(){
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
         assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
-        assert_eq!(ctx.read_pixels(0, 0, 8, 8), left, "the hit is bit-identical");
+        assert_eq!(
+            ctx.read_pixels(0, 0, 8, 8),
+            left,
+            "the hit is bit-identical"
+        );
 
         // Moving the attribute offset changes only the VAO layout, never the buffer version.
         ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 48);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-        assert_eq!(ctx.clip_cache_hits, 1, "a VAO layout change must miss the cache");
+        assert_eq!(
+            ctx.clip_cache_hits, 1,
+            "a VAO layout change must miss the cache"
+        );
         let right = ctx.read_pixels(0, 0, 8, 8);
-        assert_ne!(right, left, "the moved offset must draw the second triangle");
-        assert_eq!(&right[(4 * 8 + 1) * 4..][..4], &[0, 0, 0, 255], "left half stays blank");
-        assert_ne!(&right[(4 * 8 + 6) * 4..][..4], &[0, 0, 0, 255], "right half paints");
+        assert_ne!(
+            right, left,
+            "the moved offset must draw the second triangle"
+        );
+        assert_eq!(
+            &right[(4 * 8 + 1) * 4..][..4],
+            &[0, 0, 0, 255],
+            "left half stays blank"
+        );
+        assert_ne!(
+            &right[(4 * 8 + 6) * 4..][..4],
+            &[0, 0, 0, 255],
+            "right half paints"
+        );
     }
 
     /// A cached dense dedup mapping keeps its nonzero minimum index across repeat draws.
@@ -23653,8 +25941,15 @@ void main(){
         assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
-        assert_eq!(ctx.dedup_gen, first_gen, "repeat indices reuse the cached mapping");
-        assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255], "cached min index is kept");
+        assert_eq!(
+            ctx.dedup_gen, first_gen,
+            "repeat indices reuse the cached mapping"
+        );
+        assert_eq!(
+            center_pixel(&mut ctx),
+            [255, 0, 0, 255],
+            "cached min index is kept"
+        );
     }
 
     /// Repeat indexed draws reuse the dense dedup mapping; changed indices rebuild it.
@@ -23689,7 +25984,10 @@ void main(){
         let first_gen = ctx.dedup_gen;
         let first_matches = ctx.index_matches;
         assert!(ctx.dedup_cache_valid, "dense dedup input must be cached");
-        assert!(ctx.dedup_cache_key.is_some(), "keyed draw must cache the input identity");
+        assert!(
+            ctx.dedup_cache_key.is_some(),
+            "keyed draw must cache the input identity"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![255, 0, 0, 255]);
         ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
         assert_eq!(
@@ -23701,8 +25999,10 @@ void main(){
             "a keyed repeat draw must skip comparing index bytes"
         );
         let changed: Vec<u32> = (0..36).map(|i| ((i + 1) % 4) as u32).collect();
-        let bytes: Vec<u8> =
-            changed.iter().flat_map(|index| (*index as u16).to_le_bytes()).collect();
+        let bytes: Vec<u8> = changed
+            .iter()
+            .flat_map(|index| (*index as u16).to_le_bytes())
+            .collect();
         ctx.buffer_sub_data(constants::ELEMENT_ARRAY_BUFFER, 0, &bytes);
         ctx.draw_elements(constants::TRIANGLES, 36, constants::UNSIGNED_SHORT, 0);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
@@ -23755,7 +26055,10 @@ void main(){
         assert!(ctx.index_scratch_source.is_some());
         let pixels = ctx.read_pixels(0, 0, 8, 8);
         ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
-        assert_eq!(ctx.index_decodes, 1, "repeat draw must reuse the staged indices");
+        assert_eq!(
+            ctx.index_decodes, 1,
+            "repeat draw must reuse the staged indices"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 8, 8), pixels);
 
         // A sequential draw rewrites the shared scratch, so the next element draw decodes again.
@@ -23769,7 +26072,10 @@ void main(){
         // A buffer write invalidates the staged source even when the bytes are unchanged.
         ctx.buffer_sub_data(constants::ELEMENT_ARRAY_BUFFER, 0, &index_bytes);
         ctx.draw_elements(constants::TRIANGLES, 3, constants::UNSIGNED_SHORT, 0);
-        assert_eq!(ctx.index_decodes, 3, "a buffer write must invalidate the staged decode");
+        assert_eq!(
+            ctx.index_decodes, 3,
+            "a buffer write must invalidate the staged decode"
+        );
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
@@ -23822,7 +26128,10 @@ void main(){
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         assert_eq!(center_pixel(&mut ctx), [255, 0, 0, 255]);
         let second_layout = ctx.resolved_attribs_key.expect("resolved layout cached");
-        assert_ne!(second_layout, first_layout, "a pointer change must rebuild the layout");
+        assert_ne!(
+            second_layout, first_layout,
+            "a pointer change must rebuild the layout"
+        );
 
         // Same layout, new buffer contents: the cached layout must read the new slices.
         ctx.buffer_data(constants::ARRAY_BUFFER, &interleaved(offscreen, offscreen));
@@ -23956,7 +26265,11 @@ void main(){
             f16_to_f32_slice(&sample, &mut out);
             for (index, &bits) in sample.iter().enumerate() {
                 let want = crate::texture::f16_to_f32(bits);
-                assert_eq!(out[index].to_bits(), want.to_bits(), "half {bits:#06x} pad {pad}");
+                assert_eq!(
+                    out[index].to_bits(),
+                    want.to_bits(),
+                    "half {bits:#06x} pad {pad}"
+                );
             }
         }
     }
@@ -23991,7 +26304,10 @@ void main(){
     fn evicted_fbo_clear_skips_full_hydration_and_keeps_scissored_pixels() {
         let mut ctx = context(GlApi::WebGl2);
         let (_, fbo) = half_float_fbo(&mut ctx);
-        assert_eq!(ctx.fbo_hydrate_copies, 0, "zeroed texture attachment needs no hydration");
+        assert_eq!(
+            ctx.fbo_hydrate_copies, 0,
+            "zeroed texture attachment needs no hydration"
+        );
         let blue = solid_program(&mut ctx, 0.0, 0.0, 1.0, 1.0);
         ctx.use_program(blue);
         covering_triangle(&mut ctx);
@@ -24009,7 +26325,10 @@ void main(){
         let before = ctx.fbo_hydrate_copies;
         ctx.clear_color(1.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
-        assert_eq!(ctx.fbo_hydrate_copies, before, "full clear must skip hydration");
+        assert_eq!(
+            ctx.fbo_hydrate_copies, before,
+            "full clear must skip hydration"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![255, 0, 0, 255]);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
 
@@ -24030,7 +26349,11 @@ void main(){
         ctx.clear_color(1.0, 0.0, 0.0, 1.0);
         ctx.clear(constants::COLOR_BUFFER_BIT);
         ctx.disable(constants::SCISSOR_TEST);
-        assert_eq!(ctx.fbo_hydrate_copies, before + 1, "scissored clear hydrates the plane");
+        assert_eq!(
+            ctx.fbo_hydrate_copies,
+            before + 1,
+            "scissored clear hydrates the plane"
+        );
         assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![0, 0, 255, 255]);
         assert_eq!(ctx.read_pixels(2, 2, 1, 1), vec![255, 0, 0, 255]);
     }
@@ -24060,7 +26383,10 @@ void main(){
             tex,
             0,
         );
-        assert_eq!(ctx.fbo_hydrate_copies, before, "same attachment must not refresh");
+        assert_eq!(
+            ctx.fbo_hydrate_copies, before,
+            "same attachment must not refresh"
+        );
         ctx.bind_texture(constants::TEXTURE_2D, tex);
         ctx.tex_image_2d(
             constants::TEXTURE_2D,
@@ -24072,7 +26398,10 @@ void main(){
             constants::UNSIGNED_BYTE,
             None,
         );
-        assert_eq!(ctx.fbo_hydrate_copies, before, "unrelated level edit must not refresh");
+        assert_eq!(
+            ctx.fbo_hydrate_copies, before,
+            "unrelated level edit must not refresh"
+        );
 
         // Negative control: texSubImage2D on the attached level forces a refresh.
         let green = [0u8, 0, 0, 60, 0, 0, 0, 60].repeat(4);
@@ -24087,7 +26416,11 @@ void main(){
             constants::HALF_FLOAT,
             &green,
         );
-        assert_eq!(ctx.fbo_hydrate_copies, before + 1, "attached texSubImage2D refreshes");
+        assert_eq!(
+            ctx.fbo_hydrate_copies,
+            before + 1,
+            "attached texSubImage2D refreshes"
+        );
         let pixels = ctx.read_pixels_typed(0, 0, 8, 8, constants::RGBA, constants::FLOAT);
         let floats: Vec<[f32; 4]> = pixels
             .chunks_exact(16)
@@ -24137,4 +26470,229 @@ void main(){
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 
+    /// Cubemap face switches reuse the target and skip hydration before a full clear.
+    #[test]
+    fn cubemap_face_switch_reuses_target_and_skips_clear_hydration() {
+        let mut ctx = context(GlApi::WebGl2);
+        let cube = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+        for face in [
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_X,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_Y,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_Y,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_Z,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_Z,
+        ] {
+            ctx.tex_image_2d(
+                face,
+                0,
+                constants::RGBA8,
+                4,
+                4,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                None,
+            );
+        }
+        let depth = ctx.create_renderbuffer();
+        ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+        ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 4, 4);
+        let fbo = ctx.create_framebuffer();
+        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+            cube,
+            0,
+        );
+        ctx.framebuffer_renderbuffer(
+            constants::FRAMEBUFFER,
+            constants::DEPTH_ATTACHMENT,
+            constants::RENDERBUFFER,
+            depth,
+        );
+        assert_eq!(
+            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+            constants::FRAMEBUFFER_COMPLETE
+        );
+        ctx.viewport(0, 0, 4, 4);
+        ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+        ctx.clear_depth(1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
+        let (color_ptr, depth_ptr) = {
+            let target = &ctx.framebuffers.get(&fbo).expect("fbo").target;
+            let color_ptr = match target.colors[0].as_ref().expect("color") {
+                ColorPlane::Rgba8(buf) => buf.bytes.as_ptr() as usize,
+                _ => panic!("expected rgba8 target"),
+            };
+            let depth_ptr = target.depth.as_ref().expect("depth").as_ptr() as usize;
+            (color_ptr, depth_ptr)
+        };
+
+        let before = ctx.fbo_hydrate_copies;
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_CUBE_MAP_NEGATIVE_X,
+            cube,
+            0,
+        );
+        ctx.clear_color(0.0, 1.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
+        assert_eq!(
+            ctx.fbo_hydrate_copies, before,
+            "full clear must skip face hydration"
+        );
+        {
+            let target = &ctx.framebuffers.get(&fbo).expect("fbo").target;
+            let color_ptr_after = match target.colors[0].as_ref().expect("color") {
+                ColorPlane::Rgba8(buf) => buf.bytes.as_ptr() as usize,
+                _ => panic!("expected rgba8 target"),
+            };
+            let depth_ptr_after = target.depth.as_ref().expect("depth").as_ptr() as usize;
+            assert_eq!(
+                color_ptr_after, color_ptr,
+                "face switch must reuse the color plane"
+            );
+            assert_eq!(
+                depth_ptr_after, depth_ptr,
+                "face switch must reuse the depth plane"
+            );
+        }
+        assert_eq!(ctx.read_pixels(1, 1, 1, 1), vec![0, 255, 0, 255]);
+
+        // Negative control: switching back without a clear hydrates the newly attached face.
+        ctx.framebuffer_texture_2d(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+            cube,
+            0,
+        );
+        let before_negative = ctx.fbo_hydrate_copies;
+        assert_eq!(ctx.read_pixels(1, 1, 1, 1), vec![255, 0, 0, 255]);
+        assert!(
+            ctx.fbo_hydrate_copies > before_negative,
+            "a no-clear face switch must hydrate the attached face"
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    }
+
+    /// `texSubImage2D` fast paths match the general sub-image reference bit for bit.
+    #[test]
+    fn tex_sub_image_2d_fast_paths_match_reference_uploads() {
+        let mut ctx = context(GlApi::WebGl2);
+        let full: Vec<u8> = (0..4 * 3 * 4).map(|i| (i * 37 + 11) as u8).collect();
+        let sub: Vec<u8> = (0..2 * 2 * 4).map(|i| (i * 53 + 7) as u8).collect();
+        let cases: [(i32, i32, i32, i32, &[u8], bool, bool); 6] = [
+            (0, 0, 4, 3, &full, false, false),
+            (0, 0, 4, 3, &full, true, false),
+            (1, 1, 2, 2, &sub, false, false),
+            (1, 1, 2, 2, &sub, true, false),
+            (0, 0, 4, 3, &full, false, true),
+            (1, 1, 2, 2, &sub, true, true),
+        ];
+        for (x, y, w, h, data, flip_y, premultiply_alpha) in cases {
+            let fast = ctx.create_texture();
+            let reference = ctx.create_texture();
+            for id in [fast, reference] {
+                ctx.bind_texture(constants::TEXTURE_2D, id);
+                ctx.tex_image_2d(
+                    constants::TEXTURE_2D,
+                    0,
+                    constants::RGBA8,
+                    4,
+                    3,
+                    constants::RGBA,
+                    constants::UNSIGNED_BYTE,
+                    None,
+                );
+            }
+            ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, i32::from(flip_y));
+            ctx.pixel_storei(
+                constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL,
+                i32::from(premultiply_alpha),
+            );
+            let unpack = ctx.unpack;
+            ctx.bind_texture(constants::TEXTURE_2D, fast);
+            ctx.tex_sub_image_2d(
+                constants::TEXTURE_2D,
+                0,
+                x,
+                y,
+                w,
+                h,
+                constants::RGBA,
+                constants::UNSIGNED_BYTE,
+                data,
+            );
+            assert_eq!(ctx.get_error(), constants::NO_ERROR);
+            let written = ctx
+                .textures
+                .get_mut(&reference)
+                .expect("reference texture")
+                .sub_image_2d_src(
+                    0,
+                    0,
+                    x as u32,
+                    y as u32,
+                    w as u32,
+                    h as u32,
+                    constants::RGBA,
+                    TexDataType::UnsignedByte,
+                    data,
+                    unpack,
+                );
+            assert_eq!(written, Ok(()));
+            let fast_bytes = ctx.textures.get(&fast).expect("fast").copy_rgba8(0, 0);
+            let reference_bytes = ctx
+                .textures
+                .get(&reference)
+                .expect("reference")
+                .copy_rgba8(0, 0);
+            assert_eq!(fast_bytes, reference_bytes);
+            assert_eq!(
+                ctx.textures.get(&fast).expect("fast").level_bytes(0, 0),
+                4 * 3 * 4
+            );
+        }
+        ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 0);
+        ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+
+        // Negative control: immutable storage keeps its level count after a full replacement.
+        let immutable = ctx.create_texture();
+        ctx.bind_texture(constants::TEXTURE_2D, immutable);
+        ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 4, 3);
+        ctx.tex_sub_image_2d(
+            constants::TEXTURE_2D,
+            0,
+            0,
+            0,
+            4,
+            3,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            &full,
+        );
+        assert_eq!(ctx.get_error(), constants::NO_ERROR);
+        assert_eq!(
+            ctx.textures.get(&immutable).expect("immutable").mip_count(),
+            1
+        );
+        assert_eq!(
+            ctx.textures
+                .get(&immutable)
+                .expect("immutable")
+                .copy_rgba8(0, 0),
+            Some((4, 3, full.clone()))
+        );
+        ctx.generate_mipmap(constants::TEXTURE_2D);
+        assert_eq!(
+            ctx.textures.get(&immutable).expect("immutable").mip_count(),
+            1,
+            "immutable storage must keep its fixed level count"
+        );
+    }
 }
