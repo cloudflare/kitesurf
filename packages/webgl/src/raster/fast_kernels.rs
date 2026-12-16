@@ -3600,6 +3600,18 @@ fn norm3_pair(a: [Lane4; 3], b: [Lane4; 3]) -> ([Lane4; 3], [Lane4; 3]) {
     )
 }
 
+/// Combines one quad of two `norm3` operands before normalizing it.
+#[inline(always)]
+fn norm3_bin_quad(a: Run3, b: Run3, q: usize, sign: Lane4) -> [Lane4; 3] {
+    let av = a.quad(q);
+    let bv = b.quad(q);
+    [
+        av[0].add(bv[0].xor(sign)),
+        av[1].add(bv[1].xor(sign)),
+        av[2].add(bv[2].xor(sign)),
+    ]
+}
+
 /// Writes two normalized quads into consecutive quad slots of `out`.
 #[inline(always)]
 fn norm3_store_pair(out: &mut [Lane16; 3], q: usize, a: [Lane4; 3], b: [Lane4; 3]) {
@@ -3609,30 +3621,6 @@ fn norm3_store_pair(out: &mut [Lane16; 3], q: usize, a: [Lane4; 3], b: [Lane4; 3
     out[0].0[q + 1] = b[0];
     out[1].0[q + 1] = b[1];
     out[2].0[q + 1] = b[2];
-}
-
-/// Normalizes four combined quads and stores them into the four quad slots of `out`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn norm3_store_quads(
-    out: &mut [Lane16; 3],
-    ax: Lane4,
-    ay: Lane4,
-    az: Lane4,
-    bx: Lane4,
-    by: Lane4,
-    bz: Lane4,
-    cx: Lane4,
-    cy: Lane4,
-    cz: Lane4,
-    dx: Lane4,
-    dy: Lane4,
-    dz: Lane4,
-) {
-    let (n0, n1) = norm3_pair([ax, ay, az], [bx, by, bz]);
-    norm3_store_pair(out, 0, n0, n1);
-    let (n2, n3) = norm3_pair([cx, cy, cz], [dx, dy, dz]);
-    norm3_store_pair(out, 2, n2, n3);
 }
 
 /// Broadcasts one normalized quad into all four quad slots of `out`.
@@ -3666,21 +3654,16 @@ fn tape_norm3(
     };
     match src {
         Run3::Lanes(s) => {
-            norm3_store_quads(
-                out,
-                s[0].0[0],
-                s[1].0[0],
-                s[2].0[0],
-                s[0].0[1],
-                s[1].0[1],
-                s[2].0[1],
-                s[0].0[2],
-                s[1].0[2],
-                s[2].0[2],
-                s[0].0[3],
-                s[1].0[3],
-                s[2].0[3],
+            let (n0, n1) = norm3_pair(
+                [s[0].0[0], s[1].0[0], s[2].0[0]],
+                [s[0].0[1], s[1].0[1], s[2].0[1]],
             );
+            norm3_store_pair(out, 0, n0, n1);
+            let (n2, n3) = norm3_pair(
+                [s[0].0[2], s[1].0[2], s[2].0[2]],
+                [s[0].0[3], s[1].0[3], s[2].0[3]],
+            );
+            norm3_store_pair(out, 2, n2, n3);
         }
         Run3::Scalars(s) => {
             let (nx, ny, nz) = norm3_quad(
@@ -3718,90 +3701,12 @@ fn tape_norm3_bin(
     };
     let sign_bits = if op.c != 0 { 0x8000_0000u32 } else { 0 };
     let sign = Lane4::splat_f32(f32::from_bits(sign_bits));
-    match (a, b) {
-        (Run3::Lanes(la), Run3::Lanes(lb)) => {
-            let q = |q: usize| {
-                [
-                    la[0].0[q].add(lb[0].0[q].xor(sign)),
-                    la[1].0[q].add(lb[1].0[q].xor(sign)),
-                    la[2].0[q].add(lb[2].0[q].xor(sign)),
-                ]
-            };
-            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
-            norm3_store_quads(
-                out,
-                q0[0],
-                q0[1],
-                q0[2],
-                q1[0],
-                q1[1],
-                q1[2],
-                q2[0],
-                q2[1],
-                q2[2],
-                q3[0],
-                q3[1],
-                q3[2],
-            );
-        }
-        (Run3::Lanes(la), Run3::Scalars(sb)) => {
-            let bx = Lane4::splat_f32(sb[0]).xor(sign);
-            let by = Lane4::splat_f32(sb[1]).xor(sign);
-            let bz = Lane4::splat_f32(sb[2]).xor(sign);
-            let q = |q: usize| [la[0].0[q].add(bx), la[1].0[q].add(by), la[2].0[q].add(bz)];
-            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
-            norm3_store_quads(
-                out,
-                q0[0],
-                q0[1],
-                q0[2],
-                q1[0],
-                q1[1],
-                q1[2],
-                q2[0],
-                q2[1],
-                q2[2],
-                q3[0],
-                q3[1],
-                q3[2],
-            );
-        }
-        (Run3::Scalars(sa), Run3::Lanes(lb)) => {
-            let ax = Lane4::splat_f32(sa[0]);
-            let ay = Lane4::splat_f32(sa[1]);
-            let az = Lane4::splat_f32(sa[2]);
-            let q = |q: usize| {
-                [
-                    ax.add(lb[0].0[q].xor(sign)),
-                    ay.add(lb[1].0[q].xor(sign)),
-                    az.add(lb[2].0[q].xor(sign)),
-                ]
-            };
-            let (q0, q1, q2, q3) = (q(0), q(1), q(2), q(3));
-            norm3_store_quads(
-                out,
-                q0[0],
-                q0[1],
-                q0[2],
-                q1[0],
-                q1[1],
-                q1[2],
-                q2[0],
-                q2[1],
-                q2[2],
-                q3[0],
-                q3[1],
-                q3[2],
-            );
-        }
-        (Run3::Scalars(sa), Run3::Scalars(sb)) => {
-            let x = Lane4::splat_f32(sa[0]).add(Lane4::splat_f32(sb[0]).xor(sign));
-            let y = Lane4::splat_f32(sa[1]).add(Lane4::splat_f32(sb[1]).xor(sign));
-            let z = Lane4::splat_f32(sa[2]).add(Lane4::splat_f32(sb[2]).xor(sign));
-            let n = norm3_quad(x, y, z);
-            norm3_store_all(out, [n.0, n.1, n.2]);
-        }
-    }
+    let (n0, n1) =
+        norm3_pair(norm3_bin_quad(a, b, 0, sign), norm3_bin_quad(a, b, 1, sign));
+    norm3_store_pair(out, 0, n0, n1);
+    let (n2, n3) =
+        norm3_pair(norm3_bin_quad(a, b, 2, sign), norm3_bin_quad(a, b, 3, sign));
+    norm3_store_pair(out, 2, n2, n3);
     true
 }
 
