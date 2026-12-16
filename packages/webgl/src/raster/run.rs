@@ -472,10 +472,7 @@ impl<'a> Raster<'a> {
             // early is exact; `flush_discard_cached` re-tests after the shader runs.
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
-        } else if native_opaque {
-            self.tile_bin_opaque_zless(bin, tris, tile);
-            self.flush();
-        } else if self.opaque_const {
+        } else if native_opaque || self.opaque_const {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
         } else if opaque_untested || blend_untested || f32_untested {

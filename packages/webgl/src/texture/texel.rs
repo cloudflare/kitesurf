@@ -756,12 +756,8 @@ pub(super) fn clamp_ref_bits(bits: u32) -> u32 {
     let z = f32::from_bits(bits);
     let z = if !z.is_finite() {
         0.0
-    } else if z < 0.0 {
-        0.0
-    } else if z > 1.0 {
-        1.0
     } else {
-        z
+        z.clamp(0.0, 1.0)
     };
     z.to_bits()
 }

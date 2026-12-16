@@ -452,7 +452,7 @@ impl<'a> Raster<'a> {
         let len = stride.checked_mul(3)?;
         let src = self.vary.get(base..base.checked_add(len)?)?;
         let mut c = [0.0f32; 4];
-        for i in 0..need {
+        for (i, slot) in c.iter_mut().enumerate().take(need) {
             let at = 3 * (s + i);
             let v0 = *src.get(at)?;
             let d1 = *src.get(at + 1)?;
@@ -460,7 +460,7 @@ impl<'a> Raster<'a> {
             if d1 != 0.0 || d2 != 0.0 {
                 return None;
             }
-            c[i] = v0;
+            *slot = v0;
         }
         if !has_alpha {
             c[3] = alpha_const;
@@ -686,7 +686,7 @@ impl<'a> Raster<'a> {
             if !zraw.is_finite() || !clean {
                 false
             } else {
-                let zl = zraw.max(0.0).min(1.0);
+                let zl = zraw.clamp(0.0, 1.0);
                 if LEQUAL {
                     zl <= clear
                 } else {

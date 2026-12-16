@@ -1962,8 +1962,8 @@ fn assert_program_parity(ops: &[Op], initial: &[Lane16; FAST_REG_CAP], active: L
 #[test]
 fn smoothstep_fast_paths_match_wide_for_edges_and_masks() {
     let mut initial = [Lane16::zero(); FAST_REG_CAP];
-    for r in 0..FAST_REG_CAP {
-        initial[r] = Lane16::from_array(core::array::from_fn(|i| {
+    for (r, slot) in initial.iter_mut().enumerate() {
+        *slot = Lane16::from_array(core::array::from_fn(|i| {
             ((r * 7 + i * 3) % 29) as f32 * 0.1 - 1.0
         }));
     }
@@ -2052,8 +2052,8 @@ fn smoothstep_fast_paths_match_wide_for_edges_and_masks() {
 #[test]
 fn scalar_sin_chain_edges_aliases_and_masks_match_wide() {
     let mut initial = [Lane16::zero(); FAST_REG_CAP];
-    for r in 0..FAST_REG_CAP {
-        initial[r] = Lane16::from_array(core::array::from_fn(|i| {
+    for (r, slot) in initial.iter_mut().enumerate() {
+        *slot = Lane16::from_array(core::array::from_fn(|i| {
             ((r * 11 + i * 5) % 37) as f32 * 0.13 - 2.0
         }));
     }
@@ -2178,8 +2178,8 @@ fn scalar_sin_chain_edges_aliases_and_masks_match_wide() {
 #[test]
 fn extracted_fast_helpers_match_wide_ops() {
     let mut initial = [Lane16::zero(); FAST_REG_CAP];
-    for r in 0..FAST_REG_CAP {
-        initial[r] = Lane16::from_array(core::array::from_fn(|i| {
+    for (r, slot) in initial.iter_mut().enumerate() {
+        *slot = Lane16::from_array(core::array::from_fn(|i| {
             let v = ((r * 13 + i * 7) % 31) as f32 * 0.27 - 4.0;
             if i == 6 {
                 f32::NAN

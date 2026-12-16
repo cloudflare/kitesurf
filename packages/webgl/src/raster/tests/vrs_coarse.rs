@@ -88,7 +88,6 @@ pub(super) fn vrs_2x2_fast_blend_matches_per_pixel_exactly() {
             eq_rgb: BlendEquation::Add,
             eq_alpha: BlendEquation::Add,
             constant_color: [0.65, 0.35, 0.85, 0.55],
-            ..BlendState::default()
         },
         BlendState {
             enabled: true,
@@ -109,7 +108,6 @@ pub(super) fn vrs_2x2_fast_blend_matches_per_pixel_exactly() {
             eq_rgb: BlendEquation::Add,
             eq_alpha: BlendEquation::ReverseSubtract,
             constant_color: [0.3, 0.7, 0.5, 0.4],
-            ..BlendState::default()
         },
         BlendState {
             enabled: true,

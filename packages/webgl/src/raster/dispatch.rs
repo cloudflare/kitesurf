@@ -163,6 +163,7 @@ pub(super) type VrsCacheFlushFn = for<'a, 'b, 'c, 'd> fn(
     &'d mut [f32; 16],
 ) -> bool;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vrs_cache_flush_opaque(
     cache: &mut TileCache,
     batch: &Batch,
@@ -190,6 +191,7 @@ pub(super) fn vrs_cache_flush_opaque(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vrs_cache_flush_blend(
     cache: &mut TileCache,
     batch: &Batch,
@@ -292,7 +294,7 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
             }
         }
         if !full {
-            for li in 0..4usize {
+            for (li, slot) in dst.iter_mut().enumerate() {
                 let px = px0 + (li as i32 & 1);
                 let py = py0 + (li as i32 >> 1);
                 if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
@@ -301,7 +303,7 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
                 let base = (py as usize * width + px as usize) * 4;
                 if let Some(px_bytes) = bytes.get(base..base + 4) {
                     if let Ok(px_bytes) = <&[u8; 4]>::try_from(px_bytes) {
-                        dst[li] = u32::from_le_bytes(*px_bytes);
+                        *slot = u32::from_le_bytes(*px_bytes);
                     }
                 }
             }
@@ -322,7 +324,7 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
             }
             continue;
         }
-        for li in 0..4usize {
+        for (li, px_out) in out.iter().enumerate() {
             if qm & (1 << li) == 0 {
                 continue;
             }
@@ -333,7 +335,7 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
             }
             let base = (py as usize * width + px as usize) * 4;
             if let Some(px_bytes) = bytes.get_mut(base..base + 4) {
-                px_bytes.copy_from_slice(&out[li].to_le_bytes());
+                px_bytes.copy_from_slice(&px_out.to_le_bytes());
             }
         }
     }
@@ -545,6 +547,7 @@ pub(super) type VrsEvalFn = for<'a, 'b> fn(
     usize,
 ) -> bool;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vrs_eval_less(
     r: &mut Raster<'_>,
     t: &PreparedTri,
@@ -559,6 +562,7 @@ pub(super) fn vrs_eval_less(
 ) -> bool {
     r.vrs_eval_superquad::<false>(t, sx, sy, x0, y0, x1, y1, flags, lane_count)
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vrs_eval_lequal(
     r: &mut Raster<'_>,
     t: &PreparedTri,

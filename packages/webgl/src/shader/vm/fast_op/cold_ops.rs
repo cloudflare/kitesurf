@@ -40,6 +40,7 @@ use crate::shader::ir::Op;
 /// Rare mask-stack control ops behind one outlined dispatcher. Returns target, `sp`, `all_active`
 /// and a back-jump flag packed into one `u64`; `u32::MAX` means the block did not branch.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_rare_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     masks: &mut LaneMasks,
@@ -323,6 +324,7 @@ pub(super) fn exec_rare_fast(
 /// Cold op bodies behind one outlined dispatcher: its several call sites keep `wasm-opt -O3`'s
 /// single-caller inliner from pulling rare handlers back into `run`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_cold_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     ctx: &Ctx<'_>,

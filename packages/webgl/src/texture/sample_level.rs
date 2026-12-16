@@ -50,8 +50,7 @@ pub(super) fn quad_use_min<const REQUIRE_FINITE: bool>(
 ) -> u8 {
     let rho = quad_rho(*us, *vs, width, height);
     let mut use_min = 0u8;
-    for lane in 0..4 {
-        let r = rho[lane];
+    for (lane, &r) in rho.iter().enumerate() {
         if (!REQUIRE_FINITE || r.is_finite()) && r > mag_rho {
             use_min |= 1 << lane;
         }
@@ -94,8 +93,8 @@ pub(super) fn sample_level0_quad_mixed(
     let mag = state.mag_rho();
     let rho = quad_rho(us, vs, width, height);
     let mut use_min = 0u8;
-    for lane in 0..4 {
-        if rho[lane] > mag {
+    for (lane, &r) in rho.iter().enumerate() {
+        if r > mag {
             use_min |= 1 << lane;
         }
     }
@@ -137,8 +136,8 @@ pub(super) fn sample_single_level_quad_mixed(
     let mag_rho = state.mag_rho();
     let rho = quad_rho(us, vs, width, height);
     let mut use_min = 0u8;
-    for lane in 0..4 {
-        if rho[lane].is_finite() && rho[lane] > mag_rho {
+    for (lane, &r) in rho.iter().enumerate() {
+        if r.is_finite() && r > mag_rho {
             use_min |= 1 << lane;
         }
     }

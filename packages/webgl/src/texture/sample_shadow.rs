@@ -355,16 +355,12 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
     active: &Lane16,
 ) -> Option<Lane16> {
     let mut out = [Lane4::zero(); 4];
-    for q in 0..4 {
+    for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
         let value = if linear {
-            let Some(x) = fast_taps_rule(ws, u.0[q]) else {
-                return None;
-            };
+            let x = fast_taps_rule(ws, u.0[q])?;
             let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2);
-            let Some(y) = fast_taps_rule(wt, v.0[q]) else {
-                return None;
-            };
+            let y = fast_taps_rule(wt, v.0[q])?;
             let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2);
             let depth = |xs: [usize; 4], ys: [usize; 4]| {
                 Lane4::from_f32s(
@@ -396,7 +392,7 @@ pub(super) fn sample_shadow_4quads<S: ShadowDepthSource>(
             shadow_compare_lane(func, d, refs)
         };
         let mask = active.0[q].ne(Lane4::zero());
-        out[q] = Lane4::select(mask, value, Lane4::zero());
+        *slot = Lane4::select(mask, value, Lane4::zero());
     }
     Some(Lane16(out))
 }
@@ -484,14 +480,14 @@ pub(super) fn sample_shadow_depth_nearest_clamp_16(
 ) -> Lane16 {
     let zero = Lane4::zero();
     let mut out = [Lane4::zero(); 4];
-    for q in 0..4 {
+    for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
         let xs = clamp_nearest_taps(u.0[q], w_max);
         let ys = clamp_nearest_taps(v.0[q], h_max);
         let depth = depth_gather(depth, row_offset_taps(xs, ys, w), last);
         let value = shadow_compare_clamped(func, depth, refs);
         let mask = active.0[q].ne(zero);
-        out[q] = Lane4::select(mask, value, zero);
+        *slot = Lane4::select(mask, value, zero);
     }
     Lane16(out)
 }
@@ -513,7 +509,7 @@ pub(super) fn sample_shadow_depth_linear_clamp_16(
 ) -> Lane16 {
     let zero = Lane4::zero();
     let mut out = [Lane4::zero(); 4];
-    for q in 0..4 {
+    for (q, slot) in out.iter_mut().enumerate() {
         let refs = clamp_ref_lane(ref_z.0[q]);
         let x = clamp_linear_taps(u.0[q], w_max);
         let y = clamp_linear_taps(v.0[q], h_max);
@@ -529,7 +525,7 @@ pub(super) fn sample_shadow_depth_linear_clamp_16(
         let bot = c01.add(c11.sub(c01).mul(x.2));
         let value = top.add(bot.sub(top).mul(y.2));
         let mask = active.0[q].ne(zero);
-        out[q] = Lane4::select(mask, value, zero);
+        *slot = Lane4::select(mask, value, zero);
     }
     Lane16(out)
 }

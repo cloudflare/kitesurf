@@ -419,8 +419,8 @@ pub(super) fn fixed_weights4(f: Lane4) -> Weight4 {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
         let mut out = [0i32; 4];
-        for l in 0..4 {
-            out[l] = (f32::from_bits(f.0[l]) * 256.0 + 0.5) as i32;
+        for (bits, slot) in f.0.iter().zip(out.iter_mut()) {
+            *slot = (f32::from_bits(*bits) * 256.0 + 0.5) as i32;
         }
         out
     }

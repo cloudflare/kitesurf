@@ -698,8 +698,8 @@ pub(super) fn mag_bits_4(lod: Lane4) -> u8 {
     {
         let l = lod.to_f32s();
         let mut bits = 0u8;
-        for q in 0..4 {
-            if !l[q].is_finite() || l[q] <= 0.0 {
+        for (q, v) in l.iter().enumerate() {
+            if !v.is_finite() || *v <= 0.0 {
                 bits |= 1 << q;
             }
         }
@@ -819,9 +819,7 @@ pub(super) fn lod_plan_4quads(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let Some((mag, l, h)) = lod_quad_plan(lod.0[q], mip, state, max) else {
-            return None;
-        };
+        let (mag, l, h) = lod_quad_plan(lod.0[q], mip, state, max)?;
         if mag {
             mag_bits |= 1 << q;
             continue;

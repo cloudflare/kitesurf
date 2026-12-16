@@ -910,8 +910,8 @@ pub(super) fn f16_decode_classifies_all_finite_and_special_halves() {
             assert!(want.is_finite(), "finite {h:#06x}");
         }
         let got = f16_to_f32_x4([h; 4]).to_f32s();
-        for l in 0..4 {
-            assert_eq!(got[l].to_bits(), want.to_bits(), "half {h:#06x} lane {l}");
+        for (l, g) in got.iter().enumerate() {
+            assert_eq!(g.to_bits(), want.to_bits(), "half {h:#06x} lane {l}");
         }
     }
     assert_eq!(finite, 63_488);
@@ -1029,7 +1029,6 @@ pub(super) fn f32_to_f16_x4_and_encode_flipped_match_scalar_at_every_boundary() 
     for bits in 0x32ff_f000u32..=0x3300_1000 {
         push(bits);
     }
-    drop(push);
     for h in 0u16..=u16::MAX {
         let bits = f16_to_f32(h).to_bits();
         values.push(f32::from_bits(bits));

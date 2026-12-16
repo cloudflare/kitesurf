@@ -303,17 +303,16 @@ pub(super) fn fixed_point_blend_stays_within_one_lsb_of_float_reference() {
 /// VRS partial masks must touch only their covered lanes and honor forced alpha.
 #[test]
 pub(super) fn vrs_fast_blend_respects_partial_masks_and_force_alpha() {
-    let make_cache = || {
-        let mut cache = TileCache::default();
-        cache.color = core::array::from_fn(|i| {
+    let make_cache = || TileCache {
+        color: core::array::from_fn(|i| {
             [
                 (i as u8).wrapping_mul(7),
                 (i as u8).wrapping_mul(13),
                 (i as u8).wrapping_mul(29),
                 (i as u8).wrapping_add(64),
             ]
-        });
-        cache
+        }),
+        ..Default::default()
     };
     let alphas = [0.0f32, 0.5, 1.0, 1.0 / 255.0];
     let colors = [

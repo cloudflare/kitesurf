@@ -215,8 +215,10 @@ pub(super) fn run_cached_frag_depth(
     let mut t = target(32, 32);
     let mut batch = Box::new(Batch::default());
     batch.reset(0);
-    let mut cache = TileCache::default();
-    cache.loaded_color = u32::MAX;
+    let mut cache = TileCache {
+        loaded_color: u32::MAX,
+        ..Default::default()
+    };
     cached_frag_depth_setup(&mut batch, &mut cache);
     let mut vm = ShaderVm::new();
     let mut hiz = HizState::default();
@@ -560,7 +562,6 @@ pub(super) fn simd_canvas_blend_modes_match_scalar_reference() {
             eq_rgb: BlendEquation::Add,
             eq_alpha: BlendEquation::Add,
             constant_color: [0.65, 0.35, 0.85, 0.55],
-            ..BlendState::default()
         },
         BlendState {
             enabled: true,
@@ -581,7 +582,6 @@ pub(super) fn simd_canvas_blend_modes_match_scalar_reference() {
             eq_rgb: BlendEquation::Add,
             eq_alpha: BlendEquation::ReverseSubtract,
             constant_color: [0.3, 0.7, 0.5, 0.4],
-            ..BlendState::default()
         },
         BlendState {
             enabled: true,

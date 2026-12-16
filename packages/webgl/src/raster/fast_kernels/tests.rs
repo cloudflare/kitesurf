@@ -497,7 +497,7 @@ fn uniforms_for(prog: &CompiledProgram, rng: &mut Rng) -> Vec<f32> {
         let per = d.ty.scalar_count();
         let elems = d.array_len.max(1) as usize;
         let stride = if d.array_stride == 0 {
-            per as usize
+            per
         } else {
             d.array_stride as usize
         };
@@ -511,7 +511,7 @@ fn uniforms_for(prog: &CompiledProgram, rng: &mut Rng) -> Vec<f32> {
                     "gaussianWeights" => rng.f32().abs() + 0.01,
                     _ => rng.f32() * 0.5 + 0.5,
                 };
-                if let Some(slot) = u.get_mut(off as usize + e * stride + k as usize) {
+                if let Some(slot) = u.get_mut(off as usize + e * stride + k) {
                     *slot = v;
                 }
             }
@@ -2381,7 +2381,7 @@ fn sin_lane16_fast_path_matches_the_reference() {
         -1.0,
         2.0,
         -2.0,
-        3.141_592_7,
+        core::f32::consts::PI,
         100.0,
         65_535.5,
         -65_535.5,
@@ -2436,7 +2436,7 @@ fn cos_lane16_fast_path_matches_the_reference() {
         -1.0,
         2.0,
         -2.0,
-        3.141_592_7,
+        core::f32::consts::PI,
         100.0,
         65_535.5,
         -65_535.5,
@@ -3122,7 +3122,8 @@ fn scalar_bin_helper_matches_lane16_ops_and_rejects_vectors() {
     let mut consts = [0.0f32; MAX_TAPE_CONSTS];
     consts[0] = rng.f32();
     consts[1] = rng.f32();
-    let cases: [(u8, fn(Lane16, Lane16) -> Lane16); 6] = [
+    type BinCase = (u8, fn(Lane16, Lane16) -> Lane16);
+    let cases: [BinCase; 6] = [
         (K_ADD, |a, b| a.add(b)),
         (K_SUB, |a, b| a.sub(b)),
         (K_MUL, |a, b| a.mul(b)),

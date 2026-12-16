@@ -2350,7 +2350,7 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
     let mut out = [Lane16::splat_f32(7.0); 4];
     bound.texel_fetch_2d_16(0, &x, &y, &Lane16::zero(), &active, &mut out);
     let expected = |ix: f32, iy: f32, c: usize| -> f32 {
-        if ix >= 0.0 && ix < 3.0 && iy >= 0.0 && iy < 2.0 {
+        if (0.0..3.0).contains(&ix) && (0.0..2.0).contains(&iy) {
             floats[(iy as usize * 3 + ix as usize) * 4 + c]
         } else {
             0.0
@@ -2359,14 +2359,14 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
     for q in 0..4 {
         let on = q == 0 || q == 2;
         for lane in 0..4 {
-            for c in 0..4 {
+            for (c, out_c) in out.iter().enumerate() {
                 let want = if on {
                     expected(xs[q][lane], ys[q][lane], c)
                 } else {
                     0.0
                 };
                 assert_eq!(
-                    out[c].0[q].to_f32s()[lane].to_bits(),
+                    out_c.0[q].to_f32s()[lane].to_bits(),
                     want.to_bits(),
                     "batch q{q} l{lane} c{c}"
                 );
@@ -2377,11 +2377,11 @@ pub(super) fn texel_fetch_2d_rgba32f_bit_exact_with_out_of_bounds_and_partial_ma
         let xq = Lane4::from_f32s(xs[q][0], xs[q][1], xs[q][2], xs[q][3]);
         let yq = Lane4::from_f32s(ys[q][0], ys[q][1], ys[q][2], ys[q][3]);
         let got = tex.texel_fetch_2d(xq, yq, Lane4::zero());
-        for c in 0..4 {
+        for (c, got_c) in got.iter().enumerate() {
             for lane in 0..4 {
                 let want = expected(xs[q][lane], ys[q][lane], c);
                 assert_eq!(
-                    got[c].to_f32s()[lane].to_bits(),
+                    got_c.to_f32s()[lane].to_bits(),
                     want.to_bits(),
                     "lane4 q{q} l{lane} c{c}"
                 );

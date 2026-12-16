@@ -82,12 +82,12 @@ impl<'a> Raster<'a> {
         let batch = &*self.batch;
         let RenderTarget { colors, depth, .. } = &mut *self.target;
         let variant = usize::from(front);
-        let mut depth_buf: Option<&mut [f32]> = if write_depth {
+        let depth_buf: Option<&mut [f32]> = if write_depth {
             depth.as_deref_mut()
         } else {
             None
         };
-        if let Some(buf) = depth_buf.as_deref_mut() {
+        if let Some(buf) = depth_buf {
             MRT_DEPTH_LOOP[variant](batch, alive_bits, early, buf, width, height);
         }
         for i in 0..count {

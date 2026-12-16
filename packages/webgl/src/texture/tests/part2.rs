@@ -2057,7 +2057,7 @@ pub(super) fn fast_2d_unit_sample_matches_bound_sample() {
         Lane16::splat_f32(1.0),
         Lane16::from_array(core::array::from_fn(|i| if i / 4 == 1 { 0.0 } else { 1.0 })),
         Lane16::from_array(core::array::from_fn(|i| {
-            if i < 4 || i >= 12 {
+            if !(4..12).contains(&i) {
                 0.0
             } else {
                 1.0

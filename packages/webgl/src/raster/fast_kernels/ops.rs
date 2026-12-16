@@ -1196,10 +1196,10 @@ fn tape_sample2d_fused_slow<const FMA: bool>(
     let w = lane_at_slice(op.c(), 0, regs, mask, inputs, uniforms, consts);
     let mut sampled = [Lane16::zero(); 4];
     samplers.sample_2d_16(fused_sampler(op), &u, &v, active, &mut sampled);
-    for k in 0..width {
+    for (k, s) in sampled.iter().enumerate().take(width) {
         let idx = (dst + k) & mask;
         let acc = regs[idx];
-        regs[idx] = fused_lane::<FMA>(sampled[k], w, acc);
+        regs[idx] = fused_lane::<FMA>(*s, w, acc);
     }
 }
 
@@ -1333,8 +1333,8 @@ pub(super) fn tape_discard_if(
     let cond = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
     let all = active.mask_all();
     let mut bits = 0u16;
-    for q in 0..4 {
-        bits |= discard_bits(cond[q], active.0[q], all) << (q * 4);
+    for (q, c) in cond.iter().enumerate() {
+        bits |= discard_bits(*c, active.0[q], all) << (q * 4);
     }
     *discard_mask |= bits;
 }
@@ -1363,8 +1363,8 @@ pub(super) fn tape_discard_cmp(
     };
     let all = active.mask_all();
     let mut bits = 0u16;
-    for q in 0..4 {
-        bits |= discard_bits(cond[q], active.0[q], all) << (q * 4);
+    for (q, c) in cond.iter().enumerate() {
+        bits |= discard_bits(*c, active.0[q], all) << (q * 4);
     }
     *discard_mask |= bits;
 }
@@ -1482,12 +1482,12 @@ pub(super) fn tape_sqrt(
     let quads = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
     let out = &mut regs[dst];
     if op.kind() & 0x1f == K_SQRT {
-        for q in 0..4 {
-            out.0[q] = quads[q].sqrt();
+        for (slot, qv) in out.0.iter_mut().zip(quads) {
+            *slot = qv.sqrt();
         }
     } else {
-        for q in 0..4 {
-            out.0[q] = quads[q].rsqrt();
+        for (slot, qv) in out.0.iter_mut().zip(quads) {
+            *slot = qv.rsqrt();
         }
     }
 }
@@ -1518,10 +1518,10 @@ pub(super) fn tape_dot3(
         return false;
     };
     let mut quads = [Lane4::zero(); 4];
-    for q in 0..4 {
+    for (q, slot) in quads.iter_mut().enumerate() {
         let av = a.quad(q);
         let bv = b.quad(q);
-        quads[q] = av[0].mul(bv[0]).add(av[1].mul(bv[1])).add(av[2].mul(bv[2]));
+        *slot = av[0].mul(bv[0]).add(av[1].mul(bv[1])).add(av[2].mul(bv[2]));
     }
     out[0] = Lane16(quads);
     true

@@ -169,24 +169,26 @@ pub(super) fn vrs_staged_quads_match_scalar_for_partial_and_full_slots() {
                 exp_depth[slot][lane] = zc;
             }
             raster.finish_staged_vrs(&tri);
-            for v in 0..stride {
-                for slot in 0..QUADS_PER_BATCH {
-                    let got = raster.batch.fs_in[v].0[slot].to_f32s();
+            for (v, (fs, exp_v_slot)) in raster.batch.fs_in.iter().zip(exp_v.iter()).enumerate() {
+                for (slot, exp_slot) in exp_v_slot.iter().enumerate() {
+                    let got = fs.0[slot].to_f32s();
                     for lane in 0..4 {
                         assert_f32_same(
                             got[lane],
-                            exp_v[v][slot][lane],
+                            exp_slot[lane],
                             &format!("n={n} v={v} slot={slot} lane={lane}"),
                         );
                     }
                 }
             }
-            for slot in 0..QUADS_PER_BATCH {
-                let got = raster.batch.depth[slot].to_f32s();
+            for (slot, (depth, exp_slot)) in
+                raster.batch.depth.iter().zip(exp_depth.iter()).enumerate()
+            {
+                let got = depth.to_f32s();
                 for lane in 0..4 {
                     assert_f32_same(
                         got[lane],
-                        exp_depth[slot][lane],
+                        exp_slot[lane],
                         &format!("n={n} depth slot={slot} lane={lane}"),
                     );
                 }
@@ -296,12 +298,12 @@ pub(super) fn vrs_staged_quad_matches_scalar_for_non_positive_and_nan_inv_w() {
             raster.finish_staged_vrs(&tri);
             let (vals, zc) = vrs_scalar_center(&tri, w1, w2, &src);
             let got = raster.batch.fs_in[0].0[0].to_f32s();
-            for lane in 0..3 {
-                assert_f32_same(got[lane], vals[0], &format!("{name} lane {lane}"));
+            for (lane, g) in got.iter().enumerate().take(3) {
+                assert_f32_same(*g, vals[0], &format!("{name} lane {lane}"));
             }
             let got_z = raster.batch.depth[0].to_f32s();
-            for lane in 0..3 {
-                assert_f32_same(got_z[lane], zc, &format!("{name} z lane {lane}"));
+            for (lane, g) in got_z.iter().enumerate().take(3) {
+                assert_f32_same(*g, zc, &format!("{name} z lane {lane}"));
             }
             assert_f32_same(got[3], 103.0, &format!("{name} untouched lane"));
         });

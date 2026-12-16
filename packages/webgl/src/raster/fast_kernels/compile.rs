@@ -369,7 +369,7 @@ fn source_masks(raw: &[RawOp]) -> (u64, u64, u64, bool) {
     // Sample-only tapes read uniforms and constants as cheap broadcasts, so hoisting them
     // into full temp registers costs more than it saves and disables the input UV fast path.
     // A tape that reads each source once pays a copy for every hoisted run and gains nothing.
-    let distinct = input.count_ones() + uniform.count_ones() + u32::from(constant.count_ones());
+    let distinct = input.count_ones() + uniform.count_ones() + constant.count_ones();
     let skip_hoist = (any_uv && !any_other) || reads <= distinct;
     (input, uniform, constant, skip_hoist)
 }
@@ -1492,13 +1492,8 @@ fn encode_tape_ops(
                 K_SAMPLE2D_MADD | K_SAMPLE2D_MULS => width as u8,
                 K_VADD | K_VSUB | K_VMUL | K_VMULS | K_VFMADD | K_VFMADDS | K_LOAD | K_DIV
                 | K_MAX | K_MIN | K_SELECT | K_POW => width as u8,
-                K_MUL => {
-                    if op.kind() & 0x80 != 0 {
-                        width as u8
-                    } else {
-                        1
-                    }
-                }
+                K_MUL if op.kind() & 0x80 != 0 => width as u8,
+                K_MUL => 1,
                 _ => 1,
             }
         };
@@ -2194,9 +2189,9 @@ fn remap_high_uniforms(
         }
         let fresh16 = u16::try_from(fresh).ok()?;
         let mut a = [RVal::Unused; 4];
-        for k in 0..len {
+        for (k, slot) in a.iter_mut().enumerate().take(len) {
             let idx = start + k as u16;
-            a[k] = RVal::Uniform(idx);
+            *slot = RVal::Uniform(idx);
             mapping.push((idx, fresh16 + k as u16));
         }
         loads.push(RawOp {

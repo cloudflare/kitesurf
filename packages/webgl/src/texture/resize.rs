@@ -18,7 +18,7 @@ pub(super) fn blit(
         return;
     }
     // Plain RGBA8-to-RGBA8 copies are row moves; the scalar path handles short buffers.
-    if let (TexelData::U8(dst_bytes), TexelData::U8(src_bytes)) = (&mut *dst, &*src) {
+    if let (TexelData::U8(dst_bytes), TexelData::U8(src_bytes)) = (&mut *dst, src) {
         let dw = dst_width as usize;
         let sw = src_width as usize;
         let row_bytes = (w as usize).saturating_mul(4);
@@ -248,7 +248,7 @@ pub(super) fn wrap_floor(x: f32, period: f32) -> f32 {
 pub(super) fn wrap_coord(t: f32, size: u32, mode: WrapMode) -> (usize, usize, f32) {
     let n = size as f32;
     let x = t * n - 0.5;
-    if size == 0 || size > i32::MAX as u32 / 2 || !(x.abs() < 1e9) {
+    if size == 0 || size > i32::MAX as u32 / 2 || x.is_nan() || x.abs() >= 1e9 {
         return wrap_coord_slow(t, size, mode);
     }
     if let WrapMode::MirroredRepeat = mode {

@@ -87,6 +87,7 @@ fn sample_window4(
 /// window and every lane is live. A partial batch, an overlapping input or a dead quad merges
 /// through a temp, writing only active lanes so inactive lanes keep their earlier values.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn exec_sample_2d_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     ctx: &Ctx<'_>,

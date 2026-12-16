@@ -509,7 +509,7 @@ impl<'a> Raster<'a> {
                 }
                 continue;
             }
-            for li in 0..4usize {
+            for (li, z) in zs.iter().enumerate() {
                 if qm & (1 << li) == 0 {
                     continue;
                 }
@@ -529,7 +529,7 @@ impl<'a> Raster<'a> {
                 if write_depth {
                     if let Some(buf) = depth.as_mut() {
                         if let Some(slot) = buf.get_mut(idx) {
-                            *slot = zs[li];
+                            *slot = *z;
                         }
                     }
                 }

@@ -405,6 +405,7 @@ pub(super) fn flush_frag_depth_target_quad_general<const LEQUAL: bool>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn frag_depth_target_general_less(
     batch: &Batch,
     alive_bits: u32,
@@ -431,6 +432,7 @@ pub(super) fn frag_depth_target_general_less(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn frag_depth_target_general_lequal(
     batch: &Batch,
     alive_bits: u32,

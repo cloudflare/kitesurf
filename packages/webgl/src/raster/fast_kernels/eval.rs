@@ -401,7 +401,7 @@ pub(super) fn eval_tape(
             )
         }
     } else {
-        let mask = discard_mask.as_deref_mut();
+        let mask = discard_mask;
         if tape.has_fused() {
             eval_tape_ops::<32, true>(
                 tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,

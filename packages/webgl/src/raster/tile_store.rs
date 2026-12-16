@@ -355,12 +355,12 @@ pub(super) fn const_sloped_z(tri: &PreparedTri, x: i32, py: i32) -> f32 {
     let dz1 = tri.z[1] - z0;
     let dz2 = tri.z[2] - z0;
     let mut z = z0 + w1 * dz1;
-    z = z + w2 * dz2;
+    z += w2 * dz2;
     let bias = tri.depth_bias;
     if bias != 0.0 {
-        z = z + bias;
+        z += bias;
     }
-    z.max(0.0).min(1.0)
+    z.max(0.0).clamp(0.0, 1.0)
 }
 
 /// Edge value at sample column `x`, in the same order as the Lane4 edge evaluation.

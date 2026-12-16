@@ -209,7 +209,7 @@ impl NativeFragKernel {
 
     /// Evaluates the kernel and reports the active lanes retired by `discard` in `discard_mask`,
     /// where bit `lane` is set for each active lane the shader discards.
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn eval_color_discard(
         &self,
         inputs: &[Lane16],
