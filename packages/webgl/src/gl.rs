@@ -1490,8 +1490,8 @@ struct BackingRead {
 const CLIP_CACHE_MAX_ENTRIES: usize = 8;
 /// Total bytes a `StaticClipCache` may retain across all entries.
 const CLIP_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Largest vertex stream a single cache entry will store.
-const CLIP_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+/// Largest raw entry (clip stream plus indices) a single cache entry stores.
+const CLIP_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Draw state that determines `reject_triangle_verts` output for one cached stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8487,6 +8487,21 @@ impl GlContext {
         self.dedup_gen
     }
 
+    /// Exact index-slice equality with 16-byte vector compares, replacing the byte-wise memcmp.
+    fn indices_match(a: &[u32], b: &[u32]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let (a_quads, a_rem) = a.as_chunks::<4>();
+        let (b_quads, b_rem) = b.as_chunks::<4>();
+        for (left, right) in a_quads.iter().zip(b_quads.iter()) {
+            if left != right {
+                return false;
+            }
+        }
+        a_rem == b_rem
+    }
+
     /// Maps this draw's indices onto unique vertices so a shared mesh shades each one once.
     /// `None` means the direct path, which shades every index occurrence.
     #[inline(never)]
@@ -8494,7 +8509,9 @@ impl GlContext {
         if indices.len() < 32 {
             return None;
         }
-        if self.dedup_cache_valid && self.dedup_cached_indices.as_slice() == indices {
+        if self.dedup_cache_valid
+            && Self::indices_match(self.dedup_cached_indices.as_slice(), indices)
+        {
             return Some(Dedup::Dense(self.dedup_cached_min));
         }
         let first = indices.first().copied().unwrap_or(0);
@@ -11336,7 +11353,11 @@ fn write_float_lanes_slow(
 
 /// Resolves the byte offset of the element a `divisor` attribute reads for one instance.
 fn instance_base(attrib: &ResolvedAttrib, instance: u32) -> usize {
-    let element = instance.checked_div(attrib.divisor).unwrap_or(0);
+    let element = match attrib.divisor {
+        0 => 0,
+        1 => instance,
+        divisor => instance / divisor,
+    };
     (element as usize).saturating_mul(attrib.stride).saturating_add(attrib.offset)
 }
 
