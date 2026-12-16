@@ -2169,10 +2169,122 @@ impl Compiler {
         if cond.ty.kind() != Kind::Bool || !cond.ty.is_scalar() {
             return Err(err_ternary_condition(&cond.ty));
         }
+        if self.ternary_needs_branch() {
+            return self.lazy_ternary(cond);
+        }
         let t = self.expr()?;
         self.toks.expect(&Tok::Colon)?;
         let f = self.assign()?;
         let v = self.b.select(&cond, &t, &f)?;
+        Ok(self.keep_unsigned(v, &[&t, &f]))
+    }
+
+    /// True when either arm of the ternary at the cursor calls a user function, samples a
+    /// texture, or assigns, so the ternary lowers to a masked branch instead of `Select`.
+    fn ternary_needs_branch(&self) -> bool {
+        let then_start = self.toks.pos;
+        let mut depth = 0i32;
+        let mut pending = 0u32;
+        let mut i = then_start;
+        let colon = loop {
+            match self.toks.tok(i) {
+                Tok::Eof | Tok::Semi => return false,
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Tok::Question if depth == 0 => pending += 1,
+                Tok::Colon if depth == 0 => {
+                    if pending == 0 {
+                        break i;
+                    }
+                    pending -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        };
+        let else_start = colon + 1;
+        depth = 0;
+        pending = 0;
+        i = else_start;
+        let else_end = loop {
+            match self.toks.tok(i) {
+                Tok::Eof | Tok::Semi | Tok::Comma => break i,
+                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
+                Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                    if depth == 0 {
+                        break i;
+                    }
+                    depth -= 1;
+                }
+                Tok::Question if depth == 0 => pending += 1,
+                Tok::Colon if depth == 0 => {
+                    if pending == 0 {
+                        break i;
+                    }
+                    pending -= 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        };
+        self.arm_has_work(then_start, colon) || self.arm_has_work(else_start, else_end)
+    }
+
+    /// True when tokens `from..to` contain an assignment, increment/decrement, user call,
+    /// texture lookup, or `out`-parameter builtin call.
+    fn arm_has_work(&self, from: usize, to: usize) -> bool {
+        (from..to).any(|i| match self.toks.tok(i) {
+            Tok::Eq
+            | Tok::PlusEq
+            | Tok::MinusEq
+            | Tok::StarEq
+            | Tok::SlashEq
+            | Tok::PercentEq
+            | Tok::AmpEq
+            | Tok::PipeEq
+            | Tok::CaretEq
+            | Tok::ShlEq
+            | Tok::ShrEq
+            | Tok::PlusPlus
+            | Tok::MinusMinus => true,
+            Tok::Ident(name) if *self.toks.tok(i + 1) == Tok::LParen => {
+                self.function_overloads(name).is_some()
+                    || is_texture_function(name)
+                    || matches!(name.as_bytes(), b"modf" | b"frexp")
+            }
+            _ => false,
+        })
+    }
+
+    /// Lowers a ternary as a masked `if`/`else` so each lane runs only its taken arm. Equal
+    /// arm types write one fresh destination; mixed types merge after the branch with `select`.
+    fn lazy_ternary(&mut self, cond: Val) -> Result<Val, String> {
+        let mut branch = self.b.begin_if(cond.lane(0));
+        let t = self.expr()?;
+        let dst = self.b.alloc(&t.ty);
+        let then_place = self.b.place_of(&dst);
+        self.b.store(&then_place, &t)?;
+        self.toks.expect(&Tok::Colon)?;
+        self.b.begin_else(&mut branch);
+        let f = self.assign()?;
+        let same_type = f.ty == dst.ty;
+        let else_val = if same_type {
+            let else_place = self.b.place_of(&dst);
+            self.b.store(&else_place, &f)?;
+            dst.clone()
+        } else {
+            let saved = self.b.alloc(&f.ty);
+            let else_place = self.b.place_of(&saved);
+            self.b.store(&else_place, &f)?;
+            saved
+        };
+        self.b.end_if(branch);
+        let v = if same_type { else_val } else { self.b.select(&cond, &dst, &else_val)? };
         Ok(self.keep_unsigned(v, &[&t, &f]))
     }
 
@@ -5086,6 +5198,135 @@ void main(){
     fn red_channel(src: &str, uniforms: &[f32]) -> f32 {
         let outputs = run_fragment_uniforms(src, GlApi::WebGl2, uniforms, &NullSampler);
         outputs[0][0].to_array()[0]
+    }
+
+    #[test]
+    fn lazy_ternary_with_texture_call_skips_untaken_arm() {
+        let src = r#"#version 300 es
+precision highp float;
+uniform bool u_flag;
+uniform sampler2D u_tex;
+in vec2 v_uv;
+out vec4 fragColor;
+float sampleShadow(vec2 uv) { return texture(u_tex, uv).r; }
+void main() {
+  float s = u_flag ? sampleShadow(v_uv) : 1.0;
+  fragColor = vec4(vec3(s), 1.0);
+}
+"#;
+        let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPush { .. })));
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskElse { .. })));
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPop)));
+        let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
+        assert!(compiled.ops.iter().any(|op| matches!(op, Op::MaskPush { .. } | Op::IfCmp { .. })));
+        assert!(compiled.ops.iter().any(|op| matches!(op, Op::MaskElse { .. })));
+        assert!(compiled.ops.iter().any(|op| matches!(op, Op::MaskPop)));
+
+        let samplers = RecordingSampler::new((1.0, 1.0));
+        let outputs = run_fragment_uniforms(src, GlApi::WebGl2, &[0.0], &samplers);
+        assert!(samplers.slots.borrow().is_empty(), "false u_flag must skip the sample");
+        for lane in outputs[0][0].to_array() {
+            assert!((lane - 1.0).abs() < 1e-6, "false lane {lane}");
+        }
+
+        let samplers = RecordingSampler::new((1.0, 1.0));
+        let outputs =
+            run_fragment_uniforms(src, GlApi::WebGl2, &[f32::from_bits(u32::MAX)], &samplers);
+        assert_eq!(samplers.slots.borrow().len(), 4, "true u_flag samples each quad");
+        for lane in outputs[0][0].to_array() {
+            assert!((lane - SAMPLE_COLOR[0]).abs() < 1e-6, "true lane {lane}");
+        }
+    }
+
+    #[test]
+    fn lazy_ternary_with_texture_call_runs_only_taken_lanes() {
+        let src = r#"#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+in vec4 v_data;
+out vec4 fragColor;
+float sampleShadow(vec2 uv) { return texture(u_tex, uv).r; }
+void main() {
+  float s = v_data.w > 0.5 ? sampleShadow(v_data.xy) : 1.0;
+  fragColor = vec4(vec3(s), 1.0);
+}
+"#;
+        let flags: [f32; 16] = core::array::from_fn(|i| match i {
+            4 | 8..=11 => 1.0,
+            _ => 0.0,
+        });
+        let inputs =
+            [Lane16::zero(), Lane16::zero(), Lane16::zero(), Lane16::from_array(flags)];
+        let samplers = RecordingSampler::new((1.0, 1.0));
+        let (outputs, alive) = run_fragment(src, GlApi::WebGl2, &inputs, &samplers);
+        assert!(alive.all_true());
+        // Quad 0 is all false, quad 1 has one true lane, quad 2 is all true, quad 3 is all false.
+        assert_eq!(samplers.slots.borrow().len(), 2, "only active quads sample");
+        let got = outputs[0][0].to_array();
+        for lane in 0..16 {
+            let want = if flags[lane] > 0.5 { SAMPLE_COLOR[0] } else { 1.0 };
+            assert!((got[lane] - want).abs() < 1e-6, "lane {lane}: {} != {want}", got[lane]);
+        }
+    }
+
+    #[test]
+    fn ternary_side_effects_mutate_only_the_taken_arm() {
+        let src = r#"#version 300 es
+precision highp float;
+in float v_flag;
+out vec4 fragColor;
+void main() {
+  float x = 0.0;
+  float y = 0.0;
+  bool c = v_flag > 0.5;
+  float z = c ? (x += 1.0) : (y += 1.0);
+  fragColor = vec4(x, y, z, 1.0);
+}
+"#;
+        let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPush { .. })));
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskElse { .. })));
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::MaskPop)));
+        let flags: [f32; 16] = core::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { 0.0 });
+        let (outputs, alive) =
+            run_fragment(src, GlApi::WebGl2, &[Lane16::from_array(flags)], &NullSampler);
+        assert!(alive.all_true());
+        let xs = outputs[0][0].to_array();
+        let ys = outputs[0][1].to_array();
+        let zs = outputs[0][2].to_array();
+        for lane in 0..16 {
+            let (want_x, want_y) = if flags[lane] > 0.5 { (1.0, 0.0) } else { (0.0, 1.0) };
+            assert!((xs[lane] - want_x).abs() < 1e-6, "lane {lane} x={}", xs[lane]);
+            assert!((ys[lane] - want_y).abs() < 1e-6, "lane {lane} y={}", ys[lane]);
+            assert!((zs[lane] - 1.0).abs() < 1e-6, "lane {lane} z={}", zs[lane]);
+        }
+    }
+
+    #[test]
+    fn simple_math_ternary_stays_branchless_select() {
+        let src = r#"#version 300 es
+precision highp float;
+in float a;
+out vec4 fragColor;
+void main() {
+  vec4 c = a > 0.0 ? vec4(1.0) : vec4(0.0);
+  float m = a > 0.0 ? max(a, 0.0) : 0.0;
+  fragColor = c + vec4(vec3(m), 0.0);
+}
+"#;
+        let raw = ok(src, ShaderStage::Fragment, GlApi::WebGl2);
+        assert!(raw.ops.iter().any(|op| matches!(op, Op::Select { .. })));
+        assert!(!raw.ops.iter().any(|op| matches!(
+            op,
+            Op::MaskPush { .. } | Op::MaskElse { .. } | Op::MaskPop
+        )));
+        let compiled = optimize_and_verify(raw).expect("optimizer accepts the shader");
+        assert!(compiled.ops.iter().any(|op| matches!(op, Op::Select { .. } | Op::VecSelect { .. })));
+        assert!(!compiled.ops.iter().any(|op| matches!(
+            op,
+            Op::MaskPush { .. } | Op::IfCmp { .. } | Op::MaskElse { .. } | Op::MaskPop
+        )));
     }
 
     #[test]
