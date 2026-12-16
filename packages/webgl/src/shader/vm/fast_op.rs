@@ -174,6 +174,11 @@ impl Tag {
     pub(crate) const VecLoadInputReturnVec4: u8 = 132;
     pub(crate) const VecBinNorm3: u8 = 133;
     pub(crate) const Dot3Max: u8 = 134;
+    pub(crate) const Mod: u8 = 135;
+    pub(crate) const FloorMod: u8 = 136;
+    pub(crate) const Trunc: u8 = 137;
+    pub(crate) const SampleCubeLod: u8 = 138;
+    pub(crate) const TextureSize2D: u8 = 139;
 }
 
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.
@@ -405,13 +410,48 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
                 Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::SampleCube { .. } | Op::TextureSize2D { .. } => {
-            Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
+        Op::TextureSize2D { dst, sampler, lod } => {
+            if dst < FAST_REG_CAP as u16 - 1 && lod < FAST_REG_CAP as u16 {
+                Some(FastOp::new(
+                    Tag::TextureSize2D,
+                    dst as u8,
+                    sampler,
+                    lod as u8,
+                    0,
+                    0,
+                    0,
+                ))
+            } else {
+                Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
+            }
         }
-        // The W34 texture ops stay on the shared cold sampler path: they re-read their wide op and
-        // never add a dispatch arm (or a register window) to the hot loop.
-        Op::SampleCubeLod { .. }
-        | Op::Sample2DArray { .. }
+        Op::SampleCubeLod {
+            dst,
+            sampler,
+            dir,
+            lod,
+        } => {
+            if dst < FAST_REG_CAP as u16 - 3
+                && dir < FAST_REG_CAP as u16 - 2
+                && lod < FAST_REG_CAP as u16
+            {
+                Some(FastOp::new(
+                    Tag::SampleCubeLod,
+                    dst as u8,
+                    dir as u8,
+                    lod as u8,
+                    sampler,
+                    0,
+                    0,
+                ))
+            } else {
+                Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
+            }
+        }
+        Op::SampleCube { .. } => Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx)),
+        // The remaining W34 texture ops stay on the shared cold sampler path: they re-read their
+        // wide op and never add a dispatch arm (or a register window) to the hot loop.
+        Op::Sample2DArray { .. }
         | Op::Sample2DArrayLod { .. }
         | Op::Sample3D { .. }
         | Op::Sample3DLod { .. }
@@ -421,12 +461,21 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         Op::DfDx { dst, src } => rr(Tag::Deriv, dst, src, 0, 0, 0, 0),
         Op::DfDy { dst, src } => rr(Tag::Deriv, dst, src, 1, 0, 0, 0),
         Op::Fwidth { dst, src } => rr(Tag::Deriv, dst, src, 2, 0, 0, 0),
-        Op::Mod { .. }
-        | Op::FloorMod { .. }
-        | Op::Sign { .. }
-        | Op::Trunc { .. }
-        | Op::Ceil { .. }
-        | Op::Round { .. } => Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx)),
+        Op::Mod { dst, a, b } => match (reg(dst), reg(a), reg(b)) {
+            (Some(d), Some(x), Some(y)) => Some(FastOp::new(Tag::Mod, d, x, y, 0, 0, 0)),
+            _ => Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx)),
+        },
+        Op::FloorMod { dst, a, b } => match (reg(dst), reg(a), reg(b)) {
+            (Some(d), Some(x), Some(y)) => Some(FastOp::new(Tag::FloorMod, d, x, y, 0, 0, 0)),
+            _ => Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx)),
+        },
+        Op::Trunc { dst, src } => match (reg(dst), reg(src)) {
+            (Some(d), Some(s)) => Some(FastOp::new(Tag::Trunc, d, s, 0, 0, 0, 0)),
+            _ => Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx)),
+        },
+        Op::Sign { .. } | Op::Ceil { .. } | Op::Round { .. } => {
+            Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx))
+        }
         Op::Sin { dst, src } => rr(Tag::UnaryMath, dst, src, 0, 0, 0, 0),
         Op::Cos { dst, src } => rr(Tag::UnaryMath, dst, src, 1, 0, 0, 0),
         Op::Exp2 { dst, src } => rr(Tag::UnaryMath, dst, src, 2, 0, 0, 0),
@@ -1893,7 +1942,8 @@ pub(super) fn compile(ops: &[Op], out: &mut Vec<FastOp>) -> bool {
 #[inline(always)]
 fn needs_wide(fast: &FastOp) -> bool {
     match fast.tag() {
-        Tag::Slow | Tag::Sample | Tag::RareMath => true,
+        // `Mod` stays on the wide stream: the compaction negative control pins it as a cold op.
+        Tag::Slow | Tag::Sample | Tag::RareMath | Tag::Mod => true,
         // `VecBin`/`VecUn` keep their opcode in `e`; every variant below the last has an inline
         // body in `run`, so only an unknown (future) opcode falls back to the wide stream.
         Tag::VecBin => u16::from(fast.e()) > VecBinOp::DivR as u16,
@@ -2289,6 +2339,49 @@ fn sample_window(
     let u_ref: &Lane16 = if u < dst { head.get(u)? } else { tail.get(u - end)? };
     let v_ref: &Lane16 = if v < dst { head.get(v)? } else { tail.get(v - end)? };
     Some((u_ref, v_ref, out))
+}
+
+/// Splits the register file into four sampler inputs and a mutable four-register window.
+/// Returns `None` when an input overlaps the window or the window leaves the file.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn sample_window4(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    dst: usize,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    i3: usize,
+) -> Option<(&Lane16, &Lane16, &Lane16, &Lane16, &mut [Lane16; 4])> {
+    let end = dst + 4;
+    let overlaps = |i: usize| (dst..end).contains(&i);
+    if end > FAST_REG_CAP || overlaps(i0) || overlaps(i1) || overlaps(i2) || overlaps(i3) {
+        return None;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (window, tail) = rest.split_at_mut(4);
+    let out: &mut [Lane16; 4] = window.try_into().ok()?;
+    let r0: &Lane16 = if i0 < dst {
+        head.get(i0)?
+    } else {
+        tail.get(i0 - end)?
+    };
+    let r1: &Lane16 = if i1 < dst {
+        head.get(i1)?
+    } else {
+        tail.get(i1 - end)?
+    };
+    let r2: &Lane16 = if i2 < dst {
+        head.get(i2)?
+    } else {
+        tail.get(i2 - end)?
+    };
+    let r3: &Lane16 = if i3 < dst {
+        head.get(i3)?
+    } else {
+        tail.get(i3 - end)?
+    };
+    Some((r0, r1, r2, r3, out))
 }
 
 /// Samples `Tag::Sample2D` straight into `regs[dst..dst + 4]` when the inputs sit outside that
@@ -3202,11 +3295,75 @@ fn exec_math_fast(
             }
         }
         Tag::BitBin => exec_bit_bin(&mut regs[..], op.d(), op.ra(), op.rb(), op.rc()),
+        Tag::Mod => {
+            let av = regs[usize::from(op.b())];
+            let bv = regs[usize::from(op.c())];
+            regs[usize::from(op.a())] = av.sub(bv.mul(av.div(bv).trunc()));
+        }
+        Tag::FloorMod => {
+            let av = regs[usize::from(op.b())];
+            let bv = regs[usize::from(op.c())];
+            regs[usize::from(op.a())] = av.sub(bv.mul(av.div(bv).floor()));
+        }
+        Tag::Trunc => {
+            regs[usize::from(op.a())] = regs[usize::from(op.b())].trunc();
+        }
         _ => {}
     }
 }
 
-/// `Sample2DLod` and `TexelFetch2D`: direct sampler calls without the cold `Tag::Sample` escape.
+/// `SampleCubeLod` direct path: one `sample_cube_lod_16` call straight into the output window
+/// when every quad is live and the direction/lod inputs do not overlap it.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_cube_lod_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    active: &Lane16,
+    dst: u8,
+    dir: u8,
+    lod: u8,
+    sampler: u8,
+) {
+    let dst_i = usize::from(dst);
+    let dir_i = usize::from(dir);
+    let (x_i, y_i, z_i) = (dir_i, dir_i.wrapping_add(1), dir_i.wrapping_add(2));
+    let lod_i = usize::from(lod);
+    if active.quad_mask() == 0xF {
+        if let Some((x, y, z, lv, out)) = sample_window4(regs, dst_i, x_i, y_i, z_i, lod_i) {
+            ctx.samplers
+                .sample_cube_lod_16(usize::from(sampler), x, y, z, lv, active, out);
+            return;
+        }
+    }
+    let x = reg_at(&regs[..], x_i);
+    let y = reg_at(&regs[..], y_i);
+    let z = reg_at(&regs[..], z_i);
+    let lv = reg_at(&regs[..], lod_i);
+    let mut out = [Lane16::zero(); 4];
+    ctx.samplers
+        .sample_cube_lod_16(usize::from(sampler), &x, &y, &z, &lv, active, &mut out);
+    write_batch(&mut regs[..], u16::from(dst), active, out);
+}
+
+/// `TextureSize2D` direct path: uniform splats of the sampled texture size into `dst..dst+2`.
+#[inline(never)]
+fn texture_size_2d_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    dst: u8,
+    sampler: u8,
+    lod: u8,
+) {
+    let lod_i = regs[usize::from(lod)].0[0].to_f32s()[0] as i32;
+    let (w, h) = ctx.samplers.texture_size_2d(sampler, lod_i);
+    let dst_i = usize::from(dst);
+    regs[dst_i] = Lane16::splat_f32(w);
+    regs[dst_i + 1] = Lane16::splat_f32(h);
+}
+
+/// `Sample2DLod`, `TexelFetch2D`, `SampleCubeLod` and `TextureSize2D`: direct sampler calls
+/// without the cold `Tag::Sample` escape.
 #[inline(never)]
 fn exec_sampler_other_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -3238,6 +3395,12 @@ fn exec_sampler_other_fast(
             op.d(),
             op.re(),
         ),
+        Tag::SampleCubeLod => {
+            sample_cube_lod_fast(regs, ctx, active, op.a(), op.b(), op.c(), op.d());
+        }
+        Tag::TextureSize2D => {
+            texture_size_2d_fast(regs, ctx, op.a(), op.b(), op.c());
+        }
         _ => {}
     }
 }
@@ -5417,10 +5580,18 @@ fn exec_cold_fast(
         Tag::Sample2DLod | Tag::TexelFetch2D => {
             exec_sampler_other_fast(regs, ctx, active, all_active, op);
         }
-        Tag::RareMath | Tag::BitBin => exec_math_fast(regs, ctx, slow_ops, op),
-        Tag::LoadUniformIndexed => exec_load_uniform_indexed(
-            regs, ctx.uniforms, op.a(), op.b(), op.imm(), op.c(), op.d(),
-        ),
+        Tag::SampleCubeLod => {
+            sample_cube_lod_fast(regs, ctx, active, op.a(), op.b(), op.c(), op.d());
+        }
+        Tag::TextureSize2D => {
+            texture_size_2d_fast(regs, ctx, op.a(), op.b(), op.c());
+        }
+        Tag::RareMath | Tag::BitBin | Tag::Mod | Tag::FloorMod | Tag::Trunc => {
+            exec_math_fast(regs, ctx, slow_ops, op)
+        }
+        Tag::LoadUniformIndexed => {
+            exec_load_uniform_indexed(regs, ctx.uniforms, op.a(), op.b(), op.imm(), op.c(), op.d())
+        }
         Tag::LoadRegIndexed => {
             exec_load_reg_indexed(regs, op.a(), op.b(), op.imm(), op.c(), op.d())
         }
@@ -5760,10 +5931,10 @@ pub(super) fn run(
             Tag::Sample2DShadow => {
                 exec_sample_2d_shadow_fast(&mut *regs.0, ctx, &masks.active, op);
             }
-            Tag::Sample2DLod | Tag::TexelFetch2D => {
+            Tag::Sample2DLod | Tag::TexelFetch2D | Tag::SampleCubeLod | Tag::TextureSize2D => {
                 exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
             }
-            Tag::RareMath | Tag::BitBin => {
+            Tag::RareMath | Tag::BitBin | Tag::Mod | Tag::FloorMod | Tag::Trunc => {
                 exec_math_fast(&mut *regs.0, ctx, slow_ops, op);
             }
             Tag::LoadUniformIndexed => {
@@ -6587,7 +6758,7 @@ mod tests {
     use crate::shader::ir::{
         CompiledShader, NullSampler, ShaderReflection, ShaderStage, VecUnOp, MAX_MRT_OUTPUTS,
     };
-    use crate::shader::vm::{FragmentBuiltins, ShaderVm};
+    use crate::shader::vm::{FragmentBuiltins, ShaderVm, FAST_REG_CAP};
 
     fn compiled(ops: Vec<Op>, num_regs: usize, consts: Vec<(u16, f32)>) -> CompiledShader {
         CompiledShader {
@@ -9049,5 +9220,299 @@ void main() {
         let (tags, _) = lowered_tags(&dot3_max_split);
         assert!(!tags.contains(&Tag::Dot3Max), "{tags:?}");
         assert_parity_masks(dot3_max_split, 12, Vec::new(), &parity_masks());
+    }
+
+    /// Sampler whose cube-LOD and texture-size results depend on their inputs, so the direct
+    /// `SampleCubeLod`/`TextureSize2D` writes are compared against the wide ops.
+    struct ProbeSampler;
+
+    impl crate::shader::ir::TextureSampler for ProbeSampler {
+        fn sample_2d(&self, _sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
+            [u, v, Lane4::zero(), Lane4::splat_f32(1.0)]
+        }
+
+        fn sample_2d_lod(&self, sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4] {
+            let _ = lod;
+            self.sample_2d(sampler, u, v)
+        }
+
+        fn sample_cube(&self, _sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+            [x, y, z, x]
+        }
+
+        fn texel_fetch_2d(&self, _sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
+            [x, y, lod, x]
+        }
+
+        fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
+            let s = f32::from(sampler);
+            (lod as f32 + s + 1.0, lod as f32 * 2.0 - s)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn sample_cube_lod_16(
+            &self,
+            slot: usize,
+            x: &Lane16,
+            y: &Lane16,
+            z: &Lane16,
+            lod: &Lane16,
+            active: &Lane16,
+            out: &mut [Lane16; 4],
+        ) {
+            for q in 0..4 {
+                if active.0[q].mask_any() {
+                    let s = Lane4::splat_f32(slot as f32);
+                    out[0].0[q] = x.0[q].add(s);
+                    out[1].0[q] = y.0[q].sub(z.0[q]);
+                    out[2].0[q] = lod.0[q].mul(s);
+                    out[3].0[q] = x.0[q].add(lod.0[q]);
+                }
+            }
+        }
+    }
+
+    fn run_fast_op_case(
+        op: Op,
+        initial: &[Lane16; FAST_REG_CAP],
+        active: Lane16,
+        sampler: &dyn crate::shader::ir::TextureSampler,
+    ) -> ([Lane16; FAST_REG_CAP], u8) {
+        let mut compiled = Vec::new();
+        assert!(super::compile(&[op], &mut compiled), "{op:?}");
+        let tag = compiled[0].tag();
+        let ctx = super::super::Ctx {
+            uniforms: &[],
+            samplers: sampler,
+            builtins: &[],
+            inputs: &[],
+            const_pool: &[],
+            fragment: true,
+            deriv_scale: 1.0,
+        };
+        let mut actual = *initial;
+        let mut vert = [Lane16::zero(); 4];
+        let mut frag = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+        let mut outs = super::super::Outs {
+            vert: Some(&mut vert),
+            frag: Some(&mut frag),
+        };
+        let mut masks = super::super::LaneMasks::new();
+        super::run(
+            &compiled,
+            &[op],
+            super::super::FastRegs(&mut actual),
+            &mut masks,
+            &ctx,
+            &mut outs,
+            active,
+        );
+        (actual, tag)
+    }
+
+    /// Direct `SampleCubeLod`/`TextureSize2D` writes and direct rare-math handlers match the wide
+    /// ops bit for bit across full, partial, one-per-quad and dead-quad masks, overlap and
+    /// out-of-range fallbacks.
+    #[test]
+    fn direct_texture_size_cube_lod_and_rare_math_match_wide_ops() {
+        let mut initial: [Lane16; FAST_REG_CAP] = core::array::from_fn(|r| {
+            Lane16::from_array(core::array::from_fn(|i| {
+                ((r * 17 + i) as f32 - 100.0) * 0.37
+            }))
+        });
+        initial[0] = Lane16::zero();
+        let partial =
+            Lane16::from_array(core::array::from_fn(|i| i as f32)).lt(Lane16::splat_f32(7.0));
+        let one_per_quad = Lane16([
+            Lane4::mask_from_bools([true, false, false, false]),
+            Lane4::mask_from_bools([false, true, false, false]),
+            Lane4::mask_from_bools([false, false, true, false]),
+            Lane4::mask_from_bools([false, false, false, true]),
+        ]);
+        let masks = [Lane16::all_ones(), partial, one_per_quad, parity_masks()[2]];
+        let sampler = ProbeSampler;
+        let ctx = super::super::Ctx {
+            uniforms: &[],
+            samplers: &sampler,
+            builtins: &[],
+            inputs: &[],
+            const_pool: &[],
+            fragment: true,
+            deriv_scale: 1.0,
+        };
+        let cases = [
+            Op::SampleCubeLod {
+                dst: 0,
+                sampler: 1,
+                dir: 10,
+                lod: 14,
+            },
+            Op::SampleCubeLod {
+                dst: 10,
+                sampler: 1,
+                dir: 10,
+                lod: 14,
+            },
+            Op::SampleCubeLod {
+                dst: 12,
+                sampler: 1,
+                dir: 10,
+                lod: 14,
+            },
+            Op::SampleCubeLod {
+                dst: 0,
+                sampler: 1,
+                dir: 10,
+                lod: 1,
+            },
+            Op::SampleCubeLod {
+                dst: 253,
+                sampler: 1,
+                dir: 10,
+                lod: 14,
+            },
+            Op::SampleCubeLod {
+                dst: 0,
+                sampler: 1,
+                dir: 254,
+                lod: 14,
+            },
+            Op::SampleCubeLod {
+                dst: 0,
+                sampler: 1,
+                dir: 253,
+                lod: 14,
+            },
+            Op::TextureSize2D {
+                dst: 0,
+                sampler: 1,
+                lod: 20,
+            },
+            Op::TextureSize2D {
+                dst: 1,
+                sampler: 2,
+                lod: 20,
+            },
+            Op::TextureSize2D {
+                dst: 254,
+                sampler: 1,
+                lod: 20,
+            },
+            Op::TextureSize2D {
+                dst: 255,
+                sampler: 1,
+                lod: 20,
+            },
+            Op::TextureSize2D {
+                dst: 0,
+                sampler: 1,
+                lod: 256,
+            },
+            Op::TextureSize2D {
+                dst: 0,
+                sampler: 1,
+                lod: 255,
+            },
+        ];
+        for op in cases {
+            let want_tag = match op {
+                Op::SampleCubeLod { dst, dir, lod, .. }
+                    if dst < FAST_REG_CAP as u16 - 3
+                        && dir < FAST_REG_CAP as u16 - 2
+                        && lod < FAST_REG_CAP as u16 =>
+                {
+                    Tag::SampleCubeLod
+                }
+                Op::TextureSize2D { dst, lod, .. }
+                    if dst < FAST_REG_CAP as u16 - 1 && lod < FAST_REG_CAP as u16 =>
+                {
+                    Tag::TextureSize2D
+                }
+                _ => Tag::Sample,
+            };
+            for active in masks {
+                let mut expected = initial;
+                super::super::exec_sample(&mut expected, &ctx, &active, op);
+                let (actual, tag) = run_fast_op_case(op, &initial, active, &sampler);
+                assert_eq!(tag, want_tag, "{op:?}");
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert_eq!(
+                        a.to_array().map(f32::to_bits),
+                        e.to_array().map(f32::to_bits),
+                        "{op:?}"
+                    );
+                }
+            }
+        }
+
+        for op in [
+            Op::Mod { dst: 1, a: 2, b: 3 },
+            Op::Mod { dst: 2, a: 2, b: 3 },
+            Op::Mod { dst: 3, a: 2, b: 3 },
+            Op::Mod {
+                dst: 1,
+                a: 300,
+                b: 2,
+            },
+            Op::FloorMod { dst: 1, a: 2, b: 3 },
+            Op::FloorMod { dst: 2, a: 2, b: 3 },
+            Op::Trunc { dst: 1, src: 2 },
+            Op::Trunc { dst: 2, src: 2 },
+            Op::Trunc { dst: 1, src: 300 },
+        ] {
+            for active in masks {
+                let mut expected = initial;
+                super::super::exec_rare_math(&mut expected, op, 1.0);
+                let (actual, _) = run_fast_op_case(op, &initial, active, &sampler);
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert_eq!(
+                        a.to_array().map(f32::to_bits),
+                        e.to_array().map(f32::to_bits),
+                        "{op:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Programs with direct `SampleCubeLod`, `TextureSize2D`, `Trunc` and `FloorMod` compact and
+    /// fuse while keeping bit-identical fragment results.
+    #[test]
+    fn direct_texture_and_rare_math_ops_compact_and_match_wide_vm() {
+        let ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::LoadConst { dst: 3, idx: 0 },
+            Op::TextureSize2D {
+                dst: 4,
+                sampler: 0,
+                lod: 3,
+            },
+            Op::SampleCubeLod {
+                dst: 6,
+                sampler: 0,
+                dir: 0,
+                lod: 3,
+            },
+            Op::Trunc { dst: 10, src: 0 },
+            Op::FloorMod {
+                dst: 11,
+                a: 0,
+                b: 3,
+            },
+            Op::StoreOutput { slot: 0, src: 4 },
+            Op::StoreOutput { slot: 1, src: 5 },
+            Op::StoreOutput { slot: 2, src: 6 },
+            Op::StoreOutput { slot: 3, src: 7 },
+            Op::StoreOutput { slot: 4, src: 10 },
+            Op::StoreOutput { slot: 5, src: 11 },
+        ];
+        let (tags, _) = lowered_tags(&ops);
+        assert!(tags.contains(&Tag::TextureSize2D), "{tags:?}");
+        assert!(tags.contains(&Tag::SampleCubeLod), "{tags:?}");
+        assert!(tags.contains(&Tag::Trunc), "{tags:?}");
+        assert!(tags.contains(&Tag::FloorMod), "{tags:?}");
+        assert_parity_masks(ops, 16, vec![(3, 2.0)], &parity_masks());
     }
 }
