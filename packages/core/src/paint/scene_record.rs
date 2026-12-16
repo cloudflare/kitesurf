@@ -2288,6 +2288,11 @@ const QOI_MAX_RUN: u8 = 62;
 
 const QOI_CHUNK_BYTES: usize = 512;
 
+struct QoiScratch {
+    buf: [u8; QOI_CHUNK_BYTES],
+    index: [u32; 64],
+}
+
 #[inline(never)]
 fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
     out.extend_from_slice(chunk);
@@ -2354,6 +2359,75 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8]) {
     (matched, rem)
 }
 
+#[inline(always)]
+fn encode_qoi_pixel(
+    px_u32: u32,
+    prev_u32: u32,
+    mut fill: usize,
+    out: &mut Vec<u8>,
+    start: usize,
+    limit: usize,
+    buf: &mut [u8; QOI_CHUNK_BYTES],
+    index: &mut [u32; 64],
+) -> Option<usize> {
+    // Abort on noise: the caller ships the pixels raw instead of paying for the scan.
+    if fill > QOI_CHUNK_BYTES - 8 {
+        if out.len() - start + fill > limit {
+            return None;
+        }
+        if let Some(slice) = buf.get(..fill) {
+            flush_chunk(out, slice);
+        }
+        fill = 0;
+    }
+    let r = px_u32 as u8;
+    let g = (px_u32 >> 8) as u8;
+    let b = (px_u32 >> 16) as u8;
+    let slot = ((px_u32 & 0xff) * 3
+        + ((px_u32 >> 8) & 0xff) * 5
+        + ((px_u32 >> 16) & 0xff) * 7
+        + (px_u32 >> 24) * 11) as usize
+        & 63;
+    let at = fill;
+    if index[slot] == px_u32 {
+        buf[at] = slot as u8;
+        fill = at + 1;
+    } else {
+        index[slot] = px_u32;
+        if (px_u32 ^ prev_u32) < 0x0100_0000 {
+            // Deltas wrap like the reference encoder, so 255 -> 0 costs one byte, not four.
+            let dr = r.wrapping_sub(prev_u32 as u8);
+            let dg = g.wrapping_sub((prev_u32 >> 8) as u8);
+            let db = b.wrapping_sub((prev_u32 >> 16) as u8);
+            let dr2 = dr.wrapping_add(2);
+            let dg2 = dg.wrapping_add(2);
+            let db2 = db.wrapping_add(2);
+            if (dr2 | dg2 | db2) < 4 {
+                buf[at] = QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2;
+                fill = at + 1;
+            } else {
+                let vg = dg.wrapping_add(32);
+                let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
+                let db_dg = db.wrapping_sub(dg).wrapping_add(8);
+                if vg < 64 && (dr_dg | db_dg) < 16 {
+                    let word = (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
+                    buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
+                    fill = at + 2;
+                } else {
+                    let word = (QOI_OP_RGB as u32) | (px_u32 << 8);
+                    buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                    fill = at + 4;
+                }
+            }
+        } else {
+            let word = (QOI_OP_RGBA as u64) | ((px_u32 as u64) << 8);
+            buf[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            fill = at + 5;
+        }
+    }
+    Some(fill)
+}
+
 /// Appends QOI bytes for RGBA8 pixels to `out`, or leaves it untouched and returns false.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 #[inline(never)]
@@ -2382,19 +2456,19 @@ pub(crate) fn encode_qoi_rgba_into(
         return false;
     }
     let start = out.len();
-    let mut buf = [0u8; QOI_CHUNK_BYTES];
+    let mut scratch = QoiScratch {
+        buf: [0u8; QOI_CHUNK_BYTES],
+        index: [0u32; 64],
+    };
+    let buf = &mut scratch.buf;
+    let index = &mut scratch.index;
     buf[0..4].copy_from_slice(b"qoif");
     buf[4..8].copy_from_slice(&width.to_be_bytes());
     buf[8..12].copy_from_slice(&height.to_be_bytes());
     buf[12] = 4;
     buf[13] = 0;
     let mut fill = QOI_HEADER_BYTES;
-    let mut index = [0u32; 64];
     let mut prev_u32 = u32::from_le_bytes([0, 0, 0, 255]);
-    let mut prev_r = 0u8;
-    let mut prev_g = 0u8;
-    let mut prev_b = 0u8;
-    let mut prev_a = 255u8;
     let max_run = QOI_MAX_RUN as usize;
     let mut rest = rgba;
     while let Some((px, tail)) = rest.split_first_chunk::<4>() {
@@ -2424,76 +2498,17 @@ pub(crate) fn encode_qoi_rgba_into(
                 buf[fill] = QOI_OP_RUN | (rem as u8 - 1);
                 fill += 1;
             }
-            continue;
-        }
-        let r = px_u32 as u8;
-        let g = (px_u32 >> 8) as u8;
-        let b = (px_u32 >> 16) as u8;
-        let a = (px_u32 >> 24) as u8;
-        let slot = ((px_u32 & 0xff) * 3
-            + ((px_u32 >> 8) & 0xff) * 5
-            + ((px_u32 >> 16) & 0xff) * 7
-            + (px_u32 >> 24) * 11) as usize
-            & 63;
-        // Abort on noise: the caller ships the pixels raw instead of paying for the scan.
-        if fill > QOI_CHUNK_BYTES - 5 {
-            if out.len() - start + fill > limit {
+        } else {
+            let Some(next_fill) =
+                encode_qoi_pixel(px_u32, prev_u32, fill, out, start, limit, buf, index)
+            else {
                 out.truncate(start);
                 return false;
-            }
-            if let Some(slice) = buf.get(..fill) {
-                flush_chunk(out, slice);
-            }
-            fill = 0;
+            };
+            fill = next_fill;
+            prev_u32 = px_u32;
+            rest = tail;
         }
-        let at = fill;
-        if index[slot] == px_u32 {
-            buf[at] = slot as u8;
-            fill = at + 1;
-        } else {
-            index[slot] = px_u32;
-            if a == prev_a {
-                // Deltas wrap like the reference encoder, so 255 -> 0 costs one byte, not four.
-                let dr = r.wrapping_sub(prev_r);
-                let dg = g.wrapping_sub(prev_g);
-                let db = b.wrapping_sub(prev_b);
-                let dr2 = dr.wrapping_add(2);
-                let dg2 = dg.wrapping_add(2);
-                let db2 = db.wrapping_add(2);
-                if (dr2 | dg2 | db2) < 4 {
-                    buf[at] = QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2;
-                    fill = at + 1;
-                } else {
-                    let vg = dg.wrapping_add(32);
-                    let dr_dg = dr.wrapping_sub(dg).wrapping_add(8);
-                    let db_dg = db.wrapping_sub(dg).wrapping_add(8);
-                    if vg < 64 && (dr_dg | db_dg) < 16 {
-                        let word = (QOI_OP_LUMA | vg) as u16 | (((dr_dg << 4) | db_dg) as u16) << 8;
-                        buf[at..at + 2].copy_from_slice(&word.to_le_bytes());
-                        fill = at + 2;
-                    } else {
-                        let word = (QOI_OP_RGB as u32)
-                            | (r as u32) << 8
-                            | (g as u32) << 16
-                            | (b as u32) << 24;
-                        buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                        fill = at + 4;
-                    }
-                }
-            } else {
-                let word =
-                    (QOI_OP_RGBA as u32) | (r as u32) << 8 | (g as u32) << 16 | (b as u32) << 24;
-                buf[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                buf[at + 4] = a;
-                fill = at + 5;
-            }
-        }
-        prev_u32 = px_u32;
-        prev_r = r;
-        prev_g = g;
-        prev_b = b;
-        prev_a = a;
-        rest = tail;
     }
     if out.len() - start + fill > limit {
         out.truncate(start);
