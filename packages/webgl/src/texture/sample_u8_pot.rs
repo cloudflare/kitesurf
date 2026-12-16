@@ -282,6 +282,23 @@ pub(super) fn sample_srgb_linear_pot_4quads_plain<const XR: bool, const YR: bool
     }
 }
 
+/// Bilinear taps for one `CLAMP_TO_EDGE` POT axis, matching `clamp_linear_taps`
+/// bit for bit while reusing the caller's precomputed `size` and `max` splats.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pot_clamp_axis(c: Lane4, hi: v128, size: Lane4) -> QuadAxis {
+    let x = c.mul_sub(size, Lane4::splat_f32(0.5));
+    let fl = x.floor();
+    let fr = x.sub(fl);
+    let zero = Lane4::splat_f32(0.0);
+    let i0f = size.min(zero.max(fl));
+    let i0 = i32x4_min(crate::math::trunc_i32_bounded_v128(i0f.0), hi);
+    let i1_next = i32x4_min(i32x4_add(i0, i32x4_splat(1)), hi);
+    let huge = fl.ge(Lane4::splat_f32(9_223_372_036_854_775_808.0));
+    let i1 = lane_select_i32(i32x4_splat(0), i1_next, fl.lt(zero).or(huge).0);
+    (i0, i1, fr)
+}
+
 /// Integer taps for one axis of a plain POT rule, with `REPEAT` fixed at compile time.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -727,6 +744,28 @@ pub(super) fn masked_taps_rows_same_v(
     ]
 }
 
+/// One quad's X taps and weight for a row-hoisted packed POT batch.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn pot_rows_x_taps<const XR: bool>(
+    u: Lane4,
+    x_hi: v128,
+    x_size: Lane4,
+) -> Option<(Tap4, Tap4, Weight4)> {
+    if XR {
+        let x = u.mul_sub(x_size, Lane4::splat_f32(0.5));
+        let flx = x.floor();
+        if !flx.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
+            return None;
+        }
+        let (x0, x1) = pot_axis_plain::<true>(flx, x_hi);
+        Some((x0, x1, fixed_weights4(x.sub(flx))))
+    } else {
+        let (x0, x1, fx) = pot_clamp_axis(u, x_hi, x_size);
+        Some((x0, x1, fixed_weights4(fx)))
+    }
+}
+
 /// Row-hoisted packed POT batch: constant V across the strip resolves the V taps, row
 /// bases and vertical weights once, leaving each quad only its X taps and gathers.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -750,8 +789,7 @@ pub(super) fn sample_u8_packed_pot_4quads_rows<
     if pix.is_empty() {
         return false;
     }
-    let half = Lane4::splat_f32(0.5);
-    let limit = Lane4::splat_f32(1e9);
+    let x_hi = i32x4_splat(x_bound);
     if ROWS_SAME {
         let w = x_bound as usize + 1;
         if w == 0 {
@@ -769,13 +807,9 @@ pub(super) fn sample_u8_packed_pot_4quads_rows<
             return false;
         }
         for q in 0..4 {
-            let x = u.0[q].mul_sub(x_size, half);
-            let flx = x.floor();
-            if !flx.abs().lt(limit).mask_all() {
+            let Some((x0, x1, wx)) = pot_rows_x_taps::<XR>(u.0[q], x_hi, x_size) else {
                 return false;
-            }
-            let (x0, x1) = pot_axis_plain::<XR>(flx, i32x4_splat(x_bound));
-            let wx = fixed_weights4(x.sub(flx));
+            };
             let c = masked_taps_rows_same_v(r0_row, r1_row, x0, x1);
             let ch = bilerp_rgba8_quad_v(c[0], c[1], c[2], c[3], wx, wy);
             let px = pack_bilerp_quad_i32(ch, alpha_mask);
@@ -789,13 +823,9 @@ pub(super) fn sample_u8_packed_pot_4quads_rows<
     }
     let mask = pix.len() - 1;
     for q in 0..4 {
-        let x = u.0[q].mul_sub(x_size, half);
-        let flx = x.floor();
-        if !flx.abs().lt(limit).mask_all() {
+        let Some((x0, x1, wx)) = pot_rows_x_taps::<XR>(u.0[q], x_hi, x_size) else {
             return false;
-        }
-        let (x0, x1) = pot_axis_plain::<XR>(flx, i32x4_splat(x_bound));
-        let wx = fixed_weights4(x.sub(flx));
+        };
         let (p00, p10, p01, p11) = masked_taps_rows::<ROWS_SAME>(pix, mask, row0, row1, x0, x1);
         let ch = bilerp_rgba8_quad_i32(p00, p10, p01, p11, wx, wy);
         let px = pack_bilerp_quad_i32(ch, alpha_mask);
