@@ -8,9 +8,22 @@
 //! conservative: any op outside a supported shape returns `None` and the VM runs.
 
 use crate::math::{Lane4, Lane16};
-use crate::shader::ir::{CmpOp, CompiledShader, Op, TextureSampler, TrivialFragment, VecBinOp};
+use crate::shader::ir::{
+    builtin_id, CmpOp, CompiledShader, Op, TextureSampler, TrivialFragment, VecBinOp,
+};
 use crate::shader::CompiledProgram;
 use crate::texture::Fast2DUnit;
+
+/// Fragment builtins and derivative scale for a tape that reads screen-space ops.
+#[derive(Clone, Copy)]
+pub(crate) struct TapeAux<'a> {
+    /// `gl_FragCoord.x` per quad, matching the batch layout.
+    pub frag_x: &'a [Lane4; 4],
+    /// `gl_FragCoord.y` per quad, matching the batch layout.
+    pub frag_y: &'a [Lane4; 4],
+    /// Multiplier applied to `dFdx`/`dFdy`/`fwidth`; `0.5` on coarse super-quads.
+    pub deriv_scale: f32,
+}
 
 /// Where a textured kernel's modulation color comes from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +71,11 @@ impl NativeFragKernel {
     /// True for a kernel that writes color, so the flush must pack `outs[0]`.
     pub(crate) fn writes_color(self) -> bool {
         !matches!(self, Self::DepthOnly)
+    }
+
+    /// True when a micro tape reads fragment builtins or screen-space derivatives.
+    pub(crate) fn needs_aux(&self) -> bool {
+        matches!(self, Self::Micro(tape) if tape.uses_aux())
     }
 
     /// Evaluates the kernel for one 16-lane batch into `outs[0]`. `inputs` are the
@@ -117,8 +135,31 @@ impl NativeFragKernel {
                 if tape.has_discard() {
                     return false;
                 }
-                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None, tape_regs)
+                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, None)
             }
+        }
+    }
+
+    /// Evaluates a micro tape with fragment builtins and derivative scale.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_color_ctx(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+        tape_regs: &mut [Lane16; 32],
+        aux: Option<&TapeAux<'_>>,
+    ) -> bool {
+        match self {
+            Self::Micro(tape) => {
+                if tape.has_discard() {
+                    return false;
+                }
+                eval_tape(tape, inputs, uniforms, samplers, &active, outs, None, tape_regs, aux)
+            }
+            _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
     }
 
@@ -152,6 +193,7 @@ impl NativeFragKernel {
                 outs,
                 Some(discard_mask),
                 tape_regs,
+                None,
             ),
             _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
@@ -981,6 +1023,7 @@ const UV_PATH_BIT: u8 = 1 << 5;
 /// `MicroTape::flags` bits.
 const FLAG_NEEDS_SCRATCH: u8 = 1;
 const FLAG_HAS_FUSED: u8 = 2;
+const FLAG_USES_AUX: u8 = 4;
 
 const K_MOV: u8 = 0;
 const K_NEG: u8 = 1;
@@ -1019,6 +1062,18 @@ const K_SAMPLE2D_MADD: u8 = 29;
 const K_NORM3_BIN: u8 = 30;
 /// Computes a 3-component dot product and takes its maximum with a scalar operand.
 const K_DOT3_MAX: u8 = 31;
+/// Extension ops share `K_DOT3_MAX`'s low five bits and set bit 7; `c` selects the op.
+const K_EXT: u8 = 0x80 | K_DOT3_MAX;
+/// `K_EXT` discriminators stored in the encoded `c` byte.
+const EXT_SIN: u8 = 0;
+const EXT_DFDX: u8 = 1;
+const EXT_DFDY: u8 = 2;
+const EXT_FWIDTH: u8 = 3;
+const EXT_FRAG_X: u8 = 4;
+const EXT_FRAG_Y: u8 = 5;
+const EXT_VADDS: u8 = 6;
+const EXT_VSUBS: u8 = 7;
+const EXT_VSUBR: u8 = 8;
 
 /// One native SIMD micro-op. `kind` holds the opcode in its low five bits and `width - 1` in
 /// bits 5-6; `dst` names a temporary run base. `a`, `b` and `c` are operand bytes, except
@@ -1080,6 +1135,10 @@ impl MicroTape {
 
     fn has_fused(&self) -> bool {
         self.flags & FLAG_HAS_FUSED != 0
+    }
+
+    fn uses_aux(&self) -> bool {
+        self.flags & FLAG_USES_AUX != 0
     }
 }
 
@@ -1185,6 +1244,7 @@ fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
         K_SAMPLE2D_MADD => [1, 1, 1, width],
         K_NORM3_BIN => [3, 3, 0, 0],
         K_DOT3_MAX => [3, 3, 1, 0],
+        K_EXT => [width, 1, 0, 0],
         K_DISCARD_IF => [1, 0, 0, 0],
         _ => [1, 1, 1, 0],
     }
@@ -2074,7 +2134,10 @@ fn encode_tape_ops(
             }
         }
         let width_bits = op.width.saturating_sub(1) & 3;
-        let c_byte = if matches!(op.kind, K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_NORM3_BIN) {
+        let c_byte = if matches!(
+            op.kind,
+            K_SAMPLE2D | K_DISCARD_CMP | K_CMP | K_NORM3_BIN | K_EXT
+        ) {
             op.imm
         } else {
             c
@@ -2116,18 +2179,34 @@ fn encode_tape_ops(
     let mut max_temp = 1u8;
     let mut needs_scratch = false;
     let mut has_fused = false;
+    let mut uses_aux = false;
     for op in &tape.ops[..*op_len] {
         let kind = op.kind & 0x1f;
         let width = usize::from((op.kind >> 5) & 3) + 1;
         let dst = op.dst & (MAX_TEMPS as u8 - 1);
-        let lanes = match kind {
-            K_DISCARD_IF | K_DISCARD_CMP => 0,
-            K_DOT3 | K_DOT3_MAX => 1,
-            K_NORM3 | K_NORM3_BIN => 3,
-            K_SAMPLE2D => 4,
-            K_SAMPLE2D_MADD | K_SAMPLE2D_MULS => width as u8,
-            K_VADD | K_VSUB | K_VMUL | K_VMULS | K_VFMADD | K_VFMADDS | K_LOAD => width as u8,
-            _ => 1,
+        let ext = kind == K_DOT3_MAX && op.kind & 0x80 != 0;
+        if ext
+            && matches!(
+                op.c,
+                EXT_DFDX | EXT_DFDY | EXT_FWIDTH | EXT_FRAG_X | EXT_FRAG_Y
+            )
+        {
+            uses_aux = true;
+        }
+        let lanes = if ext {
+            width as u8
+        } else {
+            match kind {
+                K_DISCARD_IF | K_DISCARD_CMP => 0,
+                K_DOT3 | K_DOT3_MAX => 1,
+                K_NORM3 | K_NORM3_BIN => 3,
+                K_SAMPLE2D => 4,
+                K_SAMPLE2D_MADD | K_SAMPLE2D_MULS => width as u8,
+                K_VADD | K_VSUB | K_VMUL | K_VMULS | K_VFMADD | K_VFMADDS | K_LOAD => {
+                    width as u8
+                }
+                _ => 1,
+            }
         };
         if lanes > 0 {
             max_temp = max_temp.max(dst.saturating_add(lanes).min(MAX_TEMPS as u8));
@@ -2151,6 +2230,9 @@ fn encode_tape_ops(
     }
     if has_fused {
         tape.flags |= FLAG_HAS_FUSED;
+    }
+    if uses_aux {
+        tape.flags |= FLAG_USES_AUX;
     }
     tape.uv_delta_count = delta_count as u8;
     Some(())
@@ -2326,10 +2408,55 @@ fn emit_ir_op(
             emit_op(raw, regs, kind, count, dst, count, a, b, NO_REG)?;
         }
         Op::VecBinS { op, count, dst, a, s } => {
-            if op != VecBinOp::Mul {
-                return None;
+            let code = match op {
+                VecBinOp::Mul => {
+                    emit_op(raw, regs, K_VMULS, count, dst, count, a, s, NO_REG)?;
+                    return Some(());
+                }
+                VecBinOp::Add => EXT_VADDS,
+                VecBinOp::Sub => EXT_VSUBS,
+                VecBinOp::SubR => EXT_VSUBR,
+                _ => return None,
+            };
+            emit_op(raw, regs, K_EXT, count, dst, count, a, s, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = code;
             }
-            emit_op(raw, regs, K_VMULS, count, dst, count, a, s, NO_REG)?;
+        }
+        Op::LoadBuiltin { dst, id } => {
+            let code = match id {
+                builtin_id::FRAG_COORD_X => EXT_FRAG_X,
+                builtin_id::FRAG_COORD_Y => EXT_FRAG_Y,
+                _ => return None,
+            };
+            emit_op(raw, regs, K_EXT, 1, dst, 1, NO_REG, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = code;
+            }
+        }
+        Op::Sin { dst, src } => {
+            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = EXT_SIN;
+            }
+        }
+        Op::DfDx { dst, src } => {
+            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = EXT_DFDX;
+            }
+        }
+        Op::DfDy { dst, src } => {
+            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = EXT_DFDY;
+            }
+        }
+        Op::Fwidth { dst, src } => {
+            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = EXT_FWIDTH;
+            }
         }
         Op::VecFmadd { count, dst, a, b, c } => {
             emit_op(raw, regs, K_VFMADD, count, dst, count, a, b, c)?;
@@ -2435,6 +2562,9 @@ fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option<NativeFrag
     };
     encode_tape(&raw, fs.num_regs, out_vals, &mut tape)?;
     tape.discard = discards > 0;
+    if tape.discard && tape.uses_aux() {
+        return None;
+    }
     Some(NativeFragKernel::Micro(tape))
 }
 
@@ -3956,6 +4086,135 @@ fn tape_cold_op(
     true
 }
 
+/// Evaluates one extension op: screen-space builtins, derivatives, sine, or a
+/// vector-scalar add/sub. Each arm lives in its own outlined helper so non-SDF tapes
+/// pay no register pressure and every helper stays small.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_ext(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    aux: Option<&TapeAux<'_>>,
+) -> bool {
+    match op.c {
+        EXT_SIN => {
+            tape_sin(regs, op, inputs, uniforms, consts);
+            true
+        }
+        EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
+            tape_deriv(regs, op, inputs, uniforms, consts, aux)
+        }
+        EXT_FRAG_X | EXT_FRAG_Y => tape_builtin(regs, op, aux),
+        EXT_VADDS | EXT_VSUBS | EXT_VSUBR => {
+            tape_vbin_s(regs, op, inputs, uniforms, consts)
+        }
+        _ => false,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_sin(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) {
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
+    regs[dst] = v.sin();
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_deriv(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    aux: Option<&TapeAux<'_>>,
+) -> bool {
+    let Some(aux) = aux else { return false };
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    let v = scalar_lane(op.a, regs, mask, inputs, uniforms, consts);
+    let d = match op.c {
+        EXT_DFDX => v.dfdx(),
+        EXT_DFDY => v.dfdy(),
+        _ => v.fwidth(),
+    };
+    regs[dst] = if aux.deriv_scale == 1.0 {
+        d
+    } else {
+        d.mul(Lane16::splat_f32(aux.deriv_scale))
+    };
+    true
+}
+
+#[inline(never)]
+fn tape_builtin(regs: &mut [Lane16], op: &MicroOp, aux: Option<&TapeAux<'_>>) -> bool {
+    let Some(aux) = aux else { return false };
+    let mask = regs.len() - 1;
+    let dst = op.dst as usize & mask;
+    let src = if op.c == EXT_FRAG_X { aux.frag_x } else { aux.frag_y };
+    regs[dst] = Lane16(*src);
+    true
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_vbin_s(
+    regs: &mut [Lane16],
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+) -> bool {
+    let mask = regs.len() - 1;
+    let width = usize::from((op.kind >> 5) & 3) + 1;
+    let dst = op.dst as usize & mask;
+    let a_src = op.a;
+    let b_src = op.b;
+    let code = op.c;
+    if dst + width > regs.len() {
+        return false;
+    }
+    let (head, rest) = regs.split_at_mut(dst);
+    let (out, tail) = rest.split_at_mut(width);
+    let Some(a) = resolve_run(a_src, width, head, tail, dst, width, inputs, uniforms, consts)
+    else {
+        return false;
+    };
+    let Some(s) = resolve_run1(b_src, head, tail, dst, width, inputs, uniforms, consts) else {
+        return false;
+    };
+    let factor = s.lane16();
+    let apply = |x: Lane16| match code {
+        EXT_VADDS => x.add(factor),
+        EXT_VSUBS => x.sub(factor),
+        _ => factor.sub(x),
+    };
+    match a {
+        Run::Lanes(xs) => {
+            for (slot, x) in out.iter_mut().zip(xs) {
+                *slot = apply(*x);
+            }
+        }
+        Run::Scalars(xs) => {
+            for (slot, &x) in out.iter_mut().zip(xs) {
+                *slot = apply(Lane16::splat_f32(x));
+            }
+        }
+    }
+    true
+}
+
 /// Evaluates a tape over all 16 lanes at once, loading each operand only in the arm that
 /// reads it so at most two Lane16 values stay live on x86-64.
 #[inline(never)]
@@ -3970,6 +4229,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
     tape_regs: &mut [Lane16; 32],
+    aux: Option<&TapeAux<'_>>,
 ) -> bool {
     let consts = &tape.consts;
     // Every temporary lane is written before it is read, so the shared file needs no zeroing.
@@ -4107,7 +4367,11 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_DOT3_MAX => {
-                if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
+                if op.kind & 0x80 != 0 {
+                    if !tape_ext(regs, op, inputs, uniforms, consts, aux) {
+                        return false;
+                    }
+                } else if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
@@ -4156,8 +4420,9 @@ fn eval_tape_owned(
     outs: &mut [[Lane16; 4]],
     discard_mask: Option<&mut u16>,
     tape_regs: &mut [Lane16; 32],
+    aux: Option<&TapeAux<'_>>,
 ) -> bool {
-    eval_tape(tape, inputs, uniforms, samplers, &active, outs, discard_mask, tape_regs)
+    eval_tape(tape, inputs, uniforms, samplers, &active, outs, discard_mask, tape_regs, aux)
 }
 
 /// Evaluates a tape for one 16-lane batch into `outs[0]`.
@@ -4172,6 +4437,7 @@ fn eval_tape(
     outs: &mut [[Lane16; 4]],
     mut discard_mask: Option<&mut u16>,
     tape_regs: &mut [Lane16; 32],
+    aux: Option<&TapeAux<'_>>,
 ) -> bool {
     if usize::from(tape.inputs) > inputs.len()
         || usize::from(tape.uniforms) > uniforms.len()
@@ -4184,22 +4450,22 @@ fn eval_tape(
         let mask = discard_mask.as_deref_mut();
         if tape.has_fused() {
             eval_tape_ops::<16, true>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
             )
         } else {
             eval_tape_ops::<16, false>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
             )
         }
     } else {
         let mask = discard_mask.as_deref_mut();
         if tape.has_fused() {
             eval_tape_ops::<32, true>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
             )
         } else {
             eval_tape_ops::<32, false>(
-                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs,
+                tape, ops, inputs, uniforms, samplers, active, outs, mask, tape_regs, aux,
             )
         }
     }
@@ -5608,7 +5874,7 @@ attribute vec3 a_normal;
 varying vec3 v_normal;
 void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
 "#;
-        // `discard` and `gl_FragCoord` keep the VM.
+        // `discard` and unsupported builtins keep the VM.
         let discard = program(
             VS_N,
             "precision highp float;\nvarying vec3 v_normal;\nuniform float u_k;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  float d = max(dot(n, vec3(0.0, 0.0, 1.0)), 0.0);\n  if (d * u_k < 0.2) discard;\n  gl_FragColor = vec4(n * d, 1.0);\n}",
@@ -5618,7 +5884,19 @@ void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
             VS_N,
             "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = vec4(n * gl_FragCoord.x, 1.0);\n}",
         );
-        assert_eq!(recognize(&frag_coord, true), None, "gl_FragCoord must not match");
+        assert!(
+            matches!(recognize(&frag_coord, true), Some(NativeFragKernel::Micro(_))),
+            "gl_FragCoord.x matches the tape"
+        );
+        let frag_coord_z = program(
+            VS_N,
+            "precision highp float;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = vec4(n * gl_FragCoord.z, 1.0);\n}",
+        );
+        assert_eq!(
+            recognize(&frag_coord_z, true),
+            None,
+            "gl_FragCoord.z must not match"
+        );
         // Two taps now share the micro tape; their parity is covered by the blur9 test.
         let two_taps = program(
             VS_UV,
@@ -6013,6 +6291,182 @@ void main() {
             assert!(
                 ops.iter().any(|op| op.kind & 0x1f == kind),
                 "normalize/dot op {kind} must be present"
+            );
+        }
+    }
+
+    const SPRITE_VS: &str = r#"precision highp float;
+attribute vec2 aPos;
+attribute vec2 aUv;
+attribute vec4 aColor;
+varying vec2 vUv;
+varying vec4 vColor;
+void main() {
+  vUv = aUv;
+  vColor = aColor;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+
+    const SPRITE_FS: &str = r#"precision highp float;
+varying vec2 vUv;
+varying vec4 vColor;
+uniform sampler2D uSprite;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r = length(p);
+  float edge = max(fwidth(r), 0.001);
+  float alpha = clamp((1.0 - r) / edge, 0.0, 1.0);
+  vec4 tex = texture2D(uSprite, vUv);
+  float glow = 0.8 + 0.2 * sin(gl_FragCoord.x * 0.05 + gl_FragCoord.y * 0.04);
+  vec3 col = vColor.rgb * tex.rgb * glow;
+  gl_FragColor = vec4(col, vColor.a) * alpha;
+}"#;
+
+    /// Runs a tape carrying screen-space ops against the VM on full and partial masks at
+    /// both derivative scales, comparing every active lane bit for bit.
+    fn parity_aux_masks(
+        prog: &CompiledProgram,
+        frag_x: Lane16,
+        frag_y: Lane16,
+        masks: &[Lane16],
+    ) -> NativeFragKernel {
+        let kernel = recognize(prog, true).expect("recognized");
+        assert!(matches!(kernel, NativeFragKernel::Micro(_)), "expected a micro tape");
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x51ed_270b);
+        let uniforms = uniforms_for(prog, &mut rng);
+        let inputs = inputs_for(prog, &mut rng);
+        let builtins = FragmentBuiltins {
+            frag_coord_x: frag_x,
+            frag_coord_y: frag_y,
+            frag_coord_z: Lane16::zero(),
+            frag_coord_w: Lane16::splat_f32(1.0),
+            front_facing: Lane16::all_ones(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        for deriv_scale in [1.0f32, 0.5] {
+            let aux = TapeAux { frag_x: &frag_x.0, frag_y: &frag_y.0, deriv_scale };
+            for &active in masks {
+                let mut vm = ShaderVm::new();
+                vm.set_deriv_scale(deriv_scale);
+                vm.init_draw(&prog.fs, &uniforms, &sampler);
+                let mut vm_out = [[Lane16::zero(); 4]; 1];
+                vm.exec_fragment(
+                    &prog.fs,
+                    &uniforms,
+                    &sampler,
+                    &builtins,
+                    &inputs,
+                    active,
+                    &mut vm_out,
+                );
+                let mut native_out = [[Lane16::zero(); 4]; 1];
+                assert!(kernel.eval_color_ctx(
+                    &inputs,
+                    &uniforms,
+                    &sampler,
+                    active,
+                    &mut native_out,
+                    &mut [Lane16::zero(); 32],
+                    Some(&aux),
+                ));
+                let active_bits = lane16_bits(active);
+                for ch in 0..4 {
+                    let native = bits(native_out[0][ch]);
+                    let expected = bits(vm_out[0][ch]);
+                    for lane in 0..16 {
+                        if active_bits & (1 << lane) != 0 {
+                            assert_eq!(
+                                native[lane], expected[lane],
+                                "channel {ch} lane {lane} scale {deriv_scale}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        kernel
+    }
+
+    #[test]
+    fn sprite_batch_shader_is_a_micro_tape_and_matches_the_vm() {
+        let prog = compile_and_link(
+            SPRITE_VS,
+            SPRITE_FS,
+            GlApi::WebGl1,
+            &[("aPos".into(), 0), ("aUv".into(), 1), ("aColor".into(), 2)],
+        )
+        .expect("SPRITE_FS compiles and links");
+        assert!(prog.fs.uses_explicit_derivatives(), "fwidth is detected");
+        assert!(prog.fs.reflection.needs_quad_neighbours);
+        let frag_x = Lane16::from_array(core::array::from_fn(|i| (i % 8) as f32 + 0.5));
+        let frag_y = Lane16::from_array(core::array::from_fn(|i| (i / 8) as f32 + 0.5));
+        let masks = [
+            Lane16::all_ones(),
+            mask_from_bits(0x3653),
+            mask_from_bits(0x00F0),
+            mask_from_bits(0x0F0F),
+        ];
+        let kernel = parity_aux_masks(&prog, frag_x, frag_y, &masks);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        assert!(usize::from(tape.len) <= MAX_TAPE_OPS);
+        assert!(tape.num_temps <= 16, "sprite tape temps={}", tape.num_temps);
+        let ops = &tape.ops[..tape.len as usize];
+        for code in [EXT_FRAG_X, EXT_FRAG_Y, EXT_FWIDTH, EXT_SIN] {
+            assert!(
+                ops.iter().any(|op| op.kind & 0x80 != 0 && op.c == code),
+                "missing extension op {code}"
+            );
+        }
+        let sampler = GradientSampler;
+        let mut rng = Rng(0x1234_5678);
+        let uniforms = uniforms_for(&prog, &mut rng);
+        let inputs = inputs_for(&prog, &mut rng);
+        let mut ignored = [[Lane16::zero(); 4]; 1];
+        assert!(
+            !kernel.eval_color(
+                &inputs,
+                &uniforms,
+                &sampler,
+                Lane16::all_ones(),
+                &mut ignored,
+                &mut [Lane16::zero(); 32],
+            ),
+            "a tape needing fragment builtins must reject a missing aux context"
+        );
+    }
+
+    #[test]
+    fn derivative_tape_ops_match_the_vm_across_scales() {
+        const VS: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+varying vec2 v_uv;
+void main() { v_uv = a_uv; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+        const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+  vec2 d = dFdx(v_uv) + dFdy(v_uv);
+  gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb + d.x, 1.0);
+}
+"#;
+        let prog = program(VS, FS);
+        assert!(prog.fs.uses_explicit_derivatives(), "dFdx must be detected");
+        let frag_x = Lane16::from_array(core::array::from_fn(|i| (i % 8) as f32 + 0.5));
+        let frag_y = Lane16::from_array(core::array::from_fn(|i| (i / 8) as f32 + 0.5));
+        let masks = [Lane16::all_ones(), mask_from_bits(0x3653)];
+        let kernel = parity_aux_masks(&prog, frag_x, frag_y, &masks);
+        let NativeFragKernel::Micro(tape) = kernel else { unreachable!() };
+        let ops = &tape.ops[..tape.len as usize];
+        for code in [EXT_DFDX, EXT_DFDY] {
+            assert!(
+                ops.iter().any(|op| op.kind & 0x80 != 0 && op.c == code),
+                "missing derivative op {code}"
             );
         }
     }

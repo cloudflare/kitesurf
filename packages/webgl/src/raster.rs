@@ -42,7 +42,7 @@ use core::arch::wasm32::i16x8_narrow_i32x4;
 
 mod fast_kernels;
 
-pub(crate) use self::fast_kernels::NativeFragKernel;
+pub(crate) use self::fast_kernels::{NativeFragKernel, TapeAux};
 
 /// Recognizes the fragment kernel, optionally allowing a tape carrying `discard`.
 #[inline(never)]
@@ -101,6 +101,11 @@ const FRAG_COORD_MASK: u16 = (1 << builtin_id::FRAG_COORD_X)
     | (1 << builtin_id::FRAG_COORD_Y)
     | (1 << builtin_id::FRAG_COORD_Z)
     | (1 << builtin_id::FRAG_COORD_W);
+/// `builtin_id::*` bits that fill the per-quad `gl_FragCoord.xy` slots.
+const FRAG_COORD_XY_MASK: u16 =
+    (1 << builtin_id::FRAG_COORD_X) | (1 << builtin_id::FRAG_COORD_Y);
+/// `builtin_id::*` bit that fills the per-quad `gl_FragCoord.w` slot.
+const FRAG_COORD_W_MASK: u16 = 1 << builtin_id::FRAG_COORD_W;
 /// Relative edge margin proving a tile corner is strictly inside despite f32 rounding.
 const EDGE_INTERIOR_MARGIN: f32 = 1e-4;
 /// Largest triangle count sorted with insertion sort; larger sets use 4-pass radix sort.
@@ -6575,13 +6580,17 @@ impl<'a> Raster<'a> {
                 return;
             }
         }
-        self.queue_generic_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        if self.vrs {
+            self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        } else {
+            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+        }
     }
 
-    /// Queues one generic (VM-shaded) quad into the current 16-lane fragment batch.
+    /// Queues one generic (VM-shaded) quad into the current fine 16-lane fragment batch.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn queue_generic_quad(
+    fn queue_fine_quad(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -6594,41 +6603,6 @@ impl<'a> Raster<'a> {
         src: &[f32],
     ) {
         let const_inv_inv_w = self.zless.const_inv_inv_w;
-        self.push_generic_quad(
-            tri,
-            qx,
-            qy,
-            cov_bits,
-            ok_bits,
-            w1,
-            w2,
-            z,
-            const_inv_inv_w,
-            src,
-        );
-    }
-
-    /// Writes one quad into the next batch slot. The caller flushes when the batch fills, so
-    /// the early-Z walk reaches `queue_quad_slot` with no call while vectors are live.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn push_generic_quad(
-        &mut self,
-        tri: &PreparedTri,
-        qx: i32,
-        qy: i32,
-        cov_bits: u32,
-        ok_bits: u32,
-        w1: Lane4,
-        w2: Lane4,
-        z: Lane4,
-        const_inv_inv_w: Option<Lane4>,
-        src: &[f32],
-    ) {
-        if self.vrs {
-            self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
-            return;
-        }
         let q = self.batch.quads;
         debug_assert_eq!(self.batch.vrs_quads, 0, "a per-quad batch must not hold VRS slots");
         if q == 0 {
@@ -6654,14 +6628,15 @@ impl<'a> Raster<'a> {
         if self.hiz_track && ok_bits != 0 {
             self.note_hiz_written(qx, qy, ok_bits);
         }
-        self.batch.quads += 1;
-        if self.batch.quads == QUADS_PER_BATCH {
+        let next = q + 1;
+        self.batch.quads = next;
+        if next == QUADS_PER_BATCH {
             self.flush();
         }
     }
 
     /// Records the pixels of the quad at `(qx, qy)` that `ok_bits` says this triangle wrote.
-    #[inline(always)]
+    #[inline(never)]
     fn note_hiz_written(&mut self, qx: i32, qy: i32, ok_bits: u32) {
         let lx = qx - self.tile.x;
         let ly = qy - self.tile.y;
@@ -7075,8 +7050,11 @@ impl<'a> Raster<'a> {
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
         self.batch.depth[ql] = z;
-        if ctx.builtin_mask != 0 {
+        let builtin_mask = ctx.builtin_mask;
+        if builtin_mask & FRAG_COORD_W_MASK != 0 {
             self.batch.inv_w[ql] = inv_w;
+        }
+        if builtin_mask & FRAG_COORD_XY_MASK != 0 {
             let h = ctx.height;
             self.batch.frag_x[ql] = Lane4::from_f32s(
                 qx as f32 + 0.5,
@@ -7091,12 +7069,11 @@ impl<'a> Raster<'a> {
                 h - ((qy + 1) as f32 + 0.5),
             );
         }
-        for (i, out) in self.batch.fs_in.iter_mut().take(stride).enumerate() {
-            let at = 3 * i;
-            let (a, d1, d2) = (src[at], src[at + 1], src[at + 2]);
-            out.0[ql] = Lane4::splat_f32(a)
-                .add(Lane4::splat_f32(d1).mul(pw1))
-                .add(Lane4::splat_f32(d2).mul(pw2));
+        for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
+            let [a, d1, d2] = v else { continue };
+            out.0[ql] = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
         }
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
@@ -7146,18 +7123,17 @@ impl<'a> Raster<'a> {
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
         self.batch.depth[ql] = z;
-        if ctx.builtin_mask != 0 {
+        if ctx.builtin_mask & FRAG_COORD_W_MASK != 0 {
             self.batch.inv_w[ql] = inv_w;
         }
         let Some(src) = src.get(..stride * 3) else { return };
-        for (i, out) in self.batch.fs_in.iter_mut().take(stride).enumerate() {
-            let at = 3 * i;
-            let (a, d1, d2) = (src[at], src[at + 1], src[at + 2]);
-            out.0[ql] = Lane4::splat_f32(a)
-                .add(Lane4::splat_f32(d1).mul(pw1))
-                .add(Lane4::splat_f32(d2).mul(pw2));
+        for (out, v) in self.batch.fs_in.iter_mut().zip(src.chunks_exact(3)) {
+            let [a, d1, d2] = v else { continue };
+            out.0[ql] = Lane4::splat_f32(*a)
+                .add(Lane4::splat_f32(*d1).mul(pw1))
+                .add(Lane4::splat_f32(*d2).mul(pw2));
         }
-        if ctx.builtin_mask != 0 {
+        if ctx.builtin_mask & FRAG_COORD_XY_MASK != 0 {
             self.fill_frag_coords(qx, qy, ql);
         }
         self.batch.cov |= cov_bits << lane0;
@@ -7169,9 +7145,16 @@ impl<'a> Raster<'a> {
     /// no coordinate constants live across its varying loops.
     #[inline(never)]
     fn fill_frag_coords(&mut self, qx: i32, qy: i32, ql: usize) {
-        let h = self.ctx.height;
-        self.batch.frag_x[ql] = quad_xs(qx, &self.zless);
-        self.batch.frag_y[ql] = Lane4::splat_f32(h).sub(quad_ys(qy, &self.zless));
+        let mask = self.ctx.builtin_mask;
+        if mask & (1 << builtin_id::FRAG_COORD_X) != 0 {
+            let xs = quad_xs(qx, &self.zless);
+            self.batch.frag_x[ql] = xs;
+        }
+        if mask & (1 << builtin_id::FRAG_COORD_Y) != 0 {
+            let h = self.ctx.height;
+            let ys = quad_ys(qy, &self.zless);
+            self.batch.frag_y[ql] = Lane4::splat_f32(h).sub(ys);
+        }
     }
 
 
@@ -8268,7 +8251,7 @@ impl<'a> Raster<'a> {
         if VRS {
             self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
         } else {
-            self.queue_generic_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
+            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
         }
     }
 
@@ -8534,6 +8517,7 @@ impl<'a> Raster<'a> {
         let stride = ctx.vary_stride;
         let vary = self.vary;
         let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
+        let vrs = self.vrs;
         // Sample points are half-integers, so adding 2.0 to them is exact: no edge drift.
         let x_start = x0 & !1;
         let mut qy = y0 & !1;
@@ -8581,17 +8565,21 @@ impl<'a> Raster<'a> {
                         } else {
                             self.zless.zero
                         };
-                        self.queue_generic_quad(
-                            tri,
-                            qx,
-                            qy,
-                            cov_bits,
-                            cov_bits,
-                            w1,
-                            w2,
-                            z,
-                            src,
-                        );
+                        if vrs {
+                            self.push_vrs_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+                        } else {
+                            self.queue_fine_quad(
+                                tri,
+                                qx,
+                                qy,
+                                cov_bits,
+                                cov_bits,
+                                w1,
+                                w2,
+                                z,
+                                src,
+                            );
+                        }
                     }
                 }
                 qx += 2;
@@ -8666,7 +8654,9 @@ impl<'a> Raster<'a> {
         let x_int1 = x1 - 1;
         let y_int0 = (y0 + 1) & !1;
         let y_int1 = y1 - 1;
-        let builtins = ctx.builtin_mask != 0;
+        let builtin_mask = ctx.builtin_mask;
+        let need_w_builtin = builtin_mask & FRAG_COORD_W_MASK != 0;
+        let need_xy_builtin = builtin_mask & FRAG_COORD_XY_MASK != 0;
         let height = ctx.height;
         let simple = stride == 0 && !needs_z;
         let mut qy = y0 & !1;
@@ -8675,7 +8665,8 @@ impl<'a> Raster<'a> {
             let row_interior = qy >= y_int0 && qy < y_int1;
             self.zless.ey[0] = self.zless.eb[0].mul(ys).add(self.zless.ec[0]);
             self.zless.ey[2] = self.zless.eb[2].mul(ys).add(self.zless.ec[2]);
-            let frag_y = if builtins { Lane4::splat_f32(height).sub(ys) } else { zero };
+            let frag_y =
+                if need_xy_builtin { Lane4::splat_f32(height).sub(ys) } else { zero };
             let mut qx = x_start;
             if row_interior {
                 while qx < x_int0 && qx < x1 {
@@ -8740,8 +8731,10 @@ impl<'a> Raster<'a> {
                                     zero
                                 };
                             }
-                            if builtins {
+                            if need_w_builtin {
                                 inv_w[ql] = self.zless.inv_w;
+                            }
+                            if need_xy_builtin {
                                 frag_x[ql] = xs;
                                 bfy[ql] = frag_y;
                             }
@@ -8819,7 +8812,7 @@ impl<'a> Raster<'a> {
         } else {
             self.zless.zero
         };
-        self.queue_generic_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
+        self.queue_fine_quad(tri, qx, qy, cov_bits, cov_bits, w1, w2, z, src);
     }
 
     /// Full-tile untested: all 1024 pixels are covered, so each quad is 0xF. Opaque
@@ -9824,32 +9817,57 @@ impl<'a> Raster<'a> {
         if let Some(kernel) = self.native_kernel {
             let ctx = self.ctx;
             let active = mask16(cov);
-            let Batch { fs_in, outs, tape_regs, .. } = &mut *self.batch;
-            if kernel.uses_discard() {
-                let mut discard_mask = 0u16;
-                if kernel.eval_color_discard(
+            if !kernel.uses_discard() && kernel.needs_aux() {
+                if self.exec_frag_aux(kernel, cov) {
+                    return active;
+                }
+            } else {
+                let Batch { fs_in, outs, tape_regs, .. } = &mut *self.batch;
+                if kernel.uses_discard() {
+                    let mut discard_mask = 0u16;
+                    if kernel.eval_color_discard(
+                        fs_in.as_slice(),
+                        ctx.fs_uniforms,
+                        ctx.samplers,
+                        active,
+                        &mut outs[..],
+                        &mut discard_mask,
+                        tape_regs,
+                    ) {
+                        return mask16(cov & !u32::from(discard_mask));
+                    }
+                } else if kernel.eval_color(
                     fs_in.as_slice(),
                     ctx.fs_uniforms,
                     ctx.samplers,
                     active,
                     &mut outs[..],
-                    &mut discard_mask,
                     tape_regs,
                 ) {
-                    return mask16(cov & !u32::from(discard_mask));
+                    return active;
                 }
-            } else if kernel.eval_color(
-                fs_in.as_slice(),
-                ctx.fs_uniforms,
-                ctx.samplers,
-                active,
-                &mut outs[..],
-                tape_regs,
-            ) {
-                return active;
             }
         }
         self.exec(cov, front)
+    }
+
+    /// Native kernel path for a tape that reads fragment builtins or derivatives. Outlined so
+    /// the common flush keeps its frame and call sites unchanged.
+    #[inline(never)]
+    fn exec_frag_aux(&mut self, kernel: &NativeFragKernel, cov: u32) -> bool {
+        let ctx = self.ctx;
+        let active = mask16(cov);
+        let Batch { fs_in, outs, tape_regs, frag_x, frag_y, .. } = &mut *self.batch;
+        let aux = TapeAux { frag_x: &*frag_x, frag_y: &*frag_y, deriv_scale: 1.0 };
+        kernel.eval_color_ctx(
+            fs_in.as_slice(),
+            ctx.fs_uniforms,
+            ctx.samplers,
+            active,
+            &mut outs[..],
+            tape_regs,
+            Some(&aux),
+        )
     }
 
     /// VRS sibling of `exec_frag`: a coarse batch samples through the biased LOD wrapper, so
