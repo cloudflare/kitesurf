@@ -20,6 +20,7 @@ import {
   uniformLocation,
 } from "./webgl-helpers.mjs";
 import { registerWebglExtraCases } from "./webgl-extra-cases.mjs";
+import { createRealWebglCases } from "./webgl-real-cases.mjs";
 import { registerWebglSuiteCases } from "./webgl-suite-cases.mjs";
 
 const FLAT_VS = `attribute vec2 a_pos;
@@ -728,4 +729,7 @@ export function registerWebglCases({ run }) {
 
   registerWebglSuiteCases({ runWebgl });
   registerWebglExtraCases({ runWebgl });
+  for (const { name, fn, setup, batch, timing } of createRealWebglCases()) {
+    runWebgl(name, fn, setup, batch, timing);
+  }
 }
