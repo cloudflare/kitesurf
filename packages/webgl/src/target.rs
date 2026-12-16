@@ -3616,7 +3616,19 @@ fn fill_rgba8(buf: &mut [u8], packed: [u8; 4]) {
     if packed[0] == packed[1] && packed[1] == packed[2] && packed[2] == packed[3] {
         buf.fill(packed[0]);
     } else {
-        buf.as_chunks_mut::<4>().0.fill(packed);
+        fill_rgba8_pattern(buf, packed);
+    }
+}
+
+/// Fills an RGBA8 byte span with a repeating non-uniform pixel pattern.
+#[inline(always)]
+fn fill_rgba8_pattern(buf: &mut [u8], packed: [u8; 4]) {
+    let [r, g, b, a] = packed;
+    let pat = [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a];
+    let (chunks, tail) = buf.as_chunks_mut::<16>();
+    chunks.fill(pat);
+    for px in tail.as_chunks_mut::<4>().0 {
+        *px = packed;
     }
 }
 
@@ -4353,6 +4365,74 @@ mod tests {
         // Non-uniform channels must take the per-pixel copy path.
         target.clear_color_attachment(0, [1.0, 0.5, 0.25, 1.0], [true; 4], None);
         assert_eq!(target.primary_rgba8().unwrap(), [255u8, 128, 64, 255].repeat(6));
+    }
+
+    #[test]
+    fn fill_rgba8_rect_matches_reference_on_odd_widths() {
+        let patterns = [[0u8; 4], [7; 4], [13, 13, 26, 255], [1, 2, 3, 4]];
+        for width in [0u32, 1, 3, 5, 7, 15, 17, 63, 64, 65] {
+            for height in [0u32, 1, 3] {
+                let len = width as usize * height as usize * 4;
+                for packed in patterns {
+                    let mut buf = vec![0xA5u8; len];
+                    let rect = Rect { x: 0, y: 0, w: width as i32, h: height as i32 };
+                    fill_rgba8_rect(&mut buf, width, height, rect, packed);
+                    assert_eq!(buf.len(), len);
+                    for (i, byte) in buf.iter().enumerate() {
+                        assert_eq!(
+                            *byte,
+                            packed[i % 4],
+                            "width={width} height={height} packed={packed:?} byte={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_rgba8_rect_scissored_offset_matches_reference() {
+        for width in [5u32, 7, 15, 17, 63, 64, 65] {
+            let height = 4u32;
+            let rects = [
+                Rect { x: 1, y: 1, w: width as i32 - 2, h: 2 },
+                Rect { x: 3, y: 0, w: width as i32 - 3, h: 1 },
+                Rect { x: 0, y: 1, w: width as i32, h: 3 },
+            ];
+            for packed in [[9u8; 4], [13, 13, 26, 255], [1, 2, 3, 4]] {
+                for rect in rects {
+                    let mut buf: Vec<u8> = (0..width as usize * height as usize * 4)
+                        .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
+                        .collect();
+                    let before = buf.clone();
+                    fill_rgba8_rect(&mut buf, width, height, rect, packed);
+                    for y in 0..height as i32 {
+                        for x in 0..width as i32 {
+                            let base = (y as usize * width as usize + x as usize) * 4;
+                            let inside = x >= rect.x
+                                && x < rect.x + rect.w
+                                && y >= rect.y
+                                && y < rect.y + rect.h;
+                            let want = if inside {
+                                packed
+                            } else {
+                                [
+                                    before[base],
+                                    before[base + 1],
+                                    before[base + 2],
+                                    before[base + 3],
+                                ]
+                            };
+                            assert_eq!(
+                                &buf[base..base + 4],
+                                &want,
+                                "width={width} rect={rect:?} packed={packed:?} ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
