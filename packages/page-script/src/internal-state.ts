@@ -272,8 +272,14 @@ export interface KitesurfInternals {
   reportException?: (thrown: unknown) => void;
   // The form behind a form's page-facing proxy, whose members no named control overrides.
   formBehindProxy?: <T extends object>(form: T) => T;
+  // A form control's disabled state, counting a disabled fieldset outside its first legend.
+  isDisabledInFormContext?: (control: object) => boolean;
   scrollByWheel?: (hitNodeId: number, dx: number, dy: number) => boolean;
   toggleSelectDropdown?: (select: unknown) => boolean;
+  // Sets an image button's selected coordinate; no position selects (0, 0).
+  selectImageCoordinate?: (input: unknown, clientX?: number, clientY?: number) => void;
+  // The element a click on target activates: a button, or a submit, image or reset input.
+  clickActivationTarget?: (target: unknown) => object | null;
 
   // Installed by page-script for the wasm core (core/src/js/internals.rs). Close a small V8
   // function over a boa trampoline shim and its pin handle(s), so a crossing costs no closure.

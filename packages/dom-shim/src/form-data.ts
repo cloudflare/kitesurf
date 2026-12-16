@@ -32,6 +32,7 @@ import {
   type FormAssociatedValue,
 } from "./element/forms/submission.js";
 import { compareTreeOrder } from "./element/forms/listed.js";
+import { imageSelectedCoordinate } from "./element/forms/image-coordinate.js";
 import { ksGlobal } from "./state.js";
 import { formBehindProxy } from "./registries.js";
 import type * as Idl from "./idl/types.generated.js";
@@ -95,17 +96,13 @@ function appendFileEntries(entries: FormDataEntry[], name: string, files: File[]
 
 class FormData implements Idl.FormData {
   #entries: FormDataEntry[] = [];
-  /**
-   * Dispatches `formdata` before collecting fields.
-   * Invalid forms or submitters throw a DOMException named `TypeError`, or an Error fallback.
-   */
+  // Dispatches `formdata` before collecting fields. A non-form argument or a submitter that is
+  // not a submit button throws TypeError; one another form owns throws "NotFoundError".
+  // https://xhr.spec.whatwg.org/#dom-formdata
   constructor(form?: Idl.HTMLFormElement, submitter?: Idl.HTMLElement | null) {
     if (form == null) return;
     if (!(form instanceof HTMLFormElement)) {
-      throw new (ksGlobal.DOMException || Error)(
-        "FormData constructor: argument must be an HTMLFormElement",
-        "TypeError",
-      );
+      throw new TypeError("FormData constructor: argument must be an HTMLFormElement");
     }
     let submitterEl: HTMLInputElement | HTMLButtonElement | null = null;
     if (submitter !== undefined && submitter !== null) {
@@ -113,8 +110,12 @@ class FormData implements Idl.FormData {
         (submitter instanceof HTMLButtonElement && submitter.type === "submit") ||
         (submitter instanceof HTMLInputElement &&
           (inputTypeOf(submitter) === "submit" || inputTypeOf(submitter) === "image"));
-      if (!ok || submitter.form !== form) {
-        throw new (ksGlobal.DOMException || Error)("FormData: invalid submitter", "TypeError");
+      if (!ok) throw new TypeError("FormData constructor: the submitter is not a submit button");
+      if (submitter.form !== form) {
+        throw new (ksGlobal.DOMException || Error)(
+          "FormData constructor: the submitter's form owner is not the form",
+          "NotFoundError",
+        );
       }
       submitterEl = submitter;
     }
@@ -140,12 +141,13 @@ class FormData implements Idl.FormData {
       if (el instanceof HTMLObjectElement) continue;
       // An image submitter contributes name.x and name.y at its selected coordinate, or bare x
       // and y with no name, and comes before the empty-name skip; HTML "Constructing the entry
-      // list". No click coordinate reaches this code, so both entries carry the initial 0.
+      // list".
       if (el instanceof HTMLInputElement && inputTypeOf(el) === "image") {
         if (el !== submitterEl) continue;
         const prefix = name ? name + "." : "";
-        this.#entries.push({ name: prefix + "x", value: "0" });
-        this.#entries.push({ name: prefix + "y", value: "0" });
+        const [x, y] = imageSelectedCoordinate(el);
+        this.#entries.push({ name: prefix + "x", value: String(x) });
+        this.#entries.push({ name: prefix + "y", value: String(y) });
         continue;
       }
       if (!name) continue;

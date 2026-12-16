@@ -3186,33 +3186,27 @@ async function pumpPageTasksAsDriver(frameIntervalMs: unknown) {
   }
 }
 
-function isButtonActivationAncestor(element: MouseTarget): boolean {
-  const tagName = (element.tagName || "").toUpperCase();
-  return (
-    tagName === "BUTTON" ||
-    tagName === "INPUT" ||
-    tagName === "A" ||
-    tagName === "SUMMARY" ||
-    tagName === "LABEL"
-  );
-}
-
-function buttonActivationNavigation(targetEl: MouseTarget): string | null {
-  let activator: MouseTarget | null | undefined = targetEl;
-  while (activator && activator !== state.document && !isButtonActivationAncestor(activator)) {
-    activator = activator.parentNode;
-  }
-  if (!activator || activator === state.document) activator = targetEl;
+// A pointer click passes its client position, which an image button keeps as its selected
+// coordinate. Implicit submission passes none. dom-shim finds the element the click activates,
+// with the same walk as a click() or a script-dispatched click.
+function buttonActivationNavigation(
+  targetEl: MouseTarget,
+  pointer?: { clientX: number; clientY: number },
+): string | null {
+  const found = ksInternals.clickActivationTarget?.(targetEl);
+  if (!found) return null;
+  const activator = found as MouseTarget;
   const tagName = (activator.tagName || "").toUpperCase();
-  const typeAttr = ((activator.getAttribute && activator.getAttribute("type")) || "").toLowerCase();
-  const isSubmit =
-    (tagName === "BUTTON" && (typeAttr === "" || typeAttr === "submit")) ||
-    (tagName === "INPUT" && (typeAttr === "submit" || typeAttr === "image"));
-  const isReset = (tagName === "BUTTON" || tagName === "INPUT") && typeAttr === "reset";
-  if (!(isSubmit || isReset) || activator.disabled) return null;
+  const type = String(activator.type || "").toLowerCase();
+  const isSubmit = type === "submit" || (tagName === "INPUT" && type === "image");
+  const isReset = type === "reset";
+  if (!(isSubmit || isReset) || isDisabledControl(activator)) return null;
   const form = activator.form;
   if (!form) return null;
   if (isSubmit && typeof form.__ksRequestSubmit === "function") {
+    if (type === "image") {
+      ksInternals.selectImageCoordinate?.(activator, pointer?.clientX, pointer?.clientY);
+    }
     const navUrl = form.__ksRequestSubmit(activator);
     return typeof navUrl === "string" && navUrl.length > 0 ? navUrl : null;
   }
@@ -3673,13 +3667,11 @@ function countImplicitSubmissionBlockers(form: NonNullable<ShimElement["form"]>)
 
 // blitz marks an element :disabled from its own attribute alone, so a control that a disabled
 // fieldset disables has to be found by asking for the fieldset.
+// dom-shim's check exempts a disabled fieldset's first legend, as HTML does.
 function isDisabledControl(element: ShimElement): boolean {
-  if (element.hasAttribute?.("disabled")) return true;
-  try {
-    return element.closest?.(":disabled") === element || !!element.closest?.("fieldset[disabled]");
-  } catch {
-    return false;
-  }
+  const check = ksInternals.isDisabledInFormContext;
+  if (check) return check(element);
+  return element.hasAttribute?.("disabled") === true;
 }
 
 // Implicit submission fires a click at the default button, so the page's click handlers see it
@@ -6245,7 +6237,7 @@ export class PageScript extends WorkerEntrypoint implements PageScriptSession {
 
       if (eventType === "click" && !defaultPrevented && targetEl) {
         try {
-          const activationNavigation = buttonActivationNavigation(targetEl);
+          const activationNavigation = buttonActivationNavigation(targetEl, { clientX, clientY });
           if (activationNavigation) navigateTo = activationNavigation;
         } catch (err) {
           console.error("[kitesurf] button activation failed", err);
