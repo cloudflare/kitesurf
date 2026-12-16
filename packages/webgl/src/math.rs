@@ -43,16 +43,15 @@ const PI: f32 = core::f32::consts::PI;
 /// exact scalar `sin`/`cos` per lane, where three-term Cody-Waite reduction loses precision.
 const TRIG_FAST_LIMIT: f32 = 65_536.0;
 
-/// `log2(1 + f) / f` minimax on `[sqrt(0.5) - 1, sqrt(2) - 1]`, `INV_LN_2` folded in.
-const LOG2_C: [f32; 8] = [
-    core::f32::consts::LOG2_E,
-    -0.721_352_93,
-    0.480_916_7,
-    -0.360_225_17,
-    0.287_288_87,
-    -0.249_271_82,
-    0.232_652_57,
-    -0.142_759_74,
+/// `log2(1 + f) / f` degree-6 minimax on `[sqrt(0.5) - 1, sqrt(2) - 1]`, `INV_LN_2` folded in.
+const LOG2_C: [f32; 7] = [
+    1.442_696_45,
+    -0.721_364_02,
+    0.480_629_15,
+    -0.359_350_65,
+    0.295_633_61,
+    -0.269_506_28,
+    0.172_128_74,
 ];
 
 /// `a * b + c` in one instruction where the target has FMA: `f32x4.relaxed_madd`, which is
@@ -362,7 +361,7 @@ fn quadrant_pair_v128(q: v128, sin: v128, cos: v128) -> (v128, v128) {
 
 /// `log2` core for positive finite input: subtract the `sqrt(0.5)` bit pattern to split the
 /// exponent and put the mantissa in `[sqrt(0.5), sqrt(2))` without a compare or select, then
-/// evaluate the division-free degree-7 minimax in `f = m - 1` (Estrin, `INV_LN_2` folded into
+/// evaluate the division-free degree-6 minimax in `f = m - 1` (Estrin, `INV_LN_2` folded into
 /// `LOG2_C`). Non-finite input returns `x` for `pow`; other non-positive input is clamped.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -378,8 +377,8 @@ fn log2_pos_fast_v128(x: v128) -> v128 {
     let p01 = madd(f32x4_splat(LOG2_C[1]), f, f32x4_splat(LOG2_C[0]));
     let p23 = madd(f32x4_splat(LOG2_C[3]), f, f32x4_splat(LOG2_C[2]));
     let p45 = madd(f32x4_splat(LOG2_C[5]), f, f32x4_splat(LOG2_C[4]));
-    let p67 = madd(f32x4_splat(LOG2_C[7]), f, f32x4_splat(LOG2_C[6]));
-    let p = madd(f4, madd(f2, p67, p45), madd(f2, p23, p01));
+    let p6 = madd(f32x4_splat(LOG2_C[6]), f2, p45);
+    let p = madd(f4, p6, madd(f2, p23, p01));
     let y = madd(f, p, e);
     let nonfinite = f32x4_ne(f32x4_sub(x, x), f32x4_splat(0.0));
     laneselect(x, y, nonfinite)
@@ -605,7 +604,7 @@ impl Lane4 {
     #[inline(always)] pub fn sin(self) -> Self { Self(sin_v128(self.0)) }
     #[inline(always)] pub fn cos(self) -> Self { Self(cos_v128(self.0)) }
 
-    /// 2^x: round-to-nearest split and a degree-6 polynomial in Estrin form on [-0.5, 0.5].
+    /// 2^x: round-to-nearest split and a degree-5 polynomial in Estrin form on [-0.5, 0.5].
     /// Clamping to `[-127, 128]` makes the exponent bits do the saturation: `128` becomes
     /// exponent `255` (`+inf` bits) and `-127` exponent `0` (`0.0` bits), so `p * exp_bits`
     /// alone saturates. `min`/`max` keep `NaN` so `exp2(NaN)` stays `NaN`.
@@ -615,12 +614,10 @@ impl Lane4 {
         let n = f32x4_nearest(x);
         let f = f32x4_sub(x, n);
         let f2 = f32x4_mul(f, f);
-        let f4 = f32x4_mul(f2, f2);
-        let p01 = madd(f32x4_splat(6.931_472e-1), f, f32x4_splat(1.0));
-        let p23 = madd(f32x4_splat(5.550_411e-2), f, f32x4_splat(2.402_265e-1));
-        let p45 = madd(f32x4_splat(1.339_887_4e-3), f, f32x4_splat(9.618_129e-3));
-        let p456 = madd(f32x4_splat(1.535_336_2e-4), f2, p45);
-        let p = madd(f4, p456, madd(f2, p23, p01));
+        let p01 = madd(f32x4_splat(6.931_471_8e-1), f, f32x4_splat(1.0));
+        let p23 = madd(f32x4_splat(5.550_357e-2), f, f32x4_splat(2.402_234_8e-1));
+        let p45 = madd(f32x4_splat(1.339_086_7e-3), f, f32x4_splat(9.666_374e-3));
+        let p = madd(f2, madd(f2, p45, p23), p01);
         // `n` is integral and clamped above, so the bounded trunc is exact here.
         let exp_bits = i32x4_shl(i32x4_add(trunc_i32_bounded_v128(n), i32x4_splat(127)), 23);
         Self(f32x4_mul(p, exp_bits))
@@ -762,8 +759,8 @@ fn log2_pos_fast_f32(x: f32) -> f32 {
     let p01 = LOG2_C[1].mul_add(f, LOG2_C[0]);
     let p23 = LOG2_C[3].mul_add(f, LOG2_C[2]);
     let p45 = LOG2_C[5].mul_add(f, LOG2_C[4]);
-    let p67 = LOG2_C[7].mul_add(f, LOG2_C[6]);
-    let p = f4.mul_add(f2.mul_add(p67, p45), f2.mul_add(p23, p01));
+    let p6 = LOG2_C[6].mul_add(f2, p45);
+    let p = f4.mul_add(p6, f2.mul_add(p23, p01));
     f.mul_add(p, e)
 }
 
@@ -1167,18 +1164,36 @@ impl Lane4 {
     }
 
     #[inline(always)]
-    pub fn atan(self) -> Self { self.atan2(Self::splat_f32(1.0)) }
+    pub fn atan(self) -> Self {
+        let a = self.abs();
+        let one = Self::splat_f32(1.0);
+        let swap = a.gt(one);
+        let num = Self::select(swap, one, a);
+        // `swap` implies `a > 1`, so the selected denominator is always `>= 1` and nonzero.
+        let den = Self::select(swap, a, one);
+        let mut r = Self::atan_unit(num.div(den));
+        r = Self::select(swap, Self::splat_f32(FRAC_PI_2).sub(r), r);
+        Self::select(self.sign_mask(), r.neg(), r)
+    }
 
     #[inline(always)]
     pub fn asin(self) -> Self {
-        let clamped = bound_min(
-            Self::splat_f32(1.0),
-            bound_max(Self::splat_f32(-1.0), self),
-        );
+        let ay = self.abs();
+        let a = bound_min(Self::splat_f32(1.0), ay);
         // `(1 - |x|) * (1 + |x|)` is exact near `+-1`, where `1 - x * x` cancels.
-        let a = clamped.abs();
-        let den = Self::splat_f32(1.0).sub(a).mul(Self::splat_f32(1.0).add(a)).sqrt();
-        clamped.atan2(den)
+        let den = Self::splat_f32(1.0)
+            .sub(a)
+            .mul(Self::splat_f32(1.0).add(a))
+            .sqrt();
+        // `atan2(self, den)` with `den >= 0`: no negative-`x` quadrant to apply.
+        let swap = ay.gt(den);
+        let num = Self::select(swap, den, ay);
+        // `swap` implies `ay > 1/sqrt(2)`, and otherwise `den >= 2^-12`, so the quotient
+        // denominator never underflows.
+        let den = Self::select(swap, ay, den);
+        let mut r = Self::atan_unit(num.div(den));
+        r = Self::select(swap, Self::splat_f32(FRAC_PI_2).sub(r), r);
+        Self::select(self.sign_mask(), r.neg(), r)
     }
 
     #[inline(always)]
@@ -1204,11 +1219,11 @@ impl Lane4 {
 
     #[inline(always)]
     pub fn tanh(self) -> Self {
-        let c = bound_min(
-            Self::splat_f32(9.0),
-            bound_max(Self::splat_f32(-9.0), self),
-        );
-        let e2 = c.mul(Self::splat_f32(2.0)).exp();
+        let c = bound_min(Self::splat_f32(9.0), bound_max(Self::splat_f32(-9.0), self));
+        // `2 * LOG2_E` is exact in `f32` (exponent + 1), so this rounds like `c * 2` then `exp`.
+        let e2 = c
+            .mul(Self::splat_f32(2.0 * core::f32::consts::LOG2_E))
+            .exp2();
         let one = Self::splat_f32(1.0);
         e2.sub(one).div(e2.add(one))
     }
