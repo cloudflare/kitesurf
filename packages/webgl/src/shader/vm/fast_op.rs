@@ -8,13 +8,12 @@
 //! return ops dispatch without re-reading `Op`; cold ops keep their `Op` in shared handlers.
 
 use super::{
-    activate, cross3_lanes, exec_arg_dot3_general, exec_binary_transcendental,
-    exec_bit_bin,
+    activate, bit_bin_lanes, cross3_lanes, exec_arg_dot3_general, exec_binary_transcendental,
     exec_discard, exec_divergent_return, exec_rare_math, exec_reduce_dot3, exec_sample,
     exec_sample_lod_fast, exec_sincos, exec_slow_op, exec_texel_fetch_fast,
-    exec_unary_transcendental, exec_vec_op, index_clamp, merge_frag_return, push_depth,
-    reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set, write_batch, Ctx, FastRegs,
-    LaneMasks, Outs, RegFile, FAST_REG_CAP, SELF_SEED_SCORE,
+    exec_unary_transcendental, exec_vec_op, index_clamp, mask_from_nonzero, merge_frag_return,
+    push_depth, reflect3_lanes, scale_deriv, smoothstep_lanes, st, st_set, write_batch, Ctx,
+    FastRegs, LaneMasks, Outs, RegFile, FAST_REG_CAP, SELF_SEED_SCORE,
 };
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{CmpOp, Op, VecBinOp, VecUnOp};
@@ -322,7 +321,15 @@ macro_rules! unroll4 {
 #[allow(clippy::too_many_lines)]
 fn encode(op: Op, idx: u16) -> Option<FastOp> {
     let rr = |tag, a: u16, b: u16, c: u16, d: u16, e: u16, imm: u16| {
-        Some(FastOp::new(tag, reg(a)?, reg(b)?, reg(c)?, reg(d)?, reg(e)?, imm))
+        Some(FastOp::new(
+            tag,
+            reg(a)?,
+            reg(b)?,
+            reg(c)?,
+            reg(d)?,
+            reg(e)?,
+            imm,
+        ))
     };
     match op {
         Op::LoadBuiltin { dst, id } => rr(Tag::LoadBuiltin, dst, 0, 0, 0, 0, u16::from(id)),
@@ -333,26 +340,53 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
             if slot > u8::MAX as u16 || vec_reg(dst, count).is_none() {
                 return Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx));
             }
-            Some(FastOp::new(Tag::VecLoadInput, dst as u8, count, 0, 0, 0, slot))
+            Some(FastOp::new(
+                Tag::VecLoadInput,
+                dst as u8,
+                count,
+                0,
+                0,
+                0,
+                slot,
+            ))
         }
         Op::VecStoreOutput { src, slot, count } => {
             if slot > u8::MAX as u16 || vec_reg(src, count).is_none() {
                 return Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx));
             }
-            Some(FastOp::new(Tag::VecStoreOutput, src as u8, count, 0, 0, 0, slot))
+            Some(FastOp::new(
+                Tag::VecStoreOutput,
+                src as u8,
+                count,
+                0,
+                0,
+                0,
+                slot,
+            ))
         }
         Op::Sample2D { dst, sampler, u, v } => {
             // Pack the sampler and its two inputs when the output window fits one byte.
-            if dst < FAST_REG_CAP as u16 - 3
-                && u < FAST_REG_CAP as u16
-                && v < FAST_REG_CAP as u16
-            {
-                Some(FastOp::new(Tag::Sample2D, dst as u8, u as u8, v as u8, sampler, 0, 0))
+            if dst < FAST_REG_CAP as u16 - 3 && u < FAST_REG_CAP as u16 && v < FAST_REG_CAP as u16 {
+                Some(FastOp::new(
+                    Tag::Sample2D,
+                    dst as u8,
+                    u as u8,
+                    v as u8,
+                    sampler,
+                    0,
+                    0,
+                ))
             } else {
                 Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::Sample2DLod { dst, sampler, u, v, lod } => {
+        Op::Sample2DLod {
+            dst,
+            sampler,
+            u,
+            v,
+            lod,
+        } => {
             // Same window rule as `Sample2D`: a direct write needs four free output registers.
             if dst < FAST_REG_CAP as u16 - 3
                 && u < FAST_REG_CAP as u16
@@ -372,7 +406,13 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
                 Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::TexelFetch2D { dst, sampler, x, y, lod } => {
+        Op::TexelFetch2D {
+            dst,
+            sampler,
+            x,
+            y,
+            lod,
+        } => {
             if dst < FAST_REG_CAP as u16 - 3
                 && x < FAST_REG_CAP as u16
                 && y < FAST_REG_CAP as u16
@@ -391,7 +431,13 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
                 Some(FastOp::new(Tag::Sample, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::Sample2DShadow { dst, sampler, u, v, ref_z } => {
+        Op::Sample2DShadow {
+            dst,
+            sampler,
+            u,
+            v,
+            ref_z,
+        } => {
             if dst < FAST_REG_CAP as u16
                 && u < FAST_REG_CAP as u16
                 && v < FAST_REG_CAP as u16
@@ -489,7 +535,11 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         Op::Cosh { dst, src } => rr(Tag::UnaryMath, dst, src, 10, 0, 0, 0),
         Op::Exp { dst, src } => rr(Tag::UnaryMath, dst, src, 11, 0, 0, 0),
         Op::Log { dst, src } => rr(Tag::UnaryMath, dst, src, 12, 0, 0, 0),
-        Op::SinCos { dst_sin, dst_cos, src } => rr(Tag::SinCos, dst_sin, dst_cos, src, 0, 0, 0),
+        Op::SinCos {
+            dst_sin,
+            dst_cos,
+            src,
+        } => rr(Tag::SinCos, dst_sin, dst_cos, src, 0, 0, 0),
         Op::Pow { dst, a, b } => rr(Tag::BinaryMath, dst, a, b, 0, 0, 0),
         Op::Atan2 { dst, y, x } => rr(Tag::BinaryMath, dst, y, x, 1, 0, 0),
         Op::BitBin { op, dst, a, b } => rr(Tag::BitBin, dst, a, b, u16::from(op as u8), 0, 0),
@@ -500,22 +550,36 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         }
         Op::Mov { dst, src } => rr(Tag::Mov, dst, src, 0, 0, 0, 0),
         Op::LoadConst { dst, idx } => rr(Tag::LoadConst, dst, 0, 0, 0, 0, idx),
-        Op::LoadUniformIndexed { dst, base, idx: index, stride, len } => {
-            match (reg(dst), reg(index), u8::try_from(len).ok()) {
-                (Some(d), Some(i), Some(n)) => {
-                    Some(FastOp::new(Tag::LoadUniformIndexed, d, i, stride, n, 0, base))
-                }
-                _ => Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx)),
+        Op::LoadUniformIndexed {
+            dst,
+            base,
+            idx: index,
+            stride,
+            len,
+        } => match (reg(dst), reg(index), u8::try_from(len).ok()) {
+            (Some(d), Some(i), Some(n)) => Some(FastOp::new(
+                Tag::LoadUniformIndexed,
+                d,
+                i,
+                stride,
+                n,
+                0,
+                base,
+            )),
+            _ => Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx)),
+        },
+        Op::LoadRegIndexed {
+            dst,
+            base,
+            idx: index,
+            stride,
+            len,
+        } => match (reg(dst), reg(index), u8::try_from(len).ok()) {
+            (Some(d), Some(i), Some(n)) => {
+                Some(FastOp::new(Tag::LoadRegIndexed, d, i, stride, n, 0, base))
             }
-        }
-        Op::LoadRegIndexed { dst, base, idx: index, stride, len } => {
-            match (reg(dst), reg(index), u8::try_from(len).ok()) {
-                (Some(d), Some(i), Some(n)) => {
-                    Some(FastOp::new(Tag::LoadRegIndexed, d, i, stride, n, 0, base))
-                }
-                _ => Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx)),
-            }
-        }
+            _ => Some(FastOp::new(Tag::Slow, 0, 0, 0, 0, 0, idx)),
+        },
         Op::Add { dst, a, b } => rr(Tag::Add, dst, a, b, 0, 0, 0),
         Op::Sub { dst, a, b } => rr(Tag::Sub, dst, a, b, 0, 0, 0),
         Op::Mul { dst, a, b } => rr(Tag::Mul, dst, a, b, 0, 0, 0),
@@ -545,22 +609,44 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
                 Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::Smoothstep { dst, x, e0, e1, count, flags } => {
+        Op::Smoothstep {
+            dst,
+            x,
+            e0,
+            e1,
+            count,
+            flags,
+        } => {
             let fits = |base: u16, bit: u8| -> bool {
-                let end = if flags & bit != 0 { base } else { base.wrapping_add(u16::from(count) - 1) };
+                let end = if flags & bit != 0 {
+                    base
+                } else {
+                    base.wrapping_add(u16::from(count) - 1)
+                };
                 base < FAST_REG_CAP as u16 && end < FAST_REG_CAP as u16
             };
-            if vec_reg(dst, count).is_some()
-                && fits(x, 0b100)
-                && fits(e0, 0b1)
-                && fits(e1, 0b10)
-            {
-                rr(Tag::Smoothstep, dst, x, e0, e1, u16::from(count), u16::from(flags))
+            if vec_reg(dst, count).is_some() && fits(x, 0b100) && fits(e0, 0b1) && fits(e1, 0b10) {
+                rr(
+                    Tag::Smoothstep,
+                    dst,
+                    x,
+                    e0,
+                    e1,
+                    u16::from(count),
+                    u16::from(flags),
+                )
             } else {
                 Some(FastOp::new(Tag::RareMath, 0, 0, 0, 0, 0, idx))
             }
         }
-        Op::ArgDot3 { dst, dir, base, score, count, cmp } => {
+        Op::ArgDot3 {
+            dst,
+            dir,
+            base,
+            score,
+            count,
+            cmp,
+        } => {
             // Bit 7 of `e` marks a four-candidate scan whose destination avoids every source,
             // so the fast handler may store between candidates without changing the result.
             let disjoint = match (reg(dst), reg(dir), reg(base)) {
@@ -575,76 +661,166 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
             let e = (cmp as u16) | (u16::from(disjoint) << 7);
             rr(Tag::ArgDot3, dst, dir, base, u16::from(count), e, score)
         }
-        Op::ReduceDot3 { dst, dir, base, count, is_min } => {
+        Op::ReduceDot3 {
+            dst,
+            dir,
+            base,
+            count,
+            is_min,
+        } => {
             let disjoint = match (reg(dst), reg(dir), reg(base)) {
-                (Some(d), Some(dr), Some(b)) => {
-                    count == 4 && dot3_disjoint(d, dr, b, 1, 12)
-                }
+                (Some(d), Some(dr), Some(b)) => count == 4 && dot3_disjoint(d, dr, b, 1, 12),
                 _ => false,
             };
             let e = u16::from(is_min) | (u16::from(disjoint) << 7);
             rr(Tag::ReduceDot3, dst, dir, base, u16::from(count), e, 0)
         }
         Op::Norm3 { dst, src } => rr(Tag::Norm3, dst, src, 0, 0, 0, 0),
-        Op::VecMov { count, dst, src } => {
-            rr(Tag::VecMov, vec_reg(dst, count)?, vec_reg(src, count)?, 0, u16::from(count), 0, 0)
-        }
-        Op::VecMaskedMov { count, dst, src } => {
-            rr(
-                Tag::VecMaskedMov, vec_reg(dst, count)?, vec_reg(src, count)?, 0,
-                u16::from(count), 0, 0,
-            )
-        }
-        Op::VecBin { op, count, dst, a, b } => {
-            rr(
-                Tag::VecBin, vec_reg(dst, count)?, vec_reg(a, count)?, vec_reg(b, count)?,
-                u16::from(count), op as u16, 0,
-            )
-        }
-        Op::VecBinS { op, count, dst, a, s } => {
-            rr(
-                Tag::VecBinS, vec_reg(dst, count)?, vec_reg(a, count)?, s,
-                u16::from(count), op as u16, 0,
-            )
-        }
-        Op::VecUn { op, count, dst, src } => {
-            rr(
-                Tag::VecUn, vec_reg(dst, count)?, vec_reg(src, count)?, 0,
-                u16::from(count), op as u16, 0,
-            )
-        }
-        Op::VecFmaddS { count, dst, a, s, c } => {
-            rr(
-                Tag::VecFmaddS, vec_reg(dst, count)?, vec_reg(a, count)?, s,
-                vec_reg(c, count)?, u16::from(count), 0,
-            )
-        }
-        Op::VecMaskedFmaddS { count, dst, a, s, c } => {
-            rr(
-                Tag::VecMaskedFmaddS, vec_reg(dst, count)?, vec_reg(a, count)?, s,
-                vec_reg(c, count)?, u16::from(count), 0,
-            )
-        }
-        Op::VecFmadd { count, dst, a, b, c } => {
-            rr(
-                Tag::VecFmadd, vec_reg(dst, count)?, vec_reg(a, count)?, vec_reg(b, count)?,
-                vec_reg(c, count)?, u16::from(count), 0,
-            )
-        }
-        Op::VecFmsubS { count, dst, a, s, c } => {
-            rr(
-                Tag::VecFmsubS, vec_reg(dst, count)?, vec_reg(a, count)?, s,
-                vec_reg(c, count)?, u16::from(count), 0,
-            )
-        }
-        Op::VecSelect { count, dst, cond, t, f } => {
-            rr(
-                Tag::VecSelect, vec_reg(dst, count)?, cond, vec_reg(t, count)?,
-                vec_reg(f, count)?, u16::from(count), 0,
-            )
-        }
+        Op::VecMov { count, dst, src } => rr(
+            Tag::VecMov,
+            vec_reg(dst, count)?,
+            vec_reg(src, count)?,
+            0,
+            u16::from(count),
+            0,
+            0,
+        ),
+        Op::VecMaskedMov { count, dst, src } => rr(
+            Tag::VecMaskedMov,
+            vec_reg(dst, count)?,
+            vec_reg(src, count)?,
+            0,
+            u16::from(count),
+            0,
+            0,
+        ),
+        Op::VecBin {
+            op,
+            count,
+            dst,
+            a,
+            b,
+        } => rr(
+            Tag::VecBin,
+            vec_reg(dst, count)?,
+            vec_reg(a, count)?,
+            vec_reg(b, count)?,
+            u16::from(count),
+            op as u16,
+            0,
+        ),
+        Op::VecBinS {
+            op,
+            count,
+            dst,
+            a,
+            s,
+        } => rr(
+            Tag::VecBinS,
+            vec_reg(dst, count)?,
+            vec_reg(a, count)?,
+            s,
+            u16::from(count),
+            op as u16,
+            0,
+        ),
+        Op::VecUn {
+            op,
+            count,
+            dst,
+            src,
+        } => rr(
+            Tag::VecUn,
+            vec_reg(dst, count)?,
+            vec_reg(src, count)?,
+            0,
+            u16::from(count),
+            op as u16,
+            0,
+        ),
+        Op::VecFmaddS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => rr(
+            Tag::VecFmaddS,
+            vec_reg(dst, count)?,
+            vec_reg(a, count)?,
+            s,
+            vec_reg(c, count)?,
+            u16::from(count),
+            0,
+        ),
+        Op::VecMaskedFmaddS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => rr(
+            Tag::VecMaskedFmaddS,
+            vec_reg(dst, count)?,
+            vec_reg(a, count)?,
+            s,
+            vec_reg(c, count)?,
+            u16::from(count),
+            0,
+        ),
+        Op::VecFmadd {
+            count,
+            dst,
+            a,
+            b,
+            c,
+        } => rr(
+            Tag::VecFmadd,
+            vec_reg(dst, count)?,
+            vec_reg(a, count)?,
+            vec_reg(b, count)?,
+            vec_reg(c, count)?,
+            u16::from(count),
+            0,
+        ),
+        Op::VecFmsubS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => rr(
+            Tag::VecFmsubS,
+            vec_reg(dst, count)?,
+            vec_reg(a, count)?,
+            s,
+            vec_reg(c, count)?,
+            u16::from(count),
+            0,
+        ),
+        Op::VecSelect {
+            count,
+            dst,
+            cond,
+            t,
+            f,
+        } => rr(
+            Tag::VecSelect,
+            vec_reg(dst, count)?,
+            cond,
+            vec_reg(t, count)?,
+            vec_reg(f, count)?,
+            u16::from(count),
+            0,
+        ),
         // The fused `mix`/`clamp` forms keep every intermediate in Wasm `v128` locals.
-        Op::VecMixS { dst, a, b, t, count } => rr(
+        Op::VecMixS {
+            dst,
+            a,
+            b,
+            t,
+            count,
+        } => rr(
             Tag::VecMixS,
             vec_reg(dst, count)?,
             vec_reg(a, count)?,
@@ -653,7 +829,13 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
             u16::from(count),
             0,
         ),
-        Op::VecClampS { dst, src, lo, hi, count } => rr(
+        Op::VecClampS {
+            dst,
+            src,
+            lo,
+            hi,
+            count,
+        } => rr(
             Tag::VecClampS,
             vec_reg(dst, count)?,
             vec_reg(src, count)?,
@@ -680,12 +862,24 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         Op::MaskedMulAdd { dst, a, b, c } => rr(Tag::MaskedMulAdd, dst, a, b, c, 0, 0),
         Op::MaskedClearIf { dst, cond } => rr(Tag::MaskedClearIf, dst, cond, 0, 0, 0, 0),
         Op::Jump { target } => Some(FastOp::new(Tag::Jump, 0, 0, 0, 0, 0, tgt(target)?)),
-        Op::LoopPush { cond, exit } => {
-            Some(FastOp::new(Tag::LoopPush, reg(cond)?, 0, 0, 0, 0, tgt(exit)?))
-        }
-        Op::LoopLt { a, b, exit } => {
-            Some(FastOp::new(Tag::LoopLt, reg(a)?, reg(b)?, 0, 0, 0, tgt(exit)?))
-        }
+        Op::LoopPush { cond, exit } => Some(FastOp::new(
+            Tag::LoopPush,
+            reg(cond)?,
+            0,
+            0,
+            0,
+            0,
+            tgt(exit)?,
+        )),
+        Op::LoopLt { a, b, exit } => Some(FastOp::new(
+            Tag::LoopLt,
+            reg(a)?,
+            reg(b)?,
+            0,
+            0,
+            0,
+            tgt(exit)?,
+        )),
         Op::LoopLtAnd { a, b, flag, exit } => Some(FastOp::new(
             Tag::LoopLtAnd,
             reg(a)?,
@@ -696,9 +890,15 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
             tgt(exit)?,
         )),
         Op::LoopEnd { target } => Some(FastOp::new(Tag::LoopEnd, 0, 0, 0, 0, 0, tgt(target)?)),
-        Op::MaskPush { cond, skip } => {
-            Some(FastOp::new(Tag::MaskPush, reg(cond)?, 0, 0, 0, 0, tgt(skip)?))
-        }
+        Op::MaskPush { cond, skip } => Some(FastOp::new(
+            Tag::MaskPush,
+            reg(cond)?,
+            0,
+            0,
+            0,
+            0,
+            tgt(skip)?,
+        )),
         Op::IfCmp { op, a, b, skip } => Some(FastOp::new(
             Tag::IfCmp,
             reg(a)?,
@@ -719,7 +919,13 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
             0,
             tgt(skip)?,
         )),
-        Op::ExitIfCmp { op, a, b, flag, skip } => Some(FastOp::new(
+        Op::ExitIfCmp {
+            op,
+            a,
+            b,
+            flag,
+            skip,
+        } => Some(FastOp::new(
             Tag::ExitIfCmp,
             reg(a)?,
             reg(b)?,
@@ -728,9 +934,15 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
             0,
             tgt(skip)?,
         )),
-        Op::EndIfExit { flag, skip } => {
-            Some(FastOp::new(Tag::EndIfExit, reg(flag)?, 0, 0, 0, 0, tgt(skip)?))
-        }
+        Op::EndIfExit { flag, skip } => Some(FastOp::new(
+            Tag::EndIfExit,
+            reg(flag)?,
+            0,
+            0,
+            0,
+            0,
+            tgt(skip)?,
+        )),
         Op::ReturnVec4 { src } => Some(FastOp::new(Tag::ReturnVec4, reg(src)?, 0, 0, 0, 0, 0)),
         Op::Discard => Some(FastOp::new(Tag::Discard, 0, 0, 0, 0, 0, 0)),
         // `len` counts the packed ops that follow, so the marker itself is self-contained.
@@ -783,15 +995,9 @@ fn jump_target_tag(tag: u8) -> bool {
 fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
     let pair_imm = |lo: u8, hi: u8| u16::from(lo) | (u16::from(hi) << 8);
     match (a.tag(), b.tag()) {
-        (Tag::Mul, Tag::Fract) if b.b() == a.a() => Some(FastOp::new(
-            Tag::MulFract,
-            a.a(),
-            a.b(),
-            a.c(),
-            b.a(),
-            0,
-            0,
-        )),
+        (Tag::Mul, Tag::Fract) if b.b() == a.a() => {
+            Some(FastOp::new(Tag::MulFract, a.a(), a.b(), a.c(), b.a(), 0, 0))
+        }
         (Tag::Sub, Tag::MulAdd)
             if b.b() == a.a() && b.d() == a.c() && a.a() != a.c() && b.c() != a.a() =>
         {
@@ -960,14 +1166,17 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
             0,
             b.imm(),
         )),
-        (Tag::MaskPopMaskedAdd, Tag::LoopEnd) => {
-            Some(FastOp::new(Tag::MaskPopMaskedAddLoopEnd, a.a(), a.b(), a.c(), 0, 0, b.imm()))
-        }
+        (Tag::MaskPopMaskedAdd, Tag::LoopEnd) => Some(FastOp::new(
+            Tag::MaskPopMaskedAddLoopEnd,
+            a.a(),
+            a.b(),
+            a.c(),
+            0,
+            0,
+            b.imm(),
+        )),
         (Tag::MaskedAdd, Tag::MaskPopMaskedAddLoopEnd)
-            if a.b() == a.a()
-                && b.b() == b.a()
-                && a.c() == b.c()
-                && a.c() != a.a() =>
+            if a.b() == a.a() && b.b() == b.a() && a.c() == b.c() && a.c() != a.a() =>
         {
             Some(FastOp::new(
                 Tag::MaskedAddMaskPopMaskedAddLoopEnd,
@@ -992,10 +1201,7 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
             ))
         }
         (Tag::MulAddUnary, Tag::MulFract)
-            if a.imm() as u8 == a.a()
-                && b.a() == a.a()
-                && b.b() == a.e()
-                && b.d() == a.e() =>
+            if a.imm() as u8 == a.a() && b.a() == a.a() && b.b() == a.e() && b.d() == a.e() =>
         {
             // Bit 7 of the high immediate byte marks a hash step whose intermediate writes
             // cannot alias `b.c()`, so the hot arm runs it without per-op alias checks.
@@ -1132,18 +1338,23 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
         // `sqrt(b*b + c*c)` with the multiply-add destination read by the root and the multiply
         // destination overwritten by it: the product stays local instead of round-tripping.
         (Tag::MulMulAdd, Tag::Sqrt)
-            if b.a() == a.a()
-                && b.b() == a.d()
-                && a.a() != a.e()
-                && a.a() != a.imm() as u8 =>
+            if b.a() == a.a() && b.b() == a.d() && a.a() != a.e() && a.a() != a.imm() as u8 =>
         {
-            Some(FastOp::new(Tag::SqrtMulMulAdd, a.a(), a.b(), a.c(), a.d(), a.e(), a.imm()))
+            Some(FastOp::new(
+                Tag::SqrtMulMulAdd,
+                a.a(),
+                a.b(),
+                a.c(),
+                a.d(),
+                a.e(),
+                a.imm(),
+            ))
         }
         // `max(fwidth(x), eps)`: bit 0 of the immediate marks a fused max whose destination and
         // other operand ride in `d` and `e`; the derivative stays in a register for the max.
-        (Tag::Deriv, Tag::Max) if a.imm() == 0 && a.c() == 2 && b.b() == a.a() => {
-            Some(FastOp::new(Tag::Deriv, a.a(), a.b(), a.c(), b.a(), b.c(), 1))
-        }
+        (Tag::Deriv, Tag::Max) if a.imm() == 0 && a.c() == 2 && b.b() == a.a() => Some(
+            FastOp::new(Tag::Deriv, a.a(), a.b(), a.c(), b.a(), b.c(), 1),
+        ),
         (Tag::VecLoadInput, Tag::ReturnVec4)
             if a.b() == 4 && b.a() == a.a() && a.imm() <= u8::MAX as u16 =>
         {
@@ -1157,9 +1368,7 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 0,
             ))
         }
-        (Tag::LoadInput, Tag::StoreOutput)
-            if b.a() == a.a() && b.imm() <= u8::MAX as u16 =>
-        {
+        (Tag::LoadInput, Tag::StoreOutput) if b.a() == a.a() && b.imm() <= u8::MAX as u16 => {
             Some(FastOp::new(
                 Tag::LoadInputStoreOutput,
                 a.a(),
@@ -1203,7 +1412,11 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 && ranges_disjoint_or_same(b.a(), a.b(), a.d())
                 && !reg_in_window(b.c(), a.a(), a.d()) =>
         {
-            let rev = if b.e() == VecBinOp::SubR as u8 { 0x100 } else { 0 };
+            let rev = if b.e() == VecBinOp::SubR as u8 {
+                0x100
+            } else {
+                0
+            };
             Some(FastOp::new(
                 Tag::VecBinSMulSub,
                 a.a(),
@@ -1244,16 +1457,36 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 && ranges_disjoint_or_same(a.a(), a.b(), 3)
                 && ranges_disjoint_or_same(a.a(), a.c(), 3) =>
         {
-            Some(FastOp::new(Tag::VecBinNorm3, b.a(), a.a(), a.b(), a.c(), a.e(), 0))
+            Some(FastOp::new(
+                Tag::VecBinNorm3,
+                b.a(),
+                a.a(),
+                a.b(),
+                a.c(),
+                a.e(),
+                0,
+            ))
         }
         // `dot3(a, b)` followed by a `Max` that reads the dot: the dot stays in a register for
         // the clamp while its destination is still written for later readers.
-        (Tag::Dot3, Tag::Max) if b.b() == a.a() => {
-            Some(FastOp::new(Tag::Dot3Max, b.a(), a.a(), a.b(), a.c(), b.c(), 1))
-        }
-        (Tag::Dot3, Tag::Max) if b.c() == a.a() => {
-            Some(FastOp::new(Tag::Dot3Max, b.a(), a.a(), a.b(), a.c(), b.b(), 0))
-        }
+        (Tag::Dot3, Tag::Max) if b.b() == a.a() => Some(FastOp::new(
+            Tag::Dot3Max,
+            b.a(),
+            a.a(),
+            a.b(),
+            a.c(),
+            b.c(),
+            1,
+        )),
+        (Tag::Dot3, Tag::Max) if b.c() == a.a() => Some(FastOp::new(
+            Tag::Dot3Max,
+            b.a(),
+            a.a(),
+            a.b(),
+            a.c(),
+            b.b(),
+            0,
+        )),
         _ => None,
     }
 }
@@ -1275,7 +1508,11 @@ fn ranges_disjoint_or_same(a: u8, b: u8, count: u8) -> bool {
 /// True when register `r` lies inside the `count`-slot window starting at `base`.
 #[inline(always)]
 fn reg_in_window(r: u8, base: u8, count: u8) -> bool {
-    let (r, base, end) = (u16::from(r), u16::from(base), u16::from(base) + u16::from(count));
+    let (r, base, end) = (
+        u16::from(r),
+        u16::from(base),
+        u16::from(base) + u16::from(count),
+    );
     r >= base && r < end
 }
 
@@ -1504,7 +1741,15 @@ fn fuse_vec_bin_smooth_u(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     if c.b() != f2 || c.c() != v {
         return None;
     }
-    Some(FastOp::new(Tag::VecBinSmoothU, a.a(), a.b(), a.c(), a.d(), a.e(), 0))
+    Some(FastOp::new(
+        Tag::VecBinSmoothU,
+        a.a(),
+        a.b(),
+        a.c(),
+        a.d(),
+        a.e(),
+        0,
+    ))
 }
 
 /// Fuses three scalar `Mul`s where the second multiplies the first result and the third squares
@@ -1623,7 +1868,15 @@ fn fuse_scalar_sin_chain(a: FastOp, b: FastOp) -> Option<FastOp> {
             {
                 return None;
             }
-            Some(FastOp::new(Tag::ScalarSinChain, a.a(), a.b(), a.c(), 0, kind, 0))
+            Some(FastOp::new(
+                Tag::ScalarSinChain,
+                a.a(),
+                a.b(),
+                a.c(),
+                0,
+                kind,
+                0,
+            ))
         }
         Tag::AddMul if a.imm() & 0x8000 != 0 => {
             let (a1, d1) = (a.a(), a.d());
@@ -1631,12 +1884,7 @@ fn fuse_scalar_sin_chain(a: FastOp, b: FastOp) -> Option<FastOp> {
                 return None;
             }
             let bimm = a.imm() as u8;
-            if a.b() == a.c()
-                || a.b() == d1
-                || a.c() == d1
-                || bimm == d1
-                || bimm == a1
-            {
+            if a.b() == a.c() || a.b() == d1 || a.c() == d1 || bimm == d1 || bimm == a1 {
                 return None;
             }
             let (bb, bc, bd, bk) = (b.b(), b.c(), b.d(), b.imm() as u8);
@@ -1719,10 +1967,7 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
                 i += 3;
                 continue;
             }
-            Tag::SubMulAddChain
-            | Tag::VecBinSmoothU
-            | Tag::MulChain3
-            | Tag::Vec3SubNorm3 => {
+            Tag::SubMulAddChain | Tag::VecBinSmoothU | Tag::MulChain3 | Tag::Vec3SubNorm3 => {
                 if i + 2 >= n || out.len() + 2 > u16::MAX as usize {
                     return None;
                 }
@@ -1874,7 +2119,11 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
                 i += 2;
                 continue;
             }
-            let next = if i + 2 < n { raw[i + 2].tag() } else { Tag::Slow };
+            let next = if i + 2 < n {
+                raw[i + 2].tag()
+            } else {
+                Tag::Slow
+            };
             if let Some(fused) = fuse_pair(raw[i], raw[i + 1], next) {
                 let at = u16::try_from(out.len()).ok()?;
                 out.push(fused);
@@ -2003,8 +2252,13 @@ fn spans_supported(ops: &[FastOp]) -> bool {
     while pc < ops.len() {
         if ops[pc].tag() == Tag::UniformSpan {
             let len = usize::from(ops[pc].imm());
-            let Some(span) = ops.get(pc + 1..pc + 1 + len) else { return false };
-            if span.iter().any(|op| op.tag() == Tag::UniformSpan || !span_tag_supported(op.tag())) {
+            let Some(span) = ops.get(pc + 1..pc + 1 + len) else {
+                return false;
+            };
+            if span
+                .iter()
+                .any(|op| op.tag() == Tag::UniformSpan || !span_tag_supported(op.tag()))
+            {
                 return false;
             }
             pc += 1 + len;
@@ -2082,8 +2336,7 @@ fn dot3_1(a0: f32, b0: f32, a1: f32, b1: f32, a2: f32, b2: f32) -> f32 {
 /// using the byte-wrapping register offsets the fixed file truncates to.
 fn dot3_disjoint(dst: u8, dir: u8, base: u8, dst_len: u8, cand_len: u8) -> bool {
     let hit = |start: u8, len: u8| {
-        (0..dst_len)
-            .any(|k| (0..len).any(|j| dst.wrapping_add(k) == start.wrapping_add(j)))
+        (0..dst_len).any(|k| (0..len).any(|j| dst.wrapping_add(k) == start.wrapping_add(j)))
     };
     !hit(dir, 3) && !hit(base, cand_len)
 }
@@ -2192,8 +2445,7 @@ fn arg_dot3_quads(
     macro_rules! quad_fast {
         ($q:expr) => {{
             let q = $q;
-            let (bx, by, bz) =
-                arg_dot3_quad4(regs, d0, d1, d2, b0, b1, b2, o0, base, q);
+            let (bx, by, bz) = arg_dot3_quad4(regs, d0, d1, d2, b0, b1, b2, o0, base, q);
             regs[o0].0[q] = bx;
             regs[o1].0[q] = by;
             regs[o2].0[q] = bz;
@@ -2225,7 +2477,11 @@ fn arg_dot3_quads(
 fn reduce_pick<const IS_MIN: bool>(acc: Lane4, dot: Lane4) -> Lane4 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        if IS_MIN { acc.min(dot) } else { acc.max(dot) }
+        if IS_MIN {
+            acc.min(dot)
+        } else {
+            acc.max(dot)
+        }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -2335,8 +2591,16 @@ fn sample_window(
     let (head, rest) = regs.split_at_mut(dst);
     let (window, tail) = rest.split_at_mut(4);
     let out: &mut [Lane16; 4] = window.try_into().ok()?;
-    let u_ref: &Lane16 = if u < dst { head.get(u)? } else { tail.get(u - end)? };
-    let v_ref: &Lane16 = if v < dst { head.get(v)? } else { tail.get(v - end)? };
+    let u_ref: &Lane16 = if u < dst {
+        head.get(u)?
+    } else {
+        tail.get(u - end)?
+    };
+    let v_ref: &Lane16 = if v < dst {
+        head.get(v)?
+    } else {
+        tail.get(v - end)?
+    };
     Some((u_ref, v_ref, out))
 }
 
@@ -2400,13 +2664,15 @@ fn exec_sample_2d_fast(
     let (dst_i, u_i, v_i) = (usize::from(dst), usize::from(u), usize::from(v));
     if all_active || active.quad_mask() == 0xF {
         if let Some((u_ref, v_ref, out)) = sample_window(regs, dst_i, u_i, v_i) {
-            ctx.samplers.sample_2d_16(sampler, u_ref, v_ref, active, out);
+            ctx.samplers
+                .sample_2d_16(sampler, u_ref, v_ref, active, out);
             return;
         }
     }
     let (uv, vv) = (reg_at(&regs[..], u_i), reg_at(&regs[..], v_i));
     let mut out = [Lane16::zero(); 4];
-    ctx.samplers.sample_2d_16(sampler, &uv, &vv, active, &mut out);
+    ctx.samplers
+        .sample_2d_16(sampler, &uv, &vv, active, &mut out);
     write_batch(&mut regs[..], u16::from(dst), active, out);
 }
 
@@ -2416,8 +2682,11 @@ fn exec_sample_2d_fast(
 fn uniform_index(idx: Lane16) -> Option<f32> {
     let i0 = idx.0[0].to_f32s()[0];
     let s = Lane4::splat_f32(i0);
-    let same =
-        idx.0[0].eq(s).and(idx.0[1].eq(s)).and(idx.0[2].eq(s)).and(idx.0[3].eq(s));
+    let same = idx.0[0]
+        .eq(s)
+        .and(idx.0[1].eq(s))
+        .and(idx.0[2].eq(s))
+        .and(idx.0[3].eq(s));
     same.mask_all().then_some(i0)
 }
 
@@ -2455,7 +2724,10 @@ fn exec_load_uniform_indexed(
     let mut out = [0.0f32; 16];
     for (l, lane) in idxs.iter().enumerate() {
         let k = index_clamp(*lane, len);
-        out[l] = uniforms.get(usize::from(base) + k * usize::from(stride)).copied().unwrap_or(0.0);
+        out[l] = uniforms
+            .get(usize::from(base) + k * usize::from(stride))
+            .copied()
+            .unwrap_or(0.0);
     }
     regs.wr(u16::from(dst), Lane16::from_array(out));
 }
@@ -2583,14 +2855,30 @@ fn exec_vec_load_return_fast(
         if let Some(out) = outs.frag.as_mut().and_then(|out| out.first_mut()) {
             let active = masks.active;
             for c in 0..4 {
-                let v = ctx.inputs.get(slot + c).copied().unwrap_or_else(Lane16::zero);
+                let v = ctx
+                    .inputs
+                    .get(slot + c)
+                    .copied()
+                    .unwrap_or_else(Lane16::zero);
                 regs[usize::from((dst + c as u16) as u8)] = v;
-                out[c] = if all_active { v } else { Lane16::select(active, v, out[c]) };
+                out[c] = if all_active {
+                    v
+                } else {
+                    Lane16::select(active, v, out[c])
+                };
             }
-            return ExitState { all_alive, all_active, stop: true };
+            return ExitState {
+                all_alive,
+                all_active,
+                stop: true,
+            };
         }
         exec_vec_load(regs, ctx.inputs, dst, slot, 4);
-        return ExitState { all_alive, all_active, stop: true };
+        return ExitState {
+            all_alive,
+            all_active,
+            stop: true,
+        };
     }
     exec_vec_load(regs, ctx.inputs, dst, slot, 4);
     let ret = FastOp::new(Tag::ReturnVec4, op.a(), 0, 0, 0, 0, 0);
@@ -2624,8 +2912,10 @@ fn exec_vec_store(
                     out[s % 4] = Lane16::select(*active, value, old);
                 }
             }
-        } else if let Some(out) =
-            outs.vert.as_mut().and_then(|out| out.get_mut(slot + usize::from(k)))
+        } else if let Some(out) = outs
+            .vert
+            .as_mut()
+            .and_then(|out| out.get_mut(slot + usize::from(k)))
         {
             *out = value;
         }
@@ -2643,12 +2933,7 @@ fn exec_zero_fast(regs: &mut [Lane16; FAST_REG_CAP], dst: u8) {
 /// Rebuilds the wide vector op for the packed forms that share `exec_vec_op`: the `StepR`/`DivR`
 /// elementwise forms, the masked `fmadd` scalar, and the fallback when a count exceeds four.
 #[inline(never)]
-fn exec_vec_op_fast(
-    regs: &mut [Lane16],
-    active: &Lane16,
-    op: FastOp,
-    all_active: bool,
-) {
+fn exec_vec_op_fast(regs: &mut [Lane16], active: &Lane16, op: FastOp, all_active: bool) {
     let original = match op.tag() {
         Tag::VecMaskedFmaddS => Op::VecMaskedFmaddS {
             count: op.e(),
@@ -2662,7 +2947,11 @@ fn exec_vec_op_fast(
             dst: op.ra(),
             src: op.rb(),
         },
-        Tag::VecMov => Op::VecMov { count: op.d(), dst: op.ra(), src: op.rb() },
+        Tag::VecMov => Op::VecMov {
+            count: op.d(),
+            dst: op.ra(),
+            src: op.rb(),
+        },
         Tag::VecBinS => Op::VecBinS {
             op: bin_from(op.re()),
             count: op.d(),
@@ -2944,7 +3233,11 @@ fn span_vec3_op(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
             let flags = op.imm() as u8;
             let (x, e0, e1) = (op.rb(), op.rc(), op.rd());
             let lane = |base: u16, bit: u8, k: u16| -> u16 {
-                if flags & bit != 0 { base } else { base.wrapping_add(k) }
+                if flags & bit != 0 {
+                    base
+                } else {
+                    base.wrapping_add(k)
+                }
             };
             for k in 0..u16::from(op.e()) {
                 let num = span_get(regs, lane(x, 0b100, k)) - span_get(regs, lane(e0, 0b1, k));
@@ -3093,8 +3386,9 @@ fn span_splat_written(span: &[FastOp], regs: &mut [Lane16; FAST_REG_CAP]) {
             Tag::VecMov | Tag::VecBin | Tag::VecBinS | Tag::VecUn => {
                 splat_range!(op.ra(), op.rd())
             }
-            Tag::VecFmaddS | Tag::VecFmadd | Tag::VecFmsubS | Tag::VecMixS
-            | Tag::VecClampS => splat_range!(op.ra(), op.re()),
+            Tag::VecFmaddS | Tag::VecFmadd | Tag::VecFmsubS | Tag::VecMixS | Tag::VecClampS => {
+                splat_range!(op.ra(), op.re())
+            }
             tag if span_tag_supported(tag) => splat!(op.ra()),
             _ => {}
         }
@@ -3106,11 +3400,7 @@ fn span_splat_written(span: &[FastOp], regs: &mut [Lane16; FAST_REG_CAP]) {
 /// the transcendentals keep a `Lane4` so their polynomials round identically. The `Tag::Slow` arm
 /// below is the second call site that keeps `wasm-opt -O3` from inlining this.
 #[inline(never)]
-fn exec_uniform_span(
-    span: &[FastOp],
-    const_pool: &[u32],
-    regs: &mut [Lane16; FAST_REG_CAP],
-) {
+fn exec_uniform_span(span: &[FastOp], const_pool: &[u32], regs: &mut [Lane16; FAST_REG_CAP]) {
     // Lane 0 of every written register lives in quad 0 of its slot; the other quads stay stale
     // until `span_splat_written` broadcasts lane 0 once after the span. The `as u8` mirrors
     // `FastRegs`' truncating index so a hand-built stream cannot panic here.
@@ -3188,8 +3478,15 @@ fn exec_uniform_span(
                 let v = fract1(get!(op.rb()));
                 put!(op.ra(), v);
             }
-            Tag::Dot3 | Tag::VecMov | Tag::VecBin | Tag::VecBinS | Tag::VecUn
-            | Tag::VecFmaddS | Tag::VecFmadd | Tag::VecFmsubS | Tag::VecMixS
+            Tag::Dot3
+            | Tag::VecMov
+            | Tag::VecBin
+            | Tag::VecBinS
+            | Tag::VecUn
+            | Tag::VecFmaddS
+            | Tag::VecFmadd
+            | Tag::VecFmsubS
+            | Tag::VecMixS
             | Tag::VecClampS => {
                 span_vec_op(regs, *op);
             }
@@ -3280,21 +3577,24 @@ fn exec_transcendental_fast(
     }
 }
 
-/// Rare math and integer bit ops. Kept outlined so `run` carries no rare body.
+/// Integer bitwise ALU over the fixed register file: one SIMD `i32x4` pass per quad, kept
+/// outlined so `run` carries no bitwise conversion or shift body.
 #[inline(never)]
-fn exec_math_fast(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    ctx: &Ctx<'_>,
-    slow_ops: &[Op],
-    op: FastOp,
-) {
+fn exec_bitwise_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    let v = bit_bin_lanes(op.d(), regs.rd(op.rb()), regs.rd(op.rc()));
+    regs.wr(op.ra(), v);
+}
+
+/// Rare math. Kept outlined so `run` carries no rare body.
+#[inline(never)]
+fn exec_math_fast(regs: &mut [Lane16; FAST_REG_CAP], ctx: &Ctx<'_>, slow_ops: &[Op], op: FastOp) {
     match op.tag() {
         Tag::RareMath => {
             if let Some(&original) = slow_ops.get(op.imm() as usize) {
                 exec_rare_math(&mut regs[..], original, ctx.deriv_scale);
             }
         }
-        Tag::BitBin => exec_bit_bin(&mut regs[..], op.d(), op.ra(), op.rb(), op.rc()),
         Tag::Mod => {
             let av = regs[usize::from(op.b())];
             let bv = regs[usize::from(op.c())];
@@ -3434,8 +3734,13 @@ fn exec_sample_2d_shadow_fast(
         usize::from(op.c()),
         usize::from(op.d()),
     );
-    let value =
-        ctx.samplers.sample_2d_shadow_16(usize::from(op.e()), &regs[u], &regs[v], &regs[rz], active);
+    let value = ctx.samplers.sample_2d_shadow_16(
+        usize::from(op.e()),
+        &regs[u],
+        &regs[v],
+        &regs[rz],
+        active,
+    );
     regs[dst] = value;
 }
 
@@ -3518,7 +3823,11 @@ fn sin_fast_lane4(x: Lane4) -> Lane4 {
     let y = r.mul(p);
     // The sign flip is bit 0 of `k`: `k - 2 * round(k / 2)` is 0 or +-1, and `neg` flips it.
     let odd = k
-        .sub(k.mul(Lane4::splat_f32(0.5)).round().mul(Lane4::splat_f32(2.0)))
+        .sub(
+            k.mul(Lane4::splat_f32(0.5))
+                .round()
+                .mul(Lane4::splat_f32(2.0)),
+        )
         .ne(zero);
     Lane4::select(odd, y.neg(), y)
 }
@@ -3700,11 +4009,7 @@ fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
 /// multiply-add from the unchanged registers so the hot path keeps no vector live across a call.
 #[cold]
 #[inline(never)]
-fn exec_scalar_sin_chain_exact_slow(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-) {
+fn exec_scalar_sin_chain_exact_slow(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op2: FastOp) {
     let kind = op1.e();
     let b = regs[usize::from(op1.b())];
     let c = regs[usize::from(op1.c())];
@@ -3720,10 +4025,7 @@ fn exec_scalar_sin_chain_exact_slow(
     regs[usize::from(write_reg)] = out;
     let (a2, e2) = (op2.a(), op2.e());
     let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
-    let v = regs[usize::from(ob)].mul_add(
-        regs[usize::from(oc)],
-        regs[usize::from(od)],
-    );
+    let v = regs[usize::from(ob)].mul_add(regs[usize::from(oc)], regs[usize::from(od)]);
     let s = v.sin();
     let m = s.mul(regs[usize::from(k)]);
     let fr = m.fract();
@@ -3750,10 +4052,7 @@ fn exec_scalar_sin_chain_fast(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op
     regs[usize::from(write_reg)] = out;
     let (a2, e2) = (op2.a(), op2.e());
     let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
-    let v = regs[usize::from(ob)].mul_add(
-        regs[usize::from(oc)],
-        regs[usize::from(od)],
-    );
+    let v = regs[usize::from(ob)].mul_add(regs[usize::from(oc)], regs[usize::from(od)]);
     if !sin_lane16_fast_range(v) {
         exec_scalar_sin_chain_exact_slow(regs, op1, op2);
         return;
@@ -3778,7 +4077,11 @@ fn exec_scalar_sin_chain_masked(
     match kind {
         1 => {
             let b = regs[usize::from(op1.b())];
-            let c = if op1.c() == op1.b() { b } else { regs[usize::from(op1.c())] };
+            let c = if op1.c() == op1.b() {
+                b
+            } else {
+                regs[usize::from(op1.c())]
+            };
             regs[usize::from(op1.a())] = b.mul(c);
         }
         2 => {
@@ -3787,11 +4090,19 @@ fn exec_scalar_sin_chain_masked(
         }
         _ => {
             let b = regs[usize::from(op1.b())];
-            let c = if op1.c() == op1.b() { b } else { regs[usize::from(op1.c())] };
+            let c = if op1.c() == op1.b() {
+                b
+            } else {
+                regs[usize::from(op1.c())]
+            };
             let t = b.add(c);
             let a = op1.a();
             let bimm = op1.imm() as u8;
-            let r = if bimm == a { t } else { regs[usize::from(bimm)] };
+            let r = if bimm == a {
+                t
+            } else {
+                regs[usize::from(bimm)]
+            };
             regs[usize::from(a)] = t;
             regs[usize::from(op1.d())] = t.mul(r);
         }
@@ -3802,11 +4113,7 @@ fn exec_scalar_sin_chain_masked(
 /// Partial-active form of `exec_sin_mul_fract_active`: dead quads keep the previous register
 /// value, so each quad tests its own active mask before the sine.
 #[inline(never)]
-fn exec_sin_mul_fract_masked_fast(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    active: &Lane16,
-    op: FastOp,
-) {
+fn exec_sin_mul_fract_masked_fast(regs: &mut [Lane16; FAST_REG_CAP], active: &Lane16, op: FastOp) {
     let a = usize::from(op.a());
     let b = usize::from(op.b());
     let c = usize::from(op.c());
@@ -3815,7 +4122,11 @@ fn exec_sin_mul_fract_masked_fast(
     let k = usize::from(op.imm() as u8);
     for q in 0..4 {
         let v = regs[b].0[q].mul_add(regs[c].0[q], regs[d].0[q]);
-        let s = if active.0[q].mask_any() { v.sin() } else { regs[e].0[q] };
+        let s = if active.0[q].mask_any() {
+            v.sin()
+        } else {
+            regs[e].0[q]
+        };
         let m = s.mul(regs[k].0[q]);
         regs[a].0[q] = m;
         regs[e].0[q] = m.fract();
@@ -3825,11 +4136,7 @@ fn exec_sin_mul_fract_masked_fast(
 /// Aliased form of `exec_sin_mul_fract_fast`: the intermediate muladd and sine results land in
 /// registers, so a later operand that aliases them reads the sequential value.
 #[inline(never)]
-fn exec_sin_mul_fract_alias_fast(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    active: &Lane16,
-    op: FastOp,
-) {
+fn exec_sin_mul_fract_alias_fast(regs: &mut [Lane16; FAST_REG_CAP], active: &Lane16, op: FastOp) {
     let a = usize::from(op.a());
     let b = usize::from(op.b());
     let c = usize::from(op.c());
@@ -3867,11 +4174,7 @@ fn exec_sin_mul_fract_alias_fast(
 /// Masked-quad form of `exec_mul_add_unary_sin_fast`: outlined so the all-active sine path keeps
 /// its constants and register live range without the per-quad mask checks.
 #[inline(never)]
-fn exec_mul_add_unary_sin_masked(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    active: &Lane16,
-    op: FastOp,
-) {
+fn exec_mul_add_unary_sin_masked(regs: &mut [Lane16; FAST_REG_CAP], active: &Lane16, op: FastOp) {
     let a = usize::from(op.a());
     let b = usize::from(op.b());
     let c = usize::from(op.c());
@@ -4032,11 +4335,7 @@ fn exec_arg_dot3_fast(
     let (dst, dir, base) = (op.a(), op.b(), op.c());
     let disjoint = op.e() & 0x80 != 0;
     let cmp_byte = op.e() & 0x7F;
-    if op.imm() == SELF_SEED_SCORE
-        && cmp_byte == CmpOp::Gt as u8
-        && op.d() == 4
-        && disjoint
-    {
+    if op.imm() == SELF_SEED_SCORE && cmp_byte == CmpOp::Gt as u8 && op.d() == 4 && disjoint {
         exec_arg_dot3_quads_fast(regs, active, all_active, dst, dir, base);
     } else {
         exec_arg_dot3_general(
@@ -4207,22 +4506,30 @@ fn exec_vec_bin_fast(
     let count = op.rd();
     macro_rules! bin_loop {
         ($method:ident) => {
-            unroll4!(count, |i| {
-                let b = regs.rd(op.rb() + i);
-                let c = regs.rd(op.rc() + i);
-                let v = b.$method(c);
-                regs.wr(op.ra() + i, v);
-            }, {});
+            unroll4!(
+                count,
+                |i| {
+                    let b = regs.rd(op.rb() + i);
+                    let c = regs.rd(op.rc() + i);
+                    let v = b.$method(c);
+                    regs.wr(op.ra() + i, v);
+                },
+                {}
+            );
         };
     }
     macro_rules! bin_loop_rev {
         ($f:expr) => {
-            unroll4!(count, |i| {
-                let l = regs.rd(op.rc() + i);
-                let r = regs.rd(op.rb() + i);
-                let v = $f(l, r);
-                regs.wr(op.ra() + i, v);
-            }, {});
+            unroll4!(
+                count,
+                |i| {
+                    let l = regs.rd(op.rc() + i);
+                    let r = regs.rd(op.rb() + i);
+                    let v = $f(l, r);
+                    regs.wr(op.ra() + i, v);
+                },
+                {}
+            );
         };
     }
     match op.re() {
@@ -4270,12 +4577,16 @@ fn exec_vec_bin_fast(
         }
         x if x == VecBinOp::Step as u16 => {
             if count <= 4 {
-                unroll4!(count, |i| {
-                    let c = regs.rd(op.rc() + i);
-                    let b = regs.rd(op.rb() + i);
-                    let v = c.ge(b).and(Lane16::splat_f32(1.0));
-                    regs.wr(op.ra() + i, v);
-                }, {});
+                unroll4!(
+                    count,
+                    |i| {
+                        let c = regs.rd(op.rc() + i);
+                        let b = regs.rd(op.rb() + i);
+                        let v = c.ge(b).and(Lane16::splat_f32(1.0));
+                        regs.wr(op.ra() + i, v);
+                    },
+                    {}
+                );
                 return;
             }
         }
@@ -4305,19 +4616,27 @@ fn exec_vec_bin_s_fast(
     macro_rules! bin_loop {
         ($method:ident) => {{
             let s = regs.rd(op.rc());
-            unroll4!(count, |i| {
-                let v = regs.rd(op.rb() + i).$method(s);
-                regs.wr(op.ra() + i, v);
-            }, {});
+            unroll4!(
+                count,
+                |i| {
+                    let v = regs.rd(op.rb() + i).$method(s);
+                    regs.wr(op.ra() + i, v);
+                },
+                {}
+            );
         }};
     }
     macro_rules! bin_loop_rev {
         ($f:expr) => {{
             let s = regs.rd(op.rc());
-            unroll4!(count, |i| {
-                let v = $f(s, regs.rd(op.rb() + i));
-                regs.wr(op.ra() + i, v);
-            }, {});
+            unroll4!(
+                count,
+                |i| {
+                    let v = $f(s, regs.rd(op.rb() + i));
+                    regs.wr(op.ra() + i, v);
+                },
+                {}
+            );
         }};
     }
     match op.re() {
@@ -4366,10 +4685,14 @@ fn exec_vec_bin_s_fast(
         x if x == VecBinOp::Step as u16 => {
             if count <= 4 {
                 let s = regs.rd(op.rc());
-                unroll4!(count, |i| {
-                    let v = s.ge(regs.rd(op.rb() + i)).and(Lane16::splat_f32(1.0));
-                    regs.wr(op.ra() + i, v);
-                }, {});
+                unroll4!(
+                    count,
+                    |i| {
+                        let v = s.ge(regs.rd(op.rb() + i)).and(Lane16::splat_f32(1.0));
+                        regs.wr(op.ra() + i, v);
+                    },
+                    {}
+                );
                 return;
             }
         }
@@ -4396,19 +4719,30 @@ fn exec_vec_un_fast(
     let mut regs = FastRegs(regs);
     macro_rules! un_loop {
         ($method:ident) => {{
-            unroll4!(op.rd(), |i| {
-                let v = regs.rd(op.rb() + i).$method();
-                regs.wr(op.ra() + i, v);
-            }, {
-                exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-            });
+            unroll4!(
+                op.rd(),
+                |i| {
+                    let v = regs.rd(op.rb() + i).$method();
+                    regs.wr(op.ra() + i, v);
+                },
+                {
+                    exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+                }
+            );
         }};
     }
     // The transcendentals run per live quad over the fixed file, so the op is matched
     // once and the register reads need no bounds checks.
     macro_rules! vec_un_math {
         ($op:ident) => {
-            super::exec_vec_un_math(&mut regs, VecUnOp::$op, op.rd() as u8, op.ra(), op.rb(), active)
+            super::exec_vec_un_math(
+                &mut regs,
+                VecUnOp::$op,
+                op.rd() as u8,
+                op.ra(),
+                op.rb(),
+                active,
+            )
         };
     }
     match op.re() {
@@ -4642,10 +4976,12 @@ fn exec_sub_mul_masked_add_chain(
     let t = sq.mul(sq);
     let ds = regs[usize::from(rb7.wrapping_add(1))];
     let dot = ds.mul_add(ds, t);
-    let leaving = masks.active.and(cmp_mask_byte(op1.e(), dot, regs[usize::from(rc7)]));
+    let leaving = masks
+        .active
+        .and(cmp_mask_byte(op1.e(), dot, regs[usize::from(rc7)]));
     let still = regs[usize::from(rd7)].andnot(leaving);
     regs[usize::from(rd7)] = still;
-    let next = st(&masks.stack, sp).and(still);
+    let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
     let next_active = activate(next, masks.retired, all_alive);
     let mut sp = sp;
     push_depth(&mut sp);
@@ -4673,7 +5009,11 @@ fn exec_sub_mul_masked_add_chain(
         regs[usize::from(op2.d())] = v8;
         let ma_dst = usize::from(op3.a());
         let v = t8.add(regs[usize::from(op3.c())]);
-        let out = if all_active { v } else { Lane16::select(next_active, v, regs[ma_dst]) };
+        let out = if all_active {
+            v
+        } else {
+            Lane16::select(next_active, v, regs[ma_dst])
+        };
         regs[ma_dst] = out;
         let lo = usize::from(op3.imm() as u8);
         let hi = usize::from((op3.imm() >> 8) as u8);
@@ -4712,41 +5052,80 @@ fn exec_masked_fast(
     let mut regs = FastRegs(regs);
     match op.tag() {
         Tag::Step => {
-            let v = regs.rd(op.rc()).ge(regs.rd(op.rb())).and(Lane16::splat_f32(1.0));
+            let v = regs
+                .rd(op.rc())
+                .ge(regs.rd(op.rb()))
+                .and(Lane16::splat_f32(1.0));
             regs.wr(op.ra(), v);
         }
         Tag::MaskedMov => {
             let v = regs.rd(op.rb());
             let old = regs.rd(op.ra());
-            regs.wr(op.ra(), if all_active { v } else { Lane16::select(*active, v, old) });
+            regs.wr(
+                op.ra(),
+                if all_active {
+                    v
+                } else {
+                    Lane16::select(*active, v, old)
+                },
+            );
         }
         Tag::MaskedMov2 => {
             let v1 = regs.rd(op.rb());
             let v2 = regs.rd(op.rd());
             let old1 = regs.rd(op.ra());
             let old2 = regs.rd(op.rc());
-            let o1 = if all_active { v1 } else { Lane16::select(*active, v1, old1) };
-            let o2 = if all_active { v2 } else { Lane16::select(*active, v2, old2) };
+            let o1 = if all_active {
+                v1
+            } else {
+                Lane16::select(*active, v1, old1)
+            };
+            let o2 = if all_active {
+                v2
+            } else {
+                Lane16::select(*active, v2, old2)
+            };
             regs.wr(op.ra(), o1);
             regs.wr(op.rc(), o2);
         }
         Tag::MaskedSub => {
             let v = regs.rd(op.rb()).sub(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
-            regs.wr(op.ra(), if all_active { v } else { Lane16::select(*active, v, old) });
+            regs.wr(
+                op.ra(),
+                if all_active {
+                    v
+                } else {
+                    Lane16::select(*active, v, old)
+                },
+            );
         }
         Tag::MaskedMul => {
             let v = regs.rd(op.rb()).mul(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
-            regs.wr(op.ra(), if all_active { v } else { Lane16::select(*active, v, old) });
+            regs.wr(
+                op.ra(),
+                if all_active {
+                    v
+                } else {
+                    Lane16::select(*active, v, old)
+                },
+            );
         }
         Tag::MaskedMulAdd => {
             let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
             let old = regs.rd(op.ra());
-            regs.wr(op.ra(), if all_active { v } else { Lane16::select(*active, v, old) });
+            regs.wr(
+                op.ra(),
+                if all_active {
+                    v
+                } else {
+                    Lane16::select(*active, v, old)
+                },
+            );
         }
         Tag::MaskedClearIf => {
-            let mask = (*active).and(regs.rd(op.rb()));
+            let mask = (*active).and(mask_from_nonzero(regs.rd(op.rb())));
             let old = regs.rd(op.ra());
             regs.wr(op.ra(), old.andnot(mask));
         }
@@ -4898,8 +5277,16 @@ fn exec_dot3_max(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
                 regs.get_q4(src_b + 2, qb),
             );
             regs.set_q4(dst_dot, qb, dot);
-            let other = if other_reg == dst_dot { dot } else { regs.get_q4(other_reg, qb) };
-            let v = if dot_is_left { dot.max(other) } else { other.max(dot) };
+            let other = if other_reg == dst_dot {
+                dot
+            } else {
+                regs.get_q4(other_reg, qb)
+            };
+            let v = if dot_is_left {
+                dot.max(other)
+            } else {
+                other.max(dot)
+            };
             regs.set_q4(dst_max, qb, v);
         }};
     }
@@ -4949,7 +5336,13 @@ fn exec_exit_fast(
         masks.discarded = Lane16::zero();
     }
     let (state, stop) = if op.tag() == Tag::Discard {
-        exec_discard(&mut masks.stack, sp, masks.retired, masks.discarded, masks.active)
+        exec_discard(
+            &mut masks.stack,
+            sp,
+            masks.retired,
+            masks.discarded,
+            masks.active,
+        )
     } else {
         exec_divergent_return(
             &regs[..],
@@ -4967,7 +5360,11 @@ fn exec_exit_fast(
     masks.retired = state.retired;
     masks.discarded = state.discarded;
     masks.active = state.active;
-    ExitState { all_alive: state.all_alive, all_active: state.all_active, stop }
+    ExitState {
+        all_alive: state.all_alive,
+        all_active: state.all_active,
+        stop,
+    }
 }
 
 /// `return vec4` slow path: masked fragment merge/exit and the vertex output copy.
@@ -4988,11 +5385,18 @@ fn exec_return_vec4_slow(
     }
     let fragment = ctx.fragment;
     let src = op.ra();
-    let still_live =
-        if all_alive { masks.active } else { masks.retired.or(masks.active) };
+    let still_live = if all_alive {
+        masks.active
+    } else {
+        masks.retired.or(masks.active)
+    };
     if fragment && sp == 0 && still_live.mask_all() {
         merge_frag_return(outs, &regs[..], src, &masks.active);
-        return ExitState { all_alive, all_active, stop: true };
+        return ExitState {
+            all_alive,
+            all_active,
+            stop: true,
+        };
     }
     if fragment {
         return exec_exit_fast(regs, outs, masks, op, sp, all_alive, all_active);
@@ -5002,7 +5406,11 @@ fn exec_return_vec4_slow(
             *slot = regs[usize::from((src + c as u16) as u8)];
         }
     }
-    ExitState { all_alive, all_active, stop: true }
+    ExitState {
+        all_alive,
+        all_active,
+        stop: true,
+    }
 }
 
 /// `LoopPush`, `MaskElse` and `ExitIf`: the rare block entry/else/exit ops, which share the wide
@@ -5050,7 +5458,7 @@ fn exec_loop_ctl_cold(
             target
         }
         Tag::LoopPush => {
-            let next = st(&masks.stack, sp).and(regs.rd(op.ra()));
+            let next = st(&masks.stack, sp).and(mask_from_nonzero(regs.rd(op.ra())));
             let next_active = activate(next, masks.retired, all_alive);
             if !next_active.mask_any() {
                 Some(u32::from(op.imm()))
@@ -5079,10 +5487,10 @@ fn exec_loop_ctl_cold(
             }
         }
         Tag::ExitIf => {
-            let leaving = masks.active.and(regs.rd(op.ra()));
+            let leaving = masks.active.and(mask_from_nonzero(regs.rd(op.ra())));
             let still = regs.rd(op.rb()).andnot(leaving);
             regs.wr(op.rb(), still);
-            let next = st(&masks.stack, sp).and(still);
+            let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
             let next_active = activate(next, masks.retired, all_alive);
             push_depth(&mut sp);
             st_set(&mut masks.stack, sp, next);
@@ -5132,33 +5540,47 @@ fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp
     let s = regs.rd(op.rc());
     let fdst = u16::from(op.e());
     let frdst = u16::from(op.imm() as u8);
-    unroll4!(count, |i| {
-        let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
-        regs.wr(op.ra() + i, v);
-    }, {
-        for i in 0..count {
-            let v = regs.rd(op.rb() + u16::from(i)).mul_add(s, regs.rd(op.rd() + u16::from(i)));
-            regs.wr(op.ra() + u16::from(i), v);
+    unroll4!(
+        count,
+        |i| {
+            let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
+            regs.wr(op.ra() + i, v);
+        },
+        {
+            for i in 0..count {
+                let v = regs
+                    .rd(op.rb() + u16::from(i))
+                    .mul_add(s, regs.rd(op.rd() + u16::from(i)));
+                regs.wr(op.ra() + u16::from(i), v);
+            }
         }
-    });
-    unroll4!(count, |i| {
-        let v = regs.rd(op.ra() + i).floor();
-        regs.wr(fdst + i, v);
-    }, {
-        for i in 0..count {
-            let v = regs.rd(op.ra() + u16::from(i)).floor();
-            regs.wr(fdst + u16::from(i), v);
+    );
+    unroll4!(
+        count,
+        |i| {
+            let v = regs.rd(op.ra() + i).floor();
+            regs.wr(fdst + i, v);
+        },
+        {
+            for i in 0..count {
+                let v = regs.rd(op.ra() + u16::from(i)).floor();
+                regs.wr(fdst + u16::from(i), v);
+            }
         }
-    });
-    unroll4!(count, |i| {
-        let v = regs.rd(op.ra() + i).fract();
-        regs.wr(frdst + i, v);
-    }, {
-        for i in 0..count {
-            let v = regs.rd(op.ra() + u16::from(i)).fract();
-            regs.wr(frdst + u16::from(i), v);
+    );
+    unroll4!(
+        count,
+        |i| {
+            let v = regs.rd(op.ra() + i).fract();
+            regs.wr(frdst + i, v);
+        },
+        {
+            for i in 0..count {
+                let v = regs.rd(op.ra() + u16::from(i)).fract();
+                regs.wr(frdst + u16::from(i), v);
+            }
         }
-    });
+    );
 }
 
 /// Interleaved `VecFmaddFloorFract` for register windows that pass the fusion safety check:
@@ -5170,12 +5592,16 @@ fn exec_vec_fmadd_floor_fract_interleaved(regs: &mut [Lane16; FAST_REG_CAP], op:
     let s = regs.rd(op.rc());
     let fdst = u16::from(op.e());
     let frdst = u16::from(op.imm() as u8);
-    unroll4!(count, |i| {
-        let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
-        regs.wr(op.ra() + i, v);
-        regs.wr(fdst + i, v.floor());
-        regs.wr(frdst + i, v.fract());
-    }, {});
+    unroll4!(
+        count,
+        |i| {
+            let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
+            regs.wr(op.ra() + i, v);
+            regs.wr(fdst + i, v.floor());
+            regs.wr(frdst + i, v.fract());
+        },
+        {}
+    );
 }
 
 /// `VecFmadd` direct path: the same unrolled lane body `run` used to hold, kept outlined so
@@ -5188,12 +5614,18 @@ fn exec_vec_fmadd_fast(
     all_active: bool,
 ) {
     let mut regs = FastRegs(regs);
-    unroll4!(op.re(), |i| {
-        let v = regs.rd(op.rb() + i).mul_add(regs.rd(op.rc() + i), regs.rd(op.rd() + i));
-        regs.wr(op.ra() + i, v);
-    }, {
-        exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-    });
+    unroll4!(
+        op.re(),
+        |i| {
+            let v = regs
+                .rd(op.rb() + i)
+                .mul_add(regs.rd(op.rc() + i), regs.rd(op.rd() + i));
+            regs.wr(op.ra() + i, v);
+        },
+        {
+            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+        }
+    );
 }
 
 #[inline(never)]
@@ -5205,12 +5637,16 @@ fn exec_vec_fmsub_s_cold(
 ) {
     let mut regs = FastRegs(regs);
     let s = regs.rd(op.rc());
-    unroll4!(op.re(), |i| {
-        let v = regs.rd(op.rb() + i).mul_sub(s, regs.rd(op.rd() + i));
-        regs.wr(op.ra() + i, v);
-    }, {
-        exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-    });
+    unroll4!(
+        op.re(),
+        |i| {
+            let v = regs.rd(op.rb() + i).mul_sub(s, regs.rd(op.rd() + i));
+            regs.wr(op.ra() + i, v);
+        },
+        {
+            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+        }
+    );
 }
 
 #[inline(never)]
@@ -5221,13 +5657,17 @@ fn exec_vec_select_cold(
     all_active: bool,
 ) {
     let mut regs = FastRegs(regs);
-    let cond = regs.rd(op.rb());
-    unroll4!(op.re(), |i| {
-        let v = Lane16::select(cond, regs.rd(op.rc() + i), regs.rd(op.rd() + i));
-        regs.wr(op.ra() + i, v);
-    }, {
-        exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-    });
+    let cond = mask_from_nonzero(regs.rd(op.rb()));
+    unroll4!(
+        op.re(),
+        |i| {
+            let v = Lane16::select(cond, regs.rd(op.rc() + i), regs.rd(op.rd() + i));
+            regs.wr(op.ra() + i, v);
+        },
+        {
+            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+        }
+    );
 }
 
 #[inline(never)]
@@ -5239,12 +5679,16 @@ fn exec_vec_clamp_s_cold(
 ) {
     let mut regs = FastRegs(regs);
     let (lo, hi) = (regs.rd(op.rc()), regs.rd(op.rd()));
-    unroll4!(op.re(), |i| {
-        let v = regs.rd(op.rb() + i).max(lo).min(hi);
-        regs.wr(op.ra() + i, v);
-    }, {
-        exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-    });
+    unroll4!(
+        op.re(),
+        |i| {
+            let v = regs.rd(op.rb() + i).max(lo).min(hi);
+            regs.wr(op.ra() + i, v);
+        },
+        {
+            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
+        }
+    );
 }
 
 /// The aliasing `SubMulAdd` form, rare because the fast pair fusion claims the common shape.
@@ -5252,7 +5696,11 @@ fn exec_vec_clamp_s_cold(
 fn exec_sub_mul_add_cold(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let mut regs = FastRegs(regs);
     let b = regs.rd(op.rb());
-    let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
+    let c = if op.rc() == op.rb() {
+        b
+    } else {
+        regs.rd(op.rc())
+    };
     let t = b.sub(c);
     regs.wr(op.ra(), t);
     let lo = u16::from(op.imm() as u8);
@@ -5391,7 +5839,11 @@ fn exec_rare_fast(
                 let old = regs.rd(op.ra());
                 regs.wr(
                     op.ra(),
-                    if all_active { v } else { Lane16::select(masks.active, v, old) },
+                    if all_active {
+                        v
+                    } else {
+                        Lane16::select(masks.active, v, old)
+                    },
                 );
             }
             target
@@ -5414,13 +5866,21 @@ fn exec_rare_fast(
                 let old = regs.rd(op.ra());
                 regs.wr(
                     op.ra(),
-                    if all_active { v } else { Lane16::select(masks.active, v, old) },
+                    if all_active {
+                        v
+                    } else {
+                        Lane16::select(masks.active, v, old)
+                    },
                 );
             }
             if sp > 0 {
                 sp -= 1;
                 let parent = st(&masks.stack, sp);
-                masks.active = if all_alive { parent } else { parent.andnot(masks.retired) };
+                masks.active = if all_alive {
+                    parent
+                } else {
+                    parent.andnot(masks.retired)
+                };
                 all_active = masks.active.mask_all();
             }
             target
@@ -5429,25 +5889,44 @@ fn exec_rare_fast(
             if sp > 0 {
                 sp -= 1;
                 let parent = st(&masks.stack, sp);
-                masks.active = if all_alive { parent } else { parent.andnot(masks.retired) };
+                masks.active = if all_alive {
+                    parent
+                } else {
+                    parent.andnot(masks.retired)
+                };
                 all_active = masks.active.mask_all();
             }
             let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
-            regs.wr(op.ra(), if all_active { v } else { Lane16::select(masks.active, v, old) });
+            regs.wr(
+                op.ra(),
+                if all_active {
+                    v
+                } else {
+                    Lane16::select(masks.active, v, old)
+                },
+            );
             None
         }
         Tag::MaskPopIfCmp => {
             if sp > 0 {
                 sp -= 1;
                 let parent = st(&masks.stack, sp);
-                masks.active = if all_alive { parent } else { parent.andnot(masks.retired) };
+                masks.active = if all_alive {
+                    parent
+                } else {
+                    parent.andnot(masks.retired)
+                };
             }
-            let next = st(&masks.stack, sp)
-                .and(cmp_mask_byte(op.c(), regs.rd(op.ra()), regs.rd(op.rb())));
+            let next =
+                st(&masks.stack, sp).and(cmp_mask_byte(op.c(), regs.rd(op.ra()), regs.rd(op.rb())));
             push_depth(&mut sp);
             st_set(&mut masks.stack, sp, next);
-            masks.active = if all_alive { next } else { next.andnot(masks.retired) };
+            masks.active = if all_alive {
+                next
+            } else {
+                next.andnot(masks.retired)
+            };
             let any = masks.active.mask_any();
             all_active = any && masks.active.mask_all();
             if !any {
@@ -5457,10 +5936,14 @@ fn exec_rare_fast(
             }
         }
         Tag::MaskPushMov | Tag::MaskPushMov2 => {
-            let next = st(&masks.stack, sp).and(regs.rd(op.ra()));
+            let next = st(&masks.stack, sp).and(mask_from_nonzero(regs.rd(op.ra())));
             push_depth(&mut sp);
             st_set(&mut masks.stack, sp, next);
-            masks.active = if all_alive { next } else { next.andnot(masks.retired) };
+            masks.active = if all_alive {
+                next
+            } else {
+                next.andnot(masks.retired)
+            };
             let any = masks.active.mask_any();
             all_active = any && masks.active.mask_all();
             if !any {
@@ -5468,13 +5951,20 @@ fn exec_rare_fast(
             } else {
                 let v1 = regs.rd(op.rc());
                 let old1 = regs.rd(op.rb());
-                let o1 = if all_active { v1 } else { Lane16::select(masks.active, v1, old1) };
+                let o1 = if all_active {
+                    v1
+                } else {
+                    Lane16::select(masks.active, v1, old1)
+                };
                 regs.wr(op.rb(), o1);
                 if op.tag() == Tag::MaskPushMov2 {
                     let v2 = regs.rd(op.re());
                     let old2 = regs.rd(op.rd());
-                    let o2 =
-                        if all_active { v2 } else { Lane16::select(masks.active, v2, old2) };
+                    let o2 = if all_active {
+                        v2
+                    } else {
+                        Lane16::select(masks.active, v2, old2)
+                    };
                     regs.wr(op.rd(), o2);
                 }
                 None
@@ -5502,7 +5992,11 @@ fn exec_rare_fast(
             };
             let second = regs.rd(op.rb());
             let v2 = second.add(inc);
-            let out2 = if all1 { v2 } else { Lane16::select(active1, v2, second) };
+            let out2 = if all1 {
+                v2
+            } else {
+                Lane16::select(active1, v2, second)
+            };
             regs.wr(op.rb(), out2);
             if sp > 0 {
                 sp -= 1;
@@ -5520,9 +6014,13 @@ fn exec_rare_fast(
             let still = regs.rd(op.ra()).andnot(masks.active);
             regs.wr(op.ra(), still);
             let parent = st(&masks.stack, sp.saturating_sub(1));
-            let next = parent.and(still);
+            let next = parent.and(mask_from_nonzero(still));
             st_set(&mut masks.stack, sp, next);
-            masks.active = if all_alive { next } else { next.andnot(masks.retired) };
+            masks.active = if all_alive {
+                next
+            } else {
+                next.andnot(masks.retired)
+            };
             let any = masks.active.mask_any();
             all_active = any && masks.active.mask_all();
             if !any {
@@ -5536,12 +6034,13 @@ fn exec_rare_fast(
             }
         }
         Tag::ExitIfCmp => {
-            let leaving = masks
-                .active
-                .and(cmp_mask_byte(op.d(), regs.rd(op.ra()), regs.rd(op.rb())));
+            let leaving =
+                masks
+                    .active
+                    .and(cmp_mask_byte(op.d(), regs.rd(op.ra()), regs.rd(op.rb())));
             let still = regs.rd(op.rc()).andnot(leaving);
             regs.wr(op.rc(), still);
-            let next = st(&masks.stack, sp).and(still);
+            let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
             let next_active = activate(next, masks.retired, all_alive);
             push_depth(&mut sp);
             st_set(&mut masks.stack, sp, next);
@@ -5577,7 +6076,15 @@ fn exec_cold_fast(
     match op.tag() {
         Tag::Slow => {
             if let Some(&slow) = slow_ops.get(op.imm() as usize) {
-                exec_slow_op(&mut regs[..], ctx, outs, active, all_active, ctx.fragment, slow);
+                exec_slow_op(
+                    &mut regs[..],
+                    ctx,
+                    outs,
+                    active,
+                    all_active,
+                    ctx.fragment,
+                    slow,
+                );
             }
         }
         // Kept as a second call site for the outlined handlers `run` also calls directly, so
@@ -5592,7 +6099,8 @@ fn exec_cold_fast(
         Tag::TextureSize2D => {
             texture_size_2d_fast(regs, ctx, op.a(), op.b(), op.c());
         }
-        Tag::RareMath | Tag::BitBin | Tag::Mod | Tag::FloorMod | Tag::Trunc => {
+        Tag::BitBin => exec_bitwise_fast(regs, op),
+        Tag::RareMath | Tag::Mod | Tag::FloorMod | Tag::Trunc => {
             exec_math_fast(regs, ctx, slow_ops, op)
         }
         Tag::LoadUniformIndexed => {
@@ -5650,8 +6158,12 @@ fn exec_cold_fast(
             let mut regs = FastRegs(regs);
             let v = match op.tag() {
                 Tag::Rsqrt => regs.rd(op.rb()).rsqrt(),
-                Tag::Not => regs.rd(op.rb()).not(),
-                _ => Lane16::select(regs.rd(op.rb()), regs.rd(op.rc()), regs.rd(op.rd())),
+                Tag::Not => regs.rd(op.rb()).eq(Lane16::zero()),
+                _ => Lane16::select(
+                    mask_from_nonzero(regs.rd(op.rb())),
+                    regs.rd(op.rc()),
+                    regs.rd(op.rd()),
+                ),
             };
             regs.wr(op.ra(), v);
         }
@@ -5708,7 +6220,16 @@ fn exec_cold_fast(
         }
         // Second call sites for the remaining outlined handlers `run` calls directly.
         Tag::Sample2D => {
-            exec_sample_2d_fast(regs, ctx, active, all_active, op.a(), op.b(), op.c(), op.d());
+            exec_sample_2d_fast(
+                regs,
+                ctx,
+                active,
+                all_active,
+                op.a(),
+                op.b(),
+                op.c(),
+                op.d(),
+            );
         }
         Tag::VecStoreOutput => {
             exec_vec_store(&*regs, ctx, outs, active, all_active, op);
@@ -5954,8 +6475,11 @@ pub(super) fn run(
                     op.re(),
                 );
             }
-            Tag::RareMath | Tag::BitBin => {
+            Tag::RareMath => {
                 exec_math_fast(&mut *regs.0, ctx, slow_ops, op);
+            }
+            Tag::BitBin => {
+                exec_bitwise_fast(&mut *regs.0, op);
             }
             Tag::Trunc => {
                 let v = regs.rd(op.rb()).trunc();
@@ -6003,23 +6527,25 @@ pub(super) fn run(
                 }
             }
             Tag::VecLoadInput => {
-                exec_vec_load(&mut *regs.0, ctx.inputs, op.ra(), usize::from(op.imm()), op.b());
+                exec_vec_load(
+                    &mut *regs.0,
+                    ctx.inputs,
+                    op.ra(),
+                    usize::from(op.imm()),
+                    op.b(),
+                );
             }
             Tag::VecStoreOutput => {
                 exec_vec_store(&*regs.0, ctx, &mut *outs, &masks.active, all_active, op);
             }
-            Tag::LoadBuiltin => {
-                match ctx.builtins.get(op.imm() as usize) {
-                    Some(v) => *regs.slot_mut(op.a()) = *v,
-                    None => exec_zero_fast(&mut *regs.0, op.a()),
-                }
-            }
-            Tag::LoadInput => {
-                match ctx.inputs.get(op.imm() as usize) {
-                    Some(v) => *regs.slot_mut(op.a()) = *v,
-                    None => exec_zero_fast(&mut *regs.0, op.a()),
-                }
-            }
+            Tag::LoadBuiltin => match ctx.builtins.get(op.imm() as usize) {
+                Some(v) => *regs.slot_mut(op.a()) = *v,
+                None => exec_zero_fast(&mut *regs.0, op.a()),
+            },
+            Tag::LoadInput => match ctx.inputs.get(op.imm() as usize) {
+                Some(v) => *regs.slot_mut(op.a()) = *v,
+                None => exec_zero_fast(&mut *regs.0, op.a()),
+            },
             Tag::LoadInputStoreOutput => {
                 exec_load_input_store_fast(
                     &mut *regs.0,
@@ -6064,7 +6590,11 @@ pub(super) fn run(
             }
             Tag::Mul => {
                 let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
+                let c = if op.rc() == op.rb() {
+                    b
+                } else {
+                    regs.rd(op.rc())
+                };
                 regs.wr(op.ra(), b.mul(c));
             }
             Tag::Div => {
@@ -6160,30 +6690,42 @@ pub(super) fn run(
                 exec_dot3_max(&mut *regs.0, op);
             }
             Tag::VecMov => {
-                unroll4!(op.rd(), |i| {
-                    let v = regs.rd(op.rb() + i);
-                    regs.wr(op.ra() + i, v);
-                }, {
-                    exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                });
+                unroll4!(
+                    op.rd(),
+                    |i| {
+                        let v = regs.rd(op.rb() + i);
+                        regs.wr(op.ra() + i, v);
+                    },
+                    {
+                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
+                    }
+                );
             }
             Tag::VecMaskedMov => {
                 if all_active {
-                    unroll4!(op.rd(), |i| {
-                        let v = regs.rd(op.rb() + i);
-                        regs.wr(op.ra() + i, v);
-                    }, {
-                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                    });
+                    unroll4!(
+                        op.rd(),
+                        |i| {
+                            let v = regs.rd(op.rb() + i);
+                            regs.wr(op.ra() + i, v);
+                        },
+                        {
+                            exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
+                        }
+                    );
                 } else {
                     let active = masks.active;
-                    unroll4!(op.rd(), |i| {
-                        let v = regs.rd(op.rb() + i);
-                        let old = regs.rd(op.ra() + i);
-                        regs.wr(op.ra() + i, Lane16::select(active, v, old));
-                    }, {
-                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                    });
+                    unroll4!(
+                        op.rd(),
+                        |i| {
+                            let v = regs.rd(op.rb() + i);
+                            let old = regs.rd(op.ra() + i);
+                            regs.wr(op.ra() + i, Lane16::select(active, v, old));
+                        },
+                        {
+                            exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
+                        }
+                    );
                 }
             }
             Tag::VecBin => {
@@ -6206,12 +6748,16 @@ pub(super) fn run(
             }
             Tag::VecFmaddS => {
                 let s = regs.rd(op.rc());
-                unroll4!(op.re(), |i| {
-                    let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
-                    regs.wr(op.ra() + i, v);
-                }, {
-                    exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                });
+                unroll4!(
+                    op.re(),
+                    |i| {
+                        let v = regs.rd(op.rb() + i).mul_add(s, regs.rd(op.rd() + i));
+                        regs.wr(op.ra() + i, v);
+                    },
+                    {
+                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
+                    }
+                );
             }
             Tag::VecFmaddFloorFract => {
                 if op.imm() & 0x8000 != 0 && ((op.imm() >> 8) & 0x7F) <= 4 {
@@ -6232,13 +6778,17 @@ pub(super) fn run(
             }
             Tag::VecMixS => {
                 let t = regs.rd(op.rd());
-                unroll4!(op.re(), |i| {
-                    let a = regs.rd(op.rb() + i);
-                    let v = regs.rd(op.rc() + i).sub(a).mul_add(t, a);
-                    regs.wr(op.ra() + i, v);
-                }, {
-                    exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                });
+                unroll4!(
+                    op.re(),
+                    |i| {
+                        let a = regs.rd(op.rb() + i);
+                        let v = regs.rd(op.rc() + i).sub(a).mul_add(t, a);
+                        regs.wr(op.ra() + i, v);
+                    },
+                    {
+                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
+                    }
+                );
             }
             Tag::VecUn => {
                 exec_vec_un_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
@@ -6288,13 +6838,17 @@ pub(super) fn run(
             Tag::OrMaskedClearIf => {
                 let v = regs.rd(op.rb()).or(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
-                let mask = masks.active.and(regs.rd(op.re()));
+                let mask = masks.active.and(mask_from_nonzero(regs.rd(op.re())));
                 let old = regs.rd(op.rd());
                 regs.wr(op.rd(), old.andnot(mask));
             }
             Tag::MaskedAdd => {
                 let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
+                let c = if op.rc() == op.rb() {
+                    b
+                } else {
+                    regs.rd(op.rc())
+                };
                 let v = b.add(c);
                 let out = if all_active {
                     v
@@ -6349,9 +6903,16 @@ pub(super) fn run(
                 loop_ctl!(op);
             }
             Tag::LoopLtAnd => {
-                let cond = regs.rd(op.ra()).lt(regs.rd(op.rb())).and(regs.rd(op.rc()));
+                let cond = regs
+                    .rd(op.ra())
+                    .lt(regs.rd(op.rb()))
+                    .and(mask_from_nonzero(regs.rd(op.rc())));
                 let next = st(&masks.stack, sp).and(cond);
-                let next_active = if all_alive { next } else { next.andnot(masks.retired) };
+                let next_active = if all_alive {
+                    next
+                } else {
+                    next.andnot(masks.retired)
+                };
                 let any = next_active.mask_any();
                 if !any {
                     pc = op.imm() as usize;
@@ -6366,7 +6927,11 @@ pub(super) fn run(
                 if sp > 0 {
                     sp -= 1;
                     let parent = st(&masks.stack, sp);
-                    masks.active = if all_alive { parent } else { parent.andnot(masks.retired) };
+                    masks.active = if all_alive {
+                        parent
+                    } else {
+                        parent.andnot(masks.retired)
+                    };
                     all_active = masks.active.mask_all();
                 }
                 back_jumps += 1;
@@ -6388,7 +6953,11 @@ pub(super) fn run(
                     (masks.active, all_active)
                 };
                 let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
+                let c = if op.rc() == op.rb() {
+                    b
+                } else {
+                    regs.rd(op.rc())
+                };
                 let v = b.add(c);
                 let out = if all1 {
                     v
@@ -6477,11 +7046,12 @@ pub(super) fn run(
                 regs.wr(op.ra(), t);
                 let ds = regs.rd(op.rb() + 1);
                 let dot = ds.mul_add(ds, t);
-                let leaving =
-                    masks.active.and(cmp_mask_byte(op.e(), dot, regs.rd(op.rc())));
+                let leaving = masks
+                    .active
+                    .and(cmp_mask_byte(op.e(), dot, regs.rd(op.rc())));
                 let still = regs.rd(op.rd()).andnot(leaving);
                 regs.wr(op.rd(), still);
-                let next = st(&masks.stack, sp).and(still);
+                let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
                 let next_active = activate(next, masks.retired, all_alive);
                 push_depth(&mut sp);
                 st_set(&mut masks.stack, sp, next);
@@ -6496,10 +7066,14 @@ pub(super) fn run(
                 regs.wr(op.ra() + 1, ds.mul(ds));
             }
             Tag::MaskPush => {
-                let next = st(&masks.stack, sp).and(regs.rd(op.ra()));
+                let next = st(&masks.stack, sp).and(mask_from_nonzero(regs.rd(op.ra())));
                 push_depth(&mut sp);
                 st_set(&mut masks.stack, sp, next);
-                masks.active = if all_alive { next } else { next.andnot(masks.retired) };
+                masks.active = if all_alive {
+                    next
+                } else {
+                    next.andnot(masks.retired)
+                };
                 let any = masks.active.mask_any();
                 all_active = any && masks.active.mask_all();
                 if !any {
@@ -6508,11 +7082,18 @@ pub(super) fn run(
                 }
             }
             Tag::IfCmp | Tag::IfCmpMov => {
-                let next = st(&masks.stack, sp)
-                    .and(cmp_mask_byte(op.c(), regs.rd(op.ra()), regs.rd(op.rb())));
+                let next = st(&masks.stack, sp).and(cmp_mask_byte(
+                    op.c(),
+                    regs.rd(op.ra()),
+                    regs.rd(op.rb()),
+                ));
                 push_depth(&mut sp);
                 st_set(&mut masks.stack, sp, next);
-                masks.active = if all_alive { next } else { next.andnot(masks.retired) };
+                masks.active = if all_alive {
+                    next
+                } else {
+                    next.andnot(masks.retired)
+                };
                 let any = masks.active.mask_any();
                 all_active = any && masks.active.mask_all();
                 if !any {
@@ -6524,7 +7105,11 @@ pub(super) fn run(
                     let old = regs.rd(op.rd());
                     regs.wr(
                         op.rd(),
-                        if all_active { v } else { Lane16::select(masks.active, v, old) },
+                        if all_active {
+                            v
+                        } else {
+                            Lane16::select(masks.active, v, old)
+                        },
                     );
                 }
             }
@@ -6532,7 +7117,11 @@ pub(super) fn run(
                 if sp > 0 {
                     sp -= 1;
                     let parent = st(&masks.stack, sp);
-                    masks.active = if all_alive { parent } else { parent.andnot(masks.retired) };
+                    masks.active = if all_alive {
+                        parent
+                    } else {
+                        parent.andnot(masks.retired)
+                    };
                     all_active = masks.active.mask_all();
                 }
             }
@@ -6641,7 +7230,11 @@ pub(super) fn run(
             }
             Tag::AddMul => {
                 let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() { b } else { regs.rd(op.rc()) };
+                let c = if op.rc() == op.rb() {
+                    b
+                } else {
+                    regs.rd(op.rc())
+                };
                 let t = b.add(c);
                 let bimm = u16::from(op.imm() as u8);
                 if op.imm() & 0x8000 != 0 {
@@ -6746,7 +7339,11 @@ pub(super) fn run(
         pc += 1;
     }
     // `discarded` is only written by an exit, which clears `all_alive`, so it is never stale here.
-    if all_alive { Lane16::all_ones() } else { Lane16::all_ones().andnot(masks.discarded) }
+    if all_alive {
+        Lane16::all_ones()
+    } else {
+        Lane16::all_ones().andnot(masks.discarded)
+    }
 }
 
 #[cfg(test)]
@@ -6761,7 +7358,12 @@ mod tests {
             Op::Mul { dst: 1, a: 2, b: 3 },
             Op::Fract { dst: 4, src: 1 },
             Op::Sub { dst: 5, a: 2, b: 3 },
-            Op::MulAdd { dst: 6, a: 5, b: 2, c: 3 },
+            Op::MulAdd {
+                dst: 6,
+                a: 5,
+                b: 2,
+                c: 3,
+            },
             Op::ArgDot3 {
                 dst: 100,
                 dir: 0,
@@ -6770,14 +7372,25 @@ mod tests {
                 count: 4,
                 cmp: CmpOp::Gt,
             },
-            Op::VecFmsubS { count: 3, dst: 40, a: 0, s: 2, c: 100 },
+            Op::VecFmsubS {
+                count: 3,
+                dst: 40,
+                a: 0,
+                s: 2,
+                c: 100,
+            },
             Op::LoopEnd { target: 0 },
         ];
         let fast = try_lower(&ops).expect("pairs lower");
         let tags: Vec<u8> = fast.iter().map(|op| op.tag()).collect();
         assert_eq!(
             tags,
-            vec![Tag::MulFract, Tag::SubMulAddFast, Tag::ArgDot3VecFmsub, Tag::LoopEnd]
+            vec![
+                Tag::MulFract,
+                Tag::SubMulAddFast,
+                Tag::ArgDot3VecFmsub,
+                Tag::LoopEnd
+            ]
         );
         assert_eq!(fast[3].imm(), 0);
 
@@ -6868,7 +7481,10 @@ mod tests {
                 active,
                 &mut out_wide,
             );
-            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            assert_eq!(
+                mf.to_array().map(f32::to_bits),
+                mw.to_array().map(f32::to_bits)
+            );
             for slot in 0..MAX_MRT_OUTPUTS {
                 for lane in 0..4 {
                     assert_eq!(
@@ -6909,7 +7525,10 @@ mod tests {
 
     fn lowered_tags(ops: &[Op]) -> (Vec<u8>, Vec<u16>) {
         let fast = try_lower(ops).expect("program lowers");
-        (fast.iter().map(|op| op.tag()).collect(), fast.iter().map(|op| op.imm()).collect())
+        (
+            fast.iter().map(|op| op.tag()).collect(),
+            fast.iter().map(|op| op.imm()).collect(),
+        )
     }
 
     /// Each new adjacent-op peephole fuses its exact sequence and stays bit-identical to the wide
@@ -6919,7 +7538,12 @@ mod tests {
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
-            Op::IfCmp { op: CmpOp::Gt, a: 0, b: 1, skip: 4 },
+            Op::IfCmp {
+                op: CmpOp::Gt,
+                a: 0,
+                b: 1,
+                skip: 4,
+            },
             Op::MaskedMov { dst: 2, src: 0 },
             Op::MaskPop,
             Op::StoreOutput { slot: 0, src: 2 },
@@ -6927,7 +7551,13 @@ mod tests {
         let (tags, imms) = lowered_tags(&ops);
         assert_eq!(
             tags,
-            vec![Tag::LoadInput, Tag::LoadInput, Tag::IfCmpMov, Tag::MaskPop, Tag::StoreOutput]
+            vec![
+                Tag::LoadInput,
+                Tag::LoadInput,
+                Tag::IfCmpMov,
+                Tag::MaskPop,
+                Tag::StoreOutput
+            ]
         );
         assert_eq!(imms[2], 3);
         assert_parity(ops, 8, vec![(2, 7.0)]);
@@ -6935,7 +7565,12 @@ mod tests {
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
-            Op::IfCmp { op: CmpOp::Gt, a: 0, b: 1, skip: 4 },
+            Op::IfCmp {
+                op: CmpOp::Gt,
+                a: 0,
+                b: 1,
+                skip: 4,
+            },
             Op::MaskedMov { dst: 2, src: 0 },
             Op::MaskElse { skip: 6 },
             Op::MaskedAdd { dst: 3, a: 3, b: 1 },
@@ -6967,7 +7602,15 @@ mod tests {
             Op::StoreOutput { slot: 0, src: 3 },
         ];
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags, vec![Tag::LoadInput, Tag::LoadInput, Tag::MulMax, Tag::StoreOutput]);
+        assert_eq!(
+            tags,
+            vec![
+                Tag::LoadInput,
+                Tag::LoadInput,
+                Tag::MulMax,
+                Tag::StoreOutput
+            ]
+        );
         assert_parity(ops, 8, Vec::new());
 
         let ops = vec![
@@ -7007,7 +7650,13 @@ mod tests {
         let (tags, _) = lowered_tags(&ops);
         assert_eq!(
             tags,
-            vec![Tag::LoadInput, Tag::LoadInput, Tag::GtGt, Tag::StoreOutput, Tag::StoreOutput]
+            vec![
+                Tag::LoadInput,
+                Tag::LoadInput,
+                Tag::GtGt,
+                Tag::StoreOutput,
+                Tag::StoreOutput
+            ]
         );
         assert_parity(ops, 8, Vec::new());
 
@@ -7066,7 +7715,12 @@ mod tests {
             Op::Gt { dst: 2, a: 0, b: 1 },
             Op::MaskPush { cond: 2, skip: 7 },
             Op::MaskPop,
-            Op::IfCmp { op: CmpOp::Gt, a: 1, b: 0, skip: 7 },
+            Op::IfCmp {
+                op: CmpOp::Gt,
+                a: 1,
+                b: 0,
+                skip: 7,
+            },
             Op::MaskedMov { dst: 3, src: 0 },
             Op::MaskPop,
             Op::StoreOutput { slot: 0, src: 3 },
@@ -7096,13 +7750,26 @@ mod tests {
             Op::StoreOutput { slot: 0, src: 3 },
         ];
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags, vec![Tag::LoadInput, Tag::LoadInput, Tag::AddMul, Tag::StoreOutput]);
+        assert_eq!(
+            tags,
+            vec![
+                Tag::LoadInput,
+                Tag::LoadInput,
+                Tag::AddMul,
+                Tag::StoreOutput
+            ]
+        );
         assert_parity(ops, 8, Vec::new());
 
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
-            Op::MulAdd { dst: 2, a: 0, b: 1, c: 0 },
+            Op::MulAdd {
+                dst: 2,
+                a: 0,
+                b: 1,
+                c: 0,
+            },
             Op::Sin { dst: 3, src: 2 },
             Op::Mul { dst: 2, a: 3, b: 1 },
             Op::Fract { dst: 3, src: 2 },
@@ -7125,9 +7792,25 @@ mod tests {
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
-            Op::VecFmaddS { count: 2, dst: 2, a: 0, s: 1, c: 0 },
-            Op::VecUn { op: VecUnOp::Floor, count: 2, dst: 4, src: 2 },
-            Op::VecUn { op: VecUnOp::Fract, count: 2, dst: 6, src: 2 },
+            Op::VecFmaddS {
+                count: 2,
+                dst: 2,
+                a: 0,
+                s: 1,
+                c: 0,
+            },
+            Op::VecUn {
+                op: VecUnOp::Floor,
+                count: 2,
+                dst: 4,
+                src: 2,
+            },
+            Op::VecUn {
+                op: VecUnOp::Fract,
+                count: 2,
+                dst: 6,
+                src: 2,
+            },
             Op::StoreOutput { slot: 0, src: 4 },
             Op::StoreOutput { slot: 1, src: 5 },
             Op::StoreOutput { slot: 2, src: 6 },
@@ -7152,7 +7835,11 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::LoopLt { a: 2, b: 3, exit: 10 },
+            Op::LoopLt {
+                a: 2,
+                b: 3,
+                exit: 10,
+            },
             Op::Gt { dst: 4, a: 0, b: 1 },
             Op::MaskPush { cond: 4, skip: 7 },
             Op::MaskedMov { dst: 5, src: 0 },
@@ -7186,7 +7873,12 @@ mod tests {
     #[test]
     fn new_fusions_respect_jump_targets() {
         let ops = vec![
-            Op::IfCmp { op: CmpOp::Gt, a: 0, b: 1, skip: 1 },
+            Op::IfCmp {
+                op: CmpOp::Gt,
+                a: 0,
+                b: 1,
+                skip: 1,
+            },
             Op::MaskedMov { dst: 2, src: 0 },
             Op::MaskPop,
         ];
@@ -7195,9 +7887,25 @@ mod tests {
 
         let ops = vec![
             Op::LoopPush { cond: 0, exit: 3 },
-            Op::VecFmaddS { count: 2, dst: 2, a: 0, s: 1, c: 0 },
-            Op::VecUn { op: VecUnOp::Floor, count: 2, dst: 4, src: 2 },
-            Op::VecUn { op: VecUnOp::Fract, count: 2, dst: 6, src: 2 },
+            Op::VecFmaddS {
+                count: 2,
+                dst: 2,
+                a: 0,
+                s: 1,
+                c: 0,
+            },
+            Op::VecUn {
+                op: VecUnOp::Floor,
+                count: 2,
+                dst: 4,
+                src: 2,
+            },
+            Op::VecUn {
+                op: VecUnOp::Fract,
+                count: 2,
+                dst: 6,
+                src: 2,
+            },
         ];
         let (tags, _) = lowered_tags(&ops);
         assert_eq!(
@@ -7217,7 +7925,12 @@ mod tests {
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
-            Op::IfCmp { op: CmpOp::Gt, a: 0, b: 1, skip: 5 },
+            Op::IfCmp {
+                op: CmpOp::Gt,
+                a: 0,
+                b: 1,
+                skip: 5,
+            },
             Op::MaskedMov { dst: 3, src: 0 },
             Op::Jump { target: 7 },
             Op::MaskElse { skip: 7 },
@@ -7249,28 +7962,55 @@ mod tests {
             ops.push(Op::LoadInput { dst, slot });
         }
         let pairs = [
-            (6u16, 7u16, 3u16),  // distinct outputs and scalar
-            (8, 8, 3),           // fract destination aliases the muladd destination
-            (9, 10, 10),         // scalar aliases the sin/fract destination
-            (12, 13, 12),        // scalar aliases the muladd destination
+            (6u16, 7u16, 3u16), // distinct outputs and scalar
+            (8, 8, 3),          // fract destination aliases the muladd destination
+            (9, 10, 10),        // scalar aliases the sin/fract destination
+            (12, 13, 12),       // scalar aliases the muladd destination
         ];
         for (a, e, k) in pairs {
-            ops.push(Op::MulAdd { dst: a, a: 0, b: 1, c: 2 });
+            ops.push(Op::MulAdd {
+                dst: a,
+                a: 0,
+                b: 1,
+                c: 2,
+            });
             ops.push(Op::Sin { dst: e, src: a });
             ops.push(Op::Mul { dst: a, a: e, b: k });
             ops.push(Op::Fract { dst: e, src: a });
         }
-        ops.push(Op::MulAdd { dst: 14, a: 0, b: 1, c: 2 });
+        ops.push(Op::MulAdd {
+            dst: 14,
+            a: 0,
+            b: 1,
+            c: 2,
+        });
         ops.push(Op::Cos { dst: 15, src: 14 });
-        ops.push(Op::Mul { dst: 14, a: 15, b: 3 });
+        ops.push(Op::Mul {
+            dst: 14,
+            a: 15,
+            b: 3,
+        });
         ops.push(Op::Fract { dst: 15, src: 14 });
-        for (slot, src) in
-            [(0u16, 6u16), (1, 7), (2, 8), (3, 9), (4, 10), (5, 12), (6, 13), (7, 14), (8, 15)]
-        {
+        for (slot, src) in [
+            (0u16, 6u16),
+            (1, 7),
+            (2, 8),
+            (3, 9),
+            (4, 10),
+            (5, 12),
+            (6, 13),
+            (7, 14),
+            (8, 15),
+        ] {
             ops.push(Op::StoreOutput { slot, src });
         }
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags.iter().filter(|&&t| t == Tag::MulAddUnaryMulFract).count(), 5);
+        assert_eq!(
+            tags.iter()
+                .filter(|&&t| t == Tag::MulAddUnaryMulFract)
+                .count(),
+            5
+        );
         assert!(!tags.contains(&Tag::UnaryMath) && !tags.contains(&Tag::Fract));
         assert_parity_masks(ops, 32, Vec::new(), &parity_masks());
     }
@@ -7282,10 +8022,16 @@ mod tests {
         let build = |base2: u16, dir2: u16, fdst2: u16, stores: &[(u16, u16)]| {
             let mut ops = Vec::new();
             for k in 0..3u16 {
-                ops.push(Op::LoadInput { dst: k, slot: k % 3 });
+                ops.push(Op::LoadInput {
+                    dst: k,
+                    slot: k % 3,
+                });
             }
             for k in 0..12u16 {
-                ops.push(Op::LoadInput { dst: 30 + k, slot: (k + 1) % 3 });
+                ops.push(Op::LoadInput {
+                    dst: 30 + k,
+                    slot: (k + 1) % 3,
+                });
             }
             let arg = |dst, dir, base| Op::ArgDot3 {
                 dst,
@@ -7296,9 +8042,21 @@ mod tests {
                 cmp: CmpOp::Gt,
             };
             ops.push(arg(10, 0, 30));
-            ops.push(Op::VecFmsubS { count: 3, dst: 20, a: 0, s: 1, c: 10 });
+            ops.push(Op::VecFmsubS {
+                count: 3,
+                dst: 20,
+                a: 0,
+                s: 1,
+                c: 10,
+            });
             ops.push(arg(10, dir2, base2));
-            ops.push(Op::VecFmsubS { count: 3, dst: fdst2, a: dir2, s: 1, c: 10 });
+            ops.push(Op::VecFmsubS {
+                count: 3,
+                dst: fdst2,
+                a: dir2,
+                s: 1,
+                c: 10,
+            });
             for &(slot, src) in stores {
                 ops.push(Op::StoreOutput { slot, src });
             }
@@ -7317,7 +8075,10 @@ mod tests {
         ];
         let ops = build(30, 20, 23, &stores);
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub2).count(), 1);
+        assert_eq!(
+            tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub2).count(),
+            1
+        );
         assert!(!tags.contains(&Tag::ArgDot3VecFmsub));
         assert_parity_masks(ops, 64, Vec::new(), &parity_masks());
 
@@ -7325,18 +8086,27 @@ mod tests {
         let alias_stores = [(0, 10), (1, 20), (2, 0), (3, 1), (4, 2), (5, 23)];
         let ops = build(30, 20, 0, &alias_stores);
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub2).count(), 1);
+        assert_eq!(
+            tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub2).count(),
+            1
+        );
         assert_parity_masks(ops, 64, Vec::new(), &parity_masks());
 
         // Negative control: a different base or a second direction not produced by the first
         // fmsub keeps the two ops split.
         let ops = build(33, 20, 23, &stores);
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(), 2);
+        assert_eq!(
+            tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(),
+            2
+        );
         assert!(!tags.contains(&Tag::ArgDot3VecFmsub2));
         let ops = build(30, 24, 23, &stores);
         let (tags, _) = lowered_tags(&ops);
-        assert_eq!(tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(), 2);
+        assert_eq!(
+            tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(),
+            2
+        );
         assert!(!tags.contains(&Tag::ArgDot3VecFmsub2));
     }
 
@@ -7345,14 +8115,27 @@ mod tests {
     #[test]
     fn loop_and_exit_control_lowers_into_the_packed_stream() {
         let ops = vec![
-            Op::LoopLt { a: 0, b: 1, exit: 3 },
-            Op::ExitIfCmp { op: CmpOp::Lt, a: 2, b: 3, flag: 4, skip: 3 },
+            Op::LoopLt {
+                a: 0,
+                b: 1,
+                exit: 3,
+            },
+            Op::ExitIfCmp {
+                op: CmpOp::Lt,
+                a: 2,
+                b: 3,
+                flag: 4,
+                skip: 3,
+            },
             Op::LoopEnd { target: 0 },
         ];
         let fast = try_lower(&ops).expect("loop control lowers into the packed stream");
         let tags: Vec<u8> = fast.iter().map(|op| op.tag()).collect();
         assert_eq!(tags, vec![Tag::LoopLt, Tag::ExitIfCmp, Tag::LoopEnd]);
-        assert!(fast.iter().all(|op| op.tag() != Tag::Slow), "no op keeps the wide escape hatch");
+        assert!(
+            fast.iter().all(|op| op.tag() != Tag::Slow),
+            "no op keeps the wide escape hatch"
+        );
     }
 
     /// Each chained pair fuses and stays bit-identical to the wide stream on full and partial
@@ -7363,51 +8146,87 @@ mod tests {
             (
                 vec![
                     Op::Mul { dst: 3, a: 0, b: 1 },
-                    Op::MulAdd { dst: 4, a: 2, b: 0, c: 3 },
+                    Op::MulAdd {
+                        dst: 4,
+                        a: 2,
+                        b: 0,
+                        c: 3,
+                    },
                 ],
                 5,
                 vec![Tag::MulMulAdd],
             ),
             (
                 vec![
-                    Op::MulAdd { dst: 3, a: 0, b: 1, c: 2 },
-                    Op::MulAdd { dst: 4, a: 1, b: 2, c: 3 },
+                    Op::MulAdd {
+                        dst: 3,
+                        a: 0,
+                        b: 1,
+                        c: 2,
+                    },
+                    Op::MulAdd {
+                        dst: 4,
+                        a: 1,
+                        b: 2,
+                        c: 3,
+                    },
                 ],
                 5,
                 vec![Tag::MulAddMulAdd],
             ),
             (
-                vec![Op::Sub { dst: 3, a: 0, b: 1 }, Op::Max { dst: 4, a: 3, b: 2 }],
+                vec![
+                    Op::Sub { dst: 3, a: 0, b: 1 },
+                    Op::Max { dst: 4, a: 3, b: 2 },
+                ],
                 5,
                 vec![Tag::SubMax],
             ),
             (
-                vec![Op::Sub { dst: 3, a: 0, b: 1 }, Op::Max { dst: 4, a: 2, b: 3 }],
+                vec![
+                    Op::Sub { dst: 3, a: 0, b: 1 },
+                    Op::Max { dst: 4, a: 2, b: 3 },
+                ],
                 5,
                 vec![Tag::SubMax],
             ),
             (
-                vec![Op::Sub { dst: 3, a: 0, b: 1 }, Op::Min { dst: 4, a: 3, b: 2 }],
+                vec![
+                    Op::Sub { dst: 3, a: 0, b: 1 },
+                    Op::Min { dst: 4, a: 3, b: 2 },
+                ],
                 5,
                 vec![Tag::SubMin],
             ),
             (
-                vec![Op::Sub { dst: 3, a: 0, b: 1 }, Op::Min { dst: 4, a: 2, b: 3 }],
+                vec![
+                    Op::Sub { dst: 3, a: 0, b: 1 },
+                    Op::Min { dst: 4, a: 2, b: 3 },
+                ],
                 5,
                 vec![Tag::SubMin],
             ),
             (
-                vec![Op::Mul { dst: 3, a: 0, b: 1 }, Op::Mul { dst: 4, a: 1, b: 2 }],
+                vec![
+                    Op::Mul { dst: 3, a: 0, b: 1 },
+                    Op::Mul { dst: 4, a: 1, b: 2 },
+                ],
                 5,
                 vec![Tag::Mul2],
             ),
             (
-                vec![Op::Div { dst: 3, a: 0, b: 1 }, Op::Lt { dst: 4, a: 0, b: 2 }],
+                vec![
+                    Op::Div { dst: 3, a: 0, b: 1 },
+                    Op::Lt { dst: 4, a: 0, b: 2 },
+                ],
                 5,
                 vec![Tag::DivLt],
             ),
             (
-                vec![Op::Max { dst: 3, a: 0, b: 1 }, Op::Min { dst: 4, a: 1, b: 2 }],
+                vec![
+                    Op::Max { dst: 3, a: 0, b: 1 },
+                    Op::Min { dst: 4, a: 1, b: 2 },
+                ],
                 5,
                 vec![Tag::MaxMin],
             ),
@@ -7435,7 +8254,13 @@ mod tests {
         let (tags, imms) = lowered_tags(&movs);
         assert_eq!(
             tags,
-            vec![Tag::Gt, Tag::MaskPushMov2, Tag::MaskPop, Tag::StoreOutput, Tag::StoreOutput]
+            vec![
+                Tag::Gt,
+                Tag::MaskPushMov2,
+                Tag::MaskPop,
+                Tag::StoreOutput,
+                Tag::StoreOutput
+            ]
         );
         assert_eq!(imms[1], 2, "the push skip target follows the fused op");
         assert_parity(movs, 8, vec![(2, 1.0)]);
@@ -7448,7 +8273,10 @@ mod tests {
             Op::StoreOutput { slot: 0, src: 3 },
         ];
         let (tags, _) = lowered_tags(&single);
-        assert_eq!(tags, vec![Tag::Gt, Tag::MaskPushMov, Tag::MaskPop, Tag::StoreOutput]);
+        assert_eq!(
+            tags,
+            vec![Tag::Gt, Tag::MaskPushMov, Tag::MaskPop, Tag::StoreOutput]
+        );
         assert_parity(single, 8, vec![(2, 1.0)]);
 
         // Negative control: a shared destination keeps the pair split so the second move still
@@ -7464,7 +8292,13 @@ mod tests {
         let (tags, _) = lowered_tags(&shared_dst);
         assert_eq!(
             tags,
-            vec![Tag::Gt, Tag::MaskPushMov, Tag::MaskedMov, Tag::MaskPop, Tag::StoreOutput]
+            vec![
+                Tag::Gt,
+                Tag::MaskPushMov,
+                Tag::MaskedMov,
+                Tag::MaskPop,
+                Tag::StoreOutput
+            ]
         );
         assert_parity(shared_dst, 8, vec![(2, 1.0)]);
 
@@ -7479,7 +8313,13 @@ mod tests {
         let (tags, _) = lowered_tags(&shared_src);
         assert_eq!(
             tags,
-            vec![Tag::Gt, Tag::MaskPushMov, Tag::MaskedMov, Tag::MaskPop, Tag::StoreOutput]
+            vec![
+                Tag::Gt,
+                Tag::MaskPushMov,
+                Tag::MaskedMov,
+                Tag::MaskPop,
+                Tag::StoreOutput
+            ]
         );
         assert_parity(shared_src, 8, vec![(2, 1.0)]);
     }
@@ -7491,7 +8331,12 @@ mod tests {
     fn chained_pairs_keep_unrelated_neighbours_split() {
         let unrelated = vec![
             Op::Mul { dst: 3, a: 0, b: 1 },
-            Op::MulAdd { dst: 4, a: 2, b: 0, c: 1 },
+            Op::MulAdd {
+                dst: 4,
+                a: 2,
+                b: 0,
+                c: 1,
+            },
             Op::Sub { dst: 3, a: 0, b: 1 },
             Op::Max { dst: 4, a: 0, b: 2 },
             Op::Mul { dst: 5, a: 0, b: 1 },
@@ -7500,7 +8345,14 @@ mod tests {
         let (tags, _) = lowered_tags(&unrelated);
         assert_eq!(
             tags,
-            vec![Tag::Mul, Tag::MulAdd, Tag::Sub, Tag::Max, Tag::Mul, Tag::Mul],
+            vec![
+                Tag::Mul,
+                Tag::MulAdd,
+                Tag::Sub,
+                Tag::Max,
+                Tag::Mul,
+                Tag::Mul
+            ],
             "no chained pair fuses without the result edge"
         );
         assert_parity(unrelated, 8, vec![(2, 1.5)]);
@@ -7508,7 +8360,12 @@ mod tests {
         let unary_chain = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::Mul { dst: 3, a: 0, b: 0 },
-            Op::MulAdd { dst: 4, a: 0, b: 0, c: 3 },
+            Op::MulAdd {
+                dst: 4,
+                a: 0,
+                b: 0,
+                c: 3,
+            },
             Op::Sin { dst: 5, src: 4 },
             Op::Mul { dst: 6, a: 5, b: 0 },
             Op::Fract { dst: 7, src: 6 },
@@ -7533,9 +8390,26 @@ mod tests {
             Op::LoadInput { dst: 6, slot: 2 },
             Op::LoadInput { dst: 7, slot: 0 },
             Op::Mul { dst: 4, a: 2, b: 2 },
-            Op::MulAdd { dst: 5, a: 3, b: 3, c: 4 },
-            Op::ExitIfCmp { op: CmpOp::Gt, a: 5, b: 6, flag: 7, skip: 8 },
-            Op::VecBin { op: crate::shader::ir::VecBinOp::Mul, count: 2, dst: 4, a: 2, b: 2 },
+            Op::MulAdd {
+                dst: 5,
+                a: 3,
+                b: 3,
+                c: 4,
+            },
+            Op::ExitIfCmp {
+                op: CmpOp::Gt,
+                a: 5,
+                b: 6,
+                flag: 7,
+                skip: 8,
+            },
+            Op::VecBin {
+                op: crate::shader::ir::VecBinOp::Mul,
+                count: 2,
+                dst: 4,
+                a: 2,
+                b: 2,
+            },
             Op::ReturnVec4 { src: 4 },
         ];
         let (tags, _) = lowered_tags(&ops);
@@ -7557,9 +8431,26 @@ mod tests {
             Op::LoadInput { dst: 3, slot: 1 },
             Op::LoadInput { dst: 6, slot: 2 },
             Op::Mul { dst: 4, a: 2, b: 2 },
-            Op::MulAdd { dst: 5, a: 3, b: 3, c: 4 },
-            Op::ExitIfCmp { op: CmpOp::Gt, a: 5, b: 6, flag: 3, skip: 7 },
-            Op::VecBin { op: crate::shader::ir::VecBinOp::Mul, count: 2, dst: 4, a: 2, b: 2 },
+            Op::MulAdd {
+                dst: 5,
+                a: 3,
+                b: 3,
+                c: 4,
+            },
+            Op::ExitIfCmp {
+                op: CmpOp::Gt,
+                a: 5,
+                b: 6,
+                flag: 3,
+                skip: 7,
+            },
+            Op::VecBin {
+                op: crate::shader::ir::VecBinOp::Mul,
+                count: 2,
+                dst: 4,
+                a: 2,
+                b: 2,
+            },
             Op::ReturnVec4 { src: 4 },
         ];
         let (tags, _) = lowered_tags(&aliased_flag);
@@ -7570,9 +8461,26 @@ mod tests {
             Op::LoadInput { dst: 3, slot: 1 },
             Op::LoadInput { dst: 6, slot: 2 },
             Op::Mul { dst: 4, a: 2, b: 2 },
-            Op::MulAdd { dst: 5, a: 3, b: 3, c: 4 },
-            Op::ExitIfCmp { op: CmpOp::Gt, a: 5, b: 5, flag: 7, skip: 8 },
-            Op::VecBin { op: crate::shader::ir::VecBinOp::Mul, count: 2, dst: 4, a: 2, b: 2 },
+            Op::MulAdd {
+                dst: 5,
+                a: 3,
+                b: 3,
+                c: 4,
+            },
+            Op::ExitIfCmp {
+                op: CmpOp::Gt,
+                a: 5,
+                b: 5,
+                flag: 7,
+                skip: 8,
+            },
+            Op::VecBin {
+                op: crate::shader::ir::VecBinOp::Mul,
+                count: 2,
+                dst: 4,
+                a: 2,
+                b: 2,
+            },
             Op::ReturnVec4 { src: 4 },
         ];
         let (tags, _) = lowered_tags(&aliased_threshold);
@@ -7583,9 +8491,26 @@ mod tests {
             Op::LoadInput { dst: 3, slot: 1 },
             Op::LoadInput { dst: 6, slot: 2 },
             Op::Mul { dst: 4, a: 2, b: 2 },
-            Op::MulAdd { dst: 5, a: 3, b: 3, c: 4 },
-            Op::ExitIfCmp { op: CmpOp::Gt, a: 5, b: 6, flag: 5, skip: 8 },
-            Op::VecBin { op: crate::shader::ir::VecBinOp::Mul, count: 2, dst: 4, a: 2, b: 2 },
+            Op::MulAdd {
+                dst: 5,
+                a: 3,
+                b: 3,
+                c: 4,
+            },
+            Op::ExitIfCmp {
+                op: CmpOp::Gt,
+                a: 5,
+                b: 6,
+                flag: 5,
+                skip: 8,
+            },
+            Op::VecBin {
+                op: crate::shader::ir::VecBinOp::Mul,
+                count: 2,
+                dst: 4,
+                a: 2,
+                b: 2,
+            },
             Op::ReturnVec4 { src: 4 },
         ];
         let (tags, _) = lowered_tags(&aliased_dot_flag);
@@ -7639,7 +8564,11 @@ mod tests {
             for lane in 0..16 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let unit = (seed >> 8) as f32 / 16_777_216.0;
-                xs[lane] = if round == 0 { edges[lane] } else { (unit * 2.0 - 1.0) * 65_536.0 };
+                xs[lane] = if round == 0 {
+                    edges[lane]
+                } else {
+                    (unit * 2.0 - 1.0) * 65_536.0
+                };
             }
             let quads = core::array::from_fn::<_, 4, _>(|q| {
                 let base = q * 4;
@@ -7653,7 +8582,11 @@ mod tests {
             });
             let got = core::array::from_fn::<f32, 16, _>(|i| quads[i / 4][i % 4]);
             let want = core::array::from_fn(|i| reference(xs[i]));
-            assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "round {round}");
+            assert_eq!(
+                got.map(f32::to_bits),
+                want.map(f32::to_bits),
+                "round {round}"
+            );
         }
     }
 
@@ -7674,7 +8607,11 @@ mod tests {
                 Op::LoadInput { dst: 0, slot: 0 },
                 Op::LoadInput { dst: 1, slot: 1 },
                 Op::LoadInput { dst: 2, slot: 2 },
-                Op::Sub { dst: sub_dst, a: sub_a, b: sub_b },
+                Op::Sub {
+                    dst: sub_dst,
+                    a: sub_a,
+                    b: sub_b,
+                },
                 Op::MulAdd { dst, a, b, c },
             ];
             for r in 0..5u16 {
@@ -7699,8 +8636,20 @@ mod tests {
                 Op::LoadInput { dst: 0, slot: 0 },
                 Op::LoadInput { dst: 1, slot: 1 },
                 Op::LoadInput { dst: 2, slot: 2 },
-                Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-                Op::VecBinS { op, count: 2, dst: 5, a: 3, s: 2 },
+                Op::VecBinS {
+                    op: VecBinOp::Mul,
+                    count: 2,
+                    dst: 3,
+                    a: 0,
+                    s: 1,
+                },
+                Op::VecBinS {
+                    op,
+                    count: 2,
+                    dst: 5,
+                    a: 3,
+                    s: 2,
+                },
                 Op::StoreOutput { slot: 0, src: 5 },
                 Op::StoreOutput { slot: 1, src: 6 },
             ];
@@ -7723,8 +8672,20 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Sub, count: 2, dst: 5, a: 3, s: 4 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Sub,
+                count: 2,
+                dst: 5,
+                a: 3,
+                s: 4,
+            },
             Op::StoreOutput { slot: 0, src: 5 },
             Op::StoreOutput { slot: 1, src: 6 },
         ];
@@ -7736,8 +8697,20 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::SubR, count: 2, dst: 3, a: 3, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::SubR,
+                count: 2,
+                dst: 3,
+                a: 3,
+                s: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
             Op::StoreOutput { slot: 1, src: 4 },
         ];
@@ -7755,8 +8728,20 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 5, a: 3, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 5,
+                a: 3,
+                s: 2,
+            },
             Op::StoreOutput { slot: 0, src: 5 },
             Op::StoreOutput { slot: 1, src: 6 },
         ];
@@ -7778,8 +8763,20 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 3, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 3,
+                s: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
             Op::StoreOutput { slot: 1, src: 4 },
         ];
@@ -7791,8 +8788,20 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 5, a: 3, s: 4 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 5,
+                a: 3,
+                s: 4,
+            },
             Op::StoreOutput { slot: 0, src: 5 },
             Op::StoreOutput { slot: 1, src: 6 },
         ];
@@ -7813,7 +8822,12 @@ mod tests {
             Op::LoadConst { dst: 4, idx: 1 },
             Op::Sub { dst: 5, a: 3, b: 0 },
             Op::Div { dst: 6, a: 5, b: 1 },
-            Op::Clamp { dst: 5, x: 6, lo: 4, hi: 3 },
+            Op::Clamp {
+                dst: 5,
+                x: 6,
+                lo: 4,
+                hi: 3,
+            },
             Op::StoreOutput { slot: 0, src: 5 },
         ];
         let (tags, _) = lowered_tags(&chain);
@@ -7837,7 +8851,12 @@ mod tests {
             Op::LoadInput { dst: 2, slot: 2 },
             Op::Sub { dst: 3, a: 0, b: 1 },
             Op::Div { dst: 4, a: 3, b: 3 },
-            Op::Clamp { dst: 3, x: 4, lo: 1, hi: 2 },
+            Op::Clamp {
+                dst: 3,
+                x: 4,
+                lo: 1,
+                hi: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
         ];
         let (tags, _) = lowered_tags(&aliased_chain);
@@ -7877,7 +8896,12 @@ mod tests {
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
             Op::Sub { dst: 3, a: 1, b: 2 },
-            Op::MulAdd { dst: 4, a: 3, b: 1, c: 2 },
+            Op::MulAdd {
+                dst: 4,
+                a: 3,
+                b: 1,
+                c: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
             Op::StoreOutput { slot: 1, src: 4 },
         ];
@@ -7913,7 +8937,12 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::Sub { dst: 2, a: 0, b: 1 },
-            Op::MulAdd { dst: 2, a: 2, b: 0, c: 1 },
+            Op::MulAdd {
+                dst: 2,
+                a: 2,
+                b: 0,
+                c: 1,
+            },
             Op::StoreOutput { slot: 0, src: 2 },
         ];
         let (tags, _) = lowered_tags(&aliased_sub);
@@ -7941,13 +8970,35 @@ mod tests {
             let s = 8u16;
             let mut ops = Vec::new();
             for k in 0..u16::from(count) {
-                ops.push(Op::LoadInput { dst: a + k, slot: k % 3 });
-                ops.push(Op::LoadInput { dst: c + k, slot: (k + 1) % 3 });
+                ops.push(Op::LoadInput {
+                    dst: a + k,
+                    slot: k % 3,
+                });
+                ops.push(Op::LoadInput {
+                    dst: c + k,
+                    slot: (k + 1) % 3,
+                });
             }
             ops.push(Op::LoadInput { dst: s, slot: 2 });
-            ops.push(Op::VecFmaddS { count, dst, a, s, c });
-            ops.push(Op::VecUn { op: VecUnOp::Floor, count, dst: fdst, src: dst });
-            ops.push(Op::VecUn { op: VecUnOp::Fract, count, dst: frdst, src: dst });
+            ops.push(Op::VecFmaddS {
+                count,
+                dst,
+                a,
+                s,
+                c,
+            });
+            ops.push(Op::VecUn {
+                op: VecUnOp::Floor,
+                count,
+                dst: fdst,
+                src: dst,
+            });
+            ops.push(Op::VecUn {
+                op: VecUnOp::Fract,
+                count,
+                dst: frdst,
+                src: dst,
+            });
             let mut stored = Vec::new();
             for k in 0..u16::from(count) {
                 stored.push(dst + k);
@@ -7955,7 +9006,10 @@ mod tests {
                 stored.push(frdst + k);
             }
             for (slot, &src) in stored.iter().enumerate() {
-                ops.push(Op::StoreOutput { slot: slot as u16, src });
+                ops.push(Op::StoreOutput {
+                    slot: slot as u16,
+                    src,
+                });
             }
             let fast = try_lower(&ops).expect("program lowers");
             let fused = fast
@@ -7974,9 +9028,18 @@ mod tests {
     fn sin_mul_fract_matches_wide_outside_the_fast_range() {
         let ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
-            Op::MulAdd { dst: 1, a: 0, b: 10, c: 10 },
+            Op::MulAdd {
+                dst: 1,
+                a: 0,
+                b: 10,
+                c: 10,
+            },
             Op::Sin { dst: 2, src: 1 },
-            Op::Mul { dst: 1, a: 2, b: 10 },
+            Op::Mul {
+                dst: 1,
+                a: 2,
+                b: 10,
+            },
             Op::Fract { dst: 2, src: 1 },
             Op::StoreOutput { slot: 0, src: 1 },
             Op::StoreOutput { slot: 1, src: 2 },
@@ -8008,10 +9071,14 @@ mod tests {
             -0.5,
         ];
         let second = [
-            0.25f32, -0.75, 1.5, -2.0, -3.25, 4.0, -5.5, 6.75, -7.0, 8.0, -9.0, 10.0, -11.0,
-            12.0, -13.0, 14.0,
+            0.25f32, -0.75, 1.5, -2.0, -3.25, 4.0, -5.5, 6.75, -7.0, 8.0, -9.0, 10.0, -11.0, 12.0,
+            -13.0, 14.0,
         ];
-        vec![Lane16::from_array(specials), Lane16::from_array(second), test_inputs()[2]]
+        vec![
+            Lane16::from_array(specials),
+            Lane16::from_array(second),
+            test_inputs()[2],
+        ]
     }
 
     /// Runs a raw shader (fast stream rebuilt by `sync_fast`) and its compacted twin against a
@@ -8026,7 +9093,10 @@ mod tests {
         let fast_shader = compiled(ops.clone(), num_regs, consts.clone());
         let mut compacted_shader = compiled(ops.clone(), num_regs, consts.clone());
         compacted_shader.compact_for_program();
-        assert!(compacted_shader.fast_ops.is_some(), "derivative program compacts");
+        assert!(
+            compacted_shader.fast_ops.is_some(),
+            "derivative program compacts"
+        );
         assert!(
             compacted_shader.uses_explicit_derivatives(),
             "derivative flag survives compaction"
@@ -8122,7 +9192,10 @@ mod tests {
             let mut compacted = compiled(ops.clone(), 4, Vec::new());
             compacted.compact_for_program();
             assert!(compacted.fast_ops.is_some(), "{op:?} aliased compacts");
-            assert!(compacted.uses_explicit_derivatives(), "{op:?} aliased keeps the flag");
+            assert!(
+                compacted.uses_explicit_derivatives(),
+                "{op:?} aliased keeps the flag"
+            );
             let mut packed = Vec::new();
             assert!(super::compile(&ops, &mut packed), "{op:?} aliased encodes");
             assert_raw_parity_masks(ops, 4, Vec::new(), &parity_masks(), 1.0);
@@ -8145,14 +9218,23 @@ mod tests {
         ];
         let fast = try_lower(&ops).expect("vec2 derivative program lowers");
         let mut packed = Vec::new();
-        assert!(super::compile(&ops, &mut packed), "vec2 derivative program encodes");
+        assert!(
+            super::compile(&ops, &mut packed),
+            "vec2 derivative program encodes"
+        );
         assert_eq!(packed.as_slice(), &*fast, "compile and try_lower agree");
         assert_eq!(fast.iter().filter(|o| o.tag() == Tag::Deriv).count(), 3);
         assert_eq!(fast.iter().filter(|o| o.tag() == Tag::MulFract).count(), 1);
         let mut compacted = compiled(ops.clone(), 8, Vec::new());
         compacted.compact_for_program();
-        assert!(compacted.fast_ops.is_some(), "vec2 derivative program compacts");
-        assert!(compacted.uses_explicit_derivatives(), "vec2 derivative flag survives compaction");
+        assert!(
+            compacted.fast_ops.is_some(),
+            "vec2 derivative program compacts"
+        );
+        assert!(
+            compacted.uses_explicit_derivatives(),
+            "vec2 derivative flag survives compaction"
+        );
         assert_raw_parity_masks(ops, 8, Vec::new(), &parity_masks(), 1.0);
         assert_raw_parity_masks(
             vec![
@@ -8183,7 +9265,12 @@ mod tests {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::Mul { dst: 2, a: 0, b: 0 },
-            Op::MulAdd { dst: 3, a: 1, b: 1, c: 2 },
+            Op::MulAdd {
+                dst: 3,
+                a: 1,
+                b: 1,
+                c: 2,
+            },
             Op::Sqrt { dst: 2, src: 3 },
             Op::StoreOutput { slot: 0, src: 2 },
             Op::StoreOutput { slot: 1, src: 3 },
@@ -8206,7 +9293,12 @@ mod tests {
                 Op::LoadInput { dst: 0, slot: 0 },
                 Op::LoadInput { dst: 1, slot: 1 },
                 Op::Mul { dst: 2, a: 0, b: 0 },
-                Op::MulAdd { dst: 3, a: muladd.0, b: muladd.1, c: muladd.2 },
+                Op::MulAdd {
+                    dst: 3,
+                    a: muladd.0,
+                    b: muladd.1,
+                    c: muladd.2,
+                },
                 Op::Sqrt { dst: 2, src: 3 },
                 Op::StoreOutput { slot: 0, src: 2 },
                 Op::StoreOutput { slot: 1, src: 3 },
@@ -8241,7 +9333,10 @@ mod tests {
         );
         let mut compacted = compiled(fused.clone(), 8, Vec::new());
         compacted.compact_for_program();
-        assert!(compacted.uses_explicit_derivatives(), "fused derivative keeps the flag");
+        assert!(
+            compacted.uses_explicit_derivatives(),
+            "fused derivative keeps the flag"
+        );
         assert_parity_masks(fused, 8, Vec::new(), &parity_masks());
 
         let in_place = vec![
@@ -8374,16 +9469,28 @@ void main() {
         let mut fast = prog.fs.clone();
         fast.compact_for_program();
         assert!(fast.ops.is_empty(), "compaction empties the wide stream");
-        let packed = fast.fast_ops.as_deref().expect("derivatives compact into fast ops");
-        assert!(fast.uses_explicit_derivatives(), "reflection flag survives compaction");
-        assert_eq!(packed.len(), 16, "the scalar chain and Mul/MulAdd pairs fuse");
+        let packed = fast
+            .fast_ops
+            .as_deref()
+            .expect("derivatives compact into fast ops");
+        assert!(
+            fast.uses_explicit_derivatives(),
+            "reflection flag survives compaction"
+        );
+        assert_eq!(
+            packed.len(),
+            16,
+            "the scalar chain and Mul/MulAdd pairs fuse"
+        );
         assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Deriv).count(), 1);
         assert!(packed.iter().any(|o| o.tag() == Tag::SqrtMulMulAdd));
         assert!(packed.iter().any(|o| o.tag() == Tag::MulAddUnary));
         assert!(packed.iter().any(|o| o.tag() == Tag::SubDivClamp));
         assert!(packed.iter().any(|o| o.tag() == Tag::VecBinSMulSub));
         assert!(packed.iter().any(|o| o.tag() == Tag::VecBinSMulMul));
-        assert!(!packed.iter().any(|o| matches!(o.tag(), Tag::Slow | Tag::RareMath | Tag::Sample)));
+        assert!(!packed
+            .iter()
+            .any(|o| matches!(o.tag(), Tag::Slow | Tag::RareMath | Tag::Sample)));
         let tags: Vec<u8> = packed.iter().map(|o| o.tag()).collect();
         assert_eq!(
             tags,
@@ -8436,7 +9543,10 @@ void main() {
                 vm_wide.set_deriv_scale(deriv_scale);
                 vm_fast.init_draw(&fast, &[], &sampler);
                 vm_wide.init_draw(&wide, &[], &sampler);
-                assert!(fast.fast_ops.is_some(), "SPRITE_FS runs its compacted stream");
+                assert!(
+                    fast.fast_ops.is_some(),
+                    "SPRITE_FS runs its compacted stream"
+                );
                 assert_eq!(fast.fast_ops.as_ref().unwrap().len(), 16);
                 let mf = vm_fast.exec_fragment(
                     &fast,
@@ -8483,13 +9593,48 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecLoadInput { dst: 3, slot: 0, count: 3 },
-            Op::VecLoadInput { dst: 6, slot: 0, count: 5 },
-            Op::VecBin { op: VecBinOp::Add, count: 5, dst: 11, a: 3, b: 6 },
-            Op::VecBinS { op: VecBinOp::SubR, count: 5, dst: 16, a: 11, s: 0 },
-            Op::VecUn { op: VecUnOp::Floor, count: 5, dst: 21, src: 16 },
-            Op::VecUn { op: VecUnOp::Fract, count: 5, dst: 26, src: 16 },
-            Op::VecUn { op: VecUnOp::Sqrt, count: 5, dst: 31, src: 11 },
+            Op::VecLoadInput {
+                dst: 3,
+                slot: 0,
+                count: 3,
+            },
+            Op::VecLoadInput {
+                dst: 6,
+                slot: 0,
+                count: 5,
+            },
+            Op::VecBin {
+                op: VecBinOp::Add,
+                count: 5,
+                dst: 11,
+                a: 3,
+                b: 6,
+            },
+            Op::VecBinS {
+                op: VecBinOp::SubR,
+                count: 5,
+                dst: 16,
+                a: 11,
+                s: 0,
+            },
+            Op::VecUn {
+                op: VecUnOp::Floor,
+                count: 5,
+                dst: 21,
+                src: 16,
+            },
+            Op::VecUn {
+                op: VecUnOp::Fract,
+                count: 5,
+                dst: 26,
+                src: 16,
+            },
+            Op::VecUn {
+                op: VecUnOp::Sqrt,
+                count: 5,
+                dst: 31,
+                src: 11,
+            },
             Op::StoreOutput { slot: 0, src: 21 },
             Op::StoreOutput { slot: 1, src: 22 },
             Op::StoreOutput { slot: 2, src: 26 },
@@ -8638,7 +9783,10 @@ void main() {
                     active,
                     &mut out_wide,
                 );
-                assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+                assert_eq!(
+                    mf.to_array().map(f32::to_bits),
+                    mw.to_array().map(f32::to_bits)
+                );
                 for slot in 0..MAX_MRT_OUTPUTS {
                     for lane in 0..4 {
                         assert_eq!(
@@ -8699,7 +9847,10 @@ void main() {
         let wide = prog.fs.clone();
         let mut fast = prog.fs;
         fast.compact_for_program();
-        let packed = fast.fast_ops.as_deref().expect("shader lowers to packed ops");
+        let packed = fast
+            .fast_ops
+            .as_deref()
+            .expect("shader lowers to packed ops");
         assert!(packed.iter().any(|o| o.tag() == Tag::ScalarSinChain));
         let builtins = FragmentBuiltins {
             frag_coord_x: Lane16::zero(),
@@ -8742,7 +9893,10 @@ void main() {
                 active,
                 &mut out_wide,
             );
-            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            assert_eq!(
+                mf.to_array().map(f32::to_bits),
+                mw.to_array().map(f32::to_bits)
+            );
             for slot in 0..MAX_MRT_OUTPUTS {
                 for lane in 0..4 {
                     assert_eq!(
@@ -8797,8 +9951,16 @@ void main() {
         fast.compact_for_program();
         let packed = fast.fast_ops.as_deref().expect("shadow compacts");
         assert!(packed.iter().any(|o| o.tag() == Tag::Sample2DShadow));
-        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::VecBinSMulAddS).count(), 2);
-        assert!(!packed.iter().any(|o| matches!(o.tag(), Tag::Slow | Tag::Sample)));
+        assert_eq!(
+            packed
+                .iter()
+                .filter(|o| o.tag() == Tag::VecBinSMulAddS)
+                .count(),
+            2
+        );
+        assert!(!packed
+            .iter()
+            .any(|o| matches!(o.tag(), Tag::Slow | Tag::Sample)));
         let mut wide = prog.fs;
         wide.num_regs = 300;
         let inputs: Vec<Lane16> = (0..usize::from(prog.total_varying_slots))
@@ -8843,7 +10005,10 @@ void main() {
                 active,
                 &mut out_wide,
             );
-            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            assert_eq!(
+                mf.to_array().map(f32::to_bits),
+                mw.to_array().map(f32::to_bits)
+            );
             for slot in 0..MAX_MRT_OUTPUTS {
                 for lane in 0..4 {
                     assert_eq!(
@@ -8920,7 +10085,13 @@ void main() {
         let mut fast = prog.fs.clone();
         fast.compact_for_program();
         let packed = fast.fast_ops.as_deref().expect("bump compacts");
-        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::VecBinNorm3).count(), 4);
+        assert_eq!(
+            packed
+                .iter()
+                .filter(|o| o.tag() == Tag::VecBinNorm3)
+                .count(),
+            4
+        );
         assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Dot3Max).count(), 2);
         assert!(!packed.iter().any(|o| o.tag() == Tag::Slow));
         let mut wide = prog.fs;
@@ -8967,7 +10138,10 @@ void main() {
                 active,
                 &mut out_wide,
             );
-            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            assert_eq!(
+                mf.to_array().map(f32::to_bits),
+                mw.to_array().map(f32::to_bits)
+            );
             for slot in 0..MAX_MRT_OUTPUTS {
                 for lane in 0..4 {
                     assert_eq!(
@@ -8992,7 +10166,10 @@ void main() {
             Op::StoreOutput { slot: 1, src: 1 },
         ];
         let (tags, _) = lowered_tags(&load_store);
-        assert_eq!(tags, vec![Tag::LoadInputStoreOutput, Tag::LoadInputStoreOutput]);
+        assert_eq!(
+            tags,
+            vec![Tag::LoadInputStoreOutput, Tag::LoadInputStoreOutput]
+        );
         assert_parity_masks(load_store, 8, Vec::new(), &parity_masks());
 
         let split_load_store = vec![
@@ -9005,7 +10182,11 @@ void main() {
         assert_parity_masks(split_load_store, 8, Vec::new(), &parity_masks());
 
         let load_return = vec![
-            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::VecLoadInput {
+                dst: 0,
+                slot: 0,
+                count: 4,
+            },
             Op::ReturnVec4 { src: 0 },
         ];
         let (tags, _) = lowered_tags(&load_return);
@@ -9013,7 +10194,11 @@ void main() {
         assert_parity_masks(load_return, 8, Vec::new(), &parity_masks());
 
         let load_store_return = vec![
-            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::VecLoadInput {
+                dst: 0,
+                slot: 0,
+                count: 4,
+            },
             Op::LoadInput { dst: 4, slot: 1 },
             Op::StoreOutput { slot: 1, src: 4 },
             Op::ReturnVec4 { src: 0 },
@@ -9023,7 +10208,11 @@ void main() {
         assert_parity_masks(load_store_return, 8, Vec::new(), &parity_masks());
 
         let load_depth_return = vec![
-            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::VecLoadInput {
+                dst: 0,
+                slot: 0,
+                count: 4,
+            },
             Op::LoadInput { dst: 4, slot: 1 },
             Op::StoreOutput { slot: 16, src: 4 },
             Op::ReturnVec4 { src: 0 },
@@ -9033,7 +10222,11 @@ void main() {
         assert_parity_masks(load_depth_return, 8, Vec::new(), &parity_masks());
 
         let load_store_return_split = vec![
-            Op::VecLoadInput { dst: 0, slot: 0, count: 4 },
+            Op::VecLoadInput {
+                dst: 0,
+                slot: 0,
+                count: 4,
+            },
             Op::LoadInput { dst: 2, slot: 1 },
             Op::StoreOutput { slot: 1, src: 2 },
             Op::ReturnVec4 { src: 0 },
@@ -9046,8 +10239,20 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Add, count: 2, dst: 3, a: 3, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Add,
+                count: 2,
+                dst: 3,
+                a: 3,
+                s: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
             Op::StoreOutput { slot: 1, src: 4 },
         ];
@@ -9059,8 +10264,20 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Add, count: 2, dst: 5, a: 3, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Add,
+                count: 2,
+                dst: 5,
+                a: 3,
+                s: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
             Op::StoreOutput { slot: 1, src: 5 },
             Op::StoreOutput { slot: 2, src: 6 },
@@ -9073,8 +10290,20 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::Mul, count: 2, dst: 3, a: 0, s: 1 },
-            Op::VecBinS { op: VecBinOp::Add, count: 2, dst: 5, a: 4, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::Mul,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 1,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Add,
+                count: 2,
+                dst: 5,
+                a: 4,
+                s: 2,
+            },
             Op::StoreOutput { slot: 0, src: 3 },
             Op::StoreOutput { slot: 1, src: 5 },
         ];
@@ -9111,7 +10340,13 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBin { op: VecBinOp::Sub, count: 2, dst: 3, a: 0, b: 1 },
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count: 2,
+                dst: 3,
+                a: 0,
+                b: 1,
+            },
             Op::Sub { dst: 5, a: 0, b: 2 },
             Op::Norm3 { dst: 6, src: 3 },
             Op::StoreOutput { slot: 0, src: 6 },
@@ -9126,7 +10361,13 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBinS { op: VecBinOp::SubR, count: 2, dst: 3, a: 0, s: 2 },
+            Op::VecBinS {
+                op: VecBinOp::SubR,
+                count: 2,
+                dst: 3,
+                a: 0,
+                s: 2,
+            },
             Op::Sub { dst: 5, a: 0, b: 2 },
             Op::Norm3 { dst: 3, src: 3 },
             Op::StoreOutput { slot: 0, src: 3 },
@@ -9141,7 +10382,13 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBin { op: VecBinOp::Sub, count: 2, dst: 3, a: 0, b: 1 },
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count: 2,
+                dst: 3,
+                a: 0,
+                b: 1,
+            },
             Op::Sub { dst: 5, a: 3, b: 2 },
             Op::Norm3 { dst: 6, src: 3 },
             Op::StoreOutput { slot: 0, src: 6 },
@@ -9154,7 +10401,13 @@ void main() {
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
             Op::LoadInput { dst: 2, slot: 2 },
-            Op::VecBin { op: VecBinOp::Sub, count: 2, dst: 3, a: 0, b: 4 },
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count: 2,
+                dst: 3,
+                a: 0,
+                b: 4,
+            },
             Op::Sub { dst: 5, a: 0, b: 2 },
             Op::Norm3 { dst: 6, src: 3 },
             Op::StoreOutput { slot: 0, src: 6 },
@@ -9171,7 +10424,13 @@ void main() {
                 Op::LoadInput { dst: 4, slot: 0 },
                 Op::LoadInput { dst: 5, slot: 1 },
                 Op::LoadInput { dst: 6, slot: 2 },
-                Op::VecBin { op, count: 3, dst: 7, a: 0, b: 4 },
+                Op::VecBin {
+                    op,
+                    count: 3,
+                    dst: 7,
+                    a: 0,
+                    b: 4,
+                },
                 Op::Norm3 { dst: 10, src: 7 },
                 Op::StoreOutput { slot: 0, src: 10 },
                 Op::StoreOutput { slot: 1, src: 11 },
@@ -9190,7 +10449,13 @@ void main() {
             Op::LoadInput { dst: 4, slot: 0 },
             Op::LoadInput { dst: 5, slot: 1 },
             Op::LoadInput { dst: 6, slot: 2 },
-            Op::VecBin { op: VecBinOp::Sub, count: 3, dst: 7, a: 0, b: 4 },
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count: 3,
+                dst: 7,
+                a: 0,
+                b: 4,
+            },
             Op::Norm3 { dst: 10, src: 4 },
             Op::StoreOutput { slot: 0, src: 10 },
         ];
@@ -9205,7 +10470,13 @@ void main() {
             Op::LoadInput { dst: 4, slot: 0 },
             Op::LoadInput { dst: 5, slot: 1 },
             Op::LoadInput { dst: 6, slot: 2 },
-            Op::VecBin { op: VecBinOp::Sub, count: 3, dst: 1, a: 0, b: 4 },
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count: 3,
+                dst: 1,
+                a: 0,
+                b: 4,
+            },
             Op::Norm3 { dst: 10, src: 1 },
             Op::StoreOutput { slot: 0, src: 10 },
         ];
@@ -9220,7 +10491,13 @@ void main() {
             Op::LoadInput { dst: 4, slot: 0 },
             Op::LoadInput { dst: 5, slot: 1 },
             Op::LoadInput { dst: 6, slot: 2 },
-            Op::VecBin { op: VecBinOp::Mul, count: 3, dst: 7, a: 0, b: 4 },
+            Op::VecBin {
+                op: VecBinOp::Mul,
+                count: 3,
+                dst: 7,
+                a: 0,
+                b: 4,
+            },
             Op::Norm3 { dst: 10, src: 7 },
             Op::StoreOutput { slot: 0, src: 10 },
         ];
@@ -9237,7 +10514,11 @@ void main() {
                 Op::LoadInput { dst: 4, slot: 1 },
                 Op::LoadInput { dst: 5, slot: 2 },
                 Op::Dot3 { dst: 6, a: 0, b: 3 },
-                Op::Max { dst: 7, a: max_a, b: max_b },
+                Op::Max {
+                    dst: 7,
+                    a: max_a,
+                    b: max_b,
+                },
                 Op::StoreOutput { slot: 0, src: 7 },
                 Op::StoreOutput { slot: 1, src: 6 },
             ];
