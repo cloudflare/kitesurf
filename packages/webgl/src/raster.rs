@@ -1611,6 +1611,24 @@ fn fixed_dst_pair(p0: [u8; 4], p1: [u8; 4]) -> v128 {
     u16x8_extend_low_u8x16(u64x2(word, 0))
 }
 
+/// Loads two adjacent RGBA8 pixels with one 64-bit load when they do not wrap.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fixed_dst_pair_at(cache: &TileCache, at: usize) -> Option<v128> {
+    let row = cache.color.get(at..at + 2)?;
+    let word = (u32::from_le_bytes(row[0]) as u64) | ((u32::from_le_bytes(row[1]) as u64) << 32);
+    Some(u16x8_extend_low_u8x16(u64x2(word, 0)))
+}
+
+/// True when every lane of a single RGBA pixel lies in `0..=1`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn channels_in_unit(v: Lane4) -> bool {
+    // Adding zero canonicalizes -0.0 so the bit compare matches the scalar range check.
+    let v = v.add(Lane4::zero());
+    Lane4(u32x4_le(v.0, i32x4_splat(0x3f80_0000))).mask_all()
+}
+
 /// Narrows two blended RGBA8 pixels from their `u16x8` result.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -1997,9 +2015,10 @@ fn flush_vrs_blend(
         let a = lane_of(batch.outs[0][3].0[slot], lane);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if let Some(fixed) = fixed_kind {
-            if [r, g, b, a].iter().all(|&v| v >= 0.0 && v <= 1.0) {
+            let src = Lane4::from_f32s(r, g, b, a);
+            if channels_in_unit(src) {
                 blend_fast_vrs_quad_fixed(
-                    cache, fixed, at0, at1, at2, at3, alpha_or, r, g, b, a, m,
+                    cache, fixed, at0, at1, at2, at3, alpha_or, src, m,
                 );
                 continue;
             }
@@ -2024,26 +2043,19 @@ fn blend_fast_vrs_quad_fixed(
     at2: usize,
     at3: usize,
     alpha_or: u32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
+    src_lane: Lane4,
     qm: u32,
 ) {
-    let packed = pack_u8_lanes(Lane4::from_f32s(r, g, b, a));
+    let packed = pack_u8_lanes(src_lane);
     let src_bytes =
         i8x16_shuffle::<0, 4, 8, 12, 0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0>(packed, packed);
     let src = u16x8_extend_low_u8x16(src_bytes);
-    let out01 = blend_fixed_pair_u16(
-        fixed,
-        src,
-        fixed_dst_pair(cache.color[at0], cache.color[at1]),
-    );
-    let out23 = blend_fixed_pair_u16(
-        fixed,
-        src,
-        fixed_dst_pair(cache.color[at2], cache.color[at3]),
-    );
+    let dst01 = fixed_dst_pair_at(cache, at0)
+        .unwrap_or_else(|| fixed_dst_pair(cache.color[at0], cache.color[at1]));
+    let dst23 = fixed_dst_pair_at(cache, at2)
+        .unwrap_or_else(|| fixed_dst_pair(cache.color[at2], cache.color[at3]));
+    let out01 = blend_fixed_pair_u16(fixed, src, dst01);
+    let out23 = blend_fixed_pair_u16(fixed, src, dst23);
     let (p0, p1) = narrow_fixed_pair(out01);
     let (p2, p3) = narrow_fixed_pair(out23);
     let p0 = (u32::from_le_bytes(p0) | alpha_or).to_le_bytes();
@@ -2147,9 +2159,10 @@ fn blend_fast_vrs_quad(
     let at3 = at3 & TILE_MASK;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if let Some(fixed) = blend_fixed_kind(kind) {
-        if [r, g, b, a].iter().all(|&v| v >= 0.0 && v <= 1.0) {
+        let src = Lane4::from_f32s(r, g, b, a);
+        if channels_in_unit(src) {
             blend_fast_vrs_quad_fixed(
-                cache, fixed, at0, at1, at2, at3, alpha_or, r, g, b, a, qm,
+                cache, fixed, at0, at1, at2, at3, alpha_or, src, qm,
             );
             return;
         }
@@ -3746,9 +3759,11 @@ fn test_pixel_cache(
         let face = stencil_face(state, front);
         let cur = cache.stencil[idx];
         if !stencil_test(face, cur) {
-            cache.stencil[idx] =
-                stencil_write(cur, face.fail.apply(cur, face.ref_val), face.write_mask);
-            cache.mark_stencil(idx);
+            if face.fail != StencilOp::Keep && face.write_mask != 0 {
+                cache.stencil[idx] =
+                    stencil_write(cur, face.fail.apply(cur, face.ref_val), face.write_mask);
+                cache.mark_stencil(idx);
+            }
             return false;
         }
     }
@@ -3758,10 +3773,12 @@ fn test_pixel_cache(
     {
         if state.stencil.enabled && ctx.has_stencil {
             let face = stencil_face(state, front);
-            let cur = cache.stencil[idx];
-            cache.stencil[idx] =
-                stencil_write(cur, face.zfail.apply(cur, face.ref_val), face.write_mask);
-            cache.mark_stencil(idx);
+            if face.zfail != StencilOp::Keep && face.write_mask != 0 {
+                let cur = cache.stencil[idx];
+                cache.stencil[idx] =
+                    stencil_write(cur, face.zfail.apply(cur, face.ref_val), face.write_mask);
+                cache.mark_stencil(idx);
+            }
         }
         return false;
     }
@@ -3806,10 +3823,12 @@ fn cache_commit_planes(ctx: &DrawCtx, cache: &mut TileCache, idx: usize, depth: 
     let state = ctx.state;
     if state.stencil.enabled && ctx.has_stencil {
         let face = stencil_face(state, front);
-        let cur = cache.stencil[idx];
-        cache.stencil[idx] =
-            stencil_write(cur, face.zpass.apply(cur, face.ref_val), face.write_mask);
-        cache.mark_stencil(idx);
+        if face.zpass != StencilOp::Keep && face.write_mask != 0 {
+            let cur = cache.stencil[idx];
+            cache.stencil[idx] =
+                stencil_write(cur, face.zpass.apply(cur, face.ref_val), face.write_mask);
+            cache.mark_stencil(idx);
+        }
     }
     if state.depth.test_enabled && state.depth.write_mask && ctx.has_depth {
         cache.depth[idx] = depth;
@@ -7426,10 +7445,13 @@ impl<'a> Raster<'a> {
         let vary = self.vary;
         let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
         let x_start = x0 & !1;
+        let x_int0 = (x0 + 1) & !1;
+        let x_int1 = x1 - 1;
         let mut qy = y0 & !1;
         while qy < y1 {
             // Hoist `b*y + c` once per scanline; `a*x + ey` stays bit-exact per quad.
             compute_zless_ey(&mut self.zless, qy);
+            let row_interior = qy >= y0 && qy + 1 < y1;
             let mut qx = x_start;
             while qx < x1 {
                 let xs = Lane4::from_f32s(
@@ -7438,7 +7460,8 @@ impl<'a> Raster<'a> {
                     qx as f32 + 0.5,
                     qx as f32 + 1.5,
                 );
-                self.quad(tri, qx, qy, xs, src);
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                self.quad(tri, qx, qy, xs, src, interior);
                 qx += 2;
             }
             qy += 2;
@@ -7447,7 +7470,15 @@ impl<'a> Raster<'a> {
     }
 
     #[inline(never)]
-    fn quad(&mut self, tri: &PreparedTri, qx: i32, qy: i32, xs: Lane4, src: &[f32]) {
+    fn quad(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        xs: Lane4,
+        src: &[f32],
+        interior: bool,
+    ) {
         let ctx = self.ctx;
         let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
         let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
@@ -7460,24 +7491,27 @@ impl<'a> Raster<'a> {
         if cov_bits == 0 {
             return;
         }
-        // Only quads straddling the triangle bounds need the per-edge lane mask.
-        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-        if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-            if qx < bx0 {
-                cov_bits &= !0b0101;
+        if !interior {
+            // Only quads straddling the triangle bounds need the per-edge lane mask.
+            let (bx0, by0, bx1, by1) =
+                (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
+            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                if qx < bx0 {
+                    cov_bits &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov_bits &= !0b1010;
+                }
+                if qy < by0 {
+                    cov_bits &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov_bits &= !0b1100;
+                }
             }
-            if qx + 1 >= bx1 {
-                cov_bits &= !0b1010;
+            if cov_bits == 0 {
+                return;
             }
-            if qy < by0 {
-                cov_bits &= !0b0011;
-            }
-            if qy + 1 >= by1 {
-                cov_bits &= !0b1100;
-            }
-        }
-        if cov_bits == 0 {
-            return;
         }
         let path_a = self.quad_path_a;
         let generic = self.quad_generic;
@@ -7498,11 +7532,16 @@ impl<'a> Raster<'a> {
             (w1, w2, z)
         };
         // Flush before testing so a queued triangle's deferred writes land first.
+        let pending_planes = ctx.uses_discard
+            || (ctx.needs_depth && ctx.state.depth.write_mask)
+            || (ctx.state.stencil.enabled && ctx.has_stencil && stencil_ops_write(ctx.state));
         if generic
             && (self.pending_full()
                 || (self.pending_len() > 0
                     && (tri.front_facing != self.batch.front
-                        || (self.batch.multi_tri && self.pending_has_quad(qx, qy)))))
+                        || (pending_planes
+                            && self.batch.multi_tri
+                            && self.pending_has_quad(qx, qy)))))
         {
             self.finish_staged_vrs(tri);
             self.flush();
@@ -7510,16 +7549,80 @@ impl<'a> Raster<'a> {
         let mut ok_bits = 0u32;
         if !ctx.uses_discard {
             if ctx.has_pixel_test {
-                let zs = z.to_f32s();
-                let px = [qx, qx + 1, qx, qx + 1];
-                let py = [qy, qy, qy + 1, qy + 1];
-                for i in 0..4 {
-                    if cov_bits & (1 << i) == 0 {
-                        continue;
+                let front = tri.front_facing;
+                let stencil_on = ctx.state.stencil.enabled && ctx.has_stencil;
+                let depth_on = ctx.needs_depth;
+                let face = *stencil_face(ctx.state, front);
+                let tile = *self.tile;
+                let base = ((qy - tile.y) * TILE_SIZE + (qx - tile.x)) as usize & TILE_MASK;
+                let at = [
+                    base,
+                    (base + 1) & TILE_MASK,
+                    (base + TILE_STRIDE) & TILE_MASK,
+                    (base + TILE_STRIDE + 1) & TILE_MASK,
+                ];
+                let zs = if depth_on {
+                    sanitize_depth_lane(z).to_f32s()
+                } else {
+                    [0.0; 4]
+                };
+                if let Some(cache) = self.cache.as_mut() {
+                    let fail_writes =
+                        stencil_on && face.fail != StencilOp::Keep && face.write_mask != 0;
+                    let zfail_writes =
+                        stencil_on && face.zfail != StencilOp::Keep && face.write_mask != 0;
+                    for i in 0..4 {
+                        if cov_bits & (1 << i) == 0 {
+                            continue;
+                        }
+                        let idx = at[i];
+                        let mut pass = true;
+                        if stencil_on {
+                            let cur = cache.stencil[idx];
+                            if !stencil_test(&face, cur) {
+                                if fail_writes {
+                                    cache.stencil[idx] = stencil_write(
+                                        cur,
+                                        face.fail.apply(cur, face.ref_val),
+                                        face.write_mask,
+                                    );
+                                    cache.mark_stencil(idx);
+                                }
+                                pass = false;
+                            }
+                        }
+                        if pass
+                            && depth_on
+                            && !ctx.state.depth.func.test_f32(zs[i], cache.depth[idx])
+                        {
+                            if zfail_writes {
+                                let cur = cache.stencil[idx];
+                                cache.stencil[idx] = stencil_write(
+                                    cur,
+                                    face.zfail.apply(cur, face.ref_val),
+                                    face.write_mask,
+                                );
+                                cache.mark_stencil(idx);
+                            }
+                            pass = false;
+                        }
+                        if pass {
+                            ok_bits |= 1 << i;
+                        }
                     }
-                    let depth = sanitize_depth(zs[i]);
-                    if self.test_px(px[i], py[i], depth, tri.front_facing) {
-                        ok_bits |= 1 << i;
+                } else {
+                    let px = [qx, qx + 1, qx, qx + 1];
+                    let py = [qy, qy, qy + 1, qy + 1];
+                    let width = self.target.width as usize;
+                    for i in 0..4 {
+                        if cov_bits & (1 << i) == 0 {
+                            continue;
+                        }
+                        let depth = sanitize_depth(zs[i]);
+                        let idx = py[i] as usize * width + px[i] as usize;
+                        if test_pixel(ctx.state, self.target, idx, depth, front) {
+                            ok_bits |= 1 << i;
+                        }
                     }
                 }
                 if ok_bits == 0 {
@@ -7838,10 +7941,12 @@ impl<'a> Raster<'a> {
         self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
         self.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
         self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
-        self.batch.vrs_depth[q] = z;
+        if self.flush_write_depth {
+            self.batch.vrs_depth[q] = z;
+        }
         self.batch.cov |= 1 << q;
-        self.batch.early_ok |= 1 << q;
-        self.batch.vrs_quads = q + 1;
+        let next = q + 1;
+        self.batch.vrs_quads = next;
         #[cfg(test)]
         {
             self.vrs_quads_pushed += 1;
@@ -7849,7 +7954,7 @@ impl<'a> Raster<'a> {
         if lane == 3 {
             self.finish_vrs_stage(tri, src);
         }
-        if self.batch.vrs_quads == VRS_QUADS {
+        if next == VRS_QUADS {
             self.flush();
         }
     }
@@ -9025,7 +9130,7 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
-            let row_interior = COVERED && qy >= y0 && qy + 1 < y1;
+            let row_interior = qy >= y0 && qy + 1 < y1;
             let mut qx = x_start;
             while qx < x1 {
                 let lx = qx - tile.x;
@@ -9080,11 +9185,12 @@ impl<'a> Raster<'a> {
             return 0;
         }
         min_z = min_z.clamp(0.0, 1.0);
+        let zl = Lane4::splat_f32(min_z);
         let mut mask = 0u16;
-        for (b, &max_z) in cache.hiz_max.iter().enumerate() {
-            if hiz_rejects(min_z, max_z, LEQUAL) {
-                mask |= 1 << b;
-            }
+        for (i, block) in cache.hiz_max.as_chunks::<4>().0.iter().enumerate() {
+            let max_z = Lane4::from_f32s(block[0], block[1], block[2], block[3]);
+            let reject = if LEQUAL { zl.gt(max_z) } else { zl.ge(max_z) };
+            mask |= ((reject.bitmask() & 0xF) as u16) << (i * 4);
         }
         mask
     }
@@ -9147,8 +9253,6 @@ impl<'a> Raster<'a> {
         interior: bool,
         src: &[f32],
     ) {
-        // Only a covered span can mark an interior quad, so a non-covered caller folds this out.
-        let interior = COVERED && interior;
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         if COVERED {
             let mut cov_bits = 0xF;
@@ -9250,6 +9354,56 @@ impl<'a> Raster<'a> {
         }
     }
 
+    /// Queues two adjacent early-Z quads, sharing the per-triangle depth constants.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn zless_queue_pair<const LEQUAL: bool, const VRS: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        qx: i32,
+        qy: i32,
+        w1a: Lane4,
+        w2a: Lane4,
+        cov_a: u32,
+        cur_a: Lane4,
+        w1b: Lane4,
+        w2b: Lane4,
+        cov_b: u32,
+        cur_b: Lane4,
+        src: &[f32],
+    ) {
+        let zc = self.zless.zc;
+        let bias = self.zless.bias;
+        let zero = self.zless.zero;
+        let one = self.zless.one;
+        let za = zc[0].add(w1a.mul(zc[1])).add(w2a.mul(zc[2]));
+        let zb = zc[0].add(w1b.mul(zc[1])).add(w2b.mul(zc[2]));
+        let (za, zb) = if bias != 0.0 {
+            let b = Lane4::splat_f32(bias);
+            (za.add(b), zb.add(b))
+        } else {
+            (za, zb)
+        };
+        let zla = za.max(zero).min(one);
+        let zlb = zb.max(zero).min(one);
+        let ok_a = cov_a & if LEQUAL { zla.le(cur_a) } else { zla.lt(cur_a) }.bitmask();
+        let ok_b = cov_b & if LEQUAL { zlb.le(cur_b) } else { zlb.lt(cur_b) }.bitmask();
+        if ok_a != 0 {
+            if VRS {
+                self.push_vrs_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
+            } else {
+                self.queue_fine_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
+            }
+        }
+        if ok_b != 0 {
+            if VRS {
+                self.push_vrs_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
+            } else {
+                self.queue_fine_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
+            }
+        }
+    }
+
     /// Two horizontally adjacent early-Z quads sharing one pair of contiguous row loads.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -9261,8 +9415,6 @@ impl<'a> Raster<'a> {
         interior: bool,
         src: &[f32],
     ) {
-        // Only a covered span can mark an interior quad, so a non-covered caller folds this out.
-        let interior = COVERED && interior;
         let qxb = qx + 2;
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         if COVERED {
@@ -9277,20 +9429,20 @@ impl<'a> Raster<'a> {
                     Some(pair) => pair,
                     None => self.load_depth_pair_fallback(qx, qy),
                 };
-                {
-                    let xs_a = quad_xs(qx, &self.zless);
-                    let inv_area = self.zless.inv_area;
-                    let w2a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-                    let w1a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-                    self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1a, w2a, 0xF, cur_a, src);
-                }
-                {
-                    let xs_b = quad_xs(qxb, &self.zless);
-                    let inv_area = self.zless.inv_area;
-                    let w2b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-                    let w1b = xs_b.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-                    self.zless_queue_quad::<LEQUAL, VRS>(tri, qxb, qy, w1b, w2b, 0xF, cur_b, src);
-                }
+                let xs_a = quad_xs(qx, &self.zless);
+                let xs_b = xs_a.add(self.zless.two);
+                let inv_area = self.zless.inv_area;
+                let ea0 = self.zless.ea[0];
+                let ey0 = self.zless.ey[0];
+                let ea2 = self.zless.ea[2];
+                let ey2 = self.zless.ey[2];
+                let w2a = xs_a.mul(ea0).add(ey0).mul(inv_area);
+                let w1a = xs_a.mul(ea2).add(ey2).mul(inv_area);
+                let w2b = xs_b.mul(ea0).add(ey0).mul(inv_area);
+                let w1b = xs_b.mul(ea2).add(ey2).mul(inv_area);
+                self.zless_queue_pair::<LEQUAL, VRS>(
+                    tri, qx, qy, w1a, w2a, 0xF, cur_a, w1b, w2b, 0xF, cur_b, src,
+                );
                 return;
             }
             self.zless_pair_covered_bounds::<LEQUAL, VRS>(tri, qx, qy, src);
@@ -9356,16 +9508,13 @@ impl<'a> Raster<'a> {
             None => self.load_depth_pair_fallback(qx, qy),
         };
         let inv_area = self.zless.inv_area;
-        if cov_a != 0 {
-            let w2a = e0a.mul(inv_area);
-            let w1a = e2a.mul(inv_area);
-            self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1a, w2a, cov_a, cur_a, src);
-        }
-        if cov_b != 0 {
-            let w2b = e0b.mul(inv_area);
-            let w1b = e2b.mul(inv_area);
-            self.zless_queue_quad::<LEQUAL, VRS>(tri, qxb, qy, w1b, w2b, cov_b, cur_b, src);
-        }
+        let w2a = e0a.mul(inv_area);
+        let w1a = e2a.mul(inv_area);
+        let w2b = e0b.mul(inv_area);
+        let w1b = e2b.mul(inv_area);
+        self.zless_queue_pair::<LEQUAL, VRS>(
+            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
+        );
     }
 
     /// Covered pair on a triangle bounds edge: coverage is the bounds mask alone, and the
@@ -9426,20 +9575,20 @@ impl<'a> Raster<'a> {
             Some(pair) => pair,
             None => self.load_depth_pair_fallback(qx, qy),
         };
-        if cov_a != 0 {
-            let xs_a = quad_xs(qx, &self.zless);
-            let inv_area = self.zless.inv_area;
-            let w2a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-            let w1a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-            self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1a, w2a, cov_a, cur_a, src);
-        }
-        if cov_b != 0 {
-            let xs_b = quad_xs(qxb, &self.zless);
-            let inv_area = self.zless.inv_area;
-            let w2b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
-            let w1b = xs_b.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-            self.zless_queue_quad::<LEQUAL, VRS>(tri, qxb, qy, w1b, w2b, cov_b, cur_b, src);
-        }
+        let xs_a = quad_xs(qx, &self.zless);
+        let xs_b = xs_a.add(self.zless.two);
+        let inv_area = self.zless.inv_area;
+        let ea0 = self.zless.ea[0];
+        let ey0 = self.zless.ey[0];
+        let ea2 = self.zless.ea[2];
+        let ey2 = self.zless.ey[2];
+        let w2a = xs_a.mul(ea0).add(ey0).mul(inv_area);
+        let w1a = xs_a.mul(ea2).add(ey2).mul(inv_area);
+        let w2b = xs_b.mul(ea0).add(ey0).mul(inv_area);
+        let w1b = xs_b.mul(ea2).add(ey2).mul(inv_area);
+        self.zless_queue_pair::<LEQUAL, VRS>(
+            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
+        );
     }
 
     /// Untested sibling of `tile_tri_opaque_zless`: no depth test or stencil, so opaque
@@ -10468,12 +10617,7 @@ impl<'a> Raster<'a> {
             ));
         };
         let tile = *self.tile;
-        let col = qx - tile.x;
-        let row = qy - tile.y;
-        if col < 0 || row < 0 || col > TILE_SIZE - 4 || row > TILE_SIZE - 2 {
-            return None;
-        }
-        let idx = row as usize * TILE_STRIDE + col as usize;
+        let idx = (qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize;
         let Some(&[a, b, c, d]) = cache.depth.get(idx..idx + 4) else { return None };
         let top = Lane4::from_f32s(a, b, c, d);
         let bot_idx = idx + TILE_STRIDE;
