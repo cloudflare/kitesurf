@@ -172,6 +172,8 @@ impl Tag {
     pub(crate) const MulChain3: u8 = 130;
     pub(crate) const Vec3SubNorm3: u8 = 131;
     pub(crate) const VecLoadInputReturnVec4: u8 = 132;
+    pub(crate) const VecBinNorm3: u8 = 133;
+    pub(crate) const Dot3Max: u8 = 134;
 }
 
 /// One packed instruction in a single `u64`: tag, five operand bytes, and a 16-bit immediate.
@@ -1183,6 +1185,25 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 b.c(),
                 u16::from(a.d()),
             ))
+        }
+        // Three-lane vector add/sub followed by the normalization of its result: the difference
+        // stays in locals instead of round-tripping through the register file.
+        (Tag::VecBin, Tag::Norm3)
+            if a.d() == 3
+                && b.b() == a.a()
+                && (a.e() == VecBinOp::Add as u8 || a.e() == VecBinOp::Sub as u8)
+                && ranges_disjoint_or_same(a.a(), a.b(), 3)
+                && ranges_disjoint_or_same(a.a(), a.c(), 3) =>
+        {
+            Some(FastOp::new(Tag::VecBinNorm3, b.a(), a.a(), a.b(), a.c(), a.e(), 0))
+        }
+        // `dot3(a, b)` followed by a `Max` that reads the dot: the dot stays in a register for
+        // the clamp while its destination is still written for later readers.
+        (Tag::Dot3, Tag::Max) if b.b() == a.a() => {
+            Some(FastOp::new(Tag::Dot3Max, b.a(), a.a(), a.b(), a.c(), b.c(), 1))
+        }
+        (Tag::Dot3, Tag::Max) if b.c() == a.a() => {
+            Some(FastOp::new(Tag::Dot3Max, b.a(), a.a(), a.b(), a.c(), b.b(), 0))
         }
         _ => None,
     }
@@ -4504,6 +4525,86 @@ fn exec_norm3_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     quad!(3);
 }
 
+/// Three-lane `VecBin` add/sub followed by `Norm3`: the intermediate vector stays in locals for
+/// the normalization while the `VecBin` destination is still written for later readers.
+#[inline(never)]
+fn exec_vec_bin_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    let dst_norm = u16::from(op.a());
+    let dst_vec = u16::from(op.b());
+    let src_a = u16::from(op.c());
+    let src_b = u16::from(op.d());
+    let is_add = op.e() == VecBinOp::Add as u8;
+    macro_rules! quad {
+        ($q:expr) => {{
+            let q = $q;
+            let qb = q as u8;
+            let (a0, a1, a2) = (
+                regs.get_q4(src_a, qb),
+                regs.get_q4(src_a + 1, qb),
+                regs.get_q4(src_a + 2, qb),
+            );
+            let (b0, b1, b2) = (
+                regs.get_q4(src_b, qb),
+                regs.get_q4(src_b + 1, qb),
+                regs.get_q4(src_b + 2, qb),
+            );
+            let (x, y, z) = if is_add {
+                (a0.add(b0), a1.add(b1), a2.add(b2))
+            } else {
+                (a0.sub(b0), a1.sub(b1), a2.sub(b2))
+            };
+            regs.set_q4(dst_vec, qb, x);
+            regs.set_q4(dst_vec + 1, qb, y);
+            regs.set_q4(dst_vec + 2, qb, z);
+            let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
+            let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
+            regs.set_q4(dst_norm, qb, x.mul(inv));
+            regs.set_q4(dst_norm + 1, qb, y.mul(inv));
+            regs.set_q4(dst_norm + 2, qb, z.mul(inv));
+        }};
+    }
+    quad!(0);
+    quad!(1);
+    quad!(2);
+    quad!(3);
+}
+
+/// `Dot3` followed by `Max` of its result: the dot stays in a register for the clamp while its
+/// destination is still written for later readers.
+#[inline(never)]
+fn exec_dot3_max(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    let mut regs = FastRegs(regs);
+    let dst_max = u16::from(op.a());
+    let dst_dot = u16::from(op.b());
+    let src_a = u16::from(op.c());
+    let src_b = u16::from(op.d());
+    let other_reg = u16::from(op.e());
+    let dot_is_left = op.imm() & 1 != 0;
+    macro_rules! quad {
+        ($q:expr) => {{
+            let q = $q;
+            let qb = q as u8;
+            let dot = dot3(
+                regs.get_q4(src_a, qb),
+                regs.get_q4(src_b, qb),
+                regs.get_q4(src_a + 1, qb),
+                regs.get_q4(src_b + 1, qb),
+                regs.get_q4(src_a + 2, qb),
+                regs.get_q4(src_b + 2, qb),
+            );
+            regs.set_q4(dst_dot, qb, dot);
+            let other = if other_reg == dst_dot { dot } else { regs.get_q4(other_reg, qb) };
+            let v = if dot_is_left { dot.max(other) } else { other.max(dot) };
+            regs.set_q4(dst_max, qb, v);
+        }};
+    }
+    quad!(0);
+    quad!(1);
+    quad!(2);
+    quad!(3);
+}
+
 /// The wide vector body for a `VecBin`/`VecUn` opcode with no inline packed arm: unreachable for
 /// an encoded program, kept for a future opcode. Both packed arms call this, so `wasm-opt -O3`
 /// keeps it outlined and `run` carries no five-argument wide-vector call.
@@ -4578,6 +4679,9 @@ fn exec_return_vec4_slow(
     all_alive: bool,
     all_active: bool,
 ) -> ExitState {
+    if op.tag() == Tag::VecLoadInputReturnVec4 {
+        return exec_vec_load_return_fast(regs, ctx, outs, masks, op, sp, all_alive, all_active);
+    }
     let fragment = ctx.fragment;
     let src = op.ra();
     let still_live =
@@ -5146,10 +5250,12 @@ fn exec_cold_fast(
     regs: &mut [Lane16; FAST_REG_CAP],
     ctx: &Ctx<'_>,
     outs: &mut Outs<'_>,
+    fast_ops: &[FastOp],
     slow_ops: &[Op],
     active: &Lane16,
     all_active: bool,
     op: FastOp,
+    pc: usize,
 ) {
     match op.tag() {
         Tag::Slow => {
@@ -5217,6 +5323,30 @@ fn exec_cold_fast(
             regs.wr(d + 1, v1);
             let v2 = regs.rd(a + 2).mul_sub(s, regs.rd(c + 2));
             regs.wr(d + 2, v2);
+        }
+        // Second call sites for the fused handlers `run` also calls directly, so `wasm-opt -O3`
+        // leaves them out of `run` instead of growing its frame and register pressure.
+        Tag::Sample2DShadow => exec_sample_2d_shadow_fast(regs, ctx, active, op),
+        Tag::VecBinSMulAddS => exec_vec_bin_s_mul_add_fast(regs, op),
+        Tag::Vec3SubNorm3 => exec_vec3_sub_norm3(regs, op),
+        Tag::VecBinNorm3 => exec_vec_bin_norm3(regs, op),
+        Tag::Dot3Max => exec_dot3_max(regs, op),
+        Tag::SubMulAddChain | Tag::VecBinSmoothU | Tag::MulChain3 => {
+            let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+            let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+            match op.tag() {
+                Tag::SubMulAddChain => exec_sub_mul_add_chain(regs, op, op2, op3),
+                Tag::VecBinSmoothU => exec_vec_bin_smooth_u_chain(regs, op, op2, op3),
+                _ => exec_mul_chain3(regs, op, op2, op3),
+            }
+        }
+        Tag::ScalarSinChain => {
+            let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+            if all_active {
+                exec_scalar_sin_chain_fast(regs, op, op2);
+            } else {
+                exec_scalar_sin_chain_masked(regs, active, op, op2);
+            }
         }
         _ => {}
     }
@@ -5299,10 +5429,12 @@ pub(super) fn run(
                             &mut *regs.0,
                             ctx,
                             &mut *outs,
+                            fast_ops,
                             slow_ops,
                             &masks.active,
                             all_active,
                             op,
+                            pc,
                         );
                     }
                 }
@@ -5342,10 +5474,12 @@ pub(super) fn run(
                     &mut *regs.0,
                     ctx,
                     &mut *outs,
+                    fast_ops,
                     slow_ops,
                     &masks.active,
                     all_active,
                     op,
+                    pc,
                 );
             }
             Tag::MaskElseAdd
@@ -5582,6 +5716,12 @@ pub(super) fn run(
             Tag::Norm3 => {
                 exec_norm3_fast(&mut *regs.0, op);
             }
+            Tag::VecBinNorm3 => {
+                exec_vec_bin_norm3(&mut *regs.0, op);
+            }
+            Tag::Dot3Max => {
+                exec_dot3_max(&mut *regs.0, op);
+            }
             Tag::VecMov => {
                 unroll4!(op.rd(), |i| {
                     let v = regs.rd(op.rb() + i);
@@ -5641,10 +5781,12 @@ pub(super) fn run(
                         &mut *regs.0,
                         ctx,
                         &mut *outs,
+                        fast_ops,
                         slow_ops,
                         &masks.active,
                         all_active,
                         op,
+                        pc,
                     );
                 }
             }
@@ -6041,10 +6183,12 @@ pub(super) fn run(
                         &mut *regs.0,
                         ctx,
                         &mut *outs,
+                        fast_ops,
                         slow_ops,
                         &masks.active,
                         all_active,
                         op,
+                        pc,
                     );
                 }
             }
@@ -8169,6 +8313,130 @@ void main() {
         }
     }
 
+    /// The exact `webgl.bump-pbr` fragment shader compacts with `VecBin + Norm3` chains and
+    /// matches the wide interpreter on every mask.
+    #[test]
+    fn bump_pbr_shader_compacts_with_vec_bin_norm3_and_matches_wide_vm() {
+        use crate::shader::compile_and_link;
+        use crate::shader::ir::GlApi;
+        const BUMP_VS: &str = r#"precision highp float;
+attribute vec3 aPos;
+attribute vec3 aNormal;
+attribute vec3 aTangent;
+attribute vec2 aUv;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+uniform mat3 uNormalMat;
+varying vec3 vNormal;
+varying vec3 vTangent;
+varying vec3 vWorld;
+varying vec2 vUv;
+void main() {
+  vNormal = normalize(uNormalMat * aNormal);
+  vTangent = normalize(uNormalMat * aTangent);
+  vWorld = (uModel * vec4(aPos, 1.0)).xyz;
+  vUv = aUv * 2.0;
+  gl_Position = uMvp * vec4(aPos, 1.0);
+}"#;
+        const BUMP_FS: &str = r#"precision highp float;
+varying vec3 vNormal;
+varying vec3 vTangent;
+varying vec3 vWorld;
+varying vec2 vUv;
+uniform sampler2D uAlbedo;
+uniform sampler2D uNormalMap;
+uniform vec3 uLightPos;
+uniform vec3 uEye;
+void main() {
+  vec3 N = normalize(vNormal);
+  vec3 T = normalize(vTangent - N * dot(N, vTangent));
+  vec3 B = cross(N, T);
+  vec3 nt = texture2D(uNormalMap, vUv).xyz * 2.0 - 1.0;
+  vec3 Np = normalize(T * nt.x + B * nt.y + N * nt.z);
+  vec3 albedo = texture2D(uAlbedo, vUv).rgb;
+  vec3 L = normalize(uLightPos - vWorld);
+  vec3 V = normalize(uEye - vWorld);
+  vec3 H = normalize(L + V);
+  float diff = max(dot(Np, L), 0.0);
+  float spec = pow(max(dot(Np, H), 0.0), 64.0);
+  vec3 col = albedo * (0.15 + 0.85 * diff) + vec3(1.0, 0.95, 0.85) * spec * 0.9;
+  gl_FragColor = vec4(col, 1.0);
+}"#;
+        let prog = compile_and_link(
+            BUMP_VS,
+            BUMP_FS,
+            GlApi::WebGl2,
+            &[
+                ("aPos".into(), 0),
+                ("aNormal".into(), 1),
+                ("aTangent".into(), 2),
+                ("aUv".into(), 3),
+            ],
+        )
+        .expect("BUMP_FS compiles and links");
+        let mut fast = prog.fs.clone();
+        fast.compact_for_program();
+        let packed = fast.fast_ops.as_deref().expect("bump compacts");
+        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::VecBinNorm3).count(), 4);
+        assert_eq!(packed.iter().filter(|o| o.tag() == Tag::Dot3Max).count(), 2);
+        assert!(!packed.iter().any(|o| o.tag() == Tag::Slow));
+        let mut wide = prog.fs;
+        wide.num_regs = 300;
+        let inputs: Vec<Lane16> = (0..usize::from(prog.total_varying_slots))
+            .map(|slot| {
+                Lane16::from_array(core::array::from_fn(|i| {
+                    ((i * 5 + slot * 3) % 19) as f32 / 19.0 - 0.5
+                }))
+            })
+            .collect();
+        let builtins = FragmentBuiltins {
+            frag_coord_x: Lane16::zero(),
+            frag_coord_y: Lane16::zero(),
+            frag_coord_z: Lane16::zero(),
+            frag_coord_w: Lane16::zero(),
+            front_facing: Lane16::zero(),
+            point_coord_x: Lane16::zero(),
+            point_coord_y: Lane16::zero(),
+        };
+        let sampler = GradientSampler;
+        for &active in &parity_masks() {
+            let mut out_fast = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut out_wide = [[Lane16::zero(); 4]; MAX_MRT_OUTPUTS];
+            let mut vm_fast = ShaderVm::new();
+            let mut vm_wide = ShaderVm::new();
+            vm_fast.init_draw(&fast, &[], &sampler);
+            vm_wide.init_draw(&wide, &[], &sampler);
+            let mf = vm_fast.exec_fragment(
+                &fast,
+                &[],
+                &sampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_fast,
+            );
+            let mw = vm_wide.exec_fragment(
+                &wide,
+                &[],
+                &sampler,
+                &builtins,
+                &inputs,
+                active,
+                &mut out_wide,
+            );
+            assert_eq!(mf.to_array().map(f32::to_bits), mw.to_array().map(f32::to_bits));
+            for slot in 0..MAX_MRT_OUTPUTS {
+                for lane in 0..4 {
+                    assert_eq!(
+                        out_fast[slot][lane].to_array().map(f32::to_bits),
+                        out_wide[slot][lane].to_array().map(f32::to_bits),
+                        "slot {slot} lane {lane}"
+                    );
+                }
+            }
+        }
+    }
+
     /// New fusion pairs and chains lower only on their exact shapes and keep bit-exact parity
     /// with the wide stream across full, partial and dead-quad masks.
     #[test]
@@ -8351,5 +8619,103 @@ void main() {
         let (tags, _) = lowered_tags(&vec3_norm_source_alias);
         assert!(!tags.contains(&Tag::Vec3SubNorm3), "{tags:?}");
         assert_parity_masks(vec3_norm_source_alias, 12, Vec::new(), &parity_masks());
+
+        for op in [VecBinOp::Sub, VecBinOp::Add] {
+            let vec3_bin_norm = vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoadInput { dst: 1, slot: 1 },
+                Op::LoadInput { dst: 2, slot: 2 },
+                Op::LoadInput { dst: 4, slot: 0 },
+                Op::LoadInput { dst: 5, slot: 1 },
+                Op::LoadInput { dst: 6, slot: 2 },
+                Op::VecBin { op, count: 3, dst: 7, a: 0, b: 4 },
+                Op::Norm3 { dst: 10, src: 7 },
+                Op::StoreOutput { slot: 0, src: 10 },
+                Op::StoreOutput { slot: 1, src: 11 },
+                Op::StoreOutput { slot: 2, src: 12 },
+                Op::StoreOutput { slot: 3, src: 7 },
+            ];
+            let (tags, _) = lowered_tags(&vec3_bin_norm);
+            assert!(tags.contains(&Tag::VecBinNorm3), "{tags:?}");
+            assert_parity_masks(vec3_bin_norm, 16, Vec::new(), &parity_masks());
+        }
+
+        let vec3_bin_norm_split = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::LoadInput { dst: 4, slot: 0 },
+            Op::LoadInput { dst: 5, slot: 1 },
+            Op::LoadInput { dst: 6, slot: 2 },
+            Op::VecBin { op: VecBinOp::Sub, count: 3, dst: 7, a: 0, b: 4 },
+            Op::Norm3 { dst: 10, src: 4 },
+            Op::StoreOutput { slot: 0, src: 10 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_bin_norm_split);
+        assert!(!tags.contains(&Tag::VecBinNorm3), "{tags:?}");
+        assert_parity_masks(vec3_bin_norm_split, 16, Vec::new(), &parity_masks());
+
+        let vec3_bin_norm_alias = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::LoadInput { dst: 4, slot: 0 },
+            Op::LoadInput { dst: 5, slot: 1 },
+            Op::LoadInput { dst: 6, slot: 2 },
+            Op::VecBin { op: VecBinOp::Sub, count: 3, dst: 1, a: 0, b: 4 },
+            Op::Norm3 { dst: 10, src: 1 },
+            Op::StoreOutput { slot: 0, src: 10 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_bin_norm_alias);
+        assert!(!tags.contains(&Tag::VecBinNorm3), "{tags:?}");
+        assert_parity_masks(vec3_bin_norm_alias, 16, Vec::new(), &parity_masks());
+
+        let vec3_bin_norm_mul = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::LoadInput { dst: 4, slot: 0 },
+            Op::LoadInput { dst: 5, slot: 1 },
+            Op::LoadInput { dst: 6, slot: 2 },
+            Op::VecBin { op: VecBinOp::Mul, count: 3, dst: 7, a: 0, b: 4 },
+            Op::Norm3 { dst: 10, src: 7 },
+            Op::StoreOutput { slot: 0, src: 10 },
+        ];
+        let (tags, _) = lowered_tags(&vec3_bin_norm_mul);
+        assert!(!tags.contains(&Tag::VecBinNorm3), "{tags:?}");
+        assert_parity_masks(vec3_bin_norm_mul, 16, Vec::new(), &parity_masks());
+
+        for (max_a, max_b) in [(6u16, 4u16), (4u16, 6u16)] {
+            let dot3_max = vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoadInput { dst: 1, slot: 1 },
+                Op::LoadInput { dst: 2, slot: 2 },
+                Op::LoadInput { dst: 3, slot: 0 },
+                Op::LoadInput { dst: 4, slot: 1 },
+                Op::LoadInput { dst: 5, slot: 2 },
+                Op::Dot3 { dst: 6, a: 0, b: 3 },
+                Op::Max { dst: 7, a: max_a, b: max_b },
+                Op::StoreOutput { slot: 0, src: 7 },
+                Op::StoreOutput { slot: 1, src: 6 },
+            ];
+            let (tags, _) = lowered_tags(&dot3_max);
+            assert!(tags.contains(&Tag::Dot3Max), "{tags:?}");
+            assert_parity_masks(dot3_max, 12, Vec::new(), &parity_masks());
+        }
+
+        let dot3_max_split = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::LoadInput { dst: 3, slot: 0 },
+            Op::LoadInput { dst: 4, slot: 1 },
+            Op::LoadInput { dst: 5, slot: 2 },
+            Op::Dot3 { dst: 6, a: 0, b: 3 },
+            Op::Max { dst: 7, a: 4, b: 5 },
+            Op::StoreOutput { slot: 0, src: 7 },
+        ];
+        let (tags, _) = lowered_tags(&dot3_max_split);
+        assert!(!tags.contains(&Tag::Dot3Max), "{tags:?}");
+        assert_parity_masks(dot3_max_split, 12, Vec::new(), &parity_masks());
     }
 }
