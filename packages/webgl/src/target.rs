@@ -4,15 +4,24 @@
 
 //! Render targets, FBO attachments, depth/stencil, blending, blit, and readPixels.
 
+// Submodules live under `render_target/` because `REPO.bazel` and `.gitignore` ignore `**/target`.
+#[path = "render_target/blit.rs"]
 mod blit;
+#[path = "render_target/clear.rs"]
 mod clear;
+#[path = "render_target/geometry.rs"]
 mod geometry;
+#[path = "render_target/lifecycle.rs"]
 mod lifecycle;
+#[path = "render_target/plane.rs"]
 mod plane;
+#[path = "render_target/readback.rs"]
 mod readback;
+#[path = "render_target/state.rs"]
 mod state;
 
 #[cfg(test)]
+#[path = "render_target/tests/mod.rs"]
 mod tests;
 
 pub(crate) use geometry::dst_topdown_region;

@@ -15,7 +15,6 @@ node_modules
 worker-configuration.d.ts
 dist/
 target/
-!packages/webgl/src/target/
 *.log
 .DS_Store
 .env
