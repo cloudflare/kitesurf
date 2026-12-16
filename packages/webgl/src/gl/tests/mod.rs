@@ -1,0 +1,18 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Unit tests for the WebGL context, split by feature area.
+
+use super::prelude::*;
+
+mod basics;
+mod drawing;
+mod framebuffer_tests;
+mod state_tests;
+mod texture_tests;
+
+use self::basics::*;
+use self::drawing::*;
+use self::framebuffer_tests::*;
+use self::texture_tests::*;

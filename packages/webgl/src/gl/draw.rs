@@ -1,0 +1,2268 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Attribute resolution, draw entry points, dedup, and clip-cache keys.
+
+use super::prelude::*;
+
+impl GlContext {
+    /// Resolves active `(location, slot)` pairs into the draw scratch, splitting per-instance
+    /// attributes directly. `None` means an enabled attribute has a missing or deleted buffer.
+    pub(super) fn resolve_active_attribs<'a>(
+        buffers: &'a IdMap<BufferObject>,
+        vao: &VertexArray,
+        active: &[(u32, u32)],
+        per_vertex: &mut [ResolvedAttrib],
+        per_instance: &mut [ResolvedAttrib],
+        data_slices: &mut [&'a [u8]; MAX_VERTEX_ATTRIBS],
+    ) -> Option<(usize, usize)> {
+        let mut vertex_count = 0;
+        let mut instance_count = 0;
+        let mut total = 0;
+        for &(location, slot) in active {
+            let loc = location as usize;
+            if loc >= MAX_VERTEX_ATTRIBS || total >= MAX_VERTEX_ATTRIBS {
+                continue;
+            }
+            let Some(attrib) = vao.attribs.get(loc).copied() else {
+                continue;
+            };
+            let data: &'a [u8] = match buffers.get(&attrib.buffer) {
+                Some(buffer) => buffer.data.as_slice(),
+                None if attrib.enabled => return None,
+                None => &[][..],
+            };
+            let size = attrib.size.clamp(1, 4) as usize;
+            let comp_size = type_size(attrib.ty).unwrap_or(4);
+            let stride = if attrib.stride > 0 {
+                attrib.stride as usize
+            } else {
+                size * comp_size
+            };
+            let resolved = ResolvedAttrib {
+                slot: slot as usize,
+                enabled: attrib.enabled,
+                generic: attrib.generic,
+                data_index: total as u8,
+                size,
+                comp_size,
+                stride,
+                offset: attrib.offset,
+                ty: attrib.ty,
+                normalized: attrib.normalized,
+                divisor: attrib.divisor,
+                is_float: attrib.ty == constants::FLOAT,
+            };
+            if let Some(entry) = data_slices.get_mut(total) {
+                *entry = data;
+            }
+            if attrib.divisor > 0 {
+                if let Some(dst) = per_instance.get_mut(instance_count) {
+                    *dst = resolved;
+                    instance_count += 1;
+                }
+            } else if let Some(dst) = per_vertex.get_mut(vertex_count) {
+                *dst = resolved;
+                vertex_count += 1;
+            }
+            total += 1;
+        }
+        Some((vertex_count, instance_count))
+    }
+
+    /// Refreshes the per-attribute buffer slices for an unchanged resolved layout.
+    pub(super) fn refresh_data_slices<'a>(
+        buffers: &'a IdMap<BufferObject>,
+        vao: &VertexArray,
+        active: &[(u32, u32)],
+        data_slices: &mut [&'a [u8]; MAX_VERTEX_ATTRIBS],
+    ) -> bool {
+        let mut total = 0usize;
+        for &(location, _slot) in active {
+            let loc = location as usize;
+            if loc >= MAX_VERTEX_ATTRIBS || total >= MAX_VERTEX_ATTRIBS {
+                continue;
+            }
+            let Some(attrib) = vao.attribs.get(loc).copied() else {
+                continue;
+            };
+            let data: &'a [u8] = match buffers.get(&attrib.buffer) {
+                Some(buffer) => buffer.data.as_slice(),
+                None if attrib.enabled => return false,
+                None => &[][..],
+            };
+            if let Some(entry) = data_slices.get_mut(total) {
+                *entry = data;
+            }
+            total += 1;
+        }
+        true
+    }
+
+    /// Splats disabled attributes once per draw call, since they never change between batches.
+    pub(super) fn splat_generic_attribs(
+        attribs: &[ResolvedAttrib],
+        inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
+    ) {
+        for attrib in attribs {
+            if attrib.enabled {
+                continue;
+            }
+            for (comp, value) in attrib.generic.iter().enumerate() {
+                if let Some(dst) = inputs.get_mut(attrib.slot.saturating_add(comp)) {
+                    *dst = Lane16::splat_f32(*value);
+                }
+            }
+        }
+    }
+
+    /// Fills `inputs` for one 16-lane batch, fetching each instance element at most once.
+    #[inline(never)]
+    pub(super) fn fetch_attrib_inputs_instanced(
+        per_vertex: &[ResolvedAttrib],
+        per_instance: &[ResolvedAttrib],
+        data_slices: &[&[u8]; MAX_VERTEX_ATTRIBS],
+        indices: &[u32; 16],
+        instances: &[u32; 16],
+        runs: LaneRuns,
+        inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
+    ) {
+        let data_mask = MAX_VERTEX_ATTRIBS - 1;
+        if !per_instance.is_empty() {
+            match classify_instance_lanes(instances) {
+                InstanceLanes::Same(instance) => {
+                    for attrib in per_instance {
+                        if !attrib.enabled {
+                            continue;
+                        }
+                        let data = data_slices[attrib.data_index as usize & data_mask];
+                        if attrib.is_float {
+                            write_float_element(
+                                attrib,
+                                data,
+                                instance_base(attrib, instance),
+                                inputs,
+                            );
+                        } else {
+                            fetch_generic_instance(attrib, data, instances, inputs);
+                        }
+                    }
+                }
+                InstanceLanes::Halves(first, second) => {
+                    for attrib in per_instance {
+                        if !attrib.enabled {
+                            continue;
+                        }
+                        let data = data_slices[attrib.data_index as usize & data_mask];
+                        if attrib.is_float {
+                            fetch_float_instance_halves(attrib, data, first, second, inputs);
+                        } else {
+                            fetch_generic_instance(attrib, data, instances, inputs);
+                        }
+                    }
+                }
+                InstanceLanes::Mixed => {
+                    for attrib in per_instance {
+                        if !attrib.enabled {
+                            continue;
+                        }
+                        let data = data_slices[attrib.data_index as usize & data_mask];
+                        if attrib.is_float {
+                            fetch_float_instance_runs(attrib, data, instances, inputs);
+                        } else {
+                            fetch_generic_instance(attrib, data, instances, inputs);
+                        }
+                    }
+                }
+            }
+        }
+        for attrib in per_vertex {
+            if !attrib.enabled {
+                continue;
+            }
+            let data = data_slices[attrib.data_index as usize & data_mask];
+            if attrib.is_float {
+                fetch_float_vertex(attrib, data, indices, runs.sequential, runs.halves, inputs);
+            } else {
+                fetch_generic_vertex(attrib, data, indices, inputs);
+            }
+        }
+    }
+
+    /// Reads `count` element indices into the shared scratch, reusing its capacity and skipping
+    /// the decode when the same element-buffer range is still staged.
+    pub(super) fn read_indices(&mut self, ty: u32, offset: usize, count: usize) -> bool {
+        let id = self
+            .vaos
+            .get(&self.bound_vao)
+            .map_or(0, |v| v.element_buffer);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
+        let size = match ty {
+            constants::UNSIGNED_BYTE => 1,
+            constants::UNSIGNED_SHORT => 2,
+            constants::UNSIGNED_INT => 4,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return false;
+            }
+        };
+        let Some((data_len, version)) = self
+            .buffers
+            .get(&id)
+            .map(|buffer| (buffer.data.len(), buffer.version))
+        else {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        };
+        let Some(end) = count.checked_mul(size).and_then(|n| offset.checked_add(n)) else {
+            self.set_error(constants::INVALID_VALUE);
+            return false;
+        };
+        if end > data_len {
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
+        // The staged index scratch is a draw transient too, so it obeys the same cap.
+        if count.saturating_mul(size_of::<u32>()) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return false;
+        }
+        let source = IndexSource {
+            buffer: id,
+            version,
+            ty,
+            offset,
+            count,
+        };
+        if self.index_scratch_source == Some(source) && self.index_scratch.len() == count {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.index_decodes += 1;
+        }
+        let mut out = std::mem::take(&mut self.index_scratch);
+        out.clear();
+        out.reserve(count);
+        let decoded = match self
+            .buffers
+            .get(&id)
+            .and_then(|buffer| buffer.data.get(offset..end))
+        {
+            Some(bytes) => {
+                match size {
+                    1 => out.extend(bytes.iter().map(|&byte| byte as u32)),
+                    2 => {
+                        let (elements, _) = bytes.as_chunks::<2>();
+                        out.extend(
+                            elements
+                                .iter()
+                                .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]) as u32),
+                        );
+                    }
+                    _ => {
+                        let (elements, _) = bytes.as_chunks::<4>();
+                        out.extend(
+                            elements
+                                .iter()
+                                .map(|&[a, b, c, d]| u32::from_le_bytes([a, b, c, d])),
+                        );
+                    }
+                }
+                true
+            }
+            None => false,
+        };
+        self.recycle_index_scratch(out);
+        if !decoded {
+            self.index_scratch_source = None;
+            self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
+        self.index_scratch_source = (self.index_scratch.len() == count).then_some(source);
+        true
+    }
+
+    /// Fails with `INVALID_FRAMEBUFFER_OPERATION` when the draw FBO is incomplete.
+    pub(super) fn draw_framebuffer_ready(&mut self) -> bool {
+        if self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return false;
+        }
+        // An evicted target is rebuilt from its attachments before the draw writes to it.
+        self.ensure_fbo_hydrated(self.bound_draw_fbo);
+        true
+    }
+
+    /// Caps a draw against the context budget and the per-call vertex cap.
+    pub(super) fn draw_within_budget(&mut self, vertices: usize) -> bool {
+        // Chunking prices the compact clip transient against the budget, so only a budget
+        // too small for one fixed `ClipVertex`, or a draw past the per-call cap, is refused.
+        if self.max_memory_bytes < size_of::<ClipVertex>() || vertices > MAX_TOTAL_DRAW_VERTS {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return false;
+        }
+        true
+    }
+
+    /// Compact clip bytes one vertex costs at `varying_slots` varyings, never the 276 B
+    /// `ClipVertex`: the buffer grows by exactly `5 + slots` floats per vertex.
+    pub(super) fn clip_bytes_per_vert(varying_slots: usize) -> usize {
+        (CLIP_HEADER_FLOATS + varying_slots.min(MAX_VARYING_SLOTS)) * size_of::<f32>()
+    }
+
+    /// Varying slots the bound program's compact clip stride carries; 0 without a program.
+    pub(super) fn active_varying_slots(&self) -> usize {
+        self.current_program
+            .and_then(|pid| self.programs.get(&pid))
+            .and_then(|program| program.compiled.as_ref())
+            .map_or(0, |compiled| compiled.total_varying_slots as usize)
+    }
+
+    /// Clip-vertex transient per streamed chunk: the budget's share at the bound program's
+    /// compact stride, capped so one pass never shades an unbounded batch.
+    pub(super) fn draw_chunk_verts(&self) -> usize {
+        let bytes = Self::clip_bytes_per_vert(self.active_varying_slots()).max(1);
+        (self.max_memory_bytes.min(MAX_DRAW_CHUNK_BYTES) / bytes).clamp(1, MAX_DRAW_CHUNK_VERTS)
+    }
+
+    /// Vertices one instanced raster pass may batch at the bound program's compact stride.
+    /// The batch is a transient, so it shares the budget with the clip chunk rather than
+    /// pinning a fixed 5 MiB inside a context that cannot afford it.
+    pub(super) fn instanced_batch_verts(&self) -> usize {
+        let bytes = Self::clip_bytes_per_vert(self.active_varying_slots()).max(1);
+        let cap = MAX_INSTANCED_BATCH_BYTES.min(self.max_memory_bytes);
+        (cap / bytes).clamp(1, MAX_DRAW_CHUNK_VERTS)
+    }
+
+    /// True when a single-pass draw of `vertices` clip vertices fits the context budget.
+    pub(super) fn draw_whole_within_budget(&mut self, vertices: usize) -> bool {
+        if vertices.saturating_mul(size_of::<ClipVertex>()) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return false;
+        }
+        true
+    }
+
+    /// Draws a primitive that cannot stream, refusing it when one pass exceeds the budget.
+    pub(super) fn draw_unstreamed(
+        &mut self,
+        primitive: PrimitiveMode,
+        indices: &[u32],
+        base_instance: u32,
+        sequential: bool,
+        dedup_key: Option<IndexSlice>,
+    ) {
+        if !self.draw_whole_within_budget(indices.len()) {
+            return;
+        }
+        self.draw_indices(primitive, indices, base_instance, 1, sequential, dedup_key);
+    }
+
+    #[inline(never)]
+    pub fn draw_arrays(&mut self, mode: u32, first: i32, count: i32) {
+        if !self.draw_framebuffer_ready() {
+            return;
+        }
+        if first < 0 || count < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if !self.draw_within_budget(count as usize) {
+            return;
+        }
+        self.draw_sequential(primitive, first, count as usize, 1);
+    }
+
+    #[inline(never)]
+    pub fn draw_elements(&mut self, mode: u32, count: i32, ty: u32, offset: usize) {
+        if !self.draw_framebuffer_ready() {
+            return;
+        }
+        if count < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if !self.draw_within_budget(count as usize) {
+            return;
+        }
+        if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        self.draw_scratch_indices(primitive, 0, 1, false);
+    }
+
+    #[inline(never)]
+    pub fn draw_arrays_instanced(
+        &mut self,
+        mode: u32,
+        first: i32,
+        count: i32,
+        instance_count: i32,
+    ) {
+        if !self.draw_framebuffer_ready() {
+            return;
+        }
+        if first < 0 || count < 0 || instance_count < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if count == 0 || instance_count == 0 {
+            return;
+        }
+        let vertices = (count as usize).saturating_mul(instance_count as usize);
+        if !self.draw_within_budget(vertices) {
+            return;
+        }
+        self.draw_sequential(primitive, first, count as usize, instance_count as u32);
+    }
+
+    #[inline(never)]
+    pub fn draw_elements_instanced(
+        &mut self,
+        mode: u32,
+        count: i32,
+        ty: u32,
+        offset: usize,
+        instance_count: i32,
+    ) {
+        if !self.draw_framebuffer_ready() {
+            return;
+        }
+        if count < 0 || instance_count < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if count == 0 || instance_count == 0 {
+            return;
+        }
+        let vertices = (count as usize).saturating_mul(instance_count as usize);
+        if !self.draw_within_budget(vertices) {
+            return;
+        }
+        if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        self.draw_scratch_indices(primitive, 0, instance_count as u32, false);
+    }
+
+    #[inline(never)]
+    pub fn draw_range_elements(
+        &mut self,
+        mode: u32,
+        start: u32,
+        end: u32,
+        count: i32,
+        ty: u32,
+        offset: usize,
+    ) {
+        if !self.draw_framebuffer_ready() {
+            return;
+        }
+        if end < start || count < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if !self.draw_within_budget(count as usize) {
+            return;
+        }
+        if !self.read_indices(ty, offset, count as usize) {
+            return;
+        }
+        self.draw_scratch_indices(primitive, 0, 1, false);
+    }
+
+    /// Fills `index_scratch` with `count` indices starting at `base`.
+    pub(super) fn fill_index_scratch(&mut self, base: u32, count: usize) {
+        self.index_scratch_source = None;
+        self.index_scratch.clear();
+        self.index_scratch.reserve(count);
+        for i in 0..count {
+            self.index_scratch.push(base.wrapping_add(i as u32));
+        }
+    }
+
+    /// Fills `index_scratch` with `count` sequential indices and draws them in chunks.
+    pub(super) fn draw_sequential(
+        &mut self,
+        primitive: PrimitiveMode,
+        first: i32,
+        count: usize,
+        instance_count: u32,
+    ) {
+        let chunk = self.draw_chunk_verts();
+        if count <= chunk {
+            self.fill_index_scratch(first as u32, count);
+            self.draw_scratch_indices(primitive, 0, instance_count, true);
+            return;
+        }
+        // Stream one chunk of sequential indices at a time, so a huge `drawArrays` never
+        // stages its whole index list. A fan or loop cannot stream, so it is bounded first.
+        if matches!(
+            primitive,
+            PrimitiveMode::TriangleFan | PrimitiveMode::LineLoop
+        ) && !self.draw_whole_within_budget(count)
+        {
+            return;
+        }
+        let base = first as u32;
+        for instance in 0..instance_count {
+            let mut off = 0;
+            while let Some((start, end)) = next_draw_chunk(primitive, count, chunk, &mut off) {
+                self.fill_index_scratch(base.wrapping_add(start as u32), end - start);
+                self.draw_scratch_indices(primitive, instance, 1, true);
+            }
+        }
+    }
+
+    /// Draws the indices staged in `index_scratch` in chunks, then returns them to the pool.
+    pub(super) fn draw_scratch_indices(
+        &mut self,
+        primitive: PrimitiveMode,
+        base_instance: u32,
+        instance_count: u32,
+        sequential: bool,
+    ) {
+        let indices = std::mem::take(&mut self.index_scratch);
+        let dedup_key = if sequential {
+            None
+        } else {
+            self.index_scratch_source.map(|source| IndexSlice {
+                source,
+                start: 0,
+                end: indices.len(),
+            })
+        };
+        self.draw_chunked(
+            primitive,
+            &indices,
+            base_instance,
+            instance_count,
+            sequential,
+            dedup_key,
+        );
+        self.recycle_index_scratch(indices);
+    }
+
+    /// Streams one draw through `draw_indices` in cache-sized chunks.
+    pub(super) fn draw_chunked(
+        &mut self,
+        primitive: PrimitiveMode,
+        indices: &[u32],
+        base_instance: u32,
+        instance_count: u32,
+        sequential: bool,
+        dedup_key: Option<IndexSlice>,
+    ) {
+        let chunk = self.draw_chunk_verts();
+        if indices.len() > chunk {
+            for instance in 0..instance_count {
+                let base = base_instance.wrapping_add(instance);
+                self.draw_instance_chunks(primitive, indices, base, chunk, sequential, dedup_key);
+            }
+            return;
+        }
+        // Whole-index instances pack into one vertex batch up to `chunk` vertices.
+        let inst_step = (chunk / indices.len().max(1)).max(1) as u32;
+        let mut done = 0u32;
+        while done < instance_count {
+            let group = inst_step.min(instance_count - done);
+            self.draw_indices(
+                primitive,
+                indices,
+                base_instance.wrapping_add(done),
+                group,
+                sequential,
+                dedup_key,
+            );
+            done += group;
+        }
+    }
+
+    /// Streams one instance's `indices` through `draw_indices` in bounded chunks.
+    pub(super) fn draw_instance_chunks(
+        &mut self,
+        primitive: PrimitiveMode,
+        indices: &[u32],
+        base_instance: u32,
+        chunk: usize,
+        sequential: bool,
+        dedup_key: Option<IndexSlice>,
+    ) {
+        // A fan, a loop, or a budget below one strip pair cannot stream without breaking
+        // topology, so those draws are bounded as a single pass.
+        let streamable = match primitive {
+            PrimitiveMode::TriangleFan | PrimitiveMode::LineLoop => false,
+            PrimitiveMode::TriangleStrip => chunk >= 4,
+            _ => true,
+        };
+        if !streamable {
+            self.draw_unstreamed(primitive, indices, base_instance, sequential, dedup_key);
+            return;
+        }
+        let mut off = 0;
+        while let Some((start, end)) = next_draw_chunk(primitive, indices.len(), chunk, &mut off) {
+            let chunk_key = dedup_key.map(|key| IndexSlice { start, end, ..key });
+            self.draw_indices(
+                primitive,
+                &indices[start..end],
+                base_instance,
+                1,
+                sequential,
+                chunk_key,
+            );
+        }
+    }
+
+    /// Keeps a reused scratch allocation unless a one-off draw grew it past the retain cap.
+    pub(super) fn recycle_index_scratch(&mut self, indices: Vec<u32>) {
+        if indices.capacity().saturating_mul(size_of::<u32>()) <= MAX_RETAINED_SCRATCH_BYTES {
+            self.index_scratch = indices;
+        } else {
+            self.index_scratch_source = None;
+        }
+    }
+
+    /// Advances the dedup stamp generation, clearing both stamp tables only on wrap.
+    pub(super) fn next_dedup_gen(&mut self) -> u32 {
+        let gen = self.dedup_gen.wrapping_add(1);
+        if gen == 0 {
+            self.remap_stamp.fill(0);
+            self.dedup_stamp.fill(0);
+            self.dedup_gen = 1;
+        } else {
+            self.dedup_gen = gen;
+        }
+        self.dedup_gen
+    }
+
+    /// Exact index-slice equality with 16-byte vector compares, replacing the byte-wise memcmp.
+    pub(super) fn indices_match(a: &[u32], b: &[u32]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let (a_quads, a_rem) = a.as_chunks::<4>();
+        let (b_quads, b_rem) = b.as_chunks::<4>();
+        for (left, right) in a_quads.iter().zip(b_quads.iter()) {
+            if left != right {
+                return false;
+            }
+        }
+        match (a_rem, b_rem) {
+            ([], []) => true,
+            ([a0], [b0]) => a0 == b0,
+            ([a0, a1], [b0, b1]) => a0 == b0 && a1 == b1,
+            ([a0, a1, a2], [b0, b1, b2]) => a0 == b0 && a1 == b1 && a2 == b2,
+            _ => false,
+        }
+    }
+
+    /// Maps this draw's indices onto unique vertices so a shared mesh shades each one once.
+    /// `None` means the direct path, which shades every index occurrence.
+    #[inline(never)]
+    pub(super) fn build_dedup(
+        &mut self,
+        indices: &[u32],
+        key: Option<IndexSlice>,
+    ) -> Option<Dedup> {
+        if indices.len() < 32 {
+            return None;
+        }
+        if self.dedup_cache_valid {
+            let same_key = key.is_some_and(|key| self.dedup_cache_key == Some(key));
+            let same_indices = same_key && self.dedup_cached_indices.len() == indices.len();
+            let matched = same_indices || {
+                #[cfg(test)]
+                {
+                    self.index_matches += 1;
+                }
+                Self::indices_match(self.dedup_cached_indices.as_slice(), indices)
+            };
+            if matched {
+                if key.is_some() {
+                    self.dedup_cache_key = key;
+                }
+                return Some(Dedup::Dense);
+            }
+        }
+        let first = indices.first().copied().unwrap_or(0);
+        let mut min_idx = u32::MAX;
+        let mut max_idx = 0u32;
+        let mut sequential = true;
+        for (position, &index) in indices.iter().enumerate() {
+            min_idx = min_idx.min(index);
+            max_idx = max_idx.max(index);
+            sequential &= index == first.wrapping_add(position as u32);
+        }
+        // Sequential indices come from `drawArrays`, which shares no vertex to reuse.
+        if sequential {
+            return None;
+        }
+        let span = ((max_idx.wrapping_sub(min_idx)) as usize).saturating_add(1);
+        if span < indices.len() && span <= 65_536 {
+            self.dedup_cache_valid = false;
+            self.dedup_cache_key = None;
+            if self.remap.len() < span {
+                self.remap.resize(span, u32::MAX);
+            }
+            if self.remap_stamp.len() < span {
+                self.remap_stamp.resize(span, 0);
+            }
+            let gen = self.next_dedup_gen();
+            let stamps = self.remap_stamp.get_mut(..span)?;
+            let remap = self.remap.get_mut(..span)?;
+            self.used_verts.clear();
+            self.dedup_remapped.clear();
+            self.dedup_remapped.reserve(indices.len());
+            let used = &mut self.used_verts;
+            let remapped = &mut self.dedup_remapped;
+            let max_slot = span.saturating_sub(1);
+            for &index in indices {
+                // `min_idx` and `max_idx` bound every slot in `0..span`.
+                let slot = ((index.wrapping_sub(min_idx)) as usize).min(max_slot);
+                let Some(stamp) = stamps.get_mut(slot) else {
+                    return None;
+                };
+                if *stamp != gen {
+                    *stamp = gen;
+                    let Some(dst) = remap.get_mut(slot) else {
+                        return None;
+                    };
+                    *dst = used.len() as u32;
+                    used.push(index);
+                }
+                let Some(&mapped) = remap.get(slot) else {
+                    return None;
+                };
+                remapped.push(mapped);
+            }
+            if indices.len() <= MAX_DEDUP_CACHE_INDICES {
+                self.dedup_cached_indices.clear();
+                self.dedup_cached_indices.extend_from_slice(indices);
+                self.dedup_cache_valid = true;
+                self.dedup_cache_key = key;
+            } else {
+                self.dedup_cached_indices.clear();
+                self.dedup_cache_key = None;
+            }
+            return Some(Dedup::Dense);
+        }
+        self.dedup_cache_valid = false;
+        self.dedup_cached_indices.clear();
+        self.dedup_cache_key = None;
+        self.dedup_sparse(indices)
+    }
+
+    /// Dedups a high-span index list through a reusable open-addressed table, so a chunk of a
+    /// 300k-index mesh still shades each shared vertex once instead of once per triangle.
+    #[inline(never)]
+    pub(super) fn dedup_sparse(&mut self, indices: &[u32]) -> Option<Dedup> {
+        let table = (indices.len() * 2).next_power_of_two().clamp(64, 65_536);
+        let mask = table.saturating_sub(1);
+        if self.dedup_keys.len() < table {
+            self.dedup_keys.resize(table, u32::MAX);
+            self.dedup_vals.resize(table, u32::MAX);
+            self.dedup_stamp.resize(table, 0);
+        }
+        let gen = self.next_dedup_gen();
+        let keys = self.dedup_keys.get_mut(..table)?;
+        let vals = self.dedup_vals.get_mut(..table)?;
+        let stamps = self.dedup_stamp.get_mut(..table)?;
+        self.dedup_remapped.clear();
+        self.used_verts.clear();
+        self.dedup_remapped.reserve(indices.len());
+        let remapped = &mut self.dedup_remapped;
+        let used = &mut self.used_verts;
+        for &index in indices {
+            // `u32::MAX` is the empty marker, so an out-of-range index is never shared.
+            if index == u32::MAX {
+                remapped.push(used.len() as u32);
+                used.push(index);
+                continue;
+            }
+            let start = (index.wrapping_mul(0x9E37_79B1) as usize) & mask;
+            let mut inserted = false;
+            for probe in 0..table {
+                let slot = start.wrapping_add(probe) & mask;
+                let occupied = stamps.get(slot) == Some(&gen);
+                if occupied && keys.get(slot) == Some(&index) {
+                    remapped.push(vals.get(slot).copied().unwrap_or(0));
+                    inserted = true;
+                    break;
+                }
+                if !occupied {
+                    let unique = used.len() as u32;
+                    if let Some(stamp) = stamps.get_mut(slot) {
+                        *stamp = gen;
+                    }
+                    if let Some(key) = keys.get_mut(slot) {
+                        *key = index;
+                    }
+                    if let Some(val) = vals.get_mut(slot) {
+                        *val = unique;
+                    }
+                    used.push(index);
+                    remapped.push(unique);
+                    inserted = true;
+                    break;
+                }
+            }
+            // A full table cannot map this index, so the draw keeps the direct path.
+            if !inserted {
+                return None;
+            }
+        }
+        // Fewer than 10% shared vertices (unshared triangles) makes the table a net loss.
+        if used.len() * 10 >= indices.len() * 9 {
+            return None;
+        }
+        Some(Dedup::Sparse)
+    }
+
+    /// Copies `group` instances of a dense deduped vertex list at a fixed clip stride.
+    #[cfg(test)]
+    pub(super) fn expand_dense_stride<const STRIDE: usize>(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        unique_len: usize,
+        group: usize,
+        indices: &[u32],
+        remap: &[u32],
+        min_idx: u32,
+    ) {
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        // Draw caps bound the expanded vertex count, so this reservation is exact.
+        out.reserve(group.saturating_mul(indices.len()).saturating_mul(STRIDE));
+        let last_slot = remap.len().saturating_sub(1);
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for &index in indices {
+                // `build_dedup` fills every slot in this draw's span before expansion.
+                let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
+                let mapped = remap.get(slot).copied().unwrap_or(0) as usize;
+                let start = (base + mapped) * STRIDE;
+                if let Some(vertex) = flat.get(start..start + STRIDE) {
+                    out.extend_from_slice(vertex);
+                }
+            }
+        }
+    }
+
+    /// Dense unique-vertex slot for one index.
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn dense_vertex_slot(
+        index: u32,
+        min_idx: u32,
+        last_slot: usize,
+        remap: &[u32],
+    ) -> usize {
+        let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
+        remap.get(slot).copied().unwrap_or(0) as usize
+    }
+
+    /// Copies `group` instances of the dense deduped list, dropping rejected triangles.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn expand_dense_stride_culled<const STRIDE: usize>(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        unique_len: usize,
+        group: usize,
+        indices: &[u32],
+        remap: &[u32],
+        min_idx: u32,
+        state: &DrawState,
+        height: f32,
+        codes: &[u8],
+    ) {
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        let tri_len = (indices.len() / 3) * 3;
+        let tri_indices = indices.get(..tri_len).unwrap_or(indices);
+        out.reserve(group.saturating_mul(tri_len).saturating_mul(STRIDE));
+        let last_slot = remap.len().saturating_sub(1);
+        // Whole rows, so every vertex copy is one fixed-size block move rather than a memcpy.
+        let (rows, _) = flat.as_chunks::<STRIDE>();
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for tri in tri_indices.chunks_exact(3) {
+                let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
+                    continue;
+                };
+                let s0 = base + Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
+                let s1 = base + Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
+                let s2 = base + Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
+                let (Some(v0), Some(v1), Some(v2)) = (rows.get(s0), rows.get(s1), rows.get(s2))
+                else {
+                    continue;
+                };
+                let c0 = codes
+                    .get(s0)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v0));
+                let c1 = codes
+                    .get(s1)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v1));
+                let c2 = codes
+                    .get(s2)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v2));
+                if triangle_rejected_codes(
+                    state,
+                    height,
+                    flat,
+                    s0 * STRIDE,
+                    s1 * STRIDE,
+                    s2 * STRIDE,
+                    c0,
+                    c1,
+                    c2,
+                ) {
+                    continue;
+                }
+                out.extend_from_slice(v0);
+                out.extend_from_slice(v1);
+                out.extend_from_slice(v2);
+            }
+        }
+    }
+
+    /// Copies `group` instances of the deduped vertex list into `clip_verts`, following `slots`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn expand_dense_vertices(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        stride: usize,
+        unique_len: usize,
+        group: usize,
+        indices: &[u32],
+        remap: &[u32],
+        min_idx: u32,
+        cull: TriangleCull<'_>,
+        outcodes: Option<&[u8]>,
+    ) {
+        if stride == 0 || group == 0 || unique_len == 0 || indices.is_empty() || remap.is_empty() {
+            return;
+        }
+        if matches!(cull, TriangleCull::RejectAll) {
+            return;
+        }
+        if let TriangleCull::Test { state, height } = cull {
+            let needed = group.saturating_mul(unique_len);
+            let fallback;
+            let codes: &[u8] = match outcodes {
+                Some(codes) if codes.len() >= needed => codes,
+                _ => {
+                    let mut built = vec![0u8; needed];
+                    for instance in 0..group {
+                        let base = instance * unique_len;
+                        let end = base.saturating_add(unique_len);
+                        if let Some(dst) = built.get_mut(base..end) {
+                            fill_vertex_outcodes(unique_verts.flat(), base, stride, dst);
+                        }
+                    }
+                    fallback = built;
+                    &fallback
+                }
+            };
+            macro_rules! dense_culled {
+                ($($stride:literal),*) => {
+                    match stride {
+                        $($stride => {
+                            Self::expand_dense_stride_culled::<$stride>(
+                                clip_verts, unique_verts, unique_len, group, indices, remap,
+                                min_idx, state, height, codes,
+                            );
+                            return;
+                        })*
+                        _ => {}
+                    }
+                };
+            }
+            dense_culled!(5, 6, 7, 8, 9, 10, 11, 12);
+            let flat = unique_verts.flat();
+            let out = clip_verts.flat_mut();
+            let tri_len = (indices.len() / 3) * 3;
+            let tri_indices = indices.get(..tri_len).unwrap_or(indices);
+            out.reserve(group.saturating_mul(tri_len).saturating_mul(stride));
+            let last_slot = remap.len().saturating_sub(1);
+            for instance in 0..group {
+                let base = instance * unique_len;
+                for tri in tri_indices.chunks_exact(3) {
+                    let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
+                        continue;
+                    };
+                    let m0 = Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
+                    let m1 = Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
+                    let m2 = Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
+                    let s0 = (base + m0) * stride;
+                    let s1 = (base + m1) * stride;
+                    let s2 = (base + m2) * stride;
+                    let Some(v0) = flat.get(s0..s0 + stride) else {
+                        continue;
+                    };
+                    let Some(v1) = flat.get(s1..s1 + stride) else {
+                        continue;
+                    };
+                    let Some(v2) = flat.get(s2..s2 + stride) else {
+                        continue;
+                    };
+                    let c0 = codes
+                        .get(base + m0)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, s0));
+                    let c1 = codes
+                        .get(base + m1)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, s1));
+                    let c2 = codes
+                        .get(base + m2)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, s2));
+                    if triangle_rejected_codes(state, height, flat, s0, s1, s2, c0, c1, c2) {
+                        continue;
+                    }
+                    out.extend_from_slice(v0);
+                    out.extend_from_slice(v1);
+                    out.extend_from_slice(v2);
+                }
+            }
+            return;
+        }
+        macro_rules! dense {
+            ($($stride:literal),*) => {
+                match stride {
+                    $($stride => {
+                        Self::expand_dense_stride::<$stride>(
+                            clip_verts, unique_verts, unique_len, group, indices, remap, min_idx,
+                        );
+                        return;
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        dense!(5, 6, 7, 8, 9, 10, 11, 12);
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        out.reserve(group.saturating_mul(indices.len()).saturating_mul(stride));
+        let last_slot = remap.len().saturating_sub(1);
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for &index in indices {
+                let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
+                let mapped = remap.get(slot).copied().unwrap_or(0) as usize;
+                let start = (base + mapped) * stride;
+                if let Some(vertex) = flat.get(start..start + stride) {
+                    out.extend_from_slice(vertex);
+                }
+            }
+        }
+    }
+
+    /// Copies `group` instances of a high-span deduped vertex list at a fixed clip stride.
+    pub(super) fn expand_sparse_stride<const STRIDE: usize>(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        unique_len: usize,
+        group: usize,
+        slots: &[u32],
+    ) {
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        // Draw caps bound the expanded vertex count, so this reservation is exact.
+        out.reserve(group.saturating_mul(slots.len()).saturating_mul(STRIDE));
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for &slot in slots {
+                // `build_dedup` yields slots below `unique_len` and the caps bound the sum.
+                let start = (base + slot as usize) * STRIDE;
+                if let Some(vertex) = flat.get(start..start + STRIDE) {
+                    out.extend_from_slice(vertex);
+                }
+            }
+        }
+    }
+
+    /// Copies `group` instances of the sparse deduped list, dropping rejected triangles.
+    pub(super) fn expand_sparse_stride_culled<const STRIDE: usize>(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        unique_len: usize,
+        group: usize,
+        slots: &[u32],
+        state: &DrawState,
+        height: f32,
+        codes: &[u8],
+    ) {
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        let tri_len = (slots.len() / 3) * 3;
+        let tri_slots = slots.get(..tri_len).unwrap_or(slots);
+        out.reserve(group.saturating_mul(tri_len).saturating_mul(STRIDE));
+        // Whole rows, so every vertex copy is one fixed-size block move rather than a memcpy.
+        let (rows, _) = flat.as_chunks::<STRIDE>();
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for tri in tri_slots.chunks_exact(3) {
+                let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else {
+                    continue;
+                };
+                let at0 = base + s0 as usize;
+                let at1 = base + s1 as usize;
+                let at2 = base + s2 as usize;
+                let (Some(v0), Some(v1), Some(v2)) = (rows.get(at0), rows.get(at1), rows.get(at2))
+                else {
+                    continue;
+                };
+                let c0 = codes
+                    .get(at0)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v0));
+                let c1 = codes
+                    .get(at1)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v1));
+                let c2 = codes
+                    .get(at2)
+                    .copied()
+                    .unwrap_or_else(|| clip_outcode_row(v2));
+                if triangle_rejected_codes(
+                    state,
+                    height,
+                    flat,
+                    at0 * STRIDE,
+                    at1 * STRIDE,
+                    at2 * STRIDE,
+                    c0,
+                    c1,
+                    c2,
+                ) {
+                    continue;
+                }
+                out.extend_from_slice(v0);
+                out.extend_from_slice(v1);
+                out.extend_from_slice(v2);
+            }
+        }
+    }
+
+    /// Copies `group` instances of the high-span deduped vertex list into `clip_verts`.
+    #[inline(never)]
+    pub(super) fn expand_sparse_vertices(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        stride: usize,
+        unique_len: usize,
+        group: usize,
+        slots: &[u32],
+        cull: TriangleCull<'_>,
+        outcodes: Option<&[u8]>,
+    ) {
+        if stride == 0 || group == 0 || unique_len == 0 || slots.is_empty() {
+            return;
+        }
+        if matches!(cull, TriangleCull::RejectAll) {
+            return;
+        }
+        if let TriangleCull::Test { state, height } = cull {
+            let needed = group.saturating_mul(unique_len);
+            let fallback;
+            let codes: &[u8] = match outcodes {
+                Some(codes) if codes.len() >= needed => codes,
+                _ => {
+                    let mut built = vec![0u8; needed];
+                    for instance in 0..group {
+                        let base = instance * unique_len;
+                        let end = base.saturating_add(unique_len);
+                        if let Some(dst) = built.get_mut(base..end) {
+                            fill_vertex_outcodes(unique_verts.flat(), base, stride, dst);
+                        }
+                    }
+                    fallback = built;
+                    &fallback
+                }
+            };
+            macro_rules! sparse_culled {
+                ($($stride:literal),*) => {
+                    match stride {
+                        $($stride => {
+                            Self::expand_sparse_stride_culled::<$stride>(
+                                clip_verts, unique_verts, unique_len, group, slots, state, height,
+                                codes,
+                            );
+                            return;
+                        })*
+                        _ => {}
+                    }
+                };
+            }
+            sparse_culled!(5, 6, 7, 8, 9, 10, 11, 12);
+            let flat = unique_verts.flat();
+            let out = clip_verts.flat_mut();
+            let tri_len = (slots.len() / 3) * 3;
+            let tri_slots = slots.get(..tri_len).unwrap_or(slots);
+            out.reserve(group.saturating_mul(tri_len).saturating_mul(stride));
+            for instance in 0..group {
+                let base = instance * unique_len;
+                for tri in tri_slots.chunks_exact(3) {
+                    let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else {
+                        continue;
+                    };
+                    let at0 = (base + s0 as usize) * stride;
+                    let at1 = (base + s1 as usize) * stride;
+                    let at2 = (base + s2 as usize) * stride;
+                    let Some(v0) = flat.get(at0..at0 + stride) else {
+                        continue;
+                    };
+                    let Some(v1) = flat.get(at1..at1 + stride) else {
+                        continue;
+                    };
+                    let Some(v2) = flat.get(at2..at2 + stride) else {
+                        continue;
+                    };
+                    let c0 = codes
+                        .get(base + s0 as usize)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, at0));
+                    let c1 = codes
+                        .get(base + s1 as usize)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, at1));
+                    let c2 = codes
+                        .get(base + s2 as usize)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, at2));
+                    if triangle_rejected_codes(state, height, flat, at0, at1, at2, c0, c1, c2) {
+                        continue;
+                    }
+                    out.extend_from_slice(v0);
+                    out.extend_from_slice(v1);
+                    out.extend_from_slice(v2);
+                }
+            }
+            return;
+        }
+        macro_rules! sparse {
+            ($($stride:literal),*) => {
+                match stride {
+                    $($stride => {
+                        Self::expand_sparse_stride::<$stride>(
+                            clip_verts, unique_verts, unique_len, group, slots,
+                        );
+                        return;
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        sparse!(5, 6, 7, 8, 9, 10, 11, 12);
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        out.reserve(group.saturating_mul(slots.len()).saturating_mul(stride));
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for &slot in slots {
+                let start = (base + slot as usize) * stride;
+                if let Some(vertex) = flat.get(start..start + stride) {
+                    out.extend_from_slice(vertex);
+                }
+            }
+        }
+    }
+
+    /// Identity of a draw's vertex stream and VAO layout, cheap enough to check before
+    /// hashing indices and uniforms.
+    pub(super) fn clip_probe_id(
+        bound_vao: u32,
+        vao: &VertexArray,
+        primitive: PrimitiveMode,
+        index_len: usize,
+        base_instance: u32,
+        first_index: u32,
+        sequential: bool,
+    ) -> u64 {
+        let mut id = FNV_OFFSET_BASIS;
+        id = (id ^ bound_vao as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ primitive as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ base_instance as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ index_len as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ first_index as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ u64::from(sequential)).wrapping_mul(FNV_PRIME);
+        id = (id ^ vao.element_buffer as u64).wrapping_mul(FNV_PRIME);
+        id = (id ^ vao.layout_gen).wrapping_mul(FNV_PRIME);
+        for attrib in &vao.attribs {
+            if attrib.enabled {
+                id = (id ^ attrib.buffer as u64).wrapping_mul(FNV_PRIME);
+            }
+        }
+        id
+    }
+
+    /// Buffer-version fingerprint of a draw's vertex stream.
+    pub(super) fn clip_probe_sig(vao: &VertexArray, buffers: &IdMap<BufferObject>) -> u64 {
+        let mut sig = FNV_OFFSET_BASIS;
+        let element_version = if vao.element_buffer == 0 {
+            0
+        } else {
+            buffers
+                .get(&vao.element_buffer)
+                .map_or(0, |buffer| buffer.version)
+        };
+        sig = (sig ^ element_version).wrapping_mul(FNV_PRIME);
+        for attrib in &vao.attribs {
+            if !attrib.enabled {
+                continue;
+            }
+            let version = if attrib.buffer == 0 {
+                0
+            } else {
+                buffers
+                    .get(&attrib.buffer)
+                    .map_or(0, |buffer| buffer.version)
+            };
+            sig = (sig ^ version).wrapping_mul(FNV_PRIME);
+        }
+        sig
+    }
+
+    /// 128-bit `StaticClipCache` key over every input that determines a draw's vertex
+    /// output, or `None` when the draw must shade. Textures, instancing, and oversized
+    /// streams stay on the direct path, and consecutive buffer rewrites stop caching.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn clip_cache_key(
+        &mut self,
+        pid: u32,
+        primitive: PrimitiveMode,
+        indices: &[u32],
+        base_instance: u32,
+        instance_count: u32,
+        varying_slots: usize,
+        sequential: bool,
+        indices_gen: Option<u64>,
+    ) -> Option<u128> {
+        if instance_count != 1 || self.max_memory_bytes < CLIP_CACHE_MAX_BYTES {
+            return None;
+        }
+        let stride = CLIP_HEADER_FLOATS + varying_slots.min(MAX_VARYING_SLOTS);
+        let clip_bytes = indices
+            .len()
+            .saturating_mul(stride)
+            .saturating_mul(size_of::<f32>());
+        if clip_bytes > CLIP_CACHE_MAX_ENTRY_BYTES {
+            return None;
+        }
+        let link_gen = self.program_link_gen;
+        let buf_gen = self.next_buffer_version;
+        let program = self.programs.get_mut(&pid)?;
+        if !program.vs_sampler_slots.is_empty() {
+            return None;
+        }
+        let vao = self.vaos.get(&self.bound_vao)?;
+        let first_index = indices.first().copied().unwrap_or(0);
+        let probe_id = Self::clip_probe_id(
+            self.bound_vao,
+            vao,
+            primitive,
+            indices.len(),
+            base_instance,
+            first_index,
+            sequential,
+        );
+        let allow = if program.clip_probe_valid && program.clip_probe_id == probe_id {
+            if program.clip_probe_buf_gen == buf_gen {
+                program.clip_probe_changed = false;
+                true
+            } else {
+                let probe_sig = Self::clip_probe_sig(vao, &self.buffers);
+                program.clip_probe_buf_gen = buf_gen;
+                if program.clip_probe_sig == probe_sig {
+                    program.clip_probe_changed = false;
+                    true
+                } else {
+                    program.clip_probe_sig = probe_sig;
+                    let allow = !program.clip_probe_changed;
+                    program.clip_probe_changed = true;
+                    allow
+                }
+            }
+        } else {
+            let probe_sig = Self::clip_probe_sig(vao, &self.buffers);
+            program.clip_probe_valid = true;
+            program.clip_probe_id = probe_id;
+            program.clip_probe_sig = probe_sig;
+            program.clip_probe_buf_gen = buf_gen;
+            program.clip_probe_changed = false;
+            true
+        };
+        if !allow {
+            return None;
+        }
+        let probe_sig = program.clip_probe_sig;
+        if let Some(gen) = indices_gen {
+            if program.clip_key_valid
+                && program.clip_key_probe_id == probe_id
+                && program.clip_key_probe_sig == probe_sig
+                && program.clip_key_uniform_gen == program.uniform_gen
+                && program.clip_key_link_gen == link_gen
+                && program.clip_key_indices_gen == gen
+            {
+                return Some(program.clip_key);
+            }
+        }
+        let mut key = ClipKey::new();
+        key.write_u32(pid);
+        key.write_u64(link_gen);
+        key.write_u64(program.uniform_gen);
+        key.write_u64(stride as u64);
+        key.write_u32(primitive as u32);
+        key.write_u32(base_instance);
+        // A sequential draw's indices are `first..first + len`, so two writes identify them.
+        if sequential {
+            key.write_u64(SEQ_INDICES_TAG);
+            key.write_u32(first_index);
+            key.write_u32(indices.len() as u32);
+        } else {
+            // The resolved indices already encode mode, first, count, and index type/offset.
+            key.write_u32s(indices);
+        }
+        // The synced stage uniforms already include every UBO the VS reads.
+        key.write_f32s(&program.vs_uniforms);
+        for attrib in &vao.attribs {
+            if attrib.enabled {
+                key.write_u64(1);
+                let size_ty = (attrib.size as u32 as u64) | ((attrib.ty as u64) << 32);
+                key.write_u64(size_ty);
+                let flags_stride = u64::from(attrib.normalized)
+                    | (u64::from(attrib.integer) << 1)
+                    | ((attrib.stride as u32 as u64) << 32);
+                key.write_u64(flags_stride);
+                key.write_u64(attrib.offset as u64);
+                let divisor_buffer = attrib.divisor as u64 | ((attrib.buffer as u64) << 32);
+                key.write_u64(divisor_buffer);
+                let version = if attrib.buffer == 0 {
+                    0
+                } else {
+                    self.buffers
+                        .get(&attrib.buffer)
+                        .map_or(0, |buffer| buffer.version)
+                };
+                key.write_u64(version);
+            } else {
+                key.write_u64(0);
+                let lo = attrib.generic[0].to_bits() as u64
+                    | ((attrib.generic[1].to_bits() as u64) << 32);
+                let hi = attrib.generic[2].to_bits() as u64
+                    | ((attrib.generic[3].to_bits() as u64) << 32);
+                key.write_u64(lo);
+                key.write_u64(hi);
+            }
+        }
+        key.write_u32(vao.element_buffer);
+        let element_version = if vao.element_buffer == 0 {
+            0
+        } else {
+            self.buffers
+                .get(&vao.element_buffer)
+                .map_or(0, |b| b.version)
+        };
+        key.write_u64(element_version);
+        let key = key.finish();
+        if let Some(gen) = indices_gen {
+            program.clip_key_valid = true;
+            program.clip_key = key;
+            program.clip_key_probe_id = probe_id;
+            program.clip_key_probe_sig = probe_sig;
+            program.clip_key_uniform_gen = program.uniform_gen;
+            program.clip_key_link_gen = link_gen;
+            program.clip_key_indices_gen = gen;
+        } else {
+            program.clip_key_valid = false;
+        }
+        Some(key)
+    }
+
+    /// Selects the fragment specialization for the current `fs_uniforms`, compiling and caching
+    /// one on a miss. `None` draws the unspecialized stage, which is also the answer once the
+    /// cache is full so a varying uniform never recompiles per draw.
+    #[inline(never)]
+    pub(super) fn select_fs_variant(&mut self, pid: u32) -> Option<usize> {
+        // Helpers below keep the large stage structs on the heap rather than this frame.
+        // (See `build_specialized_variant`.)
+        // `branch_uniform_slots` reports at most this many slots, so the key fits on the stack.
+        const MAX_FS_SPEC_SLOTS: usize = 8;
+        let program = self.programs.get(&pid)?;
+        if program.fs_branch_slots.is_empty() {
+            return None;
+        }
+        let mut key = [0u32; MAX_FS_SPEC_SLOTS];
+        for (entry, &slot) in key.iter_mut().zip(program.fs_branch_slots.iter()) {
+            *entry = program
+                .fs_uniforms
+                .get(slot as usize)
+                .copied()
+                .unwrap_or(0.0)
+                .to_bits();
+        }
+        let key = &key[..program.fs_branch_slots.len()];
+        if let Some(index) = program
+            .fs_spec_cache
+            .iter()
+            .position(|v| v.key.as_ref() == key)
+        {
+            return Some(index);
+        }
+        if program.fs_spec_cache.len() >= MAX_FS_SPEC_VARIANTS {
+            return None;
+        }
+        let source = program.fs_spec_source.as_deref()?;
+        let base = program.compiled.as_ref()?;
+        let known: Vec<(u32, f32)> = program
+            .fs_branch_slots
+            .iter()
+            .zip(key)
+            .map(|(&slot, &bits)| (slot, f32::from_bits(bits)))
+            .collect();
+        let (specialized, fast_kernel) = Self::build_specialized_variant(source, &known, base)?;
+        let variant = FsSpecVariant {
+            key: key.to_vec().into_boxed_slice(),
+            program: specialized,
+            fast_kernel,
+        };
+        let old = program_bytes(program);
+        let (index, new) = {
+            let program = self.programs.get_mut(&pid)?;
+            program.fs_spec_cache.push(variant);
+            let new = program_bytes(program);
+            // Price the variant against the live budget; a context that cannot afford it keeps
+            // the unspecialized stage rather than overshooting `max_memory_bytes`.
+            if self.memory_bytes.saturating_sub(old).saturating_add(new) > self.max_memory_bytes {
+                program.fs_spec_cache.pop();
+                return None;
+            }
+            (program.fs_spec_cache.len() - 1, new)
+        };
+        self.adjust_memory(old, new);
+        Some(index)
+    }
+
+    /// Specializes the fragment stage and recognizes its kernel into boxed heap values.
+    #[inline(never)]
+    pub(super) fn build_specialized_variant(
+        source: &RawShader,
+        known: &[(u32, f32)],
+        base: &CompiledProgram,
+    ) -> Option<(Box<CompiledProgram>, Option<Box<NativeFragKernel>>)> {
+        let fs = opt::specialize_uniforms(source, known).ok()?;
+        let mut specialized = Box::new(CompiledProgram {
+            fs,
+            vs: base.vs.clone(),
+            attributes: base.attributes.clone(),
+            uniforms: base.uniforms.clone(),
+            varyings: base.varyings.clone(),
+            total_varying_slots: base.total_varying_slots,
+            vs_uniform_f32s: base.vs_uniform_f32s,
+            fs_uniform_f32s: base.fs_uniform_f32s,
+            flat_varying_mask: base.flat_varying_mask,
+        });
+        // `link_program` recognizes before compaction, so a kernel still sees the wide op stream.
+        let fast_kernel = boxed_fast_kernel(&specialized);
+        specialized.fs.compact_for_program();
+        Some((specialized, fast_kernel))
+    }
+
+    /// Builds one stage's bound sampler set on the heap, or `None` when it reads no samplers.
+    #[inline(never)]
+    pub(super) fn build_sampler_set<'a>(
+        sources: &SamplerSources<'a>,
+        slots: &[u8],
+        targets: &[TextureTarget],
+        units: &[u32; MAX_SAMPLERS],
+    ) -> Option<Box<BoundSamplers<'a>>> {
+        if slots.is_empty() {
+            return None;
+        }
+        let mut set = Box::new(BoundSamplers::new());
+        sources.bind_stage(slots, targets, units, &mut set);
+        Some(set)
+    }
+
+    /// Dirty bits of `fbo_id` whose attached textures the program's samplers read.
+    pub(super) fn dirty_sampler_mask_for_fbo(&self, fbo_id: u32, pid: u32) -> u8 {
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return 0;
+        };
+        if fbo.fbo_dirty_mask == 0 {
+            return 0;
+        }
+        let Some(program) = self.programs.get(&pid) else {
+            return 0;
+        };
+        if program.vs_sampler_slots.is_empty() && program.fs_sampler_slots.is_empty() {
+            return 0;
+        }
+        let sources = SamplerSources {
+            textures: &self.textures,
+            samplers: &self.samplers,
+            bound_2d: &self.bound_textures,
+            bound_array: &self.bound_textures_array,
+            bound_3d: &self.bound_textures_3d,
+            bound_sampler: &self.bound_samplers,
+            nearest_mips: self.quality.bilinear_mipmaps,
+            webgl2: self.api == GlApi::WebGl2,
+        };
+        let mut mask = 0u8;
+        for (slots, targets, units) in [
+            (
+                &program.vs_sampler_slots,
+                &program.vs_sampler_targets,
+                &program.vs_sampler_units,
+            ),
+            (
+                &program.fs_sampler_slots,
+                &program.fs_sampler_targets,
+                &program.fs_sampler_units,
+            ),
+        ] {
+            for (index, &slot) in slots.iter().enumerate() {
+                let Some(&unit_value) = units.get(slot as usize) else {
+                    continue;
+                };
+                let unit = unit_value as usize;
+                if unit >= MAX_SAMPLERS {
+                    continue;
+                }
+                let target = targets.get(index).copied().unwrap_or(TextureTarget::Tex2D);
+                let texture_id = sources.binding(target, unit);
+                if texture_id != 0 {
+                    mask |= Self::dirty_attachment_mask_for_texture(fbo, texture_id);
+                    if mask == fbo.fbo_dirty_mask {
+                        return mask;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// Syncs the dirty attachments of every FBO whose textures this draw's stages sample.
+    #[inline(never)]
+    pub(super) fn sync_fbo_sampler_dependencies(&mut self, pid: u32) {
+        if self.dirty_fbos.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        while index < self.dirty_fbos.len() {
+            let fbo_id = self.dirty_fbos[index];
+            let mask = self.dirty_sampler_mask_for_fbo(fbo_id, pid);
+            if mask != 0 {
+                let before_len = self.dirty_fbos.len();
+                self.sync_fbo_mask(fbo_id, mask);
+                if self.dirty_fbos.len() == before_len {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub(super) fn draw_indices(
+        &mut self,
+        primitive: PrimitiveMode,
+        indices: &[u32],
+        base_instance: u32,
+        instance_count: u32,
+        sequential: bool,
+        dedup_key: Option<IndexSlice>,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let Some(pid) = self.current_program else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let (has_fs_branch, needs_ubo_sync, has_samplers) = {
+            let Some(program) = self.programs.get(&pid) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if !program.linked || program.compiled.is_none() {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            (
+                !program.fs_branch_slots.is_empty(),
+                program.slab.block_count() != 0
+                    && program.ubo_sync_generation != self.ubo_generation,
+                !program.fs_sampler_slots.is_empty() || !program.vs_sampler_slots.is_empty(),
+            )
+        };
+        let batched = instance_count > 1
+            && matches!(
+                primitive,
+                PrimitiveMode::Triangles | PrimitiveMode::Lines | PrimitiveMode::Points
+            );
+        let valid_len = match primitive {
+            PrimitiveMode::Triangles => (indices.len() / 3) * 3,
+            PrimitiveMode::Lines => (indices.len() / 2) * 2,
+            _ => indices.len(),
+        };
+        if batched && valid_len == 0 {
+            return;
+        }
+        // Trailing vertices that complete no primitive stay out of the shared batch.
+        let indices: &[u32] = if batched {
+            indices.get(..valid_len).unwrap_or(indices)
+        } else {
+            indices
+        };
+        let dedup_key = dedup_key.map(|key| IndexSlice {
+            end: key.start + indices.len(),
+            ..key
+        });
+        let dedup = if sequential {
+            None
+        } else {
+            self.build_dedup(indices, dedup_key)
+        };
+        let indices_gen = if sequential {
+            Some(0)
+        } else if matches!(dedup, Some(Dedup::Dense)) && self.dedup_cache_valid {
+            Some(u64::from(self.dedup_gen))
+        } else {
+            None
+        };
+        SYNC_UNIFORM_BLOCKS[usize::from(needs_ubo_sync)](self, pid);
+        // Constant uniform gates are specialized once per distinct value set, so the draw below
+        // runs the folded fragment stage without recompiling.
+        let fs_variant = SELECT_FS_VARIANT[usize::from(has_fs_branch)](self, pid);
+        let draw_fbo = self.bound_draw_fbo;
+        if !self.dirty_fbos.is_empty() && has_samplers {
+            self.sync_fbo_sampler_dependencies(pid);
+        }
+        self.refresh_draw_state();
+        let draw_height = if draw_fbo == 0 {
+            self.default_target.height
+        } else {
+            self.framebuffers
+                .get(&draw_fbo)
+                .map_or(0, |fbo| fbo.target.height)
+        };
+        let (varying_slots, uniform_gen, cache_stable) = {
+            let Some(program) = self.programs.get(&pid) else {
+                return;
+            };
+            let Some(compiled) = program.compiled.as_deref() else {
+                return;
+            };
+            let uniform_gen = program.uniform_gen;
+            (
+                compiled.total_varying_slots as usize,
+                uniform_gen,
+                program.clip_cache_gen == u64::MAX || program.clip_cache_gen == uniform_gen,
+            )
+        };
+        // A static draw's vertex output is reused verbatim when nothing it reads changed.
+        // A uniform change makes every cached entry for this program unreachable, so skip
+        // hashing and copying the stream while the draw's uniforms animate.
+        let want_cache_key = cache_stable && instance_count == 1;
+        let cache_key = CLIP_CACHE_KEY[usize::from(want_cache_key)](
+            self,
+            pid,
+            primitive,
+            indices,
+            base_instance,
+            instance_count,
+            varying_slots,
+            sequential,
+            indices_gen,
+        );
+        let mut cache_hit = false;
+        let mut cached_stream = None;
+        if let Some(key) = cache_key {
+            if let Some(index) = self.clip_cache.position(key) {
+                let entry = &self.clip_cache.entries[index];
+                debug_assert_eq!(entry.stride, CLIP_HEADER_FLOATS + varying_slots);
+                debug_assert_eq!(entry.indices.len(), indices.len());
+                let fast_raw = primitive != PrimitiveMode::Triangles
+                    || entry.stride < CLIP_HEADER_FLOATS
+                    || draw_height == 0
+                    || ((entry.clip.len() / entry.stride) % 3 == 0
+                        && !entry.frustum_reject
+                        && self.draw_state.cull_mode == CullMode::None
+                        && self.draw_state.viewport.w > 0
+                        && self.draw_state.viewport.h > 0);
+                if fast_raw {
+                    cached_stream = Some((index, CachedClipStream::Raw));
+                } else {
+                    let (index, stream, changed) =
+                        self.clip_cache
+                            .prepare_culled(index, &self.draw_state, draw_height);
+                    if changed {
+                        mirror_culled_scratch(
+                            &mut self.clip_verts,
+                            &self.clip_cache.entries[index],
+                            stream,
+                            varying_slots,
+                        );
+                    }
+                    cached_stream = Some((index, stream));
+                }
+                cache_hit = true;
+            }
+        }
+        #[cfg(test)]
+        if cache_hit {
+            self.clip_cache_hits += 1;
+        }
+        let Some(program) = self.programs.get(&pid) else {
+            return;
+        };
+        let Some(compiled) = program.compiled.as_deref() else {
+            return;
+        };
+        // Each stage reads its own slots, so a vertex and a fragment sampler on slot 0 stay
+        // separate bindings instead of overwriting one shared slot.
+        let sources = SamplerSources {
+            textures: &self.textures,
+            samplers: &self.samplers,
+            bound_2d: &self.bound_textures,
+            bound_array: &self.bound_textures_array,
+            bound_3d: &self.bound_textures_3d,
+            bound_sampler: &self.bound_samplers,
+            nearest_mips: self.quality.bilinear_mipmaps,
+            webgl2: self.api == GlApi::WebGl2,
+        };
+        let fs_samplers = if program.fs_sampler_slots.is_empty() {
+            None
+        } else {
+            Self::build_sampler_set(
+                &sources,
+                &program.fs_sampler_slots,
+                &program.fs_sampler_targets,
+                &program.fs_sampler_units,
+            )
+        };
+        let vs_samplers = if program.vs_sampler_slots.is_empty() {
+            None
+        } else {
+            Self::build_sampler_set(
+                &sources,
+                &program.vs_sampler_slots,
+                &program.vs_sampler_targets,
+                &program.vs_sampler_units,
+            )
+        };
+        let fs_sampler_set: &BoundSamplers<'_> = fs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
+        let vs_sampler_set: &BoundSamplers<'_> = vs_samplers.as_deref().unwrap_or(&NO_SAMPLERS);
+        let total_slots = vert_out::VARYING_BASE as usize + varying_slots;
+        let vao = self.vaos.get(&self.bound_vao).unwrap_or(&EMPTY_VAO);
+        let layout_key = AttributeLayoutKey {
+            program: pid,
+            link_gen: self.program_link_gen,
+            vao: self.bound_vao,
+            vao_layout_gen: vao.layout_gen,
+        };
+        let mut inst_attr_mask = 0u64;
+        if !cache_hit {
+            if self.attribute_layout_key == Some(layout_key) {
+                inst_attr_mask = self.attribute_inst_mask;
+            } else {
+                self.active_locs.clear();
+                // A `divisor > 0` attribute holds the same value for every vertex of one instance,
+                // so its slots fold once per instance instead of once per vertex lane.
+                for attrib in &compiled.attributes {
+                    let cols = attribute_columns(attrib.ty);
+                    let rows = attrib.ty.scalar_count().checked_div(cols).unwrap_or(0);
+                    let base_slot = attrib.location * 4;
+                    for col in 0..cols {
+                        let slot = base_slot + (col * rows) as u32;
+                        let location = attrib.location + col as u32;
+                        self.active_locs.push((location, slot));
+                        let per_instance = vao
+                            .attribs
+                            .get(location as usize)
+                            .is_some_and(|attrib| attrib.enabled && attrib.divisor > 0);
+                        if per_instance {
+                            let bit = slot as usize;
+                            let count = rows.min(MAX_ATTRIB_SLOTS.saturating_sub(bit));
+                            if count > 0 {
+                                let bits = if count >= 64 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << count) - 1
+                                };
+                                inst_attr_mask |= bits << bit;
+                            }
+                        }
+                    }
+                }
+                self.attribute_layout_key = Some(layout_key);
+                self.attribute_inst_mask = inst_attr_mask;
+            }
+            if self.vs_outputs.len() != total_slots {
+                self.vs_outputs.resize_with(total_slots, Lane16::zero);
+            }
+            // `init_draw` only fills registers the draw-level ops never write, so consecutive
+            // draws of one program with unchanged uniforms can reuse its register file.
+            let draw_key = (pid, program.uniform_gen);
+            if !program.vs_setup_stable || self.last_vs_draw != draw_key {
+                self.vs_vm
+                    .init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
+                self.last_vs_draw = draw_key;
+            }
+            // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan,
+            // and a stage the kernel declines leaves `None` so the batch runs the VM unchanged.
+            match program.vs_fast.as_ref() {
+                Some(kernel) => update_vs_plan(
+                    &mut self.vs_plan,
+                    &mut self.vs_scratch,
+                    kernel,
+                    &program.vs_uniforms,
+                    pid,
+                    program.uniform_gen,
+                    inst_attr_mask,
+                ),
+                None => self.vs_plan = None,
+            }
+        }
+        // Triangles, Lines and Points batch whole instances into one raster pass; connected
+        // primitives draw per instance so separate instances never join up.
+        let group_instances = if batched {
+            self.instanced_batch_verts()
+                .checked_div(valid_len)
+                .unwrap_or(1)
+                .max(1) as u32
+        } else {
+            1
+        };
+        let mut data_slices: [&[u8]; MAX_VERTEX_ATTRIBS] = [&[]; MAX_VERTEX_ATTRIBS];
+        let (vertex_count, instance_attrib_count) = if cache_hit {
+            (0, 0)
+        } else if self.resolved_attribs_key == Some(layout_key) {
+            if !Self::refresh_data_slices(&self.buffers, vao, &self.active_locs, &mut data_slices) {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            self.resolved_attribs_counts
+        } else {
+            let Some(counts) = Self::resolve_active_attribs(
+                &self.buffers,
+                vao,
+                &self.active_locs,
+                self.per_vertex_attribs.as_mut(),
+                self.per_instance_attribs.as_mut(),
+                &mut data_slices,
+            ) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            self.resolved_attribs_key = Some(layout_key);
+            self.resolved_attribs_counts = counts;
+            counts
+        };
+        let per_vertex = self.per_vertex_attribs.get(..vertex_count).unwrap_or(&[]);
+        let per_instance = self
+            .per_instance_attribs
+            .get(..instance_attrib_count)
+            .unwrap_or(&[]);
+        let inputs: &mut [Lane16; MAX_ATTRIB_SLOTS] = match self.attrib_inputs.as_mut().try_into() {
+            Ok(inputs) => inputs,
+            Err(_) => return,
+        };
+        if !cache_hit {
+            Self::splat_generic_attribs(per_vertex, inputs);
+            Self::splat_generic_attribs(per_instance, inputs);
+        }
+        // Cache entries store the raw pre-cull stream, so only uncached draws fuse culling.
+        let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none();
+        let (draw_program, draw_kernel) =
+            match fs_variant.and_then(|i| program.fs_spec_cache.get(i)) {
+                Some(variant) => (&*variant.program, variant.fast_kernel.as_deref()),
+                None => (compiled, program.fast_kernel.as_deref()),
+            };
+        let mut draw_oom = false;
+        let is_default = draw_fbo == 0;
+        let state = &self.draw_state;
+        if cache_hit {
+            // A clip-cache hit replays one static instance from the stored stream.
+            let target: &mut RenderTarget = if is_default {
+                &mut self.default_target
+            } else {
+                match self.framebuffers.get_mut(&draw_fbo) {
+                    Some(fbo) => &mut fbo.target,
+                    None => return,
+                }
+            };
+            let (vertices, stride) = match cached_stream {
+                Some((index, stream)) => match self.clip_cache.entries.get(index) {
+                    Some(entry) => {
+                        let vertices = match stream {
+                            CachedClipStream::Raw => entry.clip.as_slice(),
+                            CachedClipStream::Culled => {
+                                entry.culled.as_deref().unwrap_or(entry.clip.as_slice())
+                            }
+                        };
+                        (vertices, entry.stride)
+                    }
+                    None => (self.clip_verts.flat(), self.clip_verts.stride()),
+                },
+                None => (self.clip_verts.flat(), self.clip_verts.stride()),
+            };
+            self.rasterizer.draw_primitives_cached(
+                primitive,
+                vertices,
+                stride,
+                draw_program,
+                &program.fs_uniforms,
+                fs_sampler_set,
+                state,
+                target,
+                &mut self.fs_vm,
+                draw_kernel,
+            );
+            if self.rasterizer.last_draw_oom() {
+                draw_oom = true;
+            }
+            if is_default {
+                self.dirty = true;
+            }
+        } else {
+            let mut done = 0u32;
+            while done < instance_count {
+                let group = group_instances.min(instance_count - done);
+                let first_instance = base_instance.wrapping_add(done);
+                self.clip_verts.begin(varying_slots);
+                let cull = if fuse_cull {
+                    TriangleCull::for_draw(&state, draw_height, self.clip_verts.stride())
+                } else {
+                    TriangleCull::None
+                };
+                if dedup.is_some() {
+                    // Pack the deduped vertex list across instances so a 24-vertex mesh fills every
+                    // lane instead of shading 16 + 8 padded lanes once per instance.
+                    self.unique_verts.begin(varying_slots);
+                    let collect_outcodes = matches!(cull, TriangleCull::Test { .. });
+                    if collect_outcodes {
+                        let needed = (group as usize).saturating_mul(self.used_verts.len());
+                        if self.unique_outcodes.len() < needed {
+                            self.unique_outcodes.resize(needed, 0);
+                        }
+                    }
+                    let outcodes = if collect_outcodes {
+                        Some(self.unique_outcodes.as_mut_slice())
+                    } else {
+                        None
+                    };
+                    let batches = shade_packed_instances(
+                        &mut self.vs_vm,
+                        per_vertex,
+                        per_instance,
+                        &data_slices,
+                        &compiled.vs,
+                        &program.vs_uniforms,
+                        vs_sampler_set,
+                        self.vs_plan.as_mut().map(|cache| &mut cache.plan),
+                        &self.used_verts,
+                        first_instance,
+                        group,
+                        inputs,
+                        &mut self.vs_outputs,
+                        varying_slots,
+                        &mut self.unique_verts,
+                        TriangleCull::None,
+                        outcodes,
+                    );
+                    self.last_vertex_batches = self.last_vertex_batches.wrapping_add(batches);
+                    let unique_len = self.used_verts.len();
+                    let stride = self.unique_verts.stride();
+                    let precomputed = if collect_outcodes {
+                        Some(self.unique_outcodes.as_slice())
+                    } else {
+                        None
+                    };
+                    // Both dedup builders leave the per-index slot list in `dedup_remapped`.
+                    Self::expand_sparse_vertices(
+                        &mut self.clip_verts,
+                        &self.unique_verts,
+                        stride,
+                        unique_len,
+                        group as usize,
+                        &self.dedup_remapped,
+                        cull,
+                        precomputed,
+                    );
+                } else {
+                    let shade_cull = match cull {
+                        TriangleCull::Test { .. } => cull,
+                        _ => TriangleCull::None,
+                    };
+                    let batches = shade_packed_instances(
+                        &mut self.vs_vm,
+                        per_vertex,
+                        per_instance,
+                        &data_slices,
+                        &compiled.vs,
+                        &program.vs_uniforms,
+                        vs_sampler_set,
+                        self.vs_plan.as_mut().map(|cache| &mut cache.plan),
+                        indices,
+                        first_instance,
+                        group,
+                        inputs,
+                        &mut self.vs_outputs,
+                        varying_slots,
+                        &mut self.clip_verts,
+                        shade_cull,
+                        None,
+                    );
+                    self.last_vertex_batches = self.last_vertex_batches.wrapping_add(batches);
+                    if matches!(cull, TriangleCull::RejectAll) {
+                        self.clip_verts.clear();
+                    }
+                }
+                // Store the raw vertex output before `reject_triangle_verts` trims it, so a hit
+                // replays the same pre-cull stream the miss produced.
+                if let Some(key) = cache_key {
+                    store_clip_cache_entry(&self.clip_verts, &mut self.clip_cache, key, indices);
+                }
+                if primitive == PrimitiveMode::Triangles && !fuse_cull {
+                    // Rejecting here skips the clip, varying and bin work a culled triangle would
+                    // only pay for before the rasterizer dropped it anyway.
+                    Self::reject_triangle_verts(&mut self.clip_verts, &state, draw_height);
+                }
+                let target: &mut RenderTarget = if is_default {
+                    &mut self.default_target
+                } else {
+                    match self.framebuffers.get_mut(&draw_fbo) {
+                        Some(fbo) => &mut fbo.target,
+                        None => return,
+                    }
+                };
+                let (vertices, stride) = (self.clip_verts.flat(), self.clip_verts.stride());
+                self.rasterizer.draw_primitives_cached(
+                    primitive,
+                    vertices,
+                    stride,
+                    draw_program,
+                    &program.fs_uniforms,
+                    fs_sampler_set,
+                    state,
+                    target,
+                    &mut self.fs_vm,
+                    draw_kernel,
+                );
+                if self.rasterizer.last_draw_oom() {
+                    draw_oom = true;
+                }
+                if is_default {
+                    self.dirty = true;
+                }
+                done += group;
+            }
+        }
+        if draw_oom {
+            self.set_error(constants::OUT_OF_MEMORY);
+        }
+        if let Some(program) = self.programs.get_mut(&pid) {
+            program.clip_cache_gen = uniform_gen;
+        }
+        self.trim_draw_scratch(draw_oom);
+        self.mark_fbo_draw_dirty(draw_fbo);
+    }
+
+    /// Drops triangles that cannot produce a fragment, so no clip, varying or bin work is
+    /// spent on them. The tests mirror the rasterizer's, so the pixels are unchanged.
+    #[inline(never)]
+    pub(super) fn reject_triangle_verts(
+        clip_verts: &mut ClipVerts,
+        state: &DrawState,
+        height: u32,
+    ) {
+        let stride = clip_verts.stride();
+        reject_triangle_flat(clip_verts.flat_mut(), stride, state, height);
+    }
+
+    /// Replaces a rejected draw's rasterizer scratch with a fresh capped one.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn replace_rasterizer(&mut self) {
+        // `Rasterizer` exposes no capacity accessor, so rebuild it and restore its state.
+        let mut rasterizer = Self::boxed_rasterizer(self.max_memory_bytes);
+        rasterizer.set_vrs_2x2(self.quality.vrs_2x2);
+        self.rasterizer = rasterizer;
+    }
+
+    /// Releases oversized scratch after a one-off draw so it cannot pin memory between frames.
+    pub(super) fn trim_draw_scratch(&mut self, draw_oom: bool) {
+        if self.remap.capacity().saturating_mul(size_of::<u32>()) > MAX_RETAINED_SCRATCH_BYTES
+            || self.used_verts.capacity().saturating_mul(size_of::<u32>())
+                > MAX_RETAINED_SCRATCH_BYTES
+            || self
+                .dedup_remapped
+                .capacity()
+                .saturating_mul(size_of::<u32>())
+                > MAX_RETAINED_SCRATCH_BYTES
+        {
+            self.dedup_cache_valid = false;
+        }
+        trim_clip_verts(&mut self.clip_verts);
+        trim_clip_verts(&mut self.unique_verts);
+        trim_scratch(&mut self.remap);
+        trim_scratch(&mut self.remap_stamp);
+        trim_scratch(&mut self.used_verts);
+        trim_scratch(&mut self.dedup_keys);
+        trim_scratch(&mut self.dedup_vals);
+        trim_scratch(&mut self.dedup_stamp);
+        trim_scratch(&mut self.dedup_remapped);
+        trim_scratch(&mut self.dedup_cached_indices);
+        if draw_oom {
+            self.replace_rasterizer();
+        }
+    }
+}

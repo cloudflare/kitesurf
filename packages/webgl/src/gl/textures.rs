@@ -1,0 +1,1629 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Texture and sampler objects, uploads, copies, and mipmaps.
+
+use super::prelude::*;
+
+impl GlContext {
+    pub(super) fn active_unit_index(&self) -> usize {
+        (self.active_texture.saturating_sub(constants::TEXTURE0) as usize).min(MAX_SAMPLERS - 1)
+    }
+
+    pub(super) fn bound_texture_id(&self) -> u32 {
+        self.bound_texture_for(constants::TEXTURE_2D)
+    }
+
+    /// Texture bound to `target_gl` on the active unit; array and 3D targets keep own slots.
+    pub(super) fn bound_texture_for(&self, target_gl: u32) -> u32 {
+        let unit = self.active_unit_index();
+        match target_gl {
+            constants::TEXTURE_2D_ARRAY => self.bound_textures_array[unit],
+            constants::TEXTURE_3D => self.bound_textures_3d[unit],
+            _ => self.bound_textures[unit],
+        }
+    }
+
+    /// Binding a draw's sampler target selects; cube shares the 2D slot per unit.
+    pub(super) fn sampler_binding(&self, target: TextureTarget, unit: usize) -> u32 {
+        match target {
+            TextureTarget::Tex2DArray => self.bound_textures_array[unit],
+            TextureTarget::Tex3D => self.bound_textures_3d[unit],
+            TextureTarget::Tex2D | TextureTarget::CubeMap => self.bound_textures[unit],
+        }
+    }
+
+    /// Texture bound to `target` on the active unit, or `0` when the slot holds another kind.
+    pub(super) fn texture_binding(&self, target: TextureTarget) -> u32 {
+        let id = self.sampler_binding(target, self.active_unit_index());
+        if id != 0 && self.textures.get(&id).is_some_and(|t| t.target == target) {
+            id
+        } else {
+            0
+        }
+    }
+
+    /// True for the four texture targets WebGL 2 binds with `glBindTexture`.
+    pub(super) fn is_texture_target(target_gl: u32) -> bool {
+        matches!(
+            target_gl,
+            constants::TEXTURE_2D
+                | constants::TEXTURE_CUBE_MAP
+                | constants::TEXTURE_2D_ARRAY
+                | constants::TEXTURE_3D
+        )
+    }
+
+    pub fn create_texture(&mut self) -> u32 {
+        let bytes = size_of::<Texture>() + TEXTURE_ZERO_ENTRY_BYTES;
+        if self.object_limit_reached() || !self.reserve_entry(bytes) {
+            return 0;
+        }
+        let id = self.alloc_id();
+        self.textures.insert(id, Texture::new(TextureTarget::Tex2D));
+        self.texture_zero_levels.insert(id, 0u64);
+        id
+    }
+
+    pub fn delete_texture(&mut self, id: u32) {
+        // Flush dirty FBO planes into the texture before it disappears.
+        let affected: Vec<u32> = self
+            .framebuffers
+            .keys()
+            .copied()
+            .filter(|fbo_id| self.fbo_uses_texture(*fbo_id, id))
+            .collect();
+        for &fbo_id in &affected {
+            self.sync_framebuffer(fbo_id);
+        }
+        let removed = self.textures.remove(&id).map_or(0, |t| texture_bytes(&t));
+        let zero_entry = if self.texture_zero_levels.remove(&id).is_some() {
+            TEXTURE_ZERO_ENTRY_BYTES
+        } else {
+            0
+        };
+        self.adjust_memory(removed.saturating_add(zero_entry), 0);
+        for slot in &mut self.bound_textures {
+            if *slot == id {
+                *slot = 0;
+            }
+        }
+        for slot in &mut self.bound_textures_array {
+            if *slot == id {
+                *slot = 0;
+            }
+        }
+        for slot in &mut self.bound_textures_3d {
+            if *slot == id {
+                *slot = 0;
+            }
+        }
+        for fbo in self.framebuffers.values_mut() {
+            for att in &mut fbo.colors {
+                if matches!(att, Some(Attachment::Texture { id: t, .. }) if *t == id) {
+                    *att = None;
+                }
+            }
+            if matches!(fbo.depth, Some(Attachment::Texture { id: t, .. }) if t == id) {
+                fbo.depth = None;
+            }
+            if matches!(fbo.stencil, Some(Attachment::Texture { id: t, .. }) if t == id) {
+                fbo.stencil = None;
+            }
+        }
+        for fbo_id in affected {
+            self.refresh_after_attachment_change(fbo_id);
+        }
+    }
+
+    pub fn active_texture(&mut self, unit_gl: u32) {
+        if !(constants::TEXTURE0..constants::TEXTURE0 + MAX_SAMPLERS as u32).contains(&unit_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        self.active_texture = unit_gl;
+    }
+
+    pub fn bind_texture(&mut self, target_gl: u32, id: u32) {
+        if !Self::is_texture_target(target_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if id != 0 && !self.textures.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let unit = self.active_unit_index();
+        match target_gl {
+            constants::TEXTURE_2D_ARRAY => self.bound_textures_array[unit] = id,
+            constants::TEXTURE_3D => self.bound_textures_3d[unit] = id,
+            _ => self.bound_textures[unit] = id,
+        }
+        if id != 0 {
+            let expected = Self::texture_target_of(target_gl);
+            if let Some(texture) = self.textures.get_mut(&id) {
+                if texture.mip_count() == 0 {
+                    texture.target = expected;
+                }
+            }
+        }
+    }
+
+    /// `TextureTarget` a bind target selects.
+    pub(super) fn texture_target_of(target_gl: u32) -> TextureTarget {
+        match target_gl {
+            constants::TEXTURE_CUBE_MAP => TextureTarget::CubeMap,
+            constants::TEXTURE_2D_ARRAY => TextureTarget::Tex2DArray,
+            constants::TEXTURE_3D => TextureTarget::Tex3D,
+            _ => TextureTarget::Tex2D,
+        }
+    }
+
+    pub fn tex_parameteri(&mut self, target_gl: u32, pname: u32, param: i32) {
+        if !Self::is_texture_target(target_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        // `TEXTURE_WRAP_R` only exists on the volumetric and array targets.
+        if pname == constants::TEXTURE_WRAP_R
+            && !matches!(
+                target_gl,
+                constants::TEXTURE_3D | constants::TEXTURE_2D_ARRAY
+            )
+        {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let id = self.bound_texture_for(target_gl);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let result = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            apply_sampler_param(&mut tex.sampler, pname, param)
+        };
+        if let Err(code) = result {
+            self.set_error(code);
+        }
+    }
+
+    /// `glTexParameterf`; float LOD and anisotropy parameters keep their fractional value.
+    pub fn tex_parameterf(&mut self, target_gl: u32, pname: u32, param: f32) {
+        if matches!(
+            pname,
+            constants::TEXTURE_MIN_LOD
+                | constants::TEXTURE_MAX_LOD
+                | constants::TEXTURE_MAX_ANISOTROPY_EXT
+        ) {
+            if !Self::is_texture_target(target_gl) {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+            let id = self.bound_texture_for(target_gl);
+            if id == 0 {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            let Some(tex) = self.textures.get_mut(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            let result = match pname {
+                constants::TEXTURE_MIN_LOD => {
+                    tex.sampler.min_lod = param;
+                    Ok(())
+                }
+                constants::TEXTURE_MAX_LOD => {
+                    tex.sampler.max_lod = param;
+                    Ok(())
+                }
+                _ => set_max_anisotropy(&mut tex.sampler, param),
+            };
+            if let Err(code) = result {
+                self.set_error(code);
+            }
+            return;
+        }
+        self.tex_parameteri(target_gl, pname, param as i32);
+    }
+
+    pub fn pixel_storei(&mut self, pname: u32, param: i32) {
+        match pname {
+            constants::UNPACK_ALIGNMENT | constants::PACK_ALIGNMENT => {
+                if !matches!(param, 1 | 2 | 4 | 8) {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                if pname == constants::UNPACK_ALIGNMENT {
+                    self.unpack.alignment = param as usize;
+                } else {
+                    self.pack_alignment = param as usize;
+                }
+            }
+            constants::UNPACK_ROW_LENGTH => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.unpack.row_length = param as usize;
+            }
+            constants::UNPACK_SKIP_PIXELS => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.unpack.skip_pixels = param as usize;
+            }
+            constants::UNPACK_SKIP_ROWS => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.unpack.skip_rows = param as usize;
+            }
+            constants::UNPACK_IMAGE_HEIGHT => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.unpack.image_height = param as u32;
+            }
+            constants::UNPACK_SKIP_IMAGES => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.unpack.skip_images = param as u32;
+            }
+            constants::PACK_ROW_LENGTH => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.pack_row_length = param as usize;
+            }
+            constants::PACK_SKIP_PIXELS => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.pack_skip_pixels = param as usize;
+            }
+            constants::PACK_SKIP_ROWS => {
+                if param < 0 {
+                    self.set_error(constants::INVALID_VALUE);
+                    return;
+                }
+                self.pack_skip_rows = param as usize;
+            }
+            constants::UNPACK_FLIP_Y_WEBGL => self.unpack.flip_y = param != 0,
+            constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL => {
+                self.unpack.premultiply_alpha = param != 0;
+            }
+            constants::UNPACK_COLORSPACE_CONVERSION_WEBGL => {}
+            _ => self.set_error(constants::INVALID_ENUM),
+        }
+    }
+
+    pub(super) fn resolve_face(&self, target_gl: u32) -> Option<(usize, TextureTarget)> {
+        match target_gl {
+            constants::TEXTURE_2D => Some((0, TextureTarget::Tex2D)),
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X..=constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
+                let face = (target_gl - constants::TEXTURE_CUBE_MAP_POSITIVE_X) as usize;
+                Some((face, TextureTarget::CubeMap))
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub fn tex_image_2d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        data: Option<&[u8]>,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some((face, expected)) = self.resolve_face(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let id = self.bound_texture_id();
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        {
+            let Some(tex) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if tex.target != expected {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
+        // Flush pending draws into this texture before its level is replaced.
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        let Some(tex) = self.textures.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let fmt = internal_tex_format(internal_fmt, format);
+        let dtype = match TexDataType::from_gl(ty) {
+            Some(dtype) => dtype,
+            // Depth uploads allocate float storage; their texels arrive via `upload_depth_f32`.
+            None if fmt.is_depth()
+                && matches!(ty, constants::UNSIGNED_SHORT | constants::UNSIGNED_INT) =>
+            {
+                TexDataType::Float
+            }
+            None => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        // `balanced` trades a giant upload for a smaller one under pressure instead of
+        // failing; the box-downsampled buffer replaces `data` and its dimensions.
+        let downscaled = self.pressure_downscale(
+            width as u32,
+            height as u32,
+            level,
+            format,
+            ty,
+            fmt,
+            dtype,
+            data,
+        );
+        let (upload_w, upload_h, data) = match &downscaled {
+            Some((dw, dh, bytes)) => (*dw, *dh, Some(bytes.as_slice())),
+            None => (width as u32, height as u32, data),
+        };
+        // Pre-check the exact stored byte delta so an oversized upload never allocates. The
+        // decoder packs narrow formats, so the budget charges the real packed size.
+        let old = tex.level_bytes(face, level as usize);
+        let old_total = tex.byte_size();
+        let new = Texture::estimate_stored_bytes(upload_w, upload_h, 1, fmt, format, dtype);
+        if !self.fits_after_eviction(old, new, None) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let unpack = self.unpack;
+        // The client `format` owns the channel count, so a `RED` upload expands alpha to one.
+        let uploaded = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.upload_2d_src(
+                face,
+                level as usize,
+                upload_w,
+                upload_h,
+                fmt,
+                format,
+                dtype,
+                data,
+                unpack,
+            )
+        };
+        if let Err(code) = uploaded {
+            self.set_error(code);
+            return;
+        }
+        // Repack large opaque diffuse levels after the upload so the retained-byte delta
+        // charges the 2 B/texel copy, not the pre-pack estimate.
+        if self.quality.rgb565_diffuse {
+            if let Some(tex) = self.textures.get_mut(&id) {
+                tex.pack_rgb565_diffuse();
+            }
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old_total, new_total);
+        if data.is_some() {
+            self.set_texture_level_zero(id, level as usize, false);
+        } else if expected == TextureTarget::Tex2D {
+            self.set_texture_level_zero(id, level as usize, true);
+        }
+        // A redefined level replaces any attached FBO's shadow, so rebuild from the texture.
+        self.refresh_framebuffers_using_texture_image(id, face, level as usize, usize::MAX);
+    }
+
+    /// Box-downsamples a large plain RGBA8 upload while texture memory is over
+    /// `quality.pressure_downscale_bytes`, until `max(w, h) <= 512`. Returns the new
+    /// dimensions and buffer, or `None` when no downscale is warranted.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pressure_downscale(
+        &self,
+        width: u32,
+        height: u32,
+        level: i32,
+        format: u32,
+        ty: u32,
+        fmt: TexFormat,
+        dtype: TexDataType,
+        data: Option<&[u8]>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let limit = self.quality.pressure_downscale_bytes;
+        if limit == 0 || level != 0 || (width <= 512 && height <= 512) {
+            return None;
+        }
+        if format != constants::RGBA || ty != constants::UNSIGNED_BYTE {
+            return None;
+        }
+        let unpack = self.unpack;
+        if unpack.row_length != 0 || unpack.skip_pixels != 0 || unpack.skip_rows != 0 {
+            return None;
+        }
+        let src = data?;
+        let needed = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || src.len() < needed {
+            return None;
+        }
+        let est = Texture::estimate_stored_bytes(width, height, 1, fmt, format, dtype);
+        if self.memory_used_bytes().saturating_add(est) <= limit {
+            return None;
+        }
+        Some(box_downsample_rgba(width, height, src))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_2d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        data: &[u8],
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || x < 0 || y < 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some((face, expected)) = self.resolve_face(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let id = self.bound_texture_id();
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some(dtype) = TexDataType::from_gl(ty) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let Some(target) = self.textures.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        if target.target != expected {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // The decoded sub-image is transient; charge the decoder's real 16 B/texel rate.
+        let internal = target
+            .level_format(face, level as usize)
+            .unwrap_or(TexFormat::Rgba8);
+        let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
+        let transient = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(per_texel);
+        if transient > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        // Flush dirty shadow planes first so the sub-image is not reverted by a later upload.
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
+        // before it allocates and charge the retained delta after it lands.
+        let (old_total, extra) = {
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(face, level as usize),
+            )
+        };
+        if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let unpack = self.unpack;
+        let level_index = level as usize;
+        let width_u = width as u32;
+        let height_u = height as u32;
+        let row_bytes = (width as usize).saturating_mul(4);
+        let needed = row_bytes.saturating_mul(height as usize);
+        let plain_rgba8 = x == 0
+            && y == 0
+            && format == constants::RGBA
+            && dtype == TexDataType::UnsignedByte
+            && !unpack.premultiply_alpha
+            && unpack.row_length == 0
+            && unpack.skip_pixels == 0
+            && unpack.skip_rows == 0
+            && row_bytes % unpack.alignment.max(1) == 0
+            && data.len() >= needed;
+        let level_replaceable = plain_rgba8
+            && self.textures.get(&id).is_some_and(|tex| {
+                tex.level_dims(face, level_index) == Some((width_u, height_u))
+                    && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
+                    && !tex.is_float
+                    && tex.level_bytes(face, level_index)
+                        == (width_u as usize)
+                            .saturating_mul(height_u as usize)
+                            .saturating_mul(4)
+            });
+        let replace_storage = level_replaceable
+            && !unpack.flip_y
+            && !self.texture_is_immutable(id)
+            && self.textures.get(&id).is_some_and(|tex| {
+                tex.target == TextureTarget::Tex2D
+                    && face == 0
+                    && level_index == 0
+                    && tex.mip_count() == 1
+            });
+        let written = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            if replace_storage {
+                tex.set_from_rgba8(width_u, height_u, data[..needed].to_vec());
+                Ok(())
+            } else if level_replaceable && unpack.flip_y {
+                tex.upload_2d_flipped(face, level_index, width_u, height_u, &data[..needed]);
+                Ok(())
+            } else {
+                // `sub_image_2d_src` fails only before its first write, so a rejected update
+                // leaves the texture untouched and the old copy-then-swap rollback is unneeded.
+                tex.sub_image_2d_src(
+                    face,
+                    level_index,
+                    x as u32,
+                    y as u32,
+                    width_u,
+                    height_u,
+                    format,
+                    dtype,
+                    data,
+                    unpack,
+                )
+            }
+        };
+        if let Err(code) = written {
+            self.set_error(code);
+            return;
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old_total, new_total);
+        self.set_texture_level_zero(id, level as usize, false);
+        // Re-hydrate attached FBO shadows from the patched texture so a partial draw keeps it.
+        self.refresh_framebuffers_using_texture_image(id, face, level as usize, usize::MAX);
+    }
+
+    pub fn tex_storage_2d(
+        &mut self,
+        target_gl: u32,
+        levels: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if levels <= 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let expected = match target_gl {
+            constants::TEXTURE_2D => TextureTarget::Tex2D,
+            constants::TEXTURE_CUBE_MAP => TextureTarget::CubeMap,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        // Validate the level count before any loop over it, so a huge value cannot spin.
+        let (width, height) = (width as u32, height as u32);
+        let max_levels = max_mip_levels(width.max(height));
+        if levels as usize > MAX_TEXTURE_MIP_LEVELS || levels as usize > max_levels {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let id = self.bound_texture_id();
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        {
+            let Some(tex) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if tex.target != expected {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
+        // Flush pending draws into this texture before its storage is reallocated.
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        let Some(tex) = self.textures.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let fmt = internal_tex_format(internal_fmt, constants::RGBA);
+        let faces = match expected {
+            TextureTarget::CubeMap => 6usize,
+            TextureTarget::Tex2D | TextureTarget::Tex2DArray | TextureTarget::Tex3D => 1usize,
+        };
+        // Sum the exact packed per-level allocation for every face before touching the texture.
+        let mut new = 0usize;
+        let (mut w, mut h) = (width, height);
+        for _ in 0..levels {
+            new = new.saturating_add(Texture::estimate_storage_level_bytes(w, h, 1, fmt));
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        new = new.saturating_mul(faces);
+        let old = tex.byte_size();
+        if !self.fits_after_eviction(old, new, None) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let allocated = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.allocate_storage_fmt(levels as u32, width, height, fmt)
+        };
+        if let Err(code) = allocated {
+            self.set_error(code);
+            return;
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old, new_total);
+        self.set_texture_zero_levels(id, levels as usize, true);
+        self.mark_texture_immutable(id);
+        // Rebuild any FBO attached to the reallocated texture from its new levels.
+        self.refresh_framebuffers_using_texture(id);
+    }
+
+    /// Bytes one volume of `width x height x depth` texels needs at `bytes_per_texel`.
+    pub(super) fn volume_bytes(
+        width: u32,
+        height: u32,
+        depth: u32,
+        bytes_per_texel: usize,
+    ) -> usize {
+        (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(depth as usize)
+            .saturating_mul(bytes_per_texel)
+    }
+
+    /// Resolves a 3D/2D-array upload target and its bound texture, or sets the GL error.
+    pub(super) fn volume_target(&mut self, target_gl: u32) -> Option<u32> {
+        let expected = match target_gl {
+            constants::TEXTURE_3D => TextureTarget::Tex3D,
+            constants::TEXTURE_2D_ARRAY => TextureTarget::Tex2DArray,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return None;
+            }
+        };
+        let id = self.bound_texture_for(target_gl);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        match self.textures.get(&id) {
+            Some(tex) if tex.target == expected => Some(id),
+            _ => {
+                self.set_error(constants::INVALID_OPERATION);
+                None
+            }
+        }
+    }
+
+    /// `glTexImage3D` for `TEXTURE_3D` and `TEXTURE_2D_ARRAY`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_image_3d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        data: Option<&[u8]>,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || width < 0 || height < 0 || depth < 1 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
+        // A 2D array caps its layer count; a 3D texture is bounded by `MAX_TEXTURE_DIM`.
+        let is_array = self
+            .textures
+            .get(&id)
+            .is_some_and(|t| t.target == TextureTarget::Tex2DArray);
+        if is_array && depth as u32 > MAX_ARRAY_TEXTURE_LAYERS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let fmt = internal_tex_format(internal_fmt, format);
+        let dtype = match TexDataType::from_gl(ty) {
+            Some(dtype) => dtype,
+            None if fmt.is_depth()
+                && matches!(ty, constants::UNSIGNED_SHORT | constants::UNSIGNED_INT) =>
+            {
+                TexDataType::Float
+            }
+            None => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        let (w, h, d) = (width as u32, height as u32, depth as u32);
+        let Some(tex) = self.textures.get(&id) else {
+            return;
+        };
+        let old = tex.level_bytes(0, level as usize);
+        let old_total = tex.byte_size();
+        // Charge the packed stored size, which is 4 B/texel for depth and narrow formats.
+        let new = Texture::estimate_stored_bytes(w, h, d, fmt, format, dtype);
+        if !self.fits_after_eviction(old, new, None) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        let unpack = self.unpack;
+        let uploaded = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.upload_3d(level as usize, w, h, d, fmt, format, dtype, data, unpack)
+        };
+        if let Err(code) = uploaded {
+            self.set_error(code);
+            return;
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old_total, new_total);
+        self.set_texture_level_zero(id, level as usize, data.is_none());
+        self.refresh_framebuffers_using_texture_image(id, 0, level as usize, usize::MAX);
+    }
+
+    /// `glTexSubImage3D` for `TEXTURE_3D` and `TEXTURE_2D_ARRAY`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        data: &[u8],
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 1 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
+        let Some(dtype) = TexDataType::from_gl(ty) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let Some(tex) = self.textures.get(&id) else {
+            return;
+        };
+        let internal = tex
+            .level_format(0, level as usize)
+            .unwrap_or(TexFormat::Rgba8);
+        let per_texel = Texture::storage_bytes_per_texel(internal, format, dtype);
+        let transient = Self::volume_bytes(width as u32, height as u32, depth as u32, per_texel);
+        if transient > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
+        // before it allocates and charge the retained delta after it lands.
+        let (old_total, extra) = {
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(0, level as usize),
+            )
+        };
+        if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let unpack = self.unpack;
+        let written = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.sub_image_3d(
+                level as usize,
+                x as u32,
+                y as u32,
+                z as u32,
+                width as u32,
+                height as u32,
+                depth as u32,
+                format,
+                dtype,
+                data,
+                unpack,
+            )
+        };
+        if let Err(code) = written {
+            self.set_error(code);
+            return;
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old_total, new_total);
+        self.set_texture_level_zero(id, level as usize, false);
+        self.refresh_framebuffers_using_texture_image(id, 0, level as usize, usize::MAX);
+    }
+
+    /// `glTexStorage3D` for `TEXTURE_3D` and `TEXTURE_2D_ARRAY`.
+    pub fn tex_storage_3d(
+        &mut self,
+        target_gl: u32,
+        levels: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if levels <= 0 || width < 0 || height < 0 || depth < 1 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let (w, h, d) = (width as u32, height as u32, depth as u32);
+        let is_array = target_gl == constants::TEXTURE_2D_ARRAY;
+        // A 2D array's layer count is not a mip dimension and is capped at 256 layers.
+        if is_array && d > MAX_ARRAY_TEXTURE_LAYERS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let max_levels = if is_array {
+            max_mip_levels(w.max(h))
+        } else {
+            max_mip_levels(w.max(h).max(d))
+        };
+        if levels as usize > MAX_TEXTURE_MIP_LEVELS || levels as usize > max_levels {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
+        let fmt = internal_tex_format(internal_fmt, constants::RGBA);
+        let Some(tex) = self.textures.get(&id) else {
+            return;
+        };
+        let mut new = 0usize;
+        let (mut lw, mut lh, mut ld) = (w, h, d);
+        for _ in 0..levels {
+            new = new.saturating_add(Texture::estimate_storage_level_bytes(lw, lh, ld, fmt));
+            lw = (lw / 2).max(1);
+            lh = (lh / 2).max(1);
+            // Only a 3D texture halves depth; an array keeps every layer at every level.
+            if !is_array {
+                ld = (ld / 2).max(1);
+            }
+        }
+        let old = tex.byte_size();
+        let used = self.memory_used_bytes();
+        if used.saturating_sub(old).saturating_add(new) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        let allocated = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.storage_3d(levels as u32, fmt, w, h, d)
+        };
+        if let Err(code) = allocated {
+            self.set_error(code);
+            return;
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old, new_total);
+        self.set_texture_zero_levels(id, levels as usize, true);
+        self.mark_texture_immutable(id);
+        self.refresh_framebuffers_using_texture(id);
+    }
+
+    /// `glCopyTexSubImage3D`: copies a read-framebuffer rectangle into one layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tex_sub_image_3d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || xoffset < 0 || yoffset < 0 || zoffset < 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(id) = self.volume_target(target_gl) else {
+            return;
+        };
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        let read_id = self.bound_read_fbo;
+        let Some(read_plane) = self.require_read_plane(read_id) else {
+            return;
+        };
+        // The decoder allocates 8 B/texel for RGBA16F and 16 B/texel for float/integer levels.
+        let per_texel = self
+            .textures
+            .get(&id)
+            .and_then(|t| t.level_format(0, level as usize))
+            .map_or(4, |fmt| match fmt {
+                TexFormat::Rgba16F => 8,
+                f if f.is_float() || f.is_integer() => 16,
+                _ => 4,
+            });
+        if Self::volume_bytes(width as u32, height as u32, 1, per_texel) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
+        // before it allocates and charge the retained delta after it lands.
+        let (old_total, extra) = {
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(0, level as usize),
+            )
+        };
+        if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let read_id = self.bound_read_fbo;
+        // `read_attachment_*` needs the evicted read target back before it reads pixels.
+        self.ensure_fbo_hydrated(read_id);
+        self.sync_framebuffer(read_id);
+        let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        let written = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            tex.sub_image_3d(
+                level as usize,
+                xoffset as u32,
+                yoffset as u32,
+                zoffset as u32,
+                width as u32,
+                height as u32,
+                1,
+                constants::RGBA,
+                TexDataType::UnsignedByte,
+                &bytes,
+                UnpackParams::default(),
+            )
+        };
+        match written {
+            Ok(()) => {
+                let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+                self.adjust_memory(old_total, new_total);
+                self.set_texture_level_zero(id, level as usize, false);
+                self.refresh_framebuffers_using_texture_image(
+                    id,
+                    0,
+                    level as usize,
+                    zoffset as usize,
+                );
+            }
+            Err(code) => self.set_error(code),
+        }
+    }
+
+    pub fn generate_mipmap(&mut self, target_gl: u32) {
+        if self.lost() {
+            return;
+        }
+        if !Self::is_texture_target(target_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let id = self.bound_texture_for(target_gl);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // Flush pending draws into level 0 before deriving the mip chain from it.
+        self.sync_texture_attachments(id);
+        let Some(tex) = self.textures.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let (base_width, base_height) = tex.base_dims();
+        // ES 3.0 §3.8.9: the level-base array must be specified, so a missing or empty
+        // level 0 is INVALID_OPERATION instead of an empty chain.
+        if base_width == 0 || base_height == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let is_2d_or_cube = matches!(tex.target, TextureTarget::Tex2D | TextureTarget::CubeMap);
+        // WebGL 1 rejects mip generation for a non-power-of-two texture.
+        if self.api == GlApi::WebGl1
+            && is_2d_or_cube
+            && !(base_width.is_power_of_two() && base_height.is_power_of_two())
+        {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let faces = match tex.target {
+            TextureTarget::CubeMap => 6usize,
+            TextureTarget::Tex2D | TextureTarget::Tex2DArray | TextureTarget::Tex3D => 1usize,
+        };
+        let base: usize = (0..faces).map(|face| tex.level_bytes(face, 0)).sum();
+        let old_total = tex.byte_size();
+        let old_sublevels = old_total.saturating_sub(base);
+        let delta = tex.estimate_mipmap_delta_bytes();
+        if !self.fits_after_eviction(old_sublevels, delta, None) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let Some(tex) = self.textures.get_mut(&id) else {
+            return;
+        };
+        tex.generate_mipmaps();
+        if self.quality.rgb565_diffuse {
+            tex.pack_rgb565_diffuse();
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old_total, new_total);
+        let zero0 = self.texture_level_is_zero(id, 0);
+        let levels = self.textures.get(&id).map_or(0, Texture::mip_count);
+        self.set_texture_zero_levels(id, levels, zero0);
+    }
+
+    /// Reads the bound read framebuffer's read buffer as tightly packed RGBA8.
+    /// Backing rect covering a logical read rect, rounded outward so no sample is lost.
+    pub(super) fn backing_read(&self, x: i32, y: i32, width: i32, height: i32) -> BackingRead {
+        let logical = [x, y, width, height];
+        if !self.display_capped() {
+            return BackingRead {
+                logical,
+                backing: logical,
+            };
+        }
+        let (lw, lh) = (self.logical_width, self.logical_height);
+        let (bw, bh) = (self.default_target.width, self.default_target.height);
+        let x0 = Self::to_backing(x, lw, bw);
+        let y0 = Self::to_backing(y, lh, bh);
+        let x1 = Self::to_backing_ceil(x.saturating_add(width), lw, bw);
+        let y1 = Self::to_backing_ceil(y.saturating_add(height), lh, bh);
+        BackingRead {
+            logical,
+            backing: [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)],
+        }
+    }
+
+    /// Maps one logical coordinate onto its backing pixel, rounded up.
+    pub(super) fn to_backing_ceil(value: i32, logical: u32, backing: u32) -> i32 {
+        if logical == 0 {
+            return 0;
+        }
+        let scaled = i64::from(value) * i64::from(backing);
+        (-((-scaled).div_euclid(i64::from(logical)))) as i32
+    }
+
+    /// Nearest-samples a covering backing read into the requested logical texels.
+    pub(super) fn resample_backing_texels<T: Copy + Default>(
+        &self,
+        src: &[T],
+        read: BackingRead,
+        texel: usize,
+    ) -> Vec<T> {
+        let BackingRead { logical, backing } = read;
+        let (x, y, width, height) = (logical[0], logical[1], logical[2], logical[3]);
+        let (cols, rows) = (backing[2].max(0) as usize, backing[3].max(0) as usize);
+        let (out_cols, out_rows) = (width.max(0) as usize, height.max(0) as usize);
+        let mut out = vec![T::default(); out_cols * out_rows * texel];
+        if cols == 0 || rows == 0 || texel == 0 {
+            return out;
+        }
+        let (lw, lh) = (self.logical_width, self.logical_height);
+        let (bw, bh) = (self.default_target.width, self.default_target.height);
+        for row in 0..out_rows {
+            let sy = Self::to_backing(y.saturating_add(row as i32), lh, bh) - backing[1];
+            if !(0..rows as i32).contains(&sy) {
+                continue;
+            }
+            for col in 0..out_cols {
+                let sx = Self::to_backing(x.saturating_add(col as i32), lw, bw) - backing[0];
+                if !(0..cols as i32).contains(&sx) {
+                    continue;
+                }
+                let from = (sy as usize * cols + sx as usize) * texel;
+                let to = (row * out_cols + col) * texel;
+                if let (Some(sample), Some(slot)) =
+                    (src.get(from..from + texel), out.get_mut(to..to + texel))
+                {
+                    slot.copy_from_slice(sample);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn read_attachment_rgba8(
+        &self,
+        fbo_id: u32,
+        plane: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Vec<u8> {
+        if fbo_id == 0 {
+            if !self.display_capped() {
+                return self
+                    .default_target
+                    .read_pixels_rgba8_aligned(plane, x, y, width, height, 4);
+            }
+            let read = self.backing_read(x, y, width, height);
+            let [bx, by, bw, bh] = read.backing;
+            let src = self
+                .default_target
+                .read_pixels_rgba8_aligned(plane, bx, by, bw, bh, 4);
+            self.resample_backing_texels(&src, read, 4)
+        } else {
+            self.framebuffers.get(&fbo_id).map_or_else(Vec::new, |fbo| {
+                fbo.target
+                    .read_pixels_rgba8_aligned(plane, x, y, width, height, 4)
+            })
+        }
+    }
+
+    /// Reads the bound read framebuffer's read buffer as raw RGBA f32.
+    pub(super) fn read_attachment_rgba32f(
+        &self,
+        fbo_id: u32,
+        plane: usize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Vec<f32> {
+        if fbo_id == 0 {
+            if !self.display_capped() {
+                return self
+                    .default_target
+                    .read_pixels_rgba32f(plane, x, y, width, height, 4);
+            }
+            let read = self.backing_read(x, y, width, height);
+            let [bx, by, bw, bh] = read.backing;
+            let src = self
+                .default_target
+                .read_pixels_rgba32f(plane, bx, by, bw, bh, 4);
+            self.resample_backing_texels(&src, read, 4)
+        } else {
+            self.framebuffers.get(&fbo_id).map_or_else(Vec::new, |fbo| {
+                fbo.target
+                    .read_pixels_rgba32f(plane, x, y, width, height, 4)
+            })
+        }
+    }
+
+    /// `glCopyTexImage2D`: reads the read framebuffer into a texture level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tex_image_2d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if width as u32 > MAX_TEXTURE_DIM || height as u32 > MAX_TEXTURE_DIM {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some((face, expected)) = self.resolve_face(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let id = self.bound_texture_id();
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        {
+            let Some(tex) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if tex.target != expected {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
+        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        let read_id = self.bound_read_fbo;
+        let Some(read_plane) = self.require_read_plane(read_id) else {
+            return;
+        };
+        // Flush pending draws into this texture before its level is replaced.
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        let Some(tex) = self.textures.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let fmt = internal_tex_format(internal_fmt, constants::RGBA);
+        let is_float = fmt.is_float();
+        let old = tex.level_bytes(face, level as usize);
+        let old_total = tex.byte_size();
+        let new = if fmt == TexFormat::Rgba16F {
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(8)
+        } else {
+            Texture::estimate_upload_bytes(width as u32, height as u32, is_float)
+        };
+        let used = self.memory_used_bytes();
+        if used.saturating_sub(old).saturating_add(new) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        // `read_attachment_*` returns GL bottom-up rows and texture row 0 is the GL bottom row,
+        // so the unflipped upload preserves orientation.
+        // `read_attachment_*` needs the evicted read target back before it reads pixels.
+        self.ensure_fbo_hydrated(read_id);
+        self.sync_framebuffer(read_id);
+        if fmt == TexFormat::Rgba16F {
+            let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            let mut halves = vec![0u8; floats.len().saturating_mul(2)];
+            f32_to_f16_slice(&floats, &mut halves);
+            if let Some(tex) = self.textures.get_mut(&id) {
+                if tex
+                    .upload_2d(
+                        face,
+                        level as usize,
+                        width as u32,
+                        height as u32,
+                        TexFormat::Rgba16F,
+                        TexDataType::HalfFloat,
+                        Some(&halves),
+                        UnpackParams::default(),
+                    )
+                    .is_err()
+                {
+                    self.set_error(constants::INVALID_VALUE);
+                }
+            }
+        } else if is_float {
+            let floats = self.read_attachment_rgba32f(read_id, read_plane, x, y, width, height);
+            if let Some(tex) = self.textures.get_mut(&id) {
+                if tex
+                    .upload_rgba32f(face, level as usize, width as u32, height as u32, &floats)
+                    .is_err()
+                {
+                    self.set_error(constants::INVALID_VALUE);
+                }
+            }
+        } else {
+            let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+            if let Some(tex) = self.textures.get_mut(&id) {
+                if tex
+                    .upload_2d(
+                        face,
+                        level as usize,
+                        width as u32,
+                        height as u32,
+                        fmt,
+                        TexDataType::UnsignedByte,
+                        Some(&bytes),
+                        UnpackParams::default(),
+                    )
+                    .is_err()
+                {
+                    self.set_error(constants::INVALID_VALUE);
+                }
+            }
+        }
+        let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+        self.adjust_memory(old_total, new_total);
+        self.set_texture_level_zero(id, level as usize, false);
+        self.refresh_framebuffers_using_texture_image(id, face, level as usize, usize::MAX);
+    }
+
+    /// `glCopyTexSubImage2D`: reads the read framebuffer into a sub-rectangle of a level.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_tex_sub_image_2d(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if level < 0 || xoffset < 0 || yoffset < 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some((face, expected)) = self.resolve_face(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        let id = self.bound_texture_id();
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        {
+            let Some(tex) = self.textures.get(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            if tex.target != expected {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
+        // Flush pending draws into this texture before patching its level.
+        for fbo_id in self.framebuffers_using_texture(id) {
+            self.sync_framebuffer(fbo_id);
+        }
+        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        let read_id = self.bound_read_fbo;
+        let Some(read_plane) = self.require_read_plane(read_id) else {
+            return;
+        };
+        // The decoder allocates 8 B/texel for RGBA16F and 16 B/texel for float/integer levels.
+        let per_texel = self
+            .textures
+            .get(&id)
+            .and_then(|t| t.level_format(face, level as usize))
+            .map_or(4, |fmt| match fmt {
+                TexFormat::Rgba16F => 8,
+                f if f.is_float() || f.is_integer() => 16,
+                _ => 4,
+            });
+        let transient = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(per_texel);
+        if transient > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        // A partial write expands a packed level to 4 B/texel RGBA, so refuse the promotion
+        // before it allocates and charge the retained delta after it lands.
+        let (old_total, extra) = {
+            let Some(tex) = self.textures.get(&id) else {
+                return;
+            };
+            (
+                tex.byte_size(),
+                tex.level_writable_extra_bytes(face, level as usize),
+            )
+        };
+        if self.memory_bytes.saturating_add(extra) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        let read_id = self.bound_read_fbo;
+        // `read_attachment_*` needs the evicted read target back before it reads pixels.
+        self.ensure_fbo_hydrated(read_id);
+        self.sync_framebuffer(read_id);
+        let bytes = self.read_attachment_rgba8(read_id, read_plane, x, y, width, height);
+        let level_index = level as usize;
+        let width_u = width as u32;
+        let height_u = height as u32;
+        let needed = (width_u as usize)
+            .saturating_mul(height_u as usize)
+            .saturating_mul(4);
+        let replace_storage = xoffset == 0
+            && yoffset == 0
+            && width > 0
+            && height > 0
+            && bytes.len() == needed
+            && !self.texture_is_immutable(id)
+            && self.textures.get(&id).is_some_and(|tex| {
+                tex.target == TextureTarget::Tex2D
+                    && face == 0
+                    && level_index == 0
+                    && tex.mip_count() == 1
+                    && !tex.is_float
+                    && tex.level_dims(face, level_index) == Some((width_u, height_u))
+                    && tex.level_format(face, level_index) == Some(TexFormat::Rgba8)
+                    && tex.level_bytes(face, level_index) == needed
+            });
+        let written = {
+            let Some(tex) = self.textures.get_mut(&id) else {
+                return;
+            };
+            if replace_storage {
+                tex.set_from_rgba8(width_u, height_u, bytes);
+                Ok(())
+            } else {
+                tex.sub_image_2d(
+                    face,
+                    level_index,
+                    xoffset as u32,
+                    yoffset as u32,
+                    width_u,
+                    height_u,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    &bytes,
+                    UnpackParams::default(),
+                )
+            }
+        };
+        match written {
+            Ok(()) => {
+                let new_total = self.textures.get(&id).map_or(0, Texture::byte_size);
+                self.adjust_memory(old_total, new_total);
+                self.set_texture_level_zero(id, level as usize, false);
+            }
+            Err(_) => self.set_error(constants::INVALID_VALUE),
+        }
+        // Keep attached FBO shadows in sync with the patched level.
+        self.refresh_framebuffers_using_texture_image(id, face, level as usize, usize::MAX);
+    }
+
+    pub fn create_sampler(&mut self) -> u32 {
+        if self.object_limit_reached() || !self.reserve_entry(size_of::<SamplerState>()) {
+            return 0;
+        }
+        let id = self.alloc_id();
+        self.samplers.insert(id, SamplerState::default());
+        id
+    }
+
+    pub fn delete_sampler(&mut self, id: u32) {
+        if self.samplers.remove(&id).is_some() {
+            self.adjust_memory(size_of::<SamplerState>(), 0);
+        }
+        for slot in &mut self.bound_samplers {
+            if *slot == id {
+                *slot = 0;
+            }
+        }
+    }
+
+    pub fn bind_sampler(&mut self, unit: u32, id: u32) {
+        if unit as usize >= MAX_SAMPLERS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if id != 0 && !self.samplers.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        self.bound_samplers[unit as usize] = id;
+    }
+
+    pub fn sampler_parameteri(&mut self, id: u32, pname: u32, param: i32) {
+        let result = {
+            let Some(state) = self.samplers.get_mut(&id) else {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            };
+            apply_sampler_param(state, pname, param)
+        };
+        if let Err(code) = result {
+            self.set_error(code);
+        }
+    }
+}

@@ -1,0 +1,3004 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Framebuffer objects, renderbuffers, plane sync, blits, and readback.
+
+use super::prelude::*;
+
+impl GlContext {
+    pub(super) fn fbo_for_target(&self, target_gl: u32) -> Option<u32> {
+        match target_gl {
+            constants::FRAMEBUFFER | constants::DRAW_FRAMEBUFFER => Some(self.bound_draw_fbo),
+            constants::READ_FRAMEBUFFER => Some(self.bound_read_fbo),
+            _ => None,
+        }
+    }
+
+    pub fn create_framebuffer(&mut self) -> u32 {
+        if self.object_limit_reached() || !self.reserve_entry(size_of::<FramebufferObject>()) {
+            return 0;
+        }
+        let id = self.alloc_id();
+        self.framebuffers.insert(id, FramebufferObject::new());
+        id
+    }
+
+    pub fn delete_framebuffer(&mut self, id: u32) {
+        self.sync_framebuffer(id);
+        self.forget_dirty_fbo(id);
+        let removed = self
+            .framebuffers
+            .remove(&id)
+            .map_or(0, |f| framebuffer_bytes(&f));
+        self.adjust_memory(removed, 0);
+        if self.bound_read_fbo == id {
+            self.bound_read_fbo = 0;
+        }
+        if self.bound_draw_fbo == id {
+            self.bound_draw_fbo = 0;
+        }
+    }
+
+    pub fn bind_framebuffer(&mut self, target_gl: u32, id: u32) {
+        if id != 0 && !self.framebuffers.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let prev_draw = self.bound_draw_fbo;
+        let prev_read = self.bound_read_fbo;
+        match target_gl {
+            constants::FRAMEBUFFER => {
+                self.bound_read_fbo = id;
+                self.bound_draw_fbo = id;
+            }
+            constants::READ_FRAMEBUFFER => self.bound_read_fbo = id,
+            constants::DRAW_FRAMEBUFFER => self.bound_draw_fbo = id,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        }
+        self.touch_fbo(id);
+        if (prev_draw != 0 && prev_draw != self.bound_draw_fbo)
+            || (prev_read != 0 && prev_read != self.bound_read_fbo)
+        {
+            self.evict_excess_inactive_fbo_targets();
+        }
+    }
+
+    pub fn framebuffer_texture_2d(
+        &mut self,
+        target_gl: u32,
+        attachment: u32,
+        textarget: u32,
+        tex_id: u32,
+        level: i32,
+    ) {
+        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if fbo_id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if level < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if tex_id != 0 && !self.textures.contains_key(&tex_id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
+            .contains(&attachment)
+        {
+            Some((attachment - constants::COLOR_ATTACHMENT0) as usize)
+        } else {
+            None
+        };
+        let is_depth = matches!(
+            attachment,
+            constants::DEPTH_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
+        );
+        let is_stencil = matches!(
+            attachment,
+            constants::STENCIL_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
+        );
+        if color_index.is_none() && !is_depth && !is_stencil {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let face = match textarget {
+            constants::TEXTURE_2D => 0,
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X..=constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => {
+                (textarget - constants::TEXTURE_CUBE_MAP_POSITIVE_X) as usize
+            }
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        // `textarget` must name the bound texture's own target; a layered texture attaches
+        // through `framebufferTextureLayer` instead of a 2D face.
+        if tex_id != 0 {
+            let expected = if textarget == constants::TEXTURE_2D {
+                TextureTarget::Tex2D
+            } else {
+                TextureTarget::CubeMap
+            };
+            if self
+                .textures
+                .get(&tex_id)
+                .is_some_and(|t| t.target != expected)
+            {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+        }
+        let attachment_value = if tex_id == 0 {
+            None
+        } else {
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face,
+                layer: 0,
+            })
+        };
+        let unchanged = self
+            .framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match color_index {
+                Some(index) => fbo.colors[index] == attachment_value,
+                None => {
+                    (!is_depth || fbo.depth == attachment_value)
+                        && (!is_stencil || fbo.stencil == attachment_value)
+                }
+            });
+        let partial_color_sync = color_index.is_some_and(|index| {
+            let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+                return false;
+            };
+            match (fbo.colors[index], attachment_value) {
+                (Some(old), Some(new)) if old != new => {
+                    self.attachment_dims(&old) == self.attachment_dims(&new)
+                        && self.attachment_color_format(&old) == self.attachment_color_format(&new)
+                }
+                _ => false,
+            }
+        }) && self.framebuffer_target_matches_attachments(fbo_id);
+        if partial_color_sync {
+            if let Some(index) = color_index {
+                let bit = 1u8 << index;
+                if self
+                    .framebuffers
+                    .get(&fbo_id)
+                    .is_some_and(|fbo| fbo.fbo_dirty_mask & bit != 0)
+                {
+                    self.sync_fbo_mask(fbo_id, bit);
+                }
+            }
+        } else {
+            self.sync_framebuffer(fbo_id);
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+            if let Some(index) = color_index {
+                fbo.colors[index] = attachment_value;
+            } else {
+                if is_depth {
+                    fbo.depth = attachment_value;
+                }
+                if is_stencil {
+                    fbo.stencil = attachment_value;
+                }
+            }
+        }
+        if unchanged && self.framebuffer_target_usable(fbo_id) {
+            return;
+        }
+        self.refresh_after_attachment_change(fbo_id);
+    }
+
+    /// `glFramebufferTextureLayer`: attaches one image of a 2D-array or 3D texture.
+    pub fn framebuffer_texture_layer(
+        &mut self,
+        target_gl: u32,
+        attachment: u32,
+        tex_id: u32,
+        level: i32,
+        layer: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if fbo_id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if level < 0 || layer < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if tex_id != 0 && !self.textures.contains_key(&tex_id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
+            .contains(&attachment)
+        {
+            Some((attachment - constants::COLOR_ATTACHMENT0) as usize)
+        } else {
+            None
+        };
+        let is_depth = matches!(
+            attachment,
+            constants::DEPTH_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
+        );
+        let is_stencil = matches!(
+            attachment,
+            constants::STENCIL_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
+        );
+        if color_index.is_none() && !is_depth && !is_stencil {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let attachment_value = if tex_id == 0 {
+            None
+        } else {
+            let Some(tex) = self.textures.get(&tex_id) else {
+                return;
+            };
+            if !matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D) {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
+            let depth = tex.level_depth(0, level as usize);
+            if depth == 0 || layer as u32 >= depth {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            }
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face: 0,
+                layer: layer as usize,
+            })
+        };
+        let unchanged = self
+            .framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match color_index {
+                Some(index) => fbo.colors[index] == attachment_value,
+                None => {
+                    (!is_depth || fbo.depth == attachment_value)
+                        && (!is_stencil || fbo.stencil == attachment_value)
+                }
+            });
+        self.sync_framebuffer(fbo_id);
+        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+            if let Some(index) = color_index {
+                fbo.colors[index] = attachment_value;
+            } else {
+                if is_depth {
+                    fbo.depth = attachment_value;
+                }
+                if is_stencil {
+                    fbo.stencil = attachment_value;
+                }
+            }
+        }
+        if unchanged && self.framebuffer_target_usable(fbo_id) {
+            return;
+        }
+        self.refresh_after_attachment_change(fbo_id);
+    }
+
+    pub fn framebuffer_renderbuffer(
+        &mut self,
+        target_gl: u32,
+        attachment: u32,
+        rb_target: u32,
+        rb_id: u32,
+    ) {
+        if rb_target != constants::RENDERBUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if fbo_id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if rb_id != 0 && !self.renderbuffers.contains_key(&rb_id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
+            .contains(&attachment)
+        {
+            Some((attachment - constants::COLOR_ATTACHMENT0) as usize)
+        } else {
+            None
+        };
+        let is_depth = matches!(
+            attachment,
+            constants::DEPTH_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
+        );
+        let is_stencil = matches!(
+            attachment,
+            constants::STENCIL_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
+        );
+        if color_index.is_none() && !is_depth && !is_stencil {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let attachment_value = if rb_id == 0 {
+            None
+        } else {
+            Some(Attachment::Renderbuffer { id: rb_id })
+        };
+        let unchanged = self
+            .framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match color_index {
+                Some(index) => fbo.colors[index] == attachment_value,
+                None => {
+                    (!is_depth || fbo.depth == attachment_value)
+                        && (!is_stencil || fbo.stencil == attachment_value)
+                }
+            });
+        self.sync_framebuffer(fbo_id);
+        if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+            if let Some(index) = color_index {
+                fbo.colors[index] = attachment_value;
+            } else {
+                if is_depth {
+                    fbo.depth = attachment_value;
+                }
+                if is_stencil {
+                    fbo.stencil = attachment_value;
+                }
+            }
+        }
+        if unchanged && self.framebuffer_target_usable(fbo_id) {
+            return;
+        }
+        self.refresh_after_attachment_change(fbo_id);
+    }
+
+    pub(super) fn attachment_dims(&self, attachment: &Attachment) -> Option<(u32, u32)> {
+        match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
+                // Stored level dims are authoritative: `base_dims >> level` invents a size for
+                // a level-only upload and truncates any chain that does not halve exactly.
+                let tex = self.textures.get(&id)?;
+                tex.level_dims(face, level.max(0) as usize)
+            }
+            Attachment::Renderbuffer { id } => {
+                self.renderbuffers.get(&id).map(|r| (r.width, r.height))
+            }
+        }
+    }
+
+    /// Storage format of one color attachment: float, sRGB, or normalized 8-bit.
+    pub(super) fn attachment_color_format(&self, attachment: &Attachment) -> ColorFormat {
+        match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
+                let level = level.max(0) as usize;
+                match self
+                    .textures
+                    .get(&id)
+                    .and_then(|t| t.level_format(face, level))
+                {
+                    Some(fmt) if fmt.is_float() => ColorFormat::Rgba32F,
+                    Some(fmt) if fmt.is_srgb() => ColorFormat::Srgb8Alpha8,
+                    _ => ColorFormat::Rgba8,
+                }
+            }
+            Attachment::Renderbuffer { id } => {
+                if self.renderbuffers.get(&id).is_some_and(|r| r.is_float) {
+                    ColorFormat::Rgba32F
+                } else {
+                    ColorFormat::Rgba8
+                }
+            }
+        }
+    }
+
+    pub(super) fn attachment_exists(&self, attachment: &Attachment) -> bool {
+        match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => self
+                .textures
+                .get(&id)
+                .is_some_and(|t| t.has_level(face, level.max(0) as usize)),
+            Attachment::Renderbuffer { id } => self.renderbuffers.contains_key(&id),
+        }
+    }
+
+    /// True when a depth attachment carries float depth storage or a depth renderbuffer.
+    pub(super) fn depth_attachment_valid(&self, attachment: &Attachment) -> bool {
+        match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => {
+                let level = level.max(0) as usize;
+                self.textures
+                    .get(&id)
+                    .is_some_and(|t| t.level_is_float(face, level) == Some(true))
+            }
+            Attachment::Renderbuffer { id } => {
+                self.renderbuffers.get(&id).is_some_and(|r| r.is_depth)
+            }
+        }
+    }
+
+    /// True when a stencil attachment is a depth-stencil renderbuffer or a depth texture.
+    pub(super) fn stencil_attachment_valid(&self, attachment: &Attachment) -> bool {
+        match *attachment {
+            Attachment::Texture {
+                id, level, face, ..
+            } => self
+                .textures
+                .get(&id)
+                .is_some_and(|t| t.has_level(face, level.max(0) as usize)),
+            Attachment::Renderbuffer { id } => self
+                .renderbuffers
+                .get(&id)
+                .is_some_and(|r| r.is_stencil || r.is_depth),
+        }
+    }
+
+    /// Stamps `id` as the most recently used FBO target for eviction ordering.
+    pub(super) fn touch_fbo(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        if self.fbo_use_clock == u32::MAX {
+            for fbo in self.framebuffers.values_mut() {
+                fbo.last_use = 0;
+            }
+            self.fbo_use_clock = 0;
+        }
+        self.fbo_use_clock = self.fbo_use_clock.saturating_add(1);
+        let clock = self.fbo_use_clock;
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.last_use = clock;
+        }
+    }
+
+    /// Another live FBO whose dirty color plane holds newer bytes for `attachment`.
+    #[inline(never)]
+    pub(super) fn dirty_color_writer(
+        &self,
+        reader_id: u32,
+        attachment: Attachment,
+    ) -> Option<(u32, usize)> {
+        for (&fbo_id, fbo) in self.framebuffers.iter() {
+            if fbo_id == reader_id || fbo.target_evicted {
+                continue;
+            }
+            for (index, shared) in fbo.colors.iter().enumerate() {
+                if fbo.fbo_dirty_mask & (1u8 << index) != 0
+                    && shared.is_some_and(|a| Self::same_attachment_image(a, attachment))
+                    && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                {
+                    return Some((fbo_id, index));
+                }
+            }
+        }
+        None
+    }
+
+    /// Another live FBO whose dirty depth plane holds newer bytes for `attachment`.
+    #[inline(never)]
+    pub(super) fn dirty_depth_writer(
+        &self,
+        reader_id: u32,
+        attachment: Option<Attachment>,
+    ) -> Option<u32> {
+        let attachment = attachment?;
+        for (&fbo_id, fbo) in self.framebuffers.iter() {
+            if fbo_id != reader_id
+                && !fbo.target_evicted
+                && fbo.fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT != 0
+                && fbo
+                    .depth
+                    .is_some_and(|a| Self::same_attachment_image(a, attachment))
+                && fbo.target.depth.is_some()
+            {
+                return Some(fbo_id);
+            }
+        }
+        None
+    }
+
+    /// Another live FBO whose dirty stencil plane holds newer bytes for `attachment`.
+    #[inline(never)]
+    pub(super) fn dirty_stencil_writer(
+        &self,
+        reader_id: u32,
+        attachment: Option<Attachment>,
+    ) -> Option<u32> {
+        let attachment = attachment?;
+        for (&fbo_id, fbo) in self.framebuffers.iter() {
+            if fbo_id != reader_id
+                && !fbo.target_evicted
+                && fbo.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT != 0
+                && fbo
+                    .stencil
+                    .is_some_and(|a| Self::same_attachment_image(a, attachment))
+                && fbo.target.stencil.is_some()
+            {
+                return Some(fbo_id);
+            }
+        }
+        None
+    }
+
+    /// Hydrates one color, depth or stencil plane from a dirty writer or its attachment.
+    #[inline(never)]
+    pub(super) fn hydrate_plane(&mut self, reader_id: u32, plane: HydratePlane<'_>, reuse: bool) {
+        match plane {
+            HydratePlane::Color { attachment, plane } => {
+                self.hydrate_color_plane(reader_id, attachment, plane, reuse);
+            }
+            HydratePlane::Depth { attachment, plane } => {
+                self.hydrate_depth_plane(reader_id, attachment, plane, reuse);
+            }
+            HydratePlane::Stencil { attachment, plane } => {
+                self.hydrate_stencil_plane(reader_id, attachment, plane, reuse);
+            }
+        }
+    }
+
+    /// Hydrates one color plane from a dirty writer target or its attachment.
+    pub(super) fn hydrate_color_plane(
+        &mut self,
+        reader_id: u32,
+        attachment: Attachment,
+        plane: &mut ColorPlane,
+        reuse: bool,
+    ) {
+        let writer = self.dirty_color_writer(reader_id, attachment);
+        if writer.is_none() && self.attachment_is_zero(attachment) {
+            if reuse {
+                zero_color_plane(plane);
+            }
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.fbo_hydrate_copies += 1;
+        }
+        let mut hydrated = false;
+        if let Some((writer_id, writer_index)) = writer {
+            let src = self
+                .framebuffers
+                .get(&writer_id)
+                .and_then(|fbo| fbo.target.colors.get(writer_index))
+                .and_then(Option::as_ref);
+            if let Some(src) = src {
+                hydrated = copy_color_plane_into(plane, src, reuse);
+            }
+        }
+        if !hydrated {
+            match attachment {
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                } => {
+                    if let Some(tex) = self.textures.get(&tex_id) {
+                        let level = level.max(0) as usize;
+                        let layered = layer > 0
+                            || matches!(
+                                tex.target,
+                                TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                            );
+                        hydrated = match plane {
+                            ColorPlane::Rgba8(buf) => {
+                                if layered {
+                                    tex.copy_layer_rgba8_flipped(level, layer, buf)
+                                } else {
+                                    tex.copy_level_rgba8_flipped(face, level, buf)
+                                }
+                            }
+                            ColorPlane::Rgba32F(buf) => {
+                                if layered {
+                                    tex.copy_layer_rgba32f_flipped(level, layer, buf)
+                                } else {
+                                    tex.copy_level_rgba32f_flipped(face, level, buf)
+                                }
+                            }
+                        };
+                    }
+                }
+                Attachment::Renderbuffer { id: rb_id } => {
+                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                        match plane {
+                            ColorPlane::Rgba8(buf) => {
+                                let count = buf.bytes.len().min(rb.data.len());
+                                buf.bytes[..count].copy_from_slice(&rb.data[..count]);
+                                if reuse && count < buf.bytes.len() {
+                                    buf.bytes[count..].fill(0);
+                                }
+                            }
+                            ColorPlane::Rgba32F(buf) => {
+                                let count = buf.len().min(rb.data.len() / 4);
+                                for (slot, bytes) in
+                                    buf.iter_mut().take(count).zip(rb.data.chunks_exact(4))
+                                {
+                                    *slot = f32::from_le_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ]);
+                                }
+                                if reuse && count < buf.len() {
+                                    buf[count..].fill(0.0);
+                                }
+                            }
+                        }
+                        hydrated = true;
+                    }
+                }
+            }
+        }
+        if reuse && !hydrated {
+            zero_color_plane(plane);
+        }
+    }
+
+    /// Hydrates one depth plane from a dirty writer target or its attachment.
+    pub(super) fn hydrate_depth_plane(
+        &mut self,
+        reader_id: u32,
+        depth: Option<Attachment>,
+        depth_buf: &mut [f32],
+        reuse: bool,
+    ) {
+        let writer = self.dirty_depth_writer(reader_id, depth);
+        if writer.is_none() && depth.is_some_and(|a| self.attachment_is_zero(a)) {
+            // A zeroed depth image reads as 0.0, while a fresh target allocates 1.0.
+            depth_buf.fill(0.0);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.fbo_hydrate_copies += 1;
+        }
+        let mut hydrated = false;
+        if let Some(writer_id) = writer {
+            let src = self
+                .framebuffers
+                .get(&writer_id)
+                .and_then(|fbo| fbo.target.depth.as_deref());
+            if let Some(src) = src {
+                copy_depth_plane_into(depth_buf, src, reuse);
+                hydrated = true;
+            }
+        }
+        if !hydrated {
+            let mut copied = false;
+            match depth {
+                Some(Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                }) => {
+                    if let Some(tex) = self.textures.get(&tex_id) {
+                        let level = level.max(0) as usize;
+                        let layered = layer > 0
+                            || matches!(
+                                tex.target,
+                                TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                            );
+                        copied = if layered {
+                            tex.copy_layer_depth_f32_flipped(level, layer, depth_buf)
+                        } else {
+                            tex.copy_level_depth_f32_flipped(face, level, depth_buf)
+                        };
+                    }
+                }
+                Some(Attachment::Renderbuffer { id: rb_id }) => {
+                    if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                        let count = depth_buf.len().min(rb.data.len() / 4);
+                        for (slot, bytes) in depth_buf
+                            .iter_mut()
+                            .take(count)
+                            .zip(rb.data.chunks_exact(4))
+                        {
+                            *slot = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        }
+                        if reuse && count < depth_buf.len() {
+                            depth_buf[count..].fill(1.0);
+                        }
+                        copied = true;
+                    }
+                }
+                None => {}
+            }
+            if reuse && !copied {
+                depth_buf.fill(1.0);
+            }
+        }
+    }
+
+    /// Hydrates one stencil plane from a dirty writer target or its attachment.
+    pub(super) fn hydrate_stencil_plane(
+        &mut self,
+        reader_id: u32,
+        stencil: Option<Attachment>,
+        stencil_buf: &mut [u8],
+        reuse: bool,
+    ) {
+        let writer = self.dirty_stencil_writer(reader_id, stencil);
+        if writer.is_none() && stencil.is_some_and(|a| self.attachment_is_zero(a)) {
+            if reuse {
+                stencil_buf.fill(0);
+            }
+            return;
+        }
+        if let Some(writer_id) = writer {
+            #[cfg(test)]
+            {
+                self.fbo_hydrate_copies += 1;
+            }
+            let src = self
+                .framebuffers
+                .get(&writer_id)
+                .and_then(|fbo| fbo.target.stencil.as_deref());
+            if let Some(src) = src {
+                copy_stencil_plane_into(stencil_buf, src, reuse);
+            } else if reuse {
+                stencil_buf.fill(0);
+            }
+            return;
+        }
+        if let Some(Attachment::Renderbuffer { id: rb_id }) = stencil {
+            #[cfg(test)]
+            {
+                self.fbo_hydrate_copies += 1;
+            }
+            if let Some(rb) = self.renderbuffers.get(&rb_id) {
+                let count = stencil_buf.len().min(rb.data.len());
+                stencil_buf[..count].copy_from_slice(&rb.data[..count]);
+                if reuse && count < stencil_buf.len() {
+                    stencil_buf[count..].fill(0);
+                }
+            } else if reuse {
+                stencil_buf.fill(0);
+            }
+        } else if reuse {
+            stencil_buf.fill(0);
+        }
+    }
+
+    /// Rebuilds an FBO target with the exact plane count/format, hydrating existing contents.
+    pub(super) fn refresh_framebuffer(&mut self, id: u32) {
+        self.refresh_framebuffer_skip(id, 0);
+    }
+
+    /// Rebuilds an FBO target, leaving the planes in `skip_hydrate` at their fresh allocation.
+    pub(super) fn refresh_framebuffer_skip(&mut self, id: u32, skip_hydrate: u8) {
+        let Some((width, height, formats, plane_count, has_depth, has_stencil)) =
+            self.framebuffer_shape(id)
+        else {
+            return;
+        };
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return;
+        };
+        let colors = fbo.colors;
+        let depth = fbo.depth;
+        let stencil = fbo.stencil;
+        // Estimate the exact target size before allocating so an oversized FBO fails cleanly.
+        let pixels = (width as usize).saturating_mul(height as usize);
+        let mut new = 0usize;
+        for format in &formats[..plane_count] {
+            new = new.saturating_add(Texture::estimate_upload_bytes(
+                width,
+                height,
+                format.is_float(),
+            ));
+        }
+        if has_depth {
+            new = new.saturating_add(pixels.saturating_mul(4));
+        }
+        if has_stencil {
+            new = new.saturating_add(pixels);
+        }
+        let old = fbo.target.byte_size();
+        if !self.fits_after_eviction(old, new, Some(id)) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            if let Some(fbo) = self.framebuffers.get_mut(&id) {
+                fbo.target = empty_target();
+            }
+            self.adjust_memory(old, 0);
+            return;
+        }
+        let reuse = self.framebuffers.get(&id).is_some_and(|fbo| {
+            Self::target_matches_shape(
+                &fbo.target,
+                width,
+                height,
+                &formats,
+                plane_count,
+                has_depth,
+                has_stencil,
+            )
+        });
+        let old_dirty = if reuse {
+            self.framebuffers
+                .get(&id)
+                .map_or(0, |fbo| fbo.fbo_dirty_mask)
+        } else {
+            0
+        };
+        let mut target = if reuse {
+            let Some(fbo) = self.framebuffers.get_mut(&id) else {
+                return;
+            };
+            let mut target = core::mem::replace(&mut fbo.target, empty_target());
+            // Pending dirty planes hold newer bytes than their attachments, so keep their
+            // deferred clear value before resetting the clean tile state.
+            if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
+                target.materialize_depth();
+            }
+            if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
+                target.materialize_stencil();
+            }
+            target.clean = Default::default();
+            target
+        } else {
+            type BuildTarget =
+                fn(u32, u32, &[ColorFormat], bool, bool) -> Result<RenderTarget, &'static str>;
+            let build: BuildTarget = core::hint::black_box(RenderTarget::with_colors);
+            let Ok(target) = build(
+                width,
+                height,
+                &formats[..plane_count],
+                has_depth,
+                has_stencil,
+            ) else {
+                self.set_error(constants::INVALID_VALUE);
+                return;
+            };
+            #[cfg(test)]
+            {
+                self.fbo_target_builds += 1;
+            }
+            target
+        };
+        for (index, attachment) in colors.iter().enumerate() {
+            let Some(attachment) = attachment else {
+                continue;
+            };
+            let bit = 1u8 << index;
+            if old_dirty & bit != 0 || skip_hydrate & bit != 0 {
+                continue;
+            }
+            let Some(Some(plane)) = target.colors.get_mut(index) else {
+                continue;
+            };
+            self.hydrate_plane(
+                id,
+                HydratePlane::Color {
+                    attachment: *attachment,
+                    plane,
+                },
+                reuse,
+            );
+        }
+        if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
+            // The dirty target plane holds newer bytes than the renderbuffer.
+        } else if let Some(depth_buf) = target.depth.as_mut() {
+            if skip_hydrate & FBO_DEPTH_DIRTY_BIT == 0 {
+                self.hydrate_plane(
+                    id,
+                    HydratePlane::Depth {
+                        attachment: depth,
+                        plane: depth_buf,
+                    },
+                    reuse,
+                );
+            }
+        }
+        if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
+            // The dirty target plane holds newer bytes than the renderbuffer.
+        } else if let Some(stencil_buf) = target.stencil.as_mut() {
+            if skip_hydrate & FBO_STENCIL_DIRTY_BIT == 0 {
+                self.hydrate_plane(
+                    id,
+                    HydratePlane::Stencil {
+                        attachment: stencil,
+                        plane: stencil_buf,
+                    },
+                    reuse,
+                );
+            }
+        }
+        // Hydrated planes hold texture/renderbuffer bytes, not the allocation's clear value.
+        type InvalidateClean = fn(&mut RenderTarget);
+        let invalidate: InvalidateClean = core::hint::black_box(RenderTarget::invalidate_all_clean);
+        invalidate(&mut target);
+        let new_bytes = target.byte_size();
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.target = target;
+            // Keep an explicit `drawBuffers`/`readBuffer` mapping; only seed defaults once.
+            if !fbo.draw_buffers_explicit {
+                for (index, slot) in fbo.draw_buffers.iter_mut().enumerate() {
+                    *slot = if colors[index].is_some() {
+                        Some(index)
+                    } else {
+                        None
+                    };
+                }
+            }
+            fbo.fbo_dirty_mask = 0;
+            fbo.dirty_listed = false;
+            fbo.target_evicted = false;
+            fbo.attachments_stale = false;
+        }
+        self.forget_dirty_fbo(id);
+        self.touch_fbo(id);
+        if old_dirty != 0 {
+            self.mark_fbo_dirty_mask(id, old_dirty);
+        }
+        self.adjust_memory(old, new_bytes);
+    }
+
+    /// Rebuilds an FBO target that `evict_inactive_fbo_targets` dropped, from its attachments.
+    pub(super) fn ensure_fbo_hydrated(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        if self
+            .framebuffers
+            .get(&id)
+            .is_some_and(|fbo| fbo.target_evicted || fbo.attachments_stale)
+        {
+            self.refresh_framebuffer(id);
+        }
+    }
+
+    /// Rebuilds a stale or evicted target, leaving fully cleared planes unhydrated.
+    pub(super) fn ensure_fbo_hydrated_for_clear(&mut self, id: u32, skip_hydrate: u8) {
+        if id == 0 {
+            return;
+        }
+        if self
+            .framebuffers
+            .get(&id)
+            .is_some_and(|fbo| fbo.target_evicted || fbo.attachments_stale)
+        {
+            self.refresh_framebuffer_skip(id, skip_hydrate);
+        }
+    }
+
+    /// Drops the shadow target of every unbound FBO after syncing its pixels into the
+    /// attachments, so an allocation that would otherwise fail can reuse the memory.
+    pub(super) fn evict_inactive_fbo_targets(&mut self, protect_fbo: Option<u32>) {
+        let evictable: Vec<u32> = self
+            .framebuffers
+            .iter()
+            .filter(|(id, fbo)| {
+                **id != self.bound_draw_fbo
+                    && **id != self.bound_read_fbo
+                    && Some(**id) != protect_fbo
+                    && fbo.target.byte_size() > 0
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in evictable {
+            // A stale target no longer matches its attachments, so only live pixels are flushed.
+            let stale = self
+                .framebuffers
+                .get(&id)
+                .is_some_and(|fbo| fbo.attachments_stale);
+            if !stale {
+                self.sync_framebuffer(id);
+            }
+            let old = self
+                .framebuffers
+                .get(&id)
+                .map_or(0, |fbo| fbo.target.byte_size());
+            if old == 0 {
+                continue;
+            }
+            if let Some(fbo) = self.framebuffers.get_mut(&id) {
+                fbo.target = empty_target();
+                fbo.target_evicted = true;
+                fbo.attachments_stale = false;
+            }
+            #[cfg(test)]
+            {
+                self.fbo_target_evictions += 1;
+            }
+            self.adjust_memory(old, 0);
+        }
+    }
+
+    /// Evicts the least-recently-used inactive FBO targets until unbound targets fit the cap.
+    pub(super) fn evict_excess_inactive_fbo_targets(&mut self) {
+        let mut inactive: Vec<(u32, usize, u32)> = self
+            .framebuffers
+            .iter()
+            .filter_map(|(id, fbo)| {
+                let bytes = fbo.target.byte_size();
+                if *id != self.bound_draw_fbo && *id != self.bound_read_fbo && bytes > 0 {
+                    Some((*id, bytes, fbo.last_use))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut total: usize = inactive.iter().map(|(_, bytes, _)| *bytes).sum();
+        if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
+            return;
+        }
+        inactive.sort_by_key(|&(id, _, last_use)| (last_use, id));
+        for (id, _, _) in inactive {
+            if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
+                break;
+            }
+            // A stale target no longer matches its attachments, so only live pixels are flushed.
+            let stale = self
+                .framebuffers
+                .get(&id)
+                .is_some_and(|fbo| fbo.attachments_stale);
+            if !stale {
+                self.sync_framebuffer(id);
+            }
+            let old = self
+                .framebuffers
+                .get(&id)
+                .map_or(0, |fbo| fbo.target.byte_size());
+            if old == 0 {
+                continue;
+            }
+            if let Some(fbo) = self.framebuffers.get_mut(&id) {
+                fbo.target = empty_target();
+                fbo.target_evicted = true;
+                fbo.attachments_stale = false;
+            }
+            #[cfg(test)]
+            {
+                self.fbo_target_evictions += 1;
+            }
+            self.adjust_memory(old, 0);
+            total = total.saturating_sub(old);
+        }
+    }
+
+    /// Frees an inactive FBO's target after a detached attachment made it incomplete.
+    pub(super) fn drop_framebuffer_target(&mut self, id: u32) {
+        self.forget_dirty_fbo(id);
+        let old = self
+            .framebuffers
+            .get(&id)
+            .map_or(0, |fbo| fbo.target.byte_size());
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.fbo_dirty_mask = 0;
+            fbo.dirty_listed = false;
+            fbo.attachments_stale = false;
+            if old == 0 {
+                return;
+            }
+            fbo.target = empty_target();
+            fbo.target_evicted = false;
+        }
+        if old != 0 {
+            self.adjust_memory(old, 0);
+        }
+    }
+
+    /// True when an FBO target exists and still matches its attachments.
+    pub(super) fn framebuffer_target_usable(&self, id: u32) -> bool {
+        self.framebuffers.get(&id).is_some_and(|fbo| {
+            !fbo.target_evicted && !fbo.attachments_stale && fbo.target.byte_size() > 0
+        })
+    }
+
+    /// Shape an FBO target must have for its current attachments.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn framebuffer_shape(
+        &self,
+        id: u32,
+    ) -> Option<(u32, u32, [ColorFormat; MAX_MRT_OUTPUTS], usize, bool, bool)> {
+        let fbo = self.framebuffers.get(&id)?;
+        let colors = fbo.colors;
+        let depth = fbo.depth;
+        let stencil = fbo.stencil;
+        let mut dims: Option<(u32, u32)> = None;
+        let mut plane_count = 0usize;
+        for (index, attachment) in colors.iter().enumerate() {
+            if let Some(attachment) = attachment {
+                plane_count = index + 1;
+                if dims.is_none() {
+                    dims = self.attachment_dims(attachment);
+                }
+            }
+        }
+        if dims.is_none() {
+            if let Some(attachment) = depth.as_ref().or(stencil.as_ref()) {
+                dims = self.attachment_dims(attachment);
+            }
+        }
+        let (width, height) = dims.unwrap_or((0, 0));
+        let mut formats = [ColorFormat::Rgba8; MAX_MRT_OUTPUTS];
+        for (index, attachment) in colors.iter().enumerate() {
+            if let Some(attachment) = attachment {
+                formats[index] = self.attachment_color_format(attachment);
+            }
+        }
+        Some((
+            width,
+            height,
+            formats,
+            plane_count,
+            depth.is_some(),
+            stencil.is_some(),
+        ))
+    }
+
+    /// True when `target` already has the exact planes and size `formats` requires.
+    pub(super) fn target_matches_shape(
+        target: &RenderTarget,
+        width: u32,
+        height: u32,
+        formats: &[ColorFormat; MAX_MRT_OUTPUTS],
+        plane_count: usize,
+        has_depth: bool,
+        has_stencil: bool,
+    ) -> bool {
+        if target.width != width
+            || target.height != height
+            || target.depth.is_some() != has_depth
+            || target.stencil.is_some() != has_stencil
+        {
+            return false;
+        }
+        for index in 0..MAX_MRT_OUTPUTS {
+            let expected = if index < plane_count {
+                Some(formats[index])
+            } else {
+                None
+            };
+            let actual = target.colors[index].as_ref().map(ColorPlane::format);
+            if actual != expected {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// True when the live target can be rehydrated in place for the current attachments.
+    pub(super) fn framebuffer_target_matches_attachments(&self, id: u32) -> bool {
+        let Some((width, height, formats, plane_count, has_depth, has_stencil)) =
+            self.framebuffer_shape(id)
+        else {
+            return false;
+        };
+        self.framebuffers.get(&id).is_some_and(|fbo| {
+            !fbo.target_evicted
+                && fbo.target.byte_size() > 0
+                && Self::target_matches_shape(
+                    &fbo.target,
+                    width,
+                    height,
+                    &formats,
+                    plane_count,
+                    has_depth,
+                    has_stencil,
+                )
+        })
+    }
+
+    /// Rebuilds an FBO target, or drops it when an inactive FBO became incomplete.
+    pub(super) fn refresh_after_attachment_change(&mut self, id: u32) {
+        if id != self.bound_draw_fbo
+            && id != self.bound_read_fbo
+            && self.framebuffer_status_for_id(id) != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.drop_framebuffer_target(id);
+            return;
+        }
+        if self.framebuffer_target_matches_attachments(id) {
+            if let Some(fbo) = self.framebuffers.get_mut(&id) {
+                fbo.attachments_stale = true;
+            }
+            return;
+        }
+        self.refresh_framebuffer(id);
+    }
+
+    /// True when `used - old + new` fits the budget, retrying once after evicting inactive
+    /// FBO targets. `protect_fbo` keeps the FBO being rebuilt out of the eviction set.
+    pub(super) fn fits_after_eviction(
+        &mut self,
+        old: usize,
+        new: usize,
+        protect_fbo: Option<u32>,
+    ) -> bool {
+        if self
+            .memory_used_bytes()
+            .saturating_sub(old)
+            .saturating_add(new)
+            <= self.max_memory_bytes
+        {
+            return true;
+        }
+        self.evict_inactive_fbo_targets(protect_fbo);
+        self.memory_used_bytes()
+            .saturating_sub(old)
+            .saturating_add(new)
+            <= self.max_memory_bytes
+    }
+
+    /// Attachment completeness: the object exists and a cubemap face is cube-complete.
+    pub(super) fn attachment_texture_complete(&self, attachment: &Attachment) -> bool {
+        match *attachment {
+            Attachment::Texture { id, .. } => match self.textures.get(&id) {
+                Some(tex) => tex.target != TextureTarget::CubeMap || tex.is_cube_complete(),
+                None => false,
+            },
+            Attachment::Renderbuffer { .. } => true,
+        }
+    }
+
+    pub fn check_framebuffer_status(&self, target_gl: u32) -> u32 {
+        let id = match target_gl {
+            constants::FRAMEBUFFER | constants::DRAW_FRAMEBUFFER => self.bound_draw_fbo,
+            constants::READ_FRAMEBUFFER => self.bound_read_fbo,
+            _ => return constants::FRAMEBUFFER_UNSUPPORTED,
+        };
+        if id == 0 {
+            return constants::FRAMEBUFFER_COMPLETE;
+        }
+        self.framebuffer_status_for_id(id)
+    }
+
+    /// Completeness status of one FBO by object id.
+    pub(super) fn framebuffer_status_for_id(&self, id: u32) -> u32 {
+        let Some(fbo) = self.framebuffers.get(&id) else {
+            return constants::FRAMEBUFFER_COMPLETE;
+        };
+        let mut expected: Option<(u32, u32)> = None;
+        let mut attached = 0usize;
+        for attachment in fbo.colors.iter().flatten() {
+            attached += 1;
+            if !self.attachment_exists(attachment) || !self.attachment_texture_complete(attachment)
+            {
+                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
+            match self.attachment_dims(attachment) {
+                Some((w, h)) if w > 0 && h > 0 => match expected {
+                    None => expected = Some((w, h)),
+                    Some(existing) if existing != (w, h) => {
+                        return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
+                    }
+                    Some(_) => {}
+                },
+                _ => return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            }
+        }
+        if let Some(attachment) = fbo.depth.as_ref() {
+            attached += 1;
+            if !self.attachment_exists(attachment)
+                || !self.depth_attachment_valid(attachment)
+                || !self.attachment_texture_complete(attachment)
+            {
+                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
+            match self.attachment_dims(attachment) {
+                Some((w, h)) if w > 0 && h > 0 => match expected {
+                    None => expected = Some((w, h)),
+                    Some(existing) if existing != (w, h) => {
+                        return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
+                    }
+                    Some(_) => {}
+                },
+                _ => return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            }
+        }
+        if let Some(attachment) = fbo.stencil.as_ref() {
+            attached += 1;
+            if !self.attachment_exists(attachment)
+                || !self.stencil_attachment_valid(attachment)
+                || !self.attachment_texture_complete(attachment)
+            {
+                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            }
+            match self.attachment_dims(attachment) {
+                Some((w, h)) if w > 0 && h > 0 => {
+                    if expected.is_some_and(|existing| existing != (w, h)) {
+                        return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
+                    }
+                }
+                _ => return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            }
+        }
+        if attached == 0 {
+            return constants::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+        }
+        constants::FRAMEBUFFER_COMPLETE
+    }
+
+    pub fn draw_buffers(&mut self, bufs: &[u32]) {
+        if bufs.is_empty() || bufs.len() > MAX_MRT_OUTPUTS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let id = self.bound_draw_fbo;
+        if id == 0 {
+            for &buffer in bufs {
+                if !matches!(buffer, constants::NONE | constants::BACK) {
+                    self.set_error(constants::INVALID_ENUM);
+                    return;
+                }
+            }
+            return;
+        }
+        let mut mapping: [Option<usize>; MAX_MRT_OUTPUTS] = core::array::from_fn(|_| None);
+        for (index, &buffer) in bufs.iter().enumerate() {
+            mapping[index] = match buffer {
+                constants::NONE => None,
+                constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3 => {
+                    let attachment = (buffer - constants::COLOR_ATTACHMENT0) as usize;
+                    if attachment >= MAX_MRT_OUTPUTS {
+                        self.set_error(constants::INVALID_VALUE);
+                        return;
+                    }
+                    Some(attachment)
+                }
+                _ => {
+                    self.set_error(constants::INVALID_ENUM);
+                    return;
+                }
+            };
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.draw_buffers = mapping;
+            fbo.draw_buffers_explicit = true;
+        }
+    }
+
+    pub fn read_buffer(&mut self, src: u32) {
+        let id = self.bound_read_fbo;
+        let mapped = match src {
+            constants::NONE => ReadBuffer::None,
+            constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3 => {
+                if id == 0 {
+                    self.set_error(constants::INVALID_OPERATION);
+                    return;
+                }
+                ReadBuffer::Attachment((src - constants::COLOR_ATTACHMENT0) as usize)
+            }
+            constants::BACK if id == 0 => ReadBuffer::Attachment(0),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        if id == 0 {
+            self.default_read_buffer = mapped;
+            return;
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.read_buffer = mapped;
+        }
+    }
+
+    /// Color plane the read paths sample, or `None` when `READ_BUFFER` is `NONE`.
+    pub(super) fn read_plane(&self, fbo_id: u32) -> Option<usize> {
+        let selection = if fbo_id == 0 {
+            self.default_read_buffer
+        } else {
+            self.framebuffers
+                .get(&fbo_id)
+                .map_or(ReadBuffer::Default, |fbo| fbo.read_buffer)
+        };
+        match selection {
+            ReadBuffer::Default => Some(0),
+            ReadBuffer::None => None,
+            ReadBuffer::Attachment(index) => Some(index),
+        }
+    }
+
+    /// Resolves the read plane, raising `INVALID_OPERATION` when `READ_BUFFER` is `NONE`.
+    pub(super) fn require_read_plane(&mut self, fbo_id: u32) -> Option<usize> {
+        let plane = self.read_plane(fbo_id);
+        if plane.is_none() {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        plane
+    }
+
+    /// Color plane draw-buffer slot `slot` writes, or `None` when the slot is `NONE`.
+    pub(super) fn draw_buffer_plane(&self, fbo_id: u32, slot: usize) -> Option<usize> {
+        if fbo_id == 0 {
+            // The default framebuffer has one draw buffer; every later slot stays `NONE`.
+            return (slot == 0).then_some(0);
+        }
+        self.framebuffers
+            .get(&fbo_id)
+            .and_then(|fbo| fbo.draw_buffers.get(slot).copied().flatten())
+    }
+
+    /// `glInvalidateFramebuffer`: validated no-op; contents become undefined per spec.
+    pub fn invalidate_framebuffer(&mut self, target_gl: u32, attachments: &[u32]) {
+        if self.fbo_for_target(target_gl).is_none() {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if !attachments.iter().all(|&a| Self::is_attachment_enum(a)) {
+            self.set_error(constants::INVALID_ENUM);
+        }
+    }
+
+    /// `glInvalidateSubFramebuffer`: validated no-op; contents become undefined per spec.
+    pub fn invalidate_sub_framebuffer(
+        &mut self,
+        target_gl: u32,
+        attachments: &[u32],
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        if self.fbo_for_target(target_gl).is_none() {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        // `x`/`y` are accepted unvalidated: they do not affect the no-op outcome.
+        let _ = (x, y);
+        if !attachments.iter().all(|&a| Self::is_attachment_enum(a)) {
+            self.set_error(constants::INVALID_ENUM);
+        }
+    }
+
+    /// True for the attachment enums `glInvalidateFramebuffer` accepts.
+    pub(super) fn is_attachment_enum(attachment: u32) -> bool {
+        matches!(
+            attachment,
+            constants::COLOR_ATTACHMENT0
+                ..=constants::COLOR_ATTACHMENT3
+                    | constants::DEPTH
+                    | constants::STENCIL
+                    | constants::DEPTH_STENCIL_ATTACHMENT
+        )
+    }
+
+    pub fn create_renderbuffer(&mut self) -> u32 {
+        if self.object_limit_reached() || !self.reserve_entry(size_of::<RenderbufferObject>()) {
+            return 0;
+        }
+        let id = self.alloc_id();
+        self.renderbuffers.insert(
+            id,
+            RenderbufferObject {
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+                is_float: false,
+                is_depth: false,
+                is_stencil: false,
+                zeroed: true,
+                samples: 0,
+                internal_fmt: constants::RGBA8,
+            },
+        );
+        id
+    }
+
+    pub fn delete_renderbuffer(&mut self, id: u32) {
+        let affected: Vec<u32> = self
+            .framebuffers
+            .keys()
+            .copied()
+            .filter(|fbo_id| self.fbo_uses_renderbuffer(*fbo_id, id))
+            .collect();
+        for &fbo_id in &affected {
+            self.sync_framebuffer(fbo_id);
+        }
+        let removed = self
+            .renderbuffers
+            .remove(&id)
+            .map_or(0, |r| renderbuffer_bytes(&r));
+        self.adjust_memory(removed, 0);
+        if self.bound_renderbuffer == id {
+            self.bound_renderbuffer = 0;
+        }
+        for fbo in self.framebuffers.values_mut() {
+            for attachment in &mut fbo.colors {
+                if matches!(attachment, Some(Attachment::Renderbuffer { id: r }) if *r == id) {
+                    *attachment = None;
+                }
+            }
+            if matches!(fbo.depth, Some(Attachment::Renderbuffer { id: r }) if r == id) {
+                fbo.depth = None;
+            }
+            if matches!(fbo.stencil, Some(Attachment::Renderbuffer { id: r }) if r == id) {
+                fbo.stencil = None;
+            }
+        }
+        for fbo_id in affected {
+            self.refresh_after_attachment_change(fbo_id);
+        }
+    }
+
+    pub fn bind_renderbuffer(&mut self, target_gl: u32, id: u32) {
+        if target_gl != constants::RENDERBUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if id != 0 && !self.renderbuffers.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        self.bound_renderbuffer = id;
+    }
+
+    pub fn renderbuffer_storage(
+        &mut self,
+        target_gl: u32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+    ) {
+        if target_gl != constants::RENDERBUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if width < 0
+            || height < 0
+            || width as u32 > MAX_TARGET_DIM
+            || height as u32 > MAX_TARGET_DIM
+        {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let id = self.bound_renderbuffer;
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let is_depth = matches!(
+            internal_fmt,
+            constants::DEPTH_COMPONENT16
+                | constants::DEPTH_COMPONENT24
+                | constants::DEPTH_COMPONENT32F
+                | constants::DEPTH24_STENCIL8
+                | constants::DEPTH32F_STENCIL8
+        );
+        let is_stencil = matches!(
+            internal_fmt,
+            constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
+        );
+        let is_float = is_depth
+            || matches!(
+                internal_fmt,
+                constants::RGBA16F
+                    | constants::RGBA32F
+                    | constants::R16F
+                    | constants::R32F
+                    | constants::RG16F
+                    | constants::RG32F
+                    | constants::RGB16F
+                    | constants::RGB32F
+            );
+        let pixels = (width as usize).saturating_mul(height as usize);
+        let bytes = if is_depth {
+            pixels.saturating_mul(4)
+        } else if is_float {
+            pixels.saturating_mul(16)
+        } else if is_stencil {
+            pixels
+        } else {
+            pixels.saturating_mul(4)
+        };
+        let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
+        if !self.fits_after_eviction(old, bytes, None) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        if let Some(renderbuffer) = self.renderbuffers.get_mut(&id) {
+            renderbuffer.width = width as u32;
+            renderbuffer.height = height as u32;
+            renderbuffer.data = vec![0; bytes];
+            renderbuffer.is_float = is_float;
+            renderbuffer.is_depth = is_depth;
+            renderbuffer.is_stencil = is_stencil;
+            renderbuffer.zeroed = true;
+            renderbuffer.samples = 0;
+            renderbuffer.internal_fmt = internal_fmt;
+        }
+        self.adjust_memory(old, bytes);
+        // A re-specified renderbuffer changes the size of every FBO that attaches it.
+        for fbo_id in self.framebuffers_using_renderbuffer(id) {
+            // Flush pending plane writes first: the refresh re-hydrates every plane from its
+            // attachment, so an unsynced colour texture would otherwise be rebuilt as zero.
+            self.sync_framebuffer(fbo_id);
+            self.refresh_framebuffer(fbo_id);
+        }
+    }
+
+    /// `glRenderbufferStorageMultisample`: validates the sample count and re-specifies storage.
+    pub fn renderbuffer_storage_multisample(
+        &mut self,
+        target_gl: u32,
+        samples: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if target_gl != constants::RENDERBUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if samples < 0 || width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        // GLES 3.0 requires `samples <= MAX_SAMPLES`; the renderer advertises four.
+        if samples as u32 > MAX_SAMPLES {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some((is_float, is_depth, is_stencil, bpp)) = renderbuffer_format(internal_fmt) else {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        };
+        if width as u32 > MAX_TARGET_DIM || height as u32 > MAX_TARGET_DIM {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let id = self.bound_renderbuffer;
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let bytes = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(bpp);
+        let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
+        if !self.fits_after_eviction(old, bytes, None) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return;
+        }
+        if let Some(renderbuffer) = self.renderbuffers.get_mut(&id) {
+            renderbuffer.width = width as u32;
+            renderbuffer.height = height as u32;
+            renderbuffer.data = vec![0; bytes];
+            renderbuffer.is_float = is_float;
+            renderbuffer.is_depth = is_depth;
+            renderbuffer.is_stencil = is_stencil;
+            renderbuffer.zeroed = true;
+            renderbuffer.samples = samples as u32;
+            renderbuffer.internal_fmt = internal_fmt;
+        }
+        self.adjust_memory(old, bytes);
+        for fbo_id in self.framebuffers_using_renderbuffer(id) {
+            self.sync_framebuffer(fbo_id);
+            self.refresh_framebuffer(fbo_id);
+        }
+    }
+
+    /// True when the default drawing buffer is smaller than the logical canvas.
+    pub(super) fn display_capped(&self) -> bool {
+        let (bw, bh) = (self.default_target.width, self.default_target.height);
+        bw != self.logical_width || bh != self.logical_height
+    }
+
+    /// Maps one logical drawing-buffer coordinate onto its backing pixel, floored.
+    pub(super) fn to_backing(value: i32, logical: u32, backing: u32) -> i32 {
+        if logical == 0 {
+            return 0;
+        }
+        (i64::from(value) * i64::from(backing)).div_euclid(i64::from(logical)) as i32
+    }
+
+    /// Maps a logical `[x, y, w, h]` rect onto backing pixels, extents included.
+    pub(super) fn backing_rect(&self, rect: [i32; 4]) -> [i32; 4] {
+        if !self.display_capped() {
+            return rect;
+        }
+        let (lw, lh) = (self.logical_width, self.logical_height);
+        let (bw, bh) = (self.default_target.width, self.default_target.height);
+        let x0 = Self::to_backing(rect[0], lw, bw);
+        let y0 = Self::to_backing(rect[1], lh, bh);
+        let x1 = Self::to_backing(rect[0].saturating_add(rect[2]), lw, bw);
+        let y1 = Self::to_backing(rect[1].saturating_add(rect[3]), lh, bh);
+        [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+    }
+
+    pub(super) fn scissor_rect(&self) -> Rect {
+        // The scissor is logical state, but every caller clips a backing plane with it.
+        let rect = if self.bound_draw_fbo == 0 {
+            self.backing_rect(self.scissor_box)
+        } else {
+            self.scissor_box
+        };
+        Rect {
+            x: rect[0],
+            y: rect[1],
+            w: rect[2],
+            h: rect[3],
+        }
+    }
+
+    /// Uploads every dirty color plane and depth/stencil attachment of one FBO.
+    pub(super) fn sync_framebuffer(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        let Some(mask) = self.framebuffers.get(&id).map(|fbo| fbo.fbo_dirty_mask) else {
+            return;
+        };
+        if mask != 0 {
+            self.sync_fbo_mask(id, mask);
+        }
+    }
+
+    /// Records `id` as having dirty planes, listing it while a dirty texture attachment exists.
+    #[inline(never)]
+    pub(super) fn mark_fbo_dirty_mask(&mut self, id: u32, mask: u8) {
+        if id == 0 || mask == 0 {
+            return;
+        }
+        let mut add = false;
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.fbo_dirty_mask |= mask;
+            if !fbo.dirty_listed && Self::dirty_texture_mask(fbo, mask) != 0 {
+                fbo.dirty_listed = true;
+                add = true;
+            }
+        }
+        if add {
+            self.dirty_fbos.push(id);
+        }
+        if self.framebuffers.len() > 1 {
+            type InvalidatePlanes = fn(&mut GlContext, u32, u8);
+            let invalidate: InvalidatePlanes =
+                core::hint::black_box(GlContext::invalidate_other_fbos_for_planes);
+            invalidate(self, id, mask);
+        }
+    }
+
+    /// Drops `id` from the dirty list once no dirty texture attachment remains.
+    pub(super) fn forget_dirty_fbo(&mut self, id: u32) {
+        if let Some(position) = self.dirty_fbos.iter().position(|&fbo_id| fbo_id == id) {
+            self.dirty_fbos.swap_remove(position);
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.dirty_listed = false;
+        }
+    }
+
+    /// Dirty bits of `fbo` that name a texture attachment, which a sampler can observe.
+    pub(super) fn dirty_texture_mask(fbo: &FramebufferObject, mask: u8) -> u8 {
+        let mut out = 0u8;
+        for (index, attachment) in fbo.colors.iter().enumerate() {
+            if mask & (1u8 << index) != 0 && matches!(attachment, Some(Attachment::Texture { .. }))
+            {
+                out |= 1u8 << index;
+            }
+        }
+        if mask & FBO_DEPTH_DIRTY_BIT != 0 && matches!(fbo.depth, Some(Attachment::Texture { .. }))
+        {
+            out |= FBO_DEPTH_DIRTY_BIT;
+        }
+        if mask & FBO_STENCIL_DIRTY_BIT != 0
+            && matches!(fbo.stencil, Some(Attachment::Texture { .. }))
+        {
+            out |= FBO_STENCIL_DIRTY_BIT;
+        }
+        out
+    }
+
+    /// Marks the planes a draw wrote as dirty, limited to the FBO's attached planes.
+    pub(super) fn mark_fbo_draw_dirty(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        let state = &self.draw_state;
+        let writes_color = state.color_mask.iter().any(|&mask| mask);
+        let writes_depth = state.depth.test_enabled && state.depth.write_mask;
+        let writes_stencil = state.stencil.enabled
+            && (state.stencil.front.write_mask != 0 || state.stencil.back.write_mask != 0);
+        let mut mask = 0u8;
+        if let Some(fbo) = self.framebuffers.get(&id) {
+            if writes_color {
+                for slot in fbo.draw_buffers.iter().flatten() {
+                    let index = *slot;
+                    if index < MAX_MRT_OUTPUTS
+                        && fbo.target.colors.get(index).is_some_and(Option::is_some)
+                    {
+                        mask |= 1u8 << index;
+                    }
+                }
+            }
+            if writes_depth && fbo.target.depth.is_some() {
+                mask |= FBO_DEPTH_DIRTY_BIT;
+            }
+            if writes_stencil && fbo.target.stencil.is_some() {
+                mask |= FBO_STENCIL_DIRTY_BIT;
+            }
+        }
+        self.mark_fbo_dirty_mask(id, mask);
+    }
+
+    /// Uploads the selected dirty bits of one FBO into their attached textures/renderbuffers.
+    pub(super) fn sync_fbo_mask(&mut self, id: u32, mask: u8) {
+        let mut written = [None; MAX_MRT_OUTPUTS + 2];
+        let clean = {
+            let Some(fbo) = self.framebuffers.get_mut(&id) else {
+                self.forget_dirty_fbo(id);
+                return;
+            };
+            let sync_mask = fbo.fbo_dirty_mask & mask;
+            if sync_mask == 0 {
+                return;
+            }
+            let colors = fbo.colors;
+            let depth = fbo.depth;
+            let stencil = fbo.stencil;
+            let (width, height) = (fbo.target.width, fbo.target.height);
+            if sync_mask & FBO_DEPTH_DIRTY_BIT != 0 {
+                fbo.target.materialize_depth();
+            }
+            if sync_mask & FBO_STENCIL_DIRTY_BIT != 0 {
+                fbo.target.materialize_stencil();
+            }
+            for index in 0..MAX_MRT_OUTPUTS {
+                if sync_mask & (1u8 << index) == 0 {
+                    continue;
+                }
+                let Some(attachment) = colors[index] else {
+                    continue;
+                };
+                let Some(plane) = fbo.target.colors.get(index).and_then(Option::as_ref) else {
+                    continue;
+                };
+                written[index] = Some(attachment);
+                #[cfg(test)]
+                {
+                    self.fbo_sync_color_uploads += 1;
+                }
+                Self::sync_color_plane_to_attachment(
+                    attachment,
+                    plane,
+                    width,
+                    height,
+                    &mut self.textures,
+                    &mut self.renderbuffers,
+                    &mut self.memory_bytes,
+                );
+            }
+            if sync_mask & FBO_DEPTH_DIRTY_BIT != 0 {
+                if let Some(depth_buf) = fbo.target.depth.as_ref() {
+                    written[MAX_MRT_OUTPUTS] = depth;
+                    #[cfg(test)]
+                    {
+                        self.fbo_sync_depth_uploads += 1;
+                    }
+                    Self::sync_depth_plane_to_attachment(
+                        depth,
+                        depth_buf,
+                        width,
+                        height,
+                        &mut self.textures,
+                        &mut self.renderbuffers,
+                        &mut self.memory_bytes,
+                    );
+                }
+            }
+            if sync_mask & FBO_STENCIL_DIRTY_BIT != 0 {
+                if let (Some(stencil_buf), Some(Attachment::Renderbuffer { id: rb_id })) =
+                    (fbo.target.stencil.as_ref(), stencil)
+                {
+                    written[MAX_MRT_OUTPUTS + 1] = Some(Attachment::Renderbuffer { id: rb_id });
+                    if let Some(rb) = self.renderbuffers.get_mut(&rb_id) {
+                        // Depth-stencil renderbuffers keep depth in `data`; stencil is not stored.
+                        if !rb.is_depth {
+                            let count = stencil_buf.len().min(rb.data.len());
+                            rb.data[..count].copy_from_slice(&stencil_buf[..count]);
+                            rb.zeroed = false;
+                        }
+                    }
+                }
+            }
+            fbo.fbo_dirty_mask &= !sync_mask;
+            let clean = Self::dirty_texture_mask(fbo, fbo.fbo_dirty_mask) == 0;
+            fbo.dirty_listed = !clean;
+            clean
+        };
+        if clean {
+            self.forget_dirty_fbo(id);
+        }
+        let multi_fbo = self.framebuffers.len() > 1;
+        for attachment in written.into_iter().flatten() {
+            if let Attachment::Texture {
+                id: tex_id, level, ..
+            } = attachment
+            {
+                self.set_texture_level_zero(tex_id, level.max(0) as usize, false);
+            }
+            if multi_fbo {
+                self.invalidate_other_fbo_targets(id, attachment);
+            }
+        }
+    }
+
+    /// Uploads one color plane into its attached texture or renderbuffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_color_plane_to_attachment(
+        attachment: Attachment,
+        plane: &ColorPlane,
+        width: u32,
+        height: u32,
+        textures: &mut IdMap<Texture>,
+        renderbuffers: &mut IdMap<RenderbufferObject>,
+        memory_bytes: &mut usize,
+    ) {
+        match (attachment, plane) {
+            (
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                },
+                ColorPlane::Rgba8(buf),
+            ) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
+                let level = level.max(0) as usize;
+                // Skip a stale-size writeback so resizing an attachment never shrinks it back.
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
+                let texels = (width as usize).saturating_mul(height as usize);
+                let format = texture.level_format(face, level);
+                let reuse = !layered
+                    && (format == Some(TexFormat::Rgba8) || format.is_some_and(TexFormat::is_srgb))
+                    && texture.level_bytes(face, level) == texels.saturating_mul(4);
+                let old_bytes = if reuse { 0 } else { texture.byte_size() };
+                if layered {
+                    texture.upload_layer_rgba8_flipped(level, layer, width, height, buf);
+                } else {
+                    texture.upload_2d_flipped(face, level, width, height, buf);
+                }
+                if !reuse {
+                    let new_bytes = texture.byte_size();
+                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                }
+            }
+            (
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                },
+                ColorPlane::Rgba32F(buf),
+            ) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
+                let level = level.max(0) as usize;
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
+                let format = texture.level_format(face, level);
+                let is_f16 = format == Some(TexFormat::Rgba16F);
+                let texels = (width as usize).saturating_mul(height as usize);
+                let reuse = !layered
+                    && if is_f16 {
+                        texture.level_bytes(face, level) == texels.saturating_mul(8)
+                    } else {
+                        format == Some(TexFormat::Rgba32F)
+                            && texture.level_bytes(face, level) == texels.saturating_mul(16)
+                    };
+                let old_bytes = if reuse { 0 } else { texture.byte_size() };
+                if layered {
+                    if is_f16 {
+                        texture.upload_layer_rgba16f_flipped(level, layer, width, height, buf);
+                    } else {
+                        texture.upload_layer_rgba32f_flipped(level, layer, width, height, buf);
+                    }
+                } else if is_f16 {
+                    texture.upload_rgba16f_flipped(face, level, width, height, buf);
+                } else {
+                    texture.upload_rgba32f_flipped(face, level, width, height, buf);
+                }
+                if !reuse {
+                    let new_bytes = texture.byte_size();
+                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                }
+            }
+            (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba8(buf)) => {
+                if let Some(rb) = renderbuffers.get_mut(&rb_id) {
+                    let count = buf.len().min(rb.data.len());
+                    rb.data[..count].copy_from_slice(&buf[..count]);
+                    rb.zeroed = false;
+                }
+            }
+            (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba32F(buf)) => {
+                if let Some(rb) = renderbuffers.get_mut(&rb_id) {
+                    let count = buf.len().min(rb.data.len() / 4);
+                    for (bytes, value) in rb.data.chunks_exact_mut(4).take(count).zip(buf.iter()) {
+                        bytes.copy_from_slice(&value.to_le_bytes());
+                    }
+                    rb.zeroed = false;
+                }
+            }
+        }
+    }
+
+    /// Uploads one depth plane into its attached texture or renderbuffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_depth_plane_to_attachment(
+        depth: Option<Attachment>,
+        depth_buf: &[f32],
+        width: u32,
+        height: u32,
+        textures: &mut IdMap<Texture>,
+        renderbuffers: &mut IdMap<RenderbufferObject>,
+        memory_bytes: &mut usize,
+    ) {
+        match depth {
+            Some(Attachment::Texture {
+                id: tex_id,
+                level,
+                face,
+                layer,
+            }) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
+                let level = level.max(0) as usize;
+                // Stale-size depth writeback would shrink the texture; skip it.
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
+                let old_bytes = texture.byte_size();
+                if layered {
+                    texture.upload_layer_depth_f32_flipped(level, layer, width, height, depth_buf);
+                } else {
+                    texture.upload_depth_f32_flipped(face, level, width, height, depth_buf);
+                }
+                let new_bytes = texture.byte_size();
+                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+            }
+            Some(Attachment::Renderbuffer { id: rb_id }) => {
+                if let Some(rb) = renderbuffers.get_mut(&rb_id) {
+                    let count = depth_buf.len().min(rb.data.len() / 4);
+                    for (bytes, value) in rb
+                        .data
+                        .chunks_exact_mut(4)
+                        .take(count)
+                        .zip(depth_buf.iter())
+                    {
+                        bytes.copy_from_slice(&value.to_le_bytes());
+                    }
+                    rb.zeroed = false;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Dirty bits of one FBO whose attachment references `tex_id`.
+    pub(super) fn dirty_attachment_mask_for_texture(fbo: &FramebufferObject, tex_id: u32) -> u8 {
+        let mut mask = 0u8;
+        for (index, attachment) in fbo.colors.iter().enumerate() {
+            let dirty = fbo.fbo_dirty_mask & (1u8 << index) != 0;
+            if dirty && matches!(attachment, Some(Attachment::Texture { id, .. }) if *id == tex_id)
+            {
+                mask |= 1u8 << index;
+            }
+        }
+        if fbo.fbo_dirty_mask & FBO_DEPTH_DIRTY_BIT != 0
+            && matches!(fbo.depth, Some(Attachment::Texture { id, .. }) if id == tex_id)
+        {
+            mask |= FBO_DEPTH_DIRTY_BIT;
+        }
+        if fbo.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT != 0
+            && matches!(fbo.stencil, Some(Attachment::Texture { id, .. }) if id == tex_id)
+        {
+            mask |= FBO_STENCIL_DIRTY_BIT;
+        }
+        mask
+    }
+
+    /// Syncs every dirty attachment of `tex_id`, leaving other planes of those FBOs dirty.
+    pub(super) fn sync_texture_attachments(&mut self, tex_id: u32) {
+        if self.dirty_fbos.is_empty() {
+            return;
+        }
+        let mut index = 0;
+        while index < self.dirty_fbos.len() {
+            let fbo_id = self.dirty_fbos[index];
+            let mask = self.framebuffers.get(&fbo_id).map_or(0, |fbo| {
+                Self::dirty_attachment_mask_for_texture(fbo, tex_id)
+            });
+            if mask != 0 {
+                let before_len = self.dirty_fbos.len();
+                self.sync_fbo_mask(fbo_id, mask);
+                if self.dirty_fbos.len() == before_len {
+                    index += 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// True when `tex_id` is attached to any plane of `fbo_id`.
+    pub(super) fn fbo_uses_texture(&self, fbo_id: u32, tex_id: u32) -> bool {
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return false;
+        };
+        let color_hit = fbo
+            .colors
+            .iter()
+            .flatten()
+            .any(|a| matches!(a, Attachment::Texture { id, .. } if *id == tex_id));
+        let depth_hit = matches!(fbo.depth, Some(Attachment::Texture { id, .. }) if id == tex_id);
+        let stencil_hit =
+            matches!(fbo.stencil, Some(Attachment::Texture { id, .. }) if id == tex_id);
+        color_hit || depth_hit || stencil_hit
+    }
+
+    /// True when `rb_id` is attached to any plane of `fbo_id`.
+    pub(super) fn fbo_uses_renderbuffer(&self, fbo_id: u32, rb_id: u32) -> bool {
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            return false;
+        };
+        let color_hit = fbo
+            .colors
+            .iter()
+            .flatten()
+            .any(|a| matches!(a, Attachment::Renderbuffer { id } if *id == rb_id));
+        let depth_hit = matches!(fbo.depth, Some(Attachment::Renderbuffer { id }) if id == rb_id);
+        let stencil_hit =
+            matches!(fbo.stencil, Some(Attachment::Renderbuffer { id }) if id == rb_id);
+        color_hit || depth_hit || stencil_hit
+    }
+
+    /// FBOs whose attachments reference `tex_id`.
+    pub(super) fn framebuffers_using_texture(&self, tex_id: u32) -> Vec<u32> {
+        if self.framebuffers.is_empty() {
+            return Vec::new();
+        }
+        self.framebuffers
+            .keys()
+            .copied()
+            .filter(|fbo_id| self.fbo_uses_texture(*fbo_id, tex_id))
+            .collect()
+    }
+
+    /// FBOs whose attachments reference `rb_id`.
+    pub(super) fn framebuffers_using_renderbuffer(&self, rb_id: u32) -> Vec<u32> {
+        self.framebuffers
+            .keys()
+            .copied()
+            .filter(|fbo_id| self.fbo_uses_renderbuffer(*fbo_id, rb_id))
+            .collect()
+    }
+
+    /// True when `attachment` names the mutated image; `usize::MAX` fields match any.
+    pub(super) fn attachment_matches_image(
+        attachment: Attachment,
+        tex_id: u32,
+        face: usize,
+        level: usize,
+        layer: usize,
+    ) -> bool {
+        match attachment {
+            Attachment::Texture {
+                id,
+                level: l,
+                face: f,
+                layer: lay,
+            } => {
+                id == tex_id
+                    && (level == usize::MAX || l.max(0) as usize == level)
+                    && (face == usize::MAX || f == face)
+                    && (layer == usize::MAX || lay == layer)
+            }
+            Attachment::Renderbuffer { .. } => false,
+        }
+    }
+
+    /// True when two attachments name the same texture image or renderbuffer.
+    pub(super) fn same_attachment_image(a: Attachment, b: Attachment) -> bool {
+        match (a, b) {
+            (
+                Attachment::Texture {
+                    id,
+                    level,
+                    face,
+                    layer,
+                },
+                Attachment::Texture {
+                    id: other_id,
+                    level: other_level,
+                    face: other_face,
+                    layer: other_layer,
+                },
+            ) => {
+                id == other_id
+                    && level.max(0) == other_level.max(0)
+                    && face == other_face
+                    && layer == other_layer
+            }
+            (Attachment::Renderbuffer { id }, Attachment::Renderbuffer { id: other_id }) => {
+                id == other_id
+            }
+            _ => false,
+        }
+    }
+
+    /// Rebuilds FBOs whose attached image matches the mutated region.
+    pub(super) fn refresh_framebuffers_using_texture_image(
+        &mut self,
+        tex_id: u32,
+        face: usize,
+        level: usize,
+        layer: usize,
+    ) {
+        if self.framebuffers.is_empty() {
+            return;
+        }
+        let affected: Vec<u32> = self
+            .framebuffers
+            .iter()
+            .filter(|(_, fbo)| {
+                if fbo.target_evicted {
+                    return false;
+                }
+                let hit =
+                    |a: Attachment| Self::attachment_matches_image(a, tex_id, face, level, layer);
+                fbo.colors.iter().flatten().any(|a| hit(*a))
+                    || fbo.depth.is_some_and(hit)
+                    || fbo.stencil.is_some_and(hit)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for fbo_id in affected {
+            self.refresh_framebuffer(fbo_id);
+        }
+    }
+
+    /// Rebuilds every FBO attached to `tex_id` from the texture's current levels.
+    pub(super) fn refresh_framebuffers_using_texture(&mut self, tex_id: u32) {
+        self.refresh_framebuffers_using_texture_image(tex_id, usize::MAX, usize::MAX, usize::MAX);
+    }
+
+    /// Marks other FBOs sharing the newly dirty attachments of `writer_id` as stale.
+    #[inline(never)]
+    pub(super) fn invalidate_other_fbos_for_planes(&mut self, writer_id: u32, mask: u8) {
+        let Some(fbo) = self.framebuffers.get(&writer_id) else {
+            return;
+        };
+        let colors = fbo.colors;
+        let depth = fbo.depth;
+        let stencil = fbo.stencil;
+        let mut attachments: [Option<Attachment>; MAX_MRT_OUTPUTS + 2] =
+            [None; MAX_MRT_OUTPUTS + 2];
+        for (index, slot) in attachments.iter_mut().take(MAX_MRT_OUTPUTS).enumerate() {
+            if mask & (1u8 << index) != 0 {
+                *slot = colors[index];
+            }
+        }
+        if mask & FBO_DEPTH_DIRTY_BIT != 0 {
+            attachments[MAX_MRT_OUTPUTS] = depth;
+        }
+        if mask & FBO_STENCIL_DIRTY_BIT != 0 {
+            attachments[MAX_MRT_OUTPUTS + 1] = stencil;
+        }
+        for attachment in attachments.into_iter().flatten() {
+            self.invalidate_other_fbo_targets(writer_id, attachment);
+        }
+    }
+
+    /// Marks every other FBO that shares the written attachment image as stale.
+    #[inline(never)]
+    pub(super) fn invalidate_other_fbo_targets(&mut self, writer_id: u32, attachment: Attachment) {
+        let mut cleared_listing = false;
+        for (&fbo_id, fbo) in self.framebuffers.iter_mut() {
+            if fbo_id == writer_id || fbo.target_evicted {
+                continue;
+            }
+            let mut shared_mask = 0u8;
+            for (index, shared) in fbo.colors.iter().enumerate() {
+                if shared.is_some_and(|a| Self::same_attachment_image(a, attachment)) {
+                    shared_mask |= 1u8 << index;
+                }
+            }
+            if fbo
+                .depth
+                .is_some_and(|a| Self::same_attachment_image(a, attachment))
+            {
+                shared_mask |= FBO_DEPTH_DIRTY_BIT;
+            }
+            if fbo
+                .stencil
+                .is_some_and(|a| Self::same_attachment_image(a, attachment))
+            {
+                shared_mask |= FBO_STENCIL_DIRTY_BIT;
+            }
+            if shared_mask == 0 {
+                continue;
+            }
+            fbo.attachments_stale = true;
+            // The synced image now holds newer pixels than this target's pending copy.
+            if fbo.fbo_dirty_mask & shared_mask != 0 {
+                fbo.fbo_dirty_mask &= !shared_mask;
+                if fbo.dirty_listed && Self::dirty_texture_mask(fbo, fbo.fbo_dirty_mask) == 0 {
+                    fbo.dirty_listed = false;
+                    cleared_listing = true;
+                }
+            }
+        }
+        if cleared_listing {
+            let mut index = 0;
+            while index < self.dirty_fbos.len() {
+                let id = self.dirty_fbos[index];
+                if self
+                    .framebuffers
+                    .get(&id)
+                    .is_some_and(|fbo| !fbo.dirty_listed)
+                {
+                    self.dirty_fbos.swap_remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_framebuffer(
+        &mut self,
+        src_x0: i32,
+        src_y0: i32,
+        src_x1: i32,
+        src_y1: i32,
+        dst_x0: i32,
+        dst_y0: i32,
+        dst_x1: i32,
+        dst_y1: i32,
+        mask: u32,
+        filter: u32,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let known = constants::COLOR_BUFFER_BIT
+            | constants::DEPTH_BUFFER_BIT
+            | constants::STENCIL_BUFFER_BIT;
+        if mask & !known != 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if mask == 0 {
+            return;
+        }
+        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+            || self.check_framebuffer_status(constants::DRAW_FRAMEBUFFER)
+                != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return;
+        }
+        // Both sides are read below, so an evicted target on either is rebuilt first.
+        self.ensure_fbo_hydrated(self.bound_read_fbo);
+        self.ensure_fbo_hydrated(self.bound_draw_fbo);
+        let linear = match filter {
+            constants::NEAREST => false,
+            constants::LINEAR => true,
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
+            }
+        };
+        let wants_color = mask & constants::COLOR_BUFFER_BIT != 0;
+        let wants_depth = mask & constants::DEPTH_BUFFER_BIT != 0;
+        let wants_stencil = mask & constants::STENCIL_BUFFER_BIT != 0;
+        // GLES 3.0 §4.3.2: a depth or stencil blit requires NEAREST filtering.
+        if (wants_depth || wants_stencil) && linear {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // Extents are computed in i64 so `i32::MAX - (-1)` cannot wrap or panic.
+        let src_w = i64::from(src_x1) - i64::from(src_x0);
+        let src_h = i64::from(src_y1) - i64::from(src_y0);
+        let dst_w = i64::from(dst_x1) - i64::from(dst_x0);
+        let dst_h = i64::from(dst_y1) - i64::from(dst_y0);
+        let fits_i32 = |v: i64| (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&v);
+        if !fits_i32(src_w) || !fits_i32(src_h) || !fits_i32(dst_w) || !fits_i32(dst_h) {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let src_rect = [src_x0, src_y0, src_w as i32, src_h as i32];
+        let dst_rect = [dst_x0, dst_y0, dst_w as i32, dst_h as i32];
+        let src_id = self.bound_read_fbo;
+        let dst_id = self.bound_draw_fbo;
+        // `readBuffer(NONE)` leaves no color plane to blit from.
+        if wants_color && self.read_plane(src_id).is_none() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // A capped default buffer takes and gives pixels in backing coordinates.
+        let src_rect = if src_id == 0 {
+            self.backing_rect(src_rect)
+        } else {
+            src_rect
+        };
+        let dst_rect = if dst_id == 0 {
+            self.backing_rect(dst_rect)
+        } else {
+            dst_rect
+        };
+        let scissor = if self.is_enabled(constants::SCISSOR_TEST) {
+            Some(self.scissor_rect())
+        } else {
+            None
+        };
+        let src_attachment = if src_id == 0 {
+            0
+        } else {
+            self.read_plane(src_id).unwrap_or(0)
+        };
+        let dst_attachment = if dst_id == 0 {
+            0
+        } else {
+            self.framebuffers
+                .get(&dst_id)
+                .and_then(|f| f.draw_buffers.iter().flatten().next().copied())
+                .unwrap_or(0)
+        };
+        // A deferred clear leaves the backing plane stale until a reader asks for it.
+        if src_id == 0 || dst_id == 0 {
+            self.default_target.materialize_all();
+        }
+        if src_id != 0 {
+            if let Some(fbo) = self.framebuffers.get_mut(&src_id) {
+                fbo.target.materialize_all();
+            }
+        }
+        let blit = |dst: &mut RenderTarget, src: &RenderTarget| {
+            if wants_color {
+                dst.blit_color_from(
+                    src,
+                    src_attachment,
+                    dst_attachment,
+                    src_rect,
+                    dst_rect,
+                    linear,
+                    scissor,
+                );
+            }
+            if wants_depth {
+                dst.blit_depth_from(src, src_rect, dst_rect, scissor);
+            }
+            if wants_stencil {
+                dst.blit_stencil_from(src, src_rect, dst_rect, scissor);
+            }
+        };
+        match (src_id, dst_id) {
+            (0, 0) => {
+                if wants_color {
+                    if let Some(bytes) = self
+                        .default_target
+                        .snapshot_byte_size(src_attachment, src_rect)
+                    {
+                        if bytes > self.max_memory_bytes {
+                            self.set_error(constants::OUT_OF_MEMORY);
+                            return;
+                        }
+                    }
+                    if let Some((temp, translated)) =
+                        self.default_target.snapshot_rect(src_attachment, src_rect)
+                    {
+                        self.default_target.blit_color_from(
+                            &temp,
+                            0,
+                            dst_attachment,
+                            translated,
+                            dst_rect,
+                            linear,
+                            scissor,
+                        );
+                    }
+                }
+                self.dirty = true;
+            }
+            (0, dst) => {
+                if let Some(fbo) = self.framebuffers.get_mut(&dst) {
+                    blit(&mut fbo.target, &self.default_target);
+                }
+            }
+            (src, 0) => {
+                if let Some(fbo) = self.framebuffers.get(&src) {
+                    blit(&mut self.default_target, &fbo.target);
+                }
+                self.dirty = true;
+            }
+            (src, dst) if src != dst => {
+                if let Some(mut fbo) = self.framebuffers.remove(&dst) {
+                    if let Some(source) = self.framebuffers.get(&src) {
+                        blit(&mut fbo.target, &source.target);
+                    }
+                    self.framebuffers.insert(dst, fbo);
+                }
+            }
+            (src, _) => {
+                // A same-FBO depth/stencil blit is left untouched: `RenderTarget` exposes no
+                // depth-plane snapshot, so copying through it would alias the source.
+                if wants_color {
+                    if let Some(fbo) = self.framebuffers.get_mut(&src) {
+                        if let Some(bytes) = fbo.target.snapshot_byte_size(src_attachment, src_rect)
+                        {
+                            if bytes > self.max_memory_bytes {
+                                self.set_error(constants::OUT_OF_MEMORY);
+                                return;
+                            }
+                        }
+                        if let Some((temp, translated)) =
+                            fbo.target.snapshot_rect(src_attachment, src_rect)
+                        {
+                            fbo.target.blit_color_from(
+                                &temp,
+                                0,
+                                dst_attachment,
+                                translated,
+                                dst_rect,
+                                linear,
+                                scissor,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // An `alpha: false` drawing buffer has no alpha channel, so a color blit lands opaque.
+        if dst_id == 0 && !self.alpha && wants_color {
+            let rect = crate::target::dst_topdown_region(
+                self.default_target.width,
+                self.default_target.height,
+                dst_rect,
+            );
+            self.default_target.force_opaque_alpha_rect(rect);
+        }
+        if dst_id != 0 {
+            let mut mask = 0u8;
+            if let Some(fbo) = self.framebuffers.get(&dst_id) {
+                if wants_color
+                    && dst_attachment < MAX_MRT_OUTPUTS
+                    && fbo
+                        .target
+                        .colors
+                        .get(dst_attachment)
+                        .is_some_and(Option::is_some)
+                {
+                    mask |= 1u8 << dst_attachment;
+                }
+                if wants_depth && fbo.target.depth.is_some() {
+                    mask |= FBO_DEPTH_DIRTY_BIT;
+                }
+                if wants_stencil && fbo.target.stencil.is_some() {
+                    mask |= FBO_STENCIL_DIRTY_BIT;
+                }
+            }
+            self.mark_fbo_dirty_mask(dst_id, mask);
+        }
+    }
+}
+
+impl GlContext {
+    /// `glReadPixels` for every stored format/type, honoring `PACK_*` state.
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    pub fn read_pixels_typed(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+    ) -> Vec<u8> {
+        if width < 0 || height < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return Vec::new();
+        }
+        if self.context_lost {
+            return Vec::new();
+        }
+        if self.check_framebuffer_status(constants::READ_FRAMEBUFFER)
+            != constants::FRAMEBUFFER_COMPLETE
+        {
+            self.set_error(constants::INVALID_FRAMEBUFFER_OPERATION);
+            return Vec::new();
+        }
+        let id = self.bound_read_fbo;
+        // An evicted read target is rebuilt from its attachments before the readback.
+        self.ensure_fbo_hydrated(id);
+        self.sync_framebuffer(id);
+        // `readBuffer(NONE)` disables every read, on the default framebuffer too.
+        if self.require_read_plane(id).is_none() {
+            return Vec::new();
+        }
+        if id == 0 && self.display_capped() {
+            return match self.read_pixels_scaled(x, y, width, height, format, ty) {
+                Ok(bytes) => bytes,
+                Err(code) => {
+                    self.set_error(code);
+                    Vec::new()
+                }
+            };
+        }
+        let attachment = if id == 0 {
+            0
+        } else {
+            self.read_plane(id).unwrap_or(0)
+        };
+        let target = if id == 0 {
+            &self.default_target
+        } else {
+            match self.framebuffers.get(&id) {
+                Some(fbo) => &fbo.target,
+                None => return Vec::new(),
+            }
+        };
+        // One readback path caps both the unpacked pixel count and the packed layout before
+        // allocating, so a tiny PACK_ROW_LENGTH cannot smuggle a huge source read.
+        let result = target.read_pixels_typed_capped(
+            attachment,
+            x,
+            y,
+            width as u32,
+            height as u32,
+            format,
+            ty,
+            self.pack_alignment as u32,
+            self.pack_row_length as u32,
+            self.pack_skip_pixels as u32,
+            self.pack_skip_rows as u32,
+            self.max_memory_bytes,
+        );
+        match result {
+            Ok(bytes) => bytes,
+            Err(code) => {
+                self.set_error(code);
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn read_pixels(&mut self, x: i32, y: i32, width: i32, height: i32) -> Vec<u8> {
+        self.read_pixels_typed(
+            x,
+            y,
+            width,
+            height,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+        )
+    }
+
+    /// `readPixels` against a display-capped default buffer: every logical pixel samples the
+    /// backing plane, so the result is the requested size instead of a clipped one.
+    pub(super) fn read_pixels_scaled(
+        &self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+    ) -> Result<Vec<u8>, u32> {
+        // One bounded sample reports the element width, so the logical resample buffer and
+        // the packed result are both priced against the budget before either allocates.
+        let texel = self
+            .default_target
+            .read_pixels_typed_capped(0, 0, 0, 1, 1, format, ty, 4, 0, 0, 0, self.max_memory_bytes)?
+            .len();
+        let layout = self.pack_layout(width, height, texel)?;
+        let logical = (width.max(0) as u64)
+            .checked_mul(height.max(0) as u64)
+            .and_then(|texels| texels.checked_mul(texel as u64))
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        if logical > self.max_memory_bytes as u64 {
+            return Err(constants::OUT_OF_MEMORY);
+        }
+        let read = self.backing_read(x, y, width, height);
+        let (cols, rows) = (read.backing[2].max(0) as u32, read.backing[3].max(0) as u32);
+        let src = self.default_target.read_pixels_typed_capped(
+            0,
+            read.backing[0],
+            read.backing[1],
+            cols,
+            rows,
+            format,
+            ty,
+            4,
+            0,
+            0,
+            0,
+            self.max_memory_bytes,
+        )?;
+        let tight = self.resample_backing_texels(&src, read, texel);
+        self.pack_read_pixels(&tight, &layout, texel)
+    }
+
+    /// `PACK_*` row layout for one readback, priced before any buffer is allocated.
+    pub(super) fn pack_layout(
+        &self,
+        width: i32,
+        height: i32,
+        texel: usize,
+    ) -> Result<PackLayout, u32> {
+        let (w, h) = (width.max(0) as usize, height.max(0) as usize);
+        let budget = self.max_memory_bytes as u64;
+        let texels = (w as u64)
+            .checked_mul(h as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        if texels
+            .checked_mul(texel as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?
+            > budget
+        {
+            return Err(constants::OUT_OF_MEMORY);
+        }
+        let align = (self.pack_alignment as u64).max(1);
+        let row_texels = if self.pack_row_length > 0 {
+            self.pack_row_length as u64
+        } else {
+            w as u64
+        };
+        let row_bytes = row_texels
+            .checked_mul(texel as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        let stride = row_bytes
+            .checked_add(align - 1)
+            .ok_or(constants::OUT_OF_MEMORY)?
+            / align
+            * align;
+        let rows = (self.pack_skip_rows as u64)
+            .checked_add(h as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        let total = stride.checked_mul(rows).ok_or(constants::OUT_OF_MEMORY)?;
+        let last_col = (self.pack_skip_pixels as u64)
+            .checked_add(w as u64)
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        let last_end = rows
+            .checked_sub(1)
+            .and_then(|last| last.checked_mul(stride))
+            .and_then(|base| {
+                last_col
+                    .checked_mul(texel as u64)
+                    .and_then(|end| base.checked_add(end))
+            })
+            .ok_or(constants::OUT_OF_MEMORY)?;
+        if total > budget {
+            return Err(constants::OUT_OF_MEMORY);
+        }
+        if last_end > total {
+            return Err(constants::INVALID_VALUE);
+        }
+        Ok(PackLayout {
+            h,
+            row_len: w * texel,
+            stride: stride as usize,
+            total: total as usize,
+            skip_rows: self.pack_skip_rows,
+            skip_pixels: self.pack_skip_pixels,
+        })
+    }
+
+    /// Applies the `PACK_*` layout to a tightly packed logical readback.
+    pub(super) fn pack_read_pixels(
+        &self,
+        tight: &[u8],
+        layout: &PackLayout,
+        texel: usize,
+    ) -> Result<Vec<u8>, u32> {
+        if layout.is_tight() {
+            return Ok(tight.to_vec());
+        }
+        let mut out = vec![0u8; layout.total];
+        for row in 0..layout.h {
+            let from = row * layout.row_len;
+            let to = (layout.skip_rows + row) * layout.stride + layout.skip_pixels * texel;
+            let Some(sample) = tight.get(from..from + layout.row_len) else {
+                continue;
+            };
+            if let Some(slot) = out.get_mut(to..to + layout.row_len) {
+                slot.copy_from_slice(sample);
+            }
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    pub(super) fn sync_uniform_blocks(&mut self, pid: u32) {
+        let generation = self.ubo_generation;
+        let Some(program) = self.programs.get(&pid) else {
+            return;
+        };
+        if program.slab.block_count() == 0 || program.ubo_sync_generation == generation {
+            return;
+        }
+        let Some(compiled) = program.compiled.as_ref() else {
+            return;
+        };
+        let block_count = program.slab.block_count();
+        self.vs_block_bases.clear();
+        self.vs_block_bases.resize(block_count, u16::MAX);
+        self.fs_block_bases.clear();
+        self.fs_block_bases.resize(block_count, u16::MAX);
+        for uniform in &compiled.uniforms {
+            let Some(block) = &uniform.block_name else {
+                continue;
+            };
+            let block_index = program.slab.block_index(block);
+            if block_index == constants::INVALID_INDEX {
+                continue;
+            }
+            let block_index = block_index as usize;
+            if let Some(offset) = uniform.vs_offset {
+                if let Some(base) = self.vs_block_bases.get_mut(block_index) {
+                    *base = (*base).min(offset);
+                }
+            }
+            if let Some(offset) = uniform.fs_offset {
+                if let Some(base) = self.fs_block_bases.get_mut(block_index) {
+                    *base = (*base).min(offset);
+                }
+            }
+        }
+        self.ubo_copies.clear();
+        for uniform in &compiled.uniforms {
+            let Some(block) = &uniform.block_name else {
+                continue;
+            };
+            let block_index = program.slab.block_index(block);
+            if block_index == constants::INVALID_INDEX {
+                continue;
+            }
+            let block_index = block_index as usize;
+            let Some(&binding_point) = program.block_bindings.get(block_index) else {
+                continue;
+            };
+            if binding_point == u32::MAX {
+                continue;
+            }
+            let Some(binding) = self
+                .ubo_bindings
+                .get(binding_point as usize)
+                .and_then(|b| *b)
+            else {
+                continue;
+            };
+            let array_len = uniform.array_len.max(1) as usize;
+            let stride = uniform_block_stride(uniform);
+            let count = stride.saturating_mul(array_len);
+            let is_bool = is_bool_type(uniform.ty);
+            // `bindBufferBase` tracks the live length so a later `bufferData` growth is seen.
+            let bound_end = match binding.size {
+                Some(size) => binding.offset.saturating_add(size),
+                None => self.buffers.get(&binding.id).map_or(0, |b| b.data.len()),
+            };
+            if let Some(offset) = uniform.vs_offset {
+                let base = self.vs_block_bases.get(block_index).copied().unwrap_or(0);
+                let local = offset.saturating_sub(base) as usize;
+                let byte = binding.offset.saturating_add(local.saturating_mul(4));
+                if byte.saturating_add(count.saturating_mul(4)) <= bound_end {
+                    self.ubo_copies.push(UniformBlockCopy {
+                        is_vs: true,
+                        dst: offset as usize,
+                        buffer_id: binding.id,
+                        byte,
+                        count,
+                        is_bool,
+                    });
+                }
+            }
+            if let Some(offset) = uniform.fs_offset {
+                let base = self.fs_block_bases.get(block_index).copied().unwrap_or(0);
+                let local = offset.saturating_sub(base) as usize;
+                let byte = binding.offset.saturating_add(local.saturating_mul(4));
+                if byte.saturating_add(count.saturating_mul(4)) <= bound_end {
+                    self.ubo_copies.push(UniformBlockCopy {
+                        is_vs: false,
+                        dst: offset as usize,
+                        buffer_id: binding.id,
+                        byte,
+                        count,
+                        is_bool,
+                    });
+                }
+            }
+        }
+        let mut changed = false;
+        for index in 0..self.ubo_copies.len() {
+            let Some(copy) = self.ubo_copies.get(index).copied() else {
+                continue;
+            };
+            let Some(buffer) = self.buffers.get(&copy.buffer_id) else {
+                continue;
+            };
+            let Some(program) = self.programs.get_mut(&pid) else {
+                return;
+            };
+            let uniforms = if copy.is_vs {
+                &mut program.vs_uniforms
+            } else {
+                &mut program.fs_uniforms
+            };
+            for i in 0..copy.count {
+                let base = copy.byte + i * 4;
+                let mut value = read_f32(buffer.data.get(base..base + 4));
+                if copy.is_bool {
+                    value = bool_lane(value);
+                }
+                if let Some(slot) = uniforms.get_mut(copy.dst + i) {
+                    if *slot != value {
+                        *slot = value;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(program) = self.programs.get_mut(&pid) {
+            if changed {
+                program.uniform_gen = program.uniform_gen.wrapping_add(1);
+            }
+            program.ubo_sync_generation = generation;
+        }
+    }
+}

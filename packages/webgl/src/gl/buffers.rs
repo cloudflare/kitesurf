@@ -1,0 +1,530 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Buffer objects, vertex arrays, and vertex attribute pointers.
+
+use super::prelude::*;
+
+impl GlContext {
+    pub(super) fn buffer_for_target(&self, target: u32) -> u32 {
+        match target {
+            constants::ARRAY_BUFFER => self.bound_array_buffer,
+            constants::ELEMENT_ARRAY_BUFFER => self
+                .vaos
+                .get(&self.bound_vao)
+                .map_or(0, |v| v.element_buffer),
+            constants::UNIFORM_BUFFER => self.bound_uniform_buffer,
+            constants::COPY_READ_BUFFER => self.bound_copy_read_buffer,
+            constants::COPY_WRITE_BUFFER => self.bound_copy_write_buffer,
+            constants::PIXEL_PACK_BUFFER => self.bound_pixel_pack_buffer,
+            constants::PIXEL_UNPACK_BUFFER => self.bound_pixel_unpack_buffer,
+            constants::TRANSFORM_FEEDBACK_BUFFER => self.bound_transform_feedback_buffer,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn is_buffer_target(target: u32) -> bool {
+        matches!(
+            target,
+            constants::ARRAY_BUFFER
+                | constants::ELEMENT_ARRAY_BUFFER
+                | constants::UNIFORM_BUFFER
+                | constants::COPY_READ_BUFFER
+                | constants::COPY_WRITE_BUFFER
+                | constants::PIXEL_PACK_BUFFER
+                | constants::PIXEL_UNPACK_BUFFER
+                | constants::TRANSFORM_FEEDBACK_BUFFER
+        )
+    }
+
+    pub fn create_buffer(&mut self) -> u32 {
+        if self.object_limit_reached() || !self.reserve_entry(size_of::<BufferObject>()) {
+            return 0;
+        }
+        let id = self.alloc_id();
+        self.buffers.insert(id, BufferObject::default());
+        id
+    }
+
+    #[inline(never)]
+    pub fn delete_buffer(&mut self, id: u32) {
+        self.clip_cache.clear();
+        let removed = self.buffers.remove(&id).map_or(0, |b| buffer_bytes(&b));
+        self.adjust_memory(removed, 0);
+        if self.bound_array_buffer == id {
+            self.bound_array_buffer = 0;
+        }
+        if self.bound_uniform_buffer == id {
+            self.bound_uniform_buffer = 0;
+        }
+        if self.bound_copy_read_buffer == id {
+            self.bound_copy_read_buffer = 0;
+        }
+        if self.bound_copy_write_buffer == id {
+            self.bound_copy_write_buffer = 0;
+        }
+        if self.bound_pixel_pack_buffer == id {
+            self.bound_pixel_pack_buffer = 0;
+        }
+        if self.bound_pixel_unpack_buffer == id {
+            self.bound_pixel_unpack_buffer = 0;
+        }
+        if self.bound_transform_feedback_buffer == id {
+            self.bound_transform_feedback_buffer = 0;
+        }
+        for vao in self.vaos.values_mut() {
+            if vao.element_buffer == id {
+                vao.element_buffer = 0;
+            }
+            for attrib in &mut vao.attribs {
+                if attrib.buffer == id {
+                    attrib.buffer = 0;
+                }
+            }
+        }
+        for binding in self.ubo_bindings.iter_mut() {
+            if binding.is_some_and(|b| b.id == id) {
+                *binding = None;
+            }
+        }
+        self.bump_ubo_generation();
+    }
+
+    pub fn bind_buffer(&mut self, target: u32, id: u32) {
+        if !Self::is_buffer_target(target) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if id != 0 && !self.buffers.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        match target {
+            constants::ARRAY_BUFFER => self.bound_array_buffer = id,
+            constants::ELEMENT_ARRAY_BUFFER => {
+                if let Some(vao) = self.vaos.get_mut(&self.bound_vao) {
+                    vao.element_buffer = id;
+                }
+            }
+            constants::UNIFORM_BUFFER => self.bound_uniform_buffer = id,
+            constants::COPY_READ_BUFFER => self.bound_copy_read_buffer = id,
+            constants::COPY_WRITE_BUFFER => self.bound_copy_write_buffer = id,
+            constants::PIXEL_PACK_BUFFER => self.bound_pixel_pack_buffer = id,
+            constants::PIXEL_UNPACK_BUFFER => self.bound_pixel_unpack_buffer = id,
+            constants::TRANSFORM_FEEDBACK_BUFFER => self.bound_transform_feedback_buffer = id,
+            _ => {}
+        }
+    }
+
+    pub(super) fn reserve_buffer_growth(&mut self, id: u32, new_len: usize) -> bool {
+        let (old, target) = self.buffers.get(&id).map_or((0, new_len), |b| {
+            let cap = b.data.capacity();
+            (cap, buffer_target_capacity(cap, new_len))
+        });
+        let used = self.memory_used_bytes();
+        let projected = used.saturating_sub(old).saturating_add(target);
+        if projected > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return false;
+        }
+        true
+    }
+
+    #[inline(never)]
+    pub fn buffer_data(&mut self, target: u32, data: &[u8]) {
+        if self.lost() {
+            return;
+        }
+        if !Self::is_buffer_target(target) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let id = self.buffer_for_target(target);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if !self.reserve_buffer_growth(id, data.len()) {
+            return;
+        }
+        let old = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
+        let target_cap = buffer_target_capacity(old, data.len());
+        if let Some(buffer) = self.buffers.get_mut(&id) {
+            if buffer.data.capacity() != target_cap {
+                buffer.data = Vec::with_capacity(target_cap);
+            } else {
+                buffer.data.clear();
+            }
+            buffer.data.extend_from_slice(data);
+        }
+        let new = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
+        self.adjust_memory(old, new);
+        self.bump_buffer_version(id);
+        self.note_buffer_mutation(id, target);
+    }
+
+    #[inline(never)]
+    pub fn buffer_data_zeroed(&mut self, target: u32, size: usize) {
+        if self.lost() {
+            return;
+        }
+        if !Self::is_buffer_target(target) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let id = self.buffer_for_target(target);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if !self.reserve_buffer_growth(id, size) {
+            return;
+        }
+        let old = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
+        let target_cap = buffer_target_capacity(old, size);
+        if let Some(buffer) = self.buffers.get_mut(&id) {
+            if buffer.data.capacity() != target_cap {
+                buffer.data = Vec::with_capacity(target_cap);
+            } else {
+                buffer.data.clear();
+            }
+            buffer.data.resize(size, 0);
+        }
+        let new = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
+        self.adjust_memory(old, new);
+        self.bump_buffer_version(id);
+        self.note_buffer_mutation(id, target);
+    }
+
+    #[inline(never)]
+    pub fn buffer_sub_data(&mut self, target: u32, offset: usize, data: &[u8]) {
+        if self.lost() {
+            return;
+        }
+        if !Self::is_buffer_target(target) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let id = self.buffer_for_target(target);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some(buffer) = self.buffers.get_mut(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let end = offset.saturating_add(data.len());
+        if end > buffer.data.len() {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        buffer.data[offset..end].copy_from_slice(data);
+        self.bump_buffer_version(id);
+        self.note_buffer_mutation(id, target);
+    }
+
+    /// `glGetBufferSubData`: copies a byte range of the bound buffer into `out`.
+    pub fn get_buffer_sub_data(&mut self, target: u32, offset: usize, out: &mut [u8]) {
+        if self.lost() {
+            return;
+        }
+        if !Self::is_buffer_target(target) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let id = self.buffer_for_target(target);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some(buffer) = self.buffers.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        let Some(end) = offset.checked_add(out.len()) else {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        };
+        if end > buffer.data.len() {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        out.copy_from_slice(&buffer.data[offset..end]);
+    }
+
+    pub fn copy_buffer_sub_data(
+        &mut self,
+        read_target: u32,
+        write_target: u32,
+        read_offset: usize,
+        write_offset: usize,
+        size: usize,
+    ) {
+        if self.lost() {
+            return;
+        }
+        if !Self::is_buffer_target(read_target) || !Self::is_buffer_target(write_target) {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let read_id = self.buffer_for_target(read_target);
+        let write_id = self.buffer_for_target(write_target);
+        if read_id == 0 || write_id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some(read_end) = read_offset.checked_add(size) else {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        };
+        let Some(write_end) = write_offset.checked_add(size) else {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        };
+        let read_len = self.buffers.get(&read_id).map_or(0, |b| b.data.len());
+        let write_len = self.buffers.get(&write_id).map_or(0, |b| b.data.len());
+        if read_end > read_len || write_end > write_len {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if read_id == write_id {
+            if let Some(buffer) = self.buffers.get_mut(&read_id) {
+                buffer.data.copy_within(read_offset..read_end, write_offset);
+            }
+        } else {
+            // Chunked so a large copy never allocates a second buffer-sized scratch.
+            const CHUNK: usize = 64 * 1024;
+            let mut scratch = [0u8; CHUNK];
+            let mut copied = 0;
+            while copied < size {
+                let n = (size - copied).min(CHUNK);
+                if let Some(buffer) = self.buffers.get(&read_id) {
+                    scratch[..n].copy_from_slice(
+                        &buffer.data[read_offset + copied..read_offset + copied + n],
+                    );
+                }
+                if let Some(buffer) = self.buffers.get_mut(&write_id) {
+                    buffer.data[write_offset + copied..write_offset + copied + n]
+                        .copy_from_slice(&scratch[..n]);
+                }
+                copied += n;
+            }
+        }
+        self.note_buffer_mutation(write_id, write_target);
+        self.bump_buffer_version(write_id);
+    }
+
+    pub fn bind_buffer_base(&mut self, target: u32, index: u32, id: u32) {
+        if target != constants::UNIFORM_BUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if index as usize >= MAX_UBO_BINDINGS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if id == 0 {
+            self.ubo_bindings[index as usize] = None;
+            self.bump_ubo_generation();
+            return;
+        }
+        if !self.buffers.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        // Resolve the live buffer length at draw time so a later `bufferData` growth is seen.
+        self.ubo_bindings[index as usize] = Some(UboBinding {
+            id,
+            offset: 0,
+            size: None,
+        });
+        self.bump_ubo_generation();
+    }
+
+    pub fn bind_buffer_range(
+        &mut self,
+        target: u32,
+        index: u32,
+        id: u32,
+        offset: usize,
+        size: usize,
+    ) {
+        if target != constants::UNIFORM_BUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        if index as usize >= MAX_UBO_BINDINGS {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if id == 0 {
+            self.ubo_bindings[index as usize] = None;
+            self.bump_ubo_generation();
+            return;
+        }
+        let Some(buffer) = self.buffers.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        };
+        if size == 0 || offset.saturating_add(size) > buffer.data.len() {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        self.ubo_bindings[index as usize] = Some(UboBinding {
+            id,
+            offset,
+            size: Some(size),
+        });
+        self.bump_ubo_generation();
+    }
+
+    pub fn create_vertex_array(&mut self) -> u32 {
+        if self.object_limit_reached() || !self.reserve_entry(size_of::<VertexArray>()) {
+            return 0;
+        }
+        let id = self.alloc_id();
+        self.vaos.insert(id, VertexArray::default());
+        id
+    }
+
+    pub fn delete_vertex_array(&mut self, id: u32) {
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if self.vaos.remove(&id).is_some() {
+            self.adjust_memory(size_of::<VertexArray>(), 0);
+        }
+        if self.bound_vao == id {
+            self.bound_vao = 0;
+        }
+    }
+
+    pub fn bind_vertex_array(&mut self, id: u32) {
+        if id != 0 && !self.vaos.contains_key(&id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        self.bound_vao = id;
+    }
+
+    pub fn enable_vertex_attrib_array(&mut self, loc: u32) {
+        match self.current_vao_attrib_mut(loc) {
+            Some(attrib) => attrib.enabled = true,
+            None => self.set_error(constants::INVALID_VALUE),
+        }
+    }
+
+    pub fn disable_vertex_attrib_array(&mut self, loc: u32) {
+        match self.current_vao_attrib_mut(loc) {
+            Some(attrib) => attrib.enabled = false,
+            None => self.set_error(constants::INVALID_VALUE),
+        }
+    }
+
+    pub(super) fn current_vao_attrib_mut(&mut self, loc: u32) -> Option<&mut VertexAttrib> {
+        if loc as usize >= MAX_VERTEX_ATTRIBS {
+            return None;
+        }
+        let vao = self.vaos.get_mut(&self.bound_vao)?;
+        vao.layout_gen = vao.layout_gen.wrapping_add(1);
+        Some(&mut vao.attribs[loc as usize])
+    }
+
+    pub fn vertex_attrib_pointer(
+        &mut self,
+        loc: u32,
+        size: i32,
+        ty: u32,
+        normalized: bool,
+        stride: i32,
+        offset: usize,
+    ) {
+        self.write_attrib_pointer(
+            loc,
+            size,
+            ty,
+            normalized,
+            stride,
+            offset,
+            AttribPointer::Float,
+        );
+    }
+
+    pub fn vertex_attrib_i_pointer(
+        &mut self,
+        loc: u32,
+        size: i32,
+        ty: u32,
+        stride: i32,
+        offset: usize,
+    ) {
+        self.write_attrib_pointer(loc, size, ty, false, stride, offset, AttribPointer::Integer);
+    }
+
+    /// Shared body of `vertexAttribPointer` and `vertexAttribIPointer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_attrib_pointer(
+        &mut self,
+        loc: u32,
+        size: i32,
+        ty: u32,
+        normalized: bool,
+        stride: i32,
+        offset: usize,
+        kind: AttribPointer,
+    ) {
+        if !(1..=4).contains(&size) || stride < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if type_size(ty).is_none() {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let buffer = self.bound_array_buffer;
+        match self.current_vao_attrib_mut(loc) {
+            Some(attrib) => {
+                *attrib = VertexAttrib {
+                    enabled: attrib.enabled,
+                    size,
+                    ty,
+                    normalized,
+                    stride,
+                    offset,
+                    divisor: attrib.divisor,
+                    buffer,
+                    integer: kind == AttribPointer::Integer,
+                    generic: attrib.generic,
+                };
+            }
+            None => self.set_error(constants::INVALID_VALUE),
+        }
+    }
+
+    pub fn vertex_attrib_divisor(&mut self, loc: u32, divisor: u32) {
+        match self.current_vao_attrib_mut(loc) {
+            Some(attrib) => attrib.divisor = divisor,
+            None => self.set_error(constants::INVALID_VALUE),
+        }
+    }
+
+    pub fn vertex_attrib_4f(&mut self, loc: u32, x: f32, y: f32, z: f32, w: f32) {
+        match self.current_vao_attrib_mut(loc) {
+            Some(attrib) => attrib.generic = [x, y, z, w],
+            None => self.set_error(constants::INVALID_VALUE),
+        }
+    }
+
+    /// `glVertexAttribI4i`: the integer generic value is stored as its exact `f32` value.
+    pub fn vertex_attrib_i4i(&mut self, loc: u32, x: i32, y: i32, z: i32, w: i32) {
+        self.vertex_attrib_4f(loc, x as f32, y as f32, z as f32, w as f32);
+    }
+
+    /// `glVertexAttribI4ui`: the unsigned generic value is stored as its exact `f32` value.
+    pub fn vertex_attrib_i4ui(&mut self, loc: u32, x: u32, y: u32, z: u32, w: u32) {
+        self.vertex_attrib_4f(loc, x as f32, y as f32, z as f32, w as f32);
+    }
+}

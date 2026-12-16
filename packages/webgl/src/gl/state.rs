@@ -1,0 +1,1185 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Context construction, lifecycle, limits, and fixed-function queries.
+
+use super::prelude::*;
+
+/// Complete WebGL 1 & WebGL 2 context: objects, bindings, fixed-function state, and draws.
+pub struct GlContext {
+    pub(super) api: GlApi,
+    /// Canvas size the page asked for; `default_target` may be smaller (display-box cap).
+    pub(super) logical_width: u32,
+    pub(super) logical_height: u32,
+    /// CSS box the canvas is displayed in, when the shim reported one.
+    pub(super) display_size: Option<(u32, u32)>,
+    pub(super) max_memory_bytes: usize,
+    /// Opt-in quality/performance knobs; `GlQuality::exact()` by default.
+    pub(super) quality: GlQuality,
+    /// O(1) retained-byte counter, updated on every allocation and release.
+    pub(super) memory_bytes: usize,
+    pub(super) alpha: bool,
+    pub(super) premultiplied_alpha: bool,
+    pub(super) preserve_drawing_buffer: bool,
+    pub(super) default_target: Box<RenderTarget>,
+    pub(super) dirty: bool,
+    pub(super) error: u32,
+    pub(super) next_id: u32,
+    pub(super) buffers: IdMap<BufferObject>,
+    pub(super) textures: IdMap<Texture>,
+    pub(super) samplers: IdMap<SamplerState>,
+    pub(super) renderbuffers: IdMap<RenderbufferObject>,
+    pub(super) framebuffers: IdMap<FramebufferObject>,
+    /// Per-texture mask of zeroed mip levels, plus the `texStorage` immutable bit.
+    pub(super) texture_zero_levels: IdMap<u64>,
+    /// FBOs with a nonzero `fbo_dirty_mask`, so a draw syncs only sampled attachments.
+    pub(super) dirty_fbos: Vec<u32>,
+    pub(super) vaos: IdMap<VertexArray>,
+    pub(super) shaders: IdMap<ShaderObject>,
+    /// Boxed so a hash bucket stores a pointer instead of the whole program object.
+    pub(super) programs: IdMap<Box<ProgramObject>>,
+    pub(super) bound_array_buffer: u32,
+    pub(super) bound_uniform_buffer: u32,
+    pub(super) bound_copy_read_buffer: u32,
+    pub(super) bound_copy_write_buffer: u32,
+    pub(super) bound_pixel_pack_buffer: u32,
+    pub(super) bound_pixel_unpack_buffer: u32,
+    pub(super) bound_transform_feedback_buffer: u32,
+    pub(super) ubo_bindings: Box<[Option<UboBinding>]>,
+    /// Bumped by every change that can alter a program's uniform-block inputs.
+    pub(super) ubo_generation: u64,
+    pub(super) bound_vao: u32,
+    pub(super) bound_read_fbo: u32,
+    pub(super) bound_draw_fbo: u32,
+    /// `READ_BUFFER` of the default framebuffer, which has no `FramebufferObject`.
+    pub(super) default_read_buffer: ReadBuffer,
+    pub(super) bound_renderbuffer: u32,
+    pub(super) bound_textures: [u32; MAX_SAMPLERS],
+    /// `TEXTURE_2D_ARRAY` bindings, tracked separately from the 2D/cube slot per unit.
+    pub(super) bound_textures_array: [u32; MAX_SAMPLERS],
+    /// `TEXTURE_3D` bindings, tracked separately from the 2D/cube slot per unit.
+    pub(super) bound_textures_3d: [u32; MAX_SAMPLERS],
+    pub(super) bound_samplers: [u32; MAX_SAMPLERS],
+    pub(super) active_texture: u32,
+    pub(super) current_program: Option<u32>,
+    pub(super) cap_bits: u16,
+    pub(super) viewport: [i32; 4],
+    pub(super) scissor_box: [i32; 4],
+    pub(super) color_mask: [bool; 4],
+    pub(super) clear_color_value: [f32; 4],
+    pub(super) clear_depth_value: f32,
+    pub(super) clear_stencil_value: i32,
+    pub(super) depth_mask: bool,
+    pub(super) depth_func: u32,
+    pub(super) depth_range: [f32; 2],
+    pub(super) stencil_state: StencilState,
+    pub(super) blend_state: BlendState,
+    pub(super) cull_mode: u32,
+    pub(super) front_face: u32,
+    pub(super) polygon_offset_factor: f32,
+    pub(super) polygon_offset_units: f32,
+    pub(super) line_width: f32,
+    pub(super) unpack: UnpackParams,
+    pub(super) pack_alignment: usize,
+    pub(super) pack_row_length: usize,
+    pub(super) pack_skip_pixels: usize,
+    pub(super) pack_skip_rows: usize,
+    /// Set by `force_context_loss`; every mutating and draw entry point short-circuits.
+    pub(super) context_lost: bool,
+    pub(super) rasterizer: One<Rasterizer>,
+    /// Latest draw-state snapshot, filled before each draw so it never lives on the draw stack.
+    pub(super) draw_state: DrawState,
+    pub(super) vs_vm: One<ShaderVm>,
+    pub(super) fs_vm: One<ShaderVm>,
+    pub(super) vs_outputs: Vec<Lane16>,
+    /// Compact clip vertices for the current pass: `5 + vary_stride` floats per vertex.
+    pub(super) clip_verts: ClipVerts,
+    /// Compact deduped unique vertices for the current instanced pass.
+    pub(super) unique_verts: ClipVerts,
+    /// Per-vertex frustum outcode for `unique_verts`, filled while shading when culling.
+    pub(super) unique_outcodes: Vec<u8>,
+    pub(super) used_verts: Vec<u32>,
+    pub(super) remap: Vec<u32>,
+    /// Generation stamp per `remap` slot, so a dense draw never clears the whole table.
+    pub(super) remap_stamp: Vec<u32>,
+    /// Open-addressed `(index, unique slot)` table for the high-span dedup path.
+    pub(super) dedup_keys: Vec<u32>,
+    pub(super) dedup_vals: Vec<u32>,
+    /// Generation stamp per `dedup_keys` slot, replacing a full-table clear on every draw.
+    pub(super) dedup_stamp: Vec<u32>,
+    /// Generation counter shared by `remap_stamp` and `dedup_stamp`; 0 means never written.
+    pub(super) dedup_gen: u32,
+    /// Per-index unique slot, so every deduped draw reads it sequentially during expansion.
+    pub(super) dedup_remapped: Vec<u32>,
+    /// Last dense dedup input, so repeated draws of one mesh reuse `remap` and `used_verts`.
+    pub(super) dedup_cached_indices: Vec<u32>,
+    /// True while `remap`, `used_verts` and `dedup_remapped` match `dedup_cached_indices`.
+    pub(super) dedup_cache_valid: bool,
+    /// Identity of the dense dedup input, when `dedup_cached_indices` came from a keyed draw.
+    pub(super) dedup_cache_key: Option<IndexSlice>,
+    /// Active attribute `(location, input slot)` pairs, expanded per matrix column.
+    pub(super) active_locs: Vec<(u32, u32)>,
+    /// `(program, link gen, VAO, VAO layout)` that built `active_locs` and `attribute_inst_mask`.
+    pub(super) attribute_layout_key: Option<AttributeLayoutKey>,
+    /// Per-instance attribute slot mask built with `attribute_layout_key`.
+    pub(super) attribute_inst_mask: u64,
+    /// `(program, link gen, VAO, VAO layout)` that built the resolved attribute tables.
+    pub(super) resolved_attribs_key: Option<AttributeLayoutKey>,
+    /// Per-vertex and per-instance counts in the resolved attribute tables.
+    pub(super) resolved_attribs_counts: (usize, usize),
+    pub(super) index_scratch: Vec<u32>,
+    /// Source identity of the decoded indices in `index_scratch`, when it came from `read_indices`.
+    pub(super) index_scratch_source: Option<IndexSource>,
+    /// Reused 16-lane attribute inputs, so no draw builds them on stack.
+    pub(super) attrib_inputs: Box<[Lane16]>,
+    /// Reused resolved per-vertex and per-instance attribute tables.
+    pub(super) per_vertex_attribs: Box<[ResolvedAttrib]>,
+    pub(super) per_instance_attribs: Box<[ResolvedAttrib]>,
+    /// Reused uniform-block copy plan and block bases for `sync_uniform_blocks`.
+    pub(super) ubo_copies: Vec<UniformBlockCopy>,
+    pub(super) vs_block_bases: Vec<u16>,
+    pub(super) fs_block_bases: Vec<u16>,
+    /// Reused transpose buffer for `uniform_matrix*fv` with `transpose = true`.
+    pub(super) uniform_scratch: Vec<f32>,
+    pub(super) last_vertex_batches: u32,
+    /// `(program, uniform_gen)` the last `vs_vm.init_draw` ran for; `(0, 0)` means none.
+    pub(super) last_vs_draw: (u32, u64),
+    /// The folded vertex plan and the `(program, uniform_gen)` it was built for.
+    pub(super) vs_plan: Option<VsPlanCache>,
+    /// Reusable buffers a per-draw vertex-plan rebuild borrows instead of allocating.
+    pub(super) vs_scratch: VsFastScratch,
+    /// Monotonic write generation assigned to `BufferObject::version` on every write.
+    pub(super) next_buffer_version: u64,
+    /// Bumped on every successful link, so a clip-cache key misses after a relink.
+    pub(super) program_link_gen: u64,
+    /// Vertex-shader output of unchanged static draws, so a repeat draw skips the VS.
+    pub(super) clip_cache: StaticClipCache,
+    /// Test-only clip-cache hit count, proving a static frame reuses vertex output.
+    #[cfg(test)]
+    pub(super) clip_cache_hits: u64,
+    /// Test-only decoded-index count, proving repeated draws reuse the staged indices.
+    #[cfg(test)]
+    pub(super) index_decodes: u64,
+    /// Test-only index comparison count, proving keyed dedup skips scanning index bytes.
+    #[cfg(test)]
+    pub(super) index_matches: u64,
+    /// Test-only FBO plane hydration copies, proving zero/clear/version skips retire work.
+    #[cfg(test)]
+    pub(super) fbo_hydrate_copies: u64,
+    /// Test-only color plane syncs into their attachments, proving clean planes skip uploads.
+    #[cfg(test)]
+    pub(super) fbo_sync_color_uploads: u64,
+    /// Test-only depth plane syncs into their attachments, proving read-only depth skips writeback.
+    #[cfg(test)]
+    pub(super) fbo_sync_depth_uploads: u64,
+    /// Test-only fresh FBO target builds, proving attachment switches reuse targets.
+    #[cfg(test)]
+    pub(super) fbo_target_builds: u64,
+    /// Test-only evicted FBO target count, proving inactive caps retain active chains.
+    #[cfg(test)]
+    pub(super) fbo_target_evictions: u64,
+    /// Monotonic stamp assigned to an FBO target on bind or rebuild.
+    pub(super) fbo_use_clock: u32,
+}
+
+/// One heap-allocated value built in place in a `Vec` buffer. Growing a one-element `Vec`
+/// allocates before the value exists, so an outlined constructor writes straight into the heap
+/// buffer instead of a stack temporary like `Box::new(T::new())` does.
+pub(super) struct One<T>(Vec<T>);
+
+impl<T> core::ops::Deref for One<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0[0]
+    }
+}
+
+impl<T> core::ops::DerefMut for One<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0[0]
+    }
+}
+
+impl GlContext {
+    pub fn new(config: ContextConfig) -> Result<Self, &'static str> {
+        let ContextConfig {
+            width,
+            height,
+            api,
+            depth,
+            stencil,
+            alpha,
+            premultiplied_alpha,
+            preserve_drawing_buffer,
+            max_memory_bytes,
+        } = config;
+        if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
+            return Err("framebuffer dimensions exceed MAX_TARGET_DIM");
+        }
+        // Check the estimate before allocating so an oversized canvas never touches the heap.
+        if target_byte_estimate(width, height, depth, stencil) > max_memory_bytes {
+            return Err("framebuffer exceeds max_memory_bytes");
+        }
+        let mut default_target = Box::new(RenderTarget::new(width, height, depth, stencil)?);
+        // The default vertex array is a live object too, so it shares the same budget.
+        let default_vao_bytes = size_of::<VertexArray>();
+        if default_target.byte_size().saturating_add(default_vao_bytes) > max_memory_bytes {
+            return Err("framebuffer exceeds max_memory_bytes");
+        }
+        if !alpha {
+            default_target.force_opaque_alpha();
+        }
+        let memory_bytes = default_target.byte_size().saturating_add(default_vao_bytes);
+        let mut vaos = IdMap::default();
+        vaos.insert(0, VertexArray::default());
+        let rasterizer = Self::boxed_rasterizer(max_memory_bytes);
+        Ok(Self {
+            api,
+            logical_width: width,
+            logical_height: height,
+            display_size: None,
+            max_memory_bytes,
+            quality: GlQuality::exact(),
+            memory_bytes,
+            alpha,
+            premultiplied_alpha,
+            preserve_drawing_buffer,
+            default_target,
+            dirty: true,
+            error: constants::NO_ERROR,
+            next_id: 1,
+            buffers: IdMap::default(),
+            textures: IdMap::default(),
+            samplers: IdMap::default(),
+            renderbuffers: IdMap::default(),
+            framebuffers: IdMap::default(),
+            texture_zero_levels: IdMap::default(),
+            dirty_fbos: Vec::new(),
+            vaos,
+            shaders: IdMap::default(),
+            programs: IdMap::default(),
+            bound_array_buffer: 0,
+            bound_uniform_buffer: 0,
+            bound_copy_read_buffer: 0,
+            bound_copy_write_buffer: 0,
+            bound_pixel_pack_buffer: 0,
+            bound_pixel_unpack_buffer: 0,
+            bound_transform_feedback_buffer: 0,
+            ubo_bindings: vec![None; MAX_UBO_BINDINGS].into_boxed_slice(),
+            ubo_generation: 1,
+            bound_vao: 0,
+            bound_read_fbo: 0,
+            bound_draw_fbo: 0,
+            default_read_buffer: ReadBuffer::Default,
+            bound_renderbuffer: 0,
+            bound_textures: [0; MAX_SAMPLERS],
+            bound_textures_array: [0; MAX_SAMPLERS],
+            bound_textures_3d: [0; MAX_SAMPLERS],
+            bound_samplers: [0; MAX_SAMPLERS],
+            active_texture: constants::TEXTURE0,
+            current_program: None,
+            cap_bits: 0,
+            viewport: [0, 0, width as i32, height as i32],
+            scissor_box: [0, 0, width as i32, height as i32],
+            color_mask: [true; 4],
+            clear_color_value: [0.0; 4],
+            clear_depth_value: 1.0,
+            clear_stencil_value: 0,
+            depth_mask: true,
+            depth_func: constants::LESS,
+            depth_range: [0.0, 1.0],
+            stencil_state: StencilState::default(),
+            blend_state: BlendState::default(),
+            cull_mode: constants::BACK,
+            front_face: constants::CCW,
+            polygon_offset_factor: 0.0,
+            polygon_offset_units: 0.0,
+            line_width: 1.0,
+            unpack: UnpackParams::default(),
+            pack_alignment: 4,
+            pack_row_length: 0,
+            pack_skip_pixels: 0,
+            pack_skip_rows: 0,
+            context_lost: false,
+            rasterizer,
+            draw_state: DrawState::default(),
+            vs_vm: Self::boxed_shader_vm(),
+            fs_vm: Self::boxed_shader_vm(),
+            vs_outputs: Vec::new(),
+            clip_verts: ClipVerts::new(),
+            unique_verts: ClipVerts::new(),
+            unique_outcodes: Vec::new(),
+            used_verts: Vec::new(),
+            remap: Vec::new(),
+            remap_stamp: Vec::new(),
+            dedup_keys: Vec::new(),
+            dedup_vals: Vec::new(),
+            dedup_stamp: Vec::new(),
+            dedup_gen: 0,
+            dedup_remapped: Vec::new(),
+            dedup_cached_indices: Vec::new(),
+            dedup_cache_valid: false,
+            dedup_cache_key: None,
+            active_locs: Vec::new(),
+            attribute_layout_key: None,
+            attribute_inst_mask: 0,
+            resolved_attribs_key: None,
+            resolved_attribs_counts: (0, 0),
+            index_scratch: Vec::new(),
+            index_scratch_source: None,
+            attrib_inputs: vec![Lane16::zero(); MAX_ATTRIB_SLOTS].into_boxed_slice(),
+            per_vertex_attribs: vec![ResolvedAttrib::default(); MAX_VERTEX_ATTRIBS]
+                .into_boxed_slice(),
+            per_instance_attribs: vec![ResolvedAttrib::default(); MAX_VERTEX_ATTRIBS]
+                .into_boxed_slice(),
+            ubo_copies: Vec::new(),
+            vs_block_bases: Vec::new(),
+            fs_block_bases: Vec::new(),
+            uniform_scratch: Vec::new(),
+            last_vertex_batches: 0,
+            last_vs_draw: (0, 0),
+            vs_plan: None,
+            vs_scratch: VsFastScratch::default(),
+            next_buffer_version: 0,
+            program_link_gen: 0,
+            clip_cache: StaticClipCache::default(),
+            #[cfg(test)]
+            clip_cache_hits: 0,
+            #[cfg(test)]
+            index_decodes: 0,
+            #[cfg(test)]
+            index_matches: 0,
+            #[cfg(test)]
+            fbo_hydrate_copies: 0,
+            #[cfg(test)]
+            fbo_sync_color_uploads: 0,
+            #[cfg(test)]
+            fbo_sync_depth_uploads: 0,
+            #[cfg(test)]
+            fbo_target_builds: 0,
+            #[cfg(test)]
+            fbo_target_evictions: 0,
+            fbo_use_clock: 0,
+        })
+    }
+
+    /// Allocates a capped rasterizer directly in its heap buffer, off the caller's stack frame.
+    #[inline(never)]
+    pub(super) fn boxed_rasterizer(max_memory_bytes: usize) -> One<Rasterizer> {
+        let ctor = core::hint::black_box(Rasterizer::new as fn() -> Rasterizer);
+        let mut storage = Vec::with_capacity(1);
+        storage.resize_with(1, || ctor());
+        let mut rasterizer = One(storage);
+        rasterizer.set_max_scratch_bytes(max_memory_bytes);
+        rasterizer
+    }
+
+    /// Allocates a fresh shader VM directly in its heap buffer, off the caller's stack frame.
+    #[inline(never)]
+    pub(super) fn boxed_shader_vm() -> One<ShaderVm> {
+        let ctor = core::hint::black_box(ShaderVm::new as fn() -> ShaderVm);
+        let mut storage = Vec::with_capacity(1);
+        storage.resize_with(1, || ctor());
+        One(storage)
+    }
+
+    pub(super) fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(super) fn set_error(&mut self, code: u32) {
+        if self.error == constants::NO_ERROR {
+            self.error = code;
+        }
+    }
+
+    /// Invalidates every program's cached uniform-block copy.
+    pub(super) fn bump_ubo_generation(&mut self) {
+        self.ubo_generation = self.ubo_generation.wrapping_add(1).max(1);
+    }
+
+    /// Assigns `id` a fresh write generation, so a clip-cache key misses after the write.
+    pub(super) fn bump_buffer_version(&mut self, id: u32) {
+        self.next_buffer_version = self.next_buffer_version.wrapping_add(1).max(1);
+        let version = self.next_buffer_version;
+        if let Some(buffer) = self.buffers.get_mut(&id) {
+            buffer.version = version;
+        }
+    }
+
+    /// Bumps the UBO generation only when `id` can feed a uniform block.
+    pub(super) fn note_buffer_mutation(&mut self, id: u32, target: u32) {
+        let bound_ubo = self
+            .ubo_bindings
+            .iter()
+            .flatten()
+            .any(|binding| binding.id == id);
+        if target == constants::UNIFORM_BUFFER || bound_ubo {
+            self.bump_ubo_generation();
+        }
+    }
+
+    /// Marks one mip level of `id` as all zero or no longer known zero.
+    #[inline(never)]
+    pub(super) fn set_texture_level_zero(&mut self, id: u32, level: usize, zero: bool) {
+        if level >= MAX_TEXTURE_MIP_LEVELS {
+            return;
+        }
+        if let Some(slot) = self.texture_zero_levels.get_mut(&id) {
+            if zero {
+                *slot |= 1u64 << level;
+            } else {
+                *slot &= !(1u64 << level);
+            }
+        }
+    }
+
+    /// Replaces the whole zero-level mask of `id` after a storage or mipmap change.
+    #[inline(never)]
+    pub(super) fn set_texture_zero_levels(&mut self, id: u32, levels: usize, zero: bool) {
+        let mask: u64 = if !zero {
+            0
+        } else if levels >= MAX_TEXTURE_MIP_LEVELS {
+            (1u64 << MAX_TEXTURE_MIP_LEVELS) - 1
+        } else if levels == 0 {
+            0
+        } else {
+            (1u64 << levels) - 1
+        };
+        if let Some(slot) = self.texture_zero_levels.get_mut(&id) {
+            *slot = (*slot & TEXTURE_IMMUTABLE_BIT) | mask;
+        }
+    }
+
+    /// Marks `id` as `texStorage` immutable storage, which a level replacement must keep.
+    pub(super) fn mark_texture_immutable(&mut self, id: u32) {
+        if let Some(slot) = self.texture_zero_levels.get_mut(&id) {
+            *slot |= TEXTURE_IMMUTABLE_BIT;
+        }
+    }
+
+    pub(super) fn texture_is_immutable(&self, id: u32) -> bool {
+        self.texture_zero_levels
+            .get(&id)
+            .is_some_and(|mask| mask & TEXTURE_IMMUTABLE_BIT != 0)
+    }
+
+    pub(super) fn texture_level_is_zero(&self, id: u32, level: usize) -> bool {
+        level < MAX_TEXTURE_MIP_LEVELS
+            && self
+                .texture_zero_levels
+                .get(&id)
+                .is_some_and(|mask| mask & (1u64 << level) != 0)
+    }
+
+    /// True when an attachment's stored image is known to be all zero bytes.
+    pub(super) fn attachment_is_zero(&self, attachment: Attachment) -> bool {
+        match attachment {
+            Attachment::Texture { id, level, .. } => {
+                self.texture_level_is_zero(id, level.max(0) as usize)
+            }
+            Attachment::Renderbuffer { id } => {
+                self.renderbuffers.get(&id).is_some_and(|rb| rb.zeroed)
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), &'static str> {
+        if width > MAX_TARGET_DIM || height > MAX_TARGET_DIM {
+            self.set_error(constants::INVALID_VALUE);
+            return Err("framebuffer dimensions exceed MAX_TARGET_DIM");
+        }
+        let (bw, bh) = self.backing_dimensions_for(width, height);
+        if !self.default_target_fits(bw, bh) {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return Err("framebuffer exceeds max_memory_bytes");
+        }
+        self.default_target_resize(bw, bh)?;
+        // Canvas dimension assignment resets the drawing buffer even when the size is unchanged.
+        let color = if self.alpha {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        self.default_target.clear_color(color, [true; 4], None);
+        self.default_target.clear_depth(1.0, true, None);
+        self.default_target.clear_stencil(0, 0xFF, None);
+        self.dirty = true;
+        self.clip_cache.clear();
+        self.logical_width = width;
+        self.logical_height = height;
+        self.viewport = [0, 0, width as i32, height as i32];
+        self.scissor_box = [0, 0, width as i32, height as i32];
+        Ok(())
+    }
+
+    /// Reports the CSS box the canvas occupies, so a `clamp_to_display_box` context paints
+    /// no more backing pixels than the box can show. `0` in either axis clears the cap.
+    pub fn set_display_size(&mut self, width: u32, height: u32) {
+        let previous = self.display_size;
+        self.display_size = if width > 0 && height > 0 {
+            Some((width, height))
+        } else {
+            None
+        };
+        let (bw, bh) = self.backing_dimensions();
+        if (bw, bh) == (self.default_target.width, self.default_target.height) {
+            return;
+        }
+        if self.default_target_resize(bw, bh).is_err() {
+            // Keeping the previous cap leaves `display_size` and the backing plane in step.
+            self.display_size = previous;
+        }
+    }
+
+    /// Backing size the default drawing buffer should have for a `logical` canvas size.
+    pub(super) fn backing_dimensions_for(&self, width: u32, height: u32) -> (u32, u32) {
+        match self.display_size {
+            Some((dw, dh)) if self.quality.clamp_to_display_box => {
+                (width.min(dw).max(1), height.min(dh).max(1))
+            }
+            _ => (width, height),
+        }
+    }
+
+    /// Backing size the default drawing buffer should have right now.
+    pub(super) fn backing_dimensions(&self) -> (u32, u32) {
+        self.backing_dimensions_for(self.logical_width, self.logical_height)
+    }
+
+    /// True when resizing the default drawing buffer to `(width, height)` fits the budget.
+    pub(super) fn default_target_fits(&self, width: u32, height: u32) -> bool {
+        let old = self.default_target.byte_size();
+        let new = target_byte_estimate(
+            width,
+            height,
+            self.default_target.depth.is_some(),
+            self.default_target.stencil.is_some(),
+        );
+        self.memory_used_bytes()
+            .saturating_sub(old)
+            .saturating_add(new)
+            <= self.max_memory_bytes
+    }
+
+    /// Reallocates the default drawing buffer, keeping the byte counter and alpha invariant.
+    pub(super) fn default_target_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), &'static str> {
+        let old = self.default_target.byte_size();
+        self.default_target.resize(width, height)?;
+        if !self.alpha {
+            // The fresh plane is zero-filled, so restore the opaque invariant before any read.
+            self.default_target.force_opaque_alpha();
+        }
+        let resized = self.default_target.byte_size();
+        self.adjust_memory(old, resized);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn framebuffer_rgba8(&self) -> &[u8] {
+        self.default_target.primary_rgba8().unwrap_or(&[])
+    }
+
+    /// Backing size of the default drawing buffer, matching `framebuffer_rgba8()` length.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.default_target.width, self.default_target.height)
+    }
+
+    /// Canvas size the page asked for, which is also the coordinate space of viewport and
+    /// scissor boxes; it differs from `dimensions()` only under a display-box cap.
+    pub fn logical_dimensions(&self) -> (u32, u32) {
+        (self.logical_width, self.logical_height)
+    }
+
+    /// Installs the quality knobs, propagating the raster toggle immediately.
+    pub fn set_quality(&mut self, quality: GlQuality) {
+        self.quality = quality;
+        self.rasterizer.set_vrs_2x2(quality.vrs_2x2);
+    }
+
+    /// The active quality knobs.
+    pub fn quality(&self) -> GlQuality {
+        self.quality
+    }
+
+    /// Largest power-of-two square side allocatable as an RGBA8 plane within half the budget.
+    pub(super) fn max_allocatable_side(&self) -> u32 {
+        let budget = self.max_memory_bytes / 2;
+        let mut side = 1u32;
+        while side < MAX_TEXTURE_DIM {
+            let next = side * 2;
+            let bytes = (next as usize)
+                .saturating_mul(next as usize)
+                .saturating_mul(4);
+            if bytes > budget {
+                break;
+            }
+            side = next;
+        }
+        side
+    }
+
+    /// Largest power-of-two cube side whose six RGBA8 faces fit half the budget.
+    pub(super) fn max_cube_side(&self) -> u32 {
+        let budget = self.max_memory_bytes / 2;
+        let mut side = 1u32;
+        while side < MAX_TEXTURE_DIM {
+            let next = side * 2;
+            let bytes = (next as usize)
+                .saturating_mul(next as usize)
+                .saturating_mul(4)
+                .saturating_mul(6);
+            if bytes > budget {
+                break;
+            }
+            side = next;
+        }
+        side
+    }
+
+    /// Largest power-of-two 3D side whose RGBA8 volume fits half the budget.
+    pub(super) fn max_allocatable_3d_side(&self) -> u32 {
+        let budget = self.max_memory_bytes / 2;
+        let mut side = 1u32;
+        while side < MAX_TEXTURE_DIM {
+            let next = side * 2;
+            let bytes = (next as usize)
+                .saturating_mul(next as usize)
+                .saturating_mul(next as usize)
+                .saturating_mul(4);
+            if bytes > budget {
+                break;
+            }
+            side = next;
+        }
+        side
+    }
+
+    /// The stored context attributes, so the shim never keeps a second copy.
+    pub fn get_context_attributes(&self) -> ContextConfig {
+        ContextConfig {
+            width: self.logical_width,
+            height: self.logical_height,
+            api: self.api,
+            depth: self.default_target.depth.is_some(),
+            stencil: self.default_target.stencil.is_some(),
+            alpha: self.alpha,
+            premultiplied_alpha: self.premultiplied_alpha,
+            preserve_drawing_buffer: self.preserve_drawing_buffer,
+            max_memory_bytes: self.max_memory_bytes,
+        }
+    }
+
+    /// Answers `glGetParameter` from the same limits and state enforcement uses.
+    pub fn get_parameter(&mut self, pname: u32) -> ParameterValue {
+        // A lost context reports nothing; the shim returns null without setting an error.
+        if self.context_lost {
+            return ParameterValue::Unsupported;
+        }
+        match pname {
+            constants::MAX_TEXTURE_SIZE | constants::MAX_RENDERBUFFER_SIZE => {
+                ParameterValue::Int(self.max_allocatable_side() as i32)
+            }
+            constants::MAX_CUBE_MAP_TEXTURE_SIZE => {
+                ParameterValue::Int(self.max_cube_side() as i32)
+            }
+            constants::MAX_VIEWPORT_DIMS => {
+                let side = self.max_allocatable_side() as i32;
+                ParameterValue::Ints(vec![side, side])
+            }
+            constants::UNPACK_ALIGNMENT => ParameterValue::Int(self.unpack.alignment as i32),
+            constants::PACK_ALIGNMENT => ParameterValue::Int(self.pack_alignment as i32),
+            constants::MAX_VERTEX_ATTRIBS => ParameterValue::Int(MAX_VERTEX_ATTRIBS as i32),
+            constants::MAX_VERTEX_UNIFORM_VECTORS => {
+                ParameterValue::Int(MAX_VERTEX_UNIFORM_VECTORS as i32)
+            }
+            constants::MAX_FRAGMENT_UNIFORM_VECTORS => {
+                ParameterValue::Int(MAX_FRAGMENT_UNIFORM_VECTORS as i32)
+            }
+            constants::MAX_VARYING_VECTORS => ParameterValue::Int((MAX_VARYING_SLOTS / 4) as i32),
+            constants::MAX_TEXTURE_IMAGE_UNITS
+            | constants::MAX_VERTEX_TEXTURE_IMAGE_UNITS
+            | constants::MAX_COMBINED_TEXTURE_IMAGE_UNITS => {
+                ParameterValue::Int(MAX_SAMPLERS as i32)
+            }
+            constants::MAX_DRAW_BUFFERS | constants::MAX_COLOR_ATTACHMENTS => {
+                ParameterValue::Int(MAX_MRT_OUTPUTS as i32)
+            }
+            constants::MAX_UNIFORM_BUFFER_BINDINGS => ParameterValue::Int(MAX_UBO_BINDINGS as i32),
+            constants::MAX_3D_TEXTURE_SIZE => {
+                ParameterValue::Int(self.max_allocatable_3d_side() as i32)
+            }
+            constants::MAX_ARRAY_TEXTURE_LAYERS => {
+                ParameterValue::Int(MAX_ARRAY_TEXTURE_LAYERS as i32)
+            }
+            constants::MAX_SAMPLES => ParameterValue::Int(MAX_SAMPLES as i32),
+            constants::MAX_UNIFORM_BLOCK_SIZE => ParameterValue::Int(MAX_UNIFORM_BLOCK_SIZE),
+            constants::MAX_COMBINED_UNIFORM_BLOCKS
+            | constants::MAX_VERTEX_UNIFORM_BLOCKS
+            | constants::MAX_FRAGMENT_UNIFORM_BLOCKS => {
+                ParameterValue::Int(MAX_UBO_BINDINGS as i32)
+            }
+            constants::MAX_ELEMENTS_VERTICES | constants::MAX_ELEMENTS_INDICES => {
+                ParameterValue::Int(MAX_ELEMENTS)
+            }
+            constants::MAX_TEXTURE_LOD_BIAS => ParameterValue::Float(MAX_TEXTURE_LOD_BIAS),
+            constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(MAX_ANISOTROPY),
+            constants::UNIFORM_BUFFER_OFFSET_ALIGNMENT => {
+                ParameterValue::Int(UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+            }
+            constants::VIEWPORT => ParameterValue::Ints(self.viewport.to_vec()),
+            constants::SCISSOR_BOX => ParameterValue::Ints(self.scissor_box.to_vec()),
+            constants::COLOR_CLEAR_VALUE => ParameterValue::Floats(self.clear_color_value.to_vec()),
+            constants::BLEND_COLOR => {
+                ParameterValue::Floats(self.blend_state.constant_color.to_vec())
+            }
+            constants::DEPTH_CLEAR_VALUE => ParameterValue::Float(self.clear_depth_value),
+            constants::STENCIL_CLEAR_VALUE => ParameterValue::Int(self.clear_stencil_value),
+            constants::DEPTH_RANGE => ParameterValue::Floats(self.depth_range.to_vec()),
+            constants::BLEND
+            | constants::DEPTH_TEST
+            | constants::CULL_FACE
+            | constants::SCISSOR_TEST
+            | constants::STENCIL_TEST
+            | constants::DITHER
+            | constants::POLYGON_OFFSET_FILL => ParameterValue::Bool(self.is_enabled(pname)),
+            constants::DEPTH_WRITEMASK => ParameterValue::Bool(self.depth_mask),
+            constants::COLOR_WRITEMASK => ParameterValue::BoolArray(self.color_mask.to_vec()),
+            constants::ARRAY_BUFFER_BINDING => ParameterValue::Int(self.bound_array_buffer as i32),
+            constants::ELEMENT_ARRAY_BUFFER_BINDING => ParameterValue::Int(
+                self.vaos
+                    .get(&self.bound_vao)
+                    .map_or(0, |v| v.element_buffer) as i32,
+            ),
+            // `VERTEX_ARRAY_BINDING` (0x85B5) is the default VAO id 0 when none is bound.
+            0x85B5 => ParameterValue::Int(self.bound_vao as i32),
+            constants::RENDERBUFFER_BINDING => ParameterValue::Int(self.bound_renderbuffer as i32),
+            constants::ACTIVE_TEXTURE => ParameterValue::Int(self.active_texture as i32),
+            constants::TEXTURE_BINDING_2D => {
+                ParameterValue::Int(self.texture_binding(TextureTarget::Tex2D) as i32)
+            }
+            constants::TEXTURE_BINDING_CUBE_MAP => {
+                ParameterValue::Int(self.texture_binding(TextureTarget::CubeMap) as i32)
+            }
+            constants::TEXTURE_BINDING_2D_ARRAY => {
+                ParameterValue::Int(self.texture_binding(TextureTarget::Tex2DArray) as i32)
+            }
+            constants::TEXTURE_BINDING_3D => {
+                ParameterValue::Int(self.texture_binding(TextureTarget::Tex3D) as i32)
+            }
+            constants::SAMPLES => ParameterValue::Int(0),
+            constants::IMPLEMENTATION_COLOR_READ_FORMAT => {
+                ParameterValue::Int(constants::RGBA as i32)
+            }
+            constants::IMPLEMENTATION_COLOR_READ_TYPE => {
+                ParameterValue::Int(constants::UNSIGNED_BYTE as i32)
+            }
+            constants::CURRENT_PROGRAM => {
+                ParameterValue::Int(self.current_program.unwrap_or(0) as i32)
+            }
+            constants::FRAMEBUFFER_BINDING => ParameterValue::Int(self.bound_draw_fbo as i32),
+            constants::READ_FRAMEBUFFER_BINDING => ParameterValue::Int(self.bound_read_fbo as i32),
+            constants::VERSION => ParameterValue::String(
+                match self.api {
+                    GlApi::WebGl1 => "WebGL 1.0 (kitesurf)",
+                    GlApi::WebGl2 => "WebGL 2.0 (kitesurf)",
+                }
+                .to_string(),
+            ),
+            constants::SHADING_LANGUAGE_VERSION => ParameterValue::String(
+                match self.api {
+                    GlApi::WebGl1 => "WebGL GLSL ES 1.0 (kitesurf)",
+                    GlApi::WebGl2 => "WebGL GLSL ES 3.00 (kitesurf)",
+                }
+                .to_string(),
+            ),
+            constants::RENDERER => ParameterValue::String("kitesurf-webgl".to_string()),
+            constants::VENDOR => ParameterValue::String("Cloudflare".to_string()),
+            constants::ALPHA_BITS => ParameterValue::Int(if self.alpha { 8 } else { 0 }),
+            constants::DEPTH_BITS => ParameterValue::Int(if self.default_target.depth.is_some() {
+                24
+            } else {
+                0
+            }),
+            constants::STENCIL_BITS => {
+                ParameterValue::Int(if self.default_target.stencil.is_some() {
+                    8
+                } else {
+                    0
+                })
+            }
+            _ => {
+                // An unknown pname is `INVALID_ENUM` in WebGL, so the shim never invents a value.
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// True after `force_context_loss` until `restore_context`.
+    pub fn is_context_lost(&self) -> bool {
+        self.context_lost
+    }
+
+    /// `glGetTexParameter` for the texture bound to `target_gl` on the active unit.
+    pub fn get_tex_parameter(&mut self, target_gl: u32, pname: u32) -> ParameterValue {
+        if !Self::is_texture_target(target_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return ParameterValue::Unsupported;
+        }
+        let id = self.bound_texture_for(target_gl);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        }
+        let Some(tex) = self.textures.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        };
+        let state = tex.sampler;
+        match pname {
+            constants::TEXTURE_MIN_FILTER => ParameterValue::Int(min_filter_gl(&state) as i32),
+            constants::TEXTURE_MAG_FILTER => {
+                ParameterValue::Int(filter_gl(state.mag_filter) as i32)
+            }
+            constants::TEXTURE_WRAP_S => ParameterValue::Int(wrap_gl(state.wrap_s) as i32),
+            constants::TEXTURE_WRAP_T => ParameterValue::Int(wrap_gl(state.wrap_t) as i32),
+            constants::TEXTURE_WRAP_R => ParameterValue::Int(wrap_gl(state.wrap_r) as i32),
+            constants::TEXTURE_BASE_LEVEL => ParameterValue::Int(state.base_level as i32),
+            constants::TEXTURE_MAX_LEVEL => ParameterValue::Int(state.max_level as i32),
+            constants::TEXTURE_MIN_LOD => ParameterValue::Float(state.min_lod),
+            constants::TEXTURE_MAX_LOD => ParameterValue::Float(state.max_lod),
+            constants::TEXTURE_COMPARE_MODE => ParameterValue::Int(state.compare_mode as i32),
+            constants::TEXTURE_COMPARE_FUNC => ParameterValue::Int(state.compare_func as i32),
+            constants::TEXTURE_MAX_ANISOTROPY_EXT => ParameterValue::Float(state.max_anisotropy),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// `glGetBufferParameter` for the buffer bound to `target_gl`.
+    pub fn get_buffer_parameter(&mut self, target_gl: u32, pname: u32) -> ParameterValue {
+        if !Self::is_buffer_target(target_gl) {
+            self.set_error(constants::INVALID_ENUM);
+            return ParameterValue::Unsupported;
+        }
+        let id = self.buffer_for_target(target_gl);
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        }
+        let Some(buffer) = self.buffers.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        };
+        match pname {
+            constants::BUFFER_SIZE => {
+                ParameterValue::Int(buffer.data.len().min(i32::MAX as usize) as i32)
+            }
+            // The command buffer carries no usage hint, so every store reports `STATIC_DRAW`.
+            constants::BUFFER_USAGE => ParameterValue::Int(constants::STATIC_DRAW as i32),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// `glGetRenderbufferParameter` for the bound renderbuffer.
+    pub fn get_renderbuffer_parameter(&mut self, target_gl: u32, pname: u32) -> ParameterValue {
+        if target_gl != constants::RENDERBUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return ParameterValue::Unsupported;
+        }
+        let id = self.bound_renderbuffer;
+        if id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        }
+        let Some(rb) = self.renderbuffers.get(&id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        };
+        match pname {
+            constants::RENDERBUFFER_WIDTH => ParameterValue::Int(rb.width as i32),
+            constants::RENDERBUFFER_HEIGHT => ParameterValue::Int(rb.height as i32),
+            constants::RENDERBUFFER_INTERNAL_FORMAT => ParameterValue::Int(rb.internal_fmt as i32),
+            constants::RENDERBUFFER_SAMPLES => ParameterValue::Int(rb.samples as i32),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// `glGetFramebufferAttachmentParameter` for the bound read/draw framebuffer.
+    pub fn get_framebuffer_attachment_parameter(
+        &mut self,
+        target_gl: u32,
+        attachment: u32,
+        pname: u32,
+    ) -> ParameterValue {
+        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
+            self.set_error(constants::INVALID_ENUM);
+            return ParameterValue::Unsupported;
+        };
+        if fbo_id == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        }
+        let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+            self.set_error(constants::INVALID_OPERATION);
+            return ParameterValue::Unsupported;
+        };
+        let slot = match attachment {
+            constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3 => {
+                fbo.colors[(attachment - constants::COLOR_ATTACHMENT0) as usize]
+            }
+            constants::DEPTH_ATTACHMENT => fbo.depth,
+            constants::STENCIL_ATTACHMENT => fbo.stencil,
+            constants::DEPTH_STENCIL_ATTACHMENT => fbo.depth.or(fbo.stencil),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return ParameterValue::Unsupported;
+            }
+        };
+        let Some(slot) = slot else {
+            // An unattached point reports NONE only for the object-type query.
+            return match pname {
+                constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => {
+                    ParameterValue::Int(constants::NONE as i32)
+                }
+                _ => {
+                    self.set_error(constants::INVALID_OPERATION);
+                    ParameterValue::Unsupported
+                }
+            };
+        };
+        match pname {
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE => ParameterValue::Int(match slot {
+                Attachment::Texture { .. } => constants::TEXTURE as i32,
+                Attachment::Renderbuffer { .. } => constants::RENDERBUFFER as i32,
+            }),
+            constants::FRAMEBUFFER_ATTACHMENT_OBJECT_NAME => ParameterValue::Int(match slot {
+                Attachment::Texture { id, .. } | Attachment::Renderbuffer { id } => id as i32,
+            }),
+            constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL => match slot {
+                Attachment::Texture { level, .. } => ParameterValue::Int(level),
+                Attachment::Renderbuffer { .. } => {
+                    self.set_error(constants::INVALID_OPERATION);
+                    ParameterValue::Unsupported
+                }
+            },
+            constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE => match slot {
+                Attachment::Texture { id, face, .. } => {
+                    let is_cube = self
+                        .textures
+                        .get(&id)
+                        .is_some_and(|t| t.target == TextureTarget::CubeMap);
+                    if is_cube {
+                        ParameterValue::Int(
+                            (constants::TEXTURE_CUBE_MAP_POSITIVE_X + face as u32) as i32,
+                        )
+                    } else {
+                        ParameterValue::Int(constants::NONE as i32)
+                    }
+                }
+                Attachment::Renderbuffer { .. } => {
+                    self.set_error(constants::INVALID_OPERATION);
+                    ParameterValue::Unsupported
+                }
+            },
+            constants::FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER => match slot {
+                Attachment::Texture { layer, .. } => ParameterValue::Int(layer as i32),
+                Attachment::Renderbuffer { .. } => {
+                    self.set_error(constants::INVALID_OPERATION);
+                    ParameterValue::Unsupported
+                }
+            },
+            constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING => {
+                let srgb = match slot {
+                    Attachment::Texture {
+                        id, level, face, ..
+                    } => self
+                        .textures
+                        .get(&id)
+                        .and_then(|t| t.level_format(face, level.max(0) as usize))
+                        .is_some_and(TexFormat::is_srgb),
+                    Attachment::Renderbuffer { .. } => false,
+                };
+                ParameterValue::Int(if srgb {
+                    constants::SRGB
+                } else {
+                    constants::LINEAR
+                } as i32)
+            }
+            constants::FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE => {
+                let is_float = match slot {
+                    Attachment::Texture {
+                        id, level, face, ..
+                    } => self
+                        .textures
+                        .get(&id)
+                        .and_then(|t| t.level_format(face, level.max(0) as usize))
+                        .is_some_and(TexFormat::is_float),
+                    Attachment::Renderbuffer { id } => {
+                        self.renderbuffers.get(&id).is_some_and(|r| r.is_float)
+                    }
+                };
+                let ty = if is_float {
+                    constants::FLOAT
+                } else {
+                    constants::UNSIGNED_NORMALIZED
+                };
+                ParameterValue::Int(ty as i32)
+            }
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                ParameterValue::Unsupported
+            }
+        }
+    }
+
+    /// Simulates `WEBGL_lose_context.loseContext()`; draws and mutators become no-ops.
+    pub fn force_context_loss(&mut self) {
+        self.context_lost = true;
+        self.error = constants::CONTEXT_LOST_WEBGL;
+        self.dirty = true;
+    }
+
+    /// Simulates `WEBGL_lose_context.restoreContext()`: the flag clears and polling resumes.
+    pub fn restore_context(&mut self) {
+        self.context_lost = false;
+        self.error = constants::NO_ERROR;
+        self.dirty = true;
+    }
+
+    /// True while the context is lost, so an entry point can short-circuit before mutating.
+    pub(super) fn lost(&self) -> bool {
+        self.context_lost
+    }
+
+    /// The extensions this renderer implements, per API version, as `getSupportedExtensions`.
+    pub fn get_supported_extensions(&self) -> &'static [&'static str] {
+        match self.api {
+            GlApi::WebGl1 => WEBGL1_EXTENSIONS,
+            GlApi::WebGl2 => WEBGL2_EXTENSIONS,
+        }
+    }
+
+    /// Answers `getShaderPrecisionFormat` from the fixed ES 3.00 precision table.
+    pub fn get_shader_precision_format(
+        &mut self,
+        shader_type: u32,
+        precision_type: u32,
+    ) -> Option<(i32, i32, i32)> {
+        if !matches!(
+            shader_type,
+            constants::VERTEX_SHADER | constants::FRAGMENT_SHADER
+        ) {
+            self.set_error(constants::INVALID_ENUM);
+            return None;
+        }
+        match precision_type {
+            constants::LOW_FLOAT | constants::MEDIUM_FLOAT | constants::HIGH_FLOAT => {
+                Some((127, 127, 23))
+            }
+            constants::LOW_INT | constants::MEDIUM_INT | constants::HIGH_INT => Some((31, 30, 0)),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                None
+            }
+        }
+    }
+
+    pub fn memory_used_bytes(&self) -> usize {
+        self.memory_bytes
+    }
+
+    /// Replaces `old` retained bytes with `new` in the O(1) counter.
+    pub(super) fn adjust_memory(&mut self, old: usize, new: usize) {
+        replace_counter_bytes(&mut self.memory_bytes, old, new);
+    }
+
+    /// Charges one registry entry, refusing it with `OUT_OF_MEMORY` when it would pass the cap.
+    pub(super) fn reserve_entry(&mut self, bytes: usize) -> bool {
+        if self.memory_bytes.saturating_add(bytes) > self.max_memory_bytes {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return false;
+        }
+        self.memory_bytes = self.memory_bytes.saturating_add(bytes);
+        true
+    }
+
+    /// Clears the default framebuffer after compositing unless `preserveDrawingBuffer` is set.
+    pub fn end_frame(&mut self) {
+        if self.preserve_drawing_buffer {
+            return;
+        }
+        let color = if self.alpha {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        self.default_target.clear_color(color, [true; 4], None);
+        self.default_target.clear_depth(1.0, true, None);
+        self.default_target.clear_stencil(0, 0xFF, None);
+        // The buffer is now blank, so a tick that draws nothing composites nothing.
+        self.dirty = false;
+    }
+
+    /// Total live GL objects across every registry, for the `MAX_LIVE_OBJECTS` cap.
+    pub(super) fn live_object_count(&self) -> usize {
+        self.buffers.len()
+            + self.textures.len()
+            + self.samplers.len()
+            + self.renderbuffers.len()
+            + self.framebuffers.len()
+            + self.vaos.len()
+            + self.shaders.len()
+            + self.programs.len()
+    }
+
+    /// Rejects a new object when the context already holds `MAX_LIVE_OBJECTS`.
+    pub(super) fn object_limit_reached(&mut self) -> bool {
+        if self.live_object_count() >= MAX_LIVE_OBJECTS {
+            self.set_error(constants::OUT_OF_MEMORY);
+            return true;
+        }
+        false
+    }
+
+    pub fn get_error(&mut self) -> u32 {
+        // A lost context reports CONTEXT_LOST_WEBGL until it is restored.
+        if self.context_lost {
+            return constants::CONTEXT_LOST_WEBGL;
+        }
+        let code = self.error;
+        self.error = constants::NO_ERROR;
+        code
+    }
+
+    #[inline(never)]
+    pub fn take_dirty(&mut self) -> bool {
+        // The frame's writes have been consumed, so the next frame starts with a clean rect.
+        self.default_target.clear_frame_dirty_tiles();
+        core::mem::take(&mut self.dirty)
+    }
+
+    /// Top-down `[x, y, w, h]` enclosing every 32x32 tile the frame wrote, clamped to the
+    /// drawing buffer, or `None` when no tile was touched. Read it before `take_dirty`.
+    pub fn frame_dirty_rect(&self) -> Option<[u32; 4]> {
+        self.default_target.frame_dirty_rect()
+    }
+}

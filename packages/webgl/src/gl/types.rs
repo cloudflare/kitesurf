@@ -1,0 +1,1900 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Shared constants, resource records, byte accounting, and clip-cache types.
+
+use super::prelude::*;
+
+pub(super) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u32(u32::from(byte));
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct IdBuildHasher;
+
+impl BuildHasher for IdBuildHasher {
+    type Hasher = IdHasher;
+
+    fn build_hasher(&self) -> IdHasher {
+        IdHasher(0)
+    }
+}
+
+/// Object-id registry, avoiding SipHash on sequential internal ids in hot draw lookups.
+pub(super) type IdMap<V> = HashMap<u32, V, IdBuildHasher>;
+
+/// Hard cap on retained GPU-side memory for one context (Workers isolate safety).
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum shader source length in bytes; longer sources are rejected.
+pub const MAX_SHADER_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// Maximum retained shader/program info log; longer messages are truncated on a char boundary.
+pub(super) const MAX_INFO_LOG_BYTES: usize = 8 * 1024;
+
+/// Shader info log kept when a compile is refused for memory, if it fits the budget.
+pub(super) const SHADER_OOM_LOG: &str = "shader exceeds max_memory_bytes";
+
+/// Program info log kept when a link is refused for memory, if it fits the budget.
+pub(super) const PROGRAM_OOM_LOG: &str = "program exceeds max_memory_bytes";
+
+/// Maximum live GL objects (buffers, textures, shaders, programs, framebuffers, etc.).
+pub const MAX_LIVE_OBJECTS: usize = 65_536;
+
+/// Maximum mip levels for one texture (`floor(log2(4096)) + 1`).
+pub(super) const MAX_TEXTURE_MIP_LEVELS: usize = 32;
+
+/// Bytes charged for one texture's zero-level mask side entry.
+pub(super) const TEXTURE_ZERO_ENTRY_BYTES: usize = size_of::<(u32, u64)>();
+
+/// High bit of a texture's zero-level mask marking `texStorage` immutable storage.
+pub(super) const TEXTURE_IMMUTABLE_BIT: u64 = 1 << 32;
+
+/// Maximum vertex attribute locations (`MAX_VERTEX_ATTRIBS`).
+pub const MAX_VERTEX_ATTRIBS: usize = 16;
+
+/// Maximum identifier length `bindAttribLocation` accepts, per the WebGL name limit.
+pub(super) const MAX_PROGRAM_IDENTIFIER_BYTES: usize = 256;
+
+/// Transient budget per vertex buffer in one instanced raster pass: 5 MiB of clip vertices.
+pub(super) const MAX_INSTANCED_BATCH_BYTES: usize = 5 * 1024 * 1024;
+
+/// Compact clip bytes one streamed chunk may hold: the 4.5 MiB the fixed 16,384 x 276 B
+/// `ClipVertex` transient used, rounded down, so chunking never raises peak memory.
+pub(super) const MAX_DRAW_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Retained scratch above this many bytes is released instead of pinned between draws.
+pub(super) const MAX_RETAINED_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// Unbound FBO targets above this total byte count are evicted to their attachments.
+/// 32 MiB keeps post-processing chains (scene plus bloom mip targets) from thrashing.
+pub(super) const MAX_INACTIVE_FBO_TARGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Indices of the last dense dedup input whose remap stays cached in the draw scratch.
+pub(super) const MAX_DEDUP_CACHE_INDICES: usize = 65_536;
+
+/// Slack above an upload size before a buffer's old capacity is released.
+pub(super) const BUFFER_SHRINK_SLACK_BYTES: usize = 64 * 1024;
+
+/// Vertex cap for one streamed chunk or instanced batch, whatever its compact stride.
+pub(super) const MAX_DRAW_CHUNK_VERTS: usize = 131_072;
+
+/// Total vertices one draw call may stream, so a single call cannot run unbounded.
+pub(super) const MAX_TOTAL_DRAW_VERTS: usize = 4_000_000;
+
+/// Maximum uniform buffer binding points (`MAX_UNIFORM_BUFFER_BINDINGS`).
+pub const MAX_UBO_BINDINGS: usize = 16;
+
+/// `MAX_SAMPLES`, the largest sample count `renderbufferStorageMultisample` accepts.
+pub(super) const MAX_SAMPLES: u32 = 4;
+
+/// `MAX_ARRAY_TEXTURE_LAYERS`, the layer cap a 2D array `texImage3D` accepts.
+pub(super) const MAX_ARRAY_TEXTURE_LAYERS: u32 = 256;
+
+/// `MAX_UNIFORM_BLOCK_SIZE` reported to shaders and `getParameter`.
+pub(super) const MAX_UNIFORM_BLOCK_SIZE: i32 = 16_384;
+
+/// `UNIFORM_BUFFER_OFFSET_ALIGNMENT` reported by `getParameter`.
+pub(super) const UNIFORM_BUFFER_OFFSET_ALIGNMENT: i32 = 256;
+
+/// `MAX_TEXTURE_LOD_BIAS` reported by `getParameter`.
+pub(super) const MAX_TEXTURE_LOD_BIAS: f32 = 2.0;
+
+/// `MAX_TEXTURE_MAX_ANISOTROPY_EXT` reported by `getParameter`: the sampler is isotropic,
+/// and the extension requires a capability of at least `1.0`.
+pub(super) const MAX_ANISOTROPY: f32 = 1.0;
+
+/// `MAX_ELEMENTS_VERTICES`/`MAX_ELEMENTS_INDICES` reported by `getParameter`.
+pub(super) const MAX_ELEMENTS: i32 = 65_536;
+
+/// `gl_MaxVertexUniformVectors`, matching the ES 3.00 limit the frontend declares.
+pub(super) const MAX_VERTEX_UNIFORM_VECTORS: usize = 256;
+
+/// `gl_MaxFragmentUniformVectors`, matching the ES 3.00 limit the frontend declares.
+pub(super) const MAX_FRAGMENT_UNIFORM_VECTORS: usize = 224;
+
+/// Extensions implemented for WebGL 1, reported verbatim by `get_supported_extensions`.
+pub(super) const WEBGL1_EXTENSIONS: &[&str] = &[
+    "OES_standard_derivatives",
+    "EXT_shader_texture_lod",
+    "OES_vertex_array_object",
+    "ANGLE_instanced_arrays",
+    "WEBGL_draw_buffers",
+    "OES_texture_float",
+    "OES_texture_half_float",
+    "OES_texture_float_linear",
+    "EXT_color_buffer_half_float",
+    "WEBGL_depth_texture",
+    "OES_element_index_uint",
+    "EXT_frag_depth",
+    "EXT_sRGB",
+    "WEBGL_lose_context",
+];
+
+/// Extensions implemented for WebGL 2; the WebGL 1 list above is core functionality there.
+pub(super) const WEBGL2_EXTENSIONS: &[&str] = &[
+    "EXT_color_buffer_float",
+    "EXT_color_buffer_half_float",
+    "OES_texture_float_linear",
+    "WEBGL_lose_context",
+];
+
+/// Canvas and memory configuration for a new context.
+#[derive(Clone, Copy, Debug)]
+pub struct ContextConfig {
+    pub width: u32,
+    pub height: u32,
+    pub api: GlApi,
+    pub depth: bool,
+    pub stencil: bool,
+    pub alpha: bool,
+    pub premultiplied_alpha: bool,
+    pub preserve_drawing_buffer: bool,
+    pub max_memory_bytes: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            api: GlApi::WebGl1,
+            depth: true,
+            stencil: false,
+            alpha: true,
+            premultiplied_alpha: true,
+            preserve_drawing_buffer: false,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+/// Opt-in quality knobs that trade a measured amount of fidelity for speed and memory.
+/// `exact()` is the default, so every existing bit-exact caller keeps its output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlQuality {
+    /// Downgrade `LINEAR_MIPMAP_LINEAR` to `LINEAR_MIPMAP_NEAREST` (4 taps vs 8, ~39 dB).
+    /// The sampler copy is lowered per draw, so `getTexParameter` still reports the exact enum.
+    pub bilinear_mipmaps: bool,
+    /// 2x2 variable-rate shading on safe draws only: no discard, derivatives, `gl_FragCoord`,
+    /// `gl_FragDepth`, texture sampling, or non-RGBA8 target. Coverage and depth stay native.
+    pub vrs_2x2: bool,
+    /// Pack large (>= 512x512) opaque diffuse (non-normal-map) textures as RGB565 (2 B/px).
+    pub rgb565_diffuse: bool,
+    /// Downscale > 512x512 uploads to 512x512 when texture memory exceeds this many bytes
+    /// instead of failing with `OUT_OF_MEMORY` (`0` disables the downscale).
+    pub pressure_downscale_bytes: usize,
+    /// Cap the default drawing buffer to the CSS display box (`set_display_size`), so a large
+    /// canvas paints fewer backing pixels instead of being downscaled after the fact.
+    pub clamp_to_display_box: bool,
+}
+
+impl GlQuality {
+    /// Bit-exact rendering: every knob off, so existing callers and tests are unchanged.
+    pub const fn exact() -> Self {
+        Self {
+            bilinear_mipmaps: false,
+            vrs_2x2: false,
+            rgb565_diffuse: false,
+            pressure_downscale_bytes: 0,
+            clamp_to_display_box: false,
+        }
+    }
+
+    /// Kitesurf's browser defaults: the knobs the lossy study found visually clean.
+    pub const fn balanced() -> Self {
+        Self {
+            bilinear_mipmaps: true,
+            vrs_2x2: true,
+            rgb565_diffuse: true,
+            pressure_downscale_bytes: 48 * 1024 * 1024,
+            clamp_to_display_box: true,
+        }
+    }
+}
+
+/// A `getParameter` result, mirroring the WebGL return types per parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParameterValue {
+    Int(i32),
+    Ints(Vec<i32>),
+    Float(f32),
+    Floats(Vec<f32>),
+    Bool(bool),
+    BoolArray(Vec<bool>),
+    String(String),
+    /// A parameter this renderer does not expose.
+    Unsupported,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct BufferObject {
+    pub(super) data: Vec<u8>,
+    /// Monotonic write generation, so a cache can tell an unchanged VBO from a rewritten one.
+    pub(super) version: u64,
+}
+
+/// Identity of a decoded element-buffer range, so a repeated `drawElements` skips decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexSource {
+    pub(super) buffer: u32,
+    pub(super) version: u64,
+    pub(super) ty: u32,
+    pub(super) offset: usize,
+    pub(super) count: usize,
+}
+
+/// One slice of a decoded index list, so a repeated draw skips comparing the index bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexSlice {
+    pub(super) source: IndexSource,
+    pub(super) start: usize,
+    pub(super) end: usize,
+}
+
+/// Cache key of one program's expanded attribute layout on one VAO layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AttributeLayoutKey {
+    pub(super) program: u32,
+    pub(super) link_gen: u64,
+    pub(super) vao: u32,
+    pub(super) vao_layout_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VertexAttrib {
+    pub(super) enabled: bool,
+    pub(super) size: i32,
+    pub(super) ty: u32,
+    pub(super) normalized: bool,
+    pub(super) stride: i32,
+    pub(super) offset: usize,
+    pub(super) divisor: u32,
+    pub(super) buffer: u32,
+    /// Set by `vertexAttribIPointer`, reported by `VERTEX_ATTRIB_ARRAY_INTEGER`.
+    pub(super) integer: bool,
+    pub(super) generic: [f32; 4],
+}
+
+impl VertexAttrib {
+    pub(super) const DEFAULT: Self = Self {
+        enabled: false,
+        size: 4,
+        ty: constants::FLOAT,
+        normalized: false,
+        stride: 0,
+        offset: 0,
+        divisor: 0,
+        buffer: 0,
+        integer: false,
+        generic: [0.0, 0.0, 0.0, 1.0],
+    };
+}
+
+impl Default for VertexAttrib {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttribPointer {
+    Float,
+    Integer,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VertexArray {
+    pub(super) attribs: [VertexAttrib; MAX_VERTEX_ATTRIBS],
+    pub(super) element_buffer: u32,
+    /// Bumped by any attribute layout, enable or generic value change, so a cached draw
+    /// key invalidates when the VAO's inputs change.
+    pub(super) layout_gen: u64,
+}
+
+impl Default for VertexArray {
+    fn default() -> Self {
+        Self {
+            attribs: [VertexAttrib::DEFAULT; MAX_VERTEX_ATTRIBS],
+            element_buffer: 0,
+            layout_gen: 0,
+        }
+    }
+}
+
+/// Fallback vertex array for a bound id that no longer exists.
+pub(super) static EMPTY_VAO: VertexArray = VertexArray {
+    attribs: [VertexAttrib::DEFAULT; MAX_VERTEX_ATTRIBS],
+    element_buffer: 0,
+    layout_gen: 0,
+};
+
+/// One active attribute resolved once per draw call, hoisting the buffer lookup and layout.
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedAttrib {
+    pub(super) slot: usize,
+    pub(super) enabled: bool,
+    pub(super) generic: [f32; 4],
+    /// Index into the draw's `[&[u8]; MAX_VERTEX_ATTRIBS]` buffer-slice table.
+    pub(super) data_index: u8,
+    pub(super) size: usize,
+    pub(super) comp_size: usize,
+    pub(super) stride: usize,
+    pub(super) offset: usize,
+    pub(super) ty: u32,
+    pub(super) normalized: bool,
+    pub(super) divisor: u32,
+    pub(super) is_float: bool,
+}
+
+impl Default for ResolvedAttrib {
+    fn default() -> Self {
+        Self {
+            slot: 0,
+            enabled: false,
+            generic: [0.0; 4],
+            data_index: 0,
+            size: 4,
+            comp_size: 4,
+            stride: 0,
+            offset: 0,
+            ty: constants::FLOAT,
+            normalized: false,
+            divisor: 0,
+            is_float: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ShaderObject {
+    pub(super) stage: u32,
+    /// Packed source, so a retained shader keeps a fraction of the GLSL it was given.
+    pub(super) source: PackedSource,
+    pub(super) compiled: bool,
+    pub(super) log: String,
+    /// Frontend IR, consumed by the first link so no program keeps a second copy.
+    pub(super) raw: Option<Box<RawShader>>,
+    /// Set by `delete_shader`; the object is reaped once `attach_count` reaches zero.
+    pub(super) deleted: bool,
+    /// Programs this shader is attached to, counting one per attaching program.
+    pub(super) attach_count: u32,
+}
+
+impl ShaderObject {
+    /// Rebuilds the frontend IR from the packed source when a later link needs it again.
+    pub(super) fn reparse(&self, api: GlApi) -> Option<RawShader> {
+        let stage = GlContext::stage_of(self.stage)?;
+        glsl::compile_stage(&self.source.unpack(), stage, api).ok()
+    }
+}
+
+// Workers ship wasm32, where a retained shader must stay inside two 8-byte slots.
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<ShaderObject>() <= 48);
+
+/// One resolvable uniform location, including one array element.
+#[derive(Clone, Debug)]
+pub(super) struct UniformLocationEntry {
+    pub(super) vs_offset: Option<u16>,
+    pub(super) fs_offset: Option<u16>,
+    pub(super) remaining: usize,
+    pub(super) is_sampler: bool,
+    pub(super) is_bool: bool,
+    /// Declared type, so `getUniform` returns the value in the WebGL shape for that type.
+    pub(super) ty: GlType,
+    /// Sampler slot in the vertex stage, independent of the fragment stage's own slots.
+    pub(super) vs_sampler_slot: Option<u8>,
+    /// Sampler slot in the fragment stage, independent of the vertex stage's own slots.
+    pub(super) fs_sampler_slot: Option<u8>,
+}
+
+/// Booleans are lane masks in the VM, so any nonzero scalar becomes all-ones bits.
+/// `NaN != 0.0` keeps an already-masked `f32::from_bits(u32::MAX)` value intact.
+pub(super) fn bool_lane(value: f32) -> f32 {
+    if value != 0.0 {
+        f32::from_bits(u32::MAX)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn is_bool_type(ty: GlType) -> bool {
+    matches!(
+        ty,
+        GlType::Bool | GlType::BVec2 | GlType::BVec3 | GlType::BVec4
+    )
+}
+
+/// True for the integer uniform types, which `getUniform` reports as `Int`/`Ints`.
+pub(super) fn is_integer_type(ty: GlType) -> bool {
+    matches!(
+        ty,
+        GlType::Int
+            | GlType::IVec2
+            | GlType::IVec3
+            | GlType::IVec4
+            | GlType::UInt
+            | GlType::UVec2
+            | GlType::UVec3
+            | GlType::UVec4
+    )
+}
+
+/// Texture target a linked sampler uniform binds, so draws read the matching unit slot.
+pub(super) fn sampler_texture_target(ty: GlType) -> TextureTarget {
+    match ty {
+        GlType::SamplerCube
+        | GlType::SamplerCubeShadow
+        | GlType::ISamplerCube
+        | GlType::USamplerCube => TextureTarget::CubeMap,
+        GlType::Sampler2DArray
+        | GlType::Sampler2DArrayShadow
+        | GlType::ISampler2DArray
+        | GlType::USampler2DArray => TextureTarget::Tex2DArray,
+        GlType::Sampler3D | GlType::ISampler3D | GlType::USampler3D => TextureTarget::Tex3D,
+        _ => TextureTarget::Tex2D,
+    }
+}
+
+/// True when no draw-level op writes a register that `ShaderVm::init_draw` fills, so its
+/// constants, uniforms and setup results survive every draw until the next `init_draw`.
+#[inline(never)]
+pub(super) fn setup_state_stable(shader: &CompiledShader) -> bool {
+    let mut pinned = vec![0u64; shader.num_regs.div_ceil(64)];
+    let mut mark = |reg: u16| {
+        let bit = reg as usize;
+        if let Some(word) = pinned.get_mut(bit >> 6) {
+            *word |= 1u64 << (bit & 63);
+        }
+    };
+    for &(reg, _) in &shader.const_inits {
+        mark(reg);
+    }
+    for &(reg, _) in &shader.uniform_inits {
+        mark(reg);
+    }
+    for op in &shader.setup_ops {
+        op.for_each_write(&mut mark);
+    }
+    let mut stable = true;
+    let mut check = |reg: u16| {
+        let bit = reg as usize;
+        if let Some(word) = pinned.get(bit >> 6) {
+            stable &= (*word >> (bit & 63)) & 1 == 0;
+        }
+    };
+    for op in &shader.ops {
+        op.for_each_write(&mut check);
+    }
+    stable
+}
+
+/// Plane selected for one shared hydration pass during FBO refresh.
+pub(super) enum HydratePlane<'a> {
+    Color {
+        attachment: Attachment,
+        plane: &'a mut ColorPlane,
+    },
+    Depth {
+        attachment: Option<Attachment>,
+        plane: &'a mut [f32],
+    },
+    Stencil {
+        attachment: Option<Attachment>,
+        plane: &'a mut [u8],
+    },
+}
+
+/// One uniform-block field copy from a bound buffer into a stage uniform buffer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UniformBlockCopy {
+    pub(super) is_vs: bool,
+    pub(super) dst: usize,
+    pub(super) buffer_id: u32,
+    pub(super) byte: usize,
+    pub(super) count: usize,
+    pub(super) is_bool: bool,
+}
+
+/// Most draw-time constant-uniform specializations one program keeps before falling back to
+/// its unspecialized fragment stage, so a varying uniform never recompiles per draw.
+pub(super) const MAX_FS_SPEC_VARIANTS: usize = 4;
+
+/// One fragment stage specialized for the constant values of `ProgramObject::fs_branch_slots`.
+#[derive(Clone, Debug)]
+pub(super) struct FsSpecVariant {
+    /// `f32::to_bits()` of each branch slot, in `fs_branch_slots` order.
+    pub(super) key: Box<[u32]>,
+    /// The program with this variant's fragment stage, sharing every other linked table.
+    pub(super) program: Box<CompiledProgram>,
+    /// Kernel recognized for the specialized stage before compaction, as `link_program` does.
+    pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
+}
+
+/// One folded vertex-stage plan, keyed by the draw it was folded for.
+#[derive(Clone, Debug)]
+pub(super) struct VsPlanCache {
+    /// `(program, uniform_gen, instance-attribute mask)` the plan was prepared from.
+    pub(super) key: (u32, u64, u64),
+    pub(super) plan: VsFastPlan,
+}
+
+/// Rebuilds the folded vertex plan when the draw key changes, recycling the dropped step buffer.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_vs_plan(
+    vs_plan: &mut Option<VsPlanCache>,
+    vs_scratch: &mut VsFastScratch,
+    kernel: &VsFastKernel,
+    uniforms: &[f32],
+    pid: u32,
+    uniform_gen: u64,
+    inst_attr_mask: u64,
+) {
+    let plan_key = (pid, uniform_gen, inst_attr_mask);
+    if vs_plan.as_ref().map(|cache| cache.key) == Some(plan_key) {
+        return;
+    }
+    let previous = vs_plan.take().map(|cache| cache.plan);
+    vs_scratch.recycle(previous);
+    *vs_plan = kernel
+        .prepare_with_scratch(vs_scratch, uniforms, inst_attr_mask)
+        .map(|plan| VsPlanCache {
+            key: plan_key,
+            plan,
+        });
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ProgramObject {
+    pub(super) attached: Vec<u32>,
+    pub(super) bound_attribs: Vec<(String, u32)>,
+    pub(super) linked: bool,
+    pub(super) log: String,
+    pub(super) compiled: Option<Box<CompiledProgram>>,
+    /// Fragment kernel recognized once at link time, so a draw skips re-recognition.
+    pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
+    /// Vertex kernel recognized once at link time, so a draw skips re-recognition.
+    pub(super) vs_fast: Option<VsFastKernel>,
+    pub(super) locations: Box<[UniformLocationEntry]>,
+    /// Uniform location and uniform block names, packed and sorted for binary search.
+    pub(super) slab: StringSlab,
+    pub(super) vs_uniforms: Box<[f32]>,
+    pub(super) fs_uniforms: Box<[f32]>,
+    /// Vertex-stage sampler unit per slot; a slot index is that stage's own linked slot.
+    pub(super) vs_sampler_units: Box<[u32; MAX_SAMPLERS]>,
+    /// Fragment-stage sampler unit per slot, kept apart so equal slot indices never collide.
+    pub(super) fs_sampler_units: Box<[u32; MAX_SAMPLERS]>,
+    /// Vertex-stage sampler slots this program reads, so a draw skips the unused ones.
+    pub(super) vs_sampler_slots: Box<[u8]>,
+    /// Fragment-stage sampler slots this program reads, so a draw skips the unused ones.
+    pub(super) fs_sampler_slots: Box<[u8]>,
+    /// Texture target of each `vs_sampler_slots` entry, so a draw reads the matching binding.
+    pub(super) vs_sampler_targets: Box<[TextureTarget]>,
+    /// Texture target of each `fs_sampler_slots` entry, so a draw reads the matching binding.
+    pub(super) fs_sampler_targets: Box<[TextureTarget]>,
+    pub(super) block_bindings: Box<[u32]>,
+    /// UBO generation this program's stage uniforms were last copied from.
+    pub(super) ubo_sync_generation: u64,
+    /// Bumped whenever a stage uniform value changes or the program re-links, so a draw can
+    /// reuse the previous `ShaderVm::init_draw` when both program and generation match.
+    pub(super) uniform_gen: u64,
+    /// `uniform_gen` at the last draw, so a clip-cache key is skipped while uniforms animate.
+    pub(super) clip_cache_gen: u64,
+    /// Draw identity and buffer versions of the last clip-cache probe.
+    pub(super) clip_probe_valid: bool,
+    pub(super) clip_probe_id: u64,
+    pub(super) clip_probe_sig: u64,
+    /// True when the same draw's buffer versions changed on consecutive draws.
+    pub(super) clip_probe_changed: bool,
+    /// Global buffer-write generation when `clip_probe_sig` was computed.
+    pub(super) clip_probe_buf_gen: u64,
+    /// Cached 128-bit clip key and the inputs it was built from.
+    pub(super) clip_key_valid: bool,
+    pub(super) clip_key: u128,
+    pub(super) clip_key_probe_id: u64,
+    pub(super) clip_key_probe_sig: u64,
+    pub(super) clip_key_uniform_gen: u64,
+    pub(super) clip_key_link_gen: u64,
+    pub(super) clip_key_indices_gen: u64,
+    /// True when no draw-level op writes a register `ShaderVm::init_draw` fills, so the
+    /// register file still holds this shader's constants, uniforms and setup results.
+    pub(super) vs_setup_stable: bool,
+    /// Fragment uniform slots whose value gates a branch, ascending; empty for a shader with
+    /// no such gate, so a draw pays nothing for specialization.
+    pub(super) fs_branch_slots: Box<[u32]>,
+    /// Post-link fragment IR, kept only when `fs_branch_slots` is non-empty.
+    pub(super) fs_spec_source: Option<Box<RawShader>>,
+    /// Specializations keyed by `fs_branch_slots` values, capped at `MAX_FS_SPEC_VARIANTS`.
+    pub(super) fs_spec_cache: Vec<FsSpecVariant>,
+    /// Set by `delete_program`; a deleted program stays usable while it is current.
+    pub(super) deleted: bool,
+}
+
+impl ProgramObject {
+    pub(super) fn new() -> Self {
+        Self {
+            attached: Vec::new(),
+            bound_attribs: Vec::new(),
+            linked: false,
+            log: String::new(),
+            compiled: None,
+            fast_kernel: None,
+            vs_fast: None,
+            locations: Box::new([]),
+            slab: StringSlab::default(),
+            vs_uniforms: Box::new([]),
+            fs_uniforms: Box::new([]),
+            vs_sampler_units: Box::new([0; MAX_SAMPLERS]),
+            fs_sampler_units: Box::new([0; MAX_SAMPLERS]),
+            vs_sampler_slots: Box::new([]),
+            fs_sampler_slots: Box::new([]),
+            vs_sampler_targets: Box::new([]),
+            fs_sampler_targets: Box::new([]),
+            block_bindings: Box::new([]),
+            ubo_sync_generation: 0,
+            uniform_gen: 0,
+            clip_cache_gen: u64::MAX,
+            clip_probe_valid: false,
+            clip_probe_id: 0,
+            clip_probe_sig: 0,
+            clip_probe_changed: false,
+            clip_probe_buf_gen: 0,
+            clip_key_valid: false,
+            clip_key: 0,
+            clip_key_probe_id: 0,
+            clip_key_probe_sig: 0,
+            clip_key_uniform_gen: 0,
+            clip_key_link_gen: 0,
+            clip_key_indices_gen: 0,
+            vs_setup_stable: false,
+            fs_branch_slots: Box::new([]),
+            fs_spec_source: None,
+            fs_spec_cache: Vec::new(),
+            deleted: false,
+        }
+    }
+}
+
+// A program lives behind a `Box`, so a registry bucket holds one pointer, not the whole object.
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(size_of::<Box<ProgramObject>>() <= 4);
+
+/// Linked and optimized stages handed from `build_linked_stages` to the commit helper, boxed so
+/// the value never lives on `link_program`'s stack frame.
+pub(super) struct LinkedStages {
+    pub(super) compiled: Box<CompiledProgram>,
+    pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
+    pub(super) vs_fast: Option<VsFastKernel>,
+    pub(super) fs_branch_slots: Box<[u32]>,
+    pub(super) fs_spec_source: Option<Box<RawShader>>,
+    pub(super) vs_setup_stable: bool,
+}
+
+/// Consumes each attached shader's raw IR, re-parsing when a later link needs it again.
+#[inline(never)]
+pub(super) fn take_stage_raws(
+    shaders: &mut IdMap<ShaderObject>,
+    attached: &[u32],
+    api: GlApi,
+    memory_bytes: usize,
+    max_memory_bytes: usize,
+) -> (Option<Box<RawShader>>, Option<Box<RawShader>>, bool) {
+    let mut vs = None;
+    let mut fs = None;
+    let mut over_budget = false;
+    for &sid in attached {
+        let Some(shader) = shaders.get_mut(&sid) else {
+            continue;
+        };
+        if !shader.compiled {
+            continue;
+        }
+        // A second link re-parses the packed source instead of retaining the IR twice.
+        let raw = match shader.raw.take() {
+            Some(raw) => Some(raw),
+            None => match shader.reparse(api) {
+                Some(raw) => {
+                    // The recompiled IR is transient, so refuse it before it passes the cap.
+                    if memory_bytes.saturating_add(raw_shader_bytes(&raw)) > max_memory_bytes {
+                        over_budget = true;
+                        break;
+                    }
+                    Some(Box::new(raw))
+                }
+                None => None,
+            },
+        };
+        match shader.stage {
+            constants::VERTEX_SHADER => vs = raw,
+            constants::FRAGMENT_SHADER => fs = raw,
+            _ => {}
+        }
+    }
+    (vs, fs, over_budget)
+}
+
+/// Recognizes and boxes the fragment kernel so its value never lands on the caller's stack.
+#[inline(never)]
+pub(super) fn boxed_fast_kernel(program: &CompiledProgram) -> Option<Box<NativeFragKernel>> {
+    crate::raster::recognize_fast_kernel(program, true, true).map(Box::new)
+}
+
+/// Detects the folded vertex kernel in its own frame, keeping its SIMD register use off links.
+#[inline(never)]
+pub(super) fn detect_vs_fast(vs: &CompiledShader) -> Option<VsFastKernel> {
+    VsFastKernel::detect(vs)
+}
+
+/// Links two stages and returns the result boxed so the caller keeps no large local.
+#[inline(never)]
+pub(super) fn link_stages_boxed(
+    vs: Box<RawShader>,
+    fs: Box<RawShader>,
+    bound: &[(String, u32)],
+) -> Result<Box<LinkedProgram>, String> {
+    link::link_raw(*vs, *fs, bound).map(Box::new)
+}
+
+/// Clones a stage IR onto the heap for draw-time specialization.
+#[inline(never)]
+pub(super) fn boxed_raw_clone(raw: &RawShader) -> Box<RawShader> {
+    Box::new(raw.clone())
+}
+
+/// Optimizes both linked stages into a boxed `CompiledProgram`.
+#[inline(never)]
+pub(super) fn build_compiled_program(
+    linked: Box<LinkedProgram>,
+) -> Result<Box<CompiledProgram>, String> {
+    let LinkedProgram {
+        vs,
+        fs,
+        attributes,
+        uniforms,
+        varyings,
+        total_varying_slots,
+        vs_uniform_f32s,
+        fs_uniform_f32s,
+        flat_varying_mask,
+    } = *linked;
+    Ok(Box::new(CompiledProgram {
+        vs: opt::optimize_and_verify(vs)?,
+        fs: opt::optimize_and_verify(fs)?,
+        attributes,
+        uniforms,
+        varyings,
+        total_varying_slots,
+        vs_uniform_f32s,
+        fs_uniform_f32s,
+        flat_varying_mask,
+    }))
+}
+
+/// Links, optimizes and recognizes kernels for both stages in one outlined frame.
+#[inline(never)]
+pub(super) fn build_linked_stages(
+    vs: Box<RawShader>,
+    fs: Box<RawShader>,
+    bound: &[(String, u32)],
+) -> Result<Box<LinkedStages>, String> {
+    let linked = link_stages_boxed(vs, fs, bound)?;
+    // The post-varying-remap fragment IR is the one specialization must start from, and the
+    // optimizer consumes it, so keep a copy only when a gate makes one worth keeping.
+    let fs_branch_slots = fs_spec_slots(&linked.fs, &linked.uniforms, linked.fs_uniform_f32s);
+    let fs_spec_source = if fs_branch_slots.is_empty() {
+        None
+    } else {
+        Some(boxed_raw_clone(&linked.fs))
+    };
+    let mut compiled = build_compiled_program(linked)?;
+    let vs_setup_stable = setup_state_stable(&compiled.vs);
+    // Recognize before compaction empties the wide op stream this walks; discard tapes cache.
+    let fast_kernel = boxed_fast_kernel(&compiled);
+    let vs_fast = detect_vs_fast(&compiled.vs);
+    // The link tables and slab now own every name the stage reflection duplicated.
+    compiled.vs.compact_for_program();
+    compiled.fs.compact_for_program();
+    Ok(Box::new(LinkedStages {
+        compiled,
+        fast_kernel,
+        vs_fast,
+        fs_branch_slots,
+        fs_spec_source,
+        vs_setup_stable,
+    }))
+}
+
+/// Resolves each stage's sampler slot targets from the linked uniform table.
+#[inline(never)]
+pub(super) fn build_stage_targets(
+    compiled: &CompiledProgram,
+) -> ([TextureTarget; MAX_SAMPLERS], [TextureTarget; MAX_SAMPLERS]) {
+    let mut vs_targets = [TextureTarget::Tex2D; MAX_SAMPLERS];
+    let mut fs_targets = [TextureTarget::Tex2D; MAX_SAMPLERS];
+    for uniform in &compiled.uniforms {
+        if !uniform.ty.is_sampler() {
+            continue;
+        }
+        let target = sampler_texture_target(uniform.ty);
+        for index in 0..uniform.array_len.max(1) {
+            let element = index as u8;
+            if let Some(base) = uniform.vs_sampler {
+                let slot = base.wrapping_add(element) as usize;
+                if let Some(entry) = vs_targets.get_mut(slot) {
+                    *entry = target;
+                }
+            }
+            if let Some(base) = uniform.fs_sampler {
+                let slot = base.wrapping_add(element) as usize;
+                if let Some(entry) = fs_targets.get_mut(slot) {
+                    *entry = target;
+                }
+            }
+        }
+    }
+    (vs_targets, fs_targets)
+}
+
+/// Reads the previous program's byte size, uniform generation, and deletion flag.
+#[inline(never)]
+pub(super) fn previous_program_state(
+    programs: &IdMap<Box<ProgramObject>>,
+    prog: u32,
+) -> (usize, u64, bool) {
+    let previous = programs.get(&prog).expect("program");
+    (
+        program_bytes(previous),
+        previous.uniform_gen,
+        previous.deleted,
+    )
+}
+
+/// Replaces one program object and returns its committed byte size.
+#[inline(never)]
+pub(super) fn commit_program(
+    programs: &mut IdMap<Box<ProgramObject>>,
+    prog: u32,
+    candidate: Box<ProgramObject>,
+) -> usize {
+    if let Some(program) = programs.get_mut(&prog) {
+        *program = candidate;
+    }
+    programs
+        .get(&prog)
+        .map_or(0, |program| program_bytes(program))
+}
+
+/// Builds, prices and commits a linked `ProgramObject` without holding it on `link_program`.
+#[inline(never)]
+pub(super) fn build_and_commit_program(
+    programs: &mut IdMap<Box<ProgramObject>>,
+    prog: u32,
+    attached: Vec<u32>,
+    bound: Vec<(String, u32)>,
+    stages: Box<LinkedStages>,
+    memory_bytes: usize,
+    max_memory_bytes: usize,
+) -> Result<(usize, usize), String> {
+    let LinkedStages {
+        compiled,
+        fast_kernel,
+        vs_fast,
+        fs_branch_slots,
+        fs_spec_source,
+        vs_setup_stable,
+    } = *stages;
+    let vs_uniform_f32s = compiled.vs_uniform_f32s;
+    let fs_uniform_f32s = compiled.fs_uniform_f32s;
+    let (locations, slab) = build_locations(&compiled);
+    // Each stage keeps its own slot table: a vertex-stage `sampler2DArray` on slot 0 and a
+    // fragment-stage `sampler2D` on slot 0 are different units, not one shared slot.
+    let (vs_targets, fs_targets) = build_stage_targets(&compiled);
+    let (vs_sampler_slots, vs_sampler_targets) =
+        collect_stage_slots(&locations, &vs_targets, |entry| entry.vs_sampler_slot);
+    let (fs_sampler_slots, fs_sampler_targets) =
+        collect_stage_slots(&locations, &fs_targets, |entry| entry.fs_sampler_slot);
+    let block_count = slab.block_count();
+    let (old_total, previous_gen, deleted) = previous_program_state(programs, prog);
+    let uniform_gen = previous_gen.wrapping_add(1);
+    // Price the candidate with the same helper that prices the committed object.
+    let mut candidate = Box::new(ProgramObject {
+        attached,
+        bound_attribs: bound,
+        linked: true,
+        log: String::new(),
+        compiled: Some(compiled),
+        fast_kernel,
+        vs_fast,
+        locations: locations.into_boxed_slice(),
+        slab,
+        vs_uniforms: vec![0.0; vs_uniform_f32s as usize].into_boxed_slice(),
+        fs_uniforms: vec![0.0; fs_uniform_f32s as usize].into_boxed_slice(),
+        vs_sampler_units: Box::new([0; MAX_SAMPLERS]),
+        fs_sampler_units: Box::new([0; MAX_SAMPLERS]),
+        vs_sampler_slots: vs_sampler_slots.into_boxed_slice(),
+        fs_sampler_slots: fs_sampler_slots.into_boxed_slice(),
+        vs_sampler_targets: vs_sampler_targets.into_boxed_slice(),
+        fs_sampler_targets: fs_sampler_targets.into_boxed_slice(),
+        block_bindings: vec![u32::MAX; block_count].into_boxed_slice(),
+        ubo_sync_generation: 0,
+        uniform_gen,
+        clip_cache_gen: u64::MAX,
+        clip_probe_valid: false,
+        clip_probe_id: 0,
+        clip_probe_sig: 0,
+        clip_probe_changed: false,
+        clip_probe_buf_gen: 0,
+        clip_key_valid: false,
+        clip_key: 0,
+        clip_key_probe_id: 0,
+        clip_key_probe_sig: 0,
+        clip_key_uniform_gen: 0,
+        clip_key_link_gen: 0,
+        clip_key_indices_gen: 0,
+        vs_setup_stable,
+        fs_branch_slots,
+        fs_spec_source,
+        fs_spec_cache: Vec::new(),
+        deleted,
+    });
+    let mut new_total = program_bytes(&candidate);
+    if memory_bytes
+        .saturating_sub(old_total)
+        .saturating_add(new_total)
+        > max_memory_bytes
+    {
+        // The specialization IR is optional: drop it before refusing a link that fit before.
+        candidate.fs_branch_slots = Box::new([]);
+        candidate.fs_spec_source = None;
+        new_total = program_bytes(&candidate);
+    }
+    if memory_bytes
+        .saturating_sub(old_total)
+        .saturating_add(new_total)
+        > max_memory_bytes
+    {
+        return Err(PROGRAM_OOM_LOG.to_string());
+    }
+    let actual = commit_program(programs, prog, candidate);
+    Ok((old_total, actual))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RenderbufferObject {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) data: Vec<u8>,
+    pub(super) is_float: bool,
+    pub(super) is_depth: bool,
+    pub(super) is_stencil: bool,
+    /// True while every byte of `data` is still zero from storage allocation.
+    pub(super) zeroed: bool,
+    /// `glRenderbufferStorageMultisample` sample count; `0` for a single-sample store.
+    pub(super) samples: u32,
+    /// Internal format the store was specified with, reported by `getRenderbufferParameter`.
+    pub(super) internal_fmt: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Attachment {
+    /// `layer` is `0` for a 2D/cube attachment and the image index for an array/3D one.
+    Texture {
+        id: u32,
+        level: i32,
+        face: usize,
+        layer: usize,
+    },
+    Renderbuffer {
+        id: u32,
+    },
+}
+
+/// `READ_BUFFER` selection. `Default` is distinct from `None`, because `readBuffer(NONE)`
+/// disables every read path while an unset selection reads the first color attachment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadBuffer {
+    /// `readBuffer` was never called; the first color attachment is read.
+    Default,
+    /// `readBuffer(NONE)`: every read raises `INVALID_OPERATION`.
+    None,
+    /// `readBuffer(COLOR_ATTACHMENTi)`.
+    Attachment(usize),
+}
+
+/// Dirty bit for one color plane; color plane `index` uses bit `index`.
+pub(super) const FBO_DEPTH_DIRTY_BIT: u8 = 1 << MAX_MRT_OUTPUTS;
+pub(super) const FBO_STENCIL_DIRTY_BIT: u8 = 1 << (MAX_MRT_OUTPUTS + 1);
+
+/// `cap_bits` flags for the caps the draw-state refresh reads.
+pub(super) const CAP_DEPTH_TEST: u16 = 1 << 0;
+pub(super) const CAP_STENCIL_TEST: u16 = 1 << 1;
+pub(super) const CAP_BLEND: u16 = 1 << 2;
+pub(super) const CAP_CULL_FACE: u16 = 1 << 3;
+pub(super) const CAP_SCISSOR_TEST: u16 = 1 << 4;
+pub(super) const CAP_POLYGON_OFFSET_FILL: u16 = 1 << 5;
+
+#[derive(Clone, Debug)]
+pub(super) struct FramebufferObject {
+    pub(super) colors: [Option<Attachment>; MAX_MRT_OUTPUTS],
+    pub(super) depth: Option<Attachment>,
+    pub(super) stencil: Option<Attachment>,
+    pub(super) target: RenderTarget,
+    pub(super) draw_buffers: [Option<usize>; MAX_MRT_OUTPUTS],
+    pub(super) read_buffer: ReadBuffer,
+    /// True once the caller set `drawBuffers`, so a refresh keeps the mapping.
+    pub(super) draw_buffers_explicit: bool,
+    /// Color planes (bits 0..4), depth, and stencil written since their last upload.
+    pub(super) fbo_dirty_mask: u8,
+    /// True while `id` sits in `GlContext::dirty_fbos` for a dirty texture attachment.
+    pub(super) dirty_listed: bool,
+    /// True when `target` was dropped to free memory and must be rebuilt from its attachments.
+    pub(super) target_evicted: bool,
+    /// True when a shared texture or renderbuffer was written by another FBO since hydration.
+    pub(super) attachments_stale: bool,
+    /// Monotonic stamp of the last bind or rebuild, so eviction drops the oldest target first.
+    pub(super) last_use: u32,
+}
+
+impl FramebufferObject {
+    pub(super) fn new() -> Self {
+        Self {
+            colors: core::array::from_fn(|_| None),
+            depth: None,
+            stencil: None,
+            target: empty_target(),
+            draw_buffers: core::array::from_fn(|_| None),
+            read_buffer: ReadBuffer::Default,
+            draw_buffers_explicit: false,
+            fbo_dirty_mask: 0,
+            dirty_listed: false,
+            target_evicted: false,
+            attachments_stale: false,
+            last_use: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UboBinding {
+    pub(super) id: u32,
+    pub(super) offset: usize,
+    /// Range size for `bindBufferRange`; `None` means the live buffer length (`bindBufferBase`).
+    pub(super) size: Option<usize>,
+}
+
+/// `PACK_*` row layout for one readback, priced before the output buffer is allocated.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PackLayout {
+    /// Rows written, excluding `PACK_SKIP_ROWS`.
+    pub(super) h: usize,
+    /// Bytes of one contiguous output row, and the padded stride between output rows.
+    pub(super) row_len: usize,
+    pub(super) stride: usize,
+    /// Total bytes the caller receives, including `PACK_SKIP_*` padding.
+    pub(super) total: usize,
+    pub(super) skip_rows: usize,
+    pub(super) skip_pixels: usize,
+}
+
+impl PackLayout {
+    /// True when the rows land contiguously, so a tight buffer is already the result.
+    pub(super) fn is_tight(&self) -> bool {
+        self.skip_rows == 0 && self.skip_pixels == 0 && self.stride == self.row_len
+    }
+}
+
+#[inline(never)]
+pub(super) fn empty_target() -> RenderTarget {
+    RenderTarget::empty()
+}
+
+/// Resets one color plane to the zeroed storage a fresh target allocates.
+pub(super) fn zero_color_plane(plane: &mut ColorPlane) {
+    match plane {
+        ColorPlane::Rgba8(buf) => buf.bytes.fill(0),
+        ColorPlane::Rgba32F(buf) => buf.fill(0.0),
+    }
+}
+
+/// Copies a dirty writer's color plane directly, returning false when formats differ.
+#[inline(never)]
+pub(super) fn copy_color_plane_into(dst: &mut ColorPlane, src: &ColorPlane, reuse: bool) -> bool {
+    match (dst, src) {
+        (ColorPlane::Rgba8(d), ColorPlane::Rgba8(s)) => {
+            let count = d.bytes.len().min(s.bytes.len());
+            d.bytes[..count].copy_from_slice(&s.bytes[..count]);
+            if reuse && count < d.bytes.len() {
+                d.bytes[count..].fill(0);
+            }
+            true
+        }
+        (ColorPlane::Rgba32F(d), ColorPlane::Rgba32F(s)) => {
+            let count = d.len().min(s.len());
+            d[..count].copy_from_slice(&s[..count]);
+            if reuse && count < d.len() {
+                d[count..].fill(0.0);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Copies a dirty writer's depth plane directly into the hydrating target plane.
+#[inline(never)]
+pub(super) fn copy_depth_plane_into(dst: &mut [f32], src: &[f32], reuse: bool) {
+    let count = dst.len().min(src.len());
+    dst[..count].copy_from_slice(&src[..count]);
+    if reuse && count < dst.len() {
+        dst[count..].fill(1.0);
+    }
+}
+
+/// Copies a dirty writer's stencil plane directly into the hydrating target plane.
+#[inline(never)]
+pub(super) fn copy_stencil_plane_into(dst: &mut [u8], src: &[u8], reuse: bool) {
+    let count = dst.len().min(src.len());
+    dst[..count].copy_from_slice(&src[..count]);
+    if reuse && count < dst.len() {
+        dst[count..].fill(0);
+    }
+}
+
+pub(super) fn target_byte_estimate(width: u32, height: u32, depth: bool, stencil: bool) -> usize {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let color = pixels.saturating_mul(4);
+    let depth_bytes = if depth { pixels.saturating_mul(4) } else { 0 };
+    let stencil_bytes = if stencil { pixels } else { 0 };
+    color
+        .saturating_add(depth_bytes)
+        .saturating_add(stencil_bytes)
+}
+
+/// Repeatedly 2x2 box-filters a straight RGBA8 buffer until both edges are at most 512,
+/// preserving the aspect ratio. Each halving averages the four source texels it covers.
+pub(super) fn box_downsample_rgba(width: u32, height: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (mut cw, mut ch) = (width as usize, height as usize);
+    let mut cur = src.to_vec();
+    while cw.max(ch) > 512 && cw > 0 && ch > 0 {
+        let nw = (cw / 2).max(1);
+        let nh = (ch / 2).max(1);
+        let mut out = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            let y0 = (y * 2).min(ch - 1);
+            let y1 = (y * 2 + 1).min(ch - 1);
+            for x in 0..nw {
+                let x0 = (x * 2).min(cw - 1);
+                let x1 = (x * 2 + 1).min(cw - 1);
+                let mut acc = [0u32; 4];
+                for (sx, sy) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+                    let at = (sy * cw + sx) * 4;
+                    for (sum, &byte) in acc.iter_mut().zip(&cur[at..at + 4]) {
+                        *sum += u32::from(byte);
+                    }
+                }
+                let at = (y * nw + x) * 4;
+                for (slot, sum) in out[at..at + 4].iter_mut().zip(acc) {
+                    *slot = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        cur = out;
+        cw = nw;
+        ch = nh;
+    }
+    (cw as u32, ch as u32, cur)
+}
+
+/// `floor(log2(max_dim)) + 1`, the maximum mip levels a `max_dim`-sized texture may declare.
+pub(super) fn max_mip_levels(max_dim: u32) -> usize {
+    if max_dim == 0 {
+        return 1;
+    }
+    (u32::BITS - max_dim.leading_zeros()) as usize
+}
+
+/// `(is_float, is_depth, is_stencil, bytes_per_pixel)` for a renderbuffer internal format.
+pub(super) fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool, usize)> {
+    let is_depth = matches!(
+        internal_fmt,
+        constants::DEPTH_COMPONENT16
+            | constants::DEPTH_COMPONENT24
+            | constants::DEPTH_COMPONENT32F
+            | constants::DEPTH24_STENCIL8
+            | constants::DEPTH32F_STENCIL8
+    );
+    let is_stencil = matches!(
+        internal_fmt,
+        constants::STENCIL_INDEX8 | constants::DEPTH24_STENCIL8 | constants::DEPTH32F_STENCIL8
+    );
+    let is_float = matches!(
+        internal_fmt,
+        constants::RGBA16F
+            | constants::RGBA32F
+            | constants::R16F
+            | constants::R32F
+            | constants::RG16F
+            | constants::RG32F
+            | constants::RGB16F
+            | constants::RGB32F
+            | constants::R11F_G11F_B10F
+            | constants::RGB9_E5
+    );
+    let is_integer = matches!(
+        internal_fmt,
+        constants::R8I
+            | constants::R8UI
+            | constants::R16I
+            | constants::R16UI
+            | constants::R32I
+            | constants::R32UI
+            | constants::RG8I
+            | constants::RG8UI
+            | constants::RG16I
+            | constants::RG16UI
+            | constants::RG32I
+            | constants::RG32UI
+            | constants::RGBA8I
+            | constants::RGBA8UI
+            | constants::RGBA16I
+            | constants::RGBA16UI
+            | constants::RGBA32I
+            | constants::RGBA32UI
+    );
+    let is_color = matches!(
+        internal_fmt,
+        constants::RGBA8
+            | constants::RGB8
+            | constants::RGB565
+            | constants::RGBA4
+            | constants::RGB5_A1
+            | constants::SRGB8_ALPHA8
+            | constants::RGB10_A2
+            | constants::R8
+            | constants::RG8
+    );
+    if !(is_color || is_float || is_integer || is_depth || is_stencil) {
+        return None;
+    }
+    let bytes = if is_depth {
+        4
+    } else if is_float || is_integer {
+        16
+    } else if is_stencil {
+        1
+    } else {
+        4
+    };
+    Some((is_float || is_integer, is_depth, is_stencil, bytes))
+}
+
+/// Heap bytes retained by one stage's reflection tables, including every owned name.
+pub(super) fn reflection_bytes(reflection: &ShaderReflection) -> usize {
+    let attributes = reflection.attributes.capacity() * size_of::<AttribDesc>()
+        + reflection
+            .attributes
+            .iter()
+            .map(|attrib| attrib.name.len())
+            .sum::<usize>();
+    let uniforms = reflection.uniforms.capacity() * size_of::<UniformDesc>()
+        + reflection
+            .uniforms
+            .iter()
+            .map(|uniform| {
+                uniform.name.len()
+                    + uniform
+                        .block_name
+                        .as_ref()
+                        .map_or(0, |name| name.len() + size_of::<String>())
+            })
+            .sum::<usize>();
+    let varyings = reflection.varyings.capacity() * size_of::<VaryingDesc>()
+        + reflection
+            .varyings
+            .iter()
+            .map(|varying| varying.name.len())
+            .sum::<usize>();
+    attributes + uniforms + varyings
+}
+
+/// Heap bytes retained by one boxed raw shader's opcode, initializer and reflection vectors.
+pub(super) fn raw_shader_bytes(raw: &RawShader) -> usize {
+    size_of::<RawShader>()
+        + raw.ops.capacity() * size_of::<Op>()
+        + raw.const_inits.capacity() * size_of::<(u16, f32)>()
+        + raw.uniform_inits.capacity() * size_of::<(u16, u16)>()
+        + reflection_bytes(&raw.reflection)
+}
+
+/// True when an op gates a subtree, so a constant condition can fold code away.
+pub(super) fn is_branch_gate(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::MaskPush { .. }
+            | Op::LoopPush { .. }
+            | Op::ExitIf { .. }
+            | Op::Select { .. }
+            | Op::VecSelect { .. }
+            | Op::IfCmp { .. }
+            | Op::LoopLt { .. }
+            | Op::LoopLtAnd { .. }
+            | Op::ExitIfCmp { .. }
+    )
+}
+
+/// Branch uniform slots a draw can substitute exactly: each must be a scalar slot of a
+/// default-block fragment uniform, never a sampler or a uniform-block member whose value a
+/// draw copies from a buffer. A stage with no gate reports none, because `branch_uniform_slots`
+/// also names uniforms that merely feed `Mul`/`Div` and keeping that IR is not worth its bytes.
+pub(super) fn fs_spec_slots(
+    fs: &RawShader,
+    uniforms: &[link::LinkedUniform],
+    uniform_f32s: u16,
+) -> Box<[u32]> {
+    if !fs
+        .ops
+        .iter()
+        .any(|op| is_branch_gate(op) || matches!(op, crate::shader::ir::Op::Pow { .. }))
+    {
+        return Box::new([]);
+    }
+    let mut out = Vec::new();
+    for slot in opt::branch_uniform_slots(fs) {
+        if slot >= u32::from(uniform_f32s) {
+            continue;
+        }
+        let owner = uniforms.iter().find(|uniform| {
+            !uniform.ty.is_sampler()
+                && uniform.fs_offset.is_some_and(|base| {
+                    let count = uniform.ty.scalar_count() * uniform.array_len.max(1) as usize;
+                    slot >= u32::from(base) && (slot as usize) < base as usize + count
+                })
+        });
+        let Some(owner) = owner else { continue };
+        if owner.block_name.is_some() || owner.is_std140 {
+            continue;
+        }
+        out.push(slot);
+    }
+    out.into_boxed_slice()
+}
+
+/// Heap bytes retained by one optimized shader's opcode, initializer, constant and reflection
+/// vectors.
+pub(super) fn compiled_shader_bytes(shader: &CompiledShader) -> usize {
+    shader.compiled_op_bytes()
+        + shader.const_pool.capacity() * size_of::<u32>()
+        + reflection_bytes(&shader.reflection)
+}
+
+/// Heap bytes retained by one linked program's bytecode and link tables, names included.
+pub(super) fn compiled_program_bytes(program: &CompiledProgram) -> usize {
+    let attributes = program.attributes.capacity() * size_of::<link::LinkedAttrib>()
+        + program
+            .attributes
+            .iter()
+            .map(|attrib| attrib.name.len())
+            .sum::<usize>();
+    let uniforms = program.uniforms.capacity() * size_of::<link::LinkedUniform>()
+        + program
+            .uniforms
+            .iter()
+            .map(|uniform| uniform.name.len() + uniform.block_name.as_ref().map_or(0, String::len))
+            .sum::<usize>();
+    let varyings = program.varyings.capacity() * size_of::<link::LinkedVarying>()
+        + program
+            .varyings
+            .iter()
+            .map(|varying| varying.name.len())
+            .sum::<usize>();
+    compiled_shader_bytes(&program.vs)
+        + compiled_shader_bytes(&program.fs)
+        + attributes
+        + uniforms
+        + varyings
+}
+
+/// Truncates an info log to `MAX_INFO_LOG_BYTES` without splitting a UTF-8 character.
+pub(super) fn truncate_info_log(mut log: String) -> String {
+    if log.len() <= MAX_INFO_LOG_BYTES {
+        return log;
+    }
+    let mut end = MAX_INFO_LOG_BYTES;
+    while !log.is_char_boundary(end) {
+        end -= 1;
+    }
+    log.truncate(end);
+    log
+}
+
+/// Applies one `old -> new` byte replacement to a retained-memory counter.
+pub(super) fn replace_counter_bytes(counter: &mut usize, old: usize, new: usize) {
+    *counter = counter.saturating_sub(old).saturating_add(new);
+}
+
+/// Heap bytes retained by one shader object: the object itself, packed source, log and boxed IR.
+pub(super) fn shader_bytes(shader: &ShaderObject) -> usize {
+    size_of::<ShaderObject>()
+        + shader.source.heap_bytes()
+        + shader.log.len()
+        + shader.raw.as_deref().map_or(0, raw_shader_bytes)
+}
+
+/// Retained bytes of one buffer entry: the object itself plus its allocated capacity.
+pub(super) fn buffer_bytes(buffer: &BufferObject) -> usize {
+    size_of::<BufferObject>() + buffer.data.capacity()
+}
+
+/// Capacity one buffer upload keeps: reuse the allocation unless it is much larger than `new_len`.
+pub(super) fn buffer_target_capacity(current_cap: usize, new_len: usize) -> usize {
+    let shrink = new_len < current_cap / 2
+        || current_cap > new_len.saturating_add(BUFFER_SHRINK_SLACK_BYTES);
+    if current_cap >= new_len && !shrink {
+        current_cap
+    } else {
+        new_len
+    }
+}
+
+/// Retained bytes of one texture entry: the object itself plus every defined level.
+pub(super) fn texture_bytes(texture: &Texture) -> usize {
+    size_of::<Texture>() + texture.byte_size()
+}
+
+/// Retained bytes of one renderbuffer entry: the object itself plus its storage.
+pub(super) fn renderbuffer_bytes(renderbuffer: &RenderbufferObject) -> usize {
+    size_of::<RenderbufferObject>() + renderbuffer.data.len()
+}
+
+/// Retained bytes of one framebuffer entry: the object itself plus its shadow target.
+pub(super) fn framebuffer_bytes(framebuffer: &FramebufferObject) -> usize {
+    size_of::<FramebufferObject>() + framebuffer.target.byte_size()
+}
+
+/// Object plus its two boxed sampler-unit tables, charged when a program is created.
+pub(super) fn program_object_bytes() -> usize {
+    size_of::<ProgramObject>() + 2 * size_of::<[u32; MAX_SAMPLERS]>()
+}
+
+/// Heap bytes retained by one program object, including its linked bytecode and tables.
+pub(super) fn program_bytes(program: &ProgramObject) -> usize {
+    let uniforms = (program.vs_uniforms.len() + program.fs_uniforms.len()) * size_of::<f32>();
+    let compiled = program.compiled.as_ref().map_or(0, |compiled| {
+        size_of::<CompiledProgram>() + compiled_program_bytes(compiled)
+    });
+    let kernel = program
+        .fast_kernel
+        .as_ref()
+        .map_or(0, |_| size_of::<NativeFragKernel>());
+    let locations = program.locations.len() * size_of::<UniformLocationEntry>();
+    let blocks = program.block_bindings.len() * size_of::<u32>();
+    let attached = program.attached.len() * size_of::<u32>();
+    let bound = program
+        .bound_attribs
+        .iter()
+        .map(|(name, _)| name.len() + size_of::<u32>())
+        .sum::<usize>();
+    let spec = program.fs_branch_slots.len() * size_of::<u32>()
+        + program
+            .fs_spec_source
+            .as_ref()
+            .map_or(0, |raw| raw_shader_bytes(raw))
+        + program.fs_spec_cache.capacity() * size_of::<FsSpecVariant>()
+        + program
+            .fs_spec_cache
+            .iter()
+            .map(|variant| {
+                variant.key.len() * size_of::<u32>()
+                    + size_of::<CompiledProgram>()
+                    + compiled_program_bytes(&variant.program)
+                    + variant
+                        .fast_kernel
+                        .as_ref()
+                        .map_or(0, |_| size_of::<NativeFragKernel>())
+            })
+            .sum::<usize>();
+    program_object_bytes()
+        + uniforms
+        + compiled
+        + kernel
+        + locations
+        + program.slab.heap_bytes()
+        + blocks
+        + program.vs_sampler_slots.len()
+        + program.fs_sampler_slots.len()
+        + (program.vs_sampler_targets.len() + program.fs_sampler_targets.len())
+            * size_of::<TextureTarget>()
+        + attached
+        + bound
+        + spec
+        + program
+            .vs_fast
+            .as_ref()
+            .map_or(0, |kernel| kernel.heap_bytes())
+        + program.log.len()
+}
+
+/// Applies one `glTexParameteri`/`glSamplerParameteri` value; `Err` carries the GL error.
+pub(super) fn apply_sampler_param(
+    state: &mut SamplerState,
+    pname: u32,
+    param: i32,
+) -> Result<(), u32> {
+    let value = param as u32;
+    let applied = match pname {
+        constants::TEXTURE_MIN_FILTER => state.set_min_gl(value),
+        constants::TEXTURE_MAG_FILTER => state.set_mag_gl(value),
+        constants::TEXTURE_WRAP_S => state.set_wrap_s_gl(value),
+        constants::TEXTURE_WRAP_T => state.set_wrap_t_gl(value),
+        constants::TEXTURE_WRAP_R => state.set_wrap_r_gl(value),
+        constants::TEXTURE_BASE_LEVEL => {
+            if param < 0 {
+                return Err(constants::INVALID_ENUM);
+            }
+            state.base_level = param as usize;
+            true
+        }
+        constants::TEXTURE_MAX_LEVEL => {
+            if param < 0 {
+                return Err(constants::INVALID_ENUM);
+            }
+            state.max_level = param as usize;
+            true
+        }
+        constants::TEXTURE_MIN_LOD => {
+            state.min_lod = param as f32;
+            true
+        }
+        constants::TEXTURE_MAX_LOD => {
+            state.max_lod = param as f32;
+            true
+        }
+        // `EXT_texture_filter_anisotropic` rejects a value below 1 with `INVALID_VALUE`.
+        constants::TEXTURE_MAX_ANISOTROPY_EXT => return set_max_anisotropy(state, param as f32),
+        constants::TEXTURE_COMPARE_MODE => {
+            if !matches!(value, constants::NONE | constants::COMPARE_REF_TO_TEXTURE) {
+                return Err(constants::INVALID_ENUM);
+            }
+            state.compare_mode = value;
+            true
+        }
+        constants::TEXTURE_COMPARE_FUNC => {
+            if crate::target::CompareFunc::from_gl(value).is_none() {
+                return Err(constants::INVALID_ENUM);
+            }
+            state.compare_func = value;
+            true
+        }
+        _ => false,
+    };
+    if applied {
+        Ok(())
+    } else {
+        Err(constants::INVALID_ENUM)
+    }
+}
+
+/// Stores a `TEXTURE_MAX_ANISOTROPY_EXT` level, clamped to the advertised capability.
+pub(super) fn set_max_anisotropy(state: &mut SamplerState, value: f32) -> Result<(), u32> {
+    if !value.is_finite() || value < 1.0 {
+        return Err(constants::INVALID_VALUE);
+    }
+    state.max_anisotropy = value.min(MAX_ANISOTROPY);
+    Ok(())
+}
+
+/// GL enum for a decoded magnification/minification filter.
+pub(super) fn filter_gl(filter: FilterMode) -> u32 {
+    match filter {
+        FilterMode::Nearest => constants::NEAREST,
+        FilterMode::Linear => constants::LINEAR,
+    }
+}
+
+/// Combined `GL_TEXTURE_MIN_FILTER` enum for a sampler's filter and mip mode.
+pub(super) fn min_filter_gl(state: &SamplerState) -> u32 {
+    match (state.min_filter, state.mip_filter) {
+        (FilterMode::Nearest, MipFilterMode::None) => constants::NEAREST,
+        (FilterMode::Linear, MipFilterMode::None) => constants::LINEAR,
+        (FilterMode::Nearest, MipFilterMode::Nearest) => constants::NEAREST_MIPMAP_NEAREST,
+        (FilterMode::Linear, MipFilterMode::Nearest) => constants::LINEAR_MIPMAP_NEAREST,
+        (FilterMode::Nearest, MipFilterMode::Linear) => constants::NEAREST_MIPMAP_LINEAR,
+        (FilterMode::Linear, MipFilterMode::Linear) => constants::LINEAR_MIPMAP_LINEAR,
+    }
+}
+
+/// GL enum for a decoded wrap mode.
+pub(super) fn wrap_gl(wrap: WrapMode) -> u32 {
+    match wrap {
+        WrapMode::Repeat => constants::REPEAT,
+        WrapMode::ClampToEdge => constants::CLAMP_TO_EDGE,
+        WrapMode::MirroredRepeat => constants::MIRRORED_REPEAT,
+    }
+}
+
+/// Which unique-vertex mapping a draw uses, so the expansion loop reads the slot directly.
+#[derive(Clone, Copy)]
+pub(super) enum Dedup {
+    /// Dense span: the cached `remap` maps each index onto its unique slot.
+    Dense,
+    /// High span: `dedup_remapped[position]` is the unique slot.
+    Sparse,
+}
+
+/// A logical readback rect and the backing rect of the capped default buffer covering it.
+#[derive(Clone, Copy)]
+pub(super) struct BackingRead {
+    /// `[x, y, w, h]` in logical drawing-buffer pixels, as the caller asked for it.
+    pub(super) logical: [i32; 4],
+    /// `[x, y, w, h]` in backing pixels, rounded outward so no sample is lost.
+    pub(super) backing: [i32; 4],
+}
+
+/// Entries a `StaticClipCache` keeps before it evicts the oldest.
+pub(super) const CLIP_CACHE_MAX_ENTRIES: usize = 8;
+/// Total bytes a `StaticClipCache` may retain across all entries.
+pub(super) const CLIP_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Largest raw entry (clip stream plus indices) a single cache entry stores.
+pub(super) const CLIP_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Draw state that determines `reject_triangle_verts` output for one cached stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClipRejectKey {
+    pub(super) cull_mode: CullMode,
+    pub(super) front_face: FrontFace,
+    pub(super) height: u32,
+    pub(super) viewport: [i32; 4],
+}
+
+impl ClipRejectKey {
+    pub(super) fn new(state: &DrawState, height: u32) -> Self {
+        let viewport = state.viewport;
+        Self {
+            cull_mode: state.cull_mode,
+            front_face: state.front_face,
+            height,
+            viewport: [viewport.x, viewport.y, viewport.w, viewport.h],
+        }
+    }
+}
+
+/// Which buffer of a cached entry a hit draws from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CachedClipStream {
+    Raw,
+    Culled,
+}
+
+/// One cached vertex-shader result: compact clip vertices plus the indices that made them.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ClipCacheEntry {
+    pub(super) key: u128,
+    pub(super) clip: Vec<f32>,
+    pub(super) stride: usize,
+    pub(super) indices: Vec<u32>,
+    /// True when some triangle's vertices share an outside frustum half-space.
+    pub(super) frustum_reject: bool,
+    /// Draw state `culled` was built for, or `None` before the first rejected hit.
+    pub(super) culled_key: Option<ClipRejectKey>,
+    /// Culled copy of `clip` for `culled_key`; `None` when rejection left `clip` unchanged.
+    pub(super) culled: Option<Vec<f32>>,
+}
+
+impl ClipCacheEntry {
+    /// Retained bytes, priced at the allocations' capacity so eviction frees what was reserved.
+    pub(super) fn bytes(&self) -> usize {
+        self.clip.capacity().saturating_mul(size_of::<f32>())
+            + self.indices.capacity().saturating_mul(size_of::<u32>())
+            + self.culled.as_ref().map_or(0, |culled| {
+                culled.capacity().saturating_mul(size_of::<f32>())
+            })
+    }
+}
+
+/// Bounded FIFO cache of static-draw vertex-shader output. A hit skips attribute fetch,
+/// vertex shading, and clip-vertex construction for an unchanged draw.
+#[derive(Clone, Debug, Default)]
+pub(super) struct StaticClipCache {
+    pub(super) entries: Vec<ClipCacheEntry>,
+    pub(super) bytes: usize,
+}
+
+impl StaticClipCache {
+    pub(super) fn position(&self, key: u128) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.key == key)
+    }
+
+    /// Inserts `entry`, evicting oldest entries until the entry and byte caps both hold.
+    #[inline(never)]
+    pub(super) fn insert(&mut self, entry: ClipCacheEntry) {
+        let bytes = entry.bytes();
+        if bytes > CLIP_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(position) = self.entries.iter().position(|old| old.key == entry.key) {
+            let replaced = self.entries.remove(position);
+            self.bytes = self.bytes.saturating_sub(replaced.bytes());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= CLIP_CACHE_MAX_ENTRIES
+                || self.bytes.saturating_add(bytes) > CLIP_CACHE_MAX_BYTES)
+        {
+            let evicted = self.entries.remove(0);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes());
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.push(entry);
+    }
+
+    /// Returns the stream to draw from for `entries[index]`, building and caching the
+    /// culled copy for `state`/`height` when it was built for other state. The flag is
+    /// true when a new culled stream was materialized.
+    #[inline(never)]
+    pub(super) fn prepare_culled(
+        &mut self,
+        index: usize,
+        state: &DrawState,
+        height: u32,
+    ) -> (usize, CachedClipStream, bool) {
+        let reject = ClipRejectKey::new(state, height);
+        let entry = &mut self.entries[index];
+        if entry.culled_key == Some(reject) {
+            let stream = if entry.culled.is_some() {
+                CachedClipStream::Culled
+            } else {
+                CachedClipStream::Raw
+            };
+            return (index, stream, false);
+        }
+        let old_bytes = entry.bytes();
+        let mut culled = entry.culled.take().unwrap_or_default();
+        culled.clear();
+        culled.extend_from_slice(&entry.clip);
+        reject_triangle_flat(&mut culled, entry.stride, state, height);
+        let same = culled.len() == entry.clip.len();
+        if same {
+            drop(culled);
+            entry.culled = None;
+        } else {
+            entry.culled = Some(culled);
+        }
+        entry.culled_key = Some(reject);
+        let new_bytes = entry.bytes();
+        let key = entry.key;
+        self.bytes = self
+            .bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        while self.bytes > CLIP_CACHE_MAX_BYTES && self.entries.len() > 1 {
+            let Some(position) = self.entries.iter().position(|old| old.key != key) else {
+                break;
+            };
+            let evicted = self.entries.remove(position);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes());
+        }
+        let index = self
+            .entries
+            .iter()
+            .position(|old| old.key == key)
+            .unwrap_or(0);
+        let stream = if self.entries[index].culled.is_some() {
+            CachedClipStream::Culled
+        } else {
+            CachedClipStream::Raw
+        };
+        (index, stream, true)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+/// FNV-1a 64-bit offset basis, the seed for the cache key's two independent hashes.
+pub(super) const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime.
+pub(super) const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// Domain-separation tag for a sequential index range in `ClipKey`.
+pub(super) const SEQ_INDICES_TAG: u64 = 0x5345_5155_454e_5449;
+
+/// Finalizes a 64-bit value with the splitmix64 avalanche, keeping the second hash distinct.
+pub(super) fn splitmix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+/// Two-hash accumulator producing the 128-bit `StaticClipCache` key.
+#[derive(Clone, Copy)]
+pub(super) struct ClipKey {
+    pub(super) lo: u64,
+    pub(super) hi: u64,
+}
+
+impl ClipKey {
+    pub(super) fn new() -> Self {
+        Self {
+            lo: FNV_OFFSET_BASIS,
+            hi: FNV_OFFSET_BASIS ^ 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    pub(super) fn write_u64(&mut self, value: u64) {
+        self.lo = (self.lo ^ value).wrapping_mul(FNV_PRIME);
+        self.hi = splitmix64(self.hi ^ value);
+    }
+
+    pub(super) fn write_u32(&mut self, value: u32) {
+        self.write_u64(value as u64);
+    }
+
+    pub(super) fn write_f32(&mut self, value: f32) {
+        // Bits, not value: `-0.0` and distinct NaNs must not alias a different uniform.
+        self.write_u64(value.to_bits() as u64);
+    }
+
+    pub(super) fn write_f32s(&mut self, values: &[f32]) {
+        let mut chunks = values.chunks_exact(2);
+        for pair in &mut chunks {
+            let lo = pair[0].to_bits() as u64;
+            let hi = pair[1].to_bits() as u64;
+            self.write_u64(lo | (hi << 32));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            self.write_f32(last);
+        }
+    }
+
+    pub(super) fn write_u32s(&mut self, values: &[u32]) {
+        let mut chunks = values.chunks_exact(2);
+        for pair in &mut chunks {
+            self.write_u64(pair[0] as u64 | ((pair[1] as u64) << 32));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            self.write_u32(last);
+        }
+    }
+
+    pub(super) fn finish(self) -> u128 {
+        ((self.lo as u128) << 64) | self.hi as u128
+    }
+}

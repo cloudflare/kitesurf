@@ -1,0 +1,2833 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
+//! Texture, sampler, readback, quality, and clip tests.
+
+use super::*;
+
+#[test]
+fn texture_cube_lod_ext_returns_the_requested_level() {
+    let mut ctx = context(GlApi::WebGl1);
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    for face in 0..6u32 {
+        let target = constants::TEXTURE_CUBE_MAP_POSITIVE_X + face;
+        // Level 0 is red, level 1 is green, so the sampled level is unambiguous.
+        ctx.tex_image_2d(
+            target,
+            0,
+            constants::RGBA,
+            2,
+            2,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&[
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+            ]),
+        );
+        ctx.tex_image_2d(
+            target,
+            1,
+            constants::RGBA,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&[0, 255, 0, 255]),
+        );
+    }
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR_MIPMAP_LINEAR as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_MAG_FILTER,
+        constants::LINEAR as i32,
+    );
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\nvarying vec3 v_dir;\n\
+             void main(){v_dir=vec3(a_pos,1.0);gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision mediump float;\nuniform samplerCube u_cube;\nvarying vec3 v_dir;\n\
+             void main(){gl_FragColor=textureCubeLodEXT(u_cube, v_dir, 1.0);}",
+    );
+    ctx.use_program(prog);
+    let cube_uniform = ctx.get_uniform_location(prog, "u_cube");
+    ctx.uniform1i(cube_uniform, 0);
+    covering_triangle(&mut ctx);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    let pixel = center_pixel(&mut ctx);
+    assert_eq!(
+        &pixel[0..3],
+        &[0, 255, 0],
+        "textureCubeLodEXT must sample level 1"
+    );
+}
+
+/// Binds a red 2D texture and an array/3D texture to unit 0, then returns the sampled
+/// colour for each `u_layer`, proving the draw reads the sampler's own target.
+#[test]
+fn live_draw_reads_array_and_3d_bindings_not_the_2d_slot() {
+    let mut ctx = context(GlApi::WebGl2);
+    let red = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, red);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[255, 0, 0, 255]),
+    );
+
+    let array = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, array);
+    ctx.tex_image_3d(
+        constants::TEXTURE_2D_ARRAY,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[0, 255, 0, 255, 0, 0, 255, 255]),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+
+    let vol = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, vol);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[0, 255, 0, 255, 0, 0, 255, 255]),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_3D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_3D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    // Keep the red 2D texture bound to the same unit; it must never win the lookup.
+    ctx.bind_texture(constants::TEXTURE_2D, red);
+    ctx.active_texture(constants::TEXTURE0);
+
+    let array_prog = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\nout vec2 v_uv;\n\
+             void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
+             uniform sampler2DArray u_arr;\nuniform float u_layer;\nout vec4 fragColor;\n\
+             void main(){fragColor=texture(u_arr,vec3(v_uv,u_layer));}",
+    );
+    ctx.use_program(array_prog);
+    let arr_loc = ctx.get_uniform_location(array_prog, "u_arr");
+    let layer_loc = ctx.get_uniform_location(array_prog, "u_layer");
+    ctx.uniform1i(arr_loc, 0);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    covering_triangle(&mut ctx);
+    ctx.uniform1f(layer_loc, 0.0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        &center_pixel(&mut ctx)[0..3],
+        &[0, 255, 0],
+        "array layer 0 is green"
+    );
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.uniform1f(layer_loc, 1.0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        &center_pixel(&mut ctx)[0..3],
+        &[0, 0, 255],
+        "array layer 1 is blue"
+    );
+
+    let vol_prog = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\nout vec2 v_uv;\n\
+             void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
+             uniform sampler3D u_vol;\nuniform float u_z;\nout vec4 fragColor;\n\
+             void main(){fragColor=texture(u_vol,vec3(v_uv,u_z));}",
+    );
+    ctx.use_program(vol_prog);
+    let vol_loc = ctx.get_uniform_location(vol_prog, "u_vol");
+    let z_loc = ctx.get_uniform_location(vol_prog, "u_z");
+    ctx.uniform1i(vol_loc, 0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.uniform1f(z_loc, 0.25);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        &center_pixel(&mut ctx)[0..3],
+        &[0, 255, 0],
+        "3D slice 0 is green"
+    );
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.uniform1f(z_loc, 0.75);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        &center_pixel(&mut ctx)[0..3],
+        &[0, 0, 255],
+        "3D slice 1 is blue"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// A vertex and a fragment sampler that both number their slot 0 must stay separate.
+#[test]
+fn vertex_and_fragment_samplers_on_slot_zero_do_not_collide() {
+    let mut ctx = context(GlApi::WebGl2);
+    // Unit 0 holds a red 2D texture; unit 1 holds a green 2D array.
+    ctx.active_texture(constants::TEXTURE0);
+    let red = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, red);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[255, 0, 0, 255]),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.active_texture(constants::TEXTURE1);
+    let green = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, green);
+    ctx.tex_image_3d(
+        constants::TEXTURE_2D_ARRAY,
+        0,
+        constants::RGBA8,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[0, 255, 0, 255]),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D_ARRAY,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.active_texture(constants::TEXTURE0);
+
+    // Each stage numbers its samplers from 0, so `u_vsTex` and `u_fsTex` share slot 0.
+    let prog = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             uniform sampler2DArray u_vsTex;\nout vec4 v_vs;\n\
+             void main(){v_vs=texture(u_vsTex,vec3(0.5,0.5,0.0));\
+             gl_Position=vec4(a_pos,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;\nin vec4 v_vs;\n\
+             uniform sampler2D u_fsTex;\nout vec4 fragColor;\n\
+             void main(){fragColor=vec4(texture(u_fsTex,vec2(0.5)).r,v_vs.g,0.0,1.0);}",
+    );
+    ctx.use_program(prog);
+    ctx.uniform1i(ctx.get_uniform_location(prog, "u_fsTex"), 0);
+    ctx.uniform1i(ctx.get_uniform_location(prog, "u_vsTex"), 1);
+
+    // Negative control: one shared slot table kept only one unit and one target here.
+    let program = ctx.programs.get(&prog).expect("program");
+    assert_eq!(&*program.fs_sampler_slots, &[0u8]);
+    assert_eq!(&*program.vs_sampler_slots, &[0u8]);
+    assert_eq!(program.fs_sampler_units[0], 0);
+    assert_eq!(program.vs_sampler_units[0], 1);
+    assert_eq!(program.fs_sampler_targets[0], TextureTarget::Tex2D);
+    assert_eq!(program.vs_sampler_targets[0], TextureTarget::Tex2DArray);
+
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    covering_triangle(&mut ctx);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        &center_pixel(&mut ctx)[0..3],
+        &[255, 255, 0],
+        "vertex green and fragment red must both read their own texture"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// A draw stores only `5 + vary_stride` floats per vertex, not a fixed 276-byte vertex.
+#[test]
+fn draws_store_compact_clip_vertices_at_the_live_stride() {
+    let mut ctx = context(GlApi::WebGl1);
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\nvarying vec4 v_color;\n\
+             void main(){v_color=vec4(a_pos,0.0,1.0);gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision highp float;\nvarying vec4 v_color;\n\
+             void main(){gl_FragColor=v_color;}",
+    );
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let mut vertices = Vec::new();
+    for index in 0..300 {
+        let x = -1.0 + (index % 20) as f32 * 0.1;
+        let y = -1.0 + (index / 20) as f32 * 0.1;
+        for value in [x, y] {
+            vertices.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &vertices);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 8, 0);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 300);
+
+    let stride = ctx.clip_verts.stride();
+    assert_eq!(stride, 5 + 4, "one vec4 varying keeps 9 floats per vertex");
+    assert_eq!(ctx.clip_verts.len(), 300);
+    assert_eq!(ctx.clip_verts.flat().len(), 300 * stride);
+    // Negative control: the fixed `ClipVertex` this replaced is far larger per vertex.
+    assert!(
+        size_of::<ClipVertex>() >= 4 * stride * size_of::<f32>(),
+        "compact vertex must be at least 4x smaller than ClipVertex"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn query_helpers_report_active_uniform_block_names() {
+    let mut ctx = context(GlApi::WebGl2);
+    let prog = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\n\
+             uniform Camera { vec4 u_eye; };\nuniform Light { vec4 u_pos; };\n\
+             void main(){gl_Position=vec4(a_pos+u_eye.xy+u_pos.xy,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;\nout vec4 fragColor;\n\
+             void main(){fragColor=vec4(1.0);}",
+    );
+    // Declaration order is the block index, as `getUniformBlockIndex` reports it.
+    assert_eq!(
+        ctx.get_active_uniform_block_name(prog, 0).as_deref(),
+        Some("Camera")
+    );
+    assert_eq!(
+        ctx.get_active_uniform_block_name(prog, 1).as_deref(),
+        Some("Light")
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    assert_eq!(ctx.get_active_uniform_block_name(prog, 2), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+
+    // An unlinked program is a different error, and an unknown id is `INVALID_VALUE`.
+    let unlinked = ctx.create_program();
+    assert_eq!(ctx.get_active_uniform_block_name(unlinked, 0), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    assert_eq!(ctx.get_active_uniform_block_name(9_999, 0), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+#[test]
+fn get_vertex_attrib_reports_every_pointer_property() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, true, 24, 12);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.vertex_attrib_divisor(0, 2);
+    ctx.vertex_attrib_4f(0, 1.0, 2.0, 3.0, 4.0);
+
+    // Every `VERTEX_ATTRIB_ARRAY_*` pname plus the generic value reads the bound VAO.
+    let cases = [
+        (
+            constants::VERTEX_ATTRIB_ARRAY_ENABLED,
+            ParameterValue::Bool(true),
+        ),
+        (constants::VERTEX_ATTRIB_ARRAY_SIZE, ParameterValue::Int(3)),
+        (
+            constants::VERTEX_ATTRIB_ARRAY_STRIDE,
+            ParameterValue::Int(24),
+        ),
+        (
+            constants::VERTEX_ATTRIB_ARRAY_TYPE,
+            ParameterValue::Int(constants::FLOAT as i32),
+        ),
+        (
+            constants::VERTEX_ATTRIB_ARRAY_NORMALIZED,
+            ParameterValue::Bool(true),
+        ),
+        (
+            constants::VERTEX_ATTRIB_ARRAY_INTEGER,
+            ParameterValue::Bool(false),
+        ),
+        (
+            constants::VERTEX_ATTRIB_ARRAY_DIVISOR,
+            ParameterValue::Int(2),
+        ),
+        (
+            constants::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,
+            ParameterValue::Int(vbo as i32),
+        ),
+        (
+            constants::CURRENT_VERTEX_ATTRIB,
+            ParameterValue::Floats(vec![1.0, 2.0, 3.0, 4.0]),
+        ),
+    ];
+    for (pname, expected) in cases {
+        assert_eq!(
+            ctx.get_vertex_attrib(0, pname),
+            Some(expected),
+            "pname {pname:#x}"
+        );
+    }
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // `vertexAttribIPointer` is the only writer that reports an integer attribute.
+    ctx.vertex_attrib_i_pointer(1, 2, constants::INT, 8, 0);
+    assert_eq!(
+        ctx.get_vertex_attrib(1, constants::VERTEX_ATTRIB_ARRAY_INTEGER),
+        Some(ParameterValue::Bool(true))
+    );
+    assert_eq!(
+        ctx.get_vertex_attrib(1, constants::VERTEX_ATTRIB_ARRAY_TYPE),
+        Some(ParameterValue::Int(constants::INT as i32))
+    );
+
+    // An untouched attribute keeps the WebGL defaults.
+    assert_eq!(
+        ctx.get_vertex_attrib(2, constants::VERTEX_ATTRIB_ARRAY_SIZE),
+        Some(ParameterValue::Int(4))
+    );
+    assert_eq!(
+        ctx.get_vertex_attrib(2, constants::VERTEX_ATTRIB_ARRAY_BUFFER_BINDING),
+        Some(ParameterValue::Int(0))
+    );
+
+    let last = MAX_VERTEX_ATTRIBS as u32;
+    assert_eq!(
+        ctx.get_vertex_attrib(last, constants::VERTEX_ATTRIB_ARRAY_SIZE),
+        None
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(ctx.get_vertex_attrib(0, constants::CULL_FACE), None);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+}
+
+#[test]
+fn get_vertex_attrib_offset_reports_the_pointer_offset() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, false, 24, 12);
+    assert_eq!(
+        ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_POINTER),
+        12
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // Only `VERTEX_ATTRIB_ARRAY_POINTER` is a valid pname for the offset query.
+    assert_eq!(
+        ctx.get_vertex_attrib_offset(0, constants::VERTEX_ATTRIB_ARRAY_SIZE),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+    let last = MAX_VERTEX_ATTRIBS as u32;
+    assert_eq!(
+        ctx.get_vertex_attrib_offset(last, constants::VERTEX_ATTRIB_ARRAY_POINTER),
+        0
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+#[test]
+fn get_uniform_returns_values_in_the_webgl_shape() {
+    let mut ctx = context(GlApi::WebGl1);
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\n\
+             void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision highp float;\nuniform float u_f;\nuniform vec4 u_v;\n\
+             uniform mat4 u_m;\nuniform int u_i;\nuniform bool u_b;\n\
+             uniform sampler2D u_s;\n\
+             void main(){gl_FragColor=u_v*texture2D(u_s,vec2(0.5))*float(u_i)\
+             *float(u_b)+u_m[0]+u_f;}",
+    );
+    ctx.use_program(prog);
+    let loc = |ctx: &GlContext, name: &str| ctx.get_uniform_location(prog, name);
+    let u_f = loc(&ctx, "u_f");
+    let u_v = loc(&ctx, "u_v");
+    let u_m = loc(&ctx, "u_m");
+    let u_i = loc(&ctx, "u_i");
+    let u_b = loc(&ctx, "u_b");
+    let u_s = loc(&ctx, "u_s");
+    assert!(u_f >= 0 && u_v >= 0 && u_m >= 0 && u_i >= 0 && u_b >= 0 && u_s >= 0);
+
+    ctx.uniform1f(u_f, 0.25);
+    ctx.uniform4f(u_v, 0.5, 0.75, 1.0, 0.0);
+    let matrix: Vec<f32> = (0..16).map(|value| value as f32 * 0.5).collect();
+    ctx.uniform_matrix4fv(u_m, false, &matrix);
+    ctx.uniform1i(u_i, 7);
+    ctx.uniform1i(u_b, 1);
+    ctx.uniform1i(u_s, 3);
+
+    assert_eq!(
+        ctx.get_uniform(prog, u_f),
+        Some(ParameterValue::Float(0.25))
+    );
+    assert_eq!(
+        ctx.get_uniform(prog, u_v),
+        Some(ParameterValue::Floats(vec![0.5, 0.75, 1.0, 0.0]))
+    );
+    assert_eq!(
+        ctx.get_uniform(prog, u_m),
+        Some(ParameterValue::Floats(matrix.clone()))
+    );
+    assert_eq!(ctx.get_uniform(prog, u_i), Some(ParameterValue::Int(7)));
+    assert_eq!(ctx.get_uniform(prog, u_b), Some(ParameterValue::Bool(true)));
+    assert_eq!(ctx.get_uniform(prog, u_s), Some(ParameterValue::Int(3)));
+
+    // An out-of-range or negative location resolves to no value, as `getUniform` allows.
+    assert_eq!(ctx.get_uniform(prog, -1), None);
+    assert_eq!(ctx.get_uniform(prog, 9_999), None);
+    assert_eq!(ctx.get_uniform(9_999, 0), None);
+}
+
+#[test]
+fn srgb_fbo_round_trips_through_sampling_and_reports_its_encoding() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::SRGB8_ALPHA8,
+        8,
+        8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        tex,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    assert_eq!(
+        ctx.get_framebuffer_attachment_parameter(
+            constants::FRAMEBUFFER,
+            constants::COLOR_ATTACHMENT0,
+            constants::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
+        ),
+        ParameterValue::Int(constants::SRGB as i32)
+    );
+    ctx.clear_color(0.2159, 0.2159, 0.2159, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    // Unbinding flushes the sRGB plane into the attached texture.
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
+    assert!(
+        ctx.textures
+            .get(&tex)
+            .and_then(|t| t.level_format(0, 0))
+            .is_some_and(TexFormat::is_srgb),
+        "the sync must keep the sRGB level format"
+    );
+
+    let sample = link(
+        &mut ctx,
+        "#version 300 es\nprecision highp float;\nin vec2 a_pos;\nout vec2 v_uv;\n\
+             void main(){v_uv=a_pos*0.5+0.5;gl_Position=vec4(a_pos,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;\nin vec2 v_uv;\n\
+             uniform sampler2D u_tex;\nout vec4 fragColor;\n\
+             void main(){fragColor=vec4(texture(u_tex,v_uv).rgb,1.0);}",
+    );
+    ctx.use_program(sample);
+    let loc = ctx.get_uniform_location(sample, "u_tex");
+    ctx.uniform1i(loc, 0);
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    covering_triangle(&mut ctx);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    let linear = ctx.read_pixels_typed(4, 4, 1, 1, constants::RGBA, constants::FLOAT);
+    let red = f32::from_le_bytes(linear[0..4].try_into().unwrap());
+    assert!(
+        (red - 0.2159).abs() < 0.01,
+        "sRGB FBO round-trip must decode to 0.2159, not 0.502: {red}"
+    );
+
+    // `texStorage2D(SRGB8_ALPHA8)` must tag its levels so sampling decodes 128.
+    let storage = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, storage);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::SRGB8_ALPHA8, 1, 1);
+    ctx.tex_sub_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        0,
+        0,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &[128, 128, 128, 255],
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.bind_texture(constants::TEXTURE_2D, storage);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    let stored = ctx.read_pixels_typed(4, 4, 1, 1, constants::RGBA, constants::FLOAT);
+    let red = f32::from_le_bytes(stored[0..4].try_into().unwrap());
+    assert!(
+        (red - 0.2159).abs() < 0.01,
+        "texStorage2D(SRGB8_ALPHA8) must decode 128 to 0.2159: {red}"
+    );
+}
+
+#[test]
+fn tex_storage_3d_array_keeps_layers_and_caps_depth() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, tex);
+    ctx.tex_storage_3d(constants::TEXTURE_2D_ARRAY, 4, constants::RGBA8, 8, 8, 8);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&tex).expect("array texture");
+    for level in 0..4 {
+        assert_eq!(
+            texture.level_depth(0, level),
+            8,
+            "array level {level} keeps 8 layers"
+        );
+    }
+
+    let too_deep = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D_ARRAY, too_deep);
+    ctx.tex_storage_3d(constants::TEXTURE_2D_ARRAY, 1, constants::RGBA8, 8, 8, 257);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+#[test]
+fn read_pixels_typed_caps_the_source_read_before_allocating() {
+    let mut ctx = GlContext::new(ContextConfig {
+        width: 8,
+        height: 8,
+        api: GlApi::WebGl2,
+        depth: false,
+        stencil: false,
+        alpha: true,
+        premultiplied_alpha: false,
+        preserve_drawing_buffer: false,
+        max_memory_bytes: 4096,
+    })
+    .expect("context");
+    ctx.pixel_storei(constants::PACK_ROW_LENGTH, 1);
+    ctx.pixel_storei(constants::PACK_ALIGNMENT, 4);
+    let bytes = ctx.read_pixels_typed(0, 0, 1 << 20, 1, constants::RGBA, constants::UNSIGNED_BYTE);
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+    assert!(bytes.is_empty(), "an over-budget read allocates nothing");
+
+    // Negative control: the same width without PACK_ROW_LENGTH is also rejected.
+    ctx.pixel_storei(constants::PACK_ROW_LENGTH, 0);
+    let bytes = ctx.read_pixels_typed(0, 0, 1 << 20, 1, constants::RGBA, constants::UNSIGNED_BYTE);
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn tex_image_3d_integer_source_charges_16_bytes_per_texel() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        2048,
+        2048,
+        2,
+        constants::RGBA_INTEGER,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+
+    // Negative control: a small integer upload still fits the budget.
+    let small = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, small);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        256,
+        256,
+        2,
+        constants::RGBA_INTEGER,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// `EXT_texture_filter_anisotropic` answers Chrome's probe: a `1.0` capability, a silent
+/// `texParameterf(1.0)`, `INVALID_VALUE` below it, and the stored value read back.
+#[test]
+fn anisotropic_filter_extension_matches_chrome() {
+    let mut ctx = context(GlApi::WebGl2);
+    assert_eq!(
+        ctx.get_parameter(constants::MAX_TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Float(1.0)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.tex_parameterf(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAX_ANISOTROPY_EXT,
+        1.0,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.tex_parameterf(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAX_ANISOTROPY_EXT,
+        0.0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Float(1.0)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    // The integer entry point shares the check, and a larger request clamps to the cap.
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAX_ANISOTROPY_EXT,
+        16,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MAX_ANISOTROPY_EXT),
+        ParameterValue::Float(1.0)
+    );
+    // Negative control: an unrelated pname still reports `INVALID_ENUM`.
+    ctx.tex_parameteri(constants::TEXTURE_2D, 0x1234, 1);
+    assert_eq!(ctx.get_error(), constants::INVALID_ENUM);
+}
+
+#[test]
+fn get_parameter_answers_core_state_and_bindings() {
+    let mut ctx = context(GlApi::WebGl2);
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND),
+        ParameterValue::Bool(false)
+    );
+    ctx.enable(constants::BLEND);
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND),
+        ParameterValue::Bool(true)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_TEST),
+        ParameterValue::Bool(false)
+    );
+    let buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
+    assert_eq!(
+        ctx.get_parameter(constants::ARRAY_BUFFER_BINDING),
+        ParameterValue::Int(buffer as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::IMPLEMENTATION_COLOR_READ_FORMAT),
+        ParameterValue::Int(constants::RGBA as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::IMPLEMENTATION_COLOR_READ_TYPE),
+        ParameterValue::Int(constants::UNSIGNED_BYTE as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SAMPLES),
+        ParameterValue::Int(0)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// `VERTEX_ARRAY_BINDING` (0x85B5) reports the bound VAO, which the Boa fast path reads
+/// to decide whether `bindVertexArray` needs a round trip.
+#[test]
+fn get_parameter_reports_the_bound_vertex_array() {
+    let mut ctx = context(GlApi::WebGl2);
+    assert_eq!(ctx.get_parameter(0x85B5), ParameterValue::Int(0));
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    assert_eq!(ctx.get_parameter(0x85B5), ParameterValue::Int(vao as i32));
+    ctx.bind_vertex_array(0);
+    assert_eq!(ctx.get_parameter(0x85B5), ParameterValue::Int(0));
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// Clear/blend/depth state must answer `getParameter` instead of `INVALID_ENUM`.
+#[test]
+fn get_parameter_reports_clear_blend_and_depth_state() {
+    let mut ctx = context(GlApi::WebGl2);
+    // Negative control: the defaults are GL's defaults, not `Unsupported`.
+    assert_eq!(
+        ctx.get_parameter(constants::COLOR_CLEAR_VALUE),
+        ParameterValue::Floats(vec![0.0, 0.0, 0.0, 0.0])
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_CLEAR_VALUE),
+        ParameterValue::Float(1.0)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::STENCIL_CLEAR_VALUE),
+        ParameterValue::Int(0)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_RANGE),
+        ParameterValue::Floats(vec![0.0, 1.0])
+    );
+
+    ctx.clear_color(0.25, 0.5, 0.75, 1.0);
+    assert_eq!(
+        ctx.get_parameter(constants::COLOR_CLEAR_VALUE),
+        ParameterValue::Floats(vec![0.25, 0.5, 0.75, 1.0])
+    );
+    ctx.blend_color(0.1, 0.2, 0.3, 0.4);
+    assert_eq!(
+        ctx.get_parameter(constants::BLEND_COLOR),
+        ParameterValue::Floats(vec![0.1, 0.2, 0.3, 0.4])
+    );
+    ctx.clear_depth(0.25);
+    ctx.clear_stencil(7);
+    ctx.depth_range(0.2, 0.8);
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_CLEAR_VALUE),
+        ParameterValue::Float(0.25)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::STENCIL_CLEAR_VALUE),
+        ParameterValue::Int(7)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::DEPTH_RANGE),
+        ParameterValue::Floats(vec![0.2, 0.8])
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn quality_is_exact_by_default_and_balanced_is_opt_in() {
+    let mut ctx = context(GlApi::WebGl1);
+    assert_eq!(ctx.quality(), GlQuality::exact());
+    ctx.set_quality(GlQuality::balanced());
+    assert_eq!(ctx.quality(), GlQuality::balanced());
+    // The raster toggle follows the context so a later draw sees it immediately.
+    assert_eq!(
+        GlQuality::balanced().pressure_downscale_bytes,
+        48 * 1024 * 1024
+    );
+}
+
+/// `balanced` lowers the draw-time sampler copy only, so `getTexParameter` still reports
+/// the spec-exact enum and the stored sampler keeps its `Linear` mip mode.
+#[test]
+fn bilinear_mipmaps_preserves_get_tex_parameter() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    let pixels = [255u8, 128, 0, 255].repeat(64);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        8,
+        8,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR_MIPMAP_LINEAR as i32,
+    );
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    ctx.set_quality(GlQuality::balanced());
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MIN_FILTER),
+        ParameterValue::Int(constants::LINEAR_MIPMAP_LINEAR as i32)
+    );
+    assert_eq!(
+        ctx.textures.get(&tex).expect("texture").sampler.mip_filter,
+        MipFilterMode::Linear,
+        "the stored sampler must not be mutated"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// Under memory pressure `balanced` box-downsamples a 1024x1024 upload to 512x512
+/// instead of failing with `OUT_OF_MEMORY`.
+#[test]
+fn pressure_downscale_shrinks_a_1024_upload_to_512() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.set_quality(GlQuality {
+        pressure_downscale_bytes: 1 << 20,
+        ..GlQuality::exact()
+    });
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    let pixels = vec![128u8; 1024 * 1024 * 4];
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1024,
+        1024,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.textures.get(&tex).expect("texture").base_dims(),
+        (512, 512),
+        "the upload must be downsampled, not rejected"
+    );
+}
+
+/// Negative control: with the exact quality the same 1024x1024 upload is stored at full
+/// size, so the downscale is genuinely gated by `pressure_downscale_bytes`.
+#[test]
+fn exact_quality_keeps_a_1024_upload_full_size() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    let pixels = vec![128u8; 1024 * 1024 * 4];
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        1024,
+        1024,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.textures.get(&tex).expect("texture").base_dims(),
+        (1024, 1024)
+    );
+}
+
+/// A context whose vertex shader forwards explicit clip-space positions.
+pub(super) fn clip_position_context(size: u32) -> GlContext {
+    clip_position_context_with_budget(size, DEFAULT_MAX_MEMORY_BYTES)
+}
+
+/// The clip-position context at an explicit memory budget.
+pub(super) fn clip_position_context_with_budget(size: u32, max_memory_bytes: usize) -> GlContext {
+    let mut ctx = GlContext::new(ContextConfig {
+        width: size,
+        height: size,
+        api: GlApi::WebGl2,
+        depth: true,
+        stencil: false,
+        alpha: true,
+        premultiplied_alpha: false,
+        preserve_drawing_buffer: false,
+        max_memory_bytes,
+    })
+    .expect("context");
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec4 a_clip;\nvarying vec2 v_uv;\
+             void main(){v_uv=a_clip.xy*0.5+0.5;gl_Position=a_clip;}",
+        "precision mediump float;\nvarying vec2 v_uv;\
+             void main(){gl_FragColor=vec4(v_uv,0.25,1.0);}",
+    );
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
+    ctx.vertex_attrib_pointer(0, 4, constants::FLOAT, false, 16, 0);
+    ctx.enable_vertex_attrib_array(0);
+    ctx
+}
+
+/// Uploads clip-space `verts` as attribute 0 of the bound array buffer.
+pub(super) fn upload_clip_verts(ctx: &mut GlContext, verts: &[[f32; 4]]) {
+    let mut bytes = Vec::with_capacity(verts.len() * 16);
+    for vertex in verts {
+        for component in vertex {
+            bytes.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &bytes);
+}
+
+/// Uploads `indices` as the bound element array buffer, in 16-bit form.
+pub(super) fn upload_short_indices(ctx: &mut GlContext, indices: &[u32]) {
+    let mut bytes = Vec::with_capacity(indices.len() * 2);
+    for index in indices {
+        bytes.extend_from_slice(&(*index as u16).to_le_bytes());
+    }
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &bytes);
+}
+
+/// Eight shared vertices spread over a 63k index span, each referenced nine times.
+pub(super) fn high_span_mesh() -> (Vec<[f32; 4]>, Vec<u32>) {
+    let positions = [
+        [-0.9f32, -0.8],
+        [-0.3, -0.8],
+        [0.3, -0.8],
+        [0.9, -0.8],
+        [-0.9, 0.8],
+        [-0.3, 0.8],
+        [0.3, 0.8],
+        [0.9, 0.8],
+    ];
+    let slots = [0u32, 9000, 18000, 27000, 36000, 45000, 54000, 63000];
+    let mut verts = vec![[0.0f32; 4]; 63_001];
+    for (slot, position) in slots.iter().zip(positions) {
+        verts[*slot as usize] = [position[0], position[1], 0.0, 1.0];
+    }
+    let quads = [(0usize, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6)];
+    let mut indices = Vec::new();
+    // Repeating the three quads keeps every vertex shared while staying inside one chunk.
+    for _ in 0..4 {
+        for (a, b, c, d) in quads {
+            for corner in [a, b, c, a, c, d] {
+                indices.push(slots[corner]);
+            }
+        }
+    }
+    (verts, indices)
+}
+
+/// A scrambled chunk of a 100k-vertex mesh shares its vertices across the whole span, so
+/// the open-addressed path has to find them where the dense span table cannot.
+#[test]
+fn chunked_high_span_draw_shades_each_shared_vertex_once() {
+    let vertices = 100_000u32;
+    let chunk = 16_384usize;
+    let mut verts = vec![[0.0f32; 4]; vertices as usize];
+    for (index, vertex) in verts.iter_mut().enumerate() {
+        let x = -1.0 + (index % 200) as f32 * 0.01;
+        let y = -1.0 + (index / 200) as f32 * 0.002;
+        *vertex = [x, y, 0.0, 1.0];
+    }
+    // 2,731 scattered vertices referenced about six times each, so the span is the mesh.
+    let mut state = 12_345u32;
+    let mut pool = Vec::new();
+    for _ in 0..2_731 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        pool.push(state % vertices);
+    }
+    let mut indices = Vec::with_capacity(chunk);
+    for _ in 0..chunk {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        indices.push(pool[(state as usize) % pool.len()]);
+    }
+
+    let mut ctx = clip_position_context(32);
+    upload_clip_verts(&mut ctx, &verts);
+    let elements = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, elements);
+    let mut bytes = Vec::with_capacity(indices.len() * 4);
+    for index in &indices {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &bytes);
+    ctx.last_vertex_batches = 0;
+    ctx.draw_elements(
+        constants::TRIANGLES,
+        indices.len() as i32,
+        constants::UNSIGNED_INT,
+        0,
+    );
+    assert!(
+        ctx.used_verts.len() < 3_000,
+        "{} unique",
+        ctx.used_verts.len()
+    );
+    assert!(
+        ctx.last_vertex_batches < 200,
+        "{} batches for 16,384 indices: the span exceeded the dense table",
+        ctx.last_vertex_batches
+    );
+
+    // Negative control: the same index count without sharing needs every index shaded.
+    let sequential: Vec<u32> = (0..indices.len() as u32).collect();
+    let mut sequential_bytes = Vec::with_capacity(sequential.len() * 4);
+    for index in &sequential {
+        sequential_bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &sequential_bytes);
+    ctx.last_vertex_batches = 0;
+    ctx.draw_elements(
+        constants::TRIANGLES,
+        sequential.len() as i32,
+        constants::UNSIGNED_INT,
+        0,
+    );
+    assert_eq!(
+        ctx.last_vertex_batches, 1024,
+        "16,384 unshared indices need 1,024 batches"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+#[test]
+fn high_span_indexed_mesh_dedups_without_changing_pixels() {
+    let mut ctx = clip_position_context(32);
+    let (verts, indices) = high_span_mesh();
+    assert!(indices.len() >= 32);
+    upload_clip_verts(&mut ctx, &verts);
+    let elements = ctx.create_buffer();
+    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, elements);
+    upload_short_indices(&mut ctx, &indices);
+
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.last_vertex_batches = 0;
+    ctx.draw_elements(
+        constants::TRIANGLES,
+        indices.len() as i32,
+        constants::UNSIGNED_SHORT,
+        0,
+    );
+    assert_eq!(
+        ctx.last_vertex_batches, 1,
+        "eight unique vertices fit one batch"
+    );
+    let deduped = ctx.read_pixels(0, 0, 32, 32);
+    assert!(
+        deduped.chunks_exact(4).any(|pixel| pixel != [0, 0, 0, 255]),
+        "the shared mesh painted nothing"
+    );
+
+    // Reference: one vertex per index, so the same triangles shade without sharing.
+    let expanded: Vec<[f32; 4]> = indices.iter().map(|&i| verts[i as usize]).collect();
+    upload_clip_verts(&mut ctx, &expanded);
+    let sequential: Vec<u32> = (0..expanded.len() as u32).collect();
+    upload_short_indices(&mut ctx, &sequential);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.last_vertex_batches = 0;
+    ctx.draw_elements(
+        constants::TRIANGLES,
+        sequential.len() as i32,
+        constants::UNSIGNED_SHORT,
+        0,
+    );
+    assert_eq!(
+        ctx.last_vertex_batches, 5,
+        "72 vertices need five 16-lane batches"
+    );
+    assert_eq!(
+        deduped,
+        ctx.read_pixels(0, 0, 32, 32),
+        "dedup changed the pixels"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// One triangle of each rejection class: winding, frustum, near plane and behind the eye.
+pub(super) fn rejection_triangles() -> [[[f32; 4]; 3]; 6] {
+    [
+        [
+            [-0.9, -0.9, 0.0, 1.0],
+            [0.0, -0.9, 0.0, 1.0],
+            [-0.45, 0.0, 0.0, 1.0],
+        ],
+        [
+            [0.9, -0.9, 0.0, 1.0],
+            [0.1, -0.9, 0.0, 1.0],
+            [0.5, 0.0, 0.0, 1.0],
+        ],
+        [
+            [2.0, -0.5, 0.0, 1.0],
+            [3.0, -0.5, 0.0, 1.0],
+            [2.5, 0.5, 0.0, 1.0],
+        ],
+        [
+            [-0.5, 0.4, -2.0, 1.0],
+            [0.5, 0.4, -2.0, 1.0],
+            [0.0, 0.9, -2.0, 1.0],
+        ],
+        [
+            [-0.8, 0.1, 0.0, 1.0],
+            [0.8, 0.1, 0.0, 1.0],
+            [0.0, 0.9, 0.0, -1.0],
+        ],
+        [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.5, 0.5, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+        ],
+    ]
+}
+
+#[test]
+fn triangle_reject_drops_only_invisible_triangles() {
+    let mut ctx = clip_position_context(32);
+    let triangles = rejection_triangles();
+    let build = |triangles: &[[[f32; 4]; 3]]| {
+        let mut clip = ClipVerts::new();
+        clip.begin(0);
+        for triangle in triangles {
+            for vertex in triangle {
+                clip.flat_mut().extend_from_slice(vertex);
+                clip.flat_mut().push(0.0);
+            }
+        }
+        clip
+    };
+    let visible = &triangles[..5];
+
+    // Culling off keeps both windings; the frustum rejects still apply.
+    let state = ctx.draw_state_snapshot();
+    let mut clip = build(visible);
+    assert_eq!(clip.len(), 15);
+    GlContext::reject_triangle_verts(&mut clip, &state, 32);
+    assert_eq!(
+        clip.len(),
+        9,
+        "front, back and the straddling triangle survive"
+    );
+
+    // A zero-area triangle is left for the rasterizer, which drops it for every winding.
+    let mut degenerate = build(&triangles[5..]);
+    GlContext::reject_triangle_verts(&mut degenerate, &state, 32);
+    assert_eq!(degenerate.len(), 3);
+
+    ctx.enable(constants::CULL_FACE);
+    ctx.cull_face(constants::BACK);
+    let state = ctx.draw_state_snapshot();
+    let mut clip = build(visible);
+    GlContext::reject_triangle_verts(&mut clip, &state, 32);
+    assert_eq!(clip.len(), 6, "the back-facing triangle is culled");
+
+    // Front-face culling keeps exactly the opposite winding.
+    ctx.cull_face(constants::FRONT);
+    let state = ctx.draw_state_snapshot();
+    let mut clip = build(visible);
+    GlContext::reject_triangle_verts(&mut clip, &state, 32);
+    assert_eq!(
+        clip.len(),
+        6,
+        "front-face culling keeps the back-facing triangle"
+    );
+
+    ctx.cull_face(constants::FRONT_AND_BACK);
+    let state = ctx.draw_state_snapshot();
+    let mut clip = build(visible);
+    GlContext::reject_triangle_verts(&mut clip, &state, 32);
+    assert_eq!(clip.len(), 0, "culling both windings drops every triangle");
+}
+
+#[test]
+fn triangle_reject_keeps_every_visible_pixel() {
+    let triangles = rejection_triangles();
+    let front = [triangles[0], triangles[4]].concat();
+    let back = [triangles[1], triangles[4]].concat();
+    for (front_face, expected) in [(constants::CCW, &front), (constants::CW, &back)] {
+        let mut ctx = clip_position_context(32);
+        let all = triangles.concat();
+        upload_clip_verts(&mut ctx, &all);
+        ctx.enable(constants::CULL_FACE);
+        ctx.cull_face(constants::BACK);
+        ctx.front_face(front_face);
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, all.len() as i32);
+        let culled = ctx.read_pixels(0, 0, 32, 32);
+
+        // Reference: only the visible triangles, with culling off so nothing is rejected.
+        upload_clip_verts(&mut ctx, expected);
+        ctx.disable(constants::CULL_FACE);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, expected.len() as i32);
+        assert_eq!(
+            culled,
+            ctx.read_pixels(0, 0, 32, 32),
+            "reject changed the pixels for front face {front_face}"
+        );
+        assert!(
+            culled.chunks_exact(4).any(|pixel| pixel != [0, 0, 0, 255]),
+            "the visible triangles painted nothing"
+        );
+    }
+
+    let mut ctx = clip_position_context(32);
+    let all = triangles.concat();
+    upload_clip_verts(&mut ctx, &all);
+    ctx.enable(constants::CULL_FACE);
+    ctx.cull_face(constants::FRONT_AND_BACK);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, all.len() as i32);
+    let empty = ctx.read_pixels(0, 0, 32, 32);
+    assert!(
+        empty.chunks_exact(4).all(|pixel| pixel == [0, 0, 0, 255]),
+        "culling both windings drew something"
+    );
+}
+
+/// Builds compact clip vertices from explicit clip-space positions.
+pub(super) fn clip_verts_from(verts: &[[f32; 4]], vary_slots: usize) -> ClipVerts {
+    let mut out = ClipVerts::new();
+    out.begin(vary_slots);
+    for (index, vertex) in verts.iter().enumerate() {
+        out.flat_mut().extend_from_slice(vertex);
+        out.flat_mut().push(1.0);
+        for vary in 0..vary_slots {
+            out.flat_mut().push(index as f32 * 0.25 + vary as f32);
+        }
+    }
+    out
+}
+
+#[test]
+fn fused_triangle_expansion_matches_raw_reject() {
+    let verts: Vec<[f32; 4]> = rejection_triangles().concat();
+    let ctx = clip_position_context(32);
+    let base_state = ctx.draw_state_snapshot();
+    let modes = [
+        CullMode::None,
+        CullMode::Back,
+        CullMode::Front,
+        CullMode::FrontAndBack,
+    ];
+    for vary_slots in [0usize, 2, 8] {
+        let stride = CLIP_HEADER_FLOATS + vary_slots;
+        let remap: Vec<u32> = (0..verts.len() as u32).collect();
+        for &mode in &modes {
+            for front_face in [FrontFace::Ccw, FrontFace::Cw] {
+                for &(group, len) in &[(1usize, 18usize), (1, 20), (2, 36)] {
+                    let mut repeated = Vec::with_capacity(verts.len() * group);
+                    for _ in 0..group {
+                        repeated.extend_from_slice(&verts);
+                    }
+                    let unique = clip_verts_from(&repeated, vary_slots);
+                    let idx: Vec<u32> = (0..len as u32).map(|i| i % verts.len() as u32).collect();
+                    for height in [32u32, 0] {
+                        let mut state = base_state;
+                        state.cull_mode = mode;
+                        state.front_face = front_face;
+                        let cull = TriangleCull::for_draw(&state, height, stride);
+
+                        let mut fused = ClipVerts::new();
+                        fused.begin(vary_slots);
+                        GlContext::expand_dense_vertices(
+                            &mut fused,
+                            &unique,
+                            stride,
+                            verts.len(),
+                            group,
+                            &idx,
+                            &remap,
+                            0,
+                            cull,
+                            None,
+                        );
+                        let mut raw = ClipVerts::new();
+                        raw.begin(vary_slots);
+                        GlContext::expand_dense_vertices(
+                            &mut raw,
+                            &unique,
+                            stride,
+                            verts.len(),
+                            group,
+                            &idx,
+                            &remap,
+                            0,
+                            TriangleCull::None,
+                            None,
+                        );
+                        GlContext::reject_triangle_verts(&mut raw, &state, height);
+                        assert_eq!(
+                            fused.flat(),
+                            raw.flat(),
+                            "dense vary={vary_slots} mode={mode:?} ff={front_face:?} \
+                                 group={group} len={len} height={height}"
+                        );
+
+                        let mut fused_sparse = ClipVerts::new();
+                        fused_sparse.begin(vary_slots);
+                        GlContext::expand_sparse_vertices(
+                            &mut fused_sparse,
+                            &unique,
+                            stride,
+                            verts.len(),
+                            group,
+                            &idx,
+                            cull,
+                            None,
+                        );
+                        let mut raw_sparse = ClipVerts::new();
+                        raw_sparse.begin(vary_slots);
+                        GlContext::expand_sparse_vertices(
+                            &mut raw_sparse,
+                            &unique,
+                            stride,
+                            verts.len(),
+                            group,
+                            &idx,
+                            TriangleCull::None,
+                            None,
+                        );
+                        GlContext::reject_triangle_verts(&mut raw_sparse, &state, height);
+                        assert_eq!(
+                            fused_sparse.flat(),
+                            raw_sparse.flat(),
+                            "sparse vary={vary_slots} mode={mode:?} ff={front_face:?} \
+                                 group={group} len={len} height={height}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let unique = clip_verts_from(&verts, 2);
+    let idx: Vec<u32> = (0..18u32).collect();
+    for (w, h) in [(0i32, 32i32), (32, 0)] {
+        let mut state = base_state;
+        state.viewport.w = w;
+        state.viewport.h = h;
+        let cull = TriangleCull::for_draw(&state, 32, 7);
+        let mut fused = ClipVerts::new();
+        fused.begin(2);
+        GlContext::expand_dense_vertices(
+            &mut fused,
+            &unique,
+            7,
+            verts.len(),
+            1,
+            &idx,
+            &idx,
+            0,
+            cull,
+            None,
+        );
+        let mut raw = ClipVerts::new();
+        raw.begin(2);
+        GlContext::expand_dense_vertices(
+            &mut raw,
+            &unique,
+            7,
+            verts.len(),
+            1,
+            &idx,
+            &idx,
+            0,
+            TriangleCull::None,
+            None,
+        );
+        GlContext::reject_triangle_verts(&mut raw, &state, 32);
+        assert_eq!(fused.flat(), raw.flat(), "empty viewport {w}x{h}");
+    }
+}
+
+#[test]
+fn fused_cull_matches_cached_reject_and_preserves_raw_cache() {
+    let verts: Vec<[f32; 4]> = rejection_triangles().concat();
+    let mut reference = clip_position_context(32);
+    let mut fused = clip_position_context_with_budget(32, 2 * 1024 * 1024);
+    upload_clip_verts(&mut reference, &verts);
+    upload_clip_verts(&mut fused, &verts);
+    let modes = [
+        None,
+        Some(constants::BACK),
+        Some(constants::FRONT),
+        Some(constants::FRONT_AND_BACK),
+    ];
+    for (index, mode) in modes.into_iter().enumerate() {
+        for ctx in [&mut reference, &mut fused] {
+            match mode {
+                Some(face) => {
+                    ctx.enable(constants::CULL_FACE);
+                    ctx.cull_face(face);
+                }
+                None => ctx.disable(constants::CULL_FACE),
+            }
+            ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+        }
+        assert_eq!(
+            reference.read_pixels(0, 0, 32, 32),
+            fused.read_pixels(0, 0, 32, 32),
+            "pixels differ for cull mode {mode:?}"
+        );
+        assert_eq!(
+            reference.clip_verts.flat(),
+            fused.clip_verts.flat(),
+            "clip verts differ for cull mode {mode:?}"
+        );
+        if index > 0 {
+            assert!(
+                reference.clip_cache_hits >= index as u64,
+                "cache must be hit"
+            );
+        }
+    }
+    let stride = reference.clip_verts.stride();
+    assert!(
+        reference
+            .clip_cache
+            .entries
+            .iter()
+            .any(|entry| entry.indices.len() == verts.len()
+                && entry.clip.len() == verts.len() * stride),
+        "the clip cache must keep the raw pre-cull stream"
+    );
+
+    // Indexed dense dedup path: repeat the vertex list so the span is smaller than indices.
+    let dense_indices: Vec<u32> = (0..verts.len() as u32 * 2)
+        .map(|i| i % verts.len() as u32)
+        .collect();
+    let dense_elements = reference.create_buffer();
+    reference.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, dense_elements);
+    upload_short_indices(&mut reference, &dense_indices);
+    let fused_elements = fused.create_buffer();
+    fused.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, fused_elements);
+    upload_short_indices(&mut fused, &dense_indices);
+    for ctx in [&mut reference, &mut fused] {
+        ctx.enable(constants::CULL_FACE);
+        ctx.cull_face(constants::BACK);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(
+            constants::TRIANGLES,
+            dense_indices.len() as i32,
+            constants::UNSIGNED_SHORT,
+            0,
+        );
+    }
+    assert_eq!(
+        reference.read_pixels(0, 0, 32, 32),
+        fused.read_pixels(0, 0, 32, 32)
+    );
+    assert_eq!(reference.clip_verts.flat(), fused.clip_verts.flat());
+    assert!(reference.clip_cache.entries.iter().any(|entry| {
+        entry.indices.len() == dense_indices.len()
+            && entry.clip.len() == dense_indices.len() * stride
+    }));
+
+    // Indexed sparse dedup path: one far vertex keeps the span at the index count.
+    let mut sparse_verts = vec![[0.0f32; 4]; 66];
+    sparse_verts[..verts.len()].copy_from_slice(&verts);
+    sparse_verts[65] = verts[17];
+    let base_indices: Vec<u32> = (0..18u32).collect();
+    let mut sparse_indices = Vec::with_capacity(66);
+    for _ in 0..3 {
+        sparse_indices.extend_from_slice(&base_indices);
+    }
+    sparse_indices.extend_from_slice(&base_indices[..12]);
+    sparse_indices[17] = 65;
+    sparse_indices[35] = 65;
+    sparse_indices[53] = 65;
+    sparse_indices[65] = 65;
+    for ctx in [&mut reference, &mut fused] {
+        upload_clip_verts(ctx, &sparse_verts);
+        let elements = ctx.create_buffer();
+        ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, elements);
+        upload_short_indices(ctx, &sparse_indices);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_elements(
+            constants::TRIANGLES,
+            sparse_indices.len() as i32,
+            constants::UNSIGNED_SHORT,
+            0,
+        );
+    }
+    assert_eq!(
+        reference.read_pixels(0, 0, 32, 32),
+        fused.read_pixels(0, 0, 32, 32)
+    );
+    assert_eq!(reference.clip_verts.flat(), fused.clip_verts.flat());
+    assert!(reference.clip_cache.entries.iter().any(|entry| {
+        entry.indices.len() == sparse_indices.len()
+            && entry.clip.len() == sparse_indices.len() * stride
+    }));
+}
+
+#[test]
+fn display_box_cap_resizes_the_backing_buffer_and_keeps_logical_state() {
+    let mut ctx = GlContext::new(ContextConfig {
+        width: 1024,
+        height: 1024,
+        api: GlApi::WebGl2,
+        depth: true,
+        stencil: false,
+        alpha: true,
+        premultiplied_alpha: false,
+        preserve_drawing_buffer: false,
+        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+    })
+    .expect("context");
+    ctx.set_quality(GlQuality::balanced());
+    assert_eq!(ctx.dimensions(), (1024, 1024));
+    ctx.set_display_size(800, 600);
+    assert_eq!(ctx.dimensions(), (800, 600));
+    assert_eq!(ctx.logical_dimensions(), (1024, 1024));
+    assert_eq!(ctx.framebuffer_rgba8().len(), 800 * 600 * 4);
+    // Logical state keeps reporting the canvas the page asked for.
+    assert_eq!(
+        ctx.get_parameter(constants::VIEWPORT),
+        ParameterValue::Ints(vec![0, 0, 1024, 1024])
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::SCISSOR_BOX),
+        ParameterValue::Ints(vec![0, 0, 1024, 1024])
+    );
+
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\
+             void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision mediump float;\
+             void main(){gl_FragColor=vec4(0.2,0.6,0.9,1.0);}",
+    );
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let buffer = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, buffer);
+    let mut positions = Vec::new();
+    for vertex in [
+        [-1.0f32, -1.0],
+        [1.0, -1.0],
+        [-1.0, 1.0],
+        [-1.0, 1.0],
+        [1.0, -1.0],
+        [1.0, 1.0],
+    ] {
+        for component in vertex {
+            positions.extend_from_slice(&component.to_le_bytes());
+        }
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &positions);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 8, 0);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+
+    // A quad covering NDC must reach every backing pixel, and the logical readback must
+    // return the full requested size sampled from that buffer.
+    let pixels = ctx.read_pixels(0, 0, 1024, 1024);
+    assert_eq!(pixels.len(), 1024 * 1024 * 4);
+    let painted = &pixels[..4];
+    assert_ne!(painted, [0, 0, 0, 255], "the quad painted nothing");
+    assert!(
+        pixels.chunks_exact(4).all(|pixel| pixel == painted),
+        "the quad missed part of the backing buffer"
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // A sub-rect and an out-of-bounds read keep the requested logical size.
+    let quarter = ctx.read_pixels(0, 0, 400, 300);
+    assert_eq!(quarter.len(), 400 * 300 * 4);
+    assert!(quarter.chunks_exact(4).all(|pixel| pixel == painted));
+    let outside = ctx.read_pixels(-10, -10, 20, 20);
+    assert_eq!(outside.len(), 20 * 20 * 4);
+    // `PACK_ROW_LENGTH` still lays the resampled rows out, with the gaps left zero.
+    ctx.pixel_storei(constants::PACK_ROW_LENGTH, 512);
+    let packed = ctx.read_pixels(0, 0, 400, 2);
+    assert_eq!(packed.len(), 512 * 2 * 4);
+    assert!(packed[..400 * 4]
+        .chunks_exact(4)
+        .all(|pixel| pixel == painted));
+    assert!(packed[400 * 4..512 * 4].iter().all(|byte| *byte == 0));
+    ctx.pixel_storei(constants::PACK_ROW_LENGTH, 0);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // The cap only shrinks: a larger box leaves the buffer alone.
+    ctx.set_display_size(2048, 2048);
+    assert_eq!(ctx.dimensions(), (1024, 1024));
+    ctx.set_display_size(0, 600);
+    assert_eq!(ctx.dimensions(), (1024, 1024));
+
+    // `resize` re-applies the cap while keeping the viewport in logical coordinates.
+    ctx.set_display_size(800, 600);
+    ctx.resize(1200, 900).expect("resize");
+    assert_eq!(ctx.dimensions(), (800, 600));
+    assert_eq!(ctx.logical_dimensions(), (1200, 900));
+    assert_eq!(
+        ctx.get_parameter(constants::VIEWPORT),
+        ParameterValue::Ints(vec![0, 0, 1200, 900])
+    );
+
+    // Negative control: the exact quality never caps, so the box is a no-op.
+    let mut exact = context(GlApi::WebGl2);
+    exact.set_display_size(4, 4);
+    assert_eq!(exact.dimensions(), (8, 8));
+    assert_eq!(exact.logical_dimensions(), (8, 8));
+}
+
+/// Two identical static draws shade once: the second reuses the cached vertex output.
+/// A VBO rewrite and a VS uniform change both miss, so the pixels follow the new input.
+#[test]
+fn static_clip_cache_hits_and_invalidates_on_vbo_and_uniform_writes() {
+    let mut ctx = context(GlApi::WebGl1);
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\nuniform vec2 u_shift;\n\
+             void main(){gl_Position=vec4(a_pos+u_shift,0.0,1.0);}",
+        "precision highp float;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}",
+    );
+    ctx.use_program(prog);
+    let shift = ctx.get_uniform_location(prog, "u_shift");
+    assert!(shift >= 0, "u_shift location");
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    // A triangle over the left half of the 8x8 target.
+    let mut verts = Vec::new();
+    for value in [-1.0f32, -1.0, 0.0, -1.0, -1.0, 1.0] {
+        verts.extend_from_slice(&value.to_le_bytes());
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &verts);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 8, 0);
+    ctx.enable_vertex_attrib_array(0);
+
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    let first = ctx.read_pixels(0, 0, 8, 8);
+    assert_eq!(ctx.clip_cache_hits, 0, "the first draw must shade");
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw must hit the cache");
+    assert_eq!(
+        ctx.read_pixels(0, 0, 8, 8),
+        first,
+        "a hit must be bit-identical"
+    );
+
+    // A VBO rewrite bumps the buffer version, so the key misses and the draw reshades.
+    let mut moved = Vec::new();
+    for value in [0.0f32, -1.0, 1.0, -1.0, 0.0, 1.0] {
+        moved.extend_from_slice(&value.to_le_bytes());
+    }
+    ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &moved);
+    ctx.clear_color(0.0, 0.0, 0.0, 0.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.clip_cache_hits, 1, "a VBO write must miss the cache");
+    let shifted = ctx.read_pixels(0, 0, 8, 8);
+    assert_ne!(
+        shifted, first,
+        "the moved triangle must paint the right half"
+    );
+    assert_eq!(
+        &shifted[(4 * 4)..(4 * 4 + 4)],
+        &[255, 0, 0, 255],
+        "right half is red"
+    );
+    assert_eq!(&shifted[0..4], &[0, 0, 0, 0], "left half stays blank");
+
+    // A VS uniform change bumps `uniform_gen`, so the key misses again.
+    ctx.uniform2f(shift, -1.0, 0.0);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.clip_cache_hits, 1,
+        "a uniform change must miss the cache"
+    );
+}
+
+/// A cache hit with no rejected triangle borrows the cached stream instead of copying.
+#[test]
+fn clip_cache_hit_borrows_the_cached_stream_without_copying() {
+    let mut ctx = clip_position_context(8);
+    let verts = [
+        [-0.9f32, -0.9, 0.0, 1.0],
+        [0.0, -0.9, 0.0, 1.0],
+        [-0.45, 0.0, 0.0, 1.0],
+    ];
+    upload_clip_verts(&mut ctx, &verts);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    let first = ctx.read_pixels(0, 0, 8, 8);
+    assert_eq!(ctx.clip_cache_hits, 0, "the first draw shades");
+    assert!(
+        !ctx.clip_verts.flat().is_empty(),
+        "the miss filled the scratch"
+    );
+    ctx.clip_verts.begin(0);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
+    assert!(
+        ctx.clip_verts.flat().is_empty(),
+        "the hit borrows the cached stream"
+    );
+    assert_eq!(
+        ctx.read_pixels(0, 0, 8, 8),
+        first,
+        "the borrowed stream draws the pixels"
+    );
+    assert_ne!(first, vec![0u8; 64], "the triangle painted pixels");
+}
+
+/// A back-face-culled repeat draw borrows the cached culled stream without copying.
+#[test]
+fn clip_cache_reuses_culled_stream_without_copying_on_repeat_draw() {
+    let mut ctx = clip_position_context(32);
+    let triangles = rejection_triangles();
+    let verts = [triangles[0], triangles[1]].concat();
+    upload_clip_verts(&mut ctx, &verts);
+    ctx.enable(constants::CULL_FACE);
+    ctx.cull_face(constants::BACK);
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+    let first = ctx.read_pixels(0, 0, 32, 32);
+    assert_eq!(ctx.clip_cache_hits, 0, "the first draw shades");
+    assert_eq!(ctx.clip_cache.entries.len(), 1);
+    let stride = ctx.clip_cache.entries[0].stride;
+    assert_eq!(ctx.clip_cache.entries[0].clip.len(), verts.len() * stride);
+    assert!(ctx.clip_cache.entries[0].culled_key.is_none());
+
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+    assert_eq!(ctx.clip_cache_hits, 1, "the repeat draw hits the cache");
+    let entry = &ctx.clip_cache.entries[0];
+    let state = ctx.draw_state_snapshot();
+    assert_eq!(entry.culled_key, Some(ClipRejectKey::new(&state, 32)));
+    let mut expected = entry.clip.clone();
+    reject_triangle_flat(&mut expected, stride, &state, 32);
+    assert_eq!(entry.culled.as_deref(), Some(expected.as_slice()));
+    assert_eq!(
+        expected.len(),
+        3 * stride,
+        "only the front triangle survives"
+    );
+    assert_eq!(ctx.read_pixels(0, 0, 32, 32), first);
+
+    ctx.clip_verts.begin(0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+    assert_eq!(ctx.clip_cache_hits, 2, "the second repeat hits the cache");
+    assert!(
+        ctx.clip_verts.flat().is_empty(),
+        "the hit borrows the culled stream"
+    );
+    assert_eq!(ctx.read_pixels(0, 0, 32, 32), first);
+    assert_eq!(
+        ctx.clip_cache.entries.len(),
+        1,
+        "no new cache entry was stored"
+    );
+}
+
+/// Cull mode, front face and viewport changes rebuild a cached culled stream from raw.
+#[test]
+fn clip_cache_culled_stream_rejects_again_after_state_changes() {
+    let verts = rejection_triangles().concat();
+    let mut cached = clip_position_context(32);
+    let mut reference = clip_position_context_with_budget(32, 2 * 1024 * 1024);
+    upload_clip_verts(&mut cached, &verts);
+    upload_clip_verts(&mut reference, &verts);
+    for ctx in [&mut cached, &mut reference] {
+        ctx.enable(constants::CULL_FACE);
+        ctx.cull_face(constants::BACK);
+    }
+    let draw = |ctx: &mut GlContext| {
+        ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+        ctx.clear(constants::COLOR_BUFFER_BIT);
+        ctx.draw_arrays(constants::TRIANGLES, 0, verts.len() as i32);
+    };
+    let assert_entry = |ctx: &GlContext| {
+        let entry = &ctx.clip_cache.entries[0];
+        let state = ctx.draw_state_snapshot();
+        assert_eq!(entry.culled_key, Some(ClipRejectKey::new(&state, 32)));
+        let mut expected = entry.clip.clone();
+        reject_triangle_flat(&mut expected, entry.stride, &state, 32);
+        assert_eq!(entry.culled.as_deref(), Some(expected.as_slice()));
+    };
+    draw(&mut cached);
+    draw(&mut reference);
+    draw(&mut cached);
+    draw(&mut reference);
+    assert_eq!(cached.clip_cache_hits, 1);
+    assert_eq!(
+        cached.read_pixels(0, 0, 32, 32),
+        reference.read_pixels(0, 0, 32, 32)
+    );
+    let raw_clip = cached.clip_cache.entries[0].clip.clone();
+    let stride = cached.clip_cache.entries[0].stride;
+    assert_eq!(raw_clip.len(), verts.len() * stride);
+
+    let mut previous_key = cached.clip_cache.entries[0].culled_key;
+    let mut previous_culled = cached.clip_cache.entries[0].culled.clone();
+    let changes: [fn(&mut GlContext); 3] = [
+        |ctx| ctx.cull_face(constants::FRONT),
+        |ctx| ctx.front_face(constants::CW),
+        |ctx| ctx.viewport(0, 0, 0, 32),
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        for ctx in [&mut cached, &mut reference] {
+            change(ctx);
+        }
+        draw(&mut cached);
+        draw(&mut reference);
+        assert_eq!(
+            cached.clip_cache_hits,
+            2 + index as u64,
+            "cache hit skips shading"
+        );
+        assert_eq!(
+            cached.clip_cache.entries.len(),
+            1,
+            "state changes keep one entry"
+        );
+        assert_eq!(
+            cached.clip_cache.entries[0].clip, raw_clip,
+            "raw stream preserved"
+        );
+        assert_eq!(cached.clip_verts.flat(), reference.clip_verts.flat());
+        assert_eq!(
+            cached.read_pixels(0, 0, 32, 32),
+            reference.read_pixels(0, 0, 32, 32),
+            "stale culled geometry for state change {index}"
+        );
+        assert_entry(&cached);
+        let key = cached.clip_cache.entries[0].culled_key;
+        let culled = cached.clip_cache.entries[0].culled.clone();
+        assert_ne!(
+            key, previous_key,
+            "state change must invalidate the culled key"
+        );
+        assert_ne!(
+            culled, previous_culled,
+            "state change must rebuild the culled stream"
+        );
+        previous_key = key;
+        previous_culled = culled;
+    }
+    assert!(
+        cached.clip_cache.entries[0]
+            .culled
+            .as_deref()
+            .is_some_and(|culled| culled.is_empty()),
+        "the negative viewport clears the culled stream"
+    );
+}
+
+/// Consecutive buffer rewrites skip clip-cache hashing and stores, then recover when static.
+#[test]
+fn consecutive_buffer_rewrites_skip_clip_cache_stores_until_static_again() {
+    let mut ctx = clip_position_context(8);
+    let encode = |verts: &[[f32; 4]]| -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(verts.len() * 16);
+        for vertex in verts {
+            for value in vertex {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        bytes
+    };
+    let left = [
+        [-0.9f32, -0.9, 0.0, 1.0],
+        [0.0, -0.9, 0.0, 1.0],
+        [-0.45, 0.0, 0.0, 1.0],
+    ];
+    let right = [
+        [0.9f32, -0.9, 0.0, 1.0],
+        [0.0, -0.9, 0.0, 1.0],
+        [0.45, 0.0, 0.0, 1.0],
+    ];
+    let top = [
+        [-0.8f32, 0.2, 0.0, 1.0],
+        [0.0, 0.2, 0.0, 1.0],
+        [-0.4, 0.9, 0.0, 1.0],
+    ];
+    upload_clip_verts(&mut ctx, &left);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.clip_cache.entries.len(),
+        1,
+        "first draw stores one entry"
+    );
+    ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&right));
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.clip_cache.entries.len(),
+        2,
+        "the first rewrite stores its entry"
+    );
+    ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&top));
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.clip_cache.entries.len(),
+        2,
+        "consecutive rewrites skip stores"
+    );
+    ctx.buffer_sub_data(constants::ARRAY_BUFFER, 0, &encode(&right));
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.clip_cache.entries.len(),
+        2,
+        "rewrites keep skipping stores"
+    );
+    assert_eq!(ctx.clip_cache_hits, 0, "dynamic draws never hit");
+    let painted = ctx.read_pixels(0, 0, 8, 8);
+    assert_ne!(painted, vec![0u8; 64], "dynamic draws still paint");
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.clip_cache.entries.len(), 3, "static draw stores again");
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(ctx.clip_cache_hits, 1, "static repeat hits again");
+    assert_eq!(
+        ctx.read_pixels(0, 0, 8, 8),
+        painted,
+        "recovered cache matches pixels"
+    );
+}
+
+/// A small tiled quad reports a dirty rect enclosing only its own 32x32 tiles, and
+/// `take_dirty` resets the frame bitset for the next frame.
+#[test]
+fn frame_dirty_rect_tracks_only_the_drawn_tiles() {
+    let mut ctx = GlContext::new(ContextConfig {
+        width: 256,
+        height: 256,
+        api: GlApi::WebGl1,
+        depth: true,
+        stencil: false,
+        alpha: true,
+        premultiplied_alpha: false,
+        preserve_drawing_buffer: false,
+        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+    })
+    .expect("context");
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\n\
+             void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision highp float;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}",
+    );
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    // Top-left pixel boundary to clip space for the 256-wide target.
+    let cx = |px: f32| px / 256.0 * 2.0 - 1.0;
+    let cy = |py: f32| 1.0 - py / 256.0 * 2.0;
+    let mut verts = Vec::new();
+    for (x, y) in [(64.0f32, 64.0f32), (96.0, 64.0), (64.0, 96.0)] {
+        verts.extend_from_slice(&cx(x).to_le_bytes());
+        verts.extend_from_slice(&cy(y).to_le_bytes());
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &verts);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 8, 0);
+    ctx.enable_vertex_attrib_array(0);
+
+    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    // Start the frame tracker clean so the draw's tiles are the only ones reported.
+    ctx.default_target.clear_frame_dirty_tiles();
+    assert_eq!(ctx.frame_dirty_rect(), None, "a clean frame has no rect");
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    assert_eq!(
+        ctx.frame_dirty_rect(),
+        Some([64, 64, 32, 32]),
+        "the dirty rect must cover only the drawn 32x32 tile"
+    );
+    assert!(ctx.take_dirty(), "the draw marks the canvas dirty");
+    assert_eq!(
+        ctx.frame_dirty_rect(),
+        None,
+        "take_dirty resets the frame bitset"
+    );
+}
+
+/// Syncing one scalar plane leaves the other deferred and dirty until its own bit syncs.
+#[test]
+fn sync_fbo_mask_materializes_only_requested_scalar_planes() {
+    let mut ctx = GlContext::new(ContextConfig {
+        width: 4,
+        height: 4,
+        api: GlApi::WebGl2,
+        depth: true,
+        stencil: true,
+        alpha: true,
+        premultiplied_alpha: false,
+        preserve_drawing_buffer: false,
+        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+    })
+    .expect("context");
+    let color = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, color);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let depth = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, depth);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::DEPTH_COMPONENT24, 4, 4);
+    let stencil = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, stencil);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::STENCIL_INDEX8, 4, 4);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        color,
+        0,
+    );
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::RENDERBUFFER,
+        depth,
+    );
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        constants::RENDERBUFFER,
+        stencil,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear_depth(0.25);
+    ctx.clear_stencil(7);
+    ctx.clear(
+        constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT | constants::STENCIL_BUFFER_BIT,
+    );
+    {
+        let target = &ctx.framebuffers.get(&fbo).expect("fbo").target;
+        assert!(target.is_depth_deferred());
+        assert!(target.is_stencil_deferred());
+    }
+    // A color-only sync uploads the color plane and touches no scalar plane.
+    ctx.sync_fbo_mask(fbo, 1);
+    {
+        let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+        assert!(entry.target.is_depth_deferred());
+        assert!(entry.target.is_stencil_deferred());
+        assert_eq!(
+            entry.fbo_dirty_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT),
+            FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT
+        );
+    }
+    // A depth-only sync materializes depth but leaves stencil deferred and dirty.
+    ctx.sync_fbo_mask(fbo, FBO_DEPTH_DIRTY_BIT);
+    {
+        let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+        assert!(!entry.target.is_depth_deferred());
+        assert!(entry.target.is_stencil_deferred());
+        assert_eq!(
+            entry.fbo_dirty_mask & FBO_STENCIL_DIRTY_BIT,
+            FBO_STENCIL_DIRTY_BIT
+        );
+    }
+    let depth_bytes = &ctx.renderbuffers.get(&depth).expect("depth rb").data;
+    assert_eq!(
+        f32::from_le_bytes(depth_bytes[0..4].try_into().unwrap()),
+        0.25
+    );
+    assert!(
+        ctx.renderbuffers
+            .get(&stencil)
+            .expect("stencil rb")
+            .data
+            .iter()
+            .all(|&b| b == 0),
+        "stencil was not uploaded yet"
+    );
+    ctx.sync_fbo_mask(fbo, FBO_STENCIL_DIRTY_BIT);
+    {
+        let entry = ctx.framebuffers.get(&fbo).expect("fbo");
+        assert!(!entry.target.is_depth_deferred());
+        assert!(!entry.target.is_stencil_deferred());
+        assert_eq!(
+            entry.fbo_dirty_mask & (FBO_DEPTH_DIRTY_BIT | FBO_STENCIL_DIRTY_BIT),
+            0
+        );
+    }
+    assert!(ctx
+        .renderbuffers
+        .get(&stencil)
+        .expect("stencil rb")
+        .data
+        .iter()
+        .all(|&b| b == 7));
+}
+
+/// A display-capped readback prices the logical resample buffer and the packed result
+/// against the budget before either allocates, so a huge request commits no memory.
+#[test]
+fn display_capped_read_pixels_rejects_over_budget_before_allocating() {
+    let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 1024 * 1024);
+    ctx.set_quality(GlQuality::balanced());
+    ctx.set_display_size(1, 1);
+    ctx.resize(4096, 4096)
+        .expect("a display-capped resize keeps a 1x1 backing");
+    assert_eq!(
+        (ctx.default_target.width, ctx.default_target.height),
+        (1, 1)
+    );
+    let used = ctx.memory_used_bytes();
+
+    // 4096 x 4096 x 4 B = 64 MB logical against a 1 MiB budget, from a 1x1 backing read.
+    let bytes = ctx.read_pixels(0, 0, 4096, 4096);
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+    assert!(
+        bytes.is_empty(),
+        "an over-budget capped read returns nothing"
+    );
+    assert_eq!(
+        ctx.memory_used_bytes(),
+        used,
+        "a rejected read retains no buffer"
+    );
+
+    // A request whose logical size overflows `usize` must be rejected, not abort.
+    let bytes = ctx.read_pixels(0, 0, i32::MAX, i32::MAX);
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+    assert!(bytes.is_empty());
+
+    // Negative control: a request that fits the budget still returns the logical size.
+    let bytes = ctx.read_pixels(0, 0, 8, 8);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(bytes.len(), 8 * 8 * 4);
+}
+
+/// `clearBufferfv(COLOR, slot, …)` indexes `drawBuffers`, and a `NONE` slot clears nothing.
+#[test]
+fn clear_bufferfv_clears_the_draw_buffer_slot() {
+    let mut ctx = make_context(4, 4, GlApi::WebGl2, false, true, DEFAULT_MAX_MEMORY_BYTES);
+    ctx.clear_bufferfv(constants::COLOR, 0, &[1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(ctx.read_pixels(0, 0, 1, 1), vec![255, 0, 0, 255]);
+
+    let first = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, first);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let second = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, second);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        first,
+        0,
+    );
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT1,
+        constants::TEXTURE_2D,
+        second,
+        0,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+    // Slot 1 writes COLOR_ATTACHMENT0 once the slots are reordered.
+    ctx.draw_buffers(&[constants::COLOR_ATTACHMENT1, constants::COLOR_ATTACHMENT0]);
+    ctx.clear_bufferfv(constants::COLOR, 1, &[0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.sync_framebuffer(fbo);
+    let center = (2 * 4 + 2) * 4;
+    let (_, _, attached0) = ctx
+        .textures
+        .get(&first)
+        .and_then(|tex| tex.copy_rgba8(0, 0))
+        .expect("attachment 0");
+    assert_eq!(&attached0[center..center + 4], &[0, 255, 0, 255]);
+    let (_, _, attached1) = ctx
+        .textures
+        .get(&second)
+        .and_then(|tex| tex.copy_rgba8(0, 0))
+        .expect("attachment 1");
+    assert_eq!(
+        &attached1[center..center + 4],
+        &[0, 0, 0, 0],
+        "slot 0 was not cleared"
+    );
+
+    // A `NONE` slot clears nothing and raises no error.
+    ctx.draw_buffers(&[constants::NONE, constants::COLOR_ATTACHMENT0]);
+    ctx.clear_bufferfv(constants::COLOR, 0, &[0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.sync_framebuffer(fbo);
+    let (_, _, attached0) = ctx
+        .textures
+        .get(&first)
+        .and_then(|tex| tex.copy_rgba8(0, 0))
+        .expect("attachment 0");
+    assert_eq!(
+        &attached0[center..center + 4],
+        &[0, 255, 0, 255],
+        "a NONE slot is a no-op"
+    );
+
+    // Negative controls: an out-of-range slot and an indexed depth clear are INVALID_VALUE.
+    ctx.clear_bufferfv(constants::COLOR, 4, &[0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.clear_bufferfv(constants::DEPTH, 1, &[1.0]);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+/// `readBuffer(NONE)` makes every read path raise `INVALID_OPERATION`.
+#[test]
+fn read_buffer_none_rejects_every_read_path() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    // Negative control: the unset read buffer still reads the back plane.
+    assert_eq!(ctx.read_pixels(0, 0, 1, 1).len(), 4);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    ctx.read_buffer(constants::NONE);
+    assert!(ctx.read_pixels(0, 0, 1, 1).is_empty());
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.copy_tex_image_2d(constants::TEXTURE_2D, 0, constants::RGBA8, 0, 0, 4, 4);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.copy_tex_sub_image_2d(constants::TEXTURE_2D, 0, 0, 0, 0, 0, 4, 4);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.copy_tex_sub_image_3d(constants::TEXTURE_3D, 0, 0, 0, 0, 0, 0, 4, 4);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        0,
+        0,
+        4,
+        4,
+        constants::COLOR_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    // A depth-only blit does not touch the color read buffer.
+    ctx.blit_framebuffer(
+        0,
+        0,
+        4,
+        4,
+        0,
+        0,
+        4,
+        4,
+        constants::DEPTH_BUFFER_BIT,
+        constants::NEAREST,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // Negative control: `readBuffer(BACK)` restores the default plane.
+    ctx.read_buffer(constants::BACK);
+    assert_eq!(ctx.read_pixels(0, 0, 1, 1).len(), 4);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// `framebufferTexture2D` rejects a negative level and a texture/target mismatch.
+#[test]
+fn framebuffer_texture_2d_validates_level_and_target() {
+    let mut ctx = context(GlApi::WebGl2);
+    let flat = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, flat);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let cube = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.tex_image_2d(
+        constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        flat,
+        -1,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    assert!(
+        ctx.framebuffers
+            .get(&fbo)
+            .is_some_and(|fbo| fbo.colors[0].is_none()),
+        "a rejected level must not attach"
+    );
+
+    // Negative control: level 0 attaches and completes.
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        flat,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+
+    // A cube texture cannot be attached through `TEXTURE_2D`.
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        cube,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    // Negative control: the matching cube face is accepted.
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_CUBE_MAP_POSITIVE_X,
+        cube,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// `generateMipmap` caps the chain at the `texStorage` level count and needs level 0.
+#[test]
+fn generate_mipmap_honors_immutable_levels_and_level_zero() {
+    let mut ctx = context(GlApi::WebGl2);
+    let single = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, single);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA8, 256, 256);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let base = ctx.textures.get(&single).expect("texture").byte_size();
+    assert_eq!(base, 256 * 256 * 4);
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&single).expect("texture");
+    assert_eq!(
+        texture.mip_count(),
+        1,
+        "texStorage2D(levels = 1) fixes one level"
+    );
+    assert_eq!(texture.byte_size(), base, "no sub-level was allocated");
+    assert_eq!(ctx.memory_used_bytes(), scan_memory(&ctx));
+
+    // Negative control: four immutable levels cap the generated chain at four.
+    let four = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, four);
+    ctx.tex_storage_2d(constants::TEXTURE_2D, 4, constants::RGBA8, 256, 256);
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&four).expect("texture");
+    assert_eq!(texture.mip_count(), 4);
+    assert_eq!(
+        texture.byte_size(),
+        (256 * 256 + 128 * 128 + 64 * 64 + 32 * 32) * 4
+    );
+
+    // A texture with no level 0, and an empty level 0, are INVALID_OPERATION.
+    let empty = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, empty);
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        0,
+        0,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.generate_mipmap(constants::TEXTURE_2D);
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+}
+
+/// `UNPACK_SKIP_IMAGES`/`UNPACK_IMAGE_HEIGHT` are 3D state and do not reach 2D uploads.
+#[test]
+fn unpack_image_state_is_ignored_on_a_2d_upload() {
+    let mut ctx = context(GlApi::WebGl2);
+    ctx.pixel_storei(constants::UNPACK_SKIP_IMAGES, 1);
+    ctx.pixel_storei(constants::UNPACK_IMAGE_HEIGHT, 8);
+    let pixels: Vec<u8> = (0..4 * 4 * 4).map(|i| (i % 251) as u8).collect();
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let (w, h, stored) = ctx
+        .textures
+        .get(&tex)
+        .and_then(|tex| tex.copy_rgba8(0, 0))
+        .expect("level 0");
+    assert_eq!((w, h), (4, 4));
+    assert_eq!(stored, pixels, "the 2D upload keeps its pixels");
+
+    // `texSubImage2D` ignores the same state.
+    let patch = [9u8; 2 * 2 * 4];
+    ctx.tex_sub_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        1,
+        1,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &patch,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let (_, _, stored) = ctx
+        .textures
+        .get(&tex)
+        .and_then(|tex| tex.copy_rgba8(0, 0))
+        .expect("level 0");
+    assert_eq!(&stored[(4 + 1) * 4..(4 + 1) * 4 + 4], &[9, 9, 9, 9]);
+
+    // Negative control: `texImage3D` still honors them, so a 4x4 image is too short.
+    let volume = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, volume);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+/// Back-face stencil state must reach a back-facing triangle, not only the front face.
+#[test]
+fn stencil_ops_separate_drive_each_face() {
+    let mut ctx = make_context(4, 4, GlApi::WebGl2, false, true, DEFAULT_MAX_MEMORY_BYTES);
+    let color = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, color);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        4,
+        4,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    let stencil = ctx.create_renderbuffer();
+    ctx.bind_renderbuffer(constants::RENDERBUFFER, stencil);
+    ctx.renderbuffer_storage(constants::RENDERBUFFER, constants::STENCIL_INDEX8, 4, 4);
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        color,
+        0,
+    );
+    ctx.framebuffer_renderbuffer(
+        constants::FRAMEBUFFER,
+        constants::STENCIL_ATTACHMENT,
+        constants::RENDERBUFFER,
+        stencil,
+    );
+    assert_eq!(
+        ctx.check_framebuffer_status(constants::FRAMEBUFFER),
+        constants::FRAMEBUFFER_COMPLETE
+    );
+
+    let prog = link(
+        &mut ctx,
+        "precision highp float;\nattribute vec2 a_pos;\n\
+             void main(){gl_Position=vec4(a_pos,0.0,1.0);}",
+        "precision highp float;\nvoid main(){gl_FragColor=vec4(1.0,0.0,0.0,1.0);}",
+    );
+    ctx.use_program(prog);
+    let vao = ctx.create_vertex_array();
+    ctx.bind_vertex_array(vao);
+    let vbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
+    let mut verts = Vec::new();
+    // One CCW (front) and one CW (back) triangle, both covering the whole viewport.
+    for (x, y) in [
+        (-1.0f32, -1.0f32),
+        (3.0, -1.0),
+        (-1.0, 3.0),
+        (-1.0, -1.0),
+        (-1.0, 3.0),
+        (3.0, -1.0),
+    ] {
+        verts.extend_from_slice(&x.to_le_bytes());
+        verts.extend_from_slice(&y.to_le_bytes());
+    }
+    ctx.buffer_data(constants::ARRAY_BUFFER, &verts);
+    ctx.vertex_attrib_pointer(0, 2, constants::FLOAT, false, 8, 0);
+    ctx.enable_vertex_attrib_array(0);
+    ctx.viewport(0, 0, 4, 4);
+    ctx.enable(constants::STENCIL_TEST);
+    ctx.stencil_func(constants::ALWAYS, 0, 0xFF);
+    ctx.stencil_mask(0xFF);
+    ctx.color_mask(false, false, false, false);
+    ctx.clear_stencil(0);
+    ctx.clear(constants::STENCIL_BUFFER_BIT);
+
+    ctx.stencil_op_separate(
+        constants::FRONT,
+        constants::KEEP,
+        constants::KEEP,
+        constants::INCR,
+    );
+    ctx.stencil_op_separate(
+        constants::BACK,
+        constants::KEEP,
+        constants::KEEP,
+        constants::DECR,
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+    ctx.sync_framebuffer(fbo);
+    assert_eq!(
+        ctx.renderbuffers[&stencil].data[5], 0,
+        "front INCR then back DECR"
+    );
+
+    // Negative control: one shared op increments twice, proving both faces drew.
+    ctx.clear_stencil(0);
+    ctx.clear(constants::STENCIL_BUFFER_BIT);
+    ctx.stencil_op_separate(
+        constants::BACK,
+        constants::KEEP,
+        constants::KEEP,
+        constants::INCR,
+    );
+    ctx.draw_arrays(constants::TRIANGLES, 0, 6);
+    ctx.sync_framebuffer(fbo);
+    assert_eq!(
+        ctx.renderbuffers[&stencil].data[5], 2,
+        "both faces incremented"
+    );
+}
+
+/// `bindBufferRange` starts the block at its byte offset and validates the range.
+#[test]
+fn bind_buffer_range_slices_the_block_offset() {
+    let mut ctx = context(GlApi::WebGl2);
+    let prog = link(
+        &mut ctx,
+        ES3_VS,
+        "#version 300 es\nprecision highp float;\nuniform Block { vec4 tint; };\n\
+             out vec4 fragColor;\nvoid main(){fragColor=tint;}",
+    );
+    let ubo = ctx.create_buffer();
+    let block = ctx.get_uniform_block_index(prog, "Block");
+    let mut data = rgba_bytes([1.0, 0.0, 0.0, 1.0]);
+    data.extend(rgba_bytes([0.0, 1.0, 0.0, 1.0]));
+    ctx.bind_buffer(constants::UNIFORM_BUFFER, ubo);
+    ctx.buffer_data(constants::UNIFORM_BUFFER, &data);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 16);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    ctx.uniform_block_binding(prog, block, 0);
+    covering_triangle(&mut ctx);
+    ctx.use_program(prog);
+    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
+    let off = fs_offset_of(&ctx, prog, "Block.tint");
+    let fs = &ctx.programs.get(&prog).expect("program").fs_uniforms;
+    assert_eq!(
+        &fs[off..off + 4],
+        &[0.0, 1.0, 0.0, 1.0],
+        "the range starts at byte 16"
+    );
+
+    // Negative controls: a zero size and a range past the end are INVALID_VALUE.
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 0, 0);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.bind_buffer_range(constants::UNIFORM_BUFFER, 0, ubo, 16, 32);
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+}
+
+/// `getShaderParameter(SHADER_TYPE)` and `getProgramParameter(ATTACHED_SHADERS)`.
+#[test]
+fn shader_and_program_parameters_report_type_and_attached_count() {
+    let mut ctx = context(GlApi::WebGl2);
+    let vs = ctx.create_shader(constants::VERTEX_SHADER);
+    let fs = ctx.create_shader(constants::FRAGMENT_SHADER);
+    assert_eq!(
+        ctx.get_shader_parameter(vs, constants::SHADER_TYPE),
+        Some(constants::VERTEX_SHADER as i32)
+    );
+    assert_eq!(
+        ctx.get_shader_parameter(fs, constants::SHADER_TYPE),
+        Some(constants::FRAGMENT_SHADER as i32)
+    );
+    assert_eq!(
+        ctx.get_shader_parameter(vs, constants::COMPILE_STATUS),
+        Some(0),
+        "an uncompiled shader reports COMPILE_STATUS false"
+    );
+    let prog = ctx.create_program();
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+        Some(0)
+    );
+    ctx.attach_shader(prog, vs);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+        Some(1)
+    );
+    ctx.attach_shader(prog, fs);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+        Some(2)
+    );
+    // Negative control: attaching the same shader twice does not raise the count.
+    ctx.attach_shader(prog, vs);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+        Some(2)
+    );
+    ctx.detach_shader(prog, vs);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::ATTACHED_SHADERS),
+        Some(1)
+    );
+    assert_eq!(ctx.get_shader_parameter(0, constants::SHADER_TYPE), None);
+    assert_eq!(
+        ctx.get_program_parameter(prog, constants::SHADER_TYPE),
+        None
+    );
+}
