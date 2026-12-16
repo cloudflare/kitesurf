@@ -2300,16 +2300,18 @@ fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
 
 // Counts consecutive pixels equal to `prev_u32` after the caller matched the first one.
 // Scalar head keeps short runs off SIMD; the chunk loop handles long uniform runs.
+// Returns the slice after the stopping pixel and that pixel's value when it was loaded.
 #[inline(always)]
-fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8]) {
+fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], Option<u32>) {
     let mut matched = 1usize;
     let head = 3usize;
     while matched < head {
         let Some((px, tail)) = rem.split_first_chunk::<4>() else {
-            return (matched, rem);
+            return (matched, rem, None);
         };
-        if u32::from_le_bytes(*px) != prev_u32 {
-            return (matched, rem);
+        let value = u32::from_le_bytes(*px);
+        if value != prev_u32 {
+            return (matched, tail, Some(value));
         }
         matched += 1;
         rem = tail;
@@ -2329,7 +2331,10 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8]) {
                 let k = mask.trailing_ones() as usize;
                 matched += k;
                 let (_, rest) = rem.split_at(k * 4);
-                return (matched, rest);
+                let Some((px, tail)) = rest.split_first_chunk::<4>() else {
+                    return (matched, rest, None);
+                };
+                return (matched, tail, Some(u32::from_le_bytes(*px)));
             }
             matched += 4;
             rem = tail;
@@ -2350,13 +2355,14 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8]) {
         }
     }
     while let Some((px, tail)) = rem.split_first_chunk::<4>() {
-        if u32::from_le_bytes(*px) != prev_u32 {
-            break;
+        let value = u32::from_le_bytes(*px);
+        if value != prev_u32 {
+            return (matched, tail, Some(value));
         }
         matched += 1;
         rem = tail;
     }
-    (matched, rem)
+    (matched, rem, None)
 }
 
 #[inline(always)]
@@ -2471,43 +2477,58 @@ pub(crate) fn encode_qoi_rgba_into(
     let mut prev_u32 = u32::from_le_bytes([0, 0, 0, 255]);
     let max_run = QOI_MAX_RUN as usize;
     let mut rest = rgba;
-    while let Some((px, tail)) = rest.split_first_chunk::<4>() {
-        let px_u32 = u32::from_le_bytes(*px);
-        if px_u32 == prev_u32 {
-            let (n, next) = qoi_run_scan(tail, prev_u32);
+    let Some((px, tail)) = rest.split_first_chunk::<4>() else {
+        return false;
+    };
+    rest = tail;
+    let mut current = u32::from_le_bytes(*px);
+    loop {
+        if current == prev_u32 {
+            let (n, next, mismatch) = qoi_run_scan(rest, prev_u32);
             rest = next;
             let mut rem = n;
             while rem >= max_run {
-                if fill > QOI_CHUNK_BYTES - 1 {
+                if fill >= QOI_CHUNK_BYTES {
                     if let Some(slice) = buf.get(..fill) {
                         flush_chunk(out, slice);
                     }
                     fill = 0;
                 }
-                buf[fill] = QOI_OP_RUN | (QOI_MAX_RUN - 1);
-                fill += 1;
-                rem -= max_run;
+                let full = (rem / max_run).min(QOI_CHUNK_BYTES - fill);
+                if let Some(slice) = buf.get_mut(fill..fill + full) {
+                    slice.fill(QOI_OP_RUN | (QOI_MAX_RUN - 1));
+                }
+                fill += full;
+                rem -= full * max_run;
             }
             if rem > 0 {
-                if fill > QOI_CHUNK_BYTES - 1 {
+                if fill >= QOI_CHUNK_BYTES {
                     if let Some(slice) = buf.get(..fill) {
                         flush_chunk(out, slice);
                     }
                     fill = 0;
                 }
-                buf[fill] = QOI_OP_RUN | (rem as u8 - 1);
+                if let Some(cell) = buf.get_mut(fill) {
+                    *cell = QOI_OP_RUN | (rem as u8 - 1);
+                }
                 fill += 1;
             }
+            let Some(value) = mismatch else { break };
+            current = value;
         } else {
             let Some(next_fill) =
-                encode_qoi_pixel(px_u32, prev_u32, fill, out, start, limit, buf, index)
+                encode_qoi_pixel(current, prev_u32, fill, out, start, limit, buf, index)
             else {
                 out.truncate(start);
                 return false;
             };
             fill = next_fill;
-            prev_u32 = px_u32;
+            prev_u32 = current;
+            let Some((px, tail)) = rest.split_first_chunk::<4>() else {
+                break;
+            };
             rest = tail;
+            current = u32::from_le_bytes(*px);
         }
     }
     if out.len() - start + fill > limit {
