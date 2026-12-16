@@ -31,6 +31,10 @@ const PLAN_REGS: usize = 4;
 const NO_SLOT: u16 = u16::MAX;
 /// Inline term capacity of one pure-affine output row; `mat4 * vec4` and `mat3 * vec3` fit.
 const AFFINE_INLINE_TERMS: usize = 4;
+/// Bit marking an affine term slot that reads a computed nonlinear feature, not an attribute.
+const FEATURE_BIT: u16 = 0x8000;
+/// Most nonlinear features one plan evaluates, bounding the feature array on the stack.
+const MAX_FEATURES: usize = 16;
 
 /// One `k * instance_attr_scalar` term of a folded coefficient.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -483,10 +487,33 @@ fn constant_poly(coefs: &mut CoefPool, bias: f32) -> Poly {
 /// assignment is a cheap index copy and shared subexpressions cost nothing to duplicate.
 #[derive(Clone, Debug)]
 enum Value {
-    /// Affine or bilinear polynomial over attribute slots.
+    /// Affine or bilinear polynomial over attribute slots and earlier features.
     Poly(Poly),
     /// One component of `normalize(vec3)`; `src` holds the three source values.
     Norm { src: [u32; 3], comp: u8 },
+}
+
+/// Nonlinear per-vertex operation a plan evaluates once per batch over an affine feature input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FeatureKind {
+    Sin,
+    Cos,
+    Trunc,
+    Clamp { lo: f32, hi: f32 },
+}
+
+/// Symbolic recipe of one nonlinear feature: its affine input and the op applied to it.
+#[derive(Clone, Copy, Debug)]
+struct FeatureDef {
+    kind: FeatureKind,
+    poly: Poly,
+}
+
+/// One compiled feature row in a plan, evaluated before the affine output rows that read it.
+#[derive(Clone, Copy, Debug)]
+struct Feature {
+    kind: FeatureKind,
+    row: AffineRow,
 }
 
 /// The arena a stage evaluated to, plus the `(output slot, value)` stores its body performed,
@@ -516,6 +543,10 @@ pub struct VsFastScratch {
     bind_scalars: Vec<f32>,
     bind_map: Vec<u16>,
     bind_work: Vec<u32>,
+    /// Symbolic nonlinear features collected by the last evaluate pass.
+    feature_defs: Vec<FeatureDef>,
+    /// Reusable compiled feature rows a plan build fills.
+    features: Vec<Feature>,
 }
 
 /// Keeps the larger-capacity buffer, so alternating programs never drop a warmed allocation.
@@ -542,6 +573,7 @@ impl VsFastScratch {
             adopt_buffer(&mut self.bind_terms, plan.bind_terms);
             adopt_buffer(&mut self.bind_values, plan.bind_values);
             adopt_buffer(&mut self.bind_scalars, plan.bind_scalars);
+            adopt_buffer(&mut self.features, plan.features);
         }
     }
 }
@@ -649,14 +681,30 @@ impl VsFastKernel {
         inst_attr_mask: u64,
         scratch: &mut VsFastScratch,
     ) -> Option<()> {
-        let VsFastScratch { arena, terms, regs, stores, coefs, .. } = scratch;
+        let VsFastScratch {
+            arena,
+            terms,
+            regs,
+            stores,
+            coefs,
+            feature_defs,
+            ..
+        } = scratch;
         arena.clear();
         terms.clear();
         regs.clear();
         regs.resize(self.num_regs, None);
         stores.clear();
         coefs.clear();
-        let mut eval = Eval { arena, terms, regs, const_pool: &self.const_pool, inst_attr_mask };
+        feature_defs.clear();
+        let mut eval = Eval {
+            arena,
+            terms,
+            regs,
+            const_pool: &self.const_pool,
+            inst_attr_mask,
+            features: feature_defs,
+        };
         // `init_draw` writes the constants first and the uniforms second, so a register
         // named by both ends up holding the uniform.
         for &(reg, value) in self.const_inits.iter() {
@@ -690,6 +738,8 @@ pub struct VsFastPlan {
     affine_long_rows: Vec<AffineRow>,
     /// `normalize(vec3)` groups whose three source rows were stored into `slots`.
     norm_groups: Vec<NormGroup>,
+    /// Nonlinear features evaluated before the affine rows that read their slots.
+    features: Vec<Feature>,
     /// All terms of each long row, indexed by `AffineRow::terms_start`.
     affine_terms: Vec<AffineTerm>,
     /// True when every step compiled into rows and norm groups, so `exec_16` skips the switch.
@@ -881,6 +931,23 @@ fn scalar_mul_add(a: f32, b: f32, c: f32) -> f32 {
     }
 }
 
+/// Normalizes one uniform vec3 with the same `Lane4` ops the VM's `Norm3` uses.
+#[inline(always)]
+fn normalize3_uniform(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let (x, y, z) = (
+        Lane4::splat_f32(x),
+        Lane4::splat_f32(y),
+        Lane4::splat_f32(z),
+    );
+    let length = x.mul(x).add(y.mul(y)).add(z.mul(z));
+    let inv = length.max(Lane4::splat_f32(1e-8)).rsqrt();
+    (
+        lane4_lane0_f32(x.mul(inv)),
+        lane4_lane0_f32(y.mul(inv)),
+        lane4_lane0_f32(z.mul(inv)),
+    )
+}
+
 /// Scalar square root matching `Lane4::sqrt` on every target.
 #[inline(always)]
 fn scalar_sqrt(value: f32) -> f32 {
@@ -943,11 +1010,10 @@ fn affine_term_uniform(
     inputs: &[Lane16; MAX_ATTRIB_SLOTS],
     term: &AffineTerm,
     acc: Lane16,
-    last_input: usize,
     last_coef: usize,
     quad: usize,
 ) -> Lane16 {
-    let input = inputs[usize::from(term.slot) & last_input];
+    let input = inputs[usize::from(term.slot) & (MAX_ATTRIB_SLOTS - 1)];
     let coef = &coefs[usize::from(term.coef).min(last_coef)];
     let lane = if quad == 2 { coef.0[2] } else { coef.0[0] };
     input.mul_add(Lane16::splat_f32(lane4_lane0_f32(lane)), acc)
@@ -960,10 +1026,9 @@ fn affine_term_wide(
     inputs: &[Lane16; MAX_ATTRIB_SLOTS],
     term: &AffineTerm,
     acc: Lane16,
-    last_input: usize,
     last_coef: usize,
 ) -> Lane16 {
-    let input = inputs[usize::from(term.slot) & last_input];
+    let input = inputs[usize::from(term.slot) & (MAX_ATTRIB_SLOTS - 1)];
     let coef = coefs[usize::from(term.coef).min(last_coef)];
     input.mul_add(coef, acc)
 }
@@ -1217,13 +1282,75 @@ fn push_affine_row(
 }
 
 impl VsFastPlan {
+    /// Converts one symbolic feature polynomial into its compiled affine row.
+    fn build_feature_row(
+        builder: &mut Builder<'_>,
+        poly: &Poly,
+        terms: &[Term],
+        extra: &mut Vec<AffineTerm>,
+        out_slot: u16,
+    ) -> Option<AffineRow> {
+        let bias = u16::try_from(builder.push(poly.bias)).ok()?;
+        let list = poly.terms(terms);
+        let len = list.len();
+        if len > MAX_TERMS {
+            return None;
+        }
+        let mut inline_terms = [AffineTerm { slot: 0, coef: 0 }; AFFINE_INLINE_TERMS];
+        let terms_start = if len > AFFINE_INLINE_TERMS {
+            let start = u16::try_from(extra.len()).ok()?;
+            for term in list {
+                if term.b != NO_SLOT {
+                    return None;
+                }
+                let coef = u16::try_from(builder.push(term.k)).ok()?;
+                extra.push(AffineTerm { slot: term.a, coef });
+            }
+            start
+        } else {
+            for (index, term) in list.iter().enumerate() {
+                if term.b != NO_SLOT {
+                    return None;
+                }
+                let coef = u16::try_from(builder.push(term.k)).ok()?;
+                inline_terms[index] = AffineTerm { slot: term.a, coef };
+            }
+            0
+        };
+        Some(AffineRow {
+            out_slot,
+            bias,
+            terms_start,
+            len: len as u8,
+            terms: inline_terms,
+        })
+    }
+
     /// Lays out one affine emission per stored output slot, reusing every scratch buffer.
     fn build_into(scratch: &mut VsFastScratch) -> Option<Self> {
         let VsFastScratch {
-            arena, terms, stores, steps, coefs: pool,
-            plan_coefs, patches, affine_rows, affine_long_rows, norm_groups, affine_terms,
-            inst_slots, bind_coefs, bind_ops, bind_terms, bind_values, bind_scalars,
-            bind_map, bind_work, regs: _,
+            arena,
+            terms,
+            stores,
+            steps,
+            coefs: pool,
+            plan_coefs,
+            patches,
+            affine_rows,
+            affine_long_rows,
+            norm_groups,
+            features,
+            affine_terms,
+            inst_slots,
+            bind_coefs,
+            bind_ops,
+            bind_terms,
+            bind_values,
+            bind_scalars,
+            bind_map,
+            bind_work,
+            feature_defs,
+            regs: _,
         } = scratch;
         steps.clear();
         plan_coefs.clear();
@@ -1231,6 +1358,7 @@ impl VsFastPlan {
         affine_rows.clear();
         affine_long_rows.clear();
         norm_groups.clear();
+        features.clear();
         affine_terms.clear();
         inst_slots.clear();
         bind_coefs.clear();
@@ -1238,7 +1366,27 @@ impl VsFastPlan {
         bind_terms.clear();
         bind_map.clear();
         bind_work.clear();
-        let mut builder = Builder { pool, coefs: plan_coefs, patches };
+        let mut builder = Builder {
+            pool,
+            coefs: plan_coefs,
+            patches,
+        };
+        if feature_defs.len() > MAX_FEATURES {
+            return None;
+        }
+        for (index, def) in feature_defs.iter().enumerate() {
+            let row = Self::build_feature_row(
+                &mut builder,
+                &def.poly,
+                terms.as_slice(),
+                affine_terms,
+                index as u16,
+            )?;
+            features.push(Feature {
+                kind: def.kind,
+                row,
+            });
+        }
         let mut written = 0u128;
         // The three components of one `normalize` are stored back to back, so the second and
         // third reuse the registers the first filled instead of recomputing the source dot.
@@ -1281,6 +1429,11 @@ impl VsFastPlan {
             norm_groups,
             affine_terms,
         );
+        // A feature plan evaluates affine rows only; bilinear steps would read feature slots as
+        // attributes on the general path, so let the VM keep such a stage.
+        if !pure_affine && !features.is_empty() {
+            return None;
+        }
         Self::build_bind(
             pool,
             patches.as_slice(),
@@ -1301,6 +1454,7 @@ impl VsFastPlan {
             affine_rows: core::mem::take(affine_rows),
             affine_long_rows: core::mem::take(affine_long_rows),
             norm_groups: core::mem::take(norm_groups),
+            features: core::mem::take(features),
             affine_terms: core::mem::take(affine_terms),
             pure_affine,
             bind_coefs: core::mem::take(bind_coefs),
@@ -1539,7 +1693,8 @@ impl VsFastPlan {
                 return;
             }
             if lane8_match {
-                if self.pure_affine && self.affine_long_rows.is_empty() {
+                if self.pure_affine && self.affine_long_rows.is_empty() && self.features.is_empty()
+                {
                     self.uniform_lane = 8;
                 } else {
                     self.broadcast_lanes_from_lane8();
@@ -1684,6 +1839,11 @@ impl VsFastPlan {
         self.steps.len()
     }
 
+    /// Number of nonlinear feature rows evaluated before the affine rows, for cost reporting.
+    pub fn feature_count(&self) -> usize {
+        self.features.len()
+    }
+
     /// Coefficients `bind_lanes` recomputes per batch, for tests and cost reporting.
     pub fn bound_coefficient_count(&self) -> usize {
         self.patches.len()
@@ -1712,16 +1872,16 @@ impl VsFastPlan {
             return;
         }
         if self.pure_affine {
-            let last_input = MAX_ATTRIB_SLOTS - 1;
             let last_coef = self.coefs.len() - 1;
-            if self.uniform_lane == u8::MAX {
-                self.exec_affine_rows_wide(inputs, outputs, last_input, last_coef);
+            if !self.features.is_empty() {
+                type ExecRows = fn(&VsFastPlan, &[Lane16; MAX_ATTRIB_SLOTS], &mut [Lane16], usize);
+                const EXEC_ROWS: [ExecRows; 2] =
+                    [VsFastPlan::exec_affine_rows_plain, VsFastPlan::exec_feature_rows];
+                EXEC_ROWS[usize::from(!self.features.is_empty())](
+                    self, inputs, outputs, last_coef,
+                );
             } else {
-                let quad = if self.uniform_lane == 8 { 2 } else { 0 };
-                self.exec_affine_rows_uniform(inputs, outputs, last_input, last_coef, quad);
-            }
-            if !self.affine_long_rows.is_empty() {
-                self.exec_affine_long(inputs, outputs);
+                self.exec_affine_rows_plain(inputs, outputs, last_coef);
             }
             if !self.norm_groups.is_empty() {
                 self.exec_norm_groups(outputs);
@@ -1729,6 +1889,152 @@ impl VsFastPlan {
             return;
         }
         self.exec_16_general(inputs, outputs);
+    }
+
+    /// Evaluates plain affine rows without nonlinear feature slots.
+    #[inline(always)]
+    fn exec_affine_rows_plain(
+        &self,
+        inputs: &[Lane16; MAX_ATTRIB_SLOTS],
+        outputs: &mut [Lane16],
+        last_coef: usize,
+    ) {
+        if self.uniform_lane == u8::MAX {
+            self.exec_affine_rows_wide(inputs, outputs, last_coef);
+        } else {
+            let quad = if self.uniform_lane == 8 { 2 } else { 0 };
+            self.exec_affine_rows_uniform(inputs, outputs, last_coef, quad);
+        }
+        if !self.affine_long_rows.is_empty() {
+            self.exec_affine_long(inputs, outputs);
+        }
+    }
+
+    /// Reads one row term from the attribute inputs or an earlier computed feature.
+    #[inline(always)]
+    fn row_term_value(
+        slot: u16,
+        inputs: &[Lane16; MAX_ATTRIB_SLOTS],
+        features: &[Lane16; MAX_FEATURES],
+    ) -> Lane16 {
+        if slot & FEATURE_BIT != 0 {
+            features[usize::from(slot & !FEATURE_BIT) & (MAX_FEATURES - 1)]
+        } else {
+            inputs[usize::from(slot) & (MAX_ATTRIB_SLOTS - 1)]
+        }
+    }
+
+    /// Evaluates one affine row reading attributes and computed feature slots.
+    #[inline(always)]
+    fn eval_feature_row(
+        &self,
+        row: &AffineRow,
+        inputs: &[Lane16; MAX_ATTRIB_SLOTS],
+        features: &[Lane16; MAX_FEATURES],
+        last_coef: usize,
+    ) -> Lane16 {
+        let mut acc = self.coefs[usize::from(row.bias).min(last_coef)];
+        let count = usize::from(row.len);
+        if count <= AFFINE_INLINE_TERMS {
+            if count > 0 {
+                let term = row.terms[0];
+                let input = Self::row_term_value(term.slot, inputs, features);
+                let coef = self.coefs[usize::from(term.coef).min(last_coef)];
+                acc = input.mul_add(coef, acc);
+            }
+            if count > 1 {
+                let term = row.terms[1];
+                let input = Self::row_term_value(term.slot, inputs, features);
+                let coef = self.coefs[usize::from(term.coef).min(last_coef)];
+                acc = input.mul_add(coef, acc);
+            }
+            if count > 2 {
+                let term = row.terms[2];
+                let input = Self::row_term_value(term.slot, inputs, features);
+                let coef = self.coefs[usize::from(term.coef).min(last_coef)];
+                acc = input.mul_add(coef, acc);
+            }
+            if count > 3 {
+                let term = row.terms[3];
+                let input = Self::row_term_value(term.slot, inputs, features);
+                let coef = self.coefs[usize::from(term.coef).min(last_coef)];
+                acc = input.mul_add(coef, acc);
+            }
+            return acc;
+        }
+        let start = usize::from(row.terms_start);
+        if let Some(terms) = self.affine_terms.get(start..start.saturating_add(count)) {
+            for term in terms {
+                let input = Self::row_term_value(term.slot, inputs, features);
+                let coef = self.coefs[usize::from(term.coef).min(last_coef)];
+                acc = input.mul_add(coef, acc);
+            }
+        }
+        acc
+    }
+
+    /// Applies `sin` to one feature lane batch.
+    #[inline(never)]
+    fn apply_feature_sin(_kind: FeatureKind, value: Lane16) -> Lane16 {
+        value.sin()
+    }
+
+    /// Applies `cos` to one feature lane batch.
+    #[inline(never)]
+    fn apply_feature_cos(_kind: FeatureKind, value: Lane16) -> Lane16 {
+        value.cos()
+    }
+
+    /// Applies `trunc` to one feature lane batch.
+    #[inline(never)]
+    fn apply_feature_trunc(_kind: FeatureKind, value: Lane16) -> Lane16 {
+        value.trunc()
+    }
+
+    /// Applies `clamp` to one feature lane batch.
+    #[inline(never)]
+    fn apply_feature_clamp(kind: FeatureKind, value: Lane16) -> Lane16 {
+        let FeatureKind::Clamp { lo, hi } = kind else {
+            return value;
+        };
+        value.max(Lane16::splat_f32(lo)).min(Lane16::splat_f32(hi))
+    }
+
+    /// Evaluates feature rows, then the affine rows and long rows that read them.
+    #[inline(never)]
+    fn exec_feature_rows(
+        &self,
+        inputs: &[Lane16; MAX_ATTRIB_SLOTS],
+        outputs: &mut [Lane16],
+        last_coef: usize,
+    ) {
+        type ApplyFeature = fn(FeatureKind, Lane16) -> Lane16;
+        const APPLY: [ApplyFeature; 4] = [
+            VsFastPlan::apply_feature_sin,
+            VsFastPlan::apply_feature_cos,
+            VsFastPlan::apply_feature_trunc,
+            VsFastPlan::apply_feature_clamp,
+        ];
+        let mut feature_values = [Lane16::zero(); MAX_FEATURES];
+        for (index, feature) in self.features.iter().enumerate() {
+            if index >= MAX_FEATURES {
+                break;
+            }
+            let value = self.eval_feature_row(&feature.row, inputs, &feature_values, last_coef);
+            let tag = match feature.kind {
+                FeatureKind::Sin => 0,
+                FeatureKind::Cos => 1,
+                FeatureKind::Trunc => 2,
+                FeatureKind::Clamp { .. } => 3,
+            };
+            feature_values[index] = APPLY[tag](feature.kind, value);
+        }
+        for row in self.affine_rows.iter().chain(self.affine_long_rows.iter()) {
+            let value = self.eval_feature_row(row, inputs, &feature_values, last_coef);
+            if let Some(out) = outputs.get_mut(usize::from(row.out_slot)) {
+                *out = value;
+            }
+        }
     }
 
     /// Clears unwritten output slots from 64 through `len`; cold for short output files.
@@ -1758,7 +2064,6 @@ impl VsFastPlan {
         &self,
         inputs: &[Lane16; MAX_ATTRIB_SLOTS],
         outputs: &mut [Lane16],
-        last_input: usize,
         last_coef: usize,
         quad: usize,
     ) {
@@ -1776,7 +2081,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[0],
                     acc,
-                    last_input,
                     last_coef,
                     quad,
                 );
@@ -1787,7 +2091,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[1],
                     acc,
-                    last_input,
                     last_coef,
                     quad,
                 );
@@ -1798,7 +2101,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[2],
                     acc,
-                    last_input,
                     last_coef,
                     quad,
                 );
@@ -1809,7 +2111,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[3],
                     acc,
-                    last_input,
                     last_coef,
                     quad,
                 );
@@ -1826,7 +2127,6 @@ impl VsFastPlan {
         &self,
         inputs: &[Lane16; MAX_ATTRIB_SLOTS],
         outputs: &mut [Lane16],
-        last_input: usize,
         last_coef: usize,
     ) {
         for row in self.affine_rows.iter() {
@@ -1838,7 +2138,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[0],
                     acc,
-                    last_input,
                     last_coef,
                 );
             }
@@ -1848,7 +2147,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[1],
                     acc,
-                    last_input,
                     last_coef,
                 );
             }
@@ -1858,7 +2156,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[2],
                     acc,
-                    last_input,
                     last_coef,
                 );
             }
@@ -1868,7 +2165,6 @@ impl VsFastPlan {
                     inputs,
                     &row.terms[3],
                     acc,
-                    last_input,
                     last_coef,
                 );
             }
@@ -2013,6 +2309,8 @@ struct Eval<'a> {
     const_pool: &'a [u32],
     /// Attribute slots whose `divisor > 0` value is constant across one instance.
     inst_attr_mask: u64,
+    /// Nonlinear feature recipes created in evaluation order, each reading earlier features.
+    features: &'a mut Vec<FeatureDef>,
 }
 
 impl Eval<'_> {
@@ -2050,6 +2348,32 @@ impl Eval<'_> {
     /// The value of `reg` when it reads neither a per-vertex nor a per-instance attribute.
     fn const_value(&self, reg: u16, coefs: &CoefPool) -> Option<f32> {
         coefs.const_value(self.constant(reg)?)
+    }
+
+    /// Pushes one nonlinear feature over an affine polynomial and returns its linear value.
+    fn feature(&mut self, kind: FeatureKind, poly: Poly, coefs: &mut CoefPool) -> Option<u32> {
+        let index = self.features.len();
+        if index >= MAX_FEATURES {
+            return None;
+        }
+        if poly.terms(self.terms).iter().any(|term| term.b != NO_SLOT) {
+            return None;
+        }
+        self.features.push(FeatureDef { kind, poly });
+        let slot = FEATURE_BIT | index as u16;
+        let bias = coefs.constant(0.0);
+        let k = coefs.constant(1.0);
+        let terms_start = u32::try_from(self.terms.len()).ok()?;
+        self.terms.push(Term {
+            a: slot,
+            b: NO_SLOT,
+            k,
+        });
+        Some(self.push(Value::Poly(Poly {
+            bias,
+            terms_start,
+            terms_len: 1,
+        })))
     }
 
     fn run(
@@ -2122,6 +2446,44 @@ impl Eval<'_> {
                 let idx = self.push(Value::Poly(Poly::empty(bias)));
                 self.set(dst, idx);
             }
+            Op::Sin { dst, src } => {
+                let idx = self.unary(VecUnOp::Sin, src, coefs)?;
+                self.set(dst, idx);
+            }
+            Op::Cos { dst, src } => {
+                let idx = self.unary(VecUnOp::Cos, src, coefs)?;
+                self.set(dst, idx);
+            }
+            Op::Trunc { dst, src } => {
+                let poly = *self.poly(src)?;
+                if poly.is_terms_empty() {
+                    if let Some(value) = coefs.const_value(poly.bias) {
+                        let value = Lane16::splat_f32(value).trunc().to_array()[0];
+                        let idx = self.push(Value::Poly(constant_poly(coefs, value)));
+                        self.set(dst, idx);
+                        return Some(());
+                    }
+                }
+                let idx = self.feature(FeatureKind::Trunc, poly, coefs)?;
+                self.set(dst, idx);
+            }
+            Op::Clamp { dst, x, lo, hi } => {
+                let (lo, hi) = (self.const_value(lo, coefs)?, self.const_value(hi, coefs)?);
+                let poly = *self.poly(x)?;
+                if poly.is_terms_empty() {
+                    if let Some(value) = coefs.const_value(poly.bias) {
+                        let value = Lane16::splat_f32(value)
+                            .max(Lane16::splat_f32(lo))
+                            .min(Lane16::splat_f32(hi))
+                            .to_array()[0];
+                        let idx = self.push(Value::Poly(constant_poly(coefs, value)));
+                        self.set(dst, idx);
+                        return Some(());
+                    }
+                }
+                let idx = self.feature(FeatureKind::Clamp { lo, hi }, poly, coefs)?;
+                self.set(dst, idx);
+            }
             Op::Div { dst, a, b } => {
                 let (pa, pb) = (*self.poly(a)?, *self.poly(b)?);
                 let value = poly_div(coefs, self.terms, &pa, &pb)?;
@@ -2139,12 +2501,53 @@ impl Eval<'_> {
                 let idx = self.push(Value::Poly(acc));
                 self.set(dst, idx);
             }
+            Op::Cross3 { dst, a, b } => {
+                let (a0, a1, a2) = (*self.poly(a)?, *self.poly(a + 1)?, *self.poly(a + 2)?);
+                let (b0, b1, b2) = (*self.poly(b)?, *self.poly(b + 1)?, *self.poly(b + 2)?);
+                let cross = |coefs: &mut CoefPool,
+                             terms: &mut Vec<Term>,
+                             left: &Poly,
+                             right: &Poly,
+                             sub_left: &Poly,
+                             sub_right: &Poly|
+                 -> Option<Poly> {
+                    let positive = poly_mul(coefs, terms, left, right)?;
+                    let negative = poly_mul(coefs, terms, sub_left, sub_right)?;
+                    poly_sub(coefs, terms, &positive, &negative)
+                };
+                let out0 = cross(coefs, self.terms, &a1, &b2, &a2, &b1)?;
+                let out1 = cross(coefs, self.terms, &a2, &b0, &a0, &b2)?;
+                let out2 = cross(coefs, self.terms, &a0, &b1, &a1, &b0)?;
+                for (lane, value) in [out0, out1, out2].into_iter().enumerate() {
+                    let idx = self.push(Value::Poly(value));
+                    self.set(dst + lane as u16, idx);
+                }
+            }
             Op::Norm3 { dst, src } => {
                 let mut sources = [0u32; 3];
+                let mut values = [0.0f32; 3];
+                let mut constant = true;
                 for (lane, slot) in sources.iter_mut().enumerate() {
                     // A normalize of a normalize has no affine form; the VM keeps it.
-                    self.poly(src + lane as u16)?;
+                    let poly = *self.poly(src + lane as u16)?;
+                    if poly.is_terms_empty() {
+                        if let Some(value) = coefs.const_value(poly.bias) {
+                            values[lane] = value;
+                        } else {
+                            constant = false;
+                        }
+                    } else {
+                        constant = false;
+                    }
                     *slot = self.get(src + lane as u16)?;
+                }
+                if constant {
+                    let (x, y, z) = normalize3_uniform(values[0], values[1], values[2]);
+                    for (lane, value) in [x, y, z].into_iter().enumerate() {
+                        let idx = self.push(Value::Poly(constant_poly(coefs, value)));
+                        self.set(dst + lane as u16, idx);
+                    }
+                    return Some(());
                 }
                 for comp in 0..3u8 {
                     let idx = self.push(Value::Norm { src: sources, comp });
@@ -2320,6 +2723,24 @@ impl Eval<'_> {
             let bias = coefs.sqrt(poly.bias)?;
             return Some(self.push(Value::Poly(Poly::empty(bias))));
         }
+        if matches!(op, VecUnOp::Sin | VecUnOp::Cos) {
+            let poly = *self.poly(src)?;
+            if poly.is_terms_empty() {
+                if let Some(value) = coefs.const_value(poly.bias) {
+                    let x = Lane16::splat_f32(value);
+                    let value = if op == VecUnOp::Sin { x.sin() } else { x.cos() };
+                    return Some(
+                        self.push(Value::Poly(constant_poly(coefs, value.to_array()[0]))),
+                    );
+                }
+            }
+            let kind = if op == VecUnOp::Sin {
+                FeatureKind::Sin
+            } else {
+                FeatureKind::Cos
+            };
+            return self.feature(kind, poly, coefs);
+        }
         let x = Lane16::splat_f32(self.const_value(src, coefs)?);
         let value = match op {
             VecUnOp::Abs => x.abs(),
@@ -2427,8 +2848,12 @@ fn poly_mul(coefs: &mut CoefPool, arena: &mut Vec<Term>, a: &Poly, b: &Poly) -> 
     }
     for left in a.terms(arena) {
         for right in b.terms(arena) {
-            // Only a linear-times-linear product stays within degree two.
-            if left.b != NO_SLOT || right.b != NO_SLOT {
+            // Only a linear-times-linear product of attribute slots stays within degree two.
+            if left.b != NO_SLOT
+                || right.b != NO_SLOT
+                || left.a & FEATURE_BIT != 0
+                || right.a & FEATURE_BIT != 0
+            {
                 return None;
             }
             let (lo, hi) =
@@ -2573,6 +2998,17 @@ mod tests {
             let values: [f32; 16] = core::array::from_fn(|lane| {
                 (lane as f32) * 0.11 + (slot as f32) * 0.37 - 1.5
             });
+            *input = Lane16::from_array(values);
+        }
+        inputs
+    }
+
+    /// Distinct per-lane values across every attribute slot, for shaders past slot 11.
+    fn full_inputs() -> [Lane16; 64] {
+        let mut inputs = [Lane16::zero(); 64];
+        for (slot, input) in inputs.iter_mut().enumerate() {
+            let values: [f32; 16] =
+                core::array::from_fn(|lane| ((lane * 17 + slot * 31) % 97) as f32 * 0.031 - 1.5);
             *input = Lane16::from_array(values);
         }
         inputs
@@ -2871,7 +3307,11 @@ mod tests {
         const BEND_VS: &str = r#"
             precision highp float;
             attribute vec3 a_pos;
-            void main() { gl_Position = vec4(a_pos.x, sin(a_pos.y), a_pos.z, 1.0); }
+            attribute vec2 a_uv;
+            attribute vec2 a_aux;
+            void main() {
+                gl_Position = vec4(a_pos.x, sin(a_pos.x * a_uv.x * a_aux.x), a_pos.z, 1.0);
+            }
         "#;
         const BRANCH_VS: &str = r#"
             precision highp float;
@@ -2895,7 +3335,7 @@ mod tests {
             void main() { gl_Position = vec4(a_pos * float(gl_InstanceID), 1.0); }
         "#;
         for (source, attribs) in [
-            (BEND_VS, vec![("a_pos", 0)]),
+            (BEND_VS, vec![("a_pos", 0), ("a_uv", 1), ("a_aux", 2)]),
             (BRANCH_VS, vec![("a_pos", 0)]),
             (FETCH_VS, vec![("a_uv", 0)]),
         ] {
@@ -3512,6 +3952,336 @@ mod tests {
             &uniforms,
             INSTANCE_MATRIX_MASK,
             &instanced_inputs(INSTANCE_MATRIX_MASK),
+        );
+    }
+
+    const TRIG_VS: &str = r#"
+        precision highp float;
+        attribute vec3 a_pos;
+        attribute vec3 a_normal;
+        attribute vec2 a_uv;
+        uniform mat4 u_mvp;
+        uniform vec4 u_params;
+        varying vec3 v_normal;
+        varying vec2 v_uv;
+        void main() {
+            vec3 p = a_pos;
+            p.x += sin(u_params.x + a_pos.y * 4.0) * u_params.y;
+            v_normal = a_normal;
+            v_uv = a_uv;
+            gl_Position = u_mvp * vec4(p, 1.0);
+        }
+    "#;
+
+    #[test]
+    fn trig_feature_matches_the_vm() {
+        let prog = program_with(
+            TRIG_VS,
+            FS_CHAIN,
+            &[("a_pos", 0), ("a_normal", 1), ("a_uv", 2)],
+        );
+        let kernel = VsFastKernel::detect(&prog.vs).expect("trig stage matches");
+        let uniforms = uniform_array(
+            &prog,
+            &[("u_mvp", &rotation()), ("u_params", &[0.3, 0.7, 1.0, 1.0])],
+        );
+        let plan = kernel.prepare(&uniforms).expect("plan");
+        assert!(
+            plan.pure_affine,
+            "a trig feature plan must take the row evaluator"
+        );
+        assert_eq!(plan.feature_count(), 1, "expected one sin feature");
+        compare(&prog, &uniforms, &full_inputs());
+    }
+
+    const POINTS_VS: &str = r#"#version 300 es
+        precision highp float;
+        layout(location = 0) in vec2 aGrid;
+        uniform mat4 uMvp;
+        uniform float uTime;
+        out vec3 vColor;
+        void main() {
+            float x = aGrid.x;
+            float y = aGrid.y;
+            float wave = sin(x * 4.0 + uTime) * 0.12
+                       + cos(y * 3.0 - uTime * 0.7) * 0.10
+                       + sin((x + y) * 2.0) * 0.06;
+            vec3 pos = vec3(x * 1.05, y * 0.8 + wave, wave * 0.8);
+            gl_Position = uMvp * vec4(pos, 1.0);
+            float sizeT = 0.5 + 0.5 * sin(x * 5.0 + y * 3.0 + uTime * 1.3);
+            gl_PointSize = mix(3.0, 10.0, sizeT);
+            vColor = mix(vec3(0.15, 0.45, 0.95), vec3(0.95, 0.55, 0.25), 0.5 + 0.5 * y);
+        }
+    "#;
+
+    const POINTS_FS: &str = r#"#version 300 es
+        precision mediump float;
+        in vec3 vColor;
+        out vec4 fragColor;
+        void main() { fragColor = vec4(vColor, 1.0); }
+    "#;
+
+    #[test]
+    fn trig_and_mix_features_match_the_vm() {
+        let prog = compile_and_link(
+            POINTS_VS,
+            POINTS_FS,
+            GlApi::WebGl2,
+            &[("aGrid".to_string(), 0)],
+        )
+        .expect("points compile");
+        let kernel = VsFastKernel::detect(&prog.vs).expect("points stage matches");
+        let uniforms = uniform_array(&prog, &[("uMvp", &rotation()), ("uTime", &[0.37])]);
+        let plan = kernel.prepare(&uniforms).expect("plan");
+        assert_eq!(plan.feature_count(), 4, "expected four trig features");
+        compare(&prog, &uniforms, &full_inputs());
+    }
+
+    const PARALLAX_VS: &str = r#"#version 300 es
+        precision highp float;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec2 aUv;
+        uniform mat4 uViewProj;
+        uniform mat4 uModel;
+        out vec3 vWorld;
+        out vec3 vTangent;
+        out vec3 vBitangent;
+        out vec3 vNormal;
+        out vec2 vUv;
+        void main() {
+            vec4 world = uModel * vec4(aPos, 1.0);
+            vWorld = world.xyz;
+            vTangent = normalize((uModel * vec4(1.0, 0.0, 0.0, 0.0)).xyz);
+            vBitangent = normalize((uModel * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+            vNormal = normalize(cross(vTangent, vBitangent));
+            vUv = aUv;
+            gl_Position = uViewProj * world;
+        }
+    "#;
+
+    const PARALLAX_FS: &str = r#"#version 300 es
+        precision mediump float;
+        in vec3 vWorld;
+        in vec3 vTangent;
+        in vec3 vBitangent;
+        in vec3 vNormal;
+        in vec2 vUv;
+        out vec4 fragColor;
+        void main() {
+            fragColor = vec4(vWorld + vTangent + vBitangent + vNormal, vUv.x);
+        }
+    "#;
+
+    #[test]
+    fn uniform_normalize_and_cross_fold_to_constants() {
+        let prog = compile_and_link(
+            PARALLAX_VS,
+            PARALLAX_FS,
+            GlApi::WebGl2,
+            &[("aPos".to_string(), 0), ("aUv".to_string(), 1)],
+        )
+        .expect("parallax compile");
+        let kernel = VsFastKernel::detect(&prog.vs).expect("parallax stage matches");
+        let mut model = rotation();
+        model[0] *= 2.0;
+        model[1] *= 2.0;
+        model[2] *= 2.0;
+        let uniforms = uniform_array(&prog, &[("uViewProj", &rotation()), ("uModel", &model)]);
+        let plan = kernel.prepare(&uniforms).expect("plan");
+        assert!(plan.pure_affine, "the folded normalize stage stays affine");
+        assert_eq!(
+            plan.feature_count(),
+            0,
+            "uniform normalize and cross must fold"
+        );
+        compare(&prog, &uniforms, &full_inputs());
+    }
+
+    const CLAMP_TRUNC_VS: &str = r#"#version 300 es
+        precision highp float;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec3 aColor;
+        layout(location = 2) in float aDepth;
+        layout(location = 3) in float aId;
+        uniform float uDepthBias;
+        flat out int vId;
+        out vec3 vColor;
+        out float vDepth;
+        out vec2 vLocal;
+        void main() {
+            vColor = aColor;
+            vDepth = clamp(aDepth + uDepthBias, 0.0, 1.0);
+            vLocal = aPos.xy;
+            vId = int(aId + 0.5);
+            gl_Position = vec4(aPos.xy, 0.0, 1.0);
+        }
+    "#;
+
+    const CLAMP_TRUNC_FS: &str = r#"#version 300 es
+        precision mediump float;
+        flat in int vId;
+        in vec3 vColor;
+        in float vDepth;
+        in vec2 vLocal;
+        out vec4 fragColor;
+        void main() {
+            fragColor = vec4(vColor * vDepth, float(vId) + vLocal.x);
+        }
+    "#;
+
+    #[test]
+    fn clamp_and_trunc_features_match_the_vm() {
+        let prog = compile_and_link(
+            CLAMP_TRUNC_VS,
+            CLAMP_TRUNC_FS,
+            GlApi::WebGl2,
+            &[
+                ("aPos".to_string(), 0),
+                ("aColor".to_string(), 1),
+                ("aDepth".to_string(), 2),
+                ("aId".to_string(), 3),
+            ],
+        )
+        .expect("clamp/trunc compile");
+        let kernel = VsFastKernel::detect(&prog.vs).expect("clamp/trunc stage matches");
+        let uniforms = uniform_array(&prog, &[("uDepthBias", &[0.25])]);
+        let plan = kernel.prepare(&uniforms).expect("plan");
+        assert_eq!(plan.feature_count(), 2, "expected clamp and trunc features");
+        compare(&prog, &uniforms, &full_inputs());
+    }
+
+    const INSTANCED_TRUNC_VS: &str = r#"#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in mat4 instanceMatrix;
+        layout(location = 5) in float aId;
+        uniform mat4 uMvp;
+        flat out int vId;
+        void main() {
+            vId = int(aId + 0.5);
+            gl_Position = uMvp * instanceMatrix * vec4(aPos, 1.0);
+        }
+    "#;
+
+    const INSTANCED_TRUNC_FS: &str = r#"#version 300 es
+        precision mediump float;
+        flat in int vId;
+        out vec4 fragColor;
+        void main() { fragColor = vec4(float(vId), 0.0, 0.0, 1.0); }
+    "#;
+
+    #[test]
+    fn instanced_trunc_feature_binds_per_instance() {
+        let prog = compile_and_link(
+            INSTANCED_TRUNC_VS,
+            INSTANCED_TRUNC_FS,
+            GlApi::WebGl2,
+            &[
+                ("aPos".to_string(), 0),
+                ("instanceMatrix".to_string(), 1),
+                ("aId".to_string(), 5),
+            ],
+        )
+        .expect("instanced trunc compile");
+        let kernel = VsFastKernel::detect(&prog.vs).expect("instanced trunc stage matches");
+        let uniforms = uniform_array(&prog, &[("uMvp", &rotation())]);
+        // `instanceMatrix` covers slots 4..20 and `aId` slot 20.
+        const MASK: u64 = 0x1f_fff0;
+        let plan = kernel
+            .prepare_with_scratch(&mut VsFastScratch::default(), &uniforms, MASK)
+            .expect("plan");
+        assert_eq!(plan.feature_count(), 1, "expected one trunc feature");
+        compare_with_mask(&prog, &uniforms, MASK, &instanced_inputs(MASK));
+        compare_with_mask(&prog, &uniforms, MASK, &full_inputs());
+    }
+
+    const INSTANCED_TRIG_VS: &str = r#"
+        precision highp float;
+        attribute vec3 a_pos;
+        attribute mat4 a_instance;
+        uniform mat4 u_vp;
+        varying vec2 v_uv;
+        void main() {
+            vec3 p = a_pos;
+            p.x += sin(a_instance[3].x);
+            v_uv = a_pos.xy;
+            gl_Position = u_vp * a_instance * vec4(p, 1.0);
+        }
+    "#;
+
+    #[test]
+    fn instanced_trig_feature_binds_per_instance() {
+        let prog = program_with(INSTANCED_TRIG_VS, FS, &[("a_pos", 0), ("a_instance", 1)]);
+        let kernel = VsFastKernel::detect(&prog.vs).expect("instanced trig matches");
+        let uniforms = uniform_array(&prog, &[("u_vp", &rotation())]);
+        let plan = kernel
+            .prepare_with_scratch(
+                &mut VsFastScratch::default(),
+                &uniforms,
+                INSTANCE_MATRIX_MASK,
+            )
+            .expect("plan");
+        assert_eq!(plan.feature_count(), 1, "expected one sin feature");
+        compare_with_mask(
+            &prog,
+            &uniforms,
+            INSTANCE_MATRIX_MASK,
+            &instanced_inputs(INSTANCE_MATRIX_MASK),
+        );
+        compare_with_mask(&prog, &uniforms, INSTANCE_MATRIX_MASK, &full_inputs());
+    }
+
+    #[test]
+    fn feature_limits_and_non_affine_inputs_fall_back() {
+        // A feature inner expression must be affine, so `sin` of a bilinear product rejects.
+        const BILINEAR_TRIG_VS: &str = r#"
+            precision highp float;
+            attribute vec3 a_pos;
+            attribute vec2 a_uv;
+            attribute vec2 a_aux;
+            void main() {
+                gl_Position = vec4(sin(a_pos.x * a_uv.x * a_aux.x), a_pos.z, 0.0, 1.0);
+            }
+        "#;
+        let prog = program_with(
+            BILINEAR_TRIG_VS,
+            FS_PLAIN,
+            &[("a_pos", 0), ("a_uv", 1), ("a_aux", 2)],
+        );
+        assert!(
+            VsFastKernel::detect(&prog.vs).is_none(),
+            "bilinear sin must fall back"
+        );
+
+        // A stage with a feature plus a bilinear row cannot use the feature row evaluator.
+        const MIXED_VS: &str = r#"
+            precision highp float;
+            attribute vec3 a_pos;
+            void main() {
+                gl_Position = vec4(sin(a_pos.x), a_pos.y * a_pos.z, 0.0, 1.0);
+            }
+        "#;
+        let prog = program_with(MIXED_VS, FS_PLAIN, &[("a_pos", 0)]);
+        let kernel = VsFastKernel::detect(&prog.vs).expect("symbolic stage matches");
+        assert!(
+            kernel.prepare(&uniform_array(&prog, &[])).is_none(),
+            "feature plus bilinear must fall back at prepare"
+        );
+
+        // More distinct features than the plan holds must stay on the VM.
+        let mut terms = String::from("0.0");
+        for index in 1..=17 {
+            terms.push_str(&format!(" + sin(a_pos.x * {index}.0 + a_pos.y * 0.25)"));
+        }
+        let source = format!(
+            "precision highp float;\nattribute vec3 a_pos;\nvoid main() {{\n\
+             gl_Position = vec4({terms}, a_pos.z, 0.0, 1.0);\n}}"
+        );
+        let prog = program_with(&source, FS_PLAIN, &[("a_pos", 0)]);
+        assert!(
+            VsFastKernel::detect(&prog.vs).is_none(),
+            "feature cap must fall back"
         );
     }
 
