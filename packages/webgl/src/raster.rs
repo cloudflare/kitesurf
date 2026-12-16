@@ -4542,10 +4542,11 @@ fn sample_2d_packed(
     pack_rgba8_quad(sampled[0], sampled[1], sampled[2], sampled[3])
 }
 
-/// Writes up to four sampled quads from one 16-lane `Fast2DUnit` batch into the tile cache.
-#[inline(always)]
+/// Cold sampled-batch fallback for mirrored wraps or UVs past the packed kernel range.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn write_sampled_quad_batch(
+fn write_sampled_quad_batch_fallback(
     cache: &mut TileCache,
     tile: Rect,
     unit: Fast2DUnit<'_>,
@@ -4609,12 +4610,77 @@ fn write_sampled_quad_batch(
     rows
 }
 
-/// Writes four horizontally adjacent fully covered sampled quads as one 16-lane sample
-/// batch. The caller proved all four quads lie inside the tile, so each pixel row is one
-/// contiguous 8-pixel copy and no per-pixel coverage or row mask is needed.
+/// Writes up to four sampled quads from one 16-lane `Fast2DUnit` batch into the tile cache.
+/// The packed kernel returns interleaved RGBA8 quads directly, with no f32 pack pass.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn write_sampled_quad_strip(
+fn write_sampled_quad_batch(
+    cache: &mut TileCache,
+    tile: Rect,
+    unit: Fast2DUnit<'_>,
+    u_buf: &[Lane4; 4],
+    v_buf: &[Lane4; 4],
+    qx_buf: &[i32; 4],
+    qy_buf: &[i32; 4],
+    cov_buf: &[u32; 4],
+    n: usize,
+    alpha_byte: u8,
+) -> u32 {
+    let u16 = Lane16(*u_buf);
+    let v16 = Lane16(*v_buf);
+    let qm = ((1u16 << n.min(QUADS_PER_BATCH)) - 1) as u8;
+    let mut px = [[0u8; 4]; 16];
+    if !unit.sample_u8_packed_4quads(&u16, &v16, qm, alpha_byte, &mut px) {
+        return write_sampled_quad_batch_fallback(
+            cache,
+            tile,
+            unit,
+            u_buf,
+            v_buf,
+            qx_buf,
+            qy_buf,
+            cov_buf,
+            n,
+            alpha_byte,
+        );
+    }
+    let mut rows = 0u32;
+    for q in 0..n {
+        let ql = q & QUAD_MASK;
+        let base = ql * 4;
+        let (p0, p1, p2, p3) = (px[base], px[base + 1], px[base + 2], px[base + 3]);
+        let qx = qx_buf[ql];
+        let qy = qy_buf[ql];
+        let cov = cov_buf[ql];
+        if cov == 0xF {
+            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize)
+                & TILE_MASK;
+            cache.color[lane0] = p0;
+            cache.color[(lane0 + 1) & TILE_MASK] = p1;
+            cache.color[(lane0 + TILE_STRIDE) & TILE_MASK] = p2;
+            cache.color[(lane0 + TILE_STRIDE + 1) & TILE_MASK] = p3;
+        } else {
+            let mut m = cov;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let p = qx + (i as i32 & 1);
+                let y = qy + (i as i32 >> 1);
+                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize)
+                    & TILE_MASK;
+                cache.color[idx] = px[base + (i & 3)];
+            }
+        }
+        rows |= quad_row_mask(qy, tile.y, cov);
+    }
+    rows
+}
+
+/// Cold sampled-strip fallback for mirrored wraps or UVs past the packed kernel range.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_sampled_quad_strip_fallback(
     cache: &mut TileCache,
     tile: Rect,
     unit: Fast2DUnit<'_>,
@@ -4652,6 +4718,40 @@ fn write_sampled_quad_strip(
     }
 }
 
+/// Writes four horizontally adjacent fully covered sampled quads as one 16-lane sample
+/// batch. The caller proved all four quads lie inside the tile, so each pixel row is one
+/// contiguous 8-pixel copy and no per-pixel coverage or row mask is needed.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_sampled_quad_strip(
+    cache: &mut TileCache,
+    tile: Rect,
+    unit: Fast2DUnit<'_>,
+    u_buf: &[Lane4; 4],
+    v_buf: &[Lane4; 4],
+    qx: i32,
+    qy: i32,
+    alpha_byte: u8,
+) {
+    let u16 = Lane16(*u_buf);
+    let v16 = Lane16(*v_buf);
+    let mut px = [[0u8; 4]; 16];
+    if !unit.sample_u8_packed_4quads(&u16, &v16, 0xF, alpha_byte, &mut px) {
+        write_sampled_quad_strip_fallback(cache, tile, unit, u_buf, v_buf, qx, qy, alpha_byte);
+        return;
+    }
+    let ly = (qy - tile.y) as usize;
+    let lx = (qx - tile.x) as usize;
+    let base = ly * TILE_STRIDE + lx;
+    let Some((head, tail)) = cache.color.split_at_mut_checked(base + TILE_STRIDE) else {
+        return;
+    };
+    let Some(top) = head.get_mut(base..base + 8) else { return };
+    let Some(bot) = tail.get_mut(..8) else { return };
+    top.copy_from_slice(&[px[0], px[1], px[4], px[5], px[8], px[9], px[12], px[13]]);
+    bot.copy_from_slice(&[px[2], px[3], px[6], px[7], px[10], px[11], px[14], px[15]]);
+}
+
 /// Clipped tile-local AABB of one triangle, returned scalar so the dispatch keeps no
 /// vector bounds live across its calls.
 #[inline(never)]
@@ -4684,6 +4784,14 @@ struct Raster<'a> {
     opaque_untested: bool,
     /// 4-wide blend formula, or `None` when this draw keeps the general path.
     blend_fast: BlendFastKind,
+    /// True when any varying or `gl_FragCoord.w` needs `1 / w`.
+    need_inv_w: bool,
+    /// True when window `z` is read for a depth test/write or `gl_FragCoord.z`.
+    needs_z: bool,
+    /// Per-draw generic-quad predicates, so the per-quad call never re-derives them.
+    quad_path_a: bool,
+    quad_generic: bool,
+    quad_skip_weights: bool,
     /// Depth func is `LEQUAL`, so early-Z accepts equal depth instead of rejecting it.
     lequal: bool,
     /// Whole-program native fragment kernel, or `None` when the VM must shade.
@@ -4796,6 +4904,16 @@ impl<'a> Raster<'a> {
             && native_kernel.is_none()
             && !ctx.program.fs.reflection.needs_quad_neighbours;
         let lequal = ctx.state.depth.func == CompareFunc::Lequal;
+        let need_inv_w =
+            ctx.vary_stride != 0 || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_W) != 0;
+        let needs_z = ctx.needs_depth || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
+        let quad_path_a = !ctx.writes_color && !ctx.uses_discard;
+        let quad_generic = !quad_path_a && ctx.fast_color.is_none();
+        let quad_trivial = matches!(
+            ctx.fast_color,
+            Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
+        );
+        let quad_skip_weights = !needs_z && (quad_path_a || quad_trivial);
         // 2x2 VRS covers the opaque, untested-opaque, and fast-blend tile paths whose flush
         // writes packed bytes. A quad-centre sample cannot reproduce discard, `gl_FragCoord`,
         // or `gl_FragDepth`; explicit screen-space derivatives are corrected by the coarse
@@ -4846,6 +4964,11 @@ impl<'a> Raster<'a> {
             fast_opaque_discard,
             opaque_untested,
             blend_fast,
+            need_inv_w,
+            needs_z,
+            quad_path_a,
+            quad_generic,
+            quad_skip_weights,
             lequal,
             native_kernel,
             native_opaque,
@@ -5803,12 +5926,18 @@ impl<'a> Raster<'a> {
             Lane4::splat_f32(edges[2].c),
         ];
         self.zless.eth = edge_thresholds(&edges);
+        self.zless.zc = tri_lane(tri.z);
+        self.zless.iwc = tri_lane(tri.inv_w);
+        self.zless.inv_area = Lane4::splat_f32(tri.inv_area);
         self.zless.x0 = x0;
         self.zless.y0 = y0;
         self.zless.x1 = x1;
         self.zless.y1 = y1;
         // Sample points are half-integers, so building them from the scalar origin is
         // exact and keeps no vector live across the per-quad call or loop stack checks.
+        let stride = self.ctx.vary_stride;
+        let vary = self.vary;
+        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
         let x_start = x0 & !1;
         let mut qy = y0 & !1;
         while qy < y1 {
@@ -5822,7 +5951,7 @@ impl<'a> Raster<'a> {
                     qx as f32 + 0.5,
                     qx as f32 + 1.5,
                 );
-                self.quad(tri, qx, qy, xs);
+                self.quad(tri, qx, qy, xs, src);
                 qx += 2;
             }
             qy += 2;
@@ -5831,7 +5960,7 @@ impl<'a> Raster<'a> {
     }
 
     #[inline(never)]
-    fn quad(&mut self, tri: &PreparedTri, qx: i32, qy: i32, xs: Lane4) {
+    fn quad(&mut self, tri: &PreparedTri, qx: i32, qy: i32, xs: Lane4, src: &[f32]) {
         let ctx = self.ctx;
         let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
         let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
@@ -5863,27 +5992,19 @@ impl<'a> Raster<'a> {
         if cov_bits == 0 {
             return;
         }
-        let path_a = !ctx.writes_color && !ctx.uses_discard;
-        let generic = !path_a && ctx.fast_color.is_none();
-        let trivial = matches!(
-            ctx.fast_color,
-            Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
-        );
-        // Window `z` is only read for a depth test/write or an explicit `gl_FragCoord.z`.
-        let needs_z = ctx.needs_depth || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
-        // Depth-free path A and trivial solid fills never read the barycentrics.
-        let skip_weights = !needs_z && (path_a || trivial);
-        let zc = tri_lane(tri.z);
-        let iwc = tri_lane(tri.inv_w);
+        let path_a = self.quad_path_a;
+        let generic = self.quad_generic;
+        let needs_z = self.needs_z;
+        let skip_weights = self.quad_skip_weights;
         let (w1, w2, z, zs) = if skip_weights {
             (Lane4::zero(), Lane4::zero(), Lane4::zero(), [0.0f32; 4])
         } else {
-            let inv_area = Lane4::splat_f32(tri.inv_area);
+            let inv_area = self.zless.inv_area;
             // `e[i]` is the edge opposite vertex `i + 2`, so rotate to per-vertex weights.
             let w1 = e2.mul(inv_area);
             let w2 = e0.mul(inv_area);
             if needs_z {
-                let z = interp_depth_lane(&zc, w1, w2, tri.depth_bias);
+                let z = interp_depth_lane(&self.zless.zc, w1, w2, tri.depth_bias);
                 (w1, w2, z, z.to_f32s())
             } else {
                 (w1, w2, Lane4::zero(), [0.0f32; 4])
@@ -5933,14 +6054,12 @@ impl<'a> Raster<'a> {
         }
         if let Some(trivial) = ctx.fast_color {
             if self.native_kernel.is_none() {
+                let iwc = tri_lane(tri.inv_w);
                 self.fast_quad(tri, trivial, px, py, w1, w2, &iwc, &zs, ok_bits);
                 return;
             }
         }
-        let stride = ctx.vary_stride;
-        let vary = self.vary;
-        let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
-        self.queue_generic_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, &iwc, z, None, src);
+        self.queue_generic_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
     }
 
     /// Queues one generic (VM-shaded) quad into the current 16-lane fragment batch.
@@ -5955,24 +6074,10 @@ impl<'a> Raster<'a> {
         ok_bits: u32,
         w1: Lane4,
         w2: Lane4,
-        iwc: &Triple,
         z: Lane4,
-        const_inv_inv_w: Option<Lane4>,
         src: &[f32],
     ) {
-        self.push_generic_quad(
-            tri,
-            qx,
-            qy,
-            cov_bits,
-            ok_bits,
-            w1,
-            w2,
-            iwc,
-            z,
-            const_inv_inv_w,
-            src,
-        );
+        self.push_generic_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, None, src);
     }
 
     /// Writes one quad into the next batch slot. The caller flushes when the batch fills, so
@@ -5988,7 +6093,6 @@ impl<'a> Raster<'a> {
         ok_bits: u32,
         w1: Lane4,
         w2: Lane4,
-        iwc: &Triple,
         z: Lane4,
         const_inv_inv_w: Option<Lane4>,
         src: &[f32],
@@ -6012,7 +6116,6 @@ impl<'a> Raster<'a> {
             ok_bits,
             w1,
             w2,
-            iwc,
             z,
             ql,
             const_inv_inv_w,
@@ -6042,7 +6145,7 @@ impl<'a> Raster<'a> {
         let bit = (cy * 8 + cx) as u32;
         let q4 = ((ok_bits & 0b0011) | ((ok_bits & 0b1100) << 6)) as u64;
         let quad = q4 << bit;
-        let b = (((ly >> 3) << 2) | (lx >> 3)) as usize;
+        let b = ((((ly >> 3) << 2) | (lx >> 3)) as usize) & 15;
         self.hiz.written[b] |= quad;
         self.hiz.tri_blocks |= 1 << b;
     }
@@ -6345,6 +6448,18 @@ impl<'a> Raster<'a> {
         }
     }
 
+    /// True when a queued quad starts at either quad of the horizontal pair at `(qx, qy)`.
+    #[inline(always)]
+    fn pending_has_quad_pair(&self, qx: i32, qy: i32) -> bool {
+        if self.vrs {
+            return self.pending_has_quad(qx, qy) || self.pending_has_quad(qx + 2, qy);
+        }
+        let queued = self.batch.quads.min(QUADS_PER_BATCH);
+        let keys = &self.batch.quad_keys[..queued];
+        let (ka, kb) = (quad_key(qx, qy), quad_key(qx + 2, qy));
+        keys.iter().any(|&k| k == ka || k == kb)
+    }
+
     /// Writes one quad into batch slot `ql`; the caller owns the batch count and flush.
     /// `const_inv_inv_w` is `1 / gl_FragCoord.w` when all three vertices share one
     /// reciprocal `w`, so the per-quad sum and divide are skipped exactly.
@@ -6359,7 +6474,6 @@ impl<'a> Raster<'a> {
         ok_bits: u32,
         w1: Lane4,
         w2: Lane4,
-        iwc: &Triple,
         z: Lane4,
         ql: usize,
         const_inv_inv_w: Option<Lane4>,
@@ -6367,14 +6481,14 @@ impl<'a> Raster<'a> {
     ) -> bool {
         let ctx = self.ctx;
         let stride = ctx.vary_stride;
-        let need_inv_w =
-            stride != 0 || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_W) != 0;
+        let need_inv_w = self.need_inv_w;
         let (inv_w, inv_inv_w) = if !need_inv_w {
             (self.zless.zero, self.zless.zero)
         } else {
             match const_inv_inv_w {
                 Some(inv_inv_w) => (self.zless.inv_w, inv_inv_w),
                 None => {
+                    let iwc = &self.zless.iwc;
                     let mut inv_w = iwc[0].add(w1.mul(iwc[1])).add(w2.mul(iwc[2]));
                     if inv_w.le(self.zless.zero).mask_any() {
                         inv_w = inv_w.max(self.zless.min_pos);
@@ -6393,20 +6507,13 @@ impl<'a> Raster<'a> {
         if self.batch.fs_in.len() < stride {
             return false;
         }
+        let Some(src) = src.get(..stride * 3) else { return false };
         let lane0 = ql * 4;
         self.batch.qx[ql] = qx;
         self.batch.qy[ql] = qy;
         self.batch.depth[ql] = z;
         if ctx.builtin_mask != 0 {
             self.batch.inv_w[ql] = inv_w;
-        }
-        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in[..stride].iter_mut()) {
-            let [a, d1, d2] = v else { continue };
-            out.0[ql] = Lane4::splat_f32(*a)
-                .add(Lane4::splat_f32(*d1).mul(pw1))
-                .add(Lane4::splat_f32(*d2).mul(pw2));
-        }
-        if ctx.builtin_mask != 0 {
             let h = ctx.height;
             self.batch.frag_x[ql] = Lane4::from_f32s(
                 qx as f32 + 0.5,
@@ -6420,6 +6527,13 @@ impl<'a> Raster<'a> {
                 h - ((qy + 1) as f32 + 0.5),
                 h - ((qy + 1) as f32 + 0.5),
             );
+        }
+        for (i, out) in self.batch.fs_in.iter_mut().take(stride).enumerate() {
+            let at = 3 * i;
+            let (a, d1, d2) = (src[at], src[at + 1], src[at + 2]);
+            out.0[ql] = Lane4::splat_f32(a)
+                .add(Lane4::splat_f32(d1).mul(pw1))
+                .add(Lane4::splat_f32(d2).mul(pw2));
         }
         self.batch.cov |= cov_bits << lane0;
         self.batch.early_ok |= ok_bits << lane0;
@@ -6446,8 +6560,7 @@ impl<'a> Raster<'a> {
     ) {
         let ctx = self.ctx;
         let stride = ctx.vary_stride;
-        let need_inv_w =
-            stride != 0 || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_W) != 0;
+        let need_inv_w = self.need_inv_w;
         let (inv_w, inv_inv_w) = if !need_inv_w {
             (self.zless.zero, self.zless.zero)
         } else {
@@ -6473,11 +6586,13 @@ impl<'a> Raster<'a> {
         if ctx.builtin_mask != 0 {
             self.batch.inv_w[ql] = inv_w;
         }
-        for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-            let [a, d1, d2] = v else { continue };
-            out.0[ql] = Lane4::splat_f32(*a)
-                .add(Lane4::splat_f32(*d1).mul(pw1))
-                .add(Lane4::splat_f32(*d2).mul(pw2));
+        let Some(src) = src.get(..stride * 3) else { return };
+        for (i, out) in self.batch.fs_in.iter_mut().take(stride).enumerate() {
+            let at = 3 * i;
+            let (a, d1, d2) = (src[at], src[at + 1], src[at + 2]);
+            out.0[ql] = Lane4::splat_f32(a)
+                .add(Lane4::splat_f32(d1).mul(pw1))
+                .add(Lane4::splat_f32(d2).mul(pw2));
         }
         if ctx.builtin_mask != 0 {
             self.fill_frag_coords(qx, qy, ql);
@@ -7319,6 +7434,7 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
+            let row_interior = COVERED && qy >= y0 && qy + 1 < y1;
             let mut qx = x_start;
             while qx < x1 {
                 let lx = qx - tile.x;
@@ -7345,18 +7461,13 @@ impl<'a> Raster<'a> {
                         && (ly & 7) != 7
                         && skip_blocks & (1 << hiz_block_local(lxb, ly)) != 0;
                     if !skip_b {
-                        let interior = COVERED
-                            && qy >= y0
-                            && qy + 1 < y1
-                            && qx >= x_int0
-                            && qx + 2 < x_int1;
+                        let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
                         self.zless_quad_pair::<LEQUAL, COVERED>(tri, qx, qy, interior, src);
                         qx += 4;
                         continue;
                     }
                 }
-                let interior =
-                    COVERED && qy >= y0 && qy + 1 < y1 && qx >= x_int0 && qx < x_int1;
+                let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 self.zless_quad::<LEQUAL, COVERED>(tri, qx, qy, interior, src);
                 qx += 2;
             }
@@ -7543,7 +7654,6 @@ impl<'a> Raster<'a> {
             self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
             return;
         }
-        let iwc = self.zless.iwc;
         let const_inv_inv_w = self.zless.const_inv_inv_w;
         self.push_generic_quad(
             tri,
@@ -7553,7 +7663,6 @@ impl<'a> Raster<'a> {
             ok_bits,
             w1,
             w2,
-            &iwc,
             z,
             const_inv_inv_w,
             src,
@@ -7575,9 +7684,7 @@ impl<'a> Raster<'a> {
         let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         if COVERED {
             if interior {
-                if self.batch.multi_tri
-                    && (self.pending_has_quad(qx, qy) || self.pending_has_quad(qxb, qy))
-                {
+                if self.batch.multi_tri && self.pending_has_quad_pair(qx, qy) {
                     self.finish_staged_vrs(tri);
                     self.flush();
                 }
@@ -7603,34 +7710,32 @@ impl<'a> Raster<'a> {
             }
             let mut cov_a = 0xF;
             let mut cov_b = 0xF;
-            if !interior {
-                if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                    if qx < bx0 {
-                        cov_a &= !0b0101;
-                    }
-                    if qx + 1 >= bx1 {
-                        cov_a &= !0b1010;
-                    }
-                    if qy < by0 {
-                        cov_a &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_a &= !0b1100;
-                    }
+            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                if qx < bx0 {
+                    cov_a &= !0b0101;
                 }
-                if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                    if qxb < bx0 {
-                        cov_b &= !0b0101;
-                    }
-                    if qxb + 1 >= bx1 {
-                        cov_b &= !0b1010;
-                    }
-                    if qy < by0 {
-                        cov_b &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_b &= !0b1100;
-                    }
+                if qx + 1 >= bx1 {
+                    cov_a &= !0b1010;
+                }
+                if qy < by0 {
+                    cov_a &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov_a &= !0b1100;
+                }
+            }
+            if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                if qxb < bx0 {
+                    cov_b &= !0b0101;
+                }
+                if qxb + 1 >= bx1 {
+                    cov_b &= !0b1010;
+                }
+                if qy < by0 {
+                    cov_b &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov_b &= !0b1100;
                 }
             }
             if cov_a == 0 && cov_b == 0 {
@@ -7638,8 +7743,12 @@ impl<'a> Raster<'a> {
             }
             // Coverage needs no edge values, so the same-pixel flush runs before any vector.
             if self.batch.multi_tri
-                && ((cov_a != 0 && self.pending_has_quad(qx, qy))
-                    || (cov_b != 0 && self.pending_has_quad(qxb, qy)))
+                && match (cov_a != 0, cov_b != 0) {
+                    (true, true) => self.pending_has_quad_pair(qx, qy),
+                    (true, false) => self.pending_has_quad(qx, qy),
+                    (false, true) => self.pending_has_quad(qxb, qy),
+                    _ => false,
+                }
             {
                 self.finish_staged_vrs(tri);
                 self.flush();
@@ -7714,8 +7823,12 @@ impl<'a> Raster<'a> {
             return;
         }
         if self.batch.multi_tri
-            && ((cov_a != 0 && self.pending_has_quad(qx, qy))
-                || (cov_b != 0 && self.pending_has_quad(qxb, qy)))
+            && match (cov_a != 0, cov_b != 0) {
+                (true, true) => self.pending_has_quad_pair(qx, qy),
+                (true, false) => self.pending_has_quad(qx, qy),
+                (false, true) => self.pending_has_quad(qxb, qy),
+                _ => false,
+            }
         {
             self.flush();
         }
@@ -7779,9 +7892,9 @@ impl<'a> Raster<'a> {
         self.zless.eth = edge_thresholds(&edges);
         self.zless.inv_area = Lane4::splat_f32(tri.inv_area);
         self.zless.zc = tri_lane(tri.z);
+        self.zless.iwc = tri_lane(tri.inv_w);
         self.zless.bias = tri.depth_bias;
-        let iwc = tri_lane(tri.inv_w);
-        let needs_z = ctx.needs_depth || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
+        let needs_z = self.needs_z;
         let stride = ctx.vary_stride;
         let vary = self.vary;
         let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else { return };
@@ -7840,9 +7953,7 @@ impl<'a> Raster<'a> {
                             cov_bits,
                             w1,
                             w2,
-                            &iwc,
                             z,
-                            None,
                             src,
                         );
                     }
@@ -8712,14 +8823,24 @@ impl<'a> Raster<'a> {
                 let at0 = ((py0 - tile.y) as usize * TILE_STRIDE
                     + (px0 - tile.x) as usize)
                     & TILE_MASK;
-                let at1 = (at0 + 1) & TILE_MASK;
-                let at2 = (at0 + TILE_STRIDE) & TILE_MASK;
-                let at3 = (at2 + 1) & TILE_MASK;
+                let full = m == 0xF && at0 + TILE_STRIDE + 1 < TILE_PIXELS;
+                let (at1, at2, at3) = if full {
+                    (at0 + 1, at0 + TILE_STRIDE, at0 + TILE_STRIDE + 1)
+                } else {
+                    (
+                        (at0 + 1) & TILE_MASK,
+                        (at0 + TILE_STRIDE) & TILE_MASK,
+                        (at0 + TILE_STRIDE + 1) & TILE_MASK,
+                    )
+                };
                 if write_depth {
                     let (zl, non_finite) = sanitize_depth_lane_masked(batch.vrs_depth[q]);
                     let zs = zl.to_f32s();
                     let (z0, z1, z2, z3) = (zs[0], zs[1], zs[2], zs[3]);
-                    if m == 0xF {
+                    if full {
+                        cache.depth[at0..at0 + 2].copy_from_slice(&[z0, z1]);
+                        cache.depth[at2..at2 + 2].copy_from_slice(&[z2, z3]);
+                    } else if m == 0xF {
                         cache.depth[at0] = z0;
                         cache.depth[at1] = z1;
                         cache.depth[at2] = z2;
@@ -8778,7 +8899,10 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let px = packed[lane];
-                if m == 0xF {
+                if full {
+                    cache.color[at0..at0 + 2].copy_from_slice(&[px, px]);
+                    cache.color[at2..at2 + 2].copy_from_slice(&[px, px]);
+                } else if m == 0xF {
                     cache.color[at0] = px;
                     cache.color[at1] = px;
                     cache.color[at2] = px;
@@ -9049,18 +9173,31 @@ impl<'a> Raster<'a> {
                 let idx = ((py0 - tile.y) as usize * TILE_STRIDE
                     + (px0 - tile.x) as usize)
                     & TILE_MASK;
-                if write_depth {
-                    depth[idx] = z0;
-                    depth[(idx + 1) & TILE_MASK] = z1;
-                    depth[(idx + TILE_STRIDE) & TILE_MASK] = z2;
-                    depth[(idx + TILE_STRIDE + 1) & TILE_MASK] = z3;
-                    dirty_d |= row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
+                let rows = row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
+                if idx + TILE_STRIDE + 1 < TILE_PIXELS {
+                    let at2 = idx + TILE_STRIDE;
+                    if write_depth {
+                        depth[idx..idx + 2].copy_from_slice(&[z0, z1]);
+                        depth[at2..at2 + 2].copy_from_slice(&[z2, z3]);
+                    }
+                    color[idx..idx + 2].copy_from_slice(&[p0, p1]);
+                    color[at2..at2 + 2].copy_from_slice(&[p2, p3]);
+                } else {
+                    if write_depth {
+                        depth[idx] = z0;
+                        depth[(idx + 1) & TILE_MASK] = z1;
+                        depth[(idx + TILE_STRIDE) & TILE_MASK] = z2;
+                        depth[(idx + TILE_STRIDE + 1) & TILE_MASK] = z3;
+                    }
+                    color[idx] = p0;
+                    color[(idx + 1) & TILE_MASK] = p1;
+                    color[(idx + TILE_STRIDE) & TILE_MASK] = p2;
+                    color[(idx + TILE_STRIDE + 1) & TILE_MASK] = p3;
                 }
-                color[idx] = p0;
-                color[(idx + 1) & TILE_MASK] = p1;
-                color[(idx + TILE_STRIDE) & TILE_MASK] = p2;
-                color[(idx + TILE_STRIDE + 1) & TILE_MASK] = p3;
-                dirty_c |= row_mask(idx) | row_mask((idx + TILE_STRIDE) & TILE_MASK);
+                if write_depth {
+                    dirty_d |= rows;
+                }
+                dirty_c |= rows;
                 continue;
             }
             let row0 = (py0 - tile.y) as usize * TILE_STRIDE;
@@ -17579,6 +17716,249 @@ void main() { gl_FragColor = texture2D(u_tex, v_uv); }
                         pa.chunks_exact(4).zip(pb.chunks_exact(4)).any(|(x, y)| x[3] != y[3]),
                         "force_opaque_alpha must affect sampled alpha"
                     );
+                }
+            }
+        }
+    }
+
+    /// Packed strip and batch writes must match `sample_into` plus `pack_rgba8_quad` bit
+    /// for bit across POT sizes, wraps, odd tile rects, partial coverage, and forced alpha.
+    #[test]
+    fn sampled_opaque_packed_strip_and_batch_match_sample_into_pack() {
+        let sizes = [(1u32, 1u32), (2, 2), (4, 4), (8, 4), (4, 8), (16, 16), (32, 32)];
+        let wraps = [
+            (WrapMode::Repeat, WrapMode::Repeat),
+            (WrapMode::ClampToEdge, WrapMode::Repeat),
+            (WrapMode::Repeat, WrapMode::ClampToEdge),
+            (WrapMode::MirroredRepeat, WrapMode::Repeat),
+            (WrapMode::Repeat, WrapMode::MirroredRepeat),
+        ];
+        let coords = [0.0f32, 0.0625, 0.25, 0.5, 0.75, 0.999, 1.0, 1.25, 2.5, -0.5];
+        let mut u_buf = [Lane4::zero(); 4];
+        let mut v_buf = [Lane4::zero(); 4];
+        for q in 0..4 {
+            u_buf[q] = Lane4::from_f32s(
+                coords[(q * 3) % coords.len()],
+                coords[(q * 3 + 1) % coords.len()],
+                coords[(q * 3 + 2) % coords.len()],
+                coords[(q * 3 + 4) % coords.len()],
+            );
+            v_buf[q] = Lane4::from_f32s(
+                coords[(q * 2 + 5) % coords.len()],
+                coords[(q * 2 + 6) % coords.len()],
+                coords[(q * 2 + 7) % coords.len()],
+                coords[(q * 2 + 8) % coords.len()],
+            );
+        }
+        let tiles = [
+            Rect { x: 1, y: 3, w: 32, h: 32 },
+            Rect { x: 2, y: 2, w: 32, h: 32 },
+        ];
+        let strip_pos = [(2, 4), (26, 32)];
+        let mut checked = 0usize;
+        for &(w, h) in &sizes {
+            let tex = sampled_pot_texture(w, h, true);
+            for &(wrap_s, wrap_t) in &wraps {
+                let mut bound = BoundSamplers::new();
+                let sampler = SamplerState { wrap_s, wrap_t, ..SamplerState::default() };
+                assert!(bound.bind(0, &tex, sampler));
+                let unit = bound.fast_2d_unit(0).expect("POT linear unit");
+                let mirrored = matches!(wrap_s, WrapMode::MirroredRepeat)
+                    || matches!(wrap_t, WrapMode::MirroredRepeat);
+                let u16 = Lane16(u_buf);
+                let v16 = Lane16(v_buf);
+                for alpha_byte in [0u8, 0xFF] {
+                    for (ti, &tile) in tiles.iter().enumerate() {
+                        let (qx, qy) = strip_pos[ti];
+                        let mut probe = [[0u8; 4]; 16];
+                        let packed =
+                            unit.sample_u8_packed_4quads(&u16, &v16, 0xF, alpha_byte, &mut probe);
+                        assert_eq!(packed, !mirrored, "{w}x{h} {wrap_s:?}/{wrap_t:?}");
+                        let mut got = TileCache::default();
+                        write_sampled_quad_strip(
+                            &mut got, tile, unit, &u_buf, &v_buf, qx, qy, alpha_byte,
+                        );
+                        let mut want = TileCache::default();
+                        let active = Lane16([Lane4::all_ones(); 4]);
+                        let mut rgba = [Lane16::zero(); 4];
+                        unit.sample_into(&u16, &v16, &active, &mut rgba);
+                        let ly = (qy - tile.y) as usize;
+                        let lx = (qx - tile.x) as usize;
+                        for q in 0..4 {
+                            let [p0, p1, p2, p3] = pack_rgba8_quad(
+                                rgba[0].0[q],
+                                rgba[1].0[q],
+                                rgba[2].0[q],
+                                rgba[3].0[q],
+                            );
+                            let at = ly * TILE_STRIDE + lx + 2 * q;
+                            want.color[at] = [p0[0], p0[1], p0[2], p0[3] | alpha_byte];
+                            want.color[at + 1] = [p1[0], p1[1], p1[2], p1[3] | alpha_byte];
+                            let bot = at + TILE_STRIDE;
+                            want.color[bot] = [p2[0], p2[1], p2[2], p2[3] | alpha_byte];
+                            want.color[bot + 1] = [p3[0], p3[1], p3[2], p3[3] | alpha_byte];
+                        }
+                        assert_eq!(
+                            got.color, want.color,
+                            "strip {w}x{h} {wrap_s:?}/{wrap_t:?} alpha {alpha_byte}"
+                        );
+                        checked += 1;
+
+                        let covs = [0xFu32, 0b0101, 0b1010, 0b1110];
+                        let mut qx_buf = [0i32; 4];
+                        let mut qy_buf = [0i32; 4];
+                        let mut cov_buf = [0u32; 4];
+                        for q in 0..4 {
+                            qx_buf[q] = tile.x + 1 + 2 * q as i32;
+                            qy_buf[q] = tile.y + 1 + 2 * (q & 1) as i32;
+                            cov_buf[q] = covs[q];
+                        }
+                        for n in 1..=4usize {
+                            let mut got = TileCache::default();
+                            let rows = write_sampled_quad_batch(
+                                &mut got,
+                                tile,
+                                unit,
+                                &u_buf,
+                                &v_buf,
+                                &qx_buf,
+                                &qy_buf,
+                                &cov_buf,
+                                n,
+                                alpha_byte,
+                            );
+                            let mut want = TileCache::default();
+                            let mut want_rows = 0u32;
+                            let active = if n == 4 {
+                                Lane16([Lane4::all_ones(); 4])
+                            } else {
+                                Lane16(core::array::from_fn(|q| {
+                                    if q < n { Lane4::all_ones() } else { Lane4::zero() }
+                                }))
+                            };
+                            let mut rgba = [Lane16::zero(); 4];
+                            unit.sample_into(&u16, &v16, &active, &mut rgba);
+                            for q in 0..n {
+                                let [p0, p1, p2, p3] = pack_rgba8_quad(
+                                    rgba[0].0[q],
+                                    rgba[1].0[q],
+                                    rgba[2].0[q],
+                                    rgba[3].0[q],
+                                );
+                                let px = [
+                                    [p0[0], p0[1], p0[2], p0[3] | alpha_byte],
+                                    [p1[0], p1[1], p1[2], p1[3] | alpha_byte],
+                                    [p2[0], p2[1], p2[2], p2[3] | alpha_byte],
+                                    [p3[0], p3[1], p3[2], p3[3] | alpha_byte],
+                                ];
+                                let qx = qx_buf[q];
+                                let qy = qy_buf[q];
+                                let cov = cov_buf[q];
+                                if cov == 0xF {
+                                    let lane0 = ((qy - tile.y) as usize * TILE_STRIDE
+                                        + (qx - tile.x) as usize)
+                                        & TILE_MASK;
+                                    want.color[lane0] = px[0];
+                                    want.color[(lane0 + 1) & TILE_MASK] = px[1];
+                                    want.color[(lane0 + TILE_STRIDE) & TILE_MASK] = px[2];
+                                    want.color[(lane0 + TILE_STRIDE + 1) & TILE_MASK] = px[3];
+                                } else {
+                                    let mut m = cov;
+                                    while m != 0 {
+                                        let i = m.trailing_zeros() as usize;
+                                        m &= m - 1;
+                                        let p = qx + (i as i32 & 1);
+                                        let y = qy + (i as i32 >> 1);
+                                        let idx = ((y - tile.y) as usize * TILE_STRIDE
+                                            + (p - tile.x) as usize)
+                                            & TILE_MASK;
+                                        want.color[idx] = px[i & 3];
+                                    }
+                                }
+                                want_rows |= quad_row_mask(qy, tile.y, cov);
+                            }
+                            assert_eq!(
+                                got.color, want.color,
+                                "batch {w}x{h} {wrap_s:?}/{wrap_t:?} n {n}"
+                            );
+                            assert_eq!(
+                                rows, want_rows,
+                                "batch rows {w}x{h} {wrap_s:?}/{wrap_t:?} n {n}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+
+        let tex = sampled_pot_texture(8, 8, true);
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, SamplerState::default()));
+        let unit = bound.fast_2d_unit(0).expect("POT linear unit");
+        let huge_u = [Lane4::splat_f32(1e30); 4];
+        let huge_v = [Lane4::splat_f32(0.5); 4];
+        let tile = Rect { x: 0, y: 0, w: 32, h: 32 };
+        let mut probe = [[0u8; 4]; 16];
+        assert!(!unit.sample_u8_packed_4quads(
+            &Lane16(huge_u),
+            &Lane16(huge_v),
+            0xF,
+            0,
+            &mut probe,
+        ));
+        let mut got = TileCache::default();
+        write_sampled_quad_strip(&mut got, tile, unit, &huge_u, &huge_v, 0, 0, 0xFF);
+        let mut want = TileCache::default();
+        let mut rgba = [Lane16::zero(); 4];
+        let active = Lane16([Lane4::all_ones(); 4]);
+        unit.sample_into(&Lane16(huge_u), &Lane16(huge_v), &active, &mut rgba);
+        for q in 0..4 {
+            let [p0, p1, p2, p3] = pack_rgba8_quad(
+                rgba[0].0[q],
+                rgba[1].0[q],
+                rgba[2].0[q],
+                rgba[3].0[q],
+            );
+            let at = 2 * q;
+            want.color[at] = [p0[0], p0[1], p0[2], p0[3] | 0xFF];
+            want.color[at + 1] = [p1[0], p1[1], p1[2], p1[3] | 0xFF];
+            want.color[at + TILE_STRIDE] = [p2[0], p2[1], p2[2], p2[3] | 0xFF];
+            want.color[at + TILE_STRIDE + 1] = [p3[0], p3[1], p3[2], p3[3] | 0xFF];
+        }
+        assert_eq!(got.color, want.color, "huge UV fallback");
+    }
+
+    /// Sampled opaque renders over POT widths and odd scissor tiles must match the scalar
+    /// `sample_2d` path bit for bit under Repeat, ClampToEdge, mirrored fallback, and alpha.
+    #[test]
+    fn sampled_opaque_packed_render_matches_scalar_across_pot_sizes() {
+        let prog = program(VS_SAMPLED_UV, FS_SAMPLED_UV);
+        let sizes = [(1u32, 1u32), (2, 4), (4, 2), (8, 8), (16, 4)];
+        let wraps = [WrapMode::ClampToEdge, WrapMode::Repeat, WrapMode::MirroredRepeat];
+        let quad = [
+            varying(-1.0, -1.0, 0.0, 1.0, &[-0.25, 1.25]),
+            varying(1.0, -1.0, 0.0, 1.0, &[1.25, 1.25]),
+            varying(1.0, 1.0, 0.0, 1.0, &[1.25, -0.25]),
+            varying(-1.0, -1.0, 0.0, 1.0, &[-0.25, 1.25]),
+            varying(1.0, 1.0, 0.0, 1.0, &[1.25, -0.25]),
+            varying(-1.0, 1.0, 0.0, 1.0, &[-0.25, -0.25]),
+        ];
+        for &(w, h) in &sizes {
+            let tex = sampled_pot_texture(w, h, true);
+            for &wrap in &wraps {
+                let mut bound = BoundSamplers::new();
+                let sampler = SamplerState { wrap_s: wrap, wrap_t: wrap, ..SamplerState::default() };
+                assert!(bound.bind(0, &tex, sampler));
+                let scalar = ScalarSampler(&bound);
+                for force_alpha in [false, true] {
+                    let mut st = state(37, 29);
+                    st.force_opaque_alpha = force_alpha;
+                    st.scissor = Some(Rect { x: 1, y: 1, w: 35, h: 27 });
+                    let fast = render_sampled_opaque(&prog, &st, &quad, &bound, 37, 29);
+                    let slow = render_sampled_opaque(&prog, &st, &quad, &scalar, 37, 29);
+                    assert_identical(&fast, &slow);
                 }
             }
         }
