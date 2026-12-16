@@ -28,9 +28,10 @@ use crate::texture::{CoarseLodSampler, Fast2DUnit};
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4_extract_lane, i32x4_min,
-    i32x4_shl, i32x4_splat, i8x16_shuffle, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16,
-    u16x8_min, u16x8_shr, u32x4_le, u32x4_max, u64x2, u8x16_narrow_i16x8, v128, v128_or,
+    f32x4_convert_u32x4, i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4,
+    i32x4_extract_lane, i32x4_min, i32x4_shl, i32x4_shr, i32x4_splat, i8x16_shuffle,
+    u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_min, u16x8_shr, u32x4_le, u32x4_max,
+    u64x2, u8x16_narrow_i16x8, v128, v128_and, v128_or,
 };
 
 #[cfg(all(
@@ -2283,6 +2284,9 @@ pub struct Rasterizer {
     /// Test-only: batched `Rgba32F` target flushes that ran.
     #[cfg(test)]
     f32_fast_flushes: u64,
+    /// Test-only: direct untiled `RGBA8` target flushes that ran.
+    #[cfg(test)]
+    rgba8_target_flushes: u64,
 }
 
 impl Default for Rasterizer {
@@ -2442,6 +2446,8 @@ impl Rasterizer {
             native_evals: 0,
             #[cfg(test)]
             f32_fast_flushes: 0,
+            #[cfg(test)]
+            rgba8_target_flushes: 0,
         }
     }
 }
@@ -2613,6 +2619,7 @@ impl Rasterizer {
             self.direct_affine_quads = 0;
             self.native_evals = 0;
             self.f32_fast_flushes = 0;
+            self.rgba8_target_flushes = 0;
             self.raster_passes += 1;
         }
         // `stride` is `5 + vary_stride` for the program, so a shorter buffer stores no vertex.
@@ -2903,6 +2910,7 @@ impl Rasterizer {
             self.color_rows_loaded = raster.color_rows_loaded;
             self.solid_path_tiles = raster.solid_path_tiles;
             self.discard_full_quads = raster.discard_full_quads;
+            self.rgba8_target_flushes = raster.rgba8_target_flushes;
         }
         if truncated {
             self.last_draw_oom = true;
@@ -3570,32 +3578,113 @@ fn blend_linear_px(dst: [u8; 4], src: [f32; 4], kind: LinearBlendKind) -> [u8; 4
     [pack_u8(out[0]), pack_u8(out[1]), pack_u8(out[2]), pack_u8(out[3])]
 }
 
-/// `blend_linear_px` specialized on the blend family at compile time, so the per-pixel loop
-/// carries no runtime kind switch.
+/// One destination channel of a packed RGBA8 quad as `0.0..=255.0` float lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn blend_linear_px_kind<const KIND: u8>(dst: [u8; 4], src: [f32; 4]) -> [u8; 4] {
-    let d = [
-        div_255_scalar(dst[0] as f32),
-        div_255_scalar(dst[1] as f32),
-        div_255_scalar(dst[2] as f32),
-        div_255_scalar(dst[3] as f32),
-    ];
-    let (sr, sg, sb, sa) = (src[0], src[1], src[2], src[3]);
-    let inv = 1.0 - sa;
-    let out = if KIND == 0 {
-        [sr * sa + d[0] * inv, sg * sa + d[1] * inv, sb * sa + d[2] * inv, sa * sa + d[3] * inv]
-    } else if KIND == 1 {
-        [sr * sa + d[0] * inv, sg * sa + d[1] * inv, sb * sa + d[2] * inv, sa * 1.0 + d[3] * inv]
-    } else if KIND == 2 {
-        [sr * sa + d[0] * inv, sg * sa + d[1] * inv, sb * sa + d[2] * inv, sa * 0.0 + d[3] * 1.0]
-    } else if KIND == 3 {
-        [sr + d[0] * inv, sg + d[1] * inv, sb + d[2] * inv, sa + d[3] * inv]
+fn dst_channel(words: [u32; 4], shift: u32) -> Lane4 {
+    let v = i32x4(words[0] as i32, words[1] as i32, words[2] as i32, words[3] as i32);
+    let c = v128_and(i32x4_shr(v, shift), i32x4_splat(0xFF));
+    Lane4(f32x4_convert_u32x4(c))
+}
+
+/// One destination channel of a packed RGBA8 quad as `0.0..=255.0` float lanes.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn dst_channel(words: [u32; 4], shift: u32) -> Lane4 {
+    Lane4::from_f32s(
+        ((words[0] >> shift) & 0xFF) as f32,
+        ((words[1] >> shift) & 0xFF) as f32,
+        ((words[2] >> shift) & 0xFF) as f32,
+        ((words[3] >> shift) & 0xFF) as f32,
+    )
+}
+
+/// One RGB channel of `blend_linear_px`, specialized on the blend family at compile time.
+#[inline(always)]
+fn blend_target_channel<const KIND: u8>(src: Lane4, sa: Lane4, d: Lane4, inv: Lane4) -> Lane4 {
+    if KIND == 1 || KIND == 2 || KIND == 3 {
+        src.mul(sa).add(d.mul(inv))
     } else if KIND == 4 {
-        [sr + d[0], sg + d[1], sb + d[2], sa + d[3]]
+        src.add(d.mul(inv))
+    } else if KIND == 5 {
+        src.add(d)
     } else {
-        [sr * sa + d[0], sg * sa + d[1], sb * sa + d[2], sa * sa + d[3]]
-    };
-    pack_u8x4_scalar(out[0], out[1], out[2], out[3])
+        src.mul(sa).add(d)
+    }
+}
+
+/// The alpha channel of `blend_linear_px`, specialized on the blend family at compile time.
+#[inline(always)]
+fn blend_target_alpha<const KIND: u8>(sa: Lane4, d: Lane4, inv: Lane4) -> Lane4 {
+    if KIND == 1 {
+        sa.mul(sa).add(d.mul(inv))
+    } else if KIND == 2 {
+        sa.mul(Lane4::splat_f32(1.0)).add(d.mul(inv))
+    } else if KIND == 3 {
+        sa.mul(Lane4::zero()).add(d.mul(Lane4::splat_f32(1.0)))
+    } else if KIND == 4 {
+        sa.add(d.mul(inv))
+    } else if KIND == 5 {
+        sa.add(d)
+    } else {
+        sa.mul(sa).add(d)
+    }
+}
+
+/// One four-pixel quad of the untiled linear-RGBA8 flush as packed words, matching
+/// `blend_linear_px` bit for bit. `KIND` is `0` opaque, else the blend order plus one.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_target_quad_kind<const KIND: u8>(
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [u32; 4],
+    alpha_or: u32,
+) -> [u32; 4] {
+    if KIND == 0 {
+        return pack_rgba8_quad_or_words(sr, sg, sb, sa, alpha_or);
+    }
+    let inv = Lane4::splat_f32(1.0).sub(sa);
+    let r = blend_target_channel::<KIND>(sr, sa, div_255(dst_channel(dst, 0)), inv);
+    let mut packed = pack_u8_lanes(r);
+    let g = blend_target_channel::<KIND>(sg, sa, div_255(dst_channel(dst, 8)), inv);
+    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(g), 8));
+    let b = blend_target_channel::<KIND>(sb, sa, div_255(dst_channel(dst, 16)), inv);
+    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(b), 16));
+    let a = blend_target_alpha::<KIND>(sa, div_255(dst_channel(dst, 24)), inv);
+    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(a), 24));
+    let packed = v128_or(packed, i32x4_splat(alpha_or as i32));
+    [
+        i32x4_extract_lane::<0>(packed) as u32,
+        i32x4_extract_lane::<1>(packed) as u32,
+        i32x4_extract_lane::<2>(packed) as u32,
+        i32x4_extract_lane::<3>(packed) as u32,
+    ]
+}
+
+/// One four-pixel quad of the untiled linear-RGBA8 flush as packed words, matching
+/// `blend_linear_px` bit for bit. `KIND` is `0` opaque, else the blend order plus one.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn blend_target_quad_kind<const KIND: u8>(
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [u32; 4],
+    alpha_or: u32,
+) -> [u32; 4] {
+    if KIND == 0 {
+        return pack_rgba8_quad_or_words(sr, sg, sb, sa, alpha_or);
+    }
+    let inv = Lane4::splat_f32(1.0).sub(sa);
+    let r = blend_target_channel::<KIND>(sr, sa, div_255(dst_channel(dst, 0)), inv);
+    let g = blend_target_channel::<KIND>(sg, sa, div_255(dst_channel(dst, 8)), inv);
+    let b = blend_target_channel::<KIND>(sb, sa, div_255(dst_channel(dst, 16)), inv);
+    let a = blend_target_alpha::<KIND>(sa, div_255(dst_channel(dst, 24)), inv);
+    pack_rgba8_quad_or_words(r, g, b, a, alpha_or)
 }
 
 /// Writes one color output `i` of a fragment that already passed the tests.
@@ -5907,6 +5996,9 @@ struct Raster<'a> {
     /// Test-only: batched `Rgba32F` target flushes that ran.
     #[cfg(test)]
     f32_fast_flushes: u64,
+    /// Test-only: direct untiled `RGBA8` target flushes that ran.
+    #[cfg(test)]
+    rgba8_target_flushes: u64,
 }
 
 /// Runtime-indexed cold flush dispatch: `wasm-opt -O3` inlines every single-caller
@@ -5947,6 +6039,145 @@ fn cold_flush_f32_additive(r: &mut Raster<'_>, alive: u32, early: u32, _front: b
 
 /// `0` = opaque, `1` = additive.
 const F32_TARGET_FLUSH: [ColdFlushFn; 2] = [cold_flush_f32_opaque, cold_flush_f32_additive];
+
+type VrsF32FlushFn = for<'a, 'b> fn(&'a mut Raster<'b>);
+
+fn cold_vrs_f32_opaque(r: &mut Raster<'_>) {
+    r.flush_vrs_f32(false);
+}
+
+fn cold_vrs_f32_additive(r: &mut Raster<'_>) {
+    r.flush_vrs_f32(true);
+}
+
+/// `0` = opaque, `1` = additive.
+const VRS_F32_FLUSH: [VrsF32FlushFn; 2] = [cold_vrs_f32_opaque, cold_vrs_f32_additive];
+
+type Rgba8TargetFlushFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32) -> bool;
+
+fn target_flush_none(_r: &mut Raster<'_>, _mask: u32) -> bool {
+    false
+}
+
+/// Untiled linear-RGBA8 flush: writes each quad's surviving lanes straight into the
+/// target plane, one SIMD pack or blend per quad. Returns false when slot 0 is not a
+/// linear RGBA8 plane, so the caller keeps the general path.
+#[inline(never)]
+fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask: u32) -> bool {
+    #[cfg(test)]
+    {
+        r.rgba8_target_flushes += 1;
+    }
+    let force = r.ctx.force_opaque_alpha;
+    let alpha_or = if force { 0xFF00_0000 } else { 0 };
+    let width = r.target.width as usize;
+    let height = r.target.height as usize;
+    let batch = &*r.batch;
+    let RenderTarget { colors, .. } = &mut *r.target;
+    let Some(Some(ColorPlane::Rgba8(plane))) = colors.get_mut(0) else {
+        return false;
+    };
+    if plane.srgb {
+        return false;
+    }
+    let bytes = &mut plane.bytes;
+    for q in 0..batch.quads {
+        let ql = q & QUAD_MASK;
+        let qm = (mask >> (ql * 4)) & 0xF;
+        if qm == 0 {
+            continue;
+        }
+        let px0 = batch.qx[ql];
+        let py0 = batch.qy[ql];
+        let mut full = qm == 0xF
+            && px0 >= 0
+            && py0 >= 0
+            && (px0 as usize) + 1 < width
+            && (py0 as usize) + 1 < height;
+        let top = if full { (py0 as usize * width + px0 as usize) * 4 } else { 0 };
+        let bot = top + width * 4;
+        let mut dst = [0u32; 4];
+        if full {
+            let rows = (bytes.get(top..top + 8), bytes.get(bot..bot + 8));
+            if let (Some(top_row), Some(bot_row)) = rows {
+                if let (Ok(top_row), Ok(bot_row)) =
+                    (<&[u8; 8]>::try_from(top_row), <&[u8; 8]>::try_from(bot_row))
+                {
+                    let top_word = u64::from_le_bytes(*top_row);
+                    let bot_word = u64::from_le_bytes(*bot_row);
+                    dst = [
+                        top_word as u32,
+                        (top_word >> 32) as u32,
+                        bot_word as u32,
+                        (bot_word >> 32) as u32,
+                    ];
+                } else {
+                    full = false;
+                }
+            } else {
+                full = false;
+            }
+        }
+        if !full {
+            for li in 0..4usize {
+                let px = px0 + (li as i32 & 1);
+                let py = py0 + (li as i32 >> 1);
+                if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                    continue;
+                }
+                let base = (py as usize * width + px as usize) * 4;
+                if let Some(px_bytes) = bytes.get(base..base + 4) {
+                    if let Ok(px_bytes) = <&[u8; 4]>::try_from(px_bytes) {
+                        dst[li] = u32::from_le_bytes(*px_bytes);
+                    }
+                }
+            }
+        }
+        let sr = batch.outs[0][0].0[ql];
+        let sg = batch.outs[0][1].0[ql];
+        let sb = batch.outs[0][2].0[ql];
+        let sa = batch.outs[0][3].0[ql];
+        let out = blend_target_quad_kind::<KIND>(sr, sg, sb, sa, dst, alpha_or);
+        if full {
+            let top_out = (out[0] as u64) | ((out[1] as u64) << 32);
+            let bot_out = (out[2] as u64) | ((out[3] as u64) << 32);
+            if let Some(row) = bytes.get_mut(top..top + 8) {
+                row.copy_from_slice(&top_out.to_le_bytes());
+            }
+            if let Some(row) = bytes.get_mut(bot..bot + 8) {
+                row.copy_from_slice(&bot_out.to_le_bytes());
+            }
+            continue;
+        }
+        for li in 0..4usize {
+            if qm & (1 << li) == 0 {
+                continue;
+            }
+            let px = px0 + (li as i32 & 1);
+            let py = py0 + (li as i32 >> 1);
+            if px < 0 || py < 0 || px as usize >= width || py as usize >= height {
+                continue;
+            }
+            let base = (py as usize * width + px as usize) * 4;
+            if let Some(px_bytes) = bytes.get_mut(base..base + 4) {
+                px_bytes.copy_from_slice(&out[li].to_le_bytes());
+            }
+        }
+    }
+    true
+}
+
+/// `0` opaque, the six `LinearBlendKind` families, and `7` the general fallback.
+const RGBA8_TARGET_FLUSH: [Rgba8TargetFlushFn; 8] = [
+    flush_rgba8_target_quads::<0>,
+    flush_rgba8_target_quads::<1>,
+    flush_rgba8_target_quads::<2>,
+    flush_rgba8_target_quads::<3>,
+    flush_rgba8_target_quads::<4>,
+    flush_rgba8_target_quads::<5>,
+    flush_rgba8_target_quads::<6>,
+    target_flush_none,
+];
 
 /// `0` = VRS, `1` = depth-only native kernel.
 const EARLY_COLD_FLUSH: [ColdFlushFn; 2] = [cold_flush_vrs, cold_flush_native_depth];
@@ -6427,6 +6658,8 @@ impl<'a> Raster<'a> {
             native_evals: 0,
             #[cfg(test)]
             f32_fast_flushes: 0,
+            #[cfg(test)]
+            rgba8_target_flushes: 0,
         }
     }
 
@@ -6484,6 +6717,11 @@ impl<'a> Raster<'a> {
         // coverage loop; unlike opaque draws they must still load the destination color.
         let blend_untested = self.blend_fast != BlendFastKind::None
             && !self.ctx.state.depth.test_enabled;
+        // Float draws bypass the cache, so their opaque and additive passes share the
+        // untested walk too while no depth test is active.
+        let f32_untested = self.f32_flush_kind != 0 && !self.ctx.state.depth.test_enabled;
+        #[cfg(test)]
+        let f32_untested = f32_untested && !self.force_vrs_generic;
         // Opaque depth-tested MRT draws without a cache still share the SIMD early-Z walk,
         // testing against the target depth plane and letting `flush_mrt` batch the writes.
         let mrt_opaque_zless = self.ctx.color_outputs > 1
@@ -6622,7 +6860,7 @@ impl<'a> Raster<'a> {
         } else if self.opaque_const {
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
-        } else if opaque_untested || blend_untested {
+        } else if opaque_untested || blend_untested || f32_untested {
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else { continue };
                 self.tile_tri_opaque_untested(tri, tile);
@@ -11051,7 +11289,7 @@ impl<'a> Raster<'a> {
         let track = write_depth && self.hiz_track;
         if self.cache.is_none() {
             if self.f32_flush_kind != 0 {
-                self.flush_vrs_f32(self.f32_flush_kind == 2);
+                VRS_F32_FLUSH[usize::from(self.f32_flush_kind == 2)](self);
             }
             return;
         }
@@ -11905,153 +12143,6 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// Untiled single-output fast-blend flush: no depth, stencil, discard, or `gl_FragDepth`
-    /// work, so the blend kind and RGBA8 plane are resolved once per batch instead of per
-    /// pixel. Returns false when the target plane needs the general path. Only the two hot
-    /// additive kinds get const-specialized copies; the rest share one runtime-kind loop.
-    #[inline(never)]
-    fn flush_single_untiled_blend(
-        &mut self,
-        alive_bits: u32,
-        early: u32,
-        kind: LinearBlendKind,
-    ) -> bool {
-        match kind {
-            LinearBlendKind::SrcAlpha => {
-                self.flush_single_untiled_blend_kind::<0>(alive_bits, early)
-            }
-            LinearBlendKind::SrcAlphaOne => {
-                self.flush_single_untiled_blend_kind::<5>(alive_bits, early)
-            }
-            _ => self.flush_single_untiled_blend_other(alive_bits, early, kind),
-        }
-    }
-
-    /// Rare untiled blend kinds: one shared runtime-kind loop, never monomorphized.
-    #[inline(never)]
-    fn flush_single_untiled_blend_other(
-        &mut self,
-        alive_bits: u32,
-        early: u32,
-        kind: LinearBlendKind,
-    ) -> bool {
-        let ctx = self.ctx;
-        let force = ctx.force_opaque_alpha;
-        let Some(att) = ctx.state.draw_buffers[0] else { return false };
-        let width = self.target.width as usize;
-        let Some(Some(ColorPlane::Rgba8(plane))) = self.target.colors.get_mut(att) else {
-            return false;
-        };
-        if plane.srgb {
-            return false;
-        }
-        let bytes = &mut plane.bytes;
-        let batch = &*self.batch;
-        let mask_all = alive_bits & early;
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let qm = (mask_all >> (ql * 4)) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let row_r = batch.outs[0][0].0[ql];
-            let row_g = batch.outs[0][1].0[ql];
-            let row_b = batch.outs[0][2].0[ql];
-            let row_a = batch.outs[0][3].0[ql];
-            macro_rules! lane_px {
-                ($li:expr) => {{
-                    let li = $li;
-                    if qm & (1 << li) != 0 {
-                        let px = px0 + (li as i32 & 1);
-                        let py = py0 + (li as i32 >> 1);
-                        let base = (py as usize * width + px as usize) * 4;
-                        if let Some(dst) = bytes.get_mut(base..base + 4) {
-                            let cur = [dst[0], dst[1], dst[2], dst[3]];
-                            let src = [
-                                lane_of(row_r, li),
-                                lane_of(row_g, li),
-                                lane_of(row_b, li),
-                                lane_of(row_a, li),
-                            ];
-                            let out = blend_linear_px(cur, src, kind);
-                            let out = force_alpha_packed(out, force);
-                            dst.copy_from_slice(&out);
-                        }
-                    }
-                }};
-            }
-            lane_px!(0usize);
-            lane_px!(1usize);
-            lane_px!(2usize);
-            lane_px!(3usize);
-        }
-        true
-    }
-
-    /// One specialized linear-blend flush; `KIND` selects the formula with no runtime switch.
-    #[inline(never)]
-    fn flush_single_untiled_blend_kind<const KIND: u8>(
-        &mut self,
-        alive_bits: u32,
-        early: u32,
-    ) -> bool {
-        let ctx = self.ctx;
-        let force = ctx.force_opaque_alpha;
-        let Some(att) = ctx.state.draw_buffers[0] else { return false };
-        let width = self.target.width as usize;
-        let Some(Some(ColorPlane::Rgba8(plane))) = self.target.colors.get_mut(att) else {
-            return false;
-        };
-        if plane.srgb {
-            return false;
-        }
-        let bytes = &mut plane.bytes;
-        let batch = &*self.batch;
-        let mask_all = alive_bits & early;
-        for q in 0..batch.quads {
-            let ql = q & QUAD_MASK;
-            let qm = (mask_all >> (ql * 4)) & 0xF;
-            if qm == 0 {
-                continue;
-            }
-            let px0 = batch.qx[ql];
-            let py0 = batch.qy[ql];
-            let row_r = batch.outs[0][0].0[ql];
-            let row_g = batch.outs[0][1].0[ql];
-            let row_b = batch.outs[0][2].0[ql];
-            let row_a = batch.outs[0][3].0[ql];
-            macro_rules! lane_px {
-                ($li:expr) => {{
-                    let li = $li;
-                    if qm & (1 << li) != 0 {
-                        let px = px0 + (li as i32 & 1);
-                        let py = py0 + (li as i32 >> 1);
-                        let base = (py as usize * width + px as usize) * 4;
-                        if let Some(dst) = bytes.get_mut(base..base + 4) {
-                            let cur = [dst[0], dst[1], dst[2], dst[3]];
-                            let src = [
-                                lane_of(row_r, li),
-                                lane_of(row_g, li),
-                                lane_of(row_b, li),
-                                lane_of(row_a, li),
-                            ];
-                            let out = blend_linear_px_kind::<KIND>(cur, src);
-                            let out = force_alpha_packed(out, force);
-                            dst.copy_from_slice(&out);
-                        }
-                    }
-                }};
-            }
-            lane_px!(0usize);
-            lane_px!(1usize);
-            lane_px!(2usize);
-            lane_px!(3usize);
-        }
-        true
-    }
-
     /// General single-output path: unpacks one output per quad, never the full MRT array.
     #[inline(never)]
     fn flush_single(&mut self, alive_bits: u32, early: u32, front: bool) {
@@ -12062,15 +12153,26 @@ impl<'a> Raster<'a> {
             && ctx.state.draw_buffers[0] == Some(0)
             && !ctx.state.stencil.enabled
             && !ctx.state.depth.test_enabled
-            && !ctx.uses_discard
             && !ctx.frag_depth
-            && ctx.state.blend.enabled
             && ctx.state.color_mask == [true; 4]
         {
-            if let Some(kind) = linear_blend_kind(&ctx.state.blend) {
-                if self.flush_single_untiled_blend(alive_bits, early, kind) {
-                    return;
+            let code = if !ctx.state.blend.enabled {
+                0u8
+            } else if let Some(kind) = linear_blend_kind(&ctx.state.blend) {
+                match kind {
+                    LinearBlendKind::SrcAlpha => 1,
+                    LinearBlendKind::AlphaOne => 2,
+                    LinearBlendKind::KeepAlpha => 3,
+                    LinearBlendKind::Premult => 4,
+                    LinearBlendKind::OneOne => 5,
+                    LinearBlendKind::SrcAlphaOne => 6,
                 }
+            } else {
+                7
+            };
+            let mask = if ctx.uses_discard { alive_bits } else { alive_bits & early };
+            if mask != 0 && RGBA8_TARGET_FLUSH[usize::from(code & 7)](self, mask) {
+                return;
             }
         }
         let tile = *self.tile;
@@ -13848,6 +13950,115 @@ void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
         assert_eq!(pack_rgba8_quad(mixed, mixed, mixed, mixed), want);
     }
 
+    /// The untiled linear-RGBA8 quad blend must match the scalar `blend_linear_px`
+    /// reference bit for bit for every blend family, edge alpha, and forced alpha.
+    #[test]
+    fn rgba8_target_quad_blend_matches_scalar_reference() {
+        fn quad<const KIND: u8>(
+            src: [[f32; 4]; 4],
+            dst: [[u8; 4]; 4],
+            force: bool,
+        ) -> [[u8; 4]; 4] {
+            let sr = Lane4::from_f32s(src[0][0], src[1][0], src[2][0], src[3][0]);
+            let sg = Lane4::from_f32s(src[0][1], src[1][1], src[2][1], src[3][1]);
+            let sb = Lane4::from_f32s(src[0][2], src[1][2], src[2][2], src[3][2]);
+            let sa = Lane4::from_f32s(src[0][3], src[1][3], src[2][3], src[3][3]);
+            let alpha_or = if force { 0xFF00_0000 } else { 0 };
+            let words = [
+                u32::from_le_bytes(dst[0]),
+                u32::from_le_bytes(dst[1]),
+                u32::from_le_bytes(dst[2]),
+                u32::from_le_bytes(dst[3]),
+            ];
+            blend_target_quad_kind::<KIND>(sr, sg, sb, sa, words, alpha_or)
+                .map(|w| w.to_le_bytes())
+        }
+        let kinds = [
+            (0u8, None),
+            (1, Some(LinearBlendKind::SrcAlpha)),
+            (2, Some(LinearBlendKind::AlphaOne)),
+            (3, Some(LinearBlendKind::KeepAlpha)),
+            (4, Some(LinearBlendKind::Premult)),
+            (5, Some(LinearBlendKind::OneOne)),
+            (6, Some(LinearBlendKind::SrcAlphaOne)),
+        ];
+        let dst_sets = [
+            [[0, 0, 0, 0], [1, 2, 3, 4], [127, 128, 129, 130], [255, 254, 253, 252]],
+            [[13, 38, 64, 255], [143, 46, 41, 194], [84, 125, 46, 161], [80, 188, 141, 156]],
+        ];
+        let color_sets = [
+            [
+                [0.0, 0.5, 1.0, 0.0],
+                [0.8, 0.1, 0.2, 0.5],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.3, 0.6, 0.9, 1.0 / 255.0],
+            ],
+            [
+                [0.25, 0.75, 0.125, 0.5],
+                [0.9, 0.2, 0.4, 0.25],
+                [0.1, 0.9, 0.8, 0.75],
+                [0.5, 0.5, 0.5, 0.0],
+            ],
+            [
+                [1.5, -0.2, 0.25, 0.75],
+                [f32::NAN, 0.5, 0.5, 0.5],
+                [f32::INFINITY, 0.25, 0.5, 0.5],
+                [-1.0, 2.0, 0.5, 1.5],
+            ],
+            [
+                [0.2, 0.4, 0.6, 0.8],
+                [0.8, 0.6, 0.4, 0.2],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 0.5],
+            ],
+        ];
+        for (code, kind) in kinds {
+            for force in [false, true] {
+                for src in color_sets {
+                    for dst in dst_sets {
+                        let got = match code {
+                            0 => quad::<0>(src, dst, force),
+                            1 => quad::<1>(src, dst, force),
+                            2 => quad::<2>(src, dst, force),
+                            3 => quad::<3>(src, dst, force),
+                            4 => quad::<4>(src, dst, force),
+                            5 => quad::<5>(src, dst, force),
+                            _ => quad::<6>(src, dst, force),
+                        };
+                        for i in 0..4 {
+                            let want = match kind {
+                                Some(kind) => force_alpha_packed(
+                                    blend_linear_px(dst[i], src[i], kind),
+                                    force,
+                                ),
+                                None => force_alpha_packed(pack_u8x4(src[i]), force),
+                            };
+                            assert_eq!(
+                                got[i], want,
+                                "code={code} force={force} lane {i} src={:?} dst={:?}",
+                                src[i], dst[i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for b in 0..=255u8 {
+            let dst = [
+                [b, b.wrapping_mul(3), b.wrapping_mul(7), b],
+                [255 - b, b.wrapping_mul(5), b.wrapping_mul(11), 255 - b],
+                [b, 255 - b, b, 255 - b],
+                [b.wrapping_mul(13), b.wrapping_mul(17), b.wrapping_mul(19), b],
+            ];
+            let src = [[0.8, 0.1, 0.2, 0.5]; 4];
+            let got = quad::<1>(src, dst, false);
+            for i in 0..4 {
+                let want = blend_linear_px(dst[i], src[i], LinearBlendKind::SrcAlpha);
+                assert_eq!(got[i], want, "byte {b} lane {i}");
+            }
+        }
+    }
+
     /// Negative control for the sanitize the bounded trunc depends on: with `+relaxed-simd`
     /// the lane must already be a finite `0..=1` value, because `relaxed_trunc` is
     /// implementation-defined for NaN and out-of-range inputs.
@@ -14668,6 +14879,94 @@ void main() {
             PointShader::Const([0.0, 1.0, 0.0, 0.0]),
         );
         assert_same_target(&actual, &expected, "forced alpha with depth");
+    }
+
+    /// The untiled linear-RGBA8 point flush (discarded alpha-blended sprites and opaque
+    /// sprites, partial edge quads, forced alpha) matches the generic per-pixel path.
+    #[test]
+    fn rgba8_target_point_flush_matches_generic_path() {
+        const FS_DISCARD: &str = r#"precision highp float;
+varying vec4 v_color;
+void main() {
+    vec2 p = gl_PointCoord - vec2(0.5, 0.5);
+    float r = length(p);
+    if (r > 0.47) discard;
+    float a = (1.0 - r * 2.0) * 0.85;
+    gl_FragColor = vec4(v_color.rgb * (0.6 + 0.4 * (1.0 - r * 2.0)), a);
+}"#;
+        let disc_prog = program(VS_VARY, FS_DISCARD);
+        let opaque_prog = program(
+            VS_VARY,
+            "precision highp float;\nvarying vec4 v_color;\n\
+             void main() { gl_FragColor = v_color; }",
+        );
+        let (w, h) = (37u32, 29u32);
+        let mut verts = Vec::new();
+        for (i, (x, y, size)) in [
+            (-0.9f32, 0.85f32, 9.0f32),
+            (0.0, 0.0, 13.5),
+            (0.55, -0.35, 7.0),
+            (-0.1, 0.4, 5.5),
+            (0.95, -0.9, 11.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let c = [(i as f32 * 0.2).fract(), 0.45, 0.85, 0.4 + i as f32 * 0.1];
+            let mut v = varying(*x, *y, 0.0, 1.0, &c);
+            v.point_size = *size;
+            verts.push(v);
+        }
+        let cases: [(&str, &CompiledProgram, Option<BlendState>, bool); 6] = [
+            ("discard src-alpha", &disc_prog, Some(src_alpha_blend(false)), false),
+            ("discard src-alpha force", &disc_prog, Some(src_alpha_blend(false)), true),
+            ("discard premult", &disc_prog, Some(premult_blend()), false),
+            ("discard add", &disc_prog, Some(one_one_blend()), false),
+            ("opaque", &opaque_prog, None, false),
+            ("opaque force", &opaque_prog, None, true),
+        ];
+        for (label, prog, blend, force) in cases {
+            let mut st = state(w, h);
+            if let Some(blend) = blend {
+                st.blend = blend;
+            }
+            st.force_opaque_alpha = force;
+            let setup = |t: &mut RenderTarget| {
+                t.clear_color([0.2, 0.55, 0.9, 0.7], [true; 4], None);
+            };
+            let mut fast = target(w, h);
+            setup(&mut fast);
+            let mut generic = target(w, h);
+            setup(&mut generic);
+            let mut raster = Rasterizer::new();
+            let mut vm = ShaderVm::new();
+            raster.draw_primitives(
+                PrimitiveMode::Points,
+                &verts,
+                prog,
+                &[],
+                &NullSampler,
+                &st,
+                &mut fast,
+                &mut vm,
+            );
+            assert!(raster.rgba8_target_flushes > 0, "{label}: fast flush must run");
+            let mut raster = Rasterizer::new();
+            let generic_st = generic_state(st);
+            let mut vm = ShaderVm::new();
+            raster.draw_primitives(
+                PrimitiveMode::Points,
+                &verts,
+                prog,
+                &[],
+                &NullSampler,
+                &generic_st,
+                &mut generic,
+                &mut vm,
+            );
+            assert_eq!(raster.rgba8_target_flushes, 0, "{label}: generic path must not flush");
+            assert_identical(&fast, &generic);
+        }
     }
 
     /// Many small points share one batch, while overlapping depth-tested sprites flush first
@@ -18345,6 +18644,90 @@ void main() { gl_FragColor = vec4(v_color.rgb * v_color.rgb, 1.0); }
                 draw_f32_target(&mut reference, &prog, &generic, &verts, false, true);
                 let label = format!("force={force} write_mask={write_mask}");
                 assert_same_f32_target(&fast, &reference, &label);
+            }
+        }
+    }
+
+    /// Untested float draws (opaque and additive, overlapping triangles) take the strip
+    /// walk and stay bit-identical to the generic path in draw order, with and without VRS.
+    #[test]
+    fn rgba32f_untested_overlapping_additive_matches_generic() {
+        let prog = program(VS_VARY, FS_SMOOTH);
+        let (w, h) = (37u32, 29u32);
+        let make = || {
+            let mut t =
+                RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
+                    .expect("f32 target");
+            if let Some(ColorPlane::Rgba32F(v)) = t.colors[0].as_mut() {
+                for (i, x) in v.iter_mut().enumerate() {
+                    *x = ((i % 17) as f32 - 5.0) * 0.125;
+                }
+            }
+            t
+        };
+        let tris: [[(f32, f32, [f32; 4]); 3]; 3] = [
+            [
+                (-1.0, -1.0, [0.5, 0.25, 0.75, 1.0]),
+                (0.8, -0.4, [0.2, 0.6, 0.3, 1.0]),
+                (-0.2, 1.0, [0.4, 0.4, 0.8, 1.0]),
+            ],
+            [
+                (-0.8, 0.9, [0.6, 0.2, 0.1, 1.0]),
+                (0.9, 0.5, [0.1, 0.8, 0.4, 1.0]),
+                (0.3, -0.9, [0.7, 0.3, 0.6, 1.0]),
+            ],
+            [
+                (-0.9, -0.6, [0.3, 0.9, 0.2, 1.0]),
+                (0.7, 0.8, [0.8, 0.5, 0.1, 1.0]),
+                (0.6, -0.8, [0.2, 0.2, 0.9, 1.0]),
+            ],
+        ];
+        let mut verts = Vec::new();
+        for tri in tris {
+            for (x, y, c) in tri {
+                verts.push(varying(x, y, 0.0, 1.0, &c));
+            }
+        }
+        for (label, blend) in [("additive", one_one_blend()), ("opaque", BlendState::default())] {
+            let mut st = state(w, h);
+            st.blend = blend;
+            for vrs in [false, true] {
+                let mut fast = make();
+                let mut raster = Rasterizer::new();
+                raster.set_vrs_2x2(vrs);
+                let mut vm = ShaderVm::new();
+                raster.draw_primitives(
+                    PrimitiveMode::Triangles,
+                    &verts,
+                    &prog,
+                    &[],
+                    &NullSampler,
+                    &st,
+                    &mut fast,
+                    &mut vm,
+                );
+                assert!(raster.f32_fast_flushes > 0, "{label} vrs={vrs}: fast float flush");
+                let mut reference = make();
+                let mut ref_raster = Rasterizer::new();
+                ref_raster.set_vrs_2x2(vrs);
+                let ref_st = if vrs {
+                    ref_raster.force_vrs_generic = true;
+                    st
+                } else {
+                    generic_state(st)
+                };
+                let mut ref_vm = ShaderVm::new();
+                ref_raster.draw_primitives(
+                    PrimitiveMode::Triangles,
+                    &verts,
+                    &prog,
+                    &[],
+                    &NullSampler,
+                    &ref_st,
+                    &mut reference,
+                    &mut ref_vm,
+                );
+                assert_same_f32_target(&fast, &reference, &format!("{label} vrs={vrs}"));
             }
         }
     }
