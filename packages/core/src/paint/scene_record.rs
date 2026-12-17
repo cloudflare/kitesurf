@@ -2300,9 +2300,9 @@ fn flush_chunk(out: &mut Vec<u8>, chunk: &[u8]) {
 
 // Counts consecutive pixels equal to `prev_u32` after the caller matched the first one.
 // The SIMD path checks 64-byte blocks in 16-byte chunks and stops at the first mismatch.
-// Returns the slice after the stopping pixel and that pixel's value when it was loaded.
+// Returns `matched << 1 | has_mismatch`, the slice after the stopping pixel, and its value.
 #[inline(always)]
-fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], Option<u32>) {
+fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], u32) {
     let mut matched = 1usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -2318,7 +2318,7 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], Option<u32>) {
                     let k = (mask.trailing_ones() as usize) & 3;
                     matched += base + k;
                     let value = u32::from_le_bytes(px[(base + k) & 15]);
-                    return (matched, &rem[(base + k + 1) * 4..], Some(value));
+                    return ((matched << 1) | 1, &rem[(base + k + 1) * 4..], value);
                 }
             }
             matched += 16;
@@ -2342,12 +2342,12 @@ fn qoi_run_scan(mut rem: &[u8], prev_u32: u32) -> (usize, &[u8], Option<u32>) {
     while let Some((px, tail)) = rem.split_first_chunk::<4>() {
         let value = u32::from_le_bytes(*px);
         if value != prev_u32 {
-            return (matched, tail, Some(value));
+            return ((matched << 1) | 1, tail, value);
         }
         matched += 1;
         rem = tail;
     }
-    (matched, rem, None)
+    (matched << 1, rem, 0)
 }
 
 #[inline(always)]
@@ -2394,7 +2394,8 @@ fn encode_qoi_pixel(
             let dg2 = dg.wrapping_add(2);
             let db2 = db.wrapping_add(2);
             if (dr2 | dg2 | db2) < 4 {
-                buf[at] = QOI_OP_DIFF | (dr2 << 4) | (dg2 << 2) | db2;
+                // Each field fits in 2 bits, so addition packs the same byte as OR.
+                buf[at] = QOI_OP_DIFF + (dr2 << 4) + (dg2 << 2) + db2;
                 fill = at + 1;
             } else {
                 let vg = dg.wrapping_add(32);
@@ -2469,9 +2470,9 @@ pub(crate) fn encode_qoi_rgba_into(
     let mut current = u32::from_le_bytes(*px);
     loop {
         if current == prev_u32 {
-            let (n, next, mismatch) = qoi_run_scan(rest, prev_u32);
+            let (n, next, value) = qoi_run_scan(rest, prev_u32);
             rest = next;
-            let mut rem = n;
+            let mut rem = n >> 1;
             while rem >= max_run {
                 if fill >= QOI_CHUNK_BYTES {
                     if let Some(slice) = buf.get(..fill) {
@@ -2498,7 +2499,9 @@ pub(crate) fn encode_qoi_rgba_into(
                 }
                 fill += 1;
             }
-            let Some(value) = mismatch else { break };
+            if n & 1 == 0 {
+                break;
+            }
             current = value;
         }
         let Some(next_fill) =
