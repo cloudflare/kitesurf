@@ -114,15 +114,30 @@ fn link_program_caches_the_fast_kernel() {
             && discard_kernel.is_some_and(|k| k.uses_discard()),
         "cached discard kernel: {discard_kernel:?}"
     );
-    // Negative control: a gl_FragCoord discard body stays on the VM.
+    // gl_FragCoord.xy + discard now lowers onto the native micro-tape (deferred lighting).
     const FS_BUILTIN_DISCARD: &str = r#"
         precision highp float;
         void main() { if (gl_FragCoord.x < 0.5) discard; gl_FragColor = vec4(1.0); }
         "#;
     let builtin_discard = link(&mut ctx, VS_TEX, FS_BUILTIN_DISCARD);
+    let builtin_kernel = ctx
+        .programs
+        .get(&builtin_discard)
+        .and_then(|p| p.fast_kernel.as_deref().copied());
+    assert!(
+        matches!(builtin_kernel, Some(NativeFragKernel::Micro(_)))
+            && builtin_kernel.is_some_and(|k| k.uses_discard() && k.needs_aux()),
+        "cached builtin discard kernel: {builtin_kernel:?}"
+    );
+    // Negative control: gl_FragCoord.z discard stays on the VM.
+    const FS_Z_DISCARD: &str = r#"
+        precision highp float;
+        void main() { if (gl_FragCoord.z < 0.5) discard; gl_FragColor = vec4(1.0); }
+        "#;
+    let z_discard = link(&mut ctx, VS_TEX, FS_Z_DISCARD);
     assert_eq!(
         ctx.programs
-            .get(&builtin_discard)
+            .get(&z_discard)
             .and_then(|p| p.fast_kernel.as_deref().copied()),
         None
     );

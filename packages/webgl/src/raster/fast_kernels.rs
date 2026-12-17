@@ -221,19 +221,50 @@ impl NativeFragKernel {
         discard_mask: &mut u16,
         tape_regs: &mut [Lane16; 32],
     ) -> bool {
+        self.eval_color_discard_ctx(
+            inputs,
+            uniforms,
+            samplers,
+            active,
+            outs,
+            discard_mask,
+            tape_regs,
+            None,
+        )
+    }
+
+    /// Discard evaluation with fragment builtins and derivative scale, matching the VM's
+    /// `gl_FragCoord.xy` inputs bit for bit.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn eval_color_discard_ctx(
+        &self,
+        inputs: &[Lane16],
+        uniforms: &[f32],
+        samplers: &dyn TextureSampler,
+        active: Lane16,
+        outs: &mut [[Lane16; 4]],
+        discard_mask: &mut u16,
+        tape_regs: &mut [Lane16; 32],
+        aux: Option<&TapeAux<'_>>,
+    ) -> bool {
         *discard_mask = 0;
         match self {
-            Self::Micro(tape) => eval_tape_owned(
-                tape,
-                inputs,
-                uniforms,
-                samplers,
-                active,
-                outs,
-                Some(discard_mask),
-                tape_regs,
-                None,
-            ),
+            Self::Micro(tape) => {
+                if aux.is_none() && tape.uses_aux() {
+                    return false;
+                }
+                eval_tape_owned(
+                    tape,
+                    inputs,
+                    uniforms,
+                    samplers,
+                    active,
+                    outs,
+                    Some(discard_mask),
+                    tape_regs,
+                    aux,
+                )
+            }
             _ => self.eval_color(inputs, uniforms, samplers, active, outs, tape_regs),
         }
     }
@@ -263,8 +294,8 @@ const MAX_TAPE_OPS: usize = 122;
 const MAX_TAPE_SAMPLES: u8 = 24;
 /// Largest window of literal constants a tape can address.
 const MAX_TAPE_CONSTS: usize = 16;
-/// Most outlined ops an unfused tape that needs the 32-temp dispatch may carry before the VM
-/// is faster; keeps heavy vector shaders like MSDF UI on `fast_op::run`.
+/// Most outlined ops an unfused ALU tape may carry before the VM's packed path is faster;
+/// keeps heavy vector shaders like MSDF UI on `fast_op::run`. Sample tapes are exempt.
 const MAX_WIDE_UNFUSED_OPS: usize = 48;
 /// Live setup ops are rejected once they reach this share of body ops (1/5) on a body of at
 /// least `MIN_SETUP_BODY_OPS` ops and at least `MIN_LIVE_SETUP_OPS` ops; the VM runs setup
@@ -359,6 +390,12 @@ const EXT_VDIVS: u8 = 30;
 const EXT_VSTEPS: u8 = 31;
 const EXT_VSTEPR: u8 = 32;
 const EXT_VDIVR: u8 = 33;
+const EXT_REFLECT3: u8 = 34;
+const EXT_SINCOS: u8 = 35;
+const EXT_SAMPLE2D_LOD: u8 = 36;
+const EXT_SAMPLE_CUBE: u8 = 37;
+const EXT_SAMPLE_CUBE_LOD: u8 = 38;
+const EXT_SAMPLE2D_SHADOW: u8 = 39;
 
 /// Fused micro-op kinds that reuse a base opcode with bit 7 set. Each keeps the operands
 /// needed to reproduce the unfused pair or triple bit for bit.

@@ -39,6 +39,17 @@ pub(super) struct RawOp {
     pub(super) imm: u8,
 }
 
+/// Raw-op kinds encoded as `K_EXT` micro-ops with a discriminator in `c`.
+const R_REFLECT3: u8 = 0x40;
+const R_SINCOS: u8 = 0x41;
+const R_SAMPLE2D_LOD: u8 = 0x42;
+const R_SAMPLE_CUBE: u8 = 0x43;
+const R_SAMPLE_CUBE_LOD: u8 = 0x44;
+const R_SAMPLE2D_SHADOW: u8 = 0x45;
+
+/// Pre-fusion raw-op budget: fusions shrink the stream before the tape cap is checked.
+const MAX_RAW_TAPE_OPS: usize = MAX_TAPE_OPS * 2;
+
 impl RawOp {
     #[inline(always)]
     pub(super) fn kind(&self) -> u8 {
@@ -98,7 +109,7 @@ fn emit_op(
         Some(out)
     };
     let (av, bv, cv) = (take(a, ol[0])?, take(b, ol[1])?, take(c, ol[2])?);
-    if raw.len() >= MAX_TAPE_OPS {
+    if raw.len() >= MAX_RAW_TAPE_OPS {
         return None;
     }
     for k in 0..lanes as u16 {
@@ -140,6 +151,10 @@ fn operand_lanes(kind: u8, width: u8) -> [u8; 4] {
         K_NORM3_BIN => [3, 3, 0, 0],
         K_DOT3_MAX => [3, 3, 1, 0],
         K_EXT => [width, 1, 0, 0],
+        R_REFLECT3 => [3, 3, 0, 0],
+        R_SINCOS => [1, 0, 0, 0],
+        R_SAMPLE2D_LOD | R_SAMPLE_CUBE | R_SAMPLE2D_SHADOW => [3, 0, 0, 0],
+        R_SAMPLE_CUBE_LOD => [4, 0, 0, 0],
         K_VMUL_ADD | K_VMUL_SUB | K_VMUL_MUL | K_VMUL_SUBR => [width, 1, 1, 0],
         K_SUB_DIV_CLAMP => [1, 1, 1, 0],
         K_LEN2 => [1, 1, 0, 0],
@@ -409,6 +424,7 @@ fn enc_run(
     inputs: &mut u8,
     uniforms: &mut u8,
     used: &mut u32,
+    gather: &mut u32,
     tape: &mut MicroTape,
     op_len: &mut usize,
 ) -> Option<u8> {
@@ -444,7 +460,9 @@ fn enc_run(
         return Some(encoded);
     }
     let dst = alloc_run(*used, lanes)?;
-    *used |= run_mask(dst, lanes);
+    let mask = run_mask(dst, lanes);
+    *used |= mask;
+    *gather |= mask;
     for (k, &v) in vals.iter().enumerate().take(lanes as usize) {
         let src = enc_scalar(v, map, hoist, inputs, uniforms)?;
         push_op(tape, op_len, MicroOp::new(K_MOV, dst + k as u8, src, 0, 0))?;
@@ -465,7 +483,7 @@ fn reg_live_after(raw: &[RawOp], out_vals: &[RVal; 4], start: usize, reg: u16) -
         if reads[..n].contains(&reg) {
             return true;
         }
-        if reg >= op.dst() && reg < op.dst() + u16::from(op.lanes) {
+        if op_writes(op, reg) {
             return false;
         }
     }
@@ -945,9 +963,21 @@ fn fuse_vmul_pair(
     })
 }
 
+/// Second destination register of a `SinCos` op, stored in its unused `d[0]` slot.
+fn op_dst2(op: &RawOp) -> Option<u16> {
+    if op.kind() != R_SINCOS {
+        return None;
+    }
+    match op.d[0] {
+        RVal::Temp(r) => Some(r),
+        _ => None,
+    }
+}
+
 /// True when a raw op writes `reg`.
 fn op_writes(op: &RawOp, reg: u16) -> bool {
-    reg >= op.dst() && reg < op.dst() + u16::from(op.lanes)
+    (reg >= op.dst() && reg < op.dst() + u16::from(op.lanes))
+        || op_dst2(op).is_some_and(|d| d == reg)
 }
 
 /// Index of the last op before `before` that writes `reg`.
@@ -1234,6 +1264,13 @@ fn mark_dead_reads(raw: &[RawOp], num_regs: usize, out_vals: &[RVal; 4]) -> Vec<
                 }
             }
         }
+        if let Some(dst2) = op_dst2(op) {
+            if !reads[..n].contains(&dst2) {
+                if let Some(slot) = next.get_mut(dst2 as usize) {
+                    *slot = usize::MAX;
+                }
+            }
+        }
     }
     dead
 }
@@ -1309,6 +1346,7 @@ fn encode_tape_ops(
     num_regs: usize,
     out_vals: [RVal; 4],
     hoist: &Hoist,
+    samples: u8,
     tape: &mut MicroTape,
     op_len: &mut usize,
     used: &mut u32,
@@ -1321,6 +1359,7 @@ fn encode_tape_ops(
     let mut delta_count = 0usize;
     for (i, op) in raw.iter().enumerate() {
         let lanes = operand_lanes(op.kind(), op.width);
+        let mut gather = 0u32;
         let high_load = if op.kind() == K_LOAD {
             match op.a()[0] {
                 RVal::Uniform(idx) if idx >= 64 => Some((idx, op.width)),
@@ -1350,6 +1389,7 @@ fn encode_tape_ops(
                 &mut inputs,
                 &mut uniforms,
                 used,
+                &mut gather,
                 tape,
                 op_len,
             )?
@@ -1362,6 +1402,7 @@ fn encode_tape_ops(
             &mut inputs,
             &mut uniforms,
             used,
+            &mut gather,
             tape,
             op_len,
         )?;
@@ -1373,6 +1414,7 @@ fn encode_tape_ops(
             &mut inputs,
             &mut uniforms,
             used,
+            &mut gather,
             tape,
             op_len,
         )?;
@@ -1396,6 +1438,8 @@ fn encode_tape_ops(
             tape.uv_ops[uv_count] = un | (vn << 4);
             uv_count += 1;
         }
+        let dst2 = op_dst2(op);
+        let alloc_lanes = if dst2.is_some() { 2 } else { op.lanes };
         let base = if op.kind() == K_SAMPLE2D_MADD {
             let acc = run_is_contiguous(&op.d, lanes[3], &map)?;
             if acc >= 64 {
@@ -1403,11 +1447,18 @@ fn encode_tape_ops(
             }
             acc
         } else {
-            alloc_run(*used, op.lanes)?
+            alloc_run(*used, alloc_lanes)?
         };
         // Allocate before releasing, so a source never shares a run with its own result.
         for k in 0..op.lanes as u16 {
             if let Some(slot) = map.get_mut(op.dst() as usize + k as usize) {
+                if *slot != u8::MAX {
+                    *used &= !(1u32 << *slot);
+                }
+            }
+        }
+        if let Some(dst2) = dst2 {
+            if let Some(slot) = map.get_mut(dst2 as usize) {
                 if *slot != u8::MAX {
                     *used &= !(1u32 << *slot);
                 }
@@ -1426,17 +1477,40 @@ fn encode_tape_ops(
         } else {
             0
         };
-        let kind = op.kind() | (width_bits << 5) | if uv { 1u8 << 7 } else { 0 } | sub_bit;
+        let ext = match op.kind() {
+            R_REFLECT3 => Some((K_EXT | (2 << 5), b, EXT_REFLECT3)),
+            R_SINCOS => Some((K_EXT | (1 << 5), 0, EXT_SINCOS)),
+            R_SAMPLE2D_LOD => Some((K_EXT | (3 << 5), op.imm, EXT_SAMPLE2D_LOD)),
+            R_SAMPLE_CUBE => Some((K_EXT | (3 << 5), op.imm, EXT_SAMPLE_CUBE)),
+            R_SAMPLE_CUBE_LOD => Some((K_EXT | (3 << 5), op.imm, EXT_SAMPLE_CUBE_LOD)),
+            R_SAMPLE2D_SHADOW => Some((K_EXT, op.imm, EXT_SAMPLE2D_SHADOW)),
+            _ => None,
+        };
+        let (kind, b_byte, c_byte) = match ext {
+            Some((kind, b_byte, c_byte)) => (kind, b_byte, c_byte),
+            None => (
+                op.kind() | (width_bits << 5) | if uv { 1u8 << 7 } else { 0 } | sub_bit,
+                b,
+                c_byte,
+            ),
+        };
         let dst_bits = if fused_sample {
             base | ((op.imm & 7) << 5)
         } else {
             base
         };
-        push_op(tape, op_len, MicroOp::new(kind, dst_bits, a, b, c_byte))?;
+        push_op(
+            tape,
+            op_len,
+            MicroOp::new(kind, dst_bits, a, b_byte, c_byte),
+        )?;
         if !fused_sample {
-            *used |= run_mask(base, op.lanes);
+            *used |= run_mask(base, alloc_lanes);
             for k in 0..op.lanes as u16 {
                 *map.get_mut(op.dst() as usize + k as usize)? = base + k as u8;
+            }
+            if let Some(dst2) = dst2 {
+                *map.get_mut(dst2 as usize)? = base + 1;
             }
         }
         let n = raw_reads(op, &mut reads);
@@ -1458,6 +1532,8 @@ fn encode_tape_ops(
                 *map.get_mut(op.dst() as usize + k as usize)? = base + k as u8;
             }
         }
+        // Gathered operand copies live only for this op, so later ops can reuse them.
+        *used &= !gather;
     }
     for (ch, value) in out_vals.into_iter().enumerate() {
         tape.out[ch] = enc_src(value, 1, &map, &mut inputs, &mut uniforms)?;
@@ -1512,9 +1588,9 @@ fn encode_tape_ops(
     if needs_scratch && max_temp > (MAX_TEMPS - 4) as u8 {
         return None;
     }
-    // Unfused tapes past 16 temps take the wide outlined dispatch; once they carry many
-    // outlined ops the VM's packed fast path is faster, so keep them off the tape.
-    if !has_fused && max_temp > 16 && *op_len > MAX_WIDE_UNFUSED_OPS {
+    // Unfused ALU tapes with many outlined ops keep the VM's packed fast path. Sample tapes
+    // are exempt because the VM samples through cold escapes, so a wide tape still beats it.
+    if !has_fused && samples == 0 && *op_len > MAX_WIDE_UNFUSED_OPS {
         return None;
     }
     tape.len = *op_len as u8;
@@ -1537,6 +1613,7 @@ fn encode_tape(
     raw: &[RawOp],
     num_regs: usize,
     out_vals: [RVal; 4],
+    samples: u8,
     tape: &mut MicroTape,
 ) -> Option<()> {
     let dead = mark_dead_reads(raw, num_regs, &out_vals);
@@ -1563,6 +1640,7 @@ fn encode_tape(
         num_regs,
         out_vals,
         &hoist,
+        samples,
         tape,
         &mut op_len,
         &mut used,
@@ -1606,6 +1684,24 @@ fn alloc_const(consts: &mut [f32; MAX_TAPE_CONSTS], next: &mut u8, value: f32) -
     consts[slot] = value;
     *next += 1;
     Some(slot as u16)
+}
+
+/// Pushes a custom raw op after binding its destination registers to temporaries.
+fn push_custom(raw: &mut Vec<RawOp>, regs: &mut [Option<RVal>], op: RawOp) -> Option<()> {
+    if raw.len() >= MAX_RAW_TAPE_OPS {
+        return None;
+    }
+    for k in 0..op.lanes as u16 {
+        *regs.get_mut(op.dst as usize + k as usize)? = Some(RVal::Temp(op.dst + k));
+    }
+    if let Some(dst2) = op_dst2(&op) {
+        if dst2 == op.dst {
+            return None;
+        }
+        *regs.get_mut(dst2 as usize)? = Some(RVal::Temp(dst2));
+    }
+    raw.push(op);
+    Some(())
 }
 
 /// Appends one non-control IR op to the raw tape.
@@ -1689,6 +1785,12 @@ fn emit_ir_op(
         Op::And { dst, a, b } => {
             emit_op(raw, regs, K_AND, 1, dst, 1, a, b, NO_REG)?;
         }
+        Op::Step { dst, edge, x } => {
+            emit_op(raw, regs, K_EXT, 1, dst, 1, edge, x, NO_REG)?;
+            if let Some(last) = raw.last_mut() {
+                last.imm = EXT_VSTEPS;
+            }
+        }
         Op::Select { dst, cond, t, f } => {
             emit_op(raw, regs, K_SELECT, 1, dst, 1, cond, t, f)?;
         }
@@ -1725,6 +1827,31 @@ fn emit_ir_op(
         }
         Op::Dot3 { dst, a, b } => {
             emit_op(raw, regs, K_DOT3, 3, dst, 1, a, b, NO_REG)?;
+        }
+        Op::Reflect3 { dst, i, n } => {
+            let mut a = [RVal::Unused; 4];
+            let mut b = [RVal::Unused; 4];
+            for k in 0..3u16 {
+                a[k as usize] = src_of(regs, i.checked_add(k)?)?;
+                b[k as usize] = src_of(regs, n.checked_add(k)?)?;
+            }
+            push_custom(
+                raw,
+                regs,
+                RawOp {
+                    kind: R_REFLECT3,
+                    width: 3,
+                    dst,
+                    lanes: 3,
+                    a,
+                    b,
+                    c: [RVal::Unused; 4],
+                    d: [RVal::Unused; 4],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: 0,
+                },
+            )?;
         }
         Op::Norm3 { dst, src } => {
             emit_op(raw, regs, K_NORM3, 3, dst, 3, src, NO_REG, NO_REG)?;
@@ -1864,7 +1991,7 @@ fn emit_ir_op(
                     src_of(regs, e1.checked_add(k)?)?
                 };
             }
-            if raw.len() >= MAX_TAPE_OPS {
+            if raw.len() >= MAX_RAW_TAPE_OPS {
                 return None;
             }
             for k in 0..u16::from(count) {
@@ -1905,6 +2032,35 @@ fn emit_ir_op(
             if let Some(last) = raw.last_mut() {
                 last.imm = EXT_SIN;
             }
+        }
+        Op::SinCos {
+            dst_sin,
+            dst_cos,
+            src,
+        } => {
+            let value = src_of(regs, src)?;
+            push_custom(
+                raw,
+                regs,
+                RawOp {
+                    kind: R_SINCOS,
+                    width: 1,
+                    dst: dst_sin,
+                    lanes: 1,
+                    a: [value, RVal::Unused, RVal::Unused, RVal::Unused],
+                    b: [RVal::Unused; 4],
+                    c: [RVal::Unused; 4],
+                    d: [
+                        RVal::Temp(dst_cos),
+                        RVal::Unused,
+                        RVal::Unused,
+                        RVal::Unused,
+                    ],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: 0,
+                },
+            )?;
         }
         Op::Cos { dst, src } => {
             emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
@@ -1955,11 +2111,138 @@ fn emit_ir_op(
             emit_op(raw, regs, K_VFMADDS, count, dst, count, a, s, c)?;
         }
         Op::Sample2D { dst, sampler, u, v } => {
-            *samples += 1;
+            *samples = samples.saturating_add(1);
             emit_op(raw, regs, K_SAMPLE2D, 4, dst, 4, u, v, NO_REG)?;
             if let Some(last) = raw.last_mut() {
                 last.imm = sampler;
             }
+        }
+        Op::Sample2DLod {
+            dst,
+            sampler,
+            u,
+            v,
+            lod,
+        } => {
+            *samples = samples.saturating_add(1);
+            let a = [
+                src_of(regs, u)?,
+                src_of(regs, v)?,
+                src_of(regs, lod)?,
+                RVal::Unused,
+            ];
+            push_custom(
+                raw,
+                regs,
+                RawOp {
+                    kind: R_SAMPLE2D_LOD,
+                    width: 3,
+                    dst,
+                    lanes: 4,
+                    a,
+                    b: [RVal::Unused; 4],
+                    c: [RVal::Unused; 4],
+                    d: [RVal::Unused; 4],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: sampler,
+                },
+            )?;
+        }
+        Op::SampleCube {
+            dst,
+            sampler,
+            x,
+            y,
+            z,
+        } => {
+            *samples = samples.saturating_add(1);
+            let a = [
+                src_of(regs, x)?,
+                src_of(regs, y)?,
+                src_of(regs, z)?,
+                RVal::Unused,
+            ];
+            push_custom(
+                raw,
+                regs,
+                RawOp {
+                    kind: R_SAMPLE_CUBE,
+                    width: 3,
+                    dst,
+                    lanes: 4,
+                    a,
+                    b: [RVal::Unused; 4],
+                    c: [RVal::Unused; 4],
+                    d: [RVal::Unused; 4],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: sampler,
+                },
+            )?;
+        }
+        Op::SampleCubeLod {
+            dst,
+            sampler,
+            dir,
+            lod,
+        } => {
+            *samples = samples.saturating_add(1);
+            let a = [
+                src_of(regs, dir)?,
+                src_of(regs, dir.checked_add(1)?)?,
+                src_of(regs, dir.checked_add(2)?)?,
+                src_of(regs, lod)?,
+            ];
+            push_custom(
+                raw,
+                regs,
+                RawOp {
+                    kind: R_SAMPLE_CUBE_LOD,
+                    width: 4,
+                    dst,
+                    lanes: 4,
+                    a,
+                    b: [RVal::Unused; 4],
+                    c: [RVal::Unused; 4],
+                    d: [RVal::Unused; 4],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: sampler,
+                },
+            )?;
+        }
+        Op::Sample2DShadow {
+            dst,
+            sampler,
+            u,
+            v,
+            ref_z,
+        } => {
+            *samples = samples.saturating_add(1);
+            let a = [
+                src_of(regs, u)?,
+                src_of(regs, v)?,
+                src_of(regs, ref_z)?,
+                RVal::Unused,
+            ];
+            push_custom(
+                raw,
+                regs,
+                RawOp {
+                    kind: R_SAMPLE2D_SHADOW,
+                    width: 3,
+                    dst,
+                    lanes: 1,
+                    a,
+                    b: [RVal::Unused; 4],
+                    c: [RVal::Unused; 4],
+                    d: [RVal::Unused; 4],
+                    du: RVal::Unused,
+                    dv: RVal::Unused,
+                    imm: sampler,
+                },
+            )?;
         }
         _ => return None,
     }
@@ -1990,24 +2273,35 @@ fn rename_setup_outputs(
         remap_setup_val(&mut op.du, &map);
         remap_setup_val(&mut op.dv, &map);
         let lanes = usize::from(op.lanes);
-        if lanes == 0 {
-            continue;
+        if lanes != 0 {
+            let fresh = *num_regs;
+            let end = fresh.checked_add(lanes)?;
+            if end > usize::from(u16::MAX) + 1 {
+                return None;
+            }
+            let fresh16 = u16::try_from(fresh).ok()?;
+            let dst = usize::from(op.dst);
+            if dst.checked_add(lanes)? > map.len() {
+                return None;
+            }
+            for k in 0..lanes {
+                map[dst + k] = fresh16 + k as u16;
+            }
+            op.dst = fresh16;
+            *num_regs = end;
         }
-        let fresh = *num_regs;
-        let end = fresh.checked_add(lanes)?;
-        if end > usize::from(u16::MAX) + 1 {
-            return None;
+        if let Some(dst2) = op_dst2(op) {
+            let fresh = *num_regs;
+            let end = fresh.checked_add(1)?;
+            if end > usize::from(u16::MAX) + 1 {
+                return None;
+            }
+            let fresh16 = u16::try_from(fresh).ok()?;
+            let slot = map.get_mut(usize::from(dst2))?;
+            *slot = fresh16;
+            op.d[0] = RVal::Temp(fresh16);
+            *num_regs = end;
         }
-        let fresh16 = u16::try_from(fresh).ok()?;
-        let dst = usize::from(op.dst);
-        if dst.checked_add(lanes)? > map.len() {
-            return None;
-        }
-        for k in 0..lanes {
-            map[dst + k] = fresh16 + k as u16;
-        }
-        op.dst = fresh16;
-        *num_regs = end;
     }
     for slot in regs.iter_mut() {
         if let Some(RVal::Temp(r)) = *slot {
@@ -2061,6 +2355,12 @@ fn interleave_setup_ops(
         let dst = op.dst() as usize;
         for k in 0..usize::from(op.lanes) {
             let r = dst + k;
+            if let Some(slot) = r.checked_sub(base_regs).and_then(|x| owner.get_mut(x)) {
+                *slot = i;
+            }
+        }
+        if let Some(dst2) = op_dst2(op) {
+            let r = usize::from(dst2);
             if let Some(slot) = r.checked_sub(base_regs).and_then(|x| owner.get_mut(x)) {
                 *slot = i;
             }
@@ -2340,7 +2640,7 @@ pub(super) fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option
     if samples > MAX_TAPE_SAMPLES {
         return None;
     }
-    if setup_raw.len() + raw.len() > MAX_TAPE_OPS {
+    if setup_raw.len() + raw.len() > MAX_RAW_TAPE_OPS {
         return None;
     }
     let mut out_vals = [RVal::Unused; 4];
@@ -2365,6 +2665,9 @@ pub(super) fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option
     fuse_chain_ops(&mut raw, &out_vals, &consts);
     fuse_sin_ops(&mut raw, &out_vals);
     remap_high_uniforms(&mut raw, &mut out_vals, &mut num_regs)?;
+    if raw.len() > MAX_TAPE_OPS {
+        return None;
+    }
     let mut tape = MicroTape {
         ops: [MicroOp::NONE; MAX_TAPE_OPS],
         len: 0,
@@ -2379,10 +2682,7 @@ pub(super) fn recognize_tape(fs: &CompiledShader, allow_discard: bool) -> Option
         uv_delta_count: 0,
         uv_ops: [0; MAX_TAPE_SAMPLES as usize],
     };
-    encode_tape(&raw, num_regs, out_vals, &mut tape)?;
+    encode_tape(&raw, num_regs, out_vals, samples, &mut tape)?;
     tape.discard = discards > 0;
-    if tape.discard && tape.uses_aux() {
-        return None;
-    }
     Some(NativeFragKernel::Micro(tape))
 }

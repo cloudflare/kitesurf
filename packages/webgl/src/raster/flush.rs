@@ -264,8 +264,17 @@ impl<'a> Raster<'a> {
         if let Some(kernel) = self.native_kernel {
             let ctx = self.ctx;
             let active = mask16(cov);
-            if !kernel.uses_discard() && kernel.needs_aux() {
-                if self.exec_frag_aux(kernel, cov) {
+            if kernel.needs_aux() {
+                if kernel.uses_discard() {
+                    let mut discard_mask = 0u16;
+                    if self.exec_frag_aux_discard(kernel, cov, &mut discard_mask) {
+                        #[cfg(test)]
+                        {
+                            self.native_evals += 1;
+                        }
+                        return mask16(cov & !u32::from(discard_mask));
+                    }
+                } else if self.exec_frag_aux(kernel, cov) {
                     #[cfg(test)]
                     {
                         self.native_evals += 1;
@@ -340,6 +349,42 @@ impl<'a> Raster<'a> {
             ctx.samplers,
             active,
             &mut outs[..],
+            tape_regs,
+            Some(&aux),
+        )
+    }
+
+    /// Outlined discard + fragment-builtin native kernel entry so `exec_frag` keeps its
+    /// common frame unchanged while deferred lighting passes run natively.
+    #[inline(never)]
+    pub(super) fn exec_frag_aux_discard(
+        &mut self,
+        kernel: &NativeFragKernel,
+        cov: u32,
+        discard_mask: &mut u16,
+    ) -> bool {
+        let ctx = self.ctx;
+        let active = mask16(cov);
+        let Batch {
+            fs_in,
+            outs,
+            tape_regs,
+            frag_x,
+            frag_y,
+            ..
+        } = &mut *self.batch;
+        let aux = TapeAux {
+            frag_x: &*frag_x,
+            frag_y: &*frag_y,
+            deriv_scale: 1.0,
+        };
+        kernel.eval_color_discard_ctx(
+            fs_in.as_slice(),
+            ctx.fs_uniforms,
+            ctx.samplers,
+            active,
+            &mut outs[..],
+            discard_mask,
             tape_regs,
             Some(&aux),
         )

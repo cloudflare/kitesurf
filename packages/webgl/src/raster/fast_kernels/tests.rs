@@ -1598,7 +1598,9 @@ void main() { v_normal = a_normal; gl_Position = vec4(a_pos, 0.0, 1.0); }
         VS_N,
         "precision highp float;\nuniform samplerCube u_c;\nvarying vec3 v_normal;\nvoid main() {\n  vec3 n = normalize(v_normal);\n  gl_FragColor = textureCube(u_c, n) * n.x;\n}",
     );
-    assert_eq!(recognize(&cube, true), None, "textureCube must not match");
+    let cube_kernel = recognize(&cube, true).expect("textureCube matches the tape");
+    assert!(matches!(cube_kernel, NativeFragKernel::Micro(_)));
+    check_kernel_parity(&cube, &cube_kernel, 64);
     // A body that reads a slot the batch does not carry falls back instead of reading zero.
     let prog = program(AQ_VS, AQ_FS_FOG);
     let kernel = recognize(&prog, true).expect("recognized");
