@@ -59,6 +59,7 @@ const bridge = vi.hoisted(() => ({
   decodeImageBytes: undefined as ((bytes: Uint8Array) => Uint8Array) | undefined,
   uploadDomImageRect: undefined as ((...args: unknown[]) => boolean) | undefined,
   uploadRgba8: undefined as ((...args: unknown[]) => boolean) | undefined,
+  texPbo: undefined as ((...args: unknown[]) => void) | undefined,
   uploadDomImageRectCalls: [] as unknown[][],
   uploadRgba8Calls: [] as unknown[][],
   canvasPixels: new Uint8Array(0),
@@ -232,6 +233,9 @@ vi.mock("../src/state.js", async (importOriginal) => {
         },
         get webglUploadRgba8() {
           return bridge.uploadRgba8;
+        },
+        get webglTexPbo() {
+          return bridge.texPbo;
         },
         webglUniformUiv: (
           _nodeId: number,
@@ -514,6 +518,7 @@ beforeEach(() => {
   bridge.decodeImageBytes = undefined;
   bridge.uploadDomImageRect = undefined;
   bridge.uploadRgba8 = undefined;
+  bridge.texPbo = undefined;
   bridge.uploadDomImageRectCalls.length = 0;
   bridge.uploadRgba8Calls.length = 0;
   bridge.canvasPixels = new Uint8Array(0);
@@ -1366,24 +1371,20 @@ it("uploads an ImageBitmap's pixels through texImage2D instead of dropping them"
   expect([...bytes.subarray(34)]).toEqual(new Array(16).fill(200));
 });
 
-it("does not treat a plain {width, height, close} object as an ImageBitmap", () => {
+it("rejects a plain {width, height, close} object as a TexImageSource", () => {
   const gl = context();
-  gl.texImage2D(
-    constant(gl, "TEXTURE_2D"),
-    0,
-    constant(gl, "RGBA"),
-    constant(gl, "RGBA"),
-    constant(gl, "UNSIGNED_BYTE"),
-    { width: 2, height: 2, close() {} },
-  );
+  expect(() => {
+    gl.texImage2D(
+      constant(gl, "TEXTURE_2D"),
+      0,
+      constant(gl, "RGBA"),
+      constant(gl, "RGBA"),
+      constant(gl, "UNSIGNED_BYTE"),
+      { width: 2, height: 2, close() {} },
+    );
+  }).toThrow(TypeError);
   gl.flush();
-
-  const bytes = bridge.execs[0];
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  expect(bytes[0]).toBe(WEBGL_CMD_OP.TEX_IMAGE_2D);
-  expect(view.getInt32(13, true)).toBe(0);
-  expect(view.getInt32(17, true)).toBe(0);
-  expect(bytes[29]).toBe(0);
+  expect(bridge.execs).toHaveLength(0);
 });
 
 it("matches extension names case-insensitively and scopes them by WebGL version", () => {
@@ -2570,9 +2571,11 @@ it("unwraps OffscreenCanvas backing canvases for WebGL uploads and flushes them"
     [1, texture2d, 0, rgba, undefined, undefined, 1, rgba, unsignedByte, true, false, 0, 0, 0, 43],
   ]);
 
-  // Negative control: an object without _id or __ksBackingCanvas does not trigger a DOM upload.
+  // Negative control: an object without _id or __ksBackingCanvas is not a TexImageSource.
   calls.length = 0;
-  gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, {});
+  expect(() => {
+    gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, {});
+  }).toThrow(TypeError);
   expect(calls).toHaveLength(0);
 });
 
@@ -2684,14 +2687,18 @@ it("reports GL errors for compressedTex, non-zero border, PBO DOM uploads, and h
   const noError = constant(gl, "NO_ERROR");
   const unpackBuf = constant(gl, "PIXEL_UNPACK_BUFFER");
 
-  gl.compressedTexImage2D();
+  expect(() => gl.compressedTexImage2D()).toThrow(TypeError);
+  gl.compressedTexImage2D(0, 0, 0, 0, 0, 0, null);
   expect(gl.getError()).toBe(invalidEnum);
   expect(gl.getError()).toBe(noError);
-  gl.compressedTexSubImage2D();
+  expect(() => gl.compressedTexSubImage2D()).toThrow(TypeError);
+  gl.compressedTexSubImage2D(0, 0, 0, 0, 0, 0, 0, null);
   expect(gl.getError()).toBe(invalidEnum);
-  gl.compressedTexImage3D();
+  expect(() => gl.compressedTexImage3D()).toThrow(TypeError);
+  gl.compressedTexImage3D(0, 0, 0, 0, 0, 0, 0, null);
   expect(gl.getError()).toBe(invalidEnum);
-  gl.compressedTexSubImage3D();
+  expect(() => gl.compressedTexSubImage3D()).toThrow(TypeError);
+  gl.compressedTexSubImage3D(0, 0, 0, 0, 0, 0, 0, 0, 0, null);
   expect(gl.getError()).toBe(invalidEnum);
 
   gl.texImage2D(texture2d, 0, rgba, 1, 1, 1, rgba, unsignedByte, null);
@@ -2716,4 +2723,117 @@ it("reports GL errors for compressedTex, non-zero border, PBO DOM uploads, and h
   expect(() => {
     gl.texImage2D(texture2d, 0, rgba, 1, 1, 0, rgba, unsignedByte, new Uint8Array(4), 99);
   }).not.toThrow();
+});
+
+it("enforces WebIDL argument validation for WebGL 1 texImage2D and texSubImage2D", () => {
+  const gl = webgl1Context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const rgba = constant(gl, "RGBA");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const noError = constant(gl, "NO_ERROR");
+  const pixels = new Uint8Array(4);
+
+  expect(() => gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte)).toThrow(TypeError);
+  expect(() => gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, null)).toThrow(TypeError);
+  expect(() => gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, 42)).toThrow(TypeError);
+  expect(() => gl.texImage2D(texture2d, 0, rgba, rgba, unsignedByte, "x")).toThrow(TypeError);
+  expect(() =>
+    gl.texImage2D(texture2d, 0, rgba, 1, 1, 0, rgba, unsignedByte, 42),
+  ).toThrow(TypeError);
+  expect(() =>
+    gl.texImage2D(texture2d, 0, rgba, 1, 1, 0, rgba, unsignedByte, "not a buffer"),
+  ).toThrow(TypeError);
+  expect(() => gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte)).toThrow(TypeError);
+  expect(() =>
+    gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, null),
+  ).toThrow(TypeError);
+  expect(() =>
+    gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, 42),
+  ).toThrow(TypeError);
+  expect(() =>
+    gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, "x"),
+  ).toThrow(TypeError);
+  expect(() =>
+    gl.texSubImage2D(texture2d, 0, 0, 0, 1, 1, rgba, unsignedByte, "not a buffer"),
+  ).toThrow(TypeError);
+
+  // A 9-arg texSubImage2D with null has no PBO backing on WebGL 1.
+  gl.texSubImage2D(texture2d, 0, 0, 0, 1, 1, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidValue);
+
+  // Negative control: buffer and TexImageSource uploads still succeed.
+  gl.texImage2D(texture2d, 0, rgba, 1, 1, 0, rgba, unsignedByte, pixels);
+  expect(gl.getError()).toBe(noError);
+  const calls = recordDomImageRectUploads();
+  gl.texSubImage2D(texture2d, 0, 0, 0, rgba, unsignedByte, { _id: 60, width: 1, height: 1 });
+  expect(gl.getError()).toBe(noError);
+  expect(calls).toHaveLength(1);
+});
+
+it("routes WebGL 2 numeric PBO offsets to webglTexPbo and rejects buffer or null data", () => {
+  const gl = context();
+  const texture2d = constant(gl, "TEXTURE_2D");
+  const texture3d = constant(gl, "TEXTURE_3D");
+  const rgba = constant(gl, "RGBA");
+  const rgba8 = constant(gl, "RGBA8");
+  const unsignedByte = constant(gl, "UNSIGNED_BYTE");
+  const unpackBuf = constant(gl, "PIXEL_UNPACK_BUFFER");
+  const noError = constant(gl, "NO_ERROR");
+  const invalidOperation = constant(gl, "INVALID_OPERATION");
+  const invalidValue = constant(gl, "INVALID_VALUE");
+  const pbo = gl.createBuffer();
+  gl.bindBuffer(unpackBuf, pbo);
+  const calls: unknown[][] = [];
+  bridge.texPbo = (...args) => {
+    calls.push(args);
+  };
+
+  gl.texImage2D(texture2d, 0, rgba8, 2, 2, 0, rgba, unsignedByte, 12);
+  gl.texSubImage2D(texture2d, 0, 1, 2, 3, 4, rgba, unsignedByte, 8);
+  gl.texImage3D(texture3d, 0, rgba8, 2, 2, 2, 0, rgba, unsignedByte, 4);
+  gl.texSubImage3D(texture3d, 0, 1, 2, 3, 2, 2, 2, rgba, unsignedByte, 16);
+  expect(calls).toEqual([
+    [1, false, false, texture2d, 0, rgba8, 0, 0, 0, 2, 2, 1, rgba, unsignedByte, 12],
+    [1, false, true, texture2d, 0, rgba, 1, 2, 0, 3, 4, 1, rgba, unsignedByte, 8],
+    [1, true, false, texture3d, 0, rgba8, 0, 0, 0, 2, 2, 2, rgba, unsignedByte, 4],
+    [1, true, true, texture3d, 0, rgba, 1, 2, 3, 2, 2, 2, rgba, unsignedByte, 16],
+  ]);
+  expect(gl.getError()).toBe(noError);
+  // The bind command was flushed before the first bridge PBO call.
+  expect(bridge.execs).toHaveLength(1);
+  expect(bridge.execs[0][0]).toBe(WEBGL_CMD_OP.BIND_BUFFER);
+
+  // WebIDL converts a non-numeric offset to zero.
+  gl.texImage2D(texture2d, 0, rgba8, 1, 1, 0, rgba, unsignedByte, "not a number");
+  expect(calls[4][14]).toBe(0);
+
+  // ArrayBufferView and null data are INVALID_OPERATION while a PBO is bound.
+  gl.texImage2D(texture2d, 0, rgba8, 2, 2, 0, rgba, unsignedByte, new Uint8Array(16));
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage2D(texture2d, 0, 0, 0, 2, 2, rgba, unsignedByte, new Uint8Array(16));
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage2D(texture2d, 0, rgba8, 2, 2, 0, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage2D(texture2d, 0, 0, 0, 2, 2, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage3D(texture3d, 0, rgba8, 2, 2, 2, 0, rgba, unsignedByte, new Uint8Array(24));
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texImage3D(texture3d, 0, rgba8, 2, 2, 2, 0, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 1, 1, 1, rgba, unsignedByte, new Uint8Array(4));
+  expect(gl.getError()).toBe(invalidOperation);
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 1, 1, 1, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidOperation);
+  expect(calls).toHaveLength(5);
+
+  // Negative control: unbinding restores uploads and makes null sub-images INVALID_VALUE.
+  gl.bindBuffer(unpackBuf, null);
+  gl.texImage2D(texture2d, 0, rgba8, 2, 2, 0, rgba, unsignedByte, new Uint8Array(16));
+  expect(gl.getError()).toBe(noError);
+  gl.texSubImage2D(texture2d, 0, 0, 0, 2, 2, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidValue);
+  gl.texSubImage3D(texture3d, 0, 0, 0, 0, 1, 1, 1, rgba, unsignedByte, null);
+  expect(gl.getError()).toBe(invalidValue);
+  expect(calls).toHaveLength(5);
 });

@@ -669,6 +669,7 @@ impl GlContext {
     }
 
     /// Largest power-of-two 3D side whose RGBA8 volume fits half the budget.
+    /// WebGL 2 requires `MAX_3D_TEXTURE_SIZE >= 256`; per-upload budgets still cap allocation.
     pub(super) fn max_allocatable_3d_side(&self) -> u32 {
         let budget = self.max_memory_bytes / 2;
         let mut side = 1u32;
@@ -683,7 +684,7 @@ impl GlContext {
             }
             side = next;
         }
-        side
+        side.max(256.min(MAX_TEXTURE_DIM))
     }
 
     /// The stored context attributes, so the shim never keeps a second copy.

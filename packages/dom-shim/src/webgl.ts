@@ -249,6 +249,23 @@ export interface WebGlDomBridge {
     zoffset: number,
     srcNodeId: number,
   ): boolean;
+  webglTexPbo?(
+    nodeId: number,
+    is3d: boolean,
+    isSub: boolean,
+    target: number,
+    level: number,
+    internalFormat: number,
+    x: number,
+    y: number,
+    z: number,
+    width: number,
+    height: number,
+    depth: number,
+    format: number,
+    type: number,
+    offset: number,
+  ): void;
   webglUploadRgba8?(
     nodeId: number,
     target: number,
@@ -354,6 +371,12 @@ const FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE = 0x8cd0;
 const FRAMEBUFFER_ATTACHMENT_OBJECT_NAME = 0x8cd1;
 
 const toInt = (value: unknown): number => Number(value) | 0;
+
+// WebIDL `long long` conversion for a PBO offset: NaN and infinities become zero.
+function toPboOffset(value: unknown): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
 
 // Rust `MAX_SAMPLERS`: valid ACTIVE_TEXTURE units are TEXTURE0..TEXTURE0 + MAX_SAMPLERS.
 const MAX_SAMPLERS = 16;
@@ -1232,6 +1255,22 @@ interface WebGlShared {
     z?: number,
     is3d?: boolean,
   ): void;
+  texPbo(
+    is3d: boolean,
+    isSub: boolean,
+    target: number,
+    level: number,
+    internalFormat: number,
+    x: number,
+    y: number,
+    z: number,
+    width: number,
+    height: number,
+    depth: number,
+    format: number,
+    type: number,
+    offset: number,
+  ): void;
   recordError(code: number): void;
 }
 
@@ -1593,6 +1632,38 @@ class WebGlContextBase {
           depth,
           z,
           is3d,
+        ),
+      texPbo: (
+        is3d,
+        isSub,
+        target,
+        level,
+        internalFormat,
+        x,
+        y,
+        z,
+        width,
+        height,
+        depth,
+        format,
+        type,
+        offset,
+      ) =>
+        self.#texPbo(
+          is3d,
+          isSub,
+          target,
+          level,
+          internalFormat,
+          x,
+          y,
+          z,
+          width,
+          height,
+          depth,
+          format,
+          type,
+          offset,
         ),
       recordError: (code) => self.#setError(code),
     };
@@ -1979,6 +2050,45 @@ class WebGlContextBase {
     }
     if (sub) return;
     cmd.texImage2D(target, level, internalFormat, 0, 0, format, type, null);
+  }
+
+  // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
+  #texPbo(
+    is3d: boolean,
+    isSub: boolean,
+    target: number,
+    level: number,
+    internalFormat: number,
+    x: number,
+    y: number,
+    z: number,
+    width: number,
+    height: number,
+    depth: number,
+    format: number,
+    type: number,
+    offset: number,
+  ): void {
+    if (!this.#syncReady()) return;
+    try {
+      bridge().webglTexPbo?.(
+        this.#id,
+        is3d,
+        isSub,
+        target,
+        level,
+        internalFormat,
+        x,
+        y,
+        z,
+        width,
+        height,
+        depth,
+        format,
+        type,
+        offset,
+      );
+    } catch {}
   }
 
   // eslint-disable-next-line max-params -- WebGL keeps its WebIDL positional signature.
@@ -2536,11 +2646,17 @@ class WebGlContextBase {
   }
 
   // No compressed texture extensions are exposed, so every compressed format enum is invalid.
-  compressedTexImage2D(): void {
+  compressedTexImage2D(...args: unknown[]): void {
+    if (args.length < 7) {
+      throw new TypeError("Failed to execute 'compressedTexImage2D': 7 arguments required");
+    }
     this.#setError(C1.INVALID_ENUM);
   }
 
-  compressedTexSubImage2D(): void {
+  compressedTexSubImage2D(...args: unknown[]): void {
+    if (args.length < 8) {
+      throw new TypeError("Failed to execute 'compressedTexSubImage2D': 8 arguments required");
+    }
     this.#setError(C1.INVALID_ENUM);
   }
 
@@ -3338,6 +3454,15 @@ class WebGlContextBase {
 
   texImage2D(...args: unknown[]): void {
     if (args.length <= 6) {
+      if (args.length < 6) {
+        throw new TypeError("Failed to execute 'texImage2D': 6 arguments required");
+      }
+      const source = args[5];
+      if (source === null || source === undefined || !isTexImageSource(source)) {
+        throw new TypeError(
+          "Failed to execute 'texImage2D': parameter 6 is not of type 'TexImageSource'.",
+        );
+      }
       this.#upload(
         toInt(args[0]),
         toInt(args[1]),
@@ -3347,7 +3472,7 @@ class WebGlContextBase {
         false,
         0,
         0,
-        args[5],
+        source,
       );
       return;
     }
@@ -3364,6 +3489,38 @@ class WebGlContextBase {
     }
     const format = toInt(args[6]);
     const type = toInt(args[7]);
+    const pboBound = this.#webgl2 && !!this.#uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
+    if (data === null || data === undefined) {
+      if (pboBound) {
+        this.#setError(C1.INVALID_OPERATION);
+        return;
+      }
+      this.#b().texImage2D(target, level, internalFormat, width, height, format, type, null);
+      return;
+    }
+    if (pboBound) {
+      if (isTexImageSource(data) || isBoaArgument(data) || bytesOf(data, srcOffset) !== null) {
+        this.#setError(C1.INVALID_OPERATION);
+        return;
+      }
+      this.#texPbo(
+        false,
+        false,
+        target,
+        level,
+        internalFormat,
+        0,
+        0,
+        0,
+        width,
+        height,
+        1,
+        format,
+        type,
+        toPboOffset(data),
+      );
+      return;
+    }
     if (
       this.#texImage2DBoa(
         target,
@@ -3383,20 +3540,45 @@ class WebGlContextBase {
       this.#upload(target, level, internalFormat, format, type, false, 0, 0, data, width, height);
       return;
     }
-    this.#b().texImage2D(
+    const bytes = bytesOf(data, srcOffset);
+    if (bytes) {
+      this.#b().texImage2D(target, level, internalFormat, width, height, format, type, bytes);
+      return;
+    }
+    if (!this.#webgl2) {
+      throw new TypeError(
+        "Failed to execute 'texImage2D': parameter 9 is not of type 'ArrayBufferView'.",
+      );
+    }
+    this.#texPbo(
+      false,
+      false,
       target,
       level,
       internalFormat,
+      0,
+      0,
+      0,
       width,
       height,
+      1,
       format,
       type,
-      bytesOf(data, srcOffset),
+      toPboOffset(data),
     );
   }
 
   texSubImage2D(...args: unknown[]): void {
     if (args.length <= 7) {
+      if (args.length < 7) {
+        throw new TypeError("Failed to execute 'texSubImage2D': 7 arguments required");
+      }
+      const source = args[6];
+      if (source === null || source === undefined || !isTexImageSource(source)) {
+        throw new TypeError(
+          "Failed to execute 'texSubImage2D': parameter 7 is not of type 'TexImageSource'.",
+        );
+      }
       this.#upload(
         toInt(args[0]),
         toInt(args[1]),
@@ -3406,7 +3588,7 @@ class WebGlContextBase {
         true,
         toInt(args[2]),
         toInt(args[3]),
-        args[6],
+        source,
       );
       return;
     }
@@ -3420,6 +3602,34 @@ class WebGlContextBase {
     const height = toInt(args[5]);
     const format = toInt(args[6]);
     const type = toInt(args[7]);
+    const pboBound = this.#webgl2 && !!this.#uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
+    if (data === null || data === undefined) {
+      this.#setError(pboBound ? C1.INVALID_OPERATION : C1.INVALID_VALUE);
+      return;
+    }
+    if (pboBound) {
+      if (isTexImageSource(data) || isBoaArgument(data) || bytesOf(data, srcOffset) !== null) {
+        this.#setError(C1.INVALID_OPERATION);
+        return;
+      }
+      this.#texPbo(
+        false,
+        true,
+        target,
+        level,
+        format,
+        x,
+        y,
+        0,
+        width,
+        height,
+        1,
+        format,
+        type,
+        toPboOffset(data),
+      );
+      return;
+    }
     if (
       this.#texSubImage2DBoa(target, level, x, y, width, height, format, type, data, srcOffset ?? 0)
     ) {
@@ -3430,8 +3640,31 @@ class WebGlContextBase {
       return;
     }
     const bytes = bytesOf(data, srcOffset);
-    if (!bytes) return;
-    this.#b().texSubImage2D(target, level, x, y, width, height, format, type, bytes);
+    if (bytes) {
+      this.#b().texSubImage2D(target, level, x, y, width, height, format, type, bytes);
+      return;
+    }
+    if (!this.#webgl2) {
+      throw new TypeError(
+        "Failed to execute 'texSubImage2D': parameter 9 is not of type 'ArrayBufferView'.",
+      );
+    }
+    this.#texPbo(
+      false,
+      true,
+      target,
+      level,
+      format,
+      x,
+      y,
+      0,
+      width,
+      height,
+      1,
+      format,
+      type,
+      toPboOffset(data),
+    );
   }
 
   texParameterf(target: number, pname: number, param: number): void {
@@ -4134,11 +4367,17 @@ export class WebGL2RenderingContext extends WebGlContextBase {
     return C2.ALREADY_SIGNALED;
   }
 
-  compressedTexImage3D(): void {
+  compressedTexImage3D(...args: unknown[]): void {
+    if (args.length < 8) {
+      throw new TypeError("Failed to execute 'compressedTexImage3D': 8 arguments required");
+    }
     this.__ksBase.recordError(C1.INVALID_ENUM);
   }
 
-  compressedTexSubImage3D(): void {
+  compressedTexSubImage3D(...args: unknown[]): void {
+    if (args.length < 10) {
+      throw new TypeError("Failed to execute 'compressedTexSubImage3D': 10 arguments required");
+    }
     this.__ksBase.recordError(C1.INVALID_ENUM);
   }
 
@@ -4602,17 +4841,61 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     if (args.length >= 10) {
+      const data = args[9];
       const srcOffset = args.length >= 11 ? toInt(args[10]) : undefined;
-      cmd.texImage3D(
+      const pboBound = !!this.__ksBase.uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
+      if (data === null || data === undefined) {
+        if (pboBound) {
+          this.__ksBase.recordError(C1.INVALID_OPERATION);
+          return;
+        }
+        cmd.texImage3D(
+          toInt(args[0]),
+          toInt(args[1]),
+          toInt(args[2]),
+          toInt(args[3]),
+          toInt(args[4]),
+          toInt(args[5]),
+          toInt(args[7]),
+          toInt(args[8]),
+          null,
+        );
+        return;
+      }
+      const bytes = bytesOf(data, srcOffset);
+      if (bytes !== null || isTexImageSource(data)) {
+        if (pboBound) {
+          this.__ksBase.recordError(C1.INVALID_OPERATION);
+          return;
+        }
+        cmd.texImage3D(
+          toInt(args[0]),
+          toInt(args[1]),
+          toInt(args[2]),
+          toInt(args[3]),
+          toInt(args[4]),
+          toInt(args[5]),
+          toInt(args[7]),
+          toInt(args[8]),
+          bytes,
+        );
+        return;
+      }
+      this.__ksBase.texPbo(
+        true,
+        false,
         toInt(args[0]),
         toInt(args[1]),
         toInt(args[2]),
+        0,
+        0,
+        0,
         toInt(args[3]),
         toInt(args[4]),
         toInt(args[5]),
         toInt(args[7]),
         toInt(args[8]),
-        bytesOf(args[9], srcOffset),
+        toPboOffset(data),
       );
       return;
     }
@@ -4676,8 +4959,17 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       );
       return;
     }
+    const pboBound = !!this.__ksBase.uniformBuffers.get(C2.PIXEL_UNPACK_BUFFER);
+    if (source === null || source === undefined) {
+      this.__ksBase.recordError(pboBound ? C1.INVALID_OPERATION : C1.INVALID_VALUE);
+      return;
+    }
     const bytes = bytesOf(source, args.length >= 12 ? toInt(args[11]) : undefined);
     if (bytes) {
+      if (pboBound) {
+        this.__ksBase.recordError(C1.INVALID_OPERATION);
+        return;
+      }
       cmd.texSubImage3D(
         toInt(args[0]),
         toInt(args[1]),
@@ -4694,20 +4986,42 @@ export class WebGL2RenderingContext extends WebGlContextBase {
       return;
     }
     const image = imageDataOf(source);
-    if (!image) return;
-    const data = image.data as ArrayBufferView;
-    cmd.texSubImage3D(
+    if (image) {
+      if (pboBound) {
+        this.__ksBase.recordError(C1.INVALID_OPERATION);
+        return;
+      }
+      const data = image.data as ArrayBufferView;
+      cmd.texSubImage3D(
+        toInt(args[0]),
+        toInt(args[1]),
+        toInt(args[2]),
+        toInt(args[3]),
+        toInt(args[4]),
+        toInt(args[5]) || image.width,
+        toInt(args[6]) || image.height,
+        toInt(args[7]) || 1,
+        toInt(args[8]),
+        toInt(args[9]),
+        new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      );
+      return;
+    }
+    this.__ksBase.texPbo(
+      true,
+      true,
       toInt(args[0]),
       toInt(args[1]),
+      toInt(args[8]),
       toInt(args[2]),
       toInt(args[3]),
       toInt(args[4]),
-      toInt(args[5]) || image.width,
-      toInt(args[6]) || image.height,
-      toInt(args[7]) || 1,
+      toInt(args[5]),
+      toInt(args[6]),
+      toInt(args[7]),
       toInt(args[8]),
       toInt(args[9]),
-      new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      toPboOffset(source),
     );
   }
 

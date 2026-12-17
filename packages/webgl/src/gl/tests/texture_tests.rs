@@ -3866,3 +3866,308 @@ fn unpack_bounds_reject_overflowing_skips() {
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
+
+#[test]
+fn max_3d_texture_size_meets_webgl2_minimum_and_uploads_256x256x2() {
+    let mut ctx = context(GlApi::WebGl2);
+    let ParameterValue::Int(max) = ctx.get_parameter(constants::MAX_3D_TEXTURE_SIZE) else {
+        panic!("MAX_3D_TEXTURE_SIZE must be an integer");
+    };
+    assert!(max >= 256, "MAX_3D_TEXTURE_SIZE must be >= 256, got {max}");
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        256,
+        256,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture = ctx.textures.get(&tex).expect("3d texture");
+    assert_eq!(texture.level_dims(0, 0), Some((256, 256)));
+    assert_eq!(texture.level_depth(0, 0), 2);
+
+    // The advertised minimum is a format limit, so a 256^3 volume still OOMs safely.
+    let huge = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, huge);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        256,
+        256,
+        256,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    assert_eq!(ctx.get_error(), constants::OUT_OF_MEMORY);
+}
+
+#[test]
+fn pbo_tex_image_and_sub_image_2d_and_3d_upload_and_validate_errors() {
+    let mut ctx = context(GlApi::WebGl2);
+    let pbo = ctx.create_buffer();
+    ctx.bind_buffer(constants::PIXEL_UNPACK_BUFFER, pbo);
+    let mut bytes = vec![0u8; 4];
+    bytes.extend_from_slice(&[
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ]);
+    ctx.buffer_data(constants::PIXEL_UNPACK_BUFFER, &bytes);
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // texImage2D from offset 4 loads the four texels after the padding.
+    let tex2d = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex2d);
+    ctx.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let mut rgba = vec![0.0f32; 2 * 2 * 4];
+    assert!(ctx
+        .textures
+        .get(&tex2d)
+        .expect("2d texture")
+        .copy_level_rgba32f(0, 0, &mut rgba));
+    assert_eq!(&rgba[0..4], &[1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(&rgba[12..16], &[1.0, 1.0, 1.0, 1.0]);
+
+    // texSubImage2D patches one texel at offset 12.
+    ctx.tex_sub_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        1,
+        0,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        12,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let mut patched = vec![0.0f32; 2 * 2 * 4];
+    assert!(ctx
+        .textures
+        .get(&tex2d)
+        .expect("2d texture")
+        .copy_level_rgba32f(0, 0, &mut patched));
+    assert_eq!(&patched[4..8], &[0.0, 0.0, 1.0, 1.0]);
+
+    // 3D uploads and sub-uploads share the PBO path.
+    let tex3d = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_3D, tex3d);
+    ctx.tex_image_3d_pbo(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        2,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let texture3d = ctx.textures.get(&tex3d).expect("3d texture");
+    assert_eq!(texture3d.level_dims(0, 0), Some((2, 1)));
+    assert_eq!(texture3d.level_depth(0, 0), 1);
+    let mut layer = vec![0.0f32; 2 * 4];
+    assert!(texture3d.copy_level_rgba32f(0, 0, &mut layer));
+    assert_eq!(&layer[0..4], &[1.0, 0.0, 0.0, 1.0]);
+
+    ctx.tex_sub_image_3d_pbo(
+        constants::TEXTURE_3D,
+        0,
+        1,
+        0,
+        0,
+        1,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        12,
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    let mut patched3d = vec![0.0f32; 2 * 4];
+    assert!(ctx
+        .textures
+        .get(&tex3d)
+        .expect("3d texture")
+        .copy_level_rgba32f(0, 0, &mut patched3d));
+    assert_eq!(&patched3d[4..8], &[0.0, 0.0, 1.0, 1.0]);
+
+    // Unpack parameters that rewrite pixels reject PBO uploads.
+    ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 1);
+    ctx.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.pixel_storei(constants::UNPACK_FLIP_Y_WEBGL, 0);
+    ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
+    ctx.tex_sub_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        0,
+        0,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.pixel_storei(constants::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+
+    // A negative offset is INVALID_VALUE; an out-of-range or short PBO is INVALID_OPERATION.
+    ctx.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        -4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_VALUE);
+    ctx.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        bytes.len() as i64 + 1,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        bytes.len() as i64 - 4,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    // Non-PBO uploads fail while a PBO is bound, then succeed after unbinding.
+    let pixels = [1u8; 16];
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_sub_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        0,
+        0,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &pixels,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        constants::RGBA8,
+        2,
+        2,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+    ctx.tex_sub_image_3d(
+        constants::TEXTURE_3D,
+        0,
+        0,
+        0,
+        0,
+        2,
+        2,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        &pixels,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    ctx.bind_buffer(constants::PIXEL_UNPACK_BUFFER, 0);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        2,
+        2,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&pixels),
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+
+    // PBO uploads without a bound WebGL 2 buffer are INVALID_OPERATION.
+    ctx.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        0,
+    );
+    assert_eq!(ctx.get_error(), constants::INVALID_OPERATION);
+
+    let mut gl1 = context(GlApi::WebGl1);
+    let buf1 = gl1.create_buffer();
+    gl1.bind_buffer(constants::PIXEL_UNPACK_BUFFER, buf1);
+    gl1.buffer_data(constants::PIXEL_UNPACK_BUFFER, &bytes);
+    let tex1 = gl1.create_texture();
+    gl1.bind_texture(constants::TEXTURE_2D, tex1);
+    gl1.tex_image_2d_pbo(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        0,
+    );
+    assert_eq!(gl1.get_error(), constants::INVALID_OPERATION);
+}

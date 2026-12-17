@@ -438,6 +438,160 @@ impl GlContext {
         }
     }
 
+    /// Bytes of the bound `PIXEL_UNPACK_BUFFER` from `offset` to the end, or `None` with the
+    /// GL error WebGL 2 assigns to an invalid PBO upload.
+    fn pbo_upload_bytes(&mut self, offset: i64) -> Option<Vec<u8>> {
+        if self.api != GlApi::WebGl2 || self.bound_pixel_unpack_buffer == 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        if offset < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return None;
+        }
+        if self.unpack.flip_y || self.unpack.premultiply_alpha {
+            self.set_error(constants::INVALID_OPERATION);
+            return None;
+        }
+        let at = usize::try_from(offset).ok();
+        let bytes = at.and_then(|at| {
+            self.buffers
+                .get(&self.bound_pixel_unpack_buffer)
+                .filter(|buf| at <= buf.data.len())
+                .map(|buf| buf.data[at..].to_vec())
+        });
+        if bytes.is_none() {
+            self.set_error(constants::INVALID_OPERATION);
+        }
+        bytes
+    }
+
+    /// `texImage2D` reading pixel bytes from the bound `PIXEL_UNPACK_BUFFER` at `offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_image_2d_pbo(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        offset: i64,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let Some(bytes) = self.pbo_upload_bytes(offset) else {
+            return;
+        };
+        let pbo = self.bound_pixel_unpack_buffer;
+        self.bound_pixel_unpack_buffer = 0;
+        self.tex_image_2d(
+            target_gl,
+            level,
+            internal_fmt,
+            width,
+            height,
+            format,
+            ty,
+            Some(&bytes),
+        );
+        self.bound_pixel_unpack_buffer = pbo;
+    }
+
+    /// `texSubImage2D` reading pixel bytes from the bound `PIXEL_UNPACK_BUFFER` at `offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_2d_pbo(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        ty: u32,
+        offset: i64,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let Some(bytes) = self.pbo_upload_bytes(offset) else {
+            return;
+        };
+        let pbo = self.bound_pixel_unpack_buffer;
+        self.bound_pixel_unpack_buffer = 0;
+        self.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, &bytes);
+        self.bound_pixel_unpack_buffer = pbo;
+    }
+
+    /// `texImage3D` reading pixel bytes from the bound `PIXEL_UNPACK_BUFFER` at `offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_image_3d_pbo(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        offset: i64,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let Some(bytes) = self.pbo_upload_bytes(offset) else {
+            return;
+        };
+        let pbo = self.bound_pixel_unpack_buffer;
+        self.bound_pixel_unpack_buffer = 0;
+        self.tex_image_3d(
+            target_gl,
+            level,
+            internal_fmt,
+            width,
+            height,
+            depth,
+            format,
+            ty,
+            Some(&bytes),
+        );
+        self.bound_pixel_unpack_buffer = pbo;
+    }
+
+    /// `texSubImage3D` reading pixel bytes from the bound `PIXEL_UNPACK_BUFFER` at `offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d_pbo(
+        &mut self,
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        offset: i64,
+    ) {
+        if self.lost() {
+            return;
+        }
+        let Some(bytes) = self.pbo_upload_bytes(offset) else {
+            return;
+        };
+        let pbo = self.bound_pixel_unpack_buffer;
+        self.bound_pixel_unpack_buffer = 0;
+        self.tex_sub_image_3d(
+            target_gl, level, x, y, z, width, height, depth, format, ty, &bytes,
+        );
+        self.bound_pixel_unpack_buffer = pbo;
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub fn tex_image_2d(
@@ -452,6 +606,10 @@ impl GlContext {
         data: Option<&[u8]>,
     ) {
         if self.lost() {
+            return;
+        }
+        if self.api == GlApi::WebGl2 && self.bound_pixel_unpack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         if level < 0 || width < 0 || height < 0 {
@@ -622,6 +780,10 @@ impl GlContext {
         data: &[u8],
     ) {
         if self.lost() {
+            return;
+        }
+        if self.api == GlApi::WebGl2 && self.bound_pixel_unpack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         if level < 0 || x < 0 || y < 0 || width < 0 || height < 0 {
@@ -907,6 +1069,10 @@ impl GlContext {
         if self.lost() {
             return;
         }
+        if self.api == GlApi::WebGl2 && self.bound_pixel_unpack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
         if level < 0 || width < 0 || height < 0 || depth < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
@@ -985,6 +1151,10 @@ impl GlContext {
         data: &[u8],
     ) {
         if self.lost() {
+            return;
+        }
+        if self.api == GlApi::WebGl2 && self.bound_pixel_unpack_buffer != 0 {
+            self.set_error(constants::INVALID_OPERATION);
             return;
         }
         if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0 {

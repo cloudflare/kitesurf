@@ -1709,6 +1709,66 @@ impl DomHandle {
         .is_some()
     }
 
+    #[wasm_bindgen(js_name = "webglTexPbo")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The wasm ABI exposes the PBO upload rectangle as flat arguments."
+    )]
+    pub fn webgl_tex_pbo(
+        &self,
+        node_id: u32,
+        is_3d: bool,
+        is_sub: bool,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        x: i32,
+        y: i32,
+        z: i32,
+        width: i32,
+        height: i32,
+        depth: i32,
+        format: u32,
+        ty: u32,
+        offset: f64,
+    ) {
+        // Non-finite or out-of-range offsets become -1, which Rust rejects as INVALID_VALUE.
+        let offset = if offset.is_finite() && offset >= 0.0 && offset <= i64::MAX as f64 {
+            offset as i64
+        } else {
+            -1
+        };
+        with_context(self, node_id, |ctx| match (is_3d, is_sub) {
+            (true, true) => ctx.tex_sub_image_3d_pbo(
+                target, level, x, y, z, width, height, depth, format, ty, offset,
+            ),
+            (true, false) => ctx.tex_image_3d_pbo(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                depth,
+                format,
+                ty,
+                offset,
+            ),
+            (false, true) => {
+                ctx.tex_sub_image_2d_pbo(target, level, x, y, width, height, format, ty, offset)
+            }
+            (false, false) => ctx.tex_image_2d_pbo(
+                target,
+                level,
+                internal_fmt,
+                width,
+                height,
+                format,
+                ty,
+                offset,
+            ),
+        });
+    }
+
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     #[allow(
         clippy::too_many_arguments,
