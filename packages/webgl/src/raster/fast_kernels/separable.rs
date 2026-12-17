@@ -1009,71 +1009,187 @@ fn dense_from_terms(terms: &[(i32, Lane4)]) -> Option<(i32, Vec<Lane4>)> {
     Some((dmin, dense))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Per-draw post-processing folded into lane masks and bounds so the row loop has no
+/// per-channel `Option` branches. `force_alpha` overrides channel 3's output constant.
+#[derive(Clone, Copy)]
+struct RowOut {
+    const_mask: Lane4,
+    const_vals: Lane4,
+    lo: Lane4,
+    hi: Lane4,
+    has_clamp: bool,
+    has_const: bool,
+}
+
+impl RowOut {
+    fn new(plan: &SeparableDraw, force_alpha: bool) -> Self {
+        let mut const_bools = [false; 4];
+        let mut const_vals = [0.0f32; 4];
+        let mut lo = [f32::NEG_INFINITY; 4];
+        let mut hi = [f32::INFINITY; 4];
+        for ch in 0..4 {
+            let constant = if ch == 3 && force_alpha {
+                Some(1.0)
+            } else {
+                plan.out_const[ch]
+            };
+            if let Some(v) = constant {
+                const_bools[ch] = true;
+                const_vals[ch] = v;
+            } else if let Some((l, h)) = plan.clamp[ch] {
+                lo[ch] = l;
+                hi[ch] = h;
+            }
+        }
+        let has_clamp = lo
+            .iter()
+            .zip(hi.iter())
+            .any(|(l, h)| *l != f32::NEG_INFINITY || *h != f32::INFINITY);
+        let has_const = const_bools.iter().any(|b| *b);
+        let out = Self {
+            const_mask: Lane4::mask_from_bools(const_bools),
+            const_vals: Lane4::from_f32s(
+                const_vals[0],
+                const_vals[1],
+                const_vals[2],
+                const_vals[3],
+            ),
+            lo: Lane4::from_f32s(lo[0], lo[1], lo[2], lo[3]),
+            hi: Lane4::from_f32s(hi[0], hi[1], hi[2], hi[3]),
+            has_clamp,
+            has_const,
+        };
+        debug_assert_eq!(
+            out.has_clamp,
+            out.lo
+                .to_f32s()
+                .iter()
+                .zip(out.hi.to_f32s().iter())
+                .any(|(l, h)| *l != f32::NEG_INFINITY || *h != f32::INFINITY)
+        );
+        debug_assert_eq!(
+            out.has_const,
+            out.const_mask.to_bits().iter().any(|b| *b != 0)
+        );
+        out
+    }
+
+    /// Applies per-channel clamp and constant overrides branchlessly; `lo`/`hi` are `-inf`/`+inf`
+    /// for unclamped channels and `const_mask` is zero for non-constant channels, so the same
+    /// select sequence is an identity there. Comparisons keep a NaN input instead of picking a
+    /// bound, matching `f32::clamp`.
+    #[inline(always)]
+    fn apply(self, px: Lane4) -> Lane4 {
+        let below = px.lt(self.lo);
+        let above = px.gt(self.hi);
+        let clamped = Lane4::select(below, self.lo, px);
+        let clamped = Lane4::select(above, self.hi, clamped);
+        Lane4::select(self.const_mask, self.const_vals, clamped)
+    }
+}
+
 fn write_row(
     plane: &mut PlaneMut<'_>,
     y: usize,
     x0: usize,
     samples: &[Lane4],
     vrs: bool,
-    out_const: &[Option<f32>; 4],
-    clamp: &[Option<(f32, f32)>; 4],
-    force_alpha: bool,
+    out: RowOut,
 ) {
     match plane {
         PlaneMut::U8 { bytes, stride } => {
-            let row = y * *stride;
-            let mut x = x0;
-            for px in samples {
-                let mut c = px.to_f32s();
-                for ch in 0..4 {
-                    if let Some(v) = out_const[ch] {
-                        c[ch] = v;
-                    } else if let Some((lo, hi)) = clamp[ch] {
-                        c[ch] = c[ch].clamp(lo, hi);
-                    }
-                }
-                if force_alpha {
-                    c[3] = 1.0;
-                }
-                let packed = Lane4::from_f32s(c[0], c[1], c[2], c[3]).to_u8x4();
-                let base = (row + x) * 4;
-                if let Some(dst) = bytes.get_mut(base..base + 4) {
-                    dst.copy_from_slice(&packed);
-                }
-                if vrs {
-                    if let Some(dst) = bytes.get_mut(base + 4..base + 8) {
-                        dst.copy_from_slice(&packed);
-                    }
-                }
-                x += if vrs { 2 } else { 1 };
+            write_u8_row(bytes, *stride, y, x0, samples, vrs, out);
+        }
+        PlaneMut::F32 { floats, stride } => {
+            write_f32_row(floats, *stride, y, x0, samples, vrs, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_u8_row(
+    bytes: &mut [u8],
+    stride: usize,
+    y: usize,
+    x0: usize,
+    samples: &[Lane4],
+    vrs: bool,
+    out: RowOut,
+) {
+    let count_px = samples.len() * if vrs { 2 } else { 1 };
+    if count_px == 0 {
+        return;
+    }
+    let row_start = (y * stride + x0) * 4;
+    let row_end = row_start + count_px * 4;
+    let Some(dst) = bytes.get_mut(row_start..row_end) else {
+        return;
+    };
+    if vrs {
+        let (chunks, _) = dst.as_chunks_mut::<8>();
+        for (px, chunk) in samples.iter().zip(chunks.iter_mut()) {
+            let word = u32::from_le_bytes(out.apply(*px).to_u8x4());
+            let pair = u64::from(word) | (u64::from(word) << 32);
+            *chunk = pair.to_le_bytes();
+        }
+    } else {
+        let (chunks, _) = dst.as_chunks_mut::<4>();
+        for (px, chunk) in samples.iter().zip(chunks.iter_mut()) {
+            *chunk = out.apply(*px).to_u8x4();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_f32_row(
+    floats: &mut [f32],
+    stride: usize,
+    y: usize,
+    x0: usize,
+    samples: &[Lane4],
+    vrs: bool,
+    out: RowOut,
+) {
+    let count_px = samples.len() * if vrs { 2 } else { 1 };
+    if count_px == 0 {
+        return;
+    }
+    let row_start = (y * stride + x0) * 4;
+    let row_end = row_start + count_px * 4;
+    let Some(dst) = floats.get_mut(row_start..row_end) else {
+        return;
+    };
+    if vrs {
+        let (chunks, _) = dst.as_chunks_mut::<8>();
+        for (px, chunk) in samples.iter().zip(chunks.iter_mut()) {
+            let c = out.apply(*px).to_f32s();
+            *chunk = [c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]];
+        }
+    } else {
+        let (chunks, _) = dst.as_chunks_mut::<4>();
+        for (px, chunk) in samples.iter().zip(chunks.iter_mut()) {
+            *chunk = out.apply(*px).to_f32s();
+        }
+    }
+}
+
+/// Duplicates the written row `y` into `y + 1` for 2x2 VRS without recomputing the samples.
+fn duplicate_row(plane: &mut PlaneMut<'_>, y: usize, x0: usize, count_px: usize) {
+    match plane {
+        PlaneMut::U8 { bytes, stride } => {
+            let row_start = (y * *stride + x0) * 4;
+            let row_end = row_start + count_px * 4;
+            let next_start = row_start + *stride * 4;
+            if next_start + count_px * 4 <= bytes.len() {
+                bytes.copy_within(row_start..row_end, next_start);
             }
         }
         PlaneMut::F32 { floats, stride } => {
-            let row = y * *stride;
-            let mut x = x0;
-            for px in samples {
-                let mut c = px.to_f32s();
-                for ch in 0..4 {
-                    if let Some(v) = out_const[ch] {
-                        c[ch] = v;
-                    } else if let Some((lo, hi)) = clamp[ch] {
-                        c[ch] = c[ch].clamp(lo, hi);
-                    }
-                }
-                if force_alpha {
-                    c[3] = 1.0;
-                }
-                let base = (row + x) * 4;
-                if let Some(dst) = floats.get_mut(base..base + 4) {
-                    dst.copy_from_slice(&c);
-                }
-                if vrs {
-                    if let Some(dst) = floats.get_mut(base + 4..base + 8) {
-                        dst.copy_from_slice(&c);
-                    }
-                }
-                x += if vrs { 2 } else { 1 };
+            let row_start = (y * *stride + x0) * 4;
+            let row_end = row_start + count_px * 4;
+            let next_start = row_start + *stride * 4;
+            if next_start + count_px * 4 <= floats.len() {
+                floats.copy_within(row_start..row_end, next_start);
             }
         }
     }
@@ -1083,7 +1199,7 @@ fn write_row(
 #[inline(never)]
 fn run_horizontal(
     taps: &[(i32, Lane4)],
-    plan: &SeparableDraw,
+    out: RowOut,
     pixels: SepPixels<'_>,
     src_w: usize,
     src_h: usize,
@@ -1096,7 +1212,6 @@ fn run_horizontal(
     vrs: bool,
     flip_v: bool,
     plane: &mut PlaneMut<'_>,
-    force_alpha: bool,
 ) -> bool {
     let w = src_w;
     let h = src_h;
@@ -1254,27 +1369,9 @@ fn run_horizontal(
                 *out = acc;
             }
         }
-        write_row(
-            plane,
-            py,
-            x0,
-            &samples,
-            vrs,
-            &plan.out_const,
-            &plan.clamp,
-            force_alpha,
-        );
+        write_row(plane, py, x0, &samples, vrs, out);
         if vrs {
-            write_row(
-                plane,
-                py + 1,
-                x0,
-                &samples,
-                true,
-                &plan.out_const,
-                &plan.clamp,
-                force_alpha,
-            );
+            duplicate_row(plane, py, x0, x1 - x0);
         }
     }
     true
@@ -1284,7 +1381,7 @@ fn run_horizontal(
 #[inline(never)]
 fn run_vertical(
     taps: &[(i32, Lane4)],
-    plan: &SeparableDraw,
+    out: RowOut,
     pixels: SepPixels<'_>,
     src_w: usize,
     src_h: usize,
@@ -1297,7 +1394,6 @@ fn run_vertical(
     vrs: bool,
     flip_v: bool,
     plane: &mut PlaneMut<'_>,
-    force_alpha: bool,
 ) -> bool {
     let w = src_w;
     let h = src_h;
@@ -1415,27 +1511,9 @@ fn run_vertical(
                 *acc = px.mul_add(wgt, *acc);
             }
         }
-        write_row(
-            plane,
-            py,
-            x0,
-            &out_row,
-            vrs,
-            &plan.out_const,
-            &plan.clamp,
-            force_alpha,
-        );
+        write_row(plane, py, x0, &out_row, vrs, out);
         if vrs {
-            write_row(
-                plane,
-                py + 1,
-                x0,
-                &out_row,
-                true,
-                &plan.out_const,
-                &plan.clamp,
-                force_alpha,
-            );
+            duplicate_row(plane, py, x0, x1 - x0);
         }
     }
     true
@@ -1533,13 +1611,13 @@ fn run_plan(
         },
         _ => return false,
     };
-    let force_alpha = state.force_opaque_alpha;
+    let out = RowOut::new(plan, state.force_opaque_alpha);
     let ok = {
         let taps = &taps[..count];
         if horizontal {
             run_horizontal(
                 taps,
-                plan,
+                out,
                 pixels,
                 src_w as usize,
                 src_h as usize,
@@ -1552,12 +1630,11 @@ fn run_plan(
                 vrs,
                 flip_v,
                 &mut plane,
-                force_alpha,
             )
         } else {
             run_vertical(
                 taps,
-                plan,
+                out,
                 pixels,
                 src_w as usize,
                 src_h as usize,
@@ -1570,7 +1647,6 @@ fn run_plan(
                 vrs,
                 flip_v,
                 &mut plane,
-                force_alpha,
             )
         }
     };
@@ -1968,6 +2044,26 @@ void main() {
   s += texture2D(uTex, vUv + uOff4) * 0.0276;
   s += texture2D(uTex, vUv - uOff4) * 0.0276;
   gl_FragColor = vec4(s.rgb, 1.0);
+}"#;
+
+    const BLUR_RGBA_FS: &str = r#"precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uOff1;
+uniform vec2 uOff2;
+uniform vec2 uOff3;
+uniform vec2 uOff4;
+void main() {
+  vec4 s = texture2D(uTex, vUv) * 0.2042;
+  s += texture2D(uTex, vUv + uOff1) * 0.1802;
+  s += texture2D(uTex, vUv - uOff1) * 0.1802;
+  s += texture2D(uTex, vUv + uOff2) * 0.1238;
+  s += texture2D(uTex, vUv - uOff2) * 0.1238;
+  s += texture2D(uTex, vUv + uOff3) * 0.0663;
+  s += texture2D(uTex, vUv - uOff3) * 0.0663;
+  s += texture2D(uTex, vUv + uOff4) * 0.0276;
+  s += texture2D(uTex, vUv - uOff4) * 0.0276;
+  gl_FragColor = s;
 }"#;
 
     const BLOOM_VS: &str = r#"#version 300 es
@@ -2430,6 +2526,56 @@ void main() {
         let mut out = vec![0.0f32; (w * h * 4) as usize];
         let mut regs = [Lane16::zero(); 32];
         let mut outs = [[Lane16::zero(); 4]; 1];
+        if quad.vrs_2x2 {
+            let mut by = 0i32;
+            while by < h as i32 {
+                let mut bx = 0i32;
+                while bx < w as i32 {
+                    let mut quads = [Lane4::zero(); 4];
+                    let mut vquads = [Lane4::zero(); 4];
+                    for q in 0..4 {
+                        let origin_x = bx + 2 * q as i32;
+                        let u = quad.u0 + (origin_x as f32 + 1.0) * quad.du_dx;
+                        let v = quad.v0 + (by as f32 + 1.0) * quad.dv_dy;
+                        quads[q] = Lane4::splat_f32(u);
+                        vquads[q] = Lane4::splat_f32(v);
+                    }
+                    let inputs = [Lane16(quads), Lane16(vquads)];
+                    assert!(kernel.eval_color(
+                        &inputs,
+                        uniforms,
+                        bound,
+                        Lane16::all_ones(),
+                        &mut outs,
+                        &mut regs,
+                    ));
+                    for q in 0..4 {
+                        let origin_x = bx + 2 * q as i32;
+                        if origin_x >= w as i32 {
+                            continue;
+                        }
+                        let chans = [
+                            outs[0][0].0[q].to_f32s(),
+                            outs[0][1].0[q].to_f32s(),
+                            outs[0][2].0[q].to_f32s(),
+                            outs[0][3].0[q].to_f32s(),
+                        ];
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let at =
+                                    (((by + dy) as u32 * w + (origin_x + dx) as u32) * 4) as usize;
+                                for ch in 0..4 {
+                                    out[at + ch] = chans[ch][0];
+                                }
+                            }
+                        }
+                    }
+                    bx += 8;
+                }
+                by += 2;
+            }
+            return out;
+        }
         let mut qy = 0i32;
         while qy < h as i32 {
             let mut qx = 0i32;
@@ -2726,6 +2872,126 @@ void main() {
     }
 
     #[test]
+    fn bloom_f32_vrs_2x2_matches_block_centres_and_rejects_odd_rects() {
+        let prog = program(BLOOM_VS, BLOOM_FS, GlApi::WebGl2);
+        let tape = tape_of(&prog);
+        let (w, h) = (32u32, 24u32);
+        let rgba = rgba16f_pattern(w, h);
+        let tex = upload_f16(w, h, &rgba);
+        let half: Vec<u16> = rgba.iter().map(|v| f32_to_f16(*v)).collect();
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(half));
+        let sampler = linear_sampler();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, sampler));
+        for vertical in [false, true] {
+            let dir = if vertical {
+                [0.0f32, 1.0 / h as f32]
+            } else {
+                [1.0 / w as f32, 0.0]
+            };
+            let state = state_for(w, h);
+            let quad = fullscreen_quad(w, h, true);
+            let mut target = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false)
+                .expect("target");
+            assert!(run_level(
+                &tape,
+                &dir,
+                &state,
+                &mut target,
+                &level,
+                &sampler,
+                quad
+            ));
+            let got = match &target.colors[0] {
+                Some(ColorPlane::Rgba32F(v)) => v.clone(),
+                _ => panic!("f32 target"),
+            };
+            let want = reference_f32(&tape, &dir, &bound, w, h, quad);
+            let diff = max_f32_diff(&got, &want);
+            assert!(diff <= 1e-4, "bloom vrs vertical={vertical} diff {diff}");
+        }
+        let state = state_for(w, h);
+        let mut odd = fullscreen_quad(w, h, true);
+        odd.y1 = 23;
+        let mut target =
+            RenderTarget::with_colors(w, h, &[ColorFormat::Rgba32F], false, false).expect("target");
+        assert!(!run_level(
+            &tape,
+            &[1.0 / w as f32, 0.0],
+            &state,
+            &mut target,
+            &level,
+            &sampler,
+            odd
+        ));
+    }
+
+    #[test]
+    fn blur_rgba_scissor_and_force_opaque_alpha_match_micro_tape() {
+        let prog = program(BLUR_VS, BLUR_RGBA_FS, GlApi::WebGl1);
+        let tape = tape_of(&prog);
+        let (w, h) = (64u32, 64u32);
+        let bytes = rgba8_pattern(w, h);
+        let tex = upload_rgba8(w, h, &bytes);
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let sampler = linear_sampler();
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, &tex, sampler));
+        let uniforms = blur9_uniforms(1.0 / w as f32, false);
+        let quad = fullscreen_quad(w, h, false);
+        let mut state = state_for(w, h);
+        state.scissor = Some(Rect {
+            x: 5,
+            y: 7,
+            w: 21,
+            h: 13,
+        });
+        let want_full = reference_rgba8(&tape, &uniforms, &bound, w, h, quad);
+        let (cx0, cy0, cx1, cy1) = (5u32, 44u32, 26u32, 57u32);
+        for force in [false, true] {
+            state.force_opaque_alpha = force;
+            let mut target = RenderTarget::with_colors(w, h, &[ColorFormat::Rgba8], false, false)
+                .expect("target");
+            assert!(run_level(
+                &tape,
+                &uniforms,
+                &state,
+                &mut target,
+                &level,
+                &sampler,
+                quad
+            ));
+            let got = target.primary_rgba8().expect("rgba8").to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let at = ((y * w + x) * 4) as usize;
+                    if x >= cx0 && x < cx1 && y >= cy0 && y < cy1 {
+                        let mut want = [
+                            want_full[at],
+                            want_full[at + 1],
+                            want_full[at + 2],
+                            want_full[at + 3],
+                        ];
+                        if force {
+                            want[3] = 255;
+                        }
+                        for c in 0..4 {
+                            let d = (i32::from(got[at + c]) - i32::from(want[c])).abs();
+                            assert!(d <= 1, "pixel ({x},{y}) ch {c} diff {d} force={force}");
+                        }
+                    } else {
+                        assert_eq!(
+                            &got[at..at + 4],
+                            &[0, 0, 0, 0],
+                            "outside scissor ({x},{y}) force={force}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn blur9_vrs_2x2_matches_block_centres_and_rejects_odd_rects() {
         let prog = program(BLUR_VS, BLUR_FS, GlApi::WebGl1);
         let tape = tape_of(&prog);
@@ -2894,5 +3160,157 @@ void main() {
             prepared([[64.0, 32.0], [0.0, 0.0], [64.0, 0.0]], inv_area, 6),
         ];
         assert!(separable_quad_from_tris(&short, &vary, 2, &state, &target, 0, false).is_none());
+    }
+
+    fn scalar_post(
+        px: [f32; 4],
+        out_const: &[Option<f32>; 4],
+        clamp: &[Option<(f32, f32)>; 4],
+        force_alpha: bool,
+    ) -> [f32; 4] {
+        let mut c = px;
+        for ch in 0..4 {
+            if let Some(v) = out_const[ch] {
+                c[ch] = v;
+            } else if let Some((lo, hi)) = clamp[ch] {
+                c[ch] = c[ch].clamp(lo, hi);
+            }
+        }
+        if force_alpha {
+            c[3] = 1.0;
+        }
+        c
+    }
+
+    struct PostConfig {
+        out_const: [Option<f32>; 4],
+        clamp: [Option<(f32, f32)>; 4],
+        force_alpha: bool,
+    }
+
+    #[test]
+    fn write_row_matches_scalar_postprocessing_for_u8_and_f32() {
+        let edge = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -1.5,
+            -0.0,
+            0.0,
+            0.25,
+            0.5,
+            0.999_999_94,
+            1.0,
+            1.5,
+            f32::INFINITY,
+        ];
+        let configs = [
+            PostConfig {
+                out_const: [None; 4],
+                clamp: [None; 4],
+                force_alpha: false,
+            },
+            PostConfig {
+                out_const: [None, None, None, Some(1.0)],
+                clamp: [None; 4],
+                force_alpha: false,
+            },
+            PostConfig {
+                out_const: [None; 4],
+                clamp: [Some((-0.25, 0.5)), Some((0.0, 1.0)), None, Some((0.1, 0.9))],
+                force_alpha: false,
+            },
+            PostConfig {
+                out_const: [Some(0.25), None, Some(0.8), Some(0.3)],
+                clamp: [Some((0.0, 1.0)), Some((-1.0, 0.5)), Some((0.2, 0.7)), None],
+                force_alpha: true,
+            },
+            PostConfig {
+                out_const: [None; 4],
+                clamp: [Some((0.0, 1.0)), None, None, None],
+                force_alpha: true,
+            },
+        ];
+        let stride = 16usize;
+        let height = 3usize;
+        let y = 1usize;
+        for PostConfig {
+            out_const,
+            clamp,
+            force_alpha,
+        } in configs
+        {
+            for vrs in [false, true] {
+                let (x0, width) = if vrs {
+                    (2usize, 8usize)
+                } else {
+                    (3usize, 7usize)
+                };
+                let n = if vrs { width / 2 } else { width };
+                let samples: Vec<Lane4> = (0..n)
+                    .map(|i| {
+                        let at = |k: usize| edge[(i * 5 + k * 3) % edge.len()];
+                        Lane4::from_f32s(at(0), at(1), at(2), at(3))
+                    })
+                    .collect();
+                let mut plan = SeparableDraw::empty();
+                plan.out_const = out_const;
+                plan.clamp = clamp;
+                let out = RowOut::new(&plan, force_alpha);
+
+                let mut bytes = vec![0xABu8; stride * height * 4];
+                {
+                    let mut plane = PlaneMut::U8 {
+                        bytes: &mut bytes,
+                        stride,
+                    };
+                    write_row(&mut plane, y, x0, &samples, vrs, out);
+                    if vrs {
+                        duplicate_row(&mut plane, y, x0, width);
+                    }
+                }
+                let mut want_bytes = vec![0xABu8; stride * height * 4];
+                for (i, px) in samples.iter().enumerate() {
+                    let c = scalar_post(px.to_f32s(), &out_const, &clamp, force_alpha);
+                    let packed = Lane4::from_f32s(c[0], c[1], c[2], c[3]).to_u8x4();
+                    let x = x0 + i * if vrs { 2 } else { 1 };
+                    for dy in 0..if vrs { 2 } else { 1 } {
+                        for dx in 0..if vrs { 2 } else { 1 } {
+                            let at = ((y + dy) * stride + x + dx) * 4;
+                            want_bytes[at..at + 4].copy_from_slice(&packed);
+                        }
+                    }
+                }
+                assert_eq!(bytes, want_bytes, "u8 vrs={vrs} force={force_alpha}");
+
+                let sentinel = -1234.5f32;
+                let mut floats = vec![sentinel; stride * height * 4];
+                {
+                    let mut plane = PlaneMut::F32 {
+                        floats: &mut floats,
+                        stride,
+                    };
+                    write_row(&mut plane, y, x0, &samples, vrs, out);
+                    if vrs {
+                        duplicate_row(&mut plane, y, x0, width);
+                    }
+                }
+                let mut want_floats = vec![sentinel; stride * height * 4];
+                for (i, px) in samples.iter().enumerate() {
+                    let c = scalar_post(px.to_f32s(), &out_const, &clamp, force_alpha);
+                    let x = x0 + i * if vrs { 2 } else { 1 };
+                    for dy in 0..if vrs { 2 } else { 1 } {
+                        for dx in 0..if vrs { 2 } else { 1 } {
+                            let at = ((y + dy) * stride + x + dx) * 4;
+                            want_floats[at..at + 4].copy_from_slice(&c);
+                        }
+                    }
+                }
+                assert_eq!(
+                    floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want_floats.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "f32 vrs={vrs} force={force_alpha}"
+                );
+            }
+        }
     }
 }
