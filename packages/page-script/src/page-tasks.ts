@@ -48,9 +48,9 @@ let activeTimerDeadline: number | undefined;
 const RAF_FRAME_MS = 16;
 const RAF_FRAME_SLACK_MS = 4;
 const RAF_BACKSTOP_STALE_MS = 1_000;
-// The backstop waits out the last frame's measured cost, capped so one slow frame cannot
-// delay the next timer beyond two frames.
-const RAF_BACKSTOP_YIELD_CAP_MS = 32;
+// The backstop waits out the last frame's measured cost, capped at one frame so a slow frame
+// cannot add a second frame of idle time before the next timer.
+const RAF_BACKSTOP_YIELD_CAP_MS = RAF_FRAME_MS;
 
 const IDLE_CALLBACK_BUDGET_MS = 50;
 
@@ -139,6 +139,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
     return 0;
   }
 
+  const wasDriverTurn = rafDriverTurn;
   rafDriverTurn = false;
   // Snapshot handles so callbacks queued during this batch wait for a later batch.
   // Each handle is removed before its callback runs, matching HTML's cancellation/requeue order.
@@ -194,6 +195,7 @@ export function pumpAnimationFrames(deadlineMs?: number): number {
   }
   recheckIntersectionObservers("frame");
   lastPumpMs = Date.now() - pumpStartedAt;
+  if (wasDriverTurn) rafDriverPumpAt = Date.now();
   scheduleRafBackstop();
   return callbacksRun;
 }
@@ -949,8 +951,11 @@ export async function pumpDuePageTasks(): Promise<PageTaskPumpResult> {
         await drainSettleMicrotasks();
         if (Date.now() >= deadlineMs || ++timerTurns >= MAX_PUMP_TIMER_TURNS) break;
       }
-      if (Date.now() < deadlineMs) {
-        const framesPumped = pumpAnimationFrames(deadlineMs);
+      const framesStartedAt = Date.now();
+      if (framesStartedAt < deadlineMs || rafDriverTurn) {
+        const frameDeadlineMs =
+          framesStartedAt < deadlineMs ? deadlineMs : framesStartedAt + RAF_PUMP_BUDGET_MS;
+        const framesPumped = pumpAnimationFrames(frameDeadlineMs);
         const frameDueAt = rafFrameDueAt();
         tasksPumped += framesPumped;
         await null;

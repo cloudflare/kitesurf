@@ -253,6 +253,96 @@ describe("pumpAnimationFrames cadence", () => {
   });
 });
 
+describe("pumpDuePageTasks driver turns", () => {
+  const rafGlobal = globalThis as typeof globalThis & {
+    requestAnimationFrame: (callback: (time: number) => void) => number;
+    cancelAnimationFrame: (id: number) => void;
+  };
+  let driverClock = 2_000_000;
+
+  it("runs a due driver rAF batch after a slow timer overruns the pump budget", async () => {
+    driverClock += 100_000;
+    let now = driverClock;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let rafFired = false;
+    let rafId = 0;
+    try {
+      globalThis.setTimeout(() => {
+        now += 60;
+      }, 0);
+      pageTasks.beginRafDriverTurn(16);
+      rafId = rafGlobal.requestAnimationFrame(() => {
+        rafFired = true;
+      });
+      const result = await pageTasks.pumpDuePageTasks();
+      expect(rafFired).toBe(true);
+      expect(result.pumped).toBe(2);
+    } finally {
+      pageTasks.endRafDriverTurn();
+      if (rafId) rafGlobal.cancelAnimationFrame(rafId);
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("still skips the rAF batch after a slow timer without a driver turn", async () => {
+    driverClock += 100_000;
+    let now = driverClock;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let rafFired = false;
+    let rafId = 0;
+    try {
+      globalThis.setTimeout(() => {
+        now += 60;
+      }, 0);
+      rafId = rafGlobal.requestAnimationFrame(() => {
+        rafFired = true;
+      });
+      const result = await pageTasks.pumpDuePageTasks();
+      expect(rafFired).toBe(false);
+      expect(result.pumped).toBe(1);
+    } finally {
+      if (rafId) rafGlobal.cancelAnimationFrame(rafId);
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("refreshes the driver timestamp after a slow driver rAF callback finishes", () => {
+    driverClock += 100_000;
+    let now = driverClock;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let firstId = 0;
+    let secondId = 0;
+    let secondFired = false;
+    try {
+      pageTasks.beginRafDriverTurn(16);
+      firstId = rafGlobal.requestAnimationFrame(() => {
+        now += 40;
+        secondId = rafGlobal.requestAnimationFrame(() => {
+          secondFired = true;
+        });
+      });
+      now += 16;
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(false);
+
+      // 16ms after completion stays inside the 32ms driver grace window.
+      now += 16;
+      expect(pageTasks.pumpAnimationFrames()).toBe(0);
+      expect(secondFired).toBe(false);
+
+      // 32ms after completion the grace window has expired, so fallback runs.
+      now += 16;
+      expect(pageTasks.pumpAnimationFrames()).toBe(1);
+      expect(secondFired).toBe(true);
+    } finally {
+      pageTasks.endRafDriverTurn();
+      if (firstId) rafGlobal.cancelAnimationFrame(firstId);
+      if (secondId) rafGlobal.cancelAnimationFrame(secondId);
+      nowSpy.mockRestore();
+    }
+  });
+});
+
 afterAll(() => {
   globalThis.setTimeout = realSetTimeout;
   globalThis.clearTimeout = realClearTimeout;
