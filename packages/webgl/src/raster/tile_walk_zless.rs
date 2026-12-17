@@ -758,21 +758,19 @@ impl<'a> Raster<'a> {
                 return false;
             }
             let pos = &self.batch.vrs_pos[..queued];
-            // `qxb == qx + 2` and both origins are non-negative, so the packed key for
-            // the right quad is `key + 2`; one key register covers both quads.
+            // Matching keys are `key` and, when both quads are covered, `key + 2`; clearing
+            // bit 1 accepts both with one mask test per queued origin.
             let both = a_on & b_on;
             let key = if a_on {
                 pack_vrs_origin(qx, qy)
             } else {
                 pack_vrs_origin(qxb, qy)
             };
-            let mut i = 0;
-            while i < pos.len() {
-                let d = pos[i].wrapping_sub(key);
-                if (d == 0) | ((d == 2) & both) {
+            let match_mask = !(u64::from(both) << 1);
+            for &p in pos {
+                if p.wrapping_sub(key) & match_mask == 0 {
                     return true;
                 }
-                i += 1;
             }
             false
         } else {
@@ -835,7 +833,10 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
-            let row_interior = qy >= y0 && qy + 1 < y1;
+            let row_y_mask = 0xFu32
+                & if qy < y0 { !0b0011 } else { 0xFu32 }
+                & if qy + 1 >= y1 { !0b1100 } else { 0xFu32 };
+            let row_interior = row_y_mask == 0xF;
             let row_skip = if skip_blocks != 0 && (ly & 7) != 7 {
                 let by = ((ly as u32) >> 3) & 3;
                 (skip_blocks >> (by << 2)) & 0xF
@@ -860,8 +861,9 @@ impl<'a> Raster<'a> {
                         row_skip != 0 && (lxb & 7) != 7 && row_skip & (1 << ((lxb >> 3) & 3)) != 0;
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
+                        let bounds = row_y_mask | (u32::from(interior) << 4);
                         self.zless_quad_pair::<LEQUAL, false, VRS, CACHED, true>(
-                            tri, qx, qy, tile.x, tile.y, interior, src,
+                            tri, qx, qy, tile.x, tile.y, bounds, src,
                         );
                         qx += 4;
                         continue;
@@ -954,7 +956,10 @@ impl<'a> Raster<'a> {
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let pair_y = (ly as u32) < (TILE_SIZE - 1) as u32;
-            let row_interior = qy >= y0 && qy + 1 < y1;
+            let row_y_mask = 0xFu32
+                & if qy < y0 { !0b0011 } else { 0xFu32 }
+                & if qy + 1 >= y1 { !0b1100 } else { 0xFu32 };
+            let row_interior = row_y_mask == 0xF;
             let row_skip = if skip_blocks != 0 && (ly & 7) != 7 {
                 let by = ((ly as u32) >> 3) & 3;
                 (skip_blocks >> (by << 2)) & 0xF
@@ -980,8 +985,9 @@ impl<'a> Raster<'a> {
                         row_skip != 0 && (lxb & 7) != 7 && row_skip & (1 << ((lxb >> 3) & 3)) != 0;
                     if !skip_b {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
+                        let bounds = row_y_mask | (u32::from(interior) << 4);
                         self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED, false>(
-                            tri, qx, qy, tile.x, tile.y, interior, src,
+                            tri, qx, qy, tile.x, tile.y, bounds, src,
                         );
                         qx += 4;
                         continue;
@@ -1288,43 +1294,32 @@ impl<'a> Raster<'a> {
         qy: i32,
         tile_x: i32,
         tile_y: i32,
-        interior: bool,
+        bounds: u32,
         src: &[f32],
     ) {
         let qxb = qx + 2;
+        let row_y_mask = bounds & 0xF;
+        let interior = bounds & 0x10 != 0;
         if COVERED {
             let (mut cov_a, mut cov_b) = (0xFu32, 0xFu32);
             if !interior {
-                let (bx0, by0, bx1, by1) =
-                    (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-                if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                    if qx < bx0 {
-                        cov_a &= !0b0101;
-                    }
-                    if qx + 1 >= bx1 {
-                        cov_a &= !0b1010;
-                    }
-                    if qy < by0 {
-                        cov_a &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_a &= !0b1100;
-                    }
+                let (bx0, bx1) = (self.zless.x0, self.zless.x1);
+                let mut mask_a = row_y_mask;
+                let mut mask_b = row_y_mask;
+                if qx < bx0 {
+                    mask_a &= !0b0101;
                 }
-                if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                    if qxb < bx0 {
-                        cov_b &= !0b0101;
-                    }
-                    if qxb + 1 >= bx1 {
-                        cov_b &= !0b1010;
-                    }
-                    if qy < by0 {
-                        cov_b &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_b &= !0b1100;
-                    }
+                if qx + 1 >= bx1 {
+                    mask_a &= !0b1010;
                 }
+                if qxb < bx0 {
+                    mask_b &= !0b0101;
+                }
+                if qxb + 1 >= bx1 {
+                    mask_b &= !0b1010;
+                }
+                cov_a &= mask_a;
+                cov_b &= mask_b;
                 if cov_a == 0 && cov_b == 0 {
                     return;
                 }
@@ -1369,83 +1364,31 @@ impl<'a> Raster<'a> {
         let e0a = xs_a.mul(self.zless.ea[0]).add(self.zless.ey[0]);
         let e1a = xs_a.mul(self.zless.ea[1]).add(self.zless.ey[1]);
         let e2a = xs_a.mul(self.zless.ea[2]).add(self.zless.ey[2]);
-        let bounds = if VRS {
-            (0, 0, 0, 0)
-        } else {
-            (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1)
-        };
         let mut cov_a = e0a
             .ge(self.zless.eth[0])
             .and(e1a.ge(self.zless.eth[1]))
             .and(e2a.ge(self.zless.eth[2]))
             .bitmask();
-        if VRS {
-            if !interior && cov_a != 0 {
-                let (bx0, by0, bx1, by1) =
-                    (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-                if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                    // The wide copy applies the same masks in another order so LLVM keeps it
-                    // distinct from the small-box monomorphization.
-                    if WIDE {
-                        if qy < by0 {
-                            cov_a &= !0b0011;
-                        }
-                        if qy + 1 >= by1 {
-                            cov_a &= !0b1100;
-                        }
-                        if qx < bx0 {
-                            cov_a &= !0b0101;
-                        }
-                        if qx + 1 >= bx1 {
-                            cov_a &= !0b1010;
-                        }
-                    } else {
-                        if qx < bx0 {
-                            cov_a &= !0b0101;
-                        }
-                        if qx + 1 >= bx1 {
-                            cov_a &= !0b1010;
-                        }
-                        if qy < by0 {
-                            cov_a &= !0b0011;
-                        }
-                        if qy + 1 >= by1 {
-                            cov_a &= !0b1100;
-                        }
-                    }
+        if !interior && cov_a != 0 {
+            let (bx0, bx1) = (self.zless.x0, self.zless.x1);
+            // The wide copy applies the row mask in another order so LLVM keeps it distinct
+            // from the small-box monomorphization.
+            if WIDE {
+                cov_a &= row_y_mask;
+                if qx < bx0 {
+                    cov_a &= !0b0101;
                 }
-            }
-        } else {
-            let (bx0, by0, bx1, by1) = bounds;
-            if !interior && cov_a != 0 && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                // Same mask order swap as the VRS branch above, for the wide monomorphization.
-                if WIDE {
-                    if qy < by0 {
-                        cov_a &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_a &= !0b1100;
-                    }
-                    if qx < bx0 {
-                        cov_a &= !0b0101;
-                    }
-                    if qx + 1 >= bx1 {
-                        cov_a &= !0b1010;
-                    }
-                } else {
-                    if qx < bx0 {
-                        cov_a &= !0b0101;
-                    }
-                    if qx + 1 >= bx1 {
-                        cov_a &= !0b1010;
-                    }
-                    if qy < by0 {
-                        cov_a &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_a &= !0b1100;
-                    }
+                if qx + 1 >= bx1 {
+                    cov_a &= !0b1010;
                 }
+            } else {
+                if qx < bx0 {
+                    cov_a &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov_a &= !0b1010;
+                }
+                cov_a &= row_y_mask;
             }
         }
         let e0b = xs_b.mul(self.zless.ea[0]).add(self.zless.ey[0]);
@@ -1456,42 +1399,15 @@ impl<'a> Raster<'a> {
             .and(e1b.ge(self.zless.eth[1]))
             .and(e2b.ge(self.zless.eth[2]))
             .bitmask();
-        if VRS {
-            if !interior && cov_b != 0 {
-                let (bx0, by0, bx1, by1) =
-                    (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
-                if qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                    if qxb < bx0 {
-                        cov_b &= !0b0101;
-                    }
-                    if qxb + 1 >= bx1 {
-                        cov_b &= !0b1010;
-                    }
-                    if qy < by0 {
-                        cov_b &= !0b0011;
-                    }
-                    if qy + 1 >= by1 {
-                        cov_b &= !0b1100;
-                    }
-                }
+        if !interior && cov_b != 0 {
+            let (bx0, bx1) = (self.zless.x0, self.zless.x1);
+            if qxb < bx0 {
+                cov_b &= !0b0101;
             }
-        } else {
-            let (bx0, by0, bx1, by1) = bounds;
-            if !interior && cov_b != 0 && (qxb < bx0 || qxb + 1 >= bx1 || qy < by0 || qy + 1 >= by1)
-            {
-                if qxb < bx0 {
-                    cov_b &= !0b0101;
-                }
-                if qxb + 1 >= bx1 {
-                    cov_b &= !0b1010;
-                }
-                if qy < by0 {
-                    cov_b &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov_b &= !0b1100;
-                }
+            if qxb + 1 >= bx1 {
+                cov_b &= !0b1010;
             }
+            cov_b &= row_y_mask;
         }
         if cov_a == 0 && cov_b == 0 {
             return;
