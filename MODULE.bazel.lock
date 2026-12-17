@@ -1328,17 +1328,17 @@
           "REPO_MAPPING:rules_rust+,bazel_tools bazel_tools",
           "REPO_MAPPING:rules_rust+,rules_cc rules_cc+",
           "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.lock 5f84e5874831ec2a4f012f38e8b98103159f6b2d111f64d5dcac248e08856a5e",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 1e050116cbfbb507be10366cb20ba29ce2a555a59044c7ade0c60487b6d57e0b",
-          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json e5062c08d471155461ef9d337c758809dfe3ed1347c4cbcb11405fe9cbe74f73",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//Cargo.toml 969e060ea3ad533484a7f93998b05254dba97baae914756aac067df0b1cca689",
+          "FILE:@@+cargo_workspaces+cargo_ws_core//patched.json 606068de07b646d9ffc20a2fe05e0ef7ac76a9be30ea09941b92cf9198d8196e",
           "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.lock 970fd0e25ba86cf3c7687147446fd22b3ea94efaef56932c065de8bbc3294981",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml f412d6ea9c365e1178c033fc3552936989e6b03096243666d3c9f5e9c2f43625",
-          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json e5062c08d471155461ef9d337c758809dfe3ed1347c4cbcb11405fe9cbe74f73",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//Cargo.toml e845c0c272baf2586c51ca7583d773e17f195bf137548771ba4c3753d574e66b",
+          "FILE:@@+cargo_workspaces+cargo_ws_renderer//patched.json 606068de07b646d9ffc20a2fe05e0ef7ac76a9be30ea09941b92cf9198d8196e",
           "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.lock 7ab32186b5bdd66cb0d1e6efb6cd7c40778724070cf2c4291f01f96fa48272fe",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml f431daec134c44ce609dfd39372767f04ee1f64fa1b70f0f0a7be4908ae34cba",
-          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json e5062c08d471155461ef9d337c758809dfe3ed1347c4cbcb11405fe9cbe74f73",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//Cargo.toml 752ac338ade477b73d17d444b90263d8cc35966c00f2504d7d7c769cbefd696a",
+          "FILE:@@+cargo_workspaces+cargo_ws_scene_host//patched.json 606068de07b646d9ffc20a2fe05e0ef7ac76a9be30ea09941b92cf9198d8196e",
           "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.lock b1f3ee03b6c8f59466b8bda2bf0bf8e92d654e5d5a87f4dc08e3371d51fc0fec",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml e8cbee997ab64996985456dd40b7e544a043b5489e16a8e3a1e003295033e415",
-          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json e5062c08d471155461ef9d337c758809dfe3ed1347c4cbcb11405fe9cbe74f73",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//Cargo.toml 6d6660037288ae189f522db23af142d9cd9c0b052bdbcd40bfbc584032472ff2",
+          "FILE:@@+cargo_workspaces+cargo_ws_wasm_bindgen//patched.json 606068de07b646d9ffc20a2fe05e0ef7ac76a9be30ea09941b92cf9198d8196e",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.lock 700ce60a085805e81be18248290fa55c12fd753835006ab68256b8f397261384",
           "FILE:@@+cargo_workspaces+cargo_ws_memprof//Cargo.toml 6982e34060f201166856e8294a4c4a42cd957eb79df82f72f536b5318e6244b8",
           "FILE:@@//packages/kitesurf-cli/Cargo.lock 152fed308b4920eadd2828ba02d0dda6109d0a733cba973a78a25394334fd143",
@@ -6659,7 +6659,8 @@
               ],
               "patches": [
                 "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0001-Allow-T-and-str-returns-borrowed-from-self.patch",
-                "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0002-Add-wasm_bindgen-object_literal-import-attribute.patch"
+                "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0002-Add-wasm_bindgen-object_literal-import-attribute.patch",
+                "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0003-Add-wasm_bindgen-return_into-export-attribute.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a",
@@ -8907,7 +8908,8 @@
               ],
               "patches": [
                 "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0001-Allow-T-and-str-returns-borrowed-from-self.patch",
-                "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0002-Add-wasm_bindgen-object_literal-import-attribute.patch"
+                "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0002-Add-wasm_bindgen-object_literal-import-attribute.patch",
+                "@@//scripts:patches/wasm-bindgen-macro-support-0.2.130/0003-Add-wasm_bindgen-return_into-export-attribute.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a",
@@ -10797,7 +10799,8 @@
                 "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0002-Cross-strings-as-UTF-16-or-Latin-1-units.patch",
                 "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0003-Add-short-ASCII-fast-path-in-getStringFromWasm.patch",
                 "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0004-Add-JsValue-kind-to-classify-a-value-in-one-call.patch",
-                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0005-Emit-plain-JS-object-literals-for-object_literal-imp.patch"
+                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0005-Emit-plain-JS-object-literals-for-object_literal-imp.patch",
+                "@@//scripts:patches/wasm-bindgen-cli-support-0.2.130/0006-Support-caller-supplied-output-buffers-for-return_in.patch"
               ],
               "remote_patch_strip": 1,
               "sha256": "2a0b02907e04196ef0148c858bb700aa3916630f8a6fb1dfed0924443239469b",

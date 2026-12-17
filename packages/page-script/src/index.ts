@@ -80,7 +80,6 @@ import {
   startupUserAgent,
   startupReferrer,
   startupReferrerPolicy,
-  coreWasmMemory,
   getCoreWasmMemoryBytes,
   getCoreWasmMemoryInitialBytes,
 } from "./startup-probe.ts";
@@ -213,7 +212,14 @@ import {
 } from "./handles.ts";
 import { drainInitShims, installInitShims } from "./init-shims.ts";
 import { deferShimStats, drainDeferParked, installDeferShim } from "./defer-shim.ts";
-import { isNativeUint8Array, nativeApply, responseHeaderGet } from "./native-http.ts";
+import {
+  byteControllerClose,
+  byteControllerEnqueue,
+  isNativeUint8Array,
+  nativeApply,
+  newNativeByteReadableStream,
+  responseHeaderGet,
+} from "./native-http.ts";
 import { captureTrustedFetch, trustedFetch } from "./trusted-fetch.ts";
 import {
   awaitDeferredFontBytes,
@@ -6823,8 +6829,7 @@ function byteStream(
     freed = true;
     source.free();
   };
-  return new ReadableStream({
-    type: "bytes",
+  return newNativeByteReadableStream({
     pull(controller) {
       let chunk: Uint8Array;
       try {
@@ -6834,11 +6839,11 @@ function byteStream(
         throw error;
       }
       if (chunk.byteLength > 0) {
-        controller.enqueue(chunk);
+        byteControllerEnqueue(controller, chunk);
         return;
       }
       release();
-      controller.close();
+      byteControllerClose(controller);
     },
     cancel: release,
   });
@@ -7343,10 +7348,24 @@ function renderQueryDomScene(context: QueryDomRecordSceneContext): QueryDomRecor
   let partialClip = context.partialPlan.partialClip;
   const extraPatches: ScenePatch[] = [];
   try {
-    const memory = coreWasmMemory;
     const renderScene = rawImages
-      ? (...args: Parameters<typeof paint.renderSceneRaw>) =>
-          renderSceneRawPooled(paint, memory, ...args)
+      ? (
+          scrollX: number,
+          scrollY: number,
+          overdrawTop: number,
+          overdrawBottom: number,
+          omitBackground: boolean,
+          clientWireArg: boolean,
+        ) =>
+          renderSceneRawPooled(
+            paint,
+            scrollX,
+            scrollY,
+            overdrawTop,
+            overdrawBottom,
+            omitBackground,
+            clientWireArg,
+          )
       : paint.renderScene.bind(paint);
     const renderClip = (rawImages ? paint.renderSceneClipRaw : paint.renderSceneClip).bind(paint);
     if (context.partialPlan.scrollClips.length > 0 && !hasClip) {
