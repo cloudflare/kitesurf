@@ -198,6 +198,18 @@ pub(super) fn zless_tri(
     zless.sink = 0;
 }
 
+/// True when the triangle's depth and edge planes are all finite for a covered-tile walk.
+#[inline(never)]
+fn tri_depth_finite(tri: &PreparedTri, bias: f32) -> bool {
+    let edges = tri.edges();
+    tri.z.iter().all(|z| z.is_finite())
+        && bias.is_finite()
+        && tri.inv_area.is_finite()
+        && edges
+            .iter()
+            .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite())
+}
+
 /// Clipped tile-local AABB of one triangle, returned scalar so the dispatch keeps no
 /// vector bounds live across its calls.
 #[inline(never)]
@@ -228,6 +240,12 @@ pub(super) fn quad_cov_bounds(qx: i32, qy: i32, x0: i32, y0: i32, x1: i32, y1: i
         cov &= !0b1100;
     }
     cov
+}
+
+/// Tile-local base index of row `row` folded into the cache with the flat tile mask.
+#[inline(always)]
+fn depth_row_base(row: i32) -> usize {
+    ((row as usize) << 5) & TILE_MASK
 }
 
 /// Loads one cached depth quad at tile-local `(col, row)` with `row_base` already masked.
@@ -262,6 +280,55 @@ fn cached_depth_quad(
     }
 }
 
+/// Loads one cached depth quad from pre-masked `row0`/`row1` bases, pairing each row load.
+#[inline(always)]
+fn cached_depth_quad_pair(
+    cache: &TileCache,
+    row0: usize,
+    row1: usize,
+    col: i32,
+    interior: bool,
+) -> Lane4 {
+    if interior {
+        let idx = row0 + col as usize;
+        let idx1 = row1 + col as usize;
+        if let (Some(&[a, b]), Some(&[c, d])) = (
+            cache.depth.get(idx..idx + 2),
+            cache.depth.get(idx1..idx1 + 2),
+        ) {
+            return Lane4::from_f32s(a, b, c, d);
+        }
+    }
+    let c0 = (col as usize) & (TILE_SIZE as usize - 1);
+    let c1 = ((col + 1) as usize) & (TILE_SIZE as usize - 1);
+    Lane4::from_f32s(
+        cache.depth[(row0 + c0) & TILE_MASK],
+        cache.depth[(row0 + c1) & TILE_MASK],
+        cache.depth[(row1 + c0) & TILE_MASK],
+        cache.depth[(row1 + c1) & TILE_MASK],
+    )
+}
+
+/// Loads four adjacent depth values of one covered-tile strip from the cache.
+#[inline(always)]
+fn load_depth_row4(cache: &TileCache, idx: usize) -> Lane4 {
+    let idx = idx & (TILE_PIXELS - 4);
+    let Some(&[a, b, c, d]) = cache.depth.get(idx..idx + 4) else {
+        return Lane4::splat_f32(1.0);
+    };
+    Lane4::from_f32s(a, b, c, d)
+}
+
+/// Stores four adjacent depth values of one covered-tile strip into the cache.
+#[inline(always)]
+fn store_depth_row4(cache: &mut TileCache, idx: usize, z: Lane4) {
+    let idx = idx & (TILE_PIXELS - 4);
+    let Some(dst) = cache.depth.get_mut(idx..idx + 4) else {
+        return;
+    };
+    dst.copy_from_slice(&z.to_f32s());
+}
+
 /// Average of the four lanes of a full VRS quad, in the scalar left-to-right order so the
 /// centre barycentrics stay bit-identical.
 #[inline(always)]
@@ -281,13 +348,33 @@ fn quad_center_lane(w: Lane4) -> f32 {
     }
 }
 
-/// One quad of the read-only early-Z walk. Outlined so the span loop keeps no vectors
-/// live across the batch flush call; `covered`, `interior`, and `finite_depth` pack into
-/// `flags` bit 0, 1, and 2 so every (CMP, VRS) monomorphization is shared by both
-/// `COVERED` variants and stays out of line.
+/// Outlined batch slot fill for one passing read-only fine quad, keeping the walker's
+/// frame small while the batch lives in its own register allocation.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn read_only_quad<const CMP: u8, const VRS: bool>(
+fn queue_read_only_quad(
+    r: &mut Raster<'_>,
+    tri: &PreparedTri,
+    qx: i32,
+    qy: i32,
+    cov_bits: u32,
+    ok_bits: u32,
+    w1: Lane4,
+    w2: Lane4,
+    z: Lane4,
+    row_mask: u32,
+    src: &[f32],
+) {
+    r.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src);
+}
+
+/// One quad of the read-only early-Z walk, monomorphized on whether the tile cache exists
+/// so the hot cached path keeps its loaded depth in a register. `covered`, `interior`, and
+/// `finite_depth` pack into `flags` bit 0, 1, and 2 so every (CMP, VRS) monomorphization is
+/// shared by both `COVERED` variants and stays out of line.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn read_only_quad_impl<const CMP: u8, const VRS: bool, const CACHED: bool>(
     r: &mut Raster<'_>,
     tri: &PreparedTri,
     src: &[f32],
@@ -302,28 +389,27 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
     let tile_y = r.tile.y;
     let row = qy - tile_y;
     let lx = qx - tile_x;
-    let xs = quad_xs(qx, &r.zless);
+    let qf = qx as f32;
+    let xs = Lane4::from_f32s(qf + 0.5, qf + 1.5, qf + 0.5, qf + 1.5);
     let (cov_bits, e0, e2) = if covered {
         let mut cov = 0xF;
         if !interior {
             let (bx0, by0, bx1, by1) = (r.zless.x0, r.zless.y0, r.zless.x1, r.zless.y1);
-            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                if qx < bx0 {
-                    cov &= !0b0101;
-                }
-                if qx + 1 >= bx1 {
-                    cov &= !0b1010;
-                }
-                if qy < by0 {
-                    cov &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov &= !0b1100;
-                }
+            if qx < bx0 {
+                cov &= !0b0101;
             }
-        }
-        if cov == 0 {
-            return;
+            if qx + 1 >= bx1 {
+                cov &= !0b1010;
+            }
+            if qy < by0 {
+                cov &= !0b0011;
+            }
+            if qy + 1 >= by1 {
+                cov &= !0b1100;
+            }
+            if cov == 0 {
+                return;
+            }
         }
         let e0 = xs.mul(r.zless.ea[0]).add(r.zless.ey[0]);
         let e2 = xs.mul(r.zless.ea[2]).add(r.zless.ey[2]);
@@ -342,23 +428,21 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
         }
         if !interior {
             let (bx0, by0, bx1, by1) = (r.zless.x0, r.zless.y0, r.zless.x1, r.zless.y1);
-            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
-                if qx < bx0 {
-                    cov &= !0b0101;
-                }
-                if qx + 1 >= bx1 {
-                    cov &= !0b1010;
-                }
-                if qy < by0 {
-                    cov &= !0b0011;
-                }
-                if qy + 1 >= by1 {
-                    cov &= !0b1100;
-                }
+            if qx < bx0 {
+                cov &= !0b0101;
             }
-        }
-        if cov == 0 {
-            return;
+            if qx + 1 >= bx1 {
+                cov &= !0b1010;
+            }
+            if qy < by0 {
+                cov &= !0b0011;
+            }
+            if qy + 1 >= by1 {
+                cov &= !0b1100;
+            }
+            if cov == 0 {
+                return;
+            }
         }
         (cov, e0, e2)
     };
@@ -366,19 +450,20 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
     let w2 = e0.mul(inv_area);
     let w1 = e2.mul(inv_area);
     let z = interp_depth_lane(&r.zless.zc, w1, w2, r.zless.bias);
-    let row_base = (row as usize).wrapping_mul(TILE_STRIDE);
-    let cur = match r.cache.as_ref() {
-        Some(cache) => cached_depth_quad(cache, row, row_base, lx, interior),
-        None => {
-            if interior {
-                r.load_depth_quad_cache_interior(qx, qy)
-            } else {
-                r.load_depth_quad_cache_boundary(qx, qy)
-            }
-        }
+    let row0 = depth_row_base(row);
+    let row1 = depth_row_base(row + 1);
+    let cur = if CACHED {
+        let Some(cache) = r.cache.as_deref() else {
+            return;
+        };
+        cached_depth_quad_pair(cache, row0, row1, lx, interior)
+    } else if interior {
+        r.load_depth_quad_cache_interior(qx, qy)
+    } else {
+        r.load_depth_quad_cache_boundary(qx, qy)
     };
     let zl = if finite_depth {
-        z.max(r.zless.zero).min(r.zless.one)
+        z.max(Lane4::zero()).min(Lane4::splat_f32(1.0))
     } else {
         sanitize_depth_lane(z)
     };
@@ -442,8 +527,41 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
             }
         }
     } else {
-        r.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src);
+        queue_read_only_quad(r, tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src);
     }
+}
+
+/// Cached-tile entry for one read-only early-Z quad, shared by every `COVERED` variant.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_only_quad<const CMP: u8, const VRS: bool>(
+    r: &mut Raster<'_>,
+    tri: &PreparedTri,
+    src: &[f32],
+    qx: i32,
+    qy: i32,
+    flags: u32,
+) {
+    if r.cache.is_none() {
+        read_only_quad_uncached::<CMP, VRS>(r, tri, src, qx, qy, flags);
+        return;
+    }
+    read_only_quad_impl::<CMP, VRS, true>(r, tri, src, qx, qy, flags);
+}
+
+/// Cache-less fallback for the read-only early-Z walk, outlined so the hot path is cache-only.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_only_quad_uncached<const CMP: u8, const VRS: bool>(
+    r: &mut Raster<'_>,
+    tri: &PreparedTri,
+    src: &[f32],
+    qx: i32,
+    qy: i32,
+    flags: u32,
+) {
+    read_only_quad_impl::<CMP, VRS, false>(r, tri, src, qx, qy, flags);
 }
 
 /// Runtime-indexed read-only span dispatch, so `wasm-opt` keeps each span out of the
@@ -703,6 +821,28 @@ impl<'a> Raster<'a> {
             return;
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        // A triangle spanning the whole 32x32 tile skips every edge test and bounds mask.
+        let full_tile = tile.w == TILE_SIZE
+            && tile.h == TILE_SIZE
+            && tri.min[0] <= tile.x
+            && tri.min[1] <= tile.y
+            && tri.max[0] >= tile.x + TILE_SIZE
+            && tri.max[1] >= tile.y + TILE_SIZE
+            && tri_covers_tile(
+                tri,
+                tile,
+                self.ctx.clip,
+                self.target.width as i32,
+                self.target.height as i32,
+            );
+        if full_tile {
+            let finite = tri_depth_finite(tri, self.zless.bias);
+            if finite {
+                self.depth_only_covered::<LEQUAL>(tri);
+                self.tighten_hiz(tri);
+                return;
+            }
+        }
         let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
         if covered {
             self.depth_only_span::<LEQUAL, true>(tri, x0, y0, x1, y1);
@@ -710,6 +850,109 @@ impl<'a> Raster<'a> {
             self.depth_only_span::<LEQUAL, false>(tri, x0, y0, x1, y1);
         }
         self.tighten_hiz(tri);
+    }
+
+    /// Full-tile depth-only walk: every pixel of the 32x32 tile is covered, so no edge or
+    /// bounds tests run. Each 4x1 strip loads and stores one contiguous depth row; per-pixel
+    /// coordinates use the absolute even quad-grid parity so depth stays bit-identical.
+    #[inline(never)]
+    pub(super) fn depth_only_covered<const LEQUAL: bool>(&mut self, tri: &PreparedTri) {
+        let tile = *self.tile;
+        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        if skip_blocks == 0xFFFF {
+            #[cfg(test)]
+            if let Some(cache) = self.cache.as_mut() {
+                cache.hiz_skips += (TILE_SIZE * TILE_SIZE / 4) as usize;
+            }
+            return;
+        }
+        debug_assert!(self.hiz_track, "depth-only walk requires Hi-Z tracking");
+        let Raster {
+            cache, hiz, zless, ..
+        } = self;
+        let Some(cache) = cache.as_deref_mut() else {
+            return;
+        };
+        let HizState {
+            written: hiz_written,
+            tri_blocks: hiz_blocks,
+            ..
+        } = hiz;
+        let ea0 = zless.ea[0];
+        let ea2 = zless.ea[2];
+        let inv_area = zless.inv_area;
+        let zc = zless.zc;
+        let bias = zless.bias;
+        let zero = zless.zero;
+        let one = zless.one;
+        let mut dirty = 0u32;
+        let mut tri_blocks = 0u16;
+        let mut ly = 0i32;
+        while ly < TILE_SIZE {
+            let y = tile.y + ly;
+            let yv = if y & 1 == 0 {
+                y as f32 + 0.5
+            } else {
+                (y - 1) as f32 + 1.5
+            };
+            let ys = Lane4::splat_f32(yv);
+            let ey0 = zless.eb[0].mul(ys).add(zless.ec[0]);
+            let ey2 = zless.eb[2].mul(ys).add(zless.ec[2]);
+            let row_base = (ly as usize) * TILE_STRIDE;
+            let by_bits = (((ly as u32) >> 3) << 2) as usize & 0xC;
+            let bit_row = ((ly & 7) as u32) * 8;
+            let mut row_ok = false;
+            let mut lx = 0i32;
+            while lx < TILE_SIZE {
+                let x = tile.x + lx;
+                let b = (by_bits | (((lx >> 3) as usize) & 3)) & 15;
+                if skip_blocks != 0 && skip_blocks & (1 << b) != 0 {
+                    lx += 4;
+                    continue;
+                }
+                let xs = if x & 1 == 0 {
+                    let a = x as f32;
+                    let c = (x + 2) as f32;
+                    Lane4::from_f32s(a + 0.5, a + 1.5, c + 0.5, c + 1.5)
+                } else {
+                    let a = (x - 1) as f32;
+                    let b = (x + 1) as f32;
+                    let c = (x + 3) as f32;
+                    Lane4::from_f32s(a + 1.5, b + 0.5, b + 1.5, c + 0.5)
+                };
+                let e0 = xs.mul(ea0).add(ey0);
+                let e2 = xs.mul(ea2).add(ey2);
+                let w2 = e0.mul(inv_area);
+                let w1 = e2.mul(inv_area);
+                let z = interp_depth_lane(&zc, w1, w2, bias);
+                let zl = z.max(zero).min(one);
+                let base = row_base + lx as usize;
+                let cur = load_depth_row4(cache, base);
+                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                let mask = pass.bitmask();
+                if mask == 0 {
+                    lx += 4;
+                    continue;
+                }
+                let out = if mask == 0xF {
+                    zl
+                } else {
+                    Lane4::select(pass, zl, cur)
+                };
+                store_depth_row4(cache, base, out);
+                row_ok = true;
+                let bit = bit_row + ((lx & 7) as u32);
+                hiz_written[b] |= (mask as u64) << bit;
+                tri_blocks |= 1u16 << b;
+                lx += 4;
+            }
+            if row_ok {
+                dirty |= 1u32 << ((ly as u32) & (TILE_SIZE as u32 - 1));
+            }
+            ly += 1;
+        }
+        cache.dirty_depth |= dirty;
+        *hiz_blocks |= tri_blocks;
     }
 
     /// One clipped box of the depth-only walk, with the same 8x8 Hi-Z block skips as
@@ -800,10 +1043,10 @@ impl<'a> Raster<'a> {
                     xs = xs.add(two);
                     continue;
                 }
-                let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                let (cov_bits, e0, e2) = if COVERED {
+                let (cov_bits, e0, e2, interior) = if COVERED {
+                    let interior = row_interior && qx >= x_int0 && qx < x_int1;
                     let mut cov = 0xF;
-                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                    if !interior {
                         if qx < bx0 {
                             cov &= !0b0101;
                         }
@@ -824,7 +1067,7 @@ impl<'a> Raster<'a> {
                     }
                     let e0 = xs.mul(ea[0]).add(ey[0]);
                     let e2 = xs.mul(ea[2]).add(ey[2]);
-                    (cov, e0, e2)
+                    (cov, e0, e2, interior)
                 } else {
                     let eth = self.zless.eth;
                     let e0 = xs.mul(ea[0]).add(ey[0]);
@@ -840,7 +1083,8 @@ impl<'a> Raster<'a> {
                         xs = xs.add(two);
                         continue;
                     }
-                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
+                    let interior = row_interior && qx >= x_int0 && qx < x_int1;
+                    if !interior {
                         if qx < bx0 {
                             cov &= !0b0101;
                         }
@@ -859,7 +1103,7 @@ impl<'a> Raster<'a> {
                         xs = xs.add(two);
                         continue;
                     }
-                    (cov, e0, e2)
+                    (cov, e0, e2, interior)
                 };
                 let w2 = e0.mul(inv_area);
                 let w1 = e2.mul(inv_area);
@@ -877,7 +1121,7 @@ impl<'a> Raster<'a> {
                     xs = xs.add(two);
                     continue;
                 }
-                let base = (row_base + lx as usize) & TILE_MASK;
+                let base = row_base.wrapping_add(lx as usize) & TILE_MASK;
                 let at1 = (base + 1) & TILE_MASK;
                 let at2 = (base + TILE_STRIDE) & TILE_MASK;
                 let at3 = (at2 + 1) & TILE_MASK;
@@ -2196,6 +2440,283 @@ void main() {
                 render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, true);
             assert_identical(&fast, &vm_tiled);
             assert_identical(&fast, &untiled);
+        }
+    }
+
+    fn assert_depth_bits_identical(a: &[f32], b: &[f32], label: &str) {
+        assert_eq!(a.len(), b.len(), "{label} length");
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{label} pixel {i}: {x} vs {y}");
+        }
+    }
+
+    fn covering_tri(bias: f32) -> PreparedTri {
+        let pos = [[-128.0, -128.0], [512.0, -128.0], [-128.0, 512.0]];
+        let area = (pos[1][0] - pos[0][0]) * (pos[2][1] - pos[0][1])
+            - (pos[1][1] - pos[0][1]) * (pos[2][0] - pos[0][0]);
+        PreparedTri {
+            pos,
+            z: [0.15, 0.55, 0.85],
+            inv_w: [1.0; 3],
+            inv_area: 1.0 / area,
+            depth_bias: bias,
+            min: [-128, -128],
+            max: [512, 512],
+            front_facing: true,
+            inv_inv_w: 1.0,
+            vary_base: 0,
+        }
+    }
+
+    fn depth_only_direct<const LEQUAL: bool>(
+        prog: &CompiledProgram,
+        tri: &PreparedTri,
+        tile: Rect,
+        init_depth: &[f32],
+        mode: u8,
+    ) -> (Vec<f32>, [u64; 16], u16, [u32; 16]) {
+        let (w, h) = (64u32, 64u32);
+        let mut t = RenderTarget::new(w, h, true, false).expect("render target");
+        let mut cache = Box::new(TileCache::default());
+        cache.depth.copy_from_slice(init_depth);
+        cache.hiz_valid = true;
+        cache.hiz_max = [1.0; 16];
+        let viewport = Rect {
+            x: 0,
+            y: 0,
+            w: w as i32,
+            h: h as i32,
+        };
+        let st = DrawState {
+            viewport,
+            depth: DepthState {
+                test_enabled: true,
+                write_mask: true,
+                func: CompareFunc::Less,
+                ..DepthState::default()
+            },
+            ..DrawState::default()
+        };
+        let samplers = NullSampler;
+        let mut ctx = Box::new(DrawCtx {
+            program: prog,
+            fs_uniforms: &[],
+            samplers: &samplers,
+            state: &st,
+            clip: viewport,
+            height: h as f32,
+            vary_stride: 0,
+            flat_mask: 0,
+            uses_discard: false,
+            fast_color: None,
+            fast_rgba: None,
+            fast_packed: None,
+            color_outputs: 1,
+            writes_color: false,
+            has_depth: true,
+            has_stencil: false,
+            cache: CachePlan::default(),
+            builtin_mask: 0,
+            needs_depth: true,
+            has_pixel_test: false,
+            opaque_direct_color: false,
+            color_is_rgba8: true,
+            force_opaque_alpha: false,
+            line_batching: false,
+            frag_depth: false,
+            vrs_2x2: false,
+        });
+        let mut batch = Box::new(Batch::default());
+        let mut vm = ShaderVm::new();
+        let mut hiz = HizState::default();
+        let mut consts = VrsConsts::default();
+        let mut tile_rect = tile;
+        let x0 = tri.min[0].max(tile.x);
+        let x1 = tri.max[0].min(tile.x + tile.w);
+        let y0 = tri.min[1].max(tile.y);
+        let y1 = tri.max[1].min(tile.y + tile.h);
+        {
+            let mut raster = Raster::new(
+                &mut ctx,
+                &[],
+                &[],
+                &mut batch,
+                &mut t,
+                Some(cache.as_mut()),
+                &mut vm,
+                None,
+                &mut hiz,
+                &mut consts,
+                &mut tile_rect,
+            );
+            raster.hiz_track = true;
+            zless_tri(&mut raster.zless, tri, x0, y0, x1, y1);
+            match mode {
+                0 => raster.depth_only_covered::<LEQUAL>(tri),
+                1 => raster.depth_only_span::<LEQUAL, true>(tri, x0, y0, x1, y1),
+                _ => raster.depth_only_span::<LEQUAL, false>(tri, x0, y0, x1, y1),
+            }
+            raster.tighten_hiz(tri);
+        }
+        let hiz_bits = cache.hiz_max.map(f32::to_bits);
+        (cache.depth.to_vec(), hiz.written, hiz.tri_blocks, hiz_bits)
+    }
+
+    fn assert_depth_only_parity<const LEQUAL: bool>() {
+        let prog = program();
+        let init_all = [1.0f32; TILE_PIXELS];
+        let mut init_mixed = [1.0f32; TILE_PIXELS];
+        for (i, m) in init_mixed.iter_mut().enumerate() {
+            *m = match i % 5 {
+                0 => 0.05,
+                1 => 0.35,
+                2 => 0.75,
+                3 => 0.0,
+                _ => 1.0,
+            };
+        }
+        let inits = [&init_all[..], &init_mixed[..]];
+        for bias in [0.0f32, 0.06, -0.04] {
+            let tri = covering_tri(bias);
+            for (tx, ty) in [(0, 0), (1, 1), (3, 5)] {
+                let tile = Rect {
+                    x: tx,
+                    y: ty,
+                    w: TILE_SIZE,
+                    h: TILE_SIZE,
+                };
+                for init in inits {
+                    let covered = depth_only_direct::<LEQUAL>(&prog, &tri, tile, init, 0);
+                    let span_covered = depth_only_direct::<LEQUAL>(&prog, &tri, tile, init, 1);
+                    let span_bounds = depth_only_direct::<LEQUAL>(&prog, &tri, tile, init, 2);
+                    let label = format!("lequal={LEQUAL} bias={bias} tile=({tx},{ty})");
+                    assert_depth_bits_identical(&covered.0, &span_covered.0, &label);
+                    assert_depth_bits_identical(&covered.0, &span_bounds.0, &label);
+                    // Aligned tile origins share the quad grid, so Hi-Z block bits agree.
+                    if (tx, ty) == (0, 0) {
+                        assert_eq!(covered.1, span_covered.1, "{label} hiz written");
+                        assert_eq!(covered.1, span_bounds.1, "{label} hiz written");
+                        assert_eq!(covered.2, span_covered.2, "{label} hiz blocks");
+                        assert_eq!(covered.2, span_bounds.2, "{label} hiz blocks");
+                        assert_eq!(covered.3, span_covered.3, "{label} hiz max");
+                        assert_eq!(covered.3, span_bounds.3, "{label} hiz max");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depth_only_covered_matches_span_bit_exact() {
+        assert_depth_only_parity::<false>();
+        assert_depth_only_parity::<true>();
+    }
+
+    fn projected_vertex(w: f32, h: f32, x: f32, y: f32, z: f32, color: [f32; 4]) -> ClipVertex {
+        let cx = (x / w) * 2.0 - 1.0;
+        let cy = 1.0 - (y / h) * 2.0;
+        varying(cx, cy, z, 1.0, &color)
+    }
+
+    fn prepass_scene(w: u32, h: u32) -> Vec<ClipVertex> {
+        let (wf, hf) = (w as f32, h as f32);
+        let mut verts = Vec::new();
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let a = projected_vertex(wf, hf, -128.0, -128.0, 0.85, red);
+        let b = projected_vertex(wf, hf, 512.0, -128.0, 0.2, red);
+        let c = projected_vertex(wf, hf, -128.0, 512.0, 0.55, red);
+        verts.extend_from_slice(&[a, b, c]);
+        let d = projected_vertex(wf, hf, 8.0, 8.0, 0.3, green);
+        let e = projected_vertex(wf, hf, 56.0, 16.0, 0.7, green);
+        let f = projected_vertex(wf, hf, 24.0, 60.0, 0.1, green);
+        verts.extend_from_slice(&[d, e, f]);
+        verts
+    }
+
+    #[test]
+    fn depth_prepass_zequal_two_pass_matches_generic_bit_exact() {
+        let prog = program();
+        let (w, h) = (64u32, 64u32);
+        let verts = prepass_scene(w, h);
+        for func in [CompareFunc::Less, CompareFunc::Lequal] {
+            for (factor, units) in [(0.0f32, 0.0f32), (1.25f32, 2.0f32)] {
+                let mut prepass = state(w, h);
+                prepass.depth = DepthState {
+                    test_enabled: true,
+                    write_mask: true,
+                    func,
+                    ..DepthState::default()
+                };
+                prepass.color_mask = [false; 4];
+                prepass.polygon_offset_enabled = factor != 0.0;
+                prepass.polygon_offset_factor = factor;
+                prepass.polygon_offset_units = units;
+                let mut equal = state(w, h);
+                equal.depth = DepthState {
+                    test_enabled: true,
+                    write_mask: false,
+                    func: CompareFunc::Equal,
+                    ..DepthState::default()
+                };
+                equal.polygon_offset_enabled = factor != 0.0;
+                equal.polygon_offset_factor = factor;
+                equal.polygon_offset_units = units;
+                let run = |generic: bool| -> (RenderTarget, Vec<f32>, Rasterizer) {
+                    let mut t = target(w, h);
+                    t.clear_color([0.0, 0.0, 0.0, 0.0], [true; 4], None);
+                    t.clear_depth(1.0, true, None);
+                    let mut raster = Rasterizer::new();
+                    let mut vm = ShaderVm::new();
+                    let prepass_st = if generic {
+                        generic_state(prepass)
+                    } else {
+                        prepass
+                    };
+                    raster.draw_primitives(
+                        PrimitiveMode::Triangles,
+                        &verts,
+                        &prog,
+                        &[],
+                        &NullSampler,
+                        &prepass_st,
+                        &mut t,
+                        &mut vm,
+                    );
+                    let prepass_depth = t.depth.clone().expect("depth attachment");
+                    t.clear_color([0.0, 0.0, 0.0, 0.0], [true; 4], None);
+                    let equal_st = if generic { generic_state(equal) } else { equal };
+                    raster.draw_primitives(
+                        PrimitiveMode::Triangles,
+                        &verts,
+                        &prog,
+                        &[],
+                        &NullSampler,
+                        &equal_st,
+                        &mut t,
+                        &mut vm,
+                    );
+                    (t, prepass_depth, raster)
+                };
+                let (fast, fast_prepass, fast_raster) = run(false);
+                assert!(
+                    fast_raster.read_only_zless_quads > 0,
+                    "EQUAL pass must take the read-only early-Z path"
+                );
+                let (generic, generic_prepass, _) = run(true);
+                let label = format!("func={func:?} offset=({factor},{units})");
+                assert_depth_bits_identical(&fast_prepass, &generic_prepass, &label);
+                assert_depth_bits_identical(
+                    fast.depth.as_deref().expect("depth"),
+                    generic.depth.as_deref().expect("depth"),
+                    &label,
+                );
+                assert_eq!(
+                    fast.primary_rgba8().expect("rgba8"),
+                    generic.primary_rgba8().expect("rgba8"),
+                    "{label} color"
+                );
+            }
         }
     }
 }
