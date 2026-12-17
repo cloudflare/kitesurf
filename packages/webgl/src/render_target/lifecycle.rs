@@ -2,9 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::clear::{
-    fill_alpha_255, fill_clean_tiles, fill_clean_tiles_in_rect, fill_f32_span, fill_rgba32f_span,
-};
+use super::clear::{fill_alpha_255, fill_clean_tiles, fill_clean_tiles_in_rect, fill_f32_span};
 use super::geometry::{dst_topdown_region, rect_fits_plane, row_span};
 use super::plane::{plane_len, ColorFormat, ColorPlane, TileClean, TILE_CLEAN_SIZE};
 use super::state::Rect;
@@ -68,8 +66,6 @@ pub struct RenderTarget {
     hiz_blocks: Vec<HzBlock>,
     /// Bit `i` set when `hiz_blocks[i]` bounds every depth pixel of tile `i`.
     hiz_valid: Vec<u64>,
-    /// Opt-in for whole-plane `Rgba32F` color0 clear deferral on GL-owned FBO targets.
-    pub(crate) color0_f32_defer: bool,
 }
 
 impl RenderTarget {
@@ -85,7 +81,6 @@ impl RenderTarget {
             frame_dirty: Vec::new(),
             hiz_blocks: Vec::new(),
             hiz_valid: Vec::new(),
-            color0_f32_defer: false,
         }
     }
 
@@ -147,7 +142,6 @@ impl RenderTarget {
             frame_dirty,
             hiz_blocks,
             hiz_valid,
-            color0_f32_defer: false,
         })
     }
 
@@ -198,7 +192,6 @@ impl RenderTarget {
             frame_dirty,
             hiz_blocks,
             hiz_valid,
-            color0_f32_defer: false,
         })
     }
 
@@ -353,43 +346,11 @@ impl RenderTarget {
         self.clean.stencil_deferred
     }
 
-    /// True while a whole-plane `Rgba32F` color0 clear still has not written the plane.
-    pub fn is_color0_f32_deferred(&self) -> bool {
-        self.clean.color0_f32_deferred
-    }
-
-    /// Enables deferred whole-plane `Rgba32F` color0 clears for this target.
-    pub(crate) fn enable_color0_f32_deferral(&mut self) {
-        self.color0_f32_defer = true;
-    }
-
     /// Forgets every clean tile, after a mutation that is not a whole-plane clear.
     pub fn invalidate_all_clean(&mut self) {
         self.materialize_all();
         self.clean.invalidate_all();
         self.invalidate_hiz();
-    }
-
-    /// Writes the pending whole-plane `Rgba32F` clear value into color0.
-    pub fn materialize_color0_f32(&mut self) {
-        if !self.clean.color0_f32_deferred {
-            return;
-        }
-        self.clean.color0_f32_deferred = false;
-        let rgba = self.clean.color0_f32_val.map(f32::from_bits);
-        let len = plane_len(self.width, self.height, 4);
-        if let Some(Some(ColorPlane::Rgba32F(buf))) = self.colors.get_mut(0) {
-            let plane = Rc::make_mut(buf).as_mut_slice();
-            if let Some(span) = plane.get_mut(..len) {
-                fill_rgba32f_span(span, rgba);
-            }
-        }
-    }
-
-    /// Drops a pending `Rgba32F` color0 clear when a draw overwrites every pixel.
-    pub fn discard_deferred_color0_f32(&mut self) {
-        self.clean.color0_f32_deferred = false;
-        self.clean.invalidate_color0();
     }
 
     /// Writes the deferred depth clear value into every tile that is still clean.
@@ -437,11 +398,10 @@ impl RenderTarget {
         self.clean.stencil_deferred = false;
     }
 
-    /// Materializes every deferred plane.
+    /// Materializes both deferred scalar planes.
     pub fn materialize_all(&mut self) {
         self.materialize_depth();
         self.materialize_stencil();
-        self.materialize_color0_f32();
     }
 
     /// Fills the clean depth tiles a pixel rect touches, before a read or a store.
@@ -573,7 +533,6 @@ impl RenderTarget {
 
     /// Forces the primary plane's alpha channel opaque, for `alpha: false` contexts.
     pub fn force_opaque_alpha(&mut self) {
-        self.materialize_color0_f32();
         match self.colors.first_mut().and_then(Option::as_mut) {
             Some(ColorPlane::Rgba8(bytes)) => {
                 fill_alpha_255(&mut bytes.bytes);
@@ -600,7 +559,6 @@ impl RenderTarget {
         if !rect_fits_plane(width, height, rect) {
             return;
         }
-        self.materialize_color0_f32();
         let Some(plane) = self.colors.first_mut().and_then(Option::as_mut) else {
             return;
         };

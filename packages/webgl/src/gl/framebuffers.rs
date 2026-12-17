@@ -640,11 +640,6 @@ impl GlContext {
         }
         let mut hydrated = false;
         if let Some((writer_id, writer_index)) = writer {
-            if writer_index == 0 {
-                if let Some(fbo) = self.framebuffers.get_mut(&writer_id) {
-                    fbo.target.materialize_color0_f32();
-                }
-            }
             let src = self
                 .framebuffers
                 .get(&writer_id)
@@ -934,9 +929,6 @@ impl GlContext {
             if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
                 target.materialize_stencil();
             }
-            if old_dirty & 1 != 0 {
-                target.materialize_color0_f32();
-            }
             target.clean = Default::default();
             target
         } else {
@@ -1017,7 +1009,6 @@ impl GlContext {
         type InvalidateClean = fn(&mut RenderTarget);
         let invalidate: InvalidateClean = core::hint::black_box(RenderTarget::invalidate_all_clean);
         invalidate(&mut target);
-        target.enable_color0_f32_deferral();
         let new_bytes = target.byte_size();
         if let Some(fbo) = self.framebuffers.get_mut(&id) {
             fbo.target = target;
@@ -2089,9 +2080,6 @@ impl GlContext {
             if sync_mask & FBO_STENCIL_DIRTY_BIT != 0 {
                 fbo.target.materialize_stencil();
             }
-            if sync_mask & 1 != 0 {
-                fbo.target.materialize_color0_f32();
-            }
             for index in 0..MAX_MRT_OUTPUTS {
                 if sync_mask & (1u8 << index) == 0 {
                     continue;
@@ -2919,11 +2907,6 @@ impl GlContext {
         // An evicted read target is rebuilt from its attachments before the readback.
         self.ensure_fbo_hydrated(id);
         self.sync_framebuffer(id);
-        if id != 0 {
-            if let Some(fbo) = self.framebuffers.get_mut(&id) {
-                fbo.target.materialize_color0_f32();
-            }
-        }
         // `readBuffer(NONE)` disables every read, on the default framebuffer too.
         if self.require_read_plane(id).is_none() {
             return Vec::new();
@@ -3481,164 +3464,5 @@ mod tests {
                 other => panic!("expected U8 storage, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn deferred_clear_reuses_released_shared_rgba32f_plane_without_clone() {
-        let mut ctx = context_quality(GlQuality::balanced());
-        let tex = float_texture(&mut ctx, constants::RGBA16F);
-        let fbo = ctx.create_framebuffer();
-        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
-        ctx.framebuffer_texture_2d(
-            constants::FRAMEBUFFER,
-            constants::COLOR_ATTACHMENT0,
-            constants::TEXTURE_2D,
-            tex,
-            0,
-        );
-        assert_eq!(
-            ctx.check_framebuffer_status(constants::FRAMEBUFFER),
-            constants::FRAMEBUFFER_COMPLETE
-        );
-        ctx.clear_color(0.25, 0.5, 0.75, 1.0);
-        ctx.clear(constants::COLOR_BUFFER_BIT);
-        let (rc_id, plane_ptr) = {
-            let target = &ctx.framebuffers.get(&fbo).expect("fbo").target;
-            assert!(target.is_color0_f32_deferred());
-            match target.colors[0].as_ref().expect("plane") {
-                ColorPlane::Rgba32F(rc) => {
-                    assert_eq!(Rc::strong_count(rc), 1);
-                    assert!(
-                        rc.iter().all(|v| v.to_bits() == 0),
-                        "deferred clear wrote bytes"
-                    );
-                    (Rc::as_ptr(rc) as usize, rc.as_ptr() as usize)
-                }
-                ColorPlane::Rgba8(_) => panic!("expected Rgba32F plane"),
-            }
-        };
-        ctx.sync_framebuffer(fbo);
-        {
-            let entry = ctx.framebuffers.get(&fbo).expect("fbo");
-            assert!(!entry.target.is_color0_f32_deferred());
-            let plane_rc = match entry.target.colors[0].as_ref().expect("plane") {
-                ColorPlane::Rgba32F(rc) => rc,
-                ColorPlane::Rgba8(_) => panic!("expected Rgba32F plane"),
-            };
-            let level_rc = match &ctx
-                .textures
-                .get(&tex)
-                .expect("tex")
-                .test_level(0, 0)
-                .expect("level")
-                .data
-            {
-                TexelData::F32(rc) => rc,
-                other => panic!("expected F32 storage, got {other:?}"),
-            };
-            assert!(Rc::ptr_eq(plane_rc, level_rc));
-            assert_eq!(Rc::strong_count(plane_rc), 2);
-        }
-        // Clearing a shared FBO releases the stale texture Rc first and defers without cloning.
-        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
-        ctx.clear_color(1.0, 2.0, 3.0, 0.5);
-        ctx.clear(constants::COLOR_BUFFER_BIT);
-        {
-            let entry = ctx.framebuffers.get(&fbo).expect("fbo");
-            assert!(entry.target.is_color0_f32_deferred());
-            match entry.target.colors[0].as_ref().expect("plane") {
-                ColorPlane::Rgba32F(rc) => {
-                    assert_eq!(
-                        Rc::as_ptr(rc) as usize,
-                        rc_id,
-                        "deferred clear replaced the plane"
-                    );
-                    assert_eq!(
-                        Rc::strong_count(rc),
-                        1,
-                        "stale texture still shares the plane"
-                    );
-                    assert_eq!(rc.as_ptr() as usize, plane_ptr);
-                    let previous = [0.25f32, 0.5, 0.75, 1.0];
-                    for px in rc.chunks_exact(4) {
-                        for (ch, want) in previous.iter().enumerate() {
-                            assert_eq!(
-                                px[ch].to_bits(),
-                                want.to_bits(),
-                                "deferred clear wrote bytes"
-                            );
-                        }
-                    }
-                }
-                ColorPlane::Rgba8(_) => panic!("expected Rgba32F plane"),
-            }
-        }
-        // Materializing on sync writes in place, keeps the backing Vec, and re-shares.
-        ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
-        ctx.sync_framebuffer(fbo);
-        let entry = ctx.framebuffers.get(&fbo).expect("fbo");
-        assert!(!entry.target.is_color0_f32_deferred());
-        let materialized = match entry.target.colors[0].as_ref().expect("plane") {
-            ColorPlane::Rgba32F(rc) => rc,
-            ColorPlane::Rgba8(_) => panic!("expected Rgba32F plane"),
-        };
-        assert_eq!(
-            Rc::as_ptr(materialized) as usize,
-            rc_id,
-            "materialize copied the plane"
-        );
-        assert_eq!(materialized.as_ptr() as usize, plane_ptr);
-        for px in materialized.chunks_exact(4) {
-            for (ch, want) in [1.0f32, 2.0, 3.0, 0.5].iter().enumerate() {
-                assert_eq!(px[ch].to_bits(), want.to_bits(), "channel {ch}");
-            }
-        }
-        let level_rc = match &ctx
-            .textures
-            .get(&tex)
-            .expect("tex")
-            .test_level(0, 0)
-            .expect("level")
-            .data
-        {
-            TexelData::F32(rc) => rc,
-            other => panic!("expected F32 storage, got {other:?}"),
-        };
-        assert!(Rc::ptr_eq(materialized, level_rc));
-        assert_eq!(ctx.get_error(), constants::NO_ERROR);
-    }
-
-    #[test]
-    fn deferred_clear_read_pixels_sees_clear_value_and_materializes() {
-        let mut ctx = context_quality(GlQuality::balanced());
-        let tex = float_texture(&mut ctx, constants::RGBA32F);
-        let fbo = ctx.create_framebuffer();
-        ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
-        ctx.framebuffer_texture_2d(
-            constants::FRAMEBUFFER,
-            constants::COLOR_ATTACHMENT0,
-            constants::TEXTURE_2D,
-            tex,
-            0,
-        );
-        ctx.clear_color(0.25, 0.5, 0.75, 1.0);
-        ctx.clear(constants::COLOR_BUFFER_BIT);
-        assert!(ctx
-            .framebuffers
-            .get(&fbo)
-            .expect("fbo")
-            .target
-            .is_color0_f32_deferred());
-        let pixels = ctx.read_pixels(0, 0, 4, 4);
-        for px in pixels.chunks_exact(4) {
-            assert_eq!(px, [64, 128, 191, 255]);
-        }
-        assert!(!ctx
-            .framebuffers
-            .get(&fbo)
-            .expect("fbo")
-            .target
-            .is_color0_f32_deferred());
-        assert_eq!(ctx.get_error(), constants::NO_ERROR);
     }
 }

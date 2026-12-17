@@ -591,8 +591,6 @@ pub struct TileClean {
     pub(super) color0_val: [u8; 4],
     pub(super) color0_f32_val: [u32; 4],
     pub(super) color0_f32: bool,
-    /// True while a whole-plane `Rgba32F` color0 clear has not yet written the plane.
-    pub(super) color0_f32_deferred: bool,
     pub(super) depth: Vec<u64>,
     pub(super) depth_val: f32,
     pub(super) stencil: Vec<u64>,
@@ -637,7 +635,6 @@ impl TileClean {
             color0_val: [0; 4],
             color0_f32_val: [0; 4],
             color0_f32: false,
-            color0_f32_deferred: false,
             depth: Self::bits(words, depth),
             depth_val: 1.0,
             stencil: Self::bits(words, stencil),
@@ -669,7 +666,6 @@ impl TileClean {
         self.tiles_y = tiles_y;
         self.color0_val = val;
         self.color0_f32 = false;
-        self.color0_f32_deferred = false;
         Self::assign(&mut self.color0, Self::words(tiles_x, tiles_y), true);
     }
 
@@ -680,14 +676,7 @@ impl TileClean {
         self.tiles_y = tiles_y;
         self.color0_f32_val = bits;
         self.color0_f32 = true;
-        self.color0_f32_deferred = false;
         Self::assign(&mut self.color0, Self::words(tiles_x, tiles_y), true);
-    }
-
-    /// Records a whole-plane RGBA32F clear value whose backing plane is not written yet.
-    pub(super) fn mark_color0_clean_f32(&mut self, width: u32, height: u32, bits: [u32; 4]) {
-        self.set_color0_all_f32(width, height, bits);
-        self.color0_f32_deferred = true;
     }
 
     /// True when every color tile is still clean at `val`.
@@ -806,7 +795,6 @@ impl TileClean {
         self.invalidate_color0();
         self.invalidate_depth();
         self.invalidate_stencil();
-        self.color0_f32_deferred = false;
     }
 }
 

@@ -42,18 +42,6 @@ fn align_up(value: usize, alignment: usize) -> usize {
 }
 
 impl RenderTarget {
-    /// Clear value of a still-deferred whole-plane `Rgba32F` color0 clear.
-    fn deferred_color0_rgba(&self, attachment: usize) -> Option<[f32; 4]> {
-        if attachment == 0
-            && self.clean.color0_f32_deferred
-            && matches!(self.colors.first(), Some(Some(ColorPlane::Rgba32F(_))))
-        {
-            Some(self.clean.color0_f32_val.map(f32::from_bits))
-        } else {
-            None
-        }
-    }
-
     /// Reads an attachment into RGBA8 bytes in WebGL order (bottom row first).
     pub fn read_pixels_rgba8(
         &self,
@@ -90,7 +78,6 @@ impl RenderTarget {
         let Some(Some(plane)) = self.colors.get(attachment) else {
             return out;
         };
-        let deferred = self.deferred_color0_rgba(attachment);
         let tw = self.width as i64;
         let th = self.height as i64;
         let row_stride = self.width as usize;
@@ -121,29 +108,18 @@ impl RenderTarget {
                 }
                 ColorPlane::Rgba32F(buf) => {
                     for col in 0..copy_w {
+                        let src = src_start + col;
+                        let Some(px) = buf.get(src * 4..src * 4 + 4) else {
+                            continue;
+                        };
+                        let Some(px) = <&[f32; 4]>::try_from(px).ok() else {
+                            continue;
+                        };
                         let dst = out_start + col * 4;
                         let Some(dst) = out.get_mut(dst..dst + 4) else {
                             continue;
                         };
-                        let rgba = match deferred {
-                            Some(rgba) => rgba,
-                            None => {
-                                let src = src_start + col;
-                                let Some(px) = buf.get(src * 4..src * 4 + 4) else {
-                                    continue;
-                                };
-                                let Some(px) = <&[f32; 4]>::try_from(px).ok() else {
-                                    continue;
-                                };
-                                *px
-                            }
-                        };
-                        let bytes = [
-                            to_u8(rgba[0]),
-                            to_u8(rgba[1]),
-                            to_u8(rgba[2]),
-                            to_u8(rgba[3]),
-                        ];
+                        let bytes = [to_u8(px[0]), to_u8(px[1]), to_u8(px[2]), to_u8(px[3])];
                         for (dst_byte, value) in dst.iter_mut().zip(bytes) {
                             *dst_byte = value;
                         }
@@ -179,7 +155,6 @@ impl RenderTarget {
         let Some(Some(plane)) = self.colors.get(attachment) else {
             return out;
         };
-        let deferred = self.deferred_color0_rgba(attachment);
         let tw = self.width as i64;
         let th = self.height as i64;
         let row_stride = self.width as usize;
@@ -199,10 +174,7 @@ impl RenderTarget {
             let src_start = ty as usize * row_stride + x0 as usize;
             let out_start = row * stride + dst_x * 4;
             for col in 0..copy_w {
-                let rgba = match deferred {
-                    Some(rgba) => rgba,
-                    None => plane.read_rgba(src_start + col),
-                };
+                let rgba = plane.read_rgba(src_start + col);
                 let dst = out_start + col * 4;
                 let Some(dst) = out.get_mut(dst..dst + 4) else {
                     continue;
@@ -311,15 +283,14 @@ impl RenderTarget {
             return Err(INVALID_VALUE);
         }
         let (total, stride) = (total as usize, stride as usize);
-        let Some(Some(color_plane)) = self.colors.get(plane) else {
+        let Some(Some(plane)) = self.colors.get(plane) else {
             return Ok(vec![0u8; total]);
         };
-        let deferred = self.deferred_color0_rgba(plane);
         let plane_w = self.width as i64;
         let plane_h = self.height as i64;
         let stride_px = self.width as usize;
         if format == GL_RGBA && kind == ReadKind::UnitByte {
-            if let ColorPlane::Rgba8(px) = color_plane {
+            if let ColorPlane::Rgba8(px) = plane {
                 let full_len = (self.width as usize)
                     .checked_mul(self.height as usize)
                     .and_then(|n| n.checked_mul(4));
@@ -358,7 +329,7 @@ impl RenderTarget {
             }
         }
         let mut out = vec![0u8; total];
-        let float_plane = color_plane.format() == ColorFormat::Rgba32F;
+        let float_plane = plane.format() == ColorFormat::Rgba32F;
         for row in 0..h as usize {
             // GL row `y + row` counts up from the bottom, while plane rows count down.
             let ty_idx = plane_h - 1 - (i64::from(y) + row as i64);
@@ -376,11 +347,7 @@ impl RenderTarget {
                 let Some(slot) = out.get_mut(at..at + pixel_bytes) else {
                     continue;
                 };
-                if let Some(rgba) = deferred {
-                    write_rgba_texel(kind, rgba, channels, true, slot);
-                } else {
-                    write_texel(kind, color_plane, float_plane, idx, channels, slot);
-                }
+                write_texel(kind, plane, float_plane, idx, channels, slot);
             }
         }
         Ok(out)
@@ -602,18 +569,6 @@ fn write_texel(
         }
     }
     let rgba = plane.read_rgba(idx);
-    write_rgba_texel(kind, rgba, channels, float_plane, slot);
-}
-
-/// Writes one float RGBA texel's components into `slot` in the requested read type.
-fn write_rgba_texel(
-    kind: ReadKind,
-    rgba: [f32; 4],
-    channels: usize,
-    float_plane: bool,
-    slot: &mut [u8],
-) {
-    let comp = kind.component_bytes();
     for (ch, &v) in rgba.iter().enumerate().take(channels) {
         let bytes = encode_component(kind, v, None, float_plane);
         let at = ch * comp;
