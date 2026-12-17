@@ -616,48 +616,59 @@ pub(super) fn encode_f16_row_slow_block(dst: &mut [u16], src: &[f32]) {
     }
 }
 
-/// Encodes one RGBA row into half floats, four pixels per step on wasm32 SIMD128.
+/// Encodes a prefix of one RGBA row two pixels per step, stopping before a slow chunk.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+pub(super) fn encode_f16_row_fast(dst: &mut [u16], src: &[f32]) -> usize {
+    let mut src_chunks = src.chunks_exact(8);
+    let mut dst_chunks = dst.chunks_exact_mut(8);
+    let zero = i32x4_splat(0);
+    let abs_mask = i32x4_splat(0x7fff_ffff);
+    let mut done = 0;
+    for (out_chunk, in_chunk) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+        let p0 = f32x4(in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]);
+        let a0 = v128_and(p0, abs_mask);
+        let n0 = f16_fast_normal_mask(a0);
+        let valid0 = v128_or(n0, i32x4_eq(a0, zero));
+        let p1 = f32x4(in_chunk[4], in_chunk[5], in_chunk[6], in_chunk[7]);
+        let a1 = v128_and(p1, abs_mask);
+        let n1 = f16_fast_normal_mask(a1);
+        let valid = v128_and(valid0, v128_or(n1, i32x4_eq(a1, zero)));
+        if i8x16_bitmask(valid) != 0xffff {
+            break;
+        }
+        let h0 = f32_bits_to_f16_fast_lanes(p0, a0, n0);
+        let h1 = f32_bits_to_f16_fast_lanes(p1, a1, n1);
+        store_u16x8(out_chunk, u16x8_narrow_i32x4(h0, h1));
+        done += 1;
+    }
+    done
+}
+
+/// Encodes one RGBA row into half floats, two pixels per step on wasm32 SIMD128.
 #[inline(always)]
 pub(super) fn encode_f16_row(dst: &mut [u16], src: &[f32]) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        let mut src_chunks = src.chunks_exact(16);
-        let mut dst_chunks = dst.chunks_exact_mut(16);
-        let zero = i32x4_splat(0);
-        let abs_mask = i32x4_splat(0x7fff_ffff);
-        for (out_chunk, in_chunk) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
-            let p0 = f32x4(in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]);
-            let a0 = v128_and(p0, abs_mask);
-            let n0 = f16_fast_normal_mask(a0);
-            let mut valid = v128_or(n0, i32x4_eq(a0, zero));
-            let h0 = f32_bits_to_f16_fast_lanes(p0, a0, n0);
-            let p1 = f32x4(in_chunk[4], in_chunk[5], in_chunk[6], in_chunk[7]);
-            let a1 = v128_and(p1, abs_mask);
-            let n1 = f16_fast_normal_mask(a1);
-            valid = v128_and(valid, v128_or(n1, i32x4_eq(a1, zero)));
-            let h1 = f32_bits_to_f16_fast_lanes(p1, a1, n1);
-            let p2 = f32x4(in_chunk[8], in_chunk[9], in_chunk[10], in_chunk[11]);
-            let a2 = v128_and(p2, abs_mask);
-            let n2 = f16_fast_normal_mask(a2);
-            valid = v128_and(valid, v128_or(n2, i32x4_eq(a2, zero)));
-            let h2 = f32_bits_to_f16_fast_lanes(p2, a2, n2);
-            let p3 = f32x4(in_chunk[12], in_chunk[13], in_chunk[14], in_chunk[15]);
-            let a3 = v128_and(p3, abs_mask);
-            let n3 = f16_fast_normal_mask(a3);
-            valid = v128_and(valid, v128_or(n3, i32x4_eq(a3, zero)));
-            let h3 = f32_bits_to_f16_fast_lanes(p3, a3, n3);
-            if i8x16_bitmask(valid) == 0xffff {
-                let (lo_dst, hi_dst) = out_chunk.split_at_mut(8);
-                store_u16x8(lo_dst, u16x8_narrow_i32x4(h0, h1));
-                store_u16x8(hi_dst, u16x8_narrow_i32x4(h2, h3));
-            } else {
-                encode_f16_row_slow_block(out_chunk, in_chunk);
+        let mut dst_rest = dst;
+        let mut src_rest = src;
+        while src_rest.len() >= 8 {
+            let consumed = encode_f16_row_fast(dst_rest, src_rest) * 8;
+            if consumed != 0 {
+                let (_, dst_tail) = dst_rest.split_at_mut(consumed);
+                dst_rest = dst_tail;
+                src_rest = &src_rest[consumed..];
             }
+            if src_rest.len() < 8 {
+                break;
+            }
+            let (dst_head, dst_tail) = dst_rest.split_at_mut(8);
+            encode_f16_row_slow_block(dst_head, &src_rest[..8]);
+            dst_rest = dst_tail;
+            src_rest = &src_rest[8..];
         }
-        let rem_src = src_chunks.remainder();
-        let rem_dst = dst_chunks.into_remainder();
-        if !rem_src.is_empty() {
-            encode_f16_row_slow_block(rem_dst, rem_src);
+        if !src_rest.is_empty() {
+            encode_f16_row_slow_block(dst_rest, src_rest);
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
