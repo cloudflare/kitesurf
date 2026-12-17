@@ -316,6 +316,9 @@ const UV_PATH_BIT: u8 = 1 << 5;
 const FLAG_NEEDS_SCRATCH: u8 = 1;
 const FLAG_HAS_FUSED: u8 = 2;
 const FLAG_USES_AUX: u8 = 4;
+/// True when the tape carries at least two 2D sample ops, so caching one resolved
+/// `Fast2DUnit` amortizes its lookup across taps.
+const FLAG_MULTI_SAMPLE: u8 = 8;
 
 const K_MOV: u8 = 0;
 const K_NEG: u8 = 1;
@@ -522,5 +525,11 @@ impl MicroTape {
 
     fn uses_aux(&self) -> bool {
         self.flags & FLAG_USES_AUX != 0
+    }
+
+    /// True when the tape has at least two 2D sample ops, so a cached `Fast2DUnit`
+    /// lookup can amortize across taps instead of running once per single-tap batch.
+    fn multi_sample(&self) -> bool {
+        self.flags & FLAG_MULTI_SAMPLE != 0
     }
 }

@@ -89,6 +89,13 @@ pub(super) fn sample_2d_16_bound(
         let filter = state.min_filter;
         if !level.is_srgb() {
             if let Some(pot) = pot_u8_linear(level, state) {
+                let v_flipped;
+                let v = if level.y_flipped() {
+                    v_flipped = Lane16::splat_f32(1.0).sub(*v);
+                    &v_flipped
+                } else {
+                    v
+                };
                 match filter {
                     FilterMode::Linear => sample_u8_linear_pot_4quads(
                         pot.pixels, pot.w, pot.h, pot.ws, pot.wt, u, v, qm, out,

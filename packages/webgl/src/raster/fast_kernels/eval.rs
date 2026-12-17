@@ -41,6 +41,20 @@ fn resolve_fast_unit<'a>(
     *cache = Some((sampler, samplers.fast_2d_unit(sampler)));
 }
 
+/// Resolves and returns the cached 2D unit for `sampler`; outlined so the dispatch loop
+/// carries no cache branch or resolve locals on the single-tap path.
+#[inline(never)]
+fn cached_fast_unit<'a, 'b>(
+    cache: &'a mut Option<(u8, Option<Fast2DUnit<'b>>)>,
+    samplers: &'b dyn TextureSampler,
+    sampler: u8,
+) -> Option<&'a Fast2DUnit<'b>> {
+    if cache.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
+        *cache = Some((sampler, samplers.fast_2d_unit(sampler)));
+    }
+    cache.as_ref().and_then(|(_, unit)| unit.as_ref())
+}
+
 /// Evaluates a tape over all 16 lanes at once, loading each operand only in the arm that
 /// reads it so at most two Lane16 values stay live on x86-64.
 #[inline(never)]
@@ -69,6 +83,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     if FUSED && tape.uv_delta_count != 0 {
         run_ctx.deltas.resolve_into(tape, uniforms);
     }
+    let cache_fast_unit = FUSED || tape.multi_sample();
     let mut uv_i = 0usize;
     let mut op_pos = 0usize;
     let mut skip_ops = 0u32;
@@ -161,13 +176,11 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         match kind {
             K_SAMPLE2D => {
                 let sampler = op.c();
-                if run_ctx.fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
-                    resolve_fast_unit(&mut run_ctx.fast_unit, samplers, sampler);
-                }
-                let unit = run_ctx
-                    .fast_unit
-                    .as_ref()
-                    .and_then(|(_, unit)| unit.as_ref());
+                let unit = if cache_fast_unit {
+                    cached_fast_unit(&mut run_ctx.fast_unit, samplers, sampler)
+                } else {
+                    None
+                };
                 tape_sample2d(
                     regs,
                     op.head_key(),
@@ -1493,5 +1506,131 @@ void main() {
                 }
             }
         }
+    }
+
+    const VIDEO_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uVideo;
+uniform mat3 uColorMatrix;
+uniform float uSaturation;
+out vec4 fragColor;
+void main() {
+  vec3 c = texture(uVideo, vUv).rgb;
+  vec3 m = uColorMatrix * c;
+  float luma = dot(m, vec3(0.2126, 0.7152, 0.0722));
+  vec3 sat = mix(vec3(luma), m, uSaturation);
+  vec2 q = vUv - 0.5;
+  float vig = clamp(1.0 - dot(q, q) * 1.25, 0.0, 1.0);
+  vec3 col = clamp(sat * vig, 0.0, 1.0);
+  col = col * (1.1 - 0.1 * col);
+  fragColor = vec4(col, 1.0);
+}"#;
+
+    const SKIN_PCF_GROUND_VS: &str = r#"#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+uniform mat4 uViewProj;
+uniform mat4 uModel;
+uniform mat4 uLightViewProj;
+out vec3 vWorld;
+out vec4 vShadowCoord;
+void main() {
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vShadowCoord = uLightViewProj * world;
+  gl_Position = uViewProj * world;
+}"#;
+
+    const SKIN_PCF_GROUND_FS: &str = r#"#version 300 es
+precision highp float;
+in vec3 vWorld;
+in vec4 vShadowCoord;
+uniform sampler2D uShadowMap;
+uniform vec3 uLightPos;
+uniform vec3 uEye;
+uniform vec3 uBaseColor;
+out vec4 fragColor;
+float interleavedGradientNoise(vec2 p) {
+  vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+  return fract(magic.z * fract(dot(p, magic.xy)));
+}
+float unpackDepth(vec4 v) {
+  return dot(v, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+}
+float pcf5(vec3 proj, float bias, vec2 fragCoord) {
+  vec2 texel = vec2(1.0 / 256.0);
+  float angle = interleavedGradientNoise(fragCoord) * 6.2831853;
+  float s = sin(angle);
+  float c = cos(angle);
+  vec2 r = vec2(c, s) * texel * 1.5;
+  float sum = 0.0;
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy)));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(r.x, r.y))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(-r.y, r.x))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(-r.x, -r.y))));
+  sum += step(proj.z - bias, unpackDepth(texture(uShadowMap, proj.xy + vec2(r.y, -r.x))));
+  return sum * 0.2;
+}
+void main() {
+  vec3 N = normalize(vec3(0.0, 1.0, 0.0));
+  vec3 L = normalize(uLightPos - vWorld);
+  vec3 V = normalize(uEye - vWorld);
+  vec3 H = normalize(L + V);
+  float diff = max(dot(N, L), 0.0);
+  float sp = max(dot(N, H), 0.0);
+  sp = sp * sp;
+  sp = sp * sp;
+  sp = sp * sp;
+  vec3 proj = vShadowCoord.xyz / vShadowCoord.w;
+  proj = proj * 0.5 + 0.5;
+  float shadow = pcf5(proj, 0.003, gl_FragCoord.xy);
+  vec3 col = uBaseColor * (0.15 + 0.85 * diff * shadow) + vec3(0.3, 0.32, 0.35) * sp * shadow;
+  fragColor = vec4(col, 1.0);
+}"#;
+
+    fn two_d_sample_count(tape: &MicroTape) -> usize {
+        tape.ops[..usize::from(tape.len)]
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op.kind() & 0x1f,
+                    K_SAMPLE2D | K_SAMPLE2D_MULS | K_SAMPLE2D_MADD
+                )
+            })
+            .count()
+    }
+
+    /// Single-tap tapes skip the per-batch `Fast2DUnit` cache; multi-tap tapes enable it.
+    #[test]
+    fn multi_sample_flag_marks_multi_tap_tapes_only() {
+        let video = program(QUAD_VS, VIDEO_FS, GlApi::WebGl2, &[("aPos", 0)]);
+        let kernel = recognize(&video, true).expect("video texupload tape recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        assert_eq!(two_d_sample_count(&tape), 1, "video texupload has one tap");
+        assert!(!tape.has_fused(), "video texupload is unfused");
+        assert!(
+            !tape.multi_sample(),
+            "single-tap tape must skip Fast2DUnit caching"
+        );
+
+        let ground = program(
+            SKIN_PCF_GROUND_VS,
+            SKIN_PCF_GROUND_FS,
+            GlApi::WebGl2,
+            &[("aPos", 0)],
+        );
+        let kernel = recognize(&ground, true).expect("skinning pcf ground tape recognized");
+        let NativeFragKernel::Micro(tape) = kernel else {
+            panic!("expected a micro tape");
+        };
+        assert_eq!(two_d_sample_count(&tape), 5, "skinning pcf has five taps");
+        assert!(!tape.has_fused(), "skinning pcf ground is unfused");
+        assert!(
+            tape.multi_sample(),
+            "five-tap tape must enable Fast2DUnit caching"
+        );
     }
 }

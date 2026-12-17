@@ -2220,8 +2220,13 @@ pub(super) fn resolve_fast_2d_rejects_non_pot_and_filtered_units() {
     nearest.min_filter = FilterMode::Nearest;
     nearest.mag_filter = FilterMode::Nearest;
     assert!(
+        resolve_fast_2d(&tex, &nearest).is_some(),
+        "POT nearest with repeat/clamp uses the cached fast unit"
+    );
+    nearest.wrap_s = WrapMode::MirroredRepeat;
+    assert!(
         resolve_fast_2d(&tex, &nearest).is_none(),
-        "nearest has its own kernel"
+        "mirrored nearest falls back to the general kernel"
     );
 
     let mut dual = linear_pot_state(WrapMode::Repeat, WrapMode::Repeat);

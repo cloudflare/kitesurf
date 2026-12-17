@@ -1667,10 +1667,13 @@ pub struct Fast2DUnit<'a> {
     pub(super) h: u32,
     pub(super) ws: FastWrap,
     pub(super) wt: FastWrap,
+    pub(super) nearest: bool,
+    pub(super) y_flipped: bool,
 }
 
-/// Resolves a bound unit to the widest 4-quad linear POT kernel a tap run can reuse. The
-/// conditions mirror [`sample_2d_16_bound`] exactly; anything else keeps the general path.
+/// Resolves a bound unit to the widest 4-quad POT kernel a tap run can reuse, linear or
+/// nearest. The conditions mirror [`sample_2d_16_bound`] exactly; anything else keeps
+/// the general path.
 pub fn resolve_fast_2d<'a>(tex: &'a Texture, state: &SamplerState) -> Option<Fast2DUnit<'a>> {
     let (levels, dims) = tex.level_window(0, state)?;
     let (w, h) = dims;
@@ -1679,13 +1682,27 @@ pub fn resolve_fast_2d<'a>(tex: &'a Texture, state: &SamplerState) -> Option<Fas
     }
     let level = levels.first()?;
     let single = state.mip_filter == MipFilterMode::None || levels.len() <= 1;
-    if !single || state.min_filter != state.mag_filter || state.min_filter != FilterMode::Linear {
+    if !single || state.min_filter != state.mag_filter {
         return None;
     }
-    if level.is_srgb() {
+    let nearest = state.min_filter == FilterMode::Nearest;
+    if nearest
+        && (state.mip_filter != MipFilterMode::None
+            || tex.target != TextureTarget::Tex2D
+            || level.format != TexFormat::Rgba8)
+    {
+        return None;
+    }
+    if level.is_srgb() || (!nearest && level.y_flipped()) {
         return None;
     }
     let pot = pot_u8_linear(level, state)?;
+    if nearest
+        && (matches!(pot.ws, FastWrap::PotMirroredRepeat(_))
+            || matches!(pot.wt, FastWrap::PotMirroredRepeat(_)))
+    {
+        return None;
+    }
     let count = (pot.w as usize).saturating_mul(pot.h as usize);
     let pixels = pot.pixels.get(..count)?;
     Some(Fast2DUnit {
@@ -1694,6 +1711,8 @@ pub fn resolve_fast_2d<'a>(tex: &'a Texture, state: &SamplerState) -> Option<Fas
         h: pot.h,
         ws: pot.ws,
         wt: pot.wt,
+        nearest,
+        y_flipped: level.y_flipped(),
     })
 }
 
@@ -1713,6 +1732,24 @@ impl Fast2DUnit<'_> {
             clear_inactive_mask(qm, out);
             qm
         };
+        if self.nearest {
+            if self.y_flipped {
+                self.sample_nearest_flipped_into(u, v, qm, out);
+            } else {
+                sample_u8_nearest_pot_4quads(
+                    self.pixels,
+                    self.w,
+                    self.h,
+                    self.ws,
+                    self.wt,
+                    u,
+                    v,
+                    qm,
+                    out,
+                );
+            }
+            return;
+        }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if let (Some((xr, xb)), Some((yr, yb))) = (plain_pot_rule(self.ws), plain_pot_rule(self.wt))
         {
@@ -1786,10 +1823,27 @@ impl Fast2DUnit<'_> {
         );
     }
 
+    /// Nearest POT batch for a top-down level, flipping `v` before the shared kernel.
+    #[inline(never)]
+    fn sample_nearest_flipped_into(&self, u: &Lane16, v: &Lane16, qm: u8, out: &mut [Lane16; 4]) {
+        let v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        sample_u8_nearest_pot_4quads(
+            self.pixels,
+            self.w,
+            self.h,
+            self.ws,
+            self.wt,
+            u,
+            &v_flipped,
+            qm,
+            out,
+        );
+    }
+
     /// Samples each live quad straight into packed RGBA8 pixels `out[q * 4..q * 4 + 4]`,
     /// matching `sample_into` plus `pack_rgba8_quad` with `alpha_byte` ORed into alpha.
-    /// Returns false for mirrored wraps or UVs past the fast tap range; `out` is then
-    /// unspecified and the caller falls back to `sample_into`.
+    /// Returns false for nearest, flipped, or mirrored wraps and UVs past the fast tap range;
+    /// `out` is then unspecified and the caller falls back to `sample_into`.
     pub fn sample_u8_packed_4quads(
         &self,
         u: &Lane16,
@@ -1801,7 +1855,9 @@ impl Fast2DUnit<'_> {
         if qm == 0 {
             return true;
         }
-        if matches!(self.ws, FastWrap::PotMirroredRepeat(_))
+        if self.nearest
+            || self.y_flipped
+            || matches!(self.ws, FastWrap::PotMirroredRepeat(_))
             || matches!(self.wt, FastWrap::PotMirroredRepeat(_))
         {
             return false;
@@ -1909,6 +1965,144 @@ impl Fast2DUnit<'_> {
             }
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_unit_tests {
+    use super::*;
+    use crate::shader::ir::TextureSampler;
+
+    fn unit_texture(w: u32, h: u32) -> Texture {
+        let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                bytes.extend_from_slice(&[
+                    (x * 37 + y * 11 + 1) as u8,
+                    (y * 53 + x * 7 + 3) as u8,
+                    (x * y + 5) as u8,
+                    255u32.wrapping_sub(x * 3) as u8,
+                ]);
+            }
+        }
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d(
+            0,
+            0,
+            w,
+            h,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&bytes),
+            UnpackParams::default(),
+        )
+        .expect("upload");
+        tex
+    }
+
+    fn active_from_bits(bits: u16) -> Lane16 {
+        if bits == u16::MAX {
+            return Lane16::all_ones();
+        }
+        Lane16(core::array::from_fn(|q| {
+            Lane4::from_bits(core::array::from_fn(|l| {
+                if bits & (1 << (q * 4 + l)) != 0 {
+                    u32::MAX
+                } else {
+                    0
+                }
+            }))
+        }))
+    }
+
+    /// Nearest POT units reproduce `BoundSamplers::sample_2d_16` bit for bit across wraps,
+    /// out-of-range coordinates, partial active masks and both row orientations.
+    #[test]
+    fn fast_2d_unit_nearest_pot_matches_bound_sample() {
+        let coords = [
+            -1.5f32, -0.25, 0.0, 0.0625, 0.5, 0.999, 1.0, 1.25, 2.0, 3.5, -2.75, 4.25, 0.499,
+            0.501, -0.001, 1.999,
+        ];
+        let u = Lane16::from_array(coords);
+        let v = Lane16::from_array(core::array::from_fn(|i| coords[(i * 5 + 3) % coords.len()]));
+        let wraps = [WrapMode::Repeat, WrapMode::ClampToEdge];
+        let masks = [u16::MAX, 0x3653, 0x0F0F, 0x0001];
+        for &(w, h) in &[(1u32, 1u32), (2, 2), (4, 4), (8, 2), (2, 8), (16, 16)] {
+            for &wrap_s in &wraps {
+                for &wrap_t in &wraps {
+                    for &flipped in &[false, true] {
+                        let mut tex = unit_texture(w, h);
+                        if flipped {
+                            tex.faces[0][0].set_y_flipped(true);
+                        }
+                        let state = SamplerState {
+                            min_filter: FilterMode::Nearest,
+                            mag_filter: FilterMode::Nearest,
+                            mip_filter: MipFilterMode::None,
+                            wrap_s,
+                            wrap_t,
+                            ..SamplerState::default()
+                        };
+                        let unit =
+                            resolve_fast_2d(&tex, &state).expect("nearest POT unit resolves");
+                        let mut bound = BoundSamplers::new();
+                        assert!(bound.bind(0, &tex, state));
+                        for &bits in &masks {
+                            let active = active_from_bits(bits);
+                            let mut got = [Lane16::splat_f32(9.0); 4];
+                            let mut want = [Lane16::splat_f32(9.0); 4];
+                            unit.sample_into(&u, &v, &active, &mut got);
+                            bound.sample_2d_16(0, &u, &v, &active, &mut want);
+                            for ch in 0..4 {
+                                for q in 0..4 {
+                                    assert_eq!(
+                                        got[ch].0[q].to_bits(),
+                                        want[ch].0[q].to_bits(),
+                                        "{w}x{h} {wrap_s:?} {wrap_t:?} flipped={flipped} \
+                                         mask={bits:#06x} ch={ch} q={q}"
+                                    );
+                                }
+                            }
+                            if bits == u16::MAX {
+                                for q in 0..4 {
+                                    let scalar = tex.sample_2d(&state, u.0[q], v.0[q]);
+                                    for ch in 0..4 {
+                                        assert_eq!(
+                                            got[ch].0[q].to_bits(),
+                                            scalar[ch].to_bits(),
+                                            "{w}x{h} {wrap_s:?} {wrap_t:?} \
+                                             flipped={flipped} ch={ch} q={q}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Negative controls: mirrored repeat, dual filters, mip filters and NPOT keep the
+        // general path rather than resolving a nearest unit.
+        let tex = unit_texture(4, 4);
+        let mut nearest = SamplerState {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mip_filter: MipFilterMode::None,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+            ..SamplerState::default()
+        };
+        nearest.wrap_s = WrapMode::MirroredRepeat;
+        assert!(resolve_fast_2d(&tex, &nearest).is_none());
+        nearest.wrap_s = WrapMode::Repeat;
+        nearest.mag_filter = FilterMode::Linear;
+        assert!(resolve_fast_2d(&tex, &nearest).is_none());
+        nearest.mag_filter = FilterMode::Nearest;
+        nearest.mip_filter = MipFilterMode::Nearest;
+        assert!(resolve_fast_2d(&tex, &nearest).is_none());
+        let npot = unit_texture(6, 6);
+        nearest.mip_filter = MipFilterMode::None;
+        assert!(resolve_fast_2d(&npot, &nearest).is_none());
     }
 }
 

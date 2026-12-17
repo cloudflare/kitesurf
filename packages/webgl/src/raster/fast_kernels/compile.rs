@@ -1544,11 +1544,15 @@ fn encode_tape_ops(
     let mut needs_scratch = false;
     let mut has_fused = false;
     let mut uses_aux = false;
+    let mut two_d_samples = 0u8;
     for op in &tape.ops[..*op_len] {
         let kind = op.kind() & 0x1f;
         let width = usize::from((op.kind() >> 5) & 3) + 1;
         let dst = op.dst() & (MAX_TEMPS as u8 - 1);
         let ext = kind == K_DOT3_MAX && op.kind() & 0x80 != 0;
+        if matches!(kind, K_SAMPLE2D | K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
+            two_d_samples = two_d_samples.saturating_add(1);
+        }
         if ext
             && matches!(
                 op.c(),
@@ -1603,6 +1607,9 @@ fn encode_tape_ops(
     }
     if uses_aux {
         tape.flags |= FLAG_USES_AUX;
+    }
+    if two_d_samples >= 2 {
+        tape.flags |= FLAG_MULTI_SAMPLE;
     }
     tape.uv_delta_count = delta_count as u8;
     if let Some(new_max) = compact_tape_temps(tape, *op_len) {
