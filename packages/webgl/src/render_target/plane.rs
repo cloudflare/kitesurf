@@ -751,14 +751,14 @@ mod tests {
 
     #[test]
     fn srgb_decode_lut_matches_powf_for_every_byte() {
-        // wasm libm powf can round one ULP away from the host-built table.
-        let tolerance = if cfg!(target_arch = "wasm32") { 1 } else { 0 };
+        // Platform libm `f32::powf` (macOS, glibc, wasm) can round one ULP away from the table.
+        const TOLERANCE: i64 = 1;
         for b in 0..=255u8 {
             let want = reference_decode(b);
             let got = srgb_to_linear_u8(b);
             let delta = i64::from(got.to_bits()) - i64::from(want.to_bits());
             assert!(
-                delta.abs() <= tolerance,
+                delta.abs() <= TOLERANCE,
                 "byte {b}: {got} vs {want} ({delta} ULP)"
             );
         }
