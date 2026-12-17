@@ -65,6 +65,7 @@ pub(super) struct SamplerSources<'a> {
     pub(super) textures: &'a IdMap<Texture>,
     pub(super) samplers: &'a IdMap<SamplerState>,
     pub(super) bound_2d: &'a [u32; MAX_SAMPLERS],
+    pub(super) bound_cube: &'a [u32; MAX_SAMPLERS],
     pub(super) bound_array: &'a [u32; MAX_SAMPLERS],
     pub(super) bound_3d: &'a [u32; MAX_SAMPLERS],
     pub(super) bound_sampler: &'a [u32; MAX_SAMPLERS],
@@ -76,9 +77,10 @@ impl<'a> SamplerSources<'a> {
     /// Texture id bound to `target` on `unit`, as `GlContext::sampler_binding` resolves it.
     pub(super) fn binding(&self, target: TextureTarget, unit: usize) -> u32 {
         match target {
+            TextureTarget::CubeMap => self.bound_cube[unit],
             TextureTarget::Tex2DArray => self.bound_array[unit],
             TextureTarget::Tex3D => self.bound_3d[unit],
-            TextureTarget::Tex2D | TextureTarget::CubeMap => self.bound_2d[unit],
+            TextureTarget::Tex2D => self.bound_2d[unit],
         }
     }
 

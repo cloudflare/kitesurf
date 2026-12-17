@@ -56,9 +56,11 @@ pub struct GlContext {
     pub(super) default_read_buffer: ReadBuffer,
     pub(super) bound_renderbuffer: u32,
     pub(super) bound_textures: [u32; MAX_SAMPLERS],
-    /// `TEXTURE_2D_ARRAY` bindings, tracked separately from the 2D/cube slot per unit.
+    /// `TEXTURE_CUBE_MAP` bindings, tracked separately from `TEXTURE_2D` per unit.
+    pub(super) bound_textures_cube: [u32; MAX_SAMPLERS],
+    /// `TEXTURE_2D_ARRAY` bindings, tracked separately from 2D/cube per unit.
     pub(super) bound_textures_array: [u32; MAX_SAMPLERS],
-    /// `TEXTURE_3D` bindings, tracked separately from the 2D/cube slot per unit.
+    /// `TEXTURE_3D` bindings, tracked separately from 2D/cube per unit.
     pub(super) bound_textures_3d: [u32; MAX_SAMPLERS],
     pub(super) bound_samplers: [u32; MAX_SAMPLERS],
     pub(super) active_texture: u32,
@@ -284,6 +286,7 @@ impl GlContext {
             default_read_buffer: ReadBuffer::Default,
             bound_renderbuffer: 0,
             bound_textures: [0; MAX_SAMPLERS],
+            bound_textures_cube: [0; MAX_SAMPLERS],
             bound_textures_array: [0; MAX_SAMPLERS],
             bound_textures_3d: [0; MAX_SAMPLERS],
             bound_samplers: [0; MAX_SAMPLERS],

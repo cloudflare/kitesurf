@@ -11,26 +11,30 @@ impl GlContext {
         (self.active_texture.saturating_sub(constants::TEXTURE0) as usize).min(MAX_SAMPLERS - 1)
     }
 
-    pub(super) fn bound_texture_id(&self) -> u32 {
-        self.bound_texture_for(constants::TEXTURE_2D)
-    }
-
-    /// Texture bound to `target_gl` on the active unit; array and 3D targets keep own slots.
+    /// Texture bound to `target_gl` on the active unit; each GL target keeps its own slot.
     pub(super) fn bound_texture_for(&self, target_gl: u32) -> u32 {
         let unit = self.active_unit_index();
         match target_gl {
+            constants::TEXTURE_CUBE_MAP
+            | constants::TEXTURE_CUBE_MAP_POSITIVE_X
+            | constants::TEXTURE_CUBE_MAP_NEGATIVE_X
+            | constants::TEXTURE_CUBE_MAP_POSITIVE_Y
+            | constants::TEXTURE_CUBE_MAP_NEGATIVE_Y
+            | constants::TEXTURE_CUBE_MAP_POSITIVE_Z
+            | constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => self.bound_textures_cube[unit],
             constants::TEXTURE_2D_ARRAY => self.bound_textures_array[unit],
             constants::TEXTURE_3D => self.bound_textures_3d[unit],
             _ => self.bound_textures[unit],
         }
     }
 
-    /// Binding a draw's sampler target selects; cube shares the 2D slot per unit.
+    /// Binding a draw's sampler target selects on `unit`; each target has its own slot.
     pub(super) fn sampler_binding(&self, target: TextureTarget, unit: usize) -> u32 {
         match target {
+            TextureTarget::CubeMap => self.bound_textures_cube[unit],
             TextureTarget::Tex2DArray => self.bound_textures_array[unit],
             TextureTarget::Tex3D => self.bound_textures_3d[unit],
-            TextureTarget::Tex2D | TextureTarget::CubeMap => self.bound_textures[unit],
+            TextureTarget::Tex2D => self.bound_textures[unit],
         }
     }
 
@@ -89,6 +93,11 @@ impl GlContext {
                 *slot = 0;
             }
         }
+        for slot in &mut self.bound_textures_cube {
+            if *slot == id {
+                *slot = 0;
+            }
+        }
         for slot in &mut self.bound_textures_array {
             if *slot == id {
                 *slot = 0;
@@ -136,6 +145,7 @@ impl GlContext {
         }
         let unit = self.active_unit_index();
         match target_gl {
+            constants::TEXTURE_CUBE_MAP => self.bound_textures_cube[unit] = id,
             constants::TEXTURE_2D_ARRAY => self.bound_textures_array[unit] = id,
             constants::TEXTURE_3D => self.bound_textures_3d[unit] = id,
             _ => self.bound_textures[unit] = id,
@@ -345,7 +355,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let id = self.bound_texture_id();
+        let id = self.bound_texture_for(target_gl);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -511,7 +521,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let id = self.bound_texture_id();
+        let id = self.bound_texture_for(target_gl);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -662,7 +672,7 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let id = self.bound_texture_id();
+        let id = self.bound_texture_for(target_gl);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -1325,7 +1335,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let id = self.bound_texture_id();
+        let id = self.bound_texture_for(target_gl);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -1460,7 +1470,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        let id = self.bound_texture_id();
+        let id = self.bound_texture_for(target_gl);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
             return;

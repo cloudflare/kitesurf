@@ -816,6 +816,68 @@ fn get_parameter_answers_core_state_and_bindings() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
+#[test]
+fn texture_2d_and_cube_map_keep_separate_unit_bindings() {
+    let mut ctx = context(GlApi::WebGl2);
+    let tex2d = ctx.create_texture();
+    let cube = ctx.create_texture();
+
+    ctx.bind_texture(constants::TEXTURE_2D, tex2d);
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::LINEAR as i32,
+    );
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA,
+        1,
+        1,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        Some(&[40, 120, 220, 255]),
+    );
+
+    // Binding a cube map on the same unit must not overwrite the 2D slot.
+    ctx.bind_texture(constants::TEXTURE_CUBE_MAP, cube);
+    ctx.tex_parameteri(
+        constants::TEXTURE_CUBE_MAP,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    for face in 0..6u32 {
+        ctx.tex_image_2d(
+            constants::TEXTURE_CUBE_MAP_POSITIVE_X + face,
+            0,
+            constants::RGBA,
+            1,
+            1,
+            constants::RGBA,
+            constants::UNSIGNED_BYTE,
+            Some(&[200, 30, 10, 255]),
+        );
+    }
+
+    assert_eq!(
+        ctx.get_parameter(constants::TEXTURE_BINDING_2D),
+        ParameterValue::Int(tex2d as i32)
+    );
+    assert_eq!(
+        ctx.get_parameter(constants::TEXTURE_BINDING_CUBE_MAP),
+        ParameterValue::Int(cube as i32)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_2D, constants::TEXTURE_MIN_FILTER),
+        ParameterValue::Int(constants::LINEAR as i32)
+    );
+    assert_eq!(
+        ctx.get_tex_parameter(constants::TEXTURE_CUBE_MAP, constants::TEXTURE_MIN_FILTER),
+        ParameterValue::Int(constants::NEAREST as i32)
+    );
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
 /// `VERTEX_ARRAY_BINDING` (0x85B5) reports the bound VAO, which the Boa fast path reads
 /// to decide whether `bindVertexArray` needs a round trip.
 #[test]
