@@ -1306,12 +1306,17 @@ export const pageDomain = defineDomain("Page", {
         reqFormat === "png" || reqFormat === "jpeg" ? reqFormat : "jpeg";
       const quality = clampInt(req.params?.quality, 1, MAX_IMAGE_QUALITY, DEFAULT_IMAGE_QUALITY);
       const { width: maxWidth, height: maxHeight } = clampViewport(
-        clampInt(req.params?.maxWidth, MIN_SCREENCAST_DIMENSION, MAX_SIDE, DEFAULT_VIEWPORT_WIDTH),
+        clampInt(
+          req.params?.maxWidth,
+          MIN_SCREENCAST_DIMENSION,
+          MAX_SIDE,
+          target.viewportWidth || DEFAULT_VIEWPORT_WIDTH,
+        ),
         clampInt(
           req.params?.maxHeight,
           MIN_SCREENCAST_DIMENSION,
           MAX_SIDE,
-          DEFAULT_VIEWPORT_HEIGHT,
+          target.viewportHeight || DEFAULT_VIEWPORT_HEIGHT,
         ),
       );
       const everyNthFrame = clampInt(
