@@ -587,11 +587,13 @@ void main() { gl_FragColor = vec4(0.25, 0.5, 0.75, 1.0); }
             ..DrawState::default()
         };
         let mut t = RenderTarget::new(32, 32, true, true).expect("render target");
-        let mut cache = TileCache::default();
-        cache.color = [[10, 20, 30, 40]; TILE_PIXELS];
-        cache.loaded_color = u32::MAX;
-        cache.hiz_valid = true;
-        cache.hiz_max = [1.0; 16];
+        let mut cache = TileCache {
+            color: [[10, 20, 30, 40]; TILE_PIXELS],
+            loaded_color: u32::MAX,
+            hiz_valid: true,
+            hiz_max: [1.0; 16],
+            ..TileCache::default()
+        };
         let mut batch = Box::new(Batch::default());
         batch.reset(0);
         let mut vm = ShaderVm::new();
@@ -689,8 +691,10 @@ void main() { gl_FragColor = vec4(0.25, 0.5, 0.75, 1.0); }
             z[b] = values[b % values.len()];
             max[b] = values[(b + 3) % values.len()];
         }
-        let mut cache = TileCache::default();
-        cache.hiz_max = max;
+        let mut cache = TileCache {
+            hiz_max: max,
+            ..TileCache::default()
+        };
         let mut expected = max;
         for b in 0..16 {
             if written[b] == u64::MAX {
@@ -698,12 +702,8 @@ void main() { gl_FragColor = vec4(0.25, 0.5, 0.75, 1.0); }
             }
         }
         merge_hiz_written(&mut cache, &written, &z);
-        for b in 0..16 {
-            assert_eq!(
-                cache.hiz_max[b].to_bits(),
-                expected[b].to_bits(),
-                "block {b}"
-            );
+        for (b, &want) in expected.iter().enumerate() {
+            assert_eq!(cache.hiz_max[b].to_bits(), want.to_bits(), "block {b}");
         }
     }
 

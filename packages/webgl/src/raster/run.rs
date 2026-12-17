@@ -94,9 +94,10 @@ impl TileMode {
             && !ctx.uses_discard
             && !ctx.frag_depth
             && cache;
-        let persistent = true;
         #[cfg(test)]
         let persistent = r.persistent_hiz;
+        #[cfg(not(test))]
+        let persistent = true;
         let read_only_code = match ctx.state.depth.func {
             CompareFunc::Equal => READ_ONLY_EQUAL,
             CompareFunc::Greater => READ_ONLY_GREATER,
@@ -2108,7 +2109,7 @@ void main() { gl_FragColor = vec4(v_color, 1.0); }
         let mode = TileMode::new(&raster);
         assert!(!mode.has(TileMode::HIZ_TRACK));
         raster.run_tile(&[0], 0, 0, mode.flags);
-        drop(raster);
+        let _ = raster;
         target.materialize_all();
         assert_eq!(
             pixel(&target, 16, 16),
