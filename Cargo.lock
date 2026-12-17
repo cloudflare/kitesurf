@@ -1601,6 +1601,7 @@ name = "kitesurf-core"
 version = "0.0.1"
 dependencies = [
  "anyrender",
+ "anyrender_svg",
  "anyrender_vello_cpu",
  "app_units",
  "blitz-dom",

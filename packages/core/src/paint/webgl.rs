@@ -392,6 +392,98 @@ fn attr_value<'a>(element: &'a ElementData, name: &LocalName) -> Option<&'a str>
         .map(|attribute| attribute.value.as_str())
 }
 
+fn parse_html_dim_attr(raw: &str) -> Option<u32> {
+    let digits: &str = raw
+        .trim_start_matches(|c: char| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' '))
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn unpremultiply_rgba8_in_place(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let a_u32 = u32::from(a);
+        for c in &mut px[..3] {
+            let v = (u32::from(*c) * 255 + a_u32 / 2) / a_u32;
+            *c = v.min(255) as u8;
+        }
+    }
+}
+
+fn rasterize_svg_image(
+    svg: &blitz_dom::node::SvgImageData,
+    attr_w: Option<u32>,
+    attr_h: Option<u32>,
+) -> Option<(u32, u32, DecodedPixels)> {
+    use anyrender::ImageRenderer as _;
+    let aspect = svg.viewbox_aspect_ratio().filter(|&r| r > 0.0);
+    let (w, h) = match (svg.intrinsic_width(), svg.intrinsic_height()) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w.round() as u32, h.round() as u32),
+        (Some(w), None) if w > 0.0 => match aspect {
+            Some(r) => (w.round() as u32, (w / r).round().max(1.0) as u32),
+            None => (0, 0),
+        },
+        (None, Some(h)) if h > 0.0 => match aspect {
+            Some(r) => ((h * r).round().max(1.0) as u32, h.round() as u32),
+            None => (0, 0),
+        },
+        _ => match (attr_w, attr_h) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+            (Some(w), None) if w > 0 => match aspect {
+                Some(r) => (w, (w as f32 / r).round().max(1.0) as u32),
+                None => (0, 0),
+            },
+            (None, Some(h)) if h > 0 => match aspect {
+                Some(r) => ((h as f32 * r).round().max(1.0) as u32, h),
+                None => (0, 0),
+            },
+            _ => (0, 0),
+        },
+    };
+    if w == 0 || h == 0 {
+        return Some((0, 0, DecodedPixels::Owned(Vec::new())));
+    }
+    let (w, h) = if w > MAX_CANVAS_DIM
+        || h > MAX_CANVAS_DIM
+        || (w as u64) * (h as u64) > MAX_DECODE_PIXELS
+    {
+        let scale = (MAX_CANVAS_DIM as f64 / f64::from(w))
+            .min(MAX_CANVAS_DIM as f64 / f64::from(h))
+            .min((MAX_DECODE_PIXELS as f64 / (f64::from(w) * f64::from(h))).sqrt());
+        (
+            ((f64::from(w) * scale).round() as u32).clamp(1, MAX_CANVAS_DIM),
+            ((f64::from(h) * scale).round() as u32).clamp(1, MAX_CANVAS_DIM),
+        )
+    } else {
+        (w, h)
+    };
+    let tree_size = svg.tree.size();
+    let tw = f64::from(tree_size.width());
+    let th = f64::from(tree_size.height());
+    if !(tw > 0.0 && th > 0.0) {
+        return Some((0, 0, DecodedPixels::Owned(Vec::new())));
+    }
+    let transform = kurbo::Affine::scale_non_uniform(f64::from(w) / tw, f64::from(h) / th);
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; byte_len];
+    let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::new(w, h);
+    renderer.render(
+        |scene| {
+            anyrender_svg::render_svg_tree(scene, &svg.tree, transform);
+        },
+        &mut rgba,
+    );
+    unpremultiply_rgba8_in_place(&mut rgba);
+    Some((w, h, DecodedPixels::Owned(rgba)))
+}
+
 // Rust-side copy of the shim's img origin check: every URL the loader could have
 // used for this <img> must be data/blob or same-origin with the document.
 #[inline(never)]
@@ -546,6 +638,19 @@ fn decoded_image(
         if let Some(pixels) = webgl_framebuffer(handle, source_node_id) {
             return Some(pixels);
         }
+    }
+    let svg_info = {
+        let doc = handle.doc.try_borrow().ok()?;
+        let node = doc.get_node(internal_id)?;
+        let element = node.element_data().filter(is_source)?;
+        element.svg_image_data().map(|svg| {
+            let attr_w = attr_value(element, &local_name!("width")).and_then(parse_html_dim_attr);
+            let attr_h = attr_value(element, &local_name!("height")).and_then(parse_html_dim_attr);
+            (svg.clone(), attr_w, attr_h)
+        })
+    };
+    if let Some((svg, attr_w, attr_h)) = svg_info {
+        return rasterize_svg_image(&svg, attr_w, attr_h);
     }
     let encoded = {
         let doc = handle.doc.try_borrow().ok()?;
@@ -1917,7 +2022,55 @@ fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
 
 #[cfg(test)]
 mod tests {
-    use super::rgba_slices_equal;
+    use super::{
+        parse_html_dim_attr, rasterize_svg_image, rgba_slices_equal, unpremultiply_rgba8_in_place,
+    };
+
+    #[test]
+    fn rasterize_svg_image_renders_natural_size_and_falls_back_to_attrs() {
+        let svg = blitz_dom::util::parse_svg_image(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">
+              <rect fill="#f00" width="2" height="1"/>
+              <rect fill="#0f0" y="1" width="2" height="1"/>
+            </svg>"##,
+        )
+        .expect("parse svg");
+        let (w, h, pixels) = rasterize_svg_image(&svg, None, None).expect("rasterized");
+        assert_eq!((w, h), (2, 2));
+        let slice = pixels.as_slice();
+        assert_eq!(&slice[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&slice[8..12], &[0, 255, 0, 255]);
+
+        let viewbox_only = blitz_dom::util::parse_svg_image(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+              <rect width="50" height="50" fill="blue"/>
+              <rect x="50" y="50" width="50" height="50" fill="yellow"/>
+            </svg>"#,
+        )
+        .expect("parse viewbox svg");
+        let (w0, h0, empty) = rasterize_svg_image(&viewbox_only, None, None).expect("zero sized");
+        assert_eq!((w0, h0), (0, 0));
+        assert!(empty.as_slice().is_empty());
+
+        let (ws, hs, scaled) =
+            rasterize_svg_image(&viewbox_only, Some(4), Some(4)).expect("attr sized");
+        assert_eq!((ws, hs), (4, 4));
+        let s = scaled.as_slice();
+        assert_eq!(&s[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&s[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&s[(3 * 4 + 3) * 4..(3 * 4 + 4) * 4], &[255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn unpremultiply_rgba8_restores_straight_channels_and_preserves_edges() {
+        let mut rgba = [0, 0, 0, 0, 128, 64, 32, 128, 10, 20, 30, 255];
+        unpremultiply_rgba8_in_place(&mut rgba);
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&rgba[4..8], &[255, 128, 64, 128]);
+        assert_eq!(&rgba[8..12], &[10, 20, 30, 255]);
+        assert_eq!(parse_html_dim_attr(" 100px"), Some(100));
+        assert_eq!(parse_html_dim_attr("abc"), None);
+    }
 
     #[test]
     fn rgba_slices_equal_matches_equality_on_all_lengths() {

@@ -103,6 +103,9 @@ blitz-paint = { version = "=0.3.0-beta.7", default-features = false, features = 
 # the inline-svg snapshot blitz-dom already holds (svg_canvas_bbox);
 # the crate is in the artifact through blitz-dom either way.
 usvg = { version = "0.51.0", default-features = false }
+# Direct dep so WebGL texture uploads can rasterize SVG <img> sources;
+# already in the artifact through blitz-paint's `svg` feature.
+anyrender_svg = { version = "0.17.0", default-features = false }
 anyrender = { workspace = true }
 anyrender_vello_cpu = { workspace = true }
 vello_cpu = { workspace = true }
