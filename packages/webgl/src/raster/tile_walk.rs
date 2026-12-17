@@ -281,6 +281,171 @@ fn quad_center_lane(w: Lane4) -> f32 {
     }
 }
 
+/// One quad of the read-only early-Z walk. Outlined so the span loop keeps no vectors
+/// live across the batch flush call; `covered`, `interior`, and `finite_depth` pack into
+/// `flags` bit 0, 1, and 2 so every (CMP, VRS) monomorphization is shared by both
+/// `COVERED` variants and stays out of line.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_only_quad<const CMP: u8, const VRS: bool>(
+    r: &mut Raster<'_>,
+    tri: &PreparedTri,
+    src: &[f32],
+    qx: i32,
+    qy: i32,
+    flags: u32,
+) {
+    let covered = flags & 1 != 0;
+    let interior = flags & 2 != 0;
+    let finite_depth = flags & 4 != 0;
+    let tile_x = r.tile.x;
+    let tile_y = r.tile.y;
+    let row = qy - tile_y;
+    let lx = qx - tile_x;
+    let xs = quad_xs(qx, &r.zless);
+    let (cov_bits, e0, e2) = if covered {
+        let mut cov = 0xF;
+        if !interior {
+            let (bx0, by0, bx1, by1) = (r.zless.x0, r.zless.y0, r.zless.x1, r.zless.y1);
+            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+        }
+        if cov == 0 {
+            return;
+        }
+        let e0 = xs.mul(r.zless.ea[0]).add(r.zless.ey[0]);
+        let e2 = xs.mul(r.zless.ea[2]).add(r.zless.ey[2]);
+        (cov, e0, e2)
+    } else {
+        let e0 = xs.mul(r.zless.ea[0]).add(r.zless.ey[0]);
+        let e1 = xs.mul(r.zless.ea[1]).add(r.zless.ey[1]);
+        let e2 = xs.mul(r.zless.ea[2]).add(r.zless.ey[2]);
+        let mut cov = e0
+            .ge(r.zless.eth[0])
+            .and(e1.ge(r.zless.eth[1]))
+            .and(e2.ge(r.zless.eth[2]))
+            .bitmask();
+        if cov == 0 {
+            return;
+        }
+        if !interior {
+            let (bx0, by0, bx1, by1) = (r.zless.x0, r.zless.y0, r.zless.x1, r.zless.y1);
+            if qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1 {
+                if qx < bx0 {
+                    cov &= !0b0101;
+                }
+                if qx + 1 >= bx1 {
+                    cov &= !0b1010;
+                }
+                if qy < by0 {
+                    cov &= !0b0011;
+                }
+                if qy + 1 >= by1 {
+                    cov &= !0b1100;
+                }
+            }
+        }
+        if cov == 0 {
+            return;
+        }
+        (cov, e0, e2)
+    };
+    let inv_area = r.zless.inv_area;
+    let w2 = e0.mul(inv_area);
+    let w1 = e2.mul(inv_area);
+    let z = interp_depth_lane(&r.zless.zc, w1, w2, r.zless.bias);
+    let row_base = (row as usize).wrapping_mul(TILE_STRIDE);
+    let cur = match r.cache.as_ref() {
+        Some(cache) => cached_depth_quad(cache, row, row_base, lx, interior),
+        None => {
+            if interior {
+                r.load_depth_quad_cache_interior(qx, qy)
+            } else {
+                r.load_depth_quad_cache_boundary(qx, qy)
+            }
+        }
+    };
+    let zl = if finite_depth {
+        z.max(r.zless.zero).min(r.zless.one)
+    } else {
+        sanitize_depth_lane(z)
+    };
+    let pass = if CMP == READ_ONLY_EQUAL {
+        zl.eq(cur)
+    } else if CMP == READ_ONLY_GREATER {
+        zl.gt(cur)
+    } else {
+        zl.ge(cur)
+    };
+    let ok_bits = cov_bits & pass.bitmask();
+    if ok_bits == 0 {
+        return;
+    }
+    #[cfg(test)]
+    {
+        r.read_only_zless_quads += 1;
+    }
+    let row_bits = 1u32 << ((row as u32) & (TILE_SIZE as u32 - 1));
+    let next_row_bits = 1u32 << (((row + 1) as u32) & (TILE_SIZE as u32 - 1));
+    let m0 = 0u32.wrapping_sub(u32::from(ok_bits & 0b0011 != 0));
+    let m1 = 0u32.wrapping_sub(u32::from(ok_bits & 0b1100 != 0));
+    let row_mask = (row_bits & m0) | (next_row_bits & m1);
+    if VRS {
+        let q = r.batch.vrs_quads;
+        let lane = q & 3;
+        let stage_len = r.batch.vrs_stage_len;
+        if stage_len == 0 {
+            r.batch.vrs_stage_start = q;
+        }
+        let (c1, c2) = if ok_bits == 0xF {
+            (quad_center_lane(w1), quad_center_lane(w2))
+        } else {
+            let w1s = w1.to_f32s();
+            let w2s = w2.to_f32s();
+            match (ok_bits.trailing_zeros() as usize) & 3 {
+                0 => (w1s[0], w2s[0]),
+                1 => (w1s[1], w2s[1]),
+                2 => (w1s[2], w2s[2]),
+                _ => (w1s[3], w2s[3]),
+            }
+        };
+        r.batch.vrs_stage_c1[lane] = c1;
+        r.batch.vrs_stage_c2[lane] = c2;
+        r.batch.vrs_stage_len = stage_len + 1;
+        r.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
+        r.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
+        r.batch.vrs_rows |= row_mask;
+        r.batch.vrs_depth[q] = z;
+        r.batch.cov |= 1 << q;
+        let next = q + 1;
+        r.batch.vrs_quads = next;
+        #[cfg(test)]
+        {
+            r.vrs_quads_pushed += 1;
+        }
+        if lane == 3 {
+            r.finish_vrs_stage(tri, src);
+            if next == VRS_QUADS {
+                r.flush();
+            }
+        }
+    } else {
+        r.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src);
+    }
+}
+
 /// Runtime-indexed read-only span dispatch, so `wasm-opt` keeps each span out of the
 /// `tile_walk_*` dispatcher and gives every monomorphization its own frame.
 type ReadOnlySpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, u16);
@@ -453,21 +618,13 @@ impl<'a> Raster<'a> {
         let Some(src) = vary.get(tri.vary_base..tri.vary_base + 3 * stride) else {
             return;
         };
-        let ea = self.zless.ea;
-        let inv_area = self.zless.inv_area;
-        let zc = self.zless.zc;
-        let bias = self.zless.bias;
-        let zero = self.zless.zero;
-        let one = self.zless.one;
-        let two = self.zless.two;
         let edges = tri.edges();
         let finite_depth = tri.z.iter().all(|z| z.is_finite())
-            && bias.is_finite()
+            && self.zless.bias.is_finite()
             && tri.inv_area.is_finite()
             && edges
                 .iter()
                 .all(|e| e.a.is_finite() && e.b.is_finite() && e.c.is_finite());
-        let (bx0, by0, bx1, by1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         let (tile_x, tile_y) = (self.tile.x, self.tile.y);
         let x_blocks = if skip_blocks != 0 {
             let bx0 = ((x0 - tile_x) >> 3) as u32;
@@ -479,6 +636,7 @@ impl<'a> Raster<'a> {
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
+        let base_flags = u32::from(COVERED) | (u32::from(finite_depth) << 2);
         self.batch.front = tri.front_facing;
         let mut qy = y0 & !1;
         while qy < y1 {
@@ -500,17 +658,13 @@ impl<'a> Raster<'a> {
                 }
             }
             let ys = quad_ys(qy, &self.zless);
-            let ey = [
+            self.zless.ey = [
                 self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
                 self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
                 self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
             ];
             let row_interior = qy >= y0 && qy + 1 < y1;
-            let row_base = (row as usize).wrapping_mul(TILE_STRIDE);
-            let row_bits = 1u32 << ((row as u32) & (TILE_SIZE as u32 - 1));
-            let next_row_bits = 1u32 << (((row + 1) as u32) & (TILE_SIZE as u32 - 1));
             let mut qx = x_start;
-            let mut xs = quad_xs(x_start, &self.zless);
             while qx < x1 {
                 let lx = qx - tile_x;
                 if skip_blocks != 0
@@ -525,152 +679,12 @@ impl<'a> Raster<'a> {
                         }
                     }
                     qx += 2;
-                    xs = xs.add(two);
                     continue;
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                let (cov_bits, e0, e2) = if COVERED {
-                    let mut cov = 0xF;
-                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                        if qx < bx0 {
-                            cov &= !0b0101;
-                        }
-                        if qx + 1 >= bx1 {
-                            cov &= !0b1010;
-                        }
-                        if qy < by0 {
-                            cov &= !0b0011;
-                        }
-                        if qy + 1 >= by1 {
-                            cov &= !0b1100;
-                        }
-                    }
-                    if cov == 0 {
-                        qx += 2;
-                        xs = xs.add(two);
-                        continue;
-                    }
-                    let e0 = xs.mul(ea[0]).add(ey[0]);
-                    let e2 = xs.mul(ea[2]).add(ey[2]);
-                    (cov, e0, e2)
-                } else {
-                    let eth = self.zless.eth;
-                    let e0 = xs.mul(ea[0]).add(ey[0]);
-                    let e1 = xs.mul(ea[1]).add(ey[1]);
-                    let e2 = xs.mul(ea[2]).add(ey[2]);
-                    let mut cov = e0
-                        .ge(eth[0])
-                        .and(e1.ge(eth[1]))
-                        .and(e2.ge(eth[2]))
-                        .bitmask();
-                    if cov == 0 {
-                        qx += 2;
-                        xs = xs.add(two);
-                        continue;
-                    }
-                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                        if qx < bx0 {
-                            cov &= !0b0101;
-                        }
-                        if qx + 1 >= bx1 {
-                            cov &= !0b1010;
-                        }
-                        if qy < by0 {
-                            cov &= !0b0011;
-                        }
-                        if qy + 1 >= by1 {
-                            cov &= !0b1100;
-                        }
-                    }
-                    if cov == 0 {
-                        qx += 2;
-                        xs = xs.add(two);
-                        continue;
-                    }
-                    (cov, e0, e2)
-                };
-                let w2 = e0.mul(inv_area);
-                let w1 = e2.mul(inv_area);
-                let z = interp_depth_lane(&zc, w1, w2, bias);
-                let cur = match self.cache.as_ref() {
-                    Some(cache) => cached_depth_quad(cache, row, row_base, lx, interior),
-                    None => {
-                        if interior {
-                            self.load_depth_quad_cache_interior(qx, qy)
-                        } else {
-                            self.load_depth_quad_cache_boundary(qx, qy)
-                        }
-                    }
-                };
-                let zl = if finite_depth {
-                    z.max(zero).min(one)
-                } else {
-                    sanitize_depth_lane(z)
-                };
-                let pass = if CMP == READ_ONLY_EQUAL {
-                    zl.eq(cur)
-                } else if CMP == READ_ONLY_GREATER {
-                    zl.gt(cur)
-                } else {
-                    zl.ge(cur)
-                };
-                let ok_bits = cov_bits & pass.bitmask();
-                if ok_bits != 0 {
-                    #[cfg(test)]
-                    {
-                        self.read_only_zless_quads += 1;
-                    }
-                    let m0 = 0u32.wrapping_sub(u32::from(ok_bits & 0b0011 != 0));
-                    let m1 = 0u32.wrapping_sub(u32::from(ok_bits & 0b1100 != 0));
-                    let row_mask = (row_bits & m0) | (next_row_bits & m1);
-                    if VRS {
-                        let q = self.batch.vrs_quads;
-                        let lane = q & 3;
-                        let stage_len = self.batch.vrs_stage_len;
-                        if stage_len == 0 {
-                            self.batch.vrs_stage_start = q;
-                        }
-                        let (c1, c2) = if ok_bits == 0xF {
-                            (quad_center_lane(w1), quad_center_lane(w2))
-                        } else {
-                            let w1s = w1.to_f32s();
-                            let w2s = w2.to_f32s();
-                            match (ok_bits.trailing_zeros() as usize) & 3 {
-                                0 => (w1s[0], w2s[0]),
-                                1 => (w1s[1], w2s[1]),
-                                2 => (w1s[2], w2s[2]),
-                                _ => (w1s[3], w2s[3]),
-                            }
-                        };
-                        self.batch.vrs_stage_c1[lane] = c1;
-                        self.batch.vrs_stage_c2[lane] = c2;
-                        self.batch.vrs_stage_len = stage_len + 1;
-                        self.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
-                        self.batch.vrs_mask[q] =
-                            (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
-                        self.batch.vrs_rows |= row_mask;
-                        self.batch.vrs_depth[q] = z;
-                        self.batch.cov |= 1 << q;
-                        let next = q + 1;
-                        self.batch.vrs_quads = next;
-                        #[cfg(test)]
-                        {
-                            self.vrs_quads_pushed += 1;
-                        }
-                        if lane == 3 {
-                            self.finish_vrs_stage(tri, src);
-                            if next == VRS_QUADS {
-                                self.flush();
-                            }
-                        }
-                    } else {
-                        self.queue_fine_quad_inline(
-                            tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src,
-                        );
-                    }
-                }
+                let flags = base_flags | (u32::from(interior) << 1);
+                read_only_quad::<CMP, VRS>(self, tri, src, qx, qy, flags);
                 qx += 2;
-                xs = xs.add(two);
             }
             qy += 2;
         }
@@ -1919,6 +1933,269 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
                     );
                 }
             }
+        }
+    }
+
+    fn one_one_blend() -> BlendState {
+        BlendState {
+            enabled: true,
+            src_rgb: BlendFactor::One,
+            dst_rgb: BlendFactor::One,
+            src_alpha: BlendFactor::One,
+            dst_alpha: BlendFactor::One,
+            ..BlendState::default()
+        }
+    }
+
+    fn spot_program(fs: &str) -> CompiledProgram {
+        compile_and_link(VS_SPOT, fs, GlApi::WebGl1, &[]).expect("program links")
+    }
+
+    const VS_SPOT: &str = r#"
+precision highp float;
+attribute vec2 a_pos;
+attribute vec4 a_color;
+varying vec4 v_color;
+void main() { v_color = a_color; gl_Position = vec4(a_pos, 0.0, 1.0); }
+"#;
+
+    const FS_SPOT: &str = r#"
+precision highp float;
+varying vec4 v_color;
+void main() {
+    vec2 p = fract(gl_FragCoord.xy * 0.125) - 0.5;
+    if (dot(p, p) > 0.16) discard;
+    gl_FragColor = v_color;
+}
+"#;
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_depth_blend(
+        w: u32,
+        h: u32,
+        prepass_prog: &CompiledProgram,
+        prepass: &[ClipVertex],
+        prog: &CompiledProgram,
+        verts: &[ClipVertex],
+        st: &DrawState,
+        force_vm: bool,
+        untiled: bool,
+    ) -> (RenderTarget, Rasterizer) {
+        let mut t = target(w, h);
+        t.clear_color([0.0, 0.0, 0.0, 0.0], [true; 4], None);
+        t.clear_depth(1.0, true, None);
+        let mut raster = Rasterizer::new();
+        raster.set_force_vm(force_vm);
+        raster.set_force_untiled(untiled);
+        let mut vm = ShaderVm::new();
+        let mut fill_st = state(w, h);
+        fill_st.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        raster.draw_primitives(
+            PrimitiveMode::Triangles,
+            prepass,
+            prepass_prog,
+            &[],
+            &NullSampler,
+            &fill_st,
+            &mut t,
+            &mut vm,
+        );
+        t.clear_color([0.0, 0.0, 0.0, 0.0], [true; 4], None);
+        raster.draw_primitives(
+            PrimitiveMode::Triangles,
+            verts,
+            prog,
+            &[],
+            &NullSampler,
+            st,
+            &mut t,
+            &mut vm,
+        );
+        (t, raster)
+    }
+
+    fn spotlight_prepass(w: u32, h: u32) -> Vec<ClipVertex> {
+        let mut prepass = Vec::new();
+        prepass.extend_from_slice(&rect_quad(
+            w as f32,
+            h as f32,
+            0,
+            0,
+            32,
+            48,
+            0.2,
+            [0.0, 0.0, 0.2, 1.0],
+        ));
+        prepass.extend_from_slice(&rect_quad(
+            w as f32,
+            h as f32,
+            32,
+            0,
+            64,
+            48,
+            -0.6,
+            [0.3, 0.0, 0.0, 1.0],
+        ));
+        prepass
+    }
+
+    fn spotlight_quads(w: u32, h: u32) -> Vec<ClipVertex> {
+        let colors = [
+            [0.7f32, 0.2, 0.1, 0.6],
+            [0.3, 0.6, 0.2, 1.0],
+            [0.1, 0.4, 0.8, 0.5],
+            [0.9, 0.8, 0.1, 0.9],
+            [0.2, 0.2, 0.2, 0.4],
+            [0.5, 0.1, 0.7, 1.0],
+            [0.4, 0.5, 0.6, 0.3],
+            [0.8, 0.3, 0.2, 0.5],
+        ];
+        let rects = [
+            (0, 0, 24, 24, -0.5),
+            (16, 4, 56, 44, -0.9),
+            (28, 8, 64, 48, -0.7),
+            (24, 12, 48, 36, 0.2),
+            (8, 20, 48, 48, 0.6),
+            (36, 0, 64, 28, 0.9),
+            (20, 16, 60, 40, -0.2),
+            (4, 8, 40, 44, 0.4),
+        ];
+        let mut verts = Vec::new();
+        for (i, &(x0, y0, x1, y1, z)) in rects.iter().enumerate() {
+            verts.extend_from_slice(&rect_quad(w as f32, h as f32, x0, y0, x1, y1, z, colors[i]));
+        }
+        verts
+    }
+
+    #[test]
+    fn deferred_spotlight_read_only_additive_discard_matches_untiled() {
+        let prog = spot_program(FS_SPOT);
+        assert!(prog.fs.reflection.uses_discard);
+        assert!(prog.fs.reflection.builtin_mask & FRAG_COORD_MASK != 0);
+        let fill = program();
+        let (w, h) = (64u32, 48u32);
+        let prepass = spotlight_prepass(w, h);
+        let verts = spotlight_quads(w, h);
+        let mut st = state(w, h);
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: false,
+            func: CompareFunc::Greater,
+            ..DepthState::default()
+        };
+        st.blend = one_one_blend();
+        for force_alpha in [false, true] {
+            st.force_opaque_alpha = force_alpha;
+            let (fast, raster) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, false);
+            let (vm_tiled, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, true, false);
+            let (untiled, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, true);
+            assert!(raster.read_only_zless_quads > 0, "read-only early-Z path");
+            assert!(raster.native_evals > 0, "native discard tape with aux");
+            assert_identical(&fast, &vm_tiled);
+            assert_identical(&fast, &untiled);
+            assert_eq!(
+                pixel(&fast, 2, 2),
+                [0, 0, 0, 0],
+                "depth-failing light leaves the clear color"
+            );
+            assert_ne!(pixel(&fast, 43, 19), [0, 0, 0, 0], "passing light blends");
+        }
+    }
+
+    #[test]
+    fn discard_blend_partial_quad_leaves_discarded_lanes_untouched() {
+        const FS_HALF: &str = r#"
+precision highp float;
+varying vec4 v_color;
+void main() {
+    if (mod(floor(gl_FragCoord.x), 2.0) < 0.5) discard;
+    gl_FragColor = v_color;
+}
+"#;
+        let prog = spot_program(FS_HALF);
+        let fill = program();
+        let (w, h) = (32u32, 32u32);
+        let prepass = rect_quad(w as f32, h as f32, 0, 0, 32, 32, -0.6, [0.0; 4]);
+        let verts = rect_quad(w as f32, h as f32, 0, 0, 32, 32, 0.0, [0.2, 0.4, 0.6, 0.5]);
+        let mut st = state(w, h);
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: false,
+            func: CompareFunc::Greater,
+            ..DepthState::default()
+        };
+        st.blend = one_one_blend();
+        for force_alpha in [false, true] {
+            st.force_opaque_alpha = force_alpha;
+            let (fast, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, false);
+            let (vm_tiled, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, true, false);
+            let (untiled, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, true);
+            assert_identical(&fast, &vm_tiled);
+            assert_identical(&fast, &untiled);
+            let alpha = if force_alpha { 255 } else { 128 };
+            for y in 0..32usize {
+                for x in 0..32usize {
+                    let want = if x & 1 == 0 {
+                        [0, 0, 0, 0]
+                    } else {
+                        [51, 102, 153, alpha]
+                    };
+                    assert_eq!(pixel(&fast, x, y), want, "pixel ({x}, {y})");
+                }
+            }
+            let depth = fast.depth.as_ref().expect("depth attachment");
+            assert!((depth[0] - 0.2).abs() < 1e-6, "read-only depth preserved");
+        }
+    }
+
+    #[test]
+    fn read_only_blend_discard_matches_untiled_across_depth_funcs_and_masks() {
+        let prog = spot_program(FS_SPOT);
+        let fill = program();
+        let (w, h) = (64u32, 48u32);
+        let prepass = spotlight_prepass(w, h);
+        let verts = spotlight_quads(w, h);
+        let cases = [
+            (CompareFunc::Equal, false, false),
+            (CompareFunc::Equal, false, true),
+            (CompareFunc::Greater, false, false),
+            (CompareFunc::Greater, false, true),
+            (CompareFunc::Gequal, false, false),
+            (CompareFunc::Less, false, false),
+            (CompareFunc::Lequal, false, false),
+            (CompareFunc::Less, true, false),
+            (CompareFunc::Less, true, true),
+            (CompareFunc::Lequal, true, false),
+        ];
+        for (func, write_mask, force_alpha) in cases {
+            let mut st = state(w, h);
+            st.depth = DepthState {
+                test_enabled: true,
+                write_mask,
+                func,
+                ..DepthState::default()
+            };
+            st.blend = one_one_blend();
+            st.force_opaque_alpha = force_alpha;
+            let (fast, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, false);
+            let (vm_tiled, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, true, false);
+            let (untiled, _) =
+                render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, true);
+            assert_identical(&fast, &vm_tiled);
+            assert_identical(&fast, &untiled);
         }
     }
 }

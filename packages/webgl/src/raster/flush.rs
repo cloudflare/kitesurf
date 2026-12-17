@@ -142,7 +142,12 @@ impl<'a> Raster<'a> {
             self.reset_batch();
             return;
         }
-        let alive = self.exec_frag(cov, front);
+        let alive_bits = if ctx.uses_discard {
+            self.exec_frag_discard_bits(cov, front)
+        } else {
+            self.exec_frag(cov, front);
+            cov
+        };
         if self.f32_flush_kind != 0 {
             let code = usize::from(self.f32_flush_kind == 2);
             F32_TARGET_FLUSH[code](self, cov, early, front);
@@ -155,14 +160,11 @@ impl<'a> Raster<'a> {
             self.reset_batch();
             return;
         }
-        let alive_bits = if ctx.uses_discard {
-            alive_bitmask(cov, alive)
-        } else {
-            cov
-        };
         if self.blend_fast != BlendFastKind::None {
-            // Discard defers the depth test to this flush; otherwise early-Z already ran.
-            let write_mask = if ctx.uses_discard {
+            // A read-only depth buffer never changes inside the batch, so early-Z already
+            // proved every live lane passes and the blend flush may skip re-testing depth.
+            // With depth writes enabled, discard still defers its test and depth can move.
+            let write_mask = if self.flush_write_depth && ctx.uses_discard {
                 alive_bits
             } else {
                 alive_bits & early
@@ -257,39 +259,71 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// Runs the recognized native kernel, falling back to the VM when a slot is missing.
-    /// Inlined into the fine flush so a 4-quad batch pays no extra call hop.
+    /// Runs the recognized non-discard native kernel, falling back to the VM when a slot is
+    /// missing. Inlined into the fine flush so a 4-quad batch pays no extra call hop.
     #[inline(always)]
-    pub(super) fn exec_frag(&mut self, cov: u32, front: bool) -> Lane16 {
+    pub(super) fn exec_frag(&mut self, cov: u32, front: bool) {
         if let Some(kernel) = self.native_kernel {
-            let ctx = self.ctx;
-            let active = mask16(cov);
             if kernel.needs_aux() {
-                if kernel.uses_discard() {
-                    let mut discard_mask = 0u16;
-                    if self.exec_frag_aux_discard(kernel, cov, &mut discard_mask) {
-                        #[cfg(test)]
-                        {
-                            self.native_evals += 1;
-                        }
-                        return mask16(cov & !u32::from(discard_mask));
-                    }
-                } else if self.exec_frag_aux(kernel, cov) {
+                if !kernel.uses_discard() && self.exec_frag_aux(kernel, cov) {
                     #[cfg(test)]
                     {
                         self.native_evals += 1;
                     }
-                    return active;
+                    return;
                 }
-            } else {
+            } else if !kernel.uses_discard() {
+                let ctx = self.ctx;
+                let active = mask16(cov);
                 let Batch {
                     fs_in,
                     outs,
                     tape_regs,
                     ..
                 } = &mut *self.batch;
-                if kernel.uses_discard() {
-                    let mut discard_mask = 0u16;
+                if kernel.eval_color(
+                    fs_in.as_slice(),
+                    ctx.fs_uniforms,
+                    ctx.samplers,
+                    active,
+                    &mut outs[..],
+                    tape_regs,
+                ) {
+                    #[cfg(test)]
+                    {
+                        self.native_evals += 1;
+                    }
+                    return;
+                }
+            }
+        }
+        let _ = self.exec(cov, front);
+    }
+
+    /// Runs the fragment stage for a shader that may discard and returns the surviving lane
+    /// bitmask directly, so the discard mask never round-trips through a 16-lane vector.
+    #[inline(always)]
+    pub(super) fn exec_frag_discard_bits(&mut self, cov: u32, front: bool) -> u32 {
+        if let Some(kernel) = self.native_kernel {
+            if kernel.uses_discard() {
+                let ctx = self.ctx;
+                let mut discard_mask = 0u16;
+                if kernel.needs_aux() {
+                    if self.exec_frag_aux_discard(kernel, cov, &mut discard_mask) {
+                        #[cfg(test)]
+                        {
+                            self.native_evals += 1;
+                        }
+                        return cov & !u32::from(discard_mask);
+                    }
+                } else {
+                    let active = mask16(cov);
+                    let Batch {
+                        fs_in,
+                        outs,
+                        tape_regs,
+                        ..
+                    } = &mut *self.batch;
                     if kernel.eval_color_discard(
                         fs_in.as_slice(),
                         ctx.fs_uniforms,
@@ -303,25 +337,13 @@ impl<'a> Raster<'a> {
                         {
                             self.native_evals += 1;
                         }
-                        return mask16(cov & !u32::from(discard_mask));
+                        return cov & !u32::from(discard_mask);
                     }
-                } else if kernel.eval_color(
-                    fs_in.as_slice(),
-                    ctx.fs_uniforms,
-                    ctx.samplers,
-                    active,
-                    &mut outs[..],
-                    tape_regs,
-                ) {
-                    #[cfg(test)]
-                    {
-                        self.native_evals += 1;
-                    }
-                    return active;
                 }
             }
         }
-        self.exec(cov, front)
+        let alive = self.exec(cov, front);
+        alive_bitmask(cov, alive)
     }
 
     /// Native kernel path for a tape that reads fragment builtins or derivatives. Outlined so
