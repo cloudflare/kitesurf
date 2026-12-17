@@ -758,6 +758,15 @@ fn poly_mul_add(
     c: &Poly,
 ) -> Option<Poly> {
     if a.is_terms_empty() && b.is_terms_empty() && c.is_terms_empty() {
+        let a_const = coefs.const_value(a.bias).is_some();
+        let b_const = coefs.const_value(b.bias).is_some();
+        if a_const != b_const {
+            // One constant factor keeps the product affine in the other's instance terms,
+            // so multiply and add through the affine coefficient path instead of a MulAdd
+            // node. The accumulator stays first to preserve the FMA order the VM runs.
+            let product = poly_mul(coefs, arena, a, b)?;
+            return poly_add(coefs, arena, c, &product);
+        }
         return Some(Poly::empty(coefs.mul_add(a.bias, b.bias, c.bias)?));
     }
     let product = poly_mul(coefs, arena, a, b)?;

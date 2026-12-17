@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::plan::BindOp;
 use super::*;
 use crate::math::Lane16;
 use crate::shader::compile_and_link;
@@ -1562,6 +1563,119 @@ fn feature_limits_and_non_affine_inputs_fall_back() {
         VsFastKernel::detect(&prog.vs).is_none(),
         "feature cap must fall back"
     );
+}
+
+/// Uniform on the left of an instance matrix chain, which the plan distributes into affine
+/// instance coefficients.
+const INSTANCED_LEFT_VS: &str = r#"
+        precision highp float;
+        attribute vec3 a_pos;
+        attribute vec3 a_normal;
+        attribute mat4 a_instance;
+        uniform mat4 u_vp;
+        varying vec3 v_normal;
+        void main() {
+            v_normal = (a_instance * vec4(a_normal, 0.0)).xyz;
+            gl_Position = u_vp * a_instance * vec4(a_pos, 1.0);
+        }
+    "#;
+
+#[test]
+fn uniform_times_instance_matrix_stays_affine_and_matches_bits() {
+    const MASK: u64 = 0xffff << 8;
+    let left = program_with(
+        INSTANCED_LEFT_VS,
+        FS_NORMAL,
+        &[("a_pos", 0), ("a_normal", 1), ("a_instance", 2)],
+    );
+    let left_uniforms = uniform_array(&left, &[("u_vp", &rotation())]);
+    let left_kernel = VsFastKernel::detect(&left.vs).expect("left kernel");
+    let mut left_plan = left_kernel
+        .prepare_with_scratch(&mut VsFastScratch::default(), &left_uniforms, MASK)
+        .expect("left plan");
+    assert!(!left_plan.bind_ops.is_empty(), "instance coefficients bind");
+    assert!(
+        left_plan
+            .bind_ops
+            .iter()
+            .all(|op| matches!(op, BindOp::Affine { .. })),
+        "a uniform constant times an instance coefficient must stay affine"
+    );
+    let slots = vert_out::VARYING_BASE as usize + left.total_varying_slots as usize;
+    let a = instanced_inputs(MASK);
+    let b = scaled_instanced_inputs(MASK, 0.5, -0.125);
+    for batch in [&a, &split_batch(&a, &b, false), &split_batch(&a, &b, true)] {
+        left_plan.bind_lanes(batch);
+        let mut got = vec![Lane16::zero(); slots];
+        let mut want = vec![Lane16::zero(); slots];
+        left_plan.exec_16(batch, &mut got);
+        left_plan.exec_16_general(batch, &mut want);
+        assert_outputs_equal(&got, &want);
+    }
+    compare_with_mask(&left, &left_uniforms, MASK, &a);
+    // Negative control: the uniform on the right side of the chain folds the same way.
+    const RIGHT_UNIFORM_VS: &str = r#"
+        precision highp float;
+        attribute vec3 a_pos;
+        attribute vec3 a_normal;
+        attribute mat4 a_instance;
+        uniform mat4 u_vp;
+        varying vec3 v_normal;
+        void main() {
+            v_normal = (a_instance * vec4(a_normal, 0.0)).xyz;
+            gl_Position = a_instance * u_vp * vec4(a_pos, 1.0);
+        }
+    "#;
+    let flipped = program_with(
+        RIGHT_UNIFORM_VS,
+        FS_NORMAL,
+        &[("a_pos", 0), ("a_normal", 1), ("a_instance", 2)],
+    );
+    let flipped_uniforms = uniform_array(&flipped, &[("u_vp", &rotation())]);
+    let flipped_kernel = VsFastKernel::detect(&flipped.vs).expect("flipped kernel");
+    let flipped_plan = flipped_kernel
+        .prepare_with_scratch(&mut VsFastScratch::default(), &flipped_uniforms, MASK)
+        .expect("flipped plan");
+    assert!(
+        flipped_plan
+            .bind_ops
+            .iter()
+            .all(|op| matches!(op, BindOp::Affine { .. })),
+        "a uniform on the right must also distribute into affine coefficients"
+    );
+    compare_with_mask(&flipped, &flipped_uniforms, MASK, &a);
+}
+
+#[test]
+fn two_instance_attributes_keep_their_nonlinear_bind_ops() {
+    // Negative control: multiplying two instance-dependent attributes has no affine form, so
+    // the bind tape must keep a nonlinear op rather than distributing either operand.
+    const VS: &str = r#"
+        precision highp float;
+        attribute vec2 a_pos;
+        attribute vec2 a_offset;
+        attribute vec2 a_scale;
+        uniform mat4 u_vp;
+        varying vec2 v_uv;
+        void main() {
+            v_uv = a_pos;
+            gl_Position = u_vp * vec4(a_pos + a_offset * a_scale, 0.0, 1.0);
+        }
+    "#;
+    const MASK: u64 = (0x3 << 4) | (0x3 << 8);
+    let prog = program_with(VS, FS, &[("a_pos", 0), ("a_offset", 1), ("a_scale", 2)]);
+    let uniforms = uniform_array(&prog, &[("u_vp", &rotation())]);
+    let kernel = VsFastKernel::detect(&prog.vs).expect("kernel");
+    let plan = kernel
+        .prepare_with_scratch(&mut VsFastScratch::default(), &uniforms, MASK)
+        .expect("plan");
+    assert!(
+        plan.bind_ops
+            .iter()
+            .any(|op| !matches!(op, BindOp::Affine { .. })),
+        "two instance attributes must keep a nonlinear bind op"
+    );
+    compare_with_mask(&prog, &uniforms, MASK, &instanced_inputs(MASK));
 }
 
 /// Throughput of the plan against the VM on one batch, for the release benchmark.
