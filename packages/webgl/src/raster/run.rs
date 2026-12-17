@@ -4,6 +4,195 @@
 
 use super::*;
 
+/// Draw-invariant tile-path flags, evaluated once per draw by `Raster::run` so the
+/// per-tile dispatch never re-reads the draw state or recomputes them for every tile.
+#[derive(Clone, Copy)]
+pub(super) struct TileMode {
+    flags: u32,
+}
+
+impl TileMode {
+    const FAST_SOLID: u32 = 1 << 0;
+    const FAST_OPAQUE_DISCARD: u32 = 1 << 2;
+    const OPAQUE_UNTESTED: u32 = 1 << 3;
+    const NATIVE_OPAQUE: u32 = 1 << 4;
+    const READ_ONLY_ZLESS: u32 = 1 << 5;
+    const DEPTH_ONLY: u32 = 1 << 6;
+    const BLEND_UNTESTED: u32 = 1 << 7;
+    const F32_UNTESTED: u32 = 1 << 8;
+    const MRT_OPAQUE_ZLESS: u32 = 1 << 9;
+    const COLOR_ONLY: u32 = 1 << 10;
+    const PERSISTENT: u32 = 1 << 11;
+    const HIZ_TRACK: u32 = 1 << 12;
+    const OPAQUE_CONST: u32 = 1 << 13;
+    const LEQUAL: u32 = 1 << 14;
+    const VRS_COARSE: u32 = 1 << 15;
+    const FAST_OPAQUE_NOT_EQUAL: u32 = 1 << 16;
+    const FRAG_DEPTH_UNTESTED: u32 = 1 << 17;
+    const BLEND_ZLESS: u32 = 1 << 18;
+    const STENCIL_ON: u32 = 1 << 19;
+    const SAMPLED_OPAQUE: u32 = 1 << 20;
+    const HIZ_REJECTABLE: u32 = 1 << 21;
+    const READ_ONLY_SHIFT: u32 = 22;
+    const PERSIST_WRITE_DEPTH: u32 = 1 << 24;
+    const MONOTONE_DEPTH: u32 = 1 << 25;
+
+    #[inline(always)]
+    fn has(self, bit: u32) -> bool {
+        self.flags & bit != 0
+    }
+
+    #[inline(always)]
+    fn any(self, mask: u32) -> bool {
+        self.flags & mask != 0
+    }
+
+    #[inline(always)]
+    fn read_only_code(self) -> usize {
+        (((self.flags >> Self::READ_ONLY_SHIFT) & 0x3) as usize).min(2)
+    }
+
+    fn new(r: &Raster<'_>) -> Self {
+        let ctx = r.ctx;
+        let cache = r.cache.is_some();
+        let fast_solid = cache && ctx.fast_solid_or_stencil();
+        // Blended, untested draws need no per-quad depth work, so they share the cheap
+        // coverage loop; unlike opaque draws they must still load the destination color.
+        let blend_untested = r.blend_fast != BlendFastKind::None && !ctx.state.depth.test_enabled;
+        // Float draws bypass the cache, so their opaque and additive passes share the
+        // untested walk too while no depth test is active.
+        let f32_untested = r.f32_flush_kind != 0 && !ctx.state.depth.test_enabled;
+        #[cfg(test)]
+        let f32_untested = f32_untested && !r.force_vrs_generic;
+        // Opaque depth-tested MRT draws without a cache still share the SIMD early-Z walk,
+        // testing against the target depth plane and letting `flush_mrt` batch the writes.
+        let mrt_opaque_zless = ctx.color_outputs > 1
+            && ctx.writes_color
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && !ctx.state.stencil.enabled
+            && !ctx.state.blend.enabled
+            && ctx.state.color_mask == [true; 4]
+            && ctx.has_depth
+            && ctx.state.depth.test_enabled
+            && matches!(
+                ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            );
+        let sampled_opaque = cache
+            && ctx.opaque_direct_color
+            && matches!(ctx.fast_color, Some(TrivialFragment::Sampled2D { .. }));
+        // The untested opaque path touches color only, so a lone full-tile triangle can
+        // shade into an unloaded tile and store it back without a 4 KB color load.
+        let color_only = ctx.cache.color
+            && !ctx.cache.depth_load
+            && !ctx.cache.depth_store
+            && !ctx.cache.stencil_load
+            && !ctx.cache.stencil_store;
+        let hiz_track = ctx.state.depth.test_enabled
+            && ctx.state.depth.write_mask
+            && !ctx.uses_discard
+            && !ctx.frag_depth
+            && cache;
+        let persistent = true;
+        #[cfg(test)]
+        let persistent = r.persistent_hiz;
+        let read_only_code = match ctx.state.depth.func {
+            CompareFunc::Equal => READ_ONLY_EQUAL,
+            CompareFunc::Greater => READ_ONLY_GREATER,
+            _ => READ_ONLY_GEQUAL,
+        };
+        let mut flags = 0u32;
+        if fast_solid {
+            flags |= Self::FAST_SOLID;
+        }
+        if r.fast_opaque_discard {
+            flags |= Self::FAST_OPAQUE_DISCARD;
+        }
+        if r.opaque_untested {
+            flags |= Self::OPAQUE_UNTESTED;
+        }
+        if r.native_opaque {
+            flags |= Self::NATIVE_OPAQUE;
+        }
+        if r.read_only_zless {
+            flags |= Self::READ_ONLY_ZLESS;
+        }
+        if r.depth_only {
+            flags |= Self::DEPTH_ONLY;
+        }
+        if blend_untested {
+            flags |= Self::BLEND_UNTESTED;
+        }
+        if f32_untested {
+            flags |= Self::F32_UNTESTED;
+        }
+        if mrt_opaque_zless {
+            flags |= Self::MRT_OPAQUE_ZLESS;
+        }
+        if color_only {
+            flags |= Self::COLOR_ONLY;
+        }
+        if persistent {
+            flags |= Self::PERSISTENT;
+        }
+        if hiz_track {
+            flags |= Self::HIZ_TRACK;
+        }
+        if r.opaque_const {
+            flags |= Self::OPAQUE_CONST;
+        }
+        if r.lequal {
+            flags |= Self::LEQUAL;
+        }
+        if r.vrs_coarse {
+            flags |= Self::VRS_COARSE;
+        }
+        if r.fast_opaque && ctx.state.depth.func != CompareFunc::Equal {
+            flags |= Self::FAST_OPAQUE_NOT_EQUAL;
+        }
+        if ctx.frag_depth
+            && !ctx.state.stencil.enabled
+            && ctx.writes_color
+            && ctx.color_outputs == 1
+            && ctx.state.draw_buffers[0] == Some(0)
+        {
+            flags |= Self::FRAG_DEPTH_UNTESTED;
+        }
+        if r.blend_fast != BlendFastKind::None
+            && ctx.has_depth
+            && !ctx.frag_depth
+            && ctx.state.depth.test_enabled
+            && matches!(
+                ctx.state.depth.func,
+                CompareFunc::Less | CompareFunc::Lequal
+            )
+        {
+            flags |= Self::BLEND_ZLESS;
+        }
+        if ctx.state.stencil.enabled {
+            flags |= Self::STENCIL_ON;
+        }
+        if sampled_opaque {
+            flags |= Self::SAMPLED_OPAQUE;
+        }
+        if r.hiz_rejectable() {
+            flags |= Self::HIZ_REJECTABLE;
+        }
+        flags |= u32::from(read_only_code) << Self::READ_ONLY_SHIFT;
+        if r.flush_write_depth {
+            flags |= Self::PERSIST_WRITE_DEPTH;
+        }
+        if matches!(
+            ctx.state.depth.func,
+            CompareFunc::Less | CompareFunc::Lequal
+        ) {
+            flags |= Self::MONOTONE_DEPTH;
+        }
+        Self { flags }
+    }
+}
+
 impl<'a> Raster<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -268,87 +457,43 @@ impl<'a> Raster<'a> {
         if tiles_x <= 0 {
             return;
         }
-        for (i, pair) in bin_offsets.windows(2).enumerate() {
+        // Prefix offsets are nondecreasing, so a zero total means every bin is empty.
+        if bin_offsets.last().copied().unwrap_or(0) == 0 {
+            return;
+        }
+        let mode = TileMode::new(self);
+        let mut tx = 0;
+        let mut ty = 0;
+        for pair in bin_offsets.windows(2) {
             let [start, end] = pair else { continue };
             let start = *start as usize;
             let end = *end as usize;
+            let cur_tx = tx;
+            let cur_ty = ty;
+            tx += 1;
+            if tx == tiles_x {
+                tx = 0;
+                ty += 1;
+            }
             if start >= end {
                 continue;
             }
-            let tx = i as i32 % tiles_x;
-            let ty = i as i32 / tiles_x;
-            self.run_tile(bin_tris, tx, ty, start, end);
+            let Some(bin) = bin_tris.get(start..end) else {
+                continue;
+            };
+            self.run_tile(bin, cur_tx, cur_ty, mode.flags);
         }
     }
 
     /// Rasterizes one tile's bin: loads its rows, walks the selected triangle path, then
     /// stores the dirty rows and updates the persistent Hi-Z bound.
     #[inline(never)]
-    pub(super) fn run_tile(
-        &mut self,
-        bin_tris: &[u32],
-        tx: i32,
-        ty: i32,
-        start: usize,
-        end: usize,
-    ) {
+    pub(super) fn run_tile(&mut self, bin: &[u32], tx: i32, ty: i32, flags: u32) {
+        let mode = TileMode { flags };
         let tris = self.tris;
         let clip = self.ctx.clip;
         let width = self.target.width as i32;
         let height = self.target.height as i32;
-        #[cfg(test)]
-        let persistent = self.persistent_hiz;
-        #[cfg(not(test))]
-        let persistent = true;
-        let fast_solid = self.cache.is_some() && self.ctx.fast_solid_or_stencil();
-        let fast_opaque = self.fast_opaque;
-        let fast_opaque_discard = self.fast_opaque_discard;
-        let opaque_untested = self.opaque_untested;
-        let native_opaque = self.native_opaque;
-        let read_only_zless = self.read_only_zless;
-        let depth_only = self.depth_only;
-        // Blended, untested draws need no per-quad depth work, so they share the cheap
-        // coverage loop; unlike opaque draws they must still load the destination color.
-        let blend_untested =
-            self.blend_fast != BlendFastKind::None && !self.ctx.state.depth.test_enabled;
-        // Float draws bypass the cache, so their opaque and additive passes share the
-        // untested walk too while no depth test is active.
-        let f32_untested = self.f32_flush_kind != 0 && !self.ctx.state.depth.test_enabled;
-        #[cfg(test)]
-        let f32_untested = f32_untested && !self.force_vrs_generic;
-        // Opaque depth-tested MRT draws without a cache still share the SIMD early-Z walk,
-        // testing against the target depth plane and letting `flush_mrt` batch the writes.
-        let mrt_opaque_zless = self.ctx.color_outputs > 1
-            && self.ctx.writes_color
-            && !self.ctx.uses_discard
-            && !self.ctx.frag_depth
-            && !self.ctx.state.stencil.enabled
-            && !self.ctx.state.blend.enabled
-            && self.ctx.state.color_mask == [true; 4]
-            && self.ctx.has_depth
-            && self.ctx.state.depth.test_enabled
-            && matches!(
-                self.ctx.state.depth.func,
-                CompareFunc::Less | CompareFunc::Lequal
-            );
-        let sampled_opaque = if self.cache.is_some() && self.ctx.opaque_direct_color {
-            self.ctx.fast_color.and_then(|fast| match fast {
-                TrivialFragment::Sampled2D {
-                    sampler_slot,
-                    uv_varying_slot,
-                } => Some((sampler_slot, uv_varying_slot)),
-                _ => None,
-            })
-        } else {
-            None
-        };
-        // The untested opaque path touches color only, so a lone full-tile triangle can
-        // shade into an unloaded tile and store it back without a 4 KB color load.
-        let color_only = self.ctx.cache.color
-            && !self.ctx.cache.depth_load
-            && !self.ctx.cache.depth_store
-            && !self.ctx.cache.stencil_load
-            && !self.ctx.cache.stencil_store;
         let tile = Rect {
             x: clip.x + tx * TILE_SIZE,
             y: clip.y + ty * TILE_SIZE,
@@ -360,24 +505,25 @@ impl<'a> Raster<'a> {
             cache.reset_dirty();
         }
         self.hiz_track = false;
-        self.hiz.written = [0; 16];
-        self.hiz.written_z = [0.0; 16];
+        if mode.has(TileMode::HIZ_TRACK) {
+            self.hiz.written = [0; 16];
+            self.hiz.written_z = [0.0; 16];
+        }
         self.hiz.tri_blocks = 0;
         self.hiz.tainted = false;
-        // One slice covers every triangle in this tile, so the loops index it unchecked.
-        let Some(bin) = bin_tris.get(start..end) else {
-            return;
-        };
         // Only the rows any binned triangle touches need loading and storing.
-        let th = (self.target.height as i32 - tile.y).clamp(0, TILE_SIZE);
+        let th = (height - tile.y).clamp(0, TILE_SIZE);
+        let y0 = tile.y;
+        let y1 = y0 + th;
+        let ylim = y0 + TILE_SIZE;
         let mut row_min = TILE_SIZE;
         let mut row_max = 0;
         for &t in bin {
             let Some(tri) = tris.get(t as usize) else {
                 continue;
             };
-            let lo = (tri.min[1].max(tile.y) - tile.y).clamp(0, TILE_SIZE);
-            let hi = (tri.max[1].min(tile.y + th) - tile.y).clamp(0, TILE_SIZE);
+            let lo = tri.min[1].max(y0).min(ylim) - y0;
+            let hi = tri.max[1].min(y1).max(y0) - y0;
             if lo < row_min {
                 row_min = lo;
             }
@@ -389,10 +535,10 @@ impl<'a> Raster<'a> {
             return;
         }
         // A persisted 8x8 bound can prove the whole tile dead before any plane traffic.
-        if persistent
+        if mode.has(TileMode::PERSISTENT)
             && (tile.x & (TILE_SIZE - 1)) == 0
             && (tile.y & (TILE_SIZE - 1)) == 0
-            && self.hiz_rejectable()
+            && mode.has(TileMode::HIZ_REJECTABLE)
         {
             let tx = (tile.x / TILE_SIZE) as usize;
             let ty = (tile.y / TILE_SIZE) as usize;
@@ -407,11 +553,10 @@ impl<'a> Raster<'a> {
             } else {
                 false
             };
-            let occluded = has_hiz
-                && self
-                    .cache
-                    .as_ref()
-                    .is_some_and(|cache| self.bin_occluded(bin, tris, tile, &cache.hiz_max));
+            let occluded = match self.cache.as_ref() {
+                Some(cache) if has_hiz => self.bin_occluded(bin, tris, tile, &cache.hiz_max),
+                _ => false,
+            };
             if occluded {
                 #[cfg(test)]
                 {
@@ -426,44 +571,42 @@ impl<'a> Raster<'a> {
                     || rect_covers_tile(tri, tile, clip, width, height)
             })
         };
-        let skip_load = color_only
-            && ((opaque_untested
+        let skip_load = mode.has(TileMode::COLOR_ONLY)
+            && ((mode.has(TileMode::OPAQUE_UNTESTED)
                 && bin.len() == 1
                 && bin.first().is_some_and(|&t| covers_tile(t)))
-                || (sampled_opaque.is_some() && bin.iter().any(|&t| covers_tile(t))));
+                || (mode.has(TileMode::SAMPLED_OPAQUE) && bin.iter().any(|&t| covers_tile(t))));
         if !skip_load {
-            self.load_tile_rows(row_min, row_max, bin.len());
+            self.load_tile_rows(row_min, row_max, bin.len(), flags);
         } else if let Some(cache) = self.cache.as_mut() {
             // The full-tile overwrite writes every row, so no color load is needed.
             cache.loaded_color = u32::MAX;
         }
-        if self.vrs_coarse {
+        if mode.has(TileMode::VRS_COARSE) {
             // Coarse packing only pays when a triangle spans whole super-quads, so the
             // tile switches to the per-quad fast paths for the narrow ones. The mode
             // switch flushes once per transition, never once per triangle.
             self.run_vrs_tile(bin, tris, tile);
             self.flush();
             self.vrs = true;
-        } else if fast_solid {
+        } else if mode.has(TileMode::FAST_SOLID) {
+            let lequal = usize::from(mode.has(TileMode::LEQUAL));
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
                     continue;
                 };
-                TILE_WALK[2 | usize::from(self.lequal)](self, tri, tile, 0);
+                TILE_WALK[2 | lequal](self, tri, tile, 0);
             }
-        } else if depth_only {
+        } else if mode.has(TileMode::DEPTH_ONLY) {
+            let lequal = usize::from(mode.has(TileMode::LEQUAL));
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
                     continue;
                 };
-                TILE_WALK[8 | usize::from(self.lequal)](self, tri, tile, 0);
+                TILE_WALK[8 | lequal](self, tri, tile, 0);
             }
-        } else if read_only_zless {
-            let code = match self.ctx.state.depth.func {
-                CompareFunc::Equal => READ_ONLY_EQUAL as usize,
-                CompareFunc::Greater => READ_ONLY_GREATER as usize,
-                _ => READ_ONLY_GEQUAL as usize,
-            };
+        } else if mode.has(TileMode::READ_ONLY_ZLESS) {
+            let code = mode.read_only_code();
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
                     continue;
@@ -471,28 +614,21 @@ impl<'a> Raster<'a> {
                 READ_ONLY_TILE_WALK[code](self, tri, tile, 0);
             }
             self.flush();
-        } else if fast_opaque && self.ctx.state.depth.func != CompareFunc::Equal {
-            self.tile_bin_opaque_zless(bin, tris, tile);
-            self.flush();
-        } else if fast_opaque_discard {
+        } else if mode.any(
+            TileMode::FAST_OPAQUE_NOT_EQUAL
+                | TileMode::FAST_OPAQUE_DISCARD
+                | TileMode::NATIVE_OPAQUE
+                | TileMode::OPAQUE_CONST,
+        ) {
             // Cutout draws share the early-Z loop: a fragment that fails the depth
             // test writes nothing whether or not it would discard, so rejecting it
             // early is exact; `flush_discard_cached` re-tests after the shader runs.
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
-        } else if native_opaque || self.opaque_const {
-            self.tile_bin_opaque_zless(bin, tris, tile);
-            self.flush();
-        } else if opaque_untested
-            || blend_untested
-            || f32_untested
-            || (self.ctx.frag_depth
-                && !self.ctx.state.stencil.enabled
-                && self.ctx.writes_color
-                && self.ctx.color_outputs == 1
-                && self.ctx.state.draw_buffers[0] == Some(0)
-                && !self.vrs)
-            || (self.ctx.state.stencil.enabled && self.stencil_tile_untested(row_min, row_max))
+        } else if mode
+            .any(TileMode::OPAQUE_UNTESTED | TileMode::BLEND_UNTESTED | TileMode::F32_UNTESTED)
+            || (mode.has(TileMode::FRAG_DEPTH_UNTESTED) && !self.vrs)
+            || (mode.has(TileMode::STENCIL_ON) && self.stencil_tile_untested(row_min, row_max))
         {
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
@@ -501,29 +637,25 @@ impl<'a> Raster<'a> {
                 self.tile_tri_opaque_untested(tri, tile);
             }
             self.flush();
-        } else if self.blend_fast != BlendFastKind::None
-            && self.ctx.has_depth
-            && !self.ctx.frag_depth
-            && self.ctx.state.depth.test_enabled
-            && matches!(
-                self.ctx.state.depth.func,
-                CompareFunc::Less | CompareFunc::Lequal
-            )
-        {
+        } else if mode.any(TileMode::BLEND_ZLESS | TileMode::MRT_OPAQUE_ZLESS) {
             // Fast-blend draws with an early-Z-capable depth func share the opaque
             // early-Z walk; `flush` re-tests depth and blends in draw order.
             self.tile_bin_opaque_zless(bin, tris, tile);
             self.flush();
-        } else if mrt_opaque_zless {
-            self.tile_bin_opaque_zless(bin, tris, tile);
-            self.flush();
-        } else if let Some((sampler_slot, uv_varying_slot)) = sampled_opaque {
-            let aux = u32::from(sampler_slot) | (u32::from(uv_varying_slot) << 8);
+        } else if mode.has(TileMode::SAMPLED_OPAQUE) {
+            let aux = match self.ctx.fast_color {
+                Some(TrivialFragment::Sampled2D {
+                    sampler_slot,
+                    uv_varying_slot,
+                }) => u32::from(sampler_slot) | (u32::from(uv_varying_slot) << 8),
+                _ => 0,
+            };
+            let lequal = usize::from(mode.has(TileMode::LEQUAL));
             for &t in bin {
                 let Some(tri) = tris.get(t as usize) else {
                     continue;
                 };
-                TILE_WALK[4 | usize::from(self.lequal)](self, tri, tile, aux);
+                TILE_WALK[4 | lequal](self, tri, tile, aux);
             }
         } else {
             for &t in bin {
@@ -539,7 +671,7 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         self.store_tile_rows(row_min, row_max);
-        self.persist_tile_hiz(tile);
+        self.persist_tile_hiz(tile, flags);
     }
 
     /// True when every loaded stencil pixel of this tile passes the test, so the untested
@@ -601,6 +733,7 @@ impl<'a> Raster<'a> {
 
     /// True when every binned triangle is conservatively behind `hiz` over the 8x8 blocks
     /// its clipped tile box touches, so no fragment of the tile can pass the depth test.
+    #[inline(never)]
     pub(super) fn bin_occluded(
         &self,
         bin: &[u32],
@@ -644,15 +777,11 @@ impl<'a> Raster<'a> {
     /// Keeps the target's persistent bound in step with the depth this tile stored. A
     /// `LESS`/`LEQUAL` draw can only lower depth, so a full-tile bound stays valid; any other
     /// depth function can raise it and must drop every overlapping grid tile's bound.
-    pub(super) fn persist_tile_hiz(&mut self, tile: Rect) {
-        #[cfg(test)]
-        let persistent = self.persistent_hiz;
-        #[cfg(not(test))]
-        let persistent = true;
-        if !persistent {
+    pub(super) fn persist_tile_hiz(&mut self, tile: Rect, flags: u32) {
+        let mode = TileMode { flags };
+        if !mode.has(TileMode::PERSISTENT) {
             return;
         }
-        let ctx = self.ctx;
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
@@ -660,18 +789,12 @@ impl<'a> Raster<'a> {
         let valid = cache.hiz_valid && cache.hiz_full;
         let blocks = cache.hiz_max;
         let tainted = self.hiz.tainted;
-        let write_depth =
-            ctx.state.depth.test_enabled && ctx.state.depth.write_mask && ctx.has_depth;
-        if !dirty || !write_depth {
+        if !dirty || !mode.has(TileMode::PERSIST_WRITE_DEPTH) {
             return;
         }
-        let monotone = matches!(
-            ctx.state.depth.func,
-            CompareFunc::Less | CompareFunc::Lequal
-        );
         // A non-finite depth stored as 1.0, or a depth function that can raise depth, can
         // exceed the bound this tile inherited, so both must drop the target's bound.
-        if tainted || !monotone {
+        if tainted || !mode.has(TileMode::MONOTONE_DEPTH) {
             self.invalidate_hiz_rect(tile);
             return;
         }
@@ -761,13 +884,16 @@ impl<'a> Raster<'a> {
     }
 
     /// Loads this tile's touched rows into the L1 cache, when the cache is in use.
-    pub(super) fn load_tile_rows(&mut self, row_min: i32, row_max: i32, bin_len: usize) {
+    pub(super) fn load_tile_rows(
+        &mut self,
+        row_min: i32,
+        row_max: i32,
+        bin_len: usize,
+        flags: u32,
+    ) {
+        let mode = TileMode { flags };
         let ctx = self.ctx;
         let tile = *self.tile;
-        #[cfg(test)]
-        let persistent = self.persistent_hiz;
-        #[cfg(not(test))]
-        let persistent = true;
         if let Some(cache) = self.cache.as_mut() {
             load_tile(
                 cache,
@@ -777,16 +903,14 @@ impl<'a> Raster<'a> {
                 row_min,
                 row_max,
                 bin_len,
-                persistent,
+                mode.has(TileMode::PERSISTENT),
             );
         }
-        let write_depth = self.ctx.state.depth.test_enabled && self.ctx.state.depth.write_mask;
         // A discarded fragment writes no depth, so a full quad's `ok_bits` cannot prove
         // the block was overwritten; only non-discard draws may tighten the bound. A
         // `gl_FragDepth` write can only lower depth for `LESS`/`LEQUAL`, so its inherited
         // bound stays valid without per-quad tracking.
-        self.hiz_track =
-            write_depth && !self.ctx.uses_discard && !self.ctx.frag_depth && self.cache.is_some();
+        self.hiz_track = mode.has(TileMode::HIZ_TRACK);
     }
 
     /// Writes back only the touched rows of the planes this draw could have modified.
@@ -1836,5 +1960,225 @@ void main() { gl_FragColor = vec4(v_color, 1.0); }
         assert_eq!(stencil[10 * w as usize + 60], 0xFF);
         assert_ne!(pixel(&fast, 10, 10), [64, 128, 191, 255]);
         assert_eq!(pixel(&fast, 60, 10), [64, 128, 191, 255]);
+    }
+
+    #[test]
+    pub(super) fn incremental_tile_cursor_maps_multi_row_tile_bins() {
+        let prog = program(VS_POS, FS_CONST);
+        let (w, h) = (96u32, 64u32);
+        let st = state(w, h);
+        let cx = |x: f32| (x / w as f32) * 2.0 - 1.0;
+        let cy = |y: f32| 1.0 - (y / h as f32) * 2.0;
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let (l, r, t, b) = (cx(x0), cx(x1), cy(y0), cy(y1));
+            [
+                vertex(l, t, 0.0, &[]),
+                vertex(r, t, 0.0, &[]),
+                vertex(r, b, 0.0, &[]),
+                vertex(l, t, 0.0, &[]),
+                vertex(r, b, 0.0, &[]),
+                vertex(l, b, 0.0, &[]),
+            ]
+        };
+        // Paint tiles (0,0), (1,0), (0,1), and (2,1); leave (2,0) and (1,1) empty so
+        // the cursor must still advance across empty bins and wrap between tile rows.
+        let mut verts = Vec::new();
+        verts.extend_from_slice(&quad(0.0, 0.0, 8.0, 8.0));
+        verts.extend_from_slice(&quad(36.0, 4.0, 44.0, 12.0));
+        verts.extend_from_slice(&quad(4.0, 36.0, 12.0, 44.0));
+        verts.extend_from_slice(&quad(68.0, 36.0, 76.0, 44.0));
+        let draws = [Draw {
+            verts: &verts,
+            prog: &prog,
+            state: &st,
+        }];
+        let (mut fast, _) = render(w, h, false, false, default_init, &draws);
+        let (mut slow, _) = render(w, h, true, true, default_init, &draws);
+        assert_same(&mut fast, &mut slow, "multi-row tile cursor");
+        fast.materialize_all();
+        let painted = [0, 255, 0, 255];
+        let clear = [64, 128, 191, 255];
+        assert_eq!(pixel(&fast, 4, 4), painted, "tile (0,0)");
+        assert_eq!(pixel(&fast, 40, 8), painted, "tile (1,0)");
+        assert_eq!(pixel(&fast, 8, 40), painted, "tile (0,1)");
+        assert_eq!(pixel(&fast, 72, 40), painted, "tile (2,1)");
+        assert_eq!(pixel(&fast, 72, 8), clear, "empty tile (2,0)");
+        assert_eq!(pixel(&fast, 40, 40), clear, "empty tile (1,1)");
+    }
+
+    #[test]
+    pub(super) fn non_hiz_tile_ignores_stale_written_state() {
+        let prog = program(VS_POS, FS_CONST);
+        let mut st = state(32, 32);
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        let mut target = RenderTarget::new(32, 32, true, true).expect("target");
+        default_init(&mut target);
+        let mut cache = TileCache::default();
+        let mut batch = Box::new(Batch::default());
+        batch.reset(0);
+        let mut vm = ShaderVm::new();
+        let mut hiz = HizState::default();
+        let mut consts = VrsConsts::default();
+        let mut tile = Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        let tris = [PreparedTri {
+            pos: [[-32.0, -32.0], [128.0, -32.0], [-32.0, 128.0]],
+            z: [0.5; 3],
+            inv_w: [1.0; 3],
+            inv_area: 1.0,
+            depth_bias: 0.0,
+            min: [0, 0],
+            max: [32, 32],
+            front_facing: true,
+            inv_inv_w: 1.0,
+            vary_base: 0,
+        }];
+        let samplers = NullSampler;
+        let mut ctx = Box::new(DrawCtx {
+            program: &prog,
+            fs_uniforms: &[],
+            samplers: &samplers,
+            state: &st,
+            clip: Rect {
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+            },
+            height: 32.0,
+            vary_stride: 0,
+            flat_mask: 0,
+            uses_discard: true,
+            fast_color: Some(TrivialFragment::ConstantColor([
+                0,
+                0x3f80_0000,
+                0,
+                0x3f80_0000,
+            ])),
+            fast_rgba: None,
+            fast_packed: Some([0, 255, 0, 255]),
+            color_outputs: 1,
+            writes_color: true,
+            has_depth: true,
+            has_stencil: false,
+            cache: CachePlan {
+                color: true,
+                depth_load: true,
+                depth_store: true,
+                stencil_load: false,
+                stencil_store: false,
+            },
+            builtin_mask: 0,
+            needs_depth: true,
+            has_pixel_test: true,
+            opaque_direct_color: false,
+            color_is_rgba8: true,
+            force_opaque_alpha: false,
+            line_batching: false,
+            frag_depth: false,
+            vrs_2x2: false,
+        });
+        let mut raster = Raster::new(
+            &mut ctx,
+            &tris,
+            &[],
+            &mut batch,
+            &mut target,
+            Some(&mut cache),
+            &mut vm,
+            None,
+            &mut hiz,
+            &mut consts,
+            &mut tile,
+        );
+        assert!(raster.opaque_const, "test needs the constant opaque path");
+        assert!(!raster.hiz_track, "context setup must disable Hi-Z");
+        // Stale coverage from a Hi-Z tile must not be read by a non-Hi-Z tile.
+        raster.hiz.written = [u64::MAX; 16];
+        raster.hiz.written_z = [0.0; 16];
+        let mode = TileMode::new(&raster);
+        assert!(!mode.has(TileMode::HIZ_TRACK));
+        raster.run_tile(&[0], 0, 0, mode.flags);
+        drop(raster);
+        target.materialize_all();
+        assert_eq!(
+            pixel(&target, 16, 16),
+            [0, 255, 0, 255],
+            "the constant opaque fill must draw"
+        );
+        assert_eq!(
+            cache.hiz_max, [0.75; 16],
+            "stale written_z must not tighten the Hi-Z bound"
+        );
+        assert!(!hiz.tainted, "stale written must not taint Hi-Z");
+    }
+
+    #[test]
+    pub(super) fn hiz_tiles_still_reject_occluded_tiles_identically() {
+        let prog = program(VS_COLOR, FS_COLOR);
+        let (w, h) = (64u32, 64u32);
+        let mut st = state(w, h);
+        st.depth = DepthState {
+            test_enabled: true,
+            write_mask: true,
+            func: CompareFunc::Less,
+            ..DepthState::default()
+        };
+        let fullscreen = |z: f32, color: [f32; 3]| {
+            [
+                vertex(-1.0, -1.0, z, &color),
+                vertex(3.0, -1.0, z, &color),
+                vertex(-1.0, 3.0, z, &color),
+            ]
+        };
+        let front = fullscreen(-0.6, [1.0, 0.0, 0.0]);
+        let back = fullscreen(0.6, [0.0, 1.0, 0.0]);
+        let run_seq = |untiled: bool| {
+            let mut t = RenderTarget::new(w, h, true, true).expect("target");
+            default_init(&mut t);
+            let mut raster = Rasterizer::new();
+            raster.set_force_untiled(untiled);
+            let mut vm = ShaderVm::new();
+            raster.draw_primitives(
+                PrimitiveMode::Triangles,
+                &front,
+                &prog,
+                &[],
+                &NullSampler,
+                &st,
+                &mut t,
+                &mut vm,
+            );
+            raster.draw_primitives(
+                PrimitiveMode::Triangles,
+                &back,
+                &prog,
+                &[],
+                &NullSampler,
+                &st,
+                &mut t,
+                &mut vm,
+            );
+            (t, raster.hiz_tiles_skipped)
+        };
+        let (mut tiled, skips) = run_seq(false);
+        assert!(skips > 0, "the persisted bound must reject occluded tiles");
+        let (mut untiled, _) = run_seq(true);
+        assert_same(&mut tiled, &mut untiled, "Hi-Z tile rejection");
+        tiled.materialize_all();
+        assert_eq!(
+            pixel(&tiled, 32, 32),
+            [255, 0, 0, 255],
+            "the nearer front draw must survive"
+        );
     }
 }
