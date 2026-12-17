@@ -775,7 +775,14 @@ impl Rasterizer {
             | PrimitiveMode::TriangleStrip
             | PrimitiveMode::TriangleFan => {
                 let tiles_x = (clip.w + TILE_SIZE - 1) / TILE_SIZE;
-                raster.run(&self.bin_tris, &self.bin_offsets, tiles_x);
+                let tiles_y = (clip.h + TILE_SIZE - 1) / TILE_SIZE;
+                let tile_count = (tiles_x * tiles_y).max(0) as usize;
+                let total = self.bin_offsets[tile_count] as usize;
+                raster.run(
+                    &self.bin_tris[..total],
+                    &self.bin_offsets[..tile_count + 1],
+                    tiles_x,
+                );
                 #[cfg(test)]
                 {
                     self.vrs_quads_pushed = raster.vrs_quads_pushed;
@@ -931,65 +938,60 @@ impl Rasterizer {
 
     /// Builds the flat CSR tile bins from the pass-1 counts and triangle tile ranges.
     pub(super) fn build_bins(&mut self, tile_count: usize, tiles_x: i32) {
-        let mut total = 0usize;
-        let mut overflows = false;
-        for &count in &self.bin_counts {
-            match total.checked_add(count as usize) {
-                Some(next) if next <= u32::MAX as usize => total = next,
-                _ => {
-                    overflows = true;
-                    break;
+        if self.bin_offsets.len() < tile_count + 1 {
+            self.bin_offsets.resize(tile_count + 1, 0);
+        }
+        if self.bin_cursor.len() < tile_count {
+            self.bin_cursor.resize(tile_count, 0);
+        }
+        let mut acc = 0u64;
+        {
+            let counts = &self.bin_counts[..tile_count];
+            let offsets = &mut self.bin_offsets[..tile_count + 1];
+            let cursor = &mut self.bin_cursor[..tile_count];
+            if let Some((first, rest)) = offsets.split_first_mut() {
+                *first = 0;
+                for ((offset, cursor), &count) in rest.iter_mut().zip(cursor).zip(counts) {
+                    *cursor = acc as u32;
+                    acc += count as u64;
+                    *offset = acc as u32;
                 }
             }
         }
-        if overflows || !self.bins_fit_scratch(total) {
+        let total = acc as usize;
+        if acc > u32::MAX as u64 || !self.bins_fit_scratch(total) {
             self.bin_offsets.clear();
             self.bin_cursor.clear();
             self.bin_tris.clear();
             self.last_draw_oom = true;
             return;
         }
-        self.bin_offsets.clear();
-        self.bin_offsets.push(0);
-        let mut acc = 0u32;
-        for &count in &self.bin_counts {
-            // `total` fits `u32`, so every partial sum does too.
-            acc += count;
-            self.bin_offsets.push(acc);
+        if self.bin_tris.len() < total {
+            if self
+                .bin_tris
+                .try_reserve_exact(total - self.bin_tris.len())
+                .is_err()
+            {
+                self.bin_offsets.clear();
+                self.bin_cursor.clear();
+                self.bin_tris.clear();
+                self.last_draw_oom = true;
+                return;
+            }
+            self.bin_tris.resize(total, 0);
         }
-        self.bin_cursor.clear();
-        self.bin_cursor
-            .extend_from_slice(&self.bin_offsets[..tile_count]);
-        self.bin_tris.clear();
-        if self.bin_tris.try_reserve_exact(total).is_err() {
-            self.bin_offsets.clear();
-            self.bin_cursor.clear();
-            self.last_draw_oom = true;
-            return;
-        }
-        self.bin_tris.resize(total, 0);
+        let cursor = &mut self.bin_cursor[..tile_count];
+        let bin_tris = &mut self.bin_tris[..total];
         if self.sort_active {
             for &entry in &self.sort_a {
                 let tri = entry as u32;
                 if let Some(&range) = self.tri_tiles.get(tri as usize) {
-                    scatter_tri_bins(
-                        &mut self.bin_cursor,
-                        &mut self.bin_tris,
-                        tiles_x,
-                        tri,
-                        range,
-                    );
+                    scatter_tri_bins(cursor, bin_tris, tiles_x, tri, range);
                 }
             }
         } else {
             for (tri, &range) in self.tri_tiles.iter().enumerate() {
-                scatter_tri_bins(
-                    &mut self.bin_cursor,
-                    &mut self.bin_tris,
-                    tiles_x,
-                    tri as u32,
-                    range,
-                );
+                scatter_tri_bins(cursor, bin_tris, tiles_x, tri as u32, range);
             }
         }
     }
@@ -1429,5 +1431,115 @@ void main() {
             .filter(|&&b| b != 0)
             .count();
         assert!(painted > 0, "small indexed draw must paint pixels");
+    }
+
+    #[test]
+    fn multi_draw_reuses_bin_buffers_without_reading_stale_tail() {
+        let prog = program();
+        let slots = (prog.total_varying_slots as usize).min(MAX_VARYING_SLOTS);
+        let stride = CLIP_HEADER_FLOATS + slots;
+        let mut first = Vec::new();
+        for i in 0..100usize {
+            let x = -0.9 + (i % 10) as f32 * 0.18;
+            let y = -0.9 + (i / 10) as f32 * 0.18;
+            push_row(&mut first, [x, y, 0.0, 1.0], i as f32, slots);
+            push_row(&mut first, [x + 0.15, y, 0.0, 1.0], i as f32 + 0.5, slots);
+            push_row(&mut first, [x, y + 0.15, 0.0, 1.0], i as f32 + 0.25, slots);
+        }
+        let mut second = Vec::new();
+        let corners = [
+            [-1.0f32, 1.0, 0.0, 1.0],
+            [-0.25, 1.0, 0.0, 1.0],
+            [-1.0, 0.25, 0.0, 1.0],
+            [0.25, -0.25, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [0.25, -1.0, 0.0, 1.0],
+        ];
+        for (i, clip) in corners.iter().enumerate() {
+            push_row(&mut second, *clip, i as f32, slots);
+        }
+        let first_st = state(128, 128, false);
+        let mut target = RenderTarget::new(128, 128, true, false).expect("target");
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        raster.draw_primitives_with(
+            PrimitiveMode::Triangles,
+            &first,
+            stride,
+            &prog,
+            &[],
+            &NullSampler,
+            &first_st,
+            &mut target,
+            &mut vm,
+            Some(None),
+            None,
+        );
+        assert!(raster.bin_tris.len() > 2, "first draw must populate bins");
+        let mut target = RenderTarget::new(64, 64, true, false).expect("target");
+        let second_st = state(64, 64, false);
+        raster.draw_primitives_with(
+            PrimitiveMode::Triangles,
+            &second,
+            stride,
+            &prog,
+            &[],
+            &NullSampler,
+            &second_st,
+            &mut target,
+            &mut vm,
+            Some(None),
+            None,
+        );
+        let tile_count = 4usize;
+        let total = raster.bin_offsets[tile_count] as usize;
+        assert_eq!(raster.tris.len(), 2);
+        assert!(total >= 1, "second draw must bin its triangles");
+        assert!(
+            raster.bin_tris.len() > total,
+            "bin_tris must keep its high-water length"
+        );
+        assert!(
+            raster.bin_offsets.len() > tile_count + 1,
+            "bin_offsets must keep its high-water length"
+        );
+        assert!(
+            raster.bin_tris[..total]
+                .iter()
+                .all(|&tri| (tri as usize) < 2),
+            "second draw bin must hold only its own triangles"
+        );
+        assert!(
+            raster.bin_tris[total..].iter().any(|&tri| tri >= 2),
+            "stale tail from the first draw must remain"
+        );
+        assert!(
+            raster.bin_offsets[..=tile_count]
+                .windows(2)
+                .all(|pair| pair[0] <= pair[1]),
+            "second draw offsets must be monotonic"
+        );
+        let mut fresh_target = RenderTarget::new(64, 64, true, false).expect("target");
+        let mut fresh = Rasterizer::new();
+        let mut fresh_vm = ShaderVm::new();
+        fresh.draw_primitives_with(
+            PrimitiveMode::Triangles,
+            &second,
+            stride,
+            &prog,
+            &[],
+            &NullSampler,
+            &second_st,
+            &mut fresh_target,
+            &mut fresh_vm,
+            Some(None),
+            None,
+        );
+        assert_eq!(
+            target.primary_rgba8(),
+            fresh_target.primary_rgba8(),
+            "reused bins must render like a fresh rasterizer"
+        );
+        assert_eq!(target.depth, fresh_target.depth, "depth parity");
     }
 }

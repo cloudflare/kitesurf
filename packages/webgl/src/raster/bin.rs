@@ -115,39 +115,239 @@ fn tile_edges(pos: [[f32; 2]; 3]) -> [(f32, f32, f32); 3] {
     })
 }
 
+/// Per-row edge terms: the row's `b*y + c` and the x corner offset for edge `a`.
+#[inline]
+fn edge_row(edge: (f32, f32, f32), oy: i32, ty: i32) -> (f32, i32) {
+    let (a, b, c) = edge;
+    let px = if a >= 0.0 { TILE_SIZE - 1 } else { 0 };
+    let py = if b >= 0.0 { TILE_SIZE - 1 } else { 0 };
+    let y = (oy + ty * TILE_SIZE + py) as f32 + 0.5;
+    let by = b * y;
+    (by + c, px)
+}
+
+/// True when one edge accepts tile column `tx` on a row with precomputed `ey` and `px`.
+#[inline]
+fn edge_row_passes(a: f32, ox: i32, ey: f32, px: i32, tx: i32) -> bool {
+    let x = (ox + tx * TILE_SIZE + px) as f32 + 0.5;
+    let ax = a * x;
+    let e = ax + ey;
+    e >= -TILE_REJECT_EPS
+}
+
 /// True when no edge rejects the tile, evaluating each edge at its most positive
 /// corner pixel centre with the rasterizer's own arithmetic and rounding order.
+#[cfg(test)]
 fn tile_passes(edges: &[(f32, f32, f32); 3], range: &TileRange, tx: i32, ty: i32) -> bool {
     let [ox, oy] = range.tile_origin();
     for &(a, b, c) in edges {
-        let px = if a >= 0.0 { TILE_SIZE - 1 } else { 0 };
-        let py = if b >= 0.0 { TILE_SIZE - 1 } else { 0 };
-        let x = (ox + tx * TILE_SIZE + px) as f32 + 0.5;
-        let y = (oy + ty * TILE_SIZE + py) as f32 + 0.5;
-        let by = b * y;
-        let ey = by + c;
-        let ax = a * x;
-        let e = ax + ey;
-        if e < -TILE_REJECT_EPS {
+        let (ey, px) = edge_row((a, b, c), oy, ty);
+        if !edge_row_passes(a, ox, ey, px, tx) {
             return false;
         }
     }
     true
 }
 
+/// Conservative f32 rounding bound for the analytic tile row span threshold.
+const TILE_ROW_ROUND_ERR: f32 = 1.0 / 16_777_216.0;
+
+/// One edge prepared for per-row span clipping: its plane, x base, and step inverse.
+#[derive(Clone, Copy)]
+struct RowEdge {
+    a: f32,
+    b: f32,
+    c: f32,
+    /// `1 / (a * TILE_SIZE)`, or zero when `a == 0`.
+    inv_step: f32,
+    /// `origin.x + px + 0.5`, the x of tile column zero for this edge.
+    base: f32,
+}
+
+/// Per-triangle edge data for clipping a tile bbox to row spans.
+struct RowClip {
+    edges: [RowEdge; 3],
+    ox: i32,
+    oy: i32,
+    finite: bool,
+    count: usize,
+}
+
+impl RowClip {
+    fn new(pos: [[f32; 2]; 3], clip: [i32; 2]) -> Self {
+        let raw = tile_edges(pos);
+        let [ox, oy] = clip;
+        let mut finite = true;
+        let mut edges = [RowEdge {
+            a: 0.0,
+            b: 0.0,
+            c: 0.0,
+            inv_step: 0.0,
+            base: 0.0,
+        }; 3];
+        for (slot, &(a, b, c)) in edges.iter_mut().zip(raw.iter()) {
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+                finite = false;
+            }
+            let px = if a >= 0.0 { TILE_SIZE - 1 } else { 0 };
+            let base = (ox + px) as f32 + 0.5;
+            let inv_step = if a == 0.0 || !a.is_finite() {
+                0.0
+            } else {
+                1.0 / (a * TILE_SIZE as f32)
+            };
+            *slot = RowEdge {
+                a,
+                b,
+                c,
+                inv_step,
+                base,
+            };
+        }
+        Self {
+            edges,
+            ox,
+            oy,
+            finite,
+            count: edges.len(),
+        }
+    }
+
+    /// Accepted tile columns `[lo, hi]` of row `ty`, matching `tile_passes` exactly
+    /// for finite edges and conservatively covering the row otherwise.
+    fn x_span(&self, ty: i32, tx0: i32, tx1: i32) -> (i32, i32) {
+        if !self.finite {
+            return (tx0, tx1);
+        }
+        let mut lo = tx0;
+        let mut hi = tx1;
+        let eps = TILE_REJECT_EPS;
+        for i in 0..self.count {
+            let Some(edge) = self.edges.get(i) else {
+                break;
+            };
+            let a = edge.a;
+            let (ey, px) = edge_row((a, edge.b, edge.c), self.oy, ty);
+            if !ey.is_finite() {
+                return (tx0, tx1);
+            }
+            if a == 0.0 {
+                if !edge_row_passes(a, self.ox, ey, px, tx0) {
+                    return (1, 0);
+                }
+                continue;
+            }
+            let margin = 16.0 * TILE_ROW_ROUND_ERR * (ey.abs() + 8.0 * eps + 1e-30);
+            let t = (-eps - margin - ey - a * edge.base) * edge.inv_step;
+            if !t.is_finite() {
+                return (tx0, tx1);
+            }
+            if a > 0.0 {
+                let cand = if t <= tx0 as f32 {
+                    tx0
+                } else if t > tx1 as f32 {
+                    tx1
+                } else {
+                    t.floor() as i32
+                };
+                let tx = cand.max(lo);
+                if tx > hi {
+                    return (1, 0);
+                }
+                if edge_row_passes(a, self.ox, ey, px, tx) {
+                    lo = tx;
+                } else {
+                    let next = first_passing_tx(a, self.ox, ey, px, tx + 1, hi);
+                    if next > hi {
+                        return (1, 0);
+                    }
+                    lo = next;
+                }
+            } else {
+                let cand = if t >= tx1 as f32 {
+                    tx1
+                } else if t < tx0 as f32 {
+                    tx0
+                } else {
+                    t.ceil() as i32
+                };
+                let tx = cand.min(hi);
+                if tx < lo {
+                    return (1, 0);
+                }
+                if edge_row_passes(a, self.ox, ey, px, tx) {
+                    hi = tx;
+                } else {
+                    let prev = last_passing_tx(a, self.ox, ey, px, lo, tx - 1);
+                    if prev < lo {
+                        return (1, 0);
+                    }
+                    hi = prev;
+                }
+            }
+        }
+        (lo, hi)
+    }
+}
+
+/// Smallest column in `lo..=hi` where an increasing edge passes, or `hi + 1`.
+#[cold]
+#[inline(never)]
+fn first_passing_tx(a: f32, ox: i32, ey: f32, px: i32, lo: i32, hi: i32) -> i32 {
+    let mut l = lo;
+    let mut r = hi + 1;
+    while l < r {
+        let mid = l + (r - l) / 2;
+        if edge_row_passes(a, ox, ey, px, mid) {
+            r = mid;
+        } else {
+            l = mid + 1;
+        }
+    }
+    l
+}
+
+/// Largest column in `lo..=hi` where a decreasing edge passes, or `lo - 1`.
+#[cold]
+#[inline(never)]
+fn last_passing_tx(a: f32, ox: i32, ey: f32, px: i32, lo: i32, hi: i32) -> i32 {
+    let mut l = lo - 1;
+    let mut r = hi;
+    while l < r {
+        let mid = l + (r - l + 1) / 2;
+        if edge_row_passes(a, ox, ey, px, mid) {
+            l = mid;
+        } else {
+            r = mid - 1;
+        }
+    }
+    l
+}
+
+#[cfg(test)]
+fn tile_row_x_span(pos: [[f32; 2]; 3], clip: [i32; 2], ty: i32, tx0: i32, tx1: i32) -> (i32, i32) {
+    RowClip::new(pos, clip).x_span(ty, tx0, tx1)
+}
+
 /// Adds one to the bin count of every non-rejected tile in `range`.
 fn count_tri_bins_reject(bin_counts: &mut [u32], tiles_x: i32, range: &TileRange) {
     let [tx0, ty0, tx1, ty1] = range.tile_bounds();
-    let edges = tile_edges(range.pos);
+    let origin = range.tile_origin();
+    let clip = RowClip::new(range.pos, origin);
     for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            if !tile_passes(&edges, range, tx, ty) {
-                continue;
-            }
-            let Ok(tile) = usize::try_from(ty * tiles_x + tx) else {
-                continue;
-            };
-            if let Some(count) = bin_counts.get_mut(tile) {
+        let (lo, hi) = clip.x_span(ty, tx0, tx1);
+        if lo > hi {
+            continue;
+        }
+        let Ok(start) = usize::try_from(ty * tiles_x + lo) else {
+            continue;
+        };
+        let Ok(end) = usize::try_from(ty * tiles_x + hi + 1) else {
+            continue;
+        };
+        let end = end.min(bin_counts.len());
+        if let Some(row) = bin_counts.get_mut(start..end) {
+            for count in row {
                 *count += 1;
             }
         }
@@ -215,6 +415,46 @@ pub(super) fn count_tri_bins(
     }
 }
 
+/// Scatters one triangle index into columns `lo..=hi` of one tile row.
+#[inline]
+fn scatter_tile_row(
+    bin_cursor: &mut [u32],
+    bin_tris: &mut [u32],
+    tiles_x: i32,
+    tri: u32,
+    ty: i32,
+    lo: i32,
+    hi: i32,
+) {
+    if lo > hi {
+        return;
+    }
+    let base = ty * tiles_x;
+    let first = base.saturating_add(lo).max(0);
+    let last = base.saturating_add(hi);
+    if last < first {
+        return;
+    }
+    let start = first as usize;
+    if start >= bin_cursor.len() {
+        return;
+    }
+    let end = (last as usize).saturating_add(1).min(bin_cursor.len());
+    if end <= start {
+        return;
+    }
+    let Some(row) = bin_cursor.get_mut(start..end) else {
+        return;
+    };
+    for slot in row {
+        let at = *slot as usize;
+        if let Some(dst) = bin_tris.get_mut(at) {
+            *dst = tri;
+            *slot += 1;
+        }
+    }
+}
+
 /// Scatters one triangle index into every non-rejected tile bin in its range.
 pub(super) fn scatter_tri_bins(
     bin_cursor: &mut [u32],
@@ -224,30 +464,16 @@ pub(super) fn scatter_tri_bins(
     range: TileRange,
 ) {
     let [tx0, ty0, tx1, ty1] = range.tile_bounds();
-    let edges = if range.rejects() {
-        Some(tile_edges(range.pos))
+    let origin = range.tile_origin();
+    if range.rejects() {
+        let clip = RowClip::new(range.pos, origin);
+        for ty in ty0..=ty1 {
+            let (lo, hi) = clip.x_span(ty, tx0, tx1);
+            scatter_tile_row(bin_cursor, bin_tris, tiles_x, tri, ty, lo, hi);
+        }
     } else {
-        None
-    };
-    for ty in ty0..=ty1 {
-        for tx in tx0..=tx1 {
-            if let Some(edges) = &edges {
-                if !tile_passes(edges, &range, tx, ty) {
-                    continue;
-                }
-            }
-            let tile = ty * tiles_x + tx;
-            if tile < 0 {
-                continue;
-            }
-            let Some(slot) = bin_cursor.get_mut(tile as usize) else {
-                continue;
-            };
-            let at = *slot as usize;
-            if let Some(dst) = bin_tris.get_mut(at) {
-                *dst = tri;
-                *slot += 1;
-            }
+        for ty in ty0..=ty1 {
+            scatter_tile_row(bin_cursor, bin_tris, tiles_x, tri, ty, tx0, tx1);
         }
     }
 }
@@ -1230,5 +1456,117 @@ impl Binner<'_> {
         let slope = dzdx.abs().max(dzdy.abs());
         let r = 1.0 / 16_777_216.0;
         state.polygon_offset_factor * slope + state.polygon_offset_units * r
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    fn lcg(state: &mut u32) -> u32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *state
+    }
+
+    fn rand_f32(state: &mut u32, lo: f32, hi: f32) -> f32 {
+        let unit = (lcg(state) >> 8) as f32 / 16_777_216.0;
+        lo + unit * (hi - lo)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_row(
+        pos: [[f32; 2]; 3],
+        clip: [i32; 2],
+        ty0: i32,
+        ty1: i32,
+        tx0: i32,
+        tx1: i32,
+        exact: bool,
+        label: &str,
+    ) {
+        let range = TileRange::new(tx0, ty0, tx1, ty1, clip, Some(pos));
+        let edges = tile_edges(pos);
+        for ty in ty0..=ty1 {
+            let (lo, hi) = tile_row_x_span(pos, clip, ty, tx0, tx1);
+            let mut any = false;
+            for tx in tx0..=tx1 {
+                let pass = tile_passes(&edges, &range, tx, ty);
+                if pass {
+                    any = true;
+                    assert!(
+                        lo <= tx && tx <= hi,
+                        "{label} ty={ty} tx={tx} dropped by span {lo}..={hi}"
+                    );
+                }
+            }
+            if !exact {
+                continue;
+            }
+            if !any {
+                assert!(lo > hi, "{label} ty={ty} empty row span {lo}..={hi}");
+            } else {
+                assert!(lo <= hi, "{label} ty={ty} empty span for covered row");
+                for tx in lo..=hi {
+                    assert!(
+                        tile_passes(&edges, &range, tx, ty),
+                        "{label} ty={ty} tx={tx} extra tile in span {lo}..={hi}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_row_span_matches_tile_passes() {
+        let mut seed = 0x1234_5678u32;
+        let mut rows = 0usize;
+        for case in 0..1500usize {
+            let clip = [(lcg(&mut seed) % 65) as i32, (lcg(&mut seed) % 65) as i32];
+            let tx0 = (lcg(&mut seed) % 4) as i32;
+            let ty0 = (lcg(&mut seed) % 4) as i32;
+            let tx1 = tx0 + (lcg(&mut seed) % 8) as i32;
+            let ty1 = ty0 + (lcg(&mut seed) % 8) as i32;
+            let span = 16.0 + (lcg(&mut seed) % 256) as f32;
+            let mut pos = [[0.0f32; 2]; 3];
+            for p in &mut pos {
+                p[0] = clip[0] as f32 + rand_f32(&mut seed, -span * 0.5, span * 1.5);
+                p[1] = clip[1] as f32 + rand_f32(&mut seed, -span * 0.5, span * 1.5);
+            }
+            match case % 6 {
+                0 => pos[1] = pos[0],
+                1 => {
+                    pos[1][0] = pos[0][0];
+                    pos[1][1] = pos[0][1] + 7.0;
+                    pos[2][0] = pos[0][0];
+                    pos[2][1] = pos[0][1] + 40.0;
+                }
+                2 => {
+                    pos[1][1] = pos[0][1];
+                    pos[2][1] = pos[0][1] + 0.05;
+                }
+                3 => {
+                    pos[0] = [clip[0] as f32, clip[1] as f32];
+                    pos[1] = [clip[0] as f32 + 200.0, clip[1] as f32 + 200.0];
+                    pos[2] = [clip[0] as f32, clip[1] as f32 + 200.0];
+                }
+                4 => {
+                    let bx = clip[0] as f32 + (case % 17) as f32 * 32.0 + 0.05;
+                    let by = clip[1] as f32 + (case % 13) as f32 * 32.0 + 0.05;
+                    pos = [[bx, by], [bx + 0.1, by], [bx, by + 0.1]];
+                }
+                _ => {}
+            }
+            check_row(pos, clip, ty0, ty1, tx0, tx1, true, &format!("case {case}"));
+            rows += (ty1 - ty0 + 1) as usize;
+        }
+        let huge = [
+            [[1e20, 1e20], [1e5, -1e5], [-1e5, -1e5]],
+            [[1e20, 1e20], [1e5, 1e5], [1e5, -1e5]],
+            [[f32::MAX, f32::MAX], [0.0, 0.0], [100.0, 50.0]],
+        ];
+        for (i, pos) in huge.into_iter().enumerate() {
+            check_row(pos, [0, 0], 0, 3, 0, 3, false, &format!("huge {i}"));
+        }
+        assert!(rows >= 1500);
     }
 }
