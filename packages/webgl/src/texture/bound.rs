@@ -658,6 +658,14 @@ impl TextureSampler for CoarseLodSampler<'_> {
         self.inner.any_mip_or_dual_filter()
     }
 
+    fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
+        self.inner.fast_2d_unit(sampler)
+    }
+
+    fn fast_shadow_unit(&self, sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>> {
+        self.inner.fast_shadow_unit(sampler)
+    }
+
     fn sample_2d_16(
         &self,
         sampler: u8,
