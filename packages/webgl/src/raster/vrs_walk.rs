@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::tile_walk_zless::{tri_row_ctx, tri_row_span, TriRowCtx, DISABLED_SPAN_CTX};
 use super::*;
 
 /// Loads one tile-local depth row of four pixels, clamped so the slice bounds check folds.
@@ -578,8 +579,33 @@ impl<'a> Raster<'a> {
         // Runtime-derived 4 keeps the sub-quad loop rolled instead of unrolling.
         let lane_count = 4usize.min(self.ctx.vary_stride.wrapping_add(4));
         let skip_blocks = self.hiz_skip_mask_any(tri);
+        let x_start = x0 & !3;
+        let ctx_owned;
+        let ctx: &TriRowCtx = if covered {
+            &DISABLED_SPAN_CTX
+        } else {
+            ctx_owned = tri_row_ctx(tri, x0, y0, x1, y1);
+            &ctx_owned
+        };
         let mut sy = y0 & !3;
         while sy < y1 {
+            let (span_x0, span_x1, full_x0, full_x1) = if covered {
+                (x_start, x1, 0, 0)
+            } else {
+                let packed = tri_row_span(ctx, sy, 3, x_start, 4);
+                let span_x0 = x_start + (packed as u16 as i32);
+                let span_x1 = x_start + ((packed >> 16) as u16 as i32);
+                if span_x0 >= span_x1 {
+                    sy += 4;
+                    continue;
+                }
+                (
+                    span_x0,
+                    span_x1,
+                    x_start + ((packed >> 32) as u16 as i32),
+                    x_start + ((packed >> 48) as u16 as i32),
+                )
+            };
             if direct_affine && stride != 0 {
                 let y_top = sy as f32 + 1.0;
                 let y_bot = sy as f32 + 3.0;
@@ -595,8 +621,8 @@ impl<'a> Raster<'a> {
                     affine_row[i] = Lane4::from_f32s(top, top, bot, bot);
                 }
             }
-            let mut sx = x0 & !3;
-            while sx < x1 {
+            let mut sx = span_x0;
+            while sx < span_x1 {
                 // An 8x8 block holds four super-quads, and a 4-pixel-aligned super-quad lies
                 // inside one block, so a rejected block skips the whole group.
                 if skip_blocks != 0 {
@@ -691,6 +717,8 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let flags = flags | (u32::from(interior) << 6);
+                let full_sq = interior && full_x0 < full_x1 && sx >= full_x0 && sx < full_x1;
+                let flags = if full_sq { flags | 1 } else { flags };
                 let code = usize::from(lequal);
                 let any_ok = if covered && interior && needs_z && has_pixel_test && simd_z {
                     VRS_EVAL_COVERED[code](self, tri, sx, sy, lane_count)

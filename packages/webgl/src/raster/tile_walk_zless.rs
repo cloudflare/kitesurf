@@ -245,6 +245,203 @@ fn load_depth_pair_target_checked(
     ))
 }
 
+/// Reciprocal of an edge `x` slope in f64, or `0.0` for a near-vertical edge.
+#[inline(always)]
+fn edge_inv_dx(a: f32) -> f64 {
+    let a = a as f64;
+    if a.abs() > 1e-12 {
+        1.0 / a
+    } else {
+        0.0
+    }
+}
+
+/// One edge's precomputed analytic span constants in f64.
+#[derive(Clone, Copy, Default)]
+struct TriEdgeSpan {
+    a: f64,
+    b: f64,
+    c: f64,
+    inv_a: f64,
+    err: f64,
+    th: f64,
+}
+
+/// Per-tile analytic span constants, built once before the row loop.
+pub(super) struct TriRowCtx {
+    edges: [TriEdgeSpan; 3],
+    x_abs: f64,
+    x_end: i32,
+    usable: bool,
+}
+
+impl TriRowCtx {
+    /// Disabled context whose rows keep the full clipped AABB span.
+    pub(super) const fn disabled() -> Self {
+        Self {
+            edges: [TriEdgeSpan {
+                a: 0.0,
+                b: 0.0,
+                c: 0.0,
+                inv_a: 0.0,
+                err: 0.0,
+                th: 0.0,
+            }; 3],
+            x_abs: 0.0,
+            x_end: 0,
+            usable: false,
+        }
+    }
+}
+
+/// Static disabled context for covered walks that never consult a row span.
+pub(super) static DISABLED_SPAN_CTX: TriRowCtx = TriRowCtx::disabled();
+
+/// Builds the analytic span context for one clipped tile box, skipping tiny or
+/// overflowing triangles so the walk falls back to the full AABB.
+#[inline(never)]
+pub(super) fn tri_row_ctx(tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> TriRowCtx {
+    let mut ctx = TriRowCtx::disabled();
+    ctx.x_end = x1;
+    if x1 - x0 <= 4
+        || x0.abs() > (1 << 23)
+        || x1.abs() > (1 << 23)
+        || y0.abs() > (1 << 23)
+        || y1.abs() > (1 << 23)
+    {
+        return ctx;
+    }
+    let x_abs = x0.abs().max(x1.abs()) as f64 + 2.0;
+    let y_abs = y0.abs().max(y1.abs()) as f64 + 2.0;
+    let edges = tri.edges();
+    for (slot, edge) in ctx.edges.iter_mut().zip(edges.iter()) {
+        let a = edge.a as f64;
+        let b = edge.b as f64;
+        let c = edge.c as f64;
+        if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+            return ctx;
+        }
+        let mag = a.abs() * x_abs + b.abs() * y_abs + c.abs();
+        if !mag.is_finite() || mag > 1.0e30 {
+            return ctx;
+        }
+        *slot = TriEdgeSpan {
+            a,
+            b,
+            c,
+            inv_a: edge_inv_dx(edge.a),
+            // Upper bound on the f32 evaluation error of `x*a + (y*b + c)`.
+            err: mag * 1.0e-5 + 1.0e-20,
+            th: if edge.top_left {
+                0.0
+            } else {
+                f32::from_bits(1) as f64
+            },
+        };
+    }
+    ctx.x_abs = x_abs;
+    ctx.usable = true;
+    ctx
+}
+
+/// Packs four span bounds relative to `x_start` into one `u64` scalar return.
+#[inline(always)]
+pub(super) fn pack_row_span(x_start: i32, x0: i32, x1: i32, f0: i32, f1: i32) -> u64 {
+    let o0 = (x0 - x_start) as u16 as u64;
+    let o1 = (x1 - x_start) as u16 as u64;
+    let f0 = (f0 - x_start) as u16 as u64;
+    let f1 = (f1 - x_start) as u16 as u64;
+    o0 | (o1 << 16) | (f0 << 32) | (f1 << 48)
+}
+
+/// Conservative analytic quad-origin span for one row strip `[y, y + dy]`.
+/// Samples span `x_start + 0.5 .. x_end - 0.5` and `y + 0.5 .. y + dy + 0.5`.
+/// Returns outer and full origin bounds packed as 16-bit offsets from `x_start`;
+/// `full` covers origins whose samples all pass every edge.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tri_row_span(ctx: &TriRowCtx, y: i32, dy: i32, x_start: i32, step: i32) -> u64 {
+    let x_end = ctx.x_end;
+    if !ctx.usable || x_end - x_start <= 5 {
+        return pack_row_span(x_start, x_start, x_end, x_start, x_start);
+    }
+    let y_lo = y as f64 + 0.5;
+    let y_hi = (y + dy) as f64 + 0.5;
+    let right = step as f64 - 0.5;
+    let x_abs = ctx.x_abs;
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    let mut flo = f64::NEG_INFINITY;
+    let mut fhi = f64::INFINITY;
+    let mut full = true;
+    for edge in &ctx.edges {
+        let a = edge.a;
+        let b = edge.b;
+        let c = edge.c;
+        let inv_a = edge.inv_a;
+        let err = edge.err;
+        let th = edge.th;
+        let yb0 = b * y_lo + c;
+        let yb1 = b * y_hi + c;
+        let (my_lo, my_hi) = if yb0 <= yb1 { (yb0, yb1) } else { (yb1, yb0) };
+        if inv_a == 0.0 {
+            let ax = a.abs() * x_abs;
+            if my_hi + ax < th - err {
+                return 0;
+            }
+            if my_lo - ax < th + err {
+                full = false;
+            }
+            continue;
+        }
+        if a > 0.0 {
+            let q = (th - err - my_hi) * inv_a - right;
+            if q > lo {
+                lo = q;
+            }
+            let fq = (th + err - my_lo) * inv_a - 0.5;
+            if fq > flo {
+                flo = fq;
+            }
+        } else {
+            let q = (th - err - my_hi) * inv_a - 0.5;
+            if q < hi {
+                hi = q;
+            }
+            let fq = (th + err - my_lo) * inv_a - right;
+            if fq < fhi {
+                fhi = fq;
+            }
+        }
+    }
+    // Truncating casts round both bounds conservatively toward the span.
+    let x0i = (lo as i32).max(x_start);
+    let x1i = (hi as i32).min(x_end - 1);
+    if x0i > x1i {
+        return 0;
+    }
+    let align = step - 1;
+    let span0 = (x0i & !align).max(x_start);
+    let span1 = (x1i + 1).min(x_end);
+    if span0 >= span1 {
+        return 0;
+    }
+    if !full {
+        return pack_row_span(x_start, span0, span1, x_start, x_start);
+    }
+    let f0i = (flo as i32).saturating_add(1).max(span0);
+    let f1i = (fhi as i32).saturating_sub(1).min(span1 - 1);
+    if f0i > f1i {
+        return pack_row_span(x_start, span0, span1, x_start, x_start);
+    }
+    let full0 = (f0i + align) & !align;
+    let full1 = (f1i + 1).min(span1);
+    if full0 >= full1 {
+        return pack_row_span(x_start, span0, span1, x_start, x_start);
+    }
+    pack_row_span(x_start, span0, span1, full0, full1)
+}
+
 /// Runtime-indexed uncached early-Z span dispatch, so each of the eight monomorphized walks
 /// keeps its own frame and stays out of one 54 KB function.
 type ZlessNoCacheFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);
@@ -548,6 +745,13 @@ impl<'a> Raster<'a> {
             self.flush();
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
+        let ctx_owned;
+        let ctx: &TriRowCtx = if COVERED {
+            &DISABLED_SPAN_CTX
+        } else {
+            ctx_owned = tri_row_ctx(tri, x0, y0, x1, y1);
+            &ctx_owned
+        };
         let tile = *self.tile;
         let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
         // Horizontal 8x8 blocks touched by the clipped box, so a rejected block row can
@@ -578,6 +782,18 @@ impl<'a> Raster<'a> {
                     continue;
                 }
             }
+            let (span_x0, span_x1) = if COVERED {
+                (x_start, x1)
+            } else {
+                let packed = tri_row_span(ctx, qy, 1, x_start, 2);
+                let span_x0 = x_start + (packed as u16 as i32);
+                let span_x1 = x_start + ((packed >> 16) as u16 as i32);
+                if span_x0 >= span_x1 {
+                    qy += 2;
+                    continue;
+                }
+                (span_x0, span_x1)
+            };
             let ys = quad_ys(qy, &self.zless);
             self.zless.ey = [
                 self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
@@ -592,8 +808,8 @@ impl<'a> Raster<'a> {
             } else {
                 0
             };
-            let mut qx = x_start;
-            while qx < x1 {
+            let mut qx = span_x0;
+            while qx < span_x1 {
                 let lx = qx - tile.x;
                 // A quad on a block boundary spans two bounds, so only skip whole quads.
                 if row_skip != 0 && (lx & 7) != 7 && row_skip & (1 << ((lx >> 3) & 3)) != 0 {
@@ -604,7 +820,7 @@ impl<'a> Raster<'a> {
                     qx += 2;
                     continue;
                 }
-                let pair_ok = qx + 2 < x1 && pair_y && (lx as u32) <= (TILE_SIZE - 4) as u32;
+                let pair_ok = qx + 2 < span_x1 && pair_y && (lx as u32) <= (TILE_SIZE - 4) as u32;
                 if pair_ok {
                     let lxb = lx + 2;
                     let skip_b =
@@ -1117,5 +1333,274 @@ impl<'a> Raster<'a> {
         self.zless_queue_pair::<LEQUAL, VRS>(
             tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a prepared triangle normalized to positive screen area like the binner.
+    fn prep_tri(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> PreparedTri {
+        let area = (p1[0] as f64 - p0[0] as f64) * (p2[1] as f64 - p0[1] as f64)
+            - (p1[1] as f64 - p0[1] as f64) * (p2[0] as f64 - p0[0] as f64);
+        assert!(area != 0.0, "degenerate test triangle");
+        let (p1, p2) = if area > 0.0 { (p1, p2) } else { (p2, p1) };
+        PreparedTri {
+            pos: [p0, p1, p2],
+            z: [0.0; 3],
+            inv_w: [1.0; 3],
+            inv_area: (1.0 / area.abs()) as f32,
+            depth_bias: 0.0,
+            min: [0, 0],
+            max: [0, 0],
+            front_facing: true,
+            inv_inv_w: 1.0,
+            vary_base: 0,
+        }
+    }
+
+    /// Coverage bits of one 2x2 quad using the rasterizer's lane evaluation order.
+    fn quad_cov_bits(tri: &PreparedTri, qx: i32, qy: i32) -> u32 {
+        let xs = Lane4::splat_f32(qx as f32).add(Lane4::from_f32s(0.5, 1.5, 0.5, 1.5));
+        let ys = Lane4::splat_f32(qy as f32).add(Lane4::from_f32s(0.5, 0.5, 1.5, 1.5));
+        let mut bits = 0xFu32;
+        for edge in tri.edges() {
+            let e = xs.mul(Lane4::splat_f32(edge.a)).add(
+                ys.mul(Lane4::splat_f32(edge.b))
+                    .add(Lane4::splat_f32(edge.c)),
+            );
+            let th = if edge.top_left {
+                0.0
+            } else {
+                f32::from_bits(1)
+            };
+            bits &= e.ge(Lane4::splat_f32(th)).bitmask();
+        }
+        bits
+    }
+
+    /// Applies the clipped-box lane mask to one quad's coverage bits.
+    fn mask_bounds(mut cov: u32, qx: i32, qy: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+        if qx < x0 {
+            cov &= !0b0101;
+        }
+        if qx + 1 >= x1 {
+            cov &= !0b1010;
+        }
+        if qy < y0 {
+            cov &= !0b0011;
+        }
+        if qy + 1 >= y1 {
+            cov &= !0b1100;
+        }
+        cov
+    }
+
+    /// Walks a clipped box either over the full AABB or with analytic row spans.
+    /// Returns the covered-pixel map and the number of quad or super-quad visits.
+    #[allow(clippy::too_many_arguments)]
+    fn walk_box(
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        step: i32,
+        dy: i32,
+        analytic: bool,
+    ) -> (Vec<u8>, usize) {
+        let w = (x1 - x0) as usize;
+        let h = (y1 - y0) as usize;
+        let mut pix = vec![0u8; w * h];
+        let ctx = tri_row_ctx(tri, x0, y0, x1, y1);
+        let x_start = x0 & !(step - 1);
+        let x_int0 = (x0 + 1) & !(step - 1);
+        let x_int1 = x1 - (step - 1);
+        let mut visited = 0usize;
+        let mut y = y0 & !(step - 1);
+        while y < y1 {
+            let (span0, span1, full0, full1) = if analytic {
+                let packed = tri_row_span(&ctx, y, dy, x_start, step);
+                let span0 = x_start + (packed as u16 as i32);
+                let span1 = x_start + ((packed >> 16) as u16 as i32);
+                let full0 = x_start + ((packed >> 32) as u16 as i32);
+                let full1 = x_start + ((packed >> 48) as u16 as i32);
+                assert!(span0 >= x_start && span1 <= x1);
+                assert!((span0 - x_start) % step == 0);
+                assert!(full0 == full1 || (full0 >= span0 && full1 <= span1));
+                (span0, span1, full0, full1)
+            } else {
+                (x_start, x1, 0, 0)
+            };
+            let mut x = span0;
+            while x < span1 {
+                visited += 1;
+                let full = full0 < full1 && x >= full0 && x < full1;
+                let row_interior = y >= y0 && y + step <= y1;
+                if step == 4 {
+                    let interior = x >= x0 && x + 4 <= x1 && row_interior;
+                    let sub_full = full && interior;
+                    for si in 0..4 {
+                        let qx = x + (si & 1) * 2;
+                        let qy = y + (si >> 1) * 2;
+                        let raw = quad_cov_bits(tri, qx, qy);
+                        if full {
+                            assert_eq!(raw, 0xF, "full super-quad {x},{y} sub {qx},{qy}");
+                        }
+                        let cov = if sub_full {
+                            0xF
+                        } else {
+                            mask_bounds(raw, qx, qy, x0, y0, x1, y1)
+                        };
+                        for li in 0..4u32 {
+                            if cov & (1 << li) == 0 {
+                                continue;
+                            }
+                            let px = qx + (li as i32 & 1);
+                            let py = qy + (li as i32 >> 1);
+                            if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                                pix[(py - y0) as usize * w + (px - x0) as usize] = 1;
+                            }
+                        }
+                    }
+                } else {
+                    let interior = row_interior && x >= x_int0 && x < x_int1;
+                    let raw = quad_cov_bits(tri, x, y);
+                    if full {
+                        assert_eq!(raw, 0xF, "full quad {x},{y}");
+                    }
+                    let cov = if full && interior {
+                        0xF
+                    } else {
+                        mask_bounds(raw, x, y, x0, y0, x1, y1)
+                    };
+                    for li in 0..4u32 {
+                        if cov & (1 << li) == 0 {
+                            continue;
+                        }
+                        let px = x + (li as i32 & 1);
+                        let py = y + (li as i32 >> 1);
+                        if px >= x0 && px < x1 && py >= y0 && py < y1 {
+                            pix[(py - y0) as usize * w + (px - x0) as usize] = 1;
+                        }
+                    }
+                }
+                x += step;
+            }
+            y += step;
+        }
+        (pix, visited)
+    }
+
+    /// Asserts analytic spans visit a subset of full-AABB quads and paint identical pixels.
+    fn assert_box_parity(tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for (step, dy) in [(2, 1), (4, 3)] {
+            let (want, full) = walk_box(tri, x0, y0, x1, y1, step, dy, false);
+            let (got, span) = walk_box(tri, x0, y0, x1, y1, step, dy, true);
+            assert_eq!(
+                got, want,
+                "pixel diff for step {step} box {x0},{y0},{x1},{y1}"
+            );
+            assert!(span <= full, "span walk visited more quads than full AABB");
+            counts = (counts.0 + span, counts.1 + full);
+        }
+        counts
+    }
+
+    type ShapeCase = ([[f32; 2]; 3], (i32, i32, i32, i32));
+
+    #[test]
+    pub(super) fn analytic_spans_match_full_aabb_for_shape_families() {
+        let shapes: &[ShapeCase] = &[
+            ([[2.0, 0.0], [8.0, 30.0], [1.0, 32.0]], (0, 0, 32, 32)),
+            ([[-4.0, 12.0], [38.0, 13.0], [18.0, 15.0]], (0, 0, 32, 32)),
+            ([[2.0, 4.5], [30.0, 4.5], [16.0, 28.0]], (0, 0, 32, 32)),
+            ([[2.0, 4.0], [30.0, 4.0], [16.0, 28.0]], (0, 0, 32, 32)),
+            ([[5.2, 5.2], [5.6, 5.3], [5.3, 5.9]], (0, 0, 32, 32)),
+            (
+                [[5.5, 5.5], [5.5001, 5.5001], [5.4999, 5.5002]],
+                (0, 0, 32, 32),
+            ),
+            (
+                [[-1000.0, -1000.0], [1000.0, -900.0], [-900.0, 1000.0]],
+                (0, 0, 32, 32),
+            ),
+            ([[1.0, 1.0], [31.0, 3.0], [5.0, 31.0]], (1, 3, 29, 31)),
+            ([[0.0, 0.0], [32.0, 0.0], [0.0, 32.0]], (0, 0, 32, 32)),
+            (
+                [[-32.0, -32.0], [64.0, -32.0], [-32.0, 64.0]],
+                (0, 0, 32, 32),
+            ),
+        ];
+        for &(pts, (x0, y0, x1, y1)) in shapes {
+            let tri = prep_tri(pts[0], pts[1], pts[2]);
+            assert_box_parity(&tri, x0, y0, x1, y1);
+            let reversed = prep_tri(pts[0], pts[2], pts[1]);
+            assert_eq!(reversed.pos, tri.pos, "winding normalization differs");
+            assert_box_parity(&reversed, x0, y0, x1, y1);
+        }
+    }
+
+    #[test]
+    pub(super) fn diagonal_triangle_visits_strictly_fewer_quads() {
+        let tri = prep_tri([0.0, 0.0], [32.0, 0.0], [0.0, 32.0]);
+        let (span, full) = assert_box_parity(&tri, 0, 0, 32, 32);
+        let (_, full2) = walk_box(&tri, 0, 0, 32, 32, 2, 1, false);
+        let (_, span2) = walk_box(&tri, 0, 0, 32, 32, 2, 1, true);
+        let (_, full4) = walk_box(&tri, 0, 0, 32, 32, 4, 3, false);
+        let (_, span4) = walk_box(&tri, 0, 0, 32, 32, 4, 3, true);
+        println!("diagonal spans: 2px {span2}/{full2}, 4px {span4}/{full4}, total {span}/{full}");
+        assert!(
+            span < full * 3 / 4,
+            "diagonal span visits {span} of {full} quads"
+        );
+    }
+
+    #[test]
+    pub(super) fn analytic_spans_match_full_aabb_on_random_triangles() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = |lo: f32, span: f32| -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((seed >> 40) as u32) as f32 / 16_777_216.0;
+            lo + unit * span
+        };
+        let boxes = [(0, 0, 32, 32), (1, 3, 29, 31), (-2, -1, 30, 33)];
+        for i in 0..600 {
+            let mut pts = [[0.0f32; 2]; 3];
+            for p in &mut pts {
+                for c in p.iter_mut() {
+                    let v = rnd(-24.0, 80.0);
+                    *c = if i % 4 == 0 {
+                        (v * 2.0).round() * 0.5
+                    } else if i % 7 == 0 {
+                        v.round()
+                    } else {
+                        v
+                    };
+                }
+            }
+            let area = (pts[1][0] as f64 - pts[0][0] as f64)
+                * (pts[2][1] as f64 - pts[0][1] as f64)
+                - (pts[1][1] as f64 - pts[0][1] as f64) * (pts[2][0] as f64 - pts[0][0] as f64);
+            if !area.is_finite() || area.abs() < 1e-4 {
+                continue;
+            }
+            let tri = prep_tri(pts[0], pts[1], pts[2]);
+            let (x0, y0, x1, y1) = boxes[i % boxes.len()];
+            assert_box_parity(&tri, x0, y0, x1, y1);
+        }
+    }
+
+    #[test]
+    pub(super) fn overflowing_edges_fall_back_to_full_aabb() {
+        let tri = prep_tri([-1e19, -1e19], [1e19, -0.5e19], [-0.5e19, 1e19]);
+        let ctx = tri_row_ctx(&tri, 0, 0, 32, 32);
+        let packed = tri_row_span(&ctx, 0, 1, 0, 2);
+        assert_eq!(packed, pack_row_span(0, 0, 32, 0, 0));
+        assert_box_parity(&tri, 0, 0, 32, 32);
     }
 }
