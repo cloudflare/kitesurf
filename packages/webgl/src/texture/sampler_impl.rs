@@ -21,6 +21,17 @@ impl TextureSampler for BoundSamplers<'_> {
         resolve_fast_2d(tex, state)
     }
 
+    fn separable_2d_level(&self, sampler: u8) -> Option<(&MipLevel, &SamplerState)> {
+        let (tex, state) = self.get(sampler)?;
+        if tex.target != TextureTarget::Tex2D || state.base_level != 0 {
+            return None;
+        }
+        if state.mip_filter != MipFilterMode::None && tex.mip_count() > 1 {
+            return None;
+        }
+        Some((tex.level_ref(0, 0)?, state))
+    }
+
     fn sample_2d_16_biased(
         &self,
         sampler: u8,

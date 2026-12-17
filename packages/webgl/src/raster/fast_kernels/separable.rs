@@ -884,7 +884,7 @@ fn pixels_from_level(level: &MipLevel) -> Option<SepPixels<'_>> {
         (TexelData::F16(d), TexFormat::Rgba16F) if d.len() >= floats => {
             Some(SepPixels::F16(&d[..floats]))
         }
-        (TexelData::F32(d), TexFormat::Rgba32F) if d.len() >= floats => {
+        (TexelData::F32(d), TexFormat::Rgba32F | TexFormat::Rgba16F) if d.len() >= floats => {
             Some(SepPixels::F32(&d[..floats]))
         }
         _ => None,
@@ -1665,6 +1665,40 @@ pub(crate) fn try_run_separable_level(
     )
 }
 
+/// Runs an extracted separable blur plan zero-copy against a bound `Tex2D` level 0.
+pub(crate) fn try_run_separable_plan_bound(
+    plan: &SeparableDraw,
+    state: &DrawState,
+    target: &mut RenderTarget,
+    samplers: &dyn crate::shader::ir::TextureSampler,
+    quad: SeparableQuad,
+) -> bool {
+    let Some((level, sampler)) = samplers.separable_2d_level(plan.sampler) else {
+        return false;
+    };
+    if sampler.min_filter != sampler.mag_filter
+        || sampler.wrap_s != WrapMode::ClampToEdge
+        || sampler.wrap_t != WrapMode::ClampToEdge
+        || sampler.base_level != 0
+    {
+        return false;
+    }
+    let Some(pixels) = pixels_from_level(level) else {
+        return false;
+    };
+    run_plan(
+        plan,
+        state,
+        target,
+        pixels,
+        level.width,
+        level.height,
+        sampler,
+        quad,
+        level.y_flipped(),
+    )
+}
+
 /// Runs a separable blur draw using the unit bound in a `BoundSamplers` table.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn try_run_separable_bound(
@@ -1678,15 +1712,12 @@ pub(crate) fn try_run_separable_bound(
     let Some(plan) = try_extract_separable_draw(tape, uniforms) else {
         return false;
     };
-    let Some(Some((tex, sampler))) = samplers.units.get(usize::from(plan.sampler)) else {
-        return false;
-    };
-    try_run_separable_draw(tape, uniforms, state, target, tex, sampler, quad)
+    try_run_separable_plan_bound(&plan, state, target, samplers, quad)
 }
 
-/// Derives the fullscreen-quad screen rect and UV affine for a two-triangle fullscreen draw,
-/// or `None` when the triangles do not cover the viewport/scissor rectangle.
-#[allow(dead_code)]
+/// Derives the fullscreen-quad screen rect and UV affine for a fullscreen draw (one
+/// collapsed rect, one oversized fullscreen triangle, or a coplanar two-triangle quad),
+/// or `None` when the geometry does not cover the viewport/scissor rectangle.
 pub(crate) fn separable_quad_from_tris(
     tris: &[super::super::PreparedTri],
     vary: &[f32],
@@ -1706,6 +1737,26 @@ pub(crate) fn separable_quad_from_tris(
             || t.max[1] < clip.y + clip.h
         {
             return None;
+        }
+    } else if tris.len() == 1 {
+        // Single oversized fullscreen triangle (e.g. (-1,-1),(3,-1),(-1,3)): every clip
+        // corner pixel center must lie strictly inside all three half-planes.
+        let edges = tris[0].edges();
+        let corners = [
+            [clip.x as f32 + 0.5, clip.y as f32 + 0.5],
+            [(clip.x + clip.w) as f32 - 0.5, clip.y as f32 + 0.5],
+            [clip.x as f32 + 0.5, (clip.y + clip.h) as f32 - 0.5],
+            [
+                (clip.x + clip.w) as f32 - 0.5,
+                (clip.y + clip.h) as f32 - 0.5,
+            ],
+        ];
+        for c in corners {
+            for e in &edges {
+                if e.a * c[0] + e.b * c[1] + e.c < -1e-3 {
+                    return None;
+                }
+            }
         }
     } else if tris.len() != 2 {
         return None;
@@ -1826,9 +1877,8 @@ pub(crate) fn separable_quad_from_tris(
     if s + 1 >= stride {
         return None;
     }
-    let tri = &tris[0];
-    let src = vary.get(tri.vary_base..tri.vary_base + 3 * stride)?;
-    let plane = |slot: usize| -> Option<(f32, f32, f32)> {
+    let plane_for = |tri: &super::super::PreparedTri, slot: usize| -> Option<(f32, f32, f32)> {
+        let src = vary.get(tri.vary_base..tri.vary_base + 3 * stride)?;
         let [a, d1, d2] = <[f32; 3]>::try_from(&src[slot * 3..slot * 3 + 3]).ok()?;
         let inv_inv_w = tri.inv_inv_w.abs();
         if !(inv_inv_w > 0.0 && inv_inv_w.is_finite()) {
@@ -1853,10 +1903,24 @@ pub(crate) fn separable_quad_from_tris(
         let base = a + s1 * edges[2].c + s2 * edges[0].c;
         Some((base, dx, dy))
     };
-    let (u0, du_dx, du_dy) = plane(s)?;
-    let (v0, dv_dx, dv_dy) = plane(s + 1)?;
+    let (u0, du_dx, du_dy) = plane_for(&tris[0], s)?;
+    let (v0, dv_dx, dv_dy) = plane_for(&tris[0], s + 1)?;
     if du_dy != 0.0 || dv_dx != 0.0 {
         return None;
+    }
+    if tris.len() == 2 {
+        let (u1, du1_dx, du1_dy) = plane_for(&tris[1], s)?;
+        let (v1, dv1_dx, dv1_dy) = plane_for(&tris[1], s + 1)?;
+        let tol = 1e-4;
+        if du1_dy != 0.0
+            || dv1_dx != 0.0
+            || (u1 - u0).abs() > tol
+            || (du1_dx - du_dx).abs() > tol
+            || (v1 - v0).abs() > tol
+            || (dv1_dy - dv_dy).abs() > tol
+        {
+            return None;
+        }
     }
     Some(SeparableQuad {
         x0: clip.x,
@@ -2790,8 +2854,11 @@ void main() {
             prepared([[0.0, hf], [0.0, 0.0], [wf, hf]], inv_area, 0),
             prepared([[wf, hf], [0.0, 0.0], [wf, 0.0]], inv_area, 6),
         ];
-        // u = x / w, v = 1 - y / h as affine varying triples.
-        let vary = [0.0f32, 0.0, 1.0, 0.0, 1.0, 0.0];
+        // u = x / w, v = 1 - y / h as affine varying triples for both triangles.
+        let vary = [
+            0.0f32, 0.0, 1.0, 0.0, 1.0, 0.0, // tri 0: (0,h),(0,0),(w,h)
+            1.0, -1.0, 0.0, 0.0, 1.0, 1.0, // tri 1: (w,h),(0,0),(w,0)
+        ];
         let state = state_for(w, h);
         let target =
             RenderTarget::with_colors(w, h, &[ColorFormat::Rgba8], false, false).expect("target");

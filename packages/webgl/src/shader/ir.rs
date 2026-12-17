@@ -1235,6 +1235,15 @@ pub trait TextureSampler {
         None
     }
 
+    /// Borrows the base mip level and sampler state of a single-level `Tex2D` unit for
+    /// zero-copy whole-pass kernels such as separable 1D convolution.
+    fn separable_2d_level(
+        &self,
+        _sampler: u8,
+    ) -> Option<(&crate::texture::MipLevel, &crate::texture::SamplerState)> {
+        None
+    }
+
     /// `sample_2d_16` with `bias` added to every implicit LOD before its clamp, so a caller
     /// that packs 2-pixel-spaced super-quad centres recovers the true screen-space level.
     fn sample_2d_16_biased(

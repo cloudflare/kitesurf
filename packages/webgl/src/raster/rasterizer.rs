@@ -588,6 +588,52 @@ impl Rasterizer {
                     self.last_draw_oom = true;
                     return;
                 }
+                if !frag_depth && !stencil_on && !force_vm && preset_kernel.is_none() {
+                    self.recognize_native_kernel(program, writes_color);
+                }
+                if !self.tris.is_empty()
+                    && self.tris.len() <= 2
+                    && writes_color
+                    && color_outputs == 1
+                    && !state.depth.test_enabled
+                    && !state.stencil.enabled
+                    && !state.blend.enabled
+                    && state.color_mask == [true; 4]
+                    && state.draw_buffers[0] == Some(0)
+                    && !frag_depth
+                    && !ctx_box.uses_discard
+                    && !force_vm
+                {
+                    let sep_kernel = match preset_kernel {
+                        Some(k) => k,
+                        None => self.native_kernel.as_ref(),
+                    };
+                    if let Some(NativeFragKernel::Micro(tape)) = sep_kernel {
+                        if let Some(plan) =
+                            fast_kernels::separable::try_extract_separable_draw(tape, fs_uniforms)
+                        {
+                            if let Some(quad) = fast_kernels::separable::separable_quad_from_tris(
+                                &self.tris,
+                                &self.vary,
+                                vary_stride,
+                                state,
+                                target,
+                                plan.uv_slot,
+                                self.vrs_2x2,
+                            ) {
+                                if fast_kernels::separable::try_run_separable_plan_bound(
+                                    &plan, state, target, samplers, quad,
+                                ) {
+                                    #[cfg(test)]
+                                    {
+                                        self.native_evals += 1;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.sort_front_to_back(state, program);
                 self.build_bins(tile_count, tiles_x);
                 if self.last_draw_oom {
@@ -596,9 +642,6 @@ impl Rasterizer {
                 let kernel = if frag_depth || stencil_on || force_vm {
                     None
                 } else {
-                    if preset_kernel.is_none() {
-                        self.recognize_native_kernel(program, writes_color);
-                    }
                     // The link-time kernel assumes color is written, so a masked draw only
                     // needs depth.
                     match preset_kernel {

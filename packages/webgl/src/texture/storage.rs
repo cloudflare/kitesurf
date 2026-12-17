@@ -29,6 +29,11 @@ impl Texture {
             .sum()
     }
 
+    /// Borrows one stored mip level without copying its texels.
+    pub(crate) fn level_ref(&self, face: usize, level: usize) -> Option<&MipLevel> {
+        self.faces.get(face)?.get(level)
+    }
+
     /// Repacks every large opaque diffuse level as RGB565 (2 B/texel). Skips sRGB levels,
     /// normal maps and translucent levels, whose lossless storage sampling depends on.
     pub fn pack_rgb565_diffuse(&mut self) {
