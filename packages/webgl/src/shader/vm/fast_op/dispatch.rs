@@ -21,7 +21,7 @@ use super::math_ops::{
 use super::sample_ops::{
     exec_load_input_store_fast, exec_load_uniform_indexed, exec_sample_2d_fast,
     exec_sample_2d_shadow_fast, exec_sample_escape_fast, exec_sampler_other_fast, exec_vec_load,
-    exec_vec_load_return_fast, exec_vec_store, exec_zero_fast,
+    exec_vec_load_return_fast, exec_vec_store,
 };
 use super::span_ops::exec_uniform_span;
 use super::vec_ops::{
@@ -155,6 +155,7 @@ fn exec_loop_ctl_cold(
     if op.tag() == 0xFF {
         let tail = [op; 5];
         let _ = exec_loop_escape_chain(regs, masks, op, &tail, sp, all_alive, 0);
+        let _ = exec_loop_escape_quads_cold(regs, masks, op, &tail, sp, all_alive, 0);
     }
     let mut regs = FastRegs(regs);
     let mut sp = sp;
@@ -271,6 +272,137 @@ struct LoopQuadResult {
     prev_t8: Lane4,
 }
 
+/// Non-`Gt` escape loops keep the generic comparison switch out of the hot function; the four
+/// quads share one runtime loop so the cold code stays small.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_loop_escape_quads_cold(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    masks: &LaneMasks,
+    head: FastOp,
+    tail: &[FastOp],
+    sp: usize,
+    all_alive: bool,
+    remaining: u32,
+) -> [LoopQuadResult; 4] {
+    let chain = tail[0];
+    let sub_mul = tail[1];
+    let masked_add_chain = tail[2];
+    let iter_add = tail[3];
+    let loop_end = tail[4];
+    let (ra7, rb7, rc7, rd7, cmp_code) = (chain.a(), chain.b(), chain.c(), chain.d(), chain.e());
+    let zy_reg = rb7.wrapping_add(1);
+    let ra7n = ra7.wrapping_add(1);
+    let ra8 = sub_mul.a();
+    let re8 = sub_mul.e();
+    let op3_c = masked_add_chain.c();
+    let hi = (masked_add_chain.imm() >> 8) as u8;
+    let iter_dst = iter_add.a();
+    let iter_step = iter_add.c();
+    let i_reg = head.a();
+    let limit_reg = head.b();
+    let flag_reg = head.c();
+    let i_step = loop_end.c();
+    let mut results = [LoopQuadResult {
+        used: 0,
+        last_cont_any: false,
+        last_v8: Lane4::zero(),
+        last_ds2: Lane4::zero(),
+        last_t8: Lane4::zero(),
+        prev_t8: Lane4::zero(),
+    }; 4];
+    for q in 0..4usize {
+        let q = q & 3;
+        let outer = st(&masks.stack, sp).0[q];
+        let base = if all_alive {
+            outer
+        } else {
+            outer.andnot(masks.retired.0[q])
+        };
+        let initial_flag = regs[usize::from(flag_reg)].0[q];
+        let mut flag_nz = base.and(initial_flag.ne(Lane4::zero()));
+        let mut zx = regs[usize::from(rb7)].0[q];
+        let mut zy = regs[usize::from(zy_reg)].0[q];
+        let mut iter = regs[usize::from(iter_dst)].0[q];
+        let mut i_val = regs[usize::from(i_reg)].0[q];
+        let init_t8 = regs[usize::from(ra8)].0[q];
+        let mut last_t8_carried = init_t8;
+        let mut last_t8 = init_t8;
+        let mut prev_t8 = init_t8;
+        let mut last_v8 = regs[usize::from(ra7)].0[q];
+        let mut last_ds2 = regs[usize::from(ra7n)].0[q];
+        let limit = regs[usize::from(limit_reg)].0[q];
+        let threshold = regs[usize::from(rc7)].0[q];
+        let scale = regs[usize::from(re8)].0[q];
+        let cx = regs[usize::from(op3_c)].0[q];
+        let cy = regs[usize::from(hi)].0[q];
+        let iter_step_val = regs[usize::from(iter_step)].0[q];
+        let i_step_val = regs[usize::from(i_step)].0[q];
+        let mut used = 0u32;
+        let mut last_cont_any = false;
+        let mut active = i_val.lt(limit).and(flag_nz);
+        if remaining > 0 && active.mask_any() {
+            loop {
+                let t = zx.mul(zx);
+                let dot = zy.mul_add(zy, t);
+                let cmp = cmp_mask4_code(cmp_code, dot, threshold);
+                let leaving = active.and(cmp);
+                flag_nz = flag_nz.andnot(leaving);
+                let cont = active.and(flag_nz);
+                let new_i = Lane4::select(active, i_val.add(i_step_val), i_val);
+                let active_next = new_i.lt(limit).and(flag_nz);
+                let next_any = active_next.mask_any();
+                let ds2 = zy.mul(zy);
+                let t8 = t.sub(ds2);
+                let v8 = scale.mul(zx);
+                let v = t8.add(cx);
+                let v2 = v8.mul_add(zy, cy);
+                let new_zx = Lane4::select(cont, v, zx);
+                let new_zy = Lane4::select(cont, v2, zy);
+                let new_iter = Lane4::select(cont, iter.add(iter_step_val), iter);
+                used += 1;
+                zx = new_zx;
+                zy = new_zy;
+                iter = new_iter;
+                i_val = new_i;
+                if !next_any | (used >= remaining) {
+                    last_v8 = v8;
+                    last_ds2 = ds2;
+                    last_t8 = t8;
+                    prev_t8 = last_t8_carried;
+                    last_cont_any = cont.mask_any();
+                    break;
+                }
+                last_t8_carried = t8;
+                active = active_next;
+            }
+        }
+        let outer_end = st(&masks.stack, sp).0[q];
+        let base_end = if all_alive {
+            outer_end
+        } else {
+            outer_end.andnot(masks.retired.0[q])
+        };
+        let initial_flag_end = regs[usize::from(flag_reg)].0[q];
+        let initial_nz = initial_flag_end.ne(Lane4::zero());
+        let cleared = initial_flag_end.and(flag_nz.or(base_end.not()));
+        regs[usize::from(rb7)].0[q] = zx;
+        regs[usize::from(zy_reg)].0[q] = zy;
+        regs[usize::from(iter_dst)].0[q] = iter;
+        regs[usize::from(i_reg)].0[q] = i_val;
+        regs[usize::from(rd7)].0[q] = Lane4::select(initial_nz, cleared, initial_flag_end);
+        results[q] = LoopQuadResult {
+            used,
+            last_cont_any,
+            last_v8,
+            last_ds2,
+            last_t8,
+            prev_t8,
+        };
+    }
+    results
+}
+
 /// Whole-loop Mandelbrot/iterative-escape fusion: runs every active iteration for all four quads
 /// with the loop-carried registers held in SIMD locals, then reconstructs the final temp register
 /// values and mask state. Returns `used | all_active << 32 | stopped << 33`.
@@ -326,8 +458,10 @@ fn exec_loop_escape_chain(
             let mut zy = regs[usize::from(zy_reg)].0[q];
             let mut iter = regs[usize::from(iter_dst)].0[q];
             let mut i_val = regs[usize::from(i_reg)].0[q];
-            let mut last_t8 = regs[usize::from(ra8)].0[q];
-            let mut prev_t8 = last_t8;
+            let init_t8 = regs[usize::from(ra8)].0[q];
+            let mut last_t8_carried = init_t8;
+            let mut last_t8 = init_t8;
+            let mut prev_t8 = init_t8;
             let mut last_v8 = regs[usize::from(ra7)].0[q];
             let mut last_ds2 = regs[usize::from(ra7n)].0[q];
             let limit = regs[usize::from(limit_reg)].0[q];
@@ -339,36 +473,76 @@ fn exec_loop_escape_chain(
             let i_step_val = regs[usize::from(i_step)].0[q];
             let mut used = 0u32;
             let mut last_cont_any = false;
-            while used < remaining {
-                let active = i_val.lt(limit).and(flag_nz);
-                if !active.mask_any() {
-                    break;
+            // Two iterations per loop pass halve the stack and remaining-budget checks; the
+            // last-iteration temp values are saved only on the exit path so they stay out of the
+            // loop-carried vector set.
+            let mut active = i_val.lt(limit).and(flag_nz);
+            if remaining > 0 && active.mask_any() {
+                loop {
+                    let t = zx.mul(zx);
+                    let dot = zy.mul_add(zy, t);
+                    let cmp = dot.gt(threshold);
+                    let leaving = active.and(cmp);
+                    flag_nz = flag_nz.andnot(leaving);
+                    let cont = active.and(flag_nz);
+                    let new_i = Lane4::select(active, i_val.add(i_step_val), i_val);
+                    let active_next = new_i.lt(limit).and(flag_nz);
+                    let next_any = active_next.mask_any();
+                    let ds2 = zy.mul(zy);
+                    let t8 = t.sub(ds2);
+                    let v8 = scale.mul(zx);
+                    let v = t8.add(cx);
+                    let v2 = v8.mul_add(zy, cy);
+                    let new_zx = Lane4::select(cont, v, zx);
+                    let new_zy = Lane4::select(cont, v2, zy);
+                    let new_iter = Lane4::select(cont, iter.add(iter_step_val), iter);
+                    used += 1;
+                    zx = new_zx;
+                    zy = new_zy;
+                    iter = new_iter;
+                    i_val = new_i;
+                    if !next_any | (used >= remaining) {
+                        last_v8 = v8;
+                        last_ds2 = ds2;
+                        last_t8 = t8;
+                        prev_t8 = last_t8_carried;
+                        last_cont_any = cont.mask_any();
+                        break;
+                    }
+                    last_t8_carried = t8;
+                    let t2 = zx.mul(zx);
+                    let dot2 = zy.mul_add(zy, t2);
+                    let cmp2 = dot2.gt(threshold);
+                    let leaving2 = active_next.and(cmp2);
+                    flag_nz = flag_nz.andnot(leaving2);
+                    let cont2 = active_next.and(flag_nz);
+                    let new_i2 = Lane4::select(active_next, i_val.add(i_step_val), i_val);
+                    let active_next2 = new_i2.lt(limit).and(flag_nz);
+                    let next_any2 = active_next2.mask_any();
+                    let ds2_2 = zy.mul(zy);
+                    let t8_2 = t2.sub(ds2_2);
+                    let v8_2 = scale.mul(zx);
+                    let v_2 = t8_2.add(cx);
+                    let v2_2 = v8_2.mul_add(zy, cy);
+                    let new_zx2 = Lane4::select(cont2, v_2, zx);
+                    let new_zy2 = Lane4::select(cont2, v2_2, zy);
+                    let new_iter2 = Lane4::select(cont2, iter.add(iter_step_val), iter);
+                    used += 1;
+                    zx = new_zx2;
+                    zy = new_zy2;
+                    iter = new_iter2;
+                    i_val = new_i2;
+                    if !next_any2 | (used >= remaining) {
+                        last_v8 = v8_2;
+                        last_ds2 = ds2_2;
+                        last_t8 = t8_2;
+                        prev_t8 = last_t8_carried;
+                        last_cont_any = cont2.mask_any();
+                        break;
+                    }
+                    last_t8_carried = t8_2;
+                    active = active_next2;
                 }
-                let t = zx.mul(zx);
-                let dot = zy.mul_add(zy, t);
-                let cmp = if cmp_code == CmpOp::Gt as u8 {
-                    dot.gt(threshold)
-                } else {
-                    cmp_mask4_code(cmp_code, dot, threshold)
-                };
-                let leaving = active.and(cmp);
-                flag_nz = flag_nz.andnot(leaving);
-                let cont = active.and(flag_nz);
-                last_cont_any = cont.mask_any();
-                let ds2 = zy.mul(zy);
-                let t8 = t.sub(ds2);
-                let v8 = scale.mul(zx);
-                prev_t8 = last_t8;
-                last_t8 = t8;
-                last_v8 = v8;
-                last_ds2 = ds2;
-                let v = t8.add(cx);
-                let v2 = v8.mul_add(zy, cy);
-                zx = Lane4::select(cont, v, zx);
-                zy = Lane4::select(cont, v2, zy);
-                iter = Lane4::select(cont, iter.add(iter_step_val), iter);
-                i_val = Lane4::select(active, i_val.add(i_step_val), i_val);
-                used += 1;
             }
             let outer_end = st(&masks.stack, sp).0[q];
             let base_end = if all_alive {
@@ -394,10 +568,14 @@ fn exec_loop_escape_chain(
             };
         }};
     }
-    quad!(0);
-    quad!(1);
-    quad!(2);
-    quad!(3);
+    if cmp_code == CmpOp::Gt as u8 {
+        quad!(0);
+        quad!(1);
+        quad!(2);
+        quad!(3);
+    } else {
+        results = exec_loop_escape_quads_cold(regs, masks, head, tail, sp, all_alive, remaining);
+    }
     let n_global = results.iter().map(|r| r.used).max().unwrap_or(0);
     if n_global > 0 {
         let final_any = results
@@ -557,6 +735,8 @@ pub(in crate::shader::vm) fn run(
             | Tag::VecFmsubS
             | Tag::VecSelect
             | Tag::VecClampS
+            | Tag::LoadBuiltin
+            | Tag::LoadInput
             | Tag::SubMulAdd => {
                 exec_cold_fast(
                     &mut *regs.0,
@@ -709,14 +889,6 @@ pub(in crate::shader::vm) fn run(
             Tag::VecStoreOutput => {
                 exec_vec_store(&*regs.0, ctx, &mut *outs, &masks.active, all_active, op);
             }
-            Tag::LoadBuiltin => match ctx.builtins.get(op.imm() as usize) {
-                Some(v) => *regs.slot_mut(op.a()) = *v,
-                None => exec_zero_fast(&mut *regs.0, op.a()),
-            },
-            Tag::LoadInput => match ctx.inputs.get(op.imm() as usize) {
-                Some(v) => *regs.slot_mut(op.a()) = *v,
-                None => exec_zero_fast(&mut *regs.0, op.a()),
-            },
             Tag::LoadInputStoreOutput => {
                 exec_load_input_store_fast(
                     &mut *regs.0,
@@ -971,11 +1143,22 @@ pub(in crate::shader::vm) fn run(
                 regs.wr(op.ra(), v);
             }
             Tag::OrMaskedClearIf => {
-                let v = regs.rd(op.rb()).or(regs.rd(op.rc()));
-                regs.wr(op.ra(), v);
-                let mask = masks.active.and(mask_from_nonzero(regs.rd(op.re())));
-                let old = regs.rd(op.rd());
-                regs.wr(op.rd(), old.andnot(mask));
+                let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
+                macro_rules! quad {
+                    ($q:expr) => {{
+                        let q = $q;
+                        let v = regs.0[usize::from(b)].0[q].or(regs.0[usize::from(c)].0[q]);
+                        regs.0[usize::from(a)].0[q] = v;
+                        let mask =
+                            masks.active.0[q].and(regs.0[usize::from(e)].0[q].ne(Lane4::zero()));
+                        let old = regs.0[usize::from(d)].0[q];
+                        regs.0[usize::from(d)].0[q] = old.andnot(mask);
+                    }};
+                }
+                quad!(0);
+                quad!(1);
+                quad!(2);
+                quad!(3);
             }
             Tag::MaskedAdd => {
                 let b = regs.rd(op.rb());
@@ -1377,41 +1560,30 @@ pub(in crate::shader::vm) fn run(
                 regs.wr(op.rd(), v);
             }
             Tag::AddMul => {
-                let b = regs.rd(op.rb());
-                let c = if op.rc() == op.rb() {
-                    b
-                } else {
-                    regs.rd(op.rc())
-                };
-                let t = b.add(c);
+                let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
                 let bimm = u16::from(op.imm() as u8);
+                let t = {
+                    let bv = regs.rd(b);
+                    let cv = if c == b { bv } else { regs.rd(c) };
+                    bv.add(cv)
+                };
+                // Resolve both factors from the pre-store register file, so only the result and
+                // its two operands stay live instead of the four source copies.
                 if op.imm() & 0x8000 != 0 {
-                    let r = if bimm == op.ra() { t } else { regs.rd(bimm) };
-                    regs.wr(op.ra(), t);
-                    regs.wr(op.rd(), t.mul(r));
+                    let r = if bimm == a { t } else { regs.rd(bimm) };
+                    regs.wr(a, t);
+                    regs.wr(d, t.mul(r));
                 } else {
-                    regs.wr(op.ra(), t);
-                    let l = if op.re() == op.ra() {
-                        t
-                    } else if op.re() == op.rb() {
-                        b
-                    } else if op.re() == op.rc() {
-                        c
-                    } else {
-                        regs.rd(op.re())
-                    };
-                    let r = if bimm == op.re() {
+                    let l = if e == a { t } else { regs.rd(e) };
+                    let r = if bimm == e {
                         l
-                    } else if bimm == op.ra() {
+                    } else if bimm == a {
                         t
-                    } else if bimm == op.rb() {
-                        b
-                    } else if bimm == op.rc() {
-                        c
                     } else {
                         regs.rd(bimm)
                     };
-                    regs.wr(op.rd(), l.mul(r));
+                    regs.wr(a, t);
+                    regs.wr(d, l.mul(r));
                 }
             }
             Tag::MulMaskedMulAdd => {
@@ -1465,10 +1637,21 @@ pub(in crate::shader::vm) fn run(
                 regs.wr(op.rd(), v);
             }
             Tag::Mul2 => {
-                let v1 = regs.rd(op.rb()).mul(regs.rd(op.rc()));
-                let v2 = regs.rd(op.rd()).mul(regs.rd(op.re()));
-                regs.wr(op.ra(), v1);
-                regs.wr(u16::from(op.imm() as u8), v2);
+                let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
+                let dst2 = u16::from(op.imm() as u8);
+                macro_rules! quad {
+                    ($q:expr) => {{
+                        let q = $q;
+                        let v1 = regs.0[usize::from(b)].0[q].mul(regs.0[usize::from(c)].0[q]);
+                        let v2 = regs.0[usize::from(d)].0[q].mul(regs.0[usize::from(e)].0[q]);
+                        regs.0[usize::from(a)].0[q] = v1;
+                        regs.0[usize::from(dst2)].0[q] = v2;
+                    }};
+                }
+                quad!(0);
+                quad!(1);
+                quad!(2);
+                quad!(3);
             }
             Tag::SubDivClamp => {
                 let b = regs.rd(op.rb());
@@ -1629,6 +1812,10 @@ mod loop_escape_tests {
     }
 
     fn assert_parity(ops: &[Op], expect_fused: bool) {
+        assert_parity_regs(ops, expect_fused, initial_regs());
+    }
+
+    fn assert_parity_regs(ops: &[Op], expect_fused: bool, initial: [Lane16; FAST_REG_CAP]) {
         let mut compiled = Vec::new();
         assert!(compile(ops, &mut compiled), "program lowers");
         assert_eq!(
@@ -1645,7 +1832,6 @@ mod loop_escape_tests {
             fragment: true,
             deriv_scale: 1.0,
         };
-        let initial = initial_regs();
         for active in masks() {
             let mut fast_regs = initial;
             let mut wide_regs = initial;
@@ -1701,6 +1887,34 @@ mod loop_escape_tests {
     #[test]
     fn loop_escape_fusion_matches_wide_registers_for_partial_and_dead_masks() {
         assert_parity(&mandel_ops(), true);
+    }
+
+    #[test]
+    fn loop_escape_fusion_matches_wide_for_every_count_cmp_and_escape() {
+        let cmp_ops = [
+            CmpOp::Lt,
+            CmpOp::Le,
+            CmpOp::Gt,
+            CmpOp::Ge,
+            CmpOp::Eq,
+            CmpOp::Ne,
+        ];
+        let limits = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 8.0, 32.0];
+        let thresholds = [4.0f32, -1.0, 0.0];
+        for &cmp in &cmp_ops {
+            let mut ops = mandel_ops();
+            if let Op::ExitIfCmp { op, .. } = &mut ops[3] {
+                *op = cmp;
+            }
+            for &limit in &limits {
+                for &threshold in &thresholds {
+                    let mut initial = initial_regs();
+                    initial[8] = Lane16::splat_f32(limit);
+                    initial[9] = Lane16::splat_f32(threshold);
+                    assert_parity_regs(&ops, true, initial);
+                }
+            }
+        }
     }
 
     #[test]
